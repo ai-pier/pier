@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +13,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
+  computeMatterSessionIndexStatus,
+  matterLimits,
+  type ReplySettings,
+  type Detail,
+  type MatterContextSnapshot,
   formatMatterCallbackEnvelope,
   formatMatterEnvelope,
   formatMentionEnvelope,
@@ -32,6 +38,8 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createMattersExtension,
+  MattersStore,
+  dispatchTarget,
   type MatterMemoryStore,
 } from '../apps/daemon/src/extensions/matters/index.ts';
 
@@ -156,7 +164,14 @@ function createReactiveMockAdapter(cwd: string) {
     }
   }
 
+  const selections = new Map<string, ReplySettings>();
+  const catalogSelections = new Map<string, ReplySettings>();
+  const creations = new Map<string, ReplySettings | undefined>();
   const adapter: Adapter = {
+    supportedWireApis: ['openai-responses'],
+    permissionModes: async () => [{ id: 'review', label: 'Review', description: 'Review' }],
+    createModels: async () => ({ models: [] }),
+    replyModels: async (id) => ({ models: [], current: catalogSelections.get(id) }),
     agent: 'codex',
     supportsPierMcp: true,
     list: async () =>
@@ -173,6 +188,8 @@ function createReactiveMockAdapter(cwd: string) {
       const { messages, received: _r, ...rest } = rec;
       return {
         session: { ...rest },
+        replySelection: selections.get(id),
+        canConfigureReply: catalogSelections.has(id),
         access: { mode: 'reply' },
         messages: [...messages],
       };
@@ -196,8 +213,9 @@ function createReactiveMockAdapter(cwd: string) {
       });
       return { nativeId: id };
     },
-    create: async (dir, text) => {
+    create: async (dir, text, _images, settings) => {
       const nativeId = randomUUID();
+      creations.set(nativeId, settings);
       const now = new Date().toISOString();
       const firstLine = parseMatterEnvelope(text).text.split('\n')[0] || 'New Session';
       sessions.set(nativeId, {
@@ -219,8 +237,116 @@ function createReactiveMockAdapter(cwd: string) {
     },
   };
 
-  return { adapter, sessions, addSession, setActivity };
+  return { adapter, sessions, addSession, setActivity, selections, catalogSelections, creations };
 }
+
+test('Index freshness uses source time, with explicit work state and opaque revisions', () => {
+  const input = {
+    workState: 'active' as const,
+    summary: 'Index',
+    indexedSessionUpdatedAt: '2026-05-01T12:00:00+02:00',
+  };
+  const status = computeMatterSessionIndexStatus;
+  assert.deepEqual(status({ ...input, summary: '  ' }), { indexStatus: 'unindexed', dirty: true });
+  for (const workState of ['done', 'archived'] as const) {
+    assert.equal(status({ workState }).dirty, false);
+    assert.deepEqual(status({ ...input, workState, indexedSessionUpdatedAt: undefined }), {
+      indexStatus: 'stale',
+      dirty: true,
+    });
+  }
+  for (const sessionUpdatedAt of [undefined, '2026-05-01T10:00:00Z', '2026-05-01T09:59:00Z']) {
+    assert.deepEqual(status({ ...input, sessionUpdatedAt }), {
+      indexStatus: 'fresh',
+      dirty: false,
+    });
+  }
+  assert.equal(status({ ...input, sessionUpdatedAt: '2026-05-01T10:00:01Z' }).indexStatus, 'stale');
+  assert.equal(
+    status({ ...input, sessionUpdatedAt: 'rev-9', indexedSessionUpdatedAt: 'rev-10' }).indexStatus,
+    'stale',
+  );
+});
+
+test('Old binding table migrates in place and a fresh store consumes the index directly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-migrate-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(dir, 'matters.sqlite'));
+  db.exec(
+    "CREATE TABLE matter_sessions(session_id TEXT PRIMARY KEY,matter_id TEXT NOT NULL,role TEXT NOT NULL,context_mode TEXT NOT NULL,joined_at TEXT NOT NULL,updated_at TEXT NOT NULL); INSERT INTO matter_sessions VALUES('worker','root','member','organize','before','before')",
+  );
+  db.close();
+  const store = new MattersStore(dir);
+  const original = store.getBinding('worker')!;
+  assert.equal(original.workState, 'active');
+  assert.equal(original.joinedAt, 'before');
+  assert.equal(original.contextMode, 'organize');
+  const revision = store.revision;
+  const updated = store.updateSessionIndex('worker', {
+    summary: ' Ready ',
+    tags: [' One  two ', 'one TWO', 'API'],
+    indexedSessionUpdatedAt: 'v1',
+    indexedBy: 'reviewer',
+  });
+  assert.deepEqual(updated.tags, ['One two', 'API']);
+  assert.ok(store.revision > revision);
+  const invalid = [
+    { summary: 'x'.repeat(501) },
+    { tags: ['x'.repeat(41)] },
+    { tags: Array(9).fill('tag') },
+    { workState: 'bad' as never },
+  ];
+  for (const input of invalid) assert.throws(() => store.updateSessionIndex('worker', input));
+  store.recordSessionDigest('worker', 'D'.repeat(520));
+  store.close();
+  const second = new MattersStore(dir);
+  try {
+    const binding = second.updateSessionIndex('worker', { workState: 'done' });
+    assert.equal(binding.summary, 'Ready');
+    assert.equal(binding.indexedBy, 'reviewer');
+    assert.equal(binding.indexedSessionUpdatedAt, 'v1');
+    assert.equal(binding.lastDigest?.length, matterLimits.sessionDigestChars);
+    assert.equal(
+      second.updateSessionIndex('worker', { summary: '' }).indexedSessionUpdatedAt,
+      undefined,
+    );
+    assert.equal(second.getBinding('worker')?.summary, undefined);
+  } finally {
+    second.close();
+  }
+});
+
+test('Dispatch inherits device-local settings only when compatible', () => {
+  const lead = {
+    session: { agent: 'codex', device: { id: 'remote' }, cwd: '/repo' },
+    provider: 'gateway',
+    replySelection: { model: 'alpha', effort: 'medium', permissionMode: 'review' },
+  } as Detail;
+  assert.deepEqual(dispatchTarget({}, lead), {
+    agent: 'codex',
+    cwd: '/repo',
+    deviceId: 'remote',
+    settings: { provider: 'gateway', model: 'alpha', effort: 'medium', permissionMode: 'review' },
+  });
+  assert.deepEqual(dispatchTarget({ settings: { model: 'beta' } }, lead).settings, {
+    provider: 'gateway',
+    model: 'beta',
+    permissionMode: 'review',
+  });
+  assert.deepEqual(dispatchTarget({ settings: { provider: 'native' } }, lead).settings, {
+    provider: 'native',
+    permissionMode: 'review',
+  });
+  assert.deepEqual(dispatchTarget({ deviceId: 'other', cwd: '/work' }, lead), {
+    agent: 'codex',
+    cwd: '/work',
+    deviceId: 'other',
+  });
+  assert.deepEqual(
+    dispatchTarget({ agent: 'claude', settings: { model: 'beta' } }, lead).settings,
+    { model: 'beta' },
+  );
+});
 
 test('Core Matter envelopes & callback parsing round-trip', () => {
   // 1. Matter envelope lossless round-trip alongside @mentions
@@ -249,6 +375,19 @@ test('Core Matter envelopes & callback parsing round-trip', () => {
   assert.match(withMatter, /沉淀背景记忆/);
   assert.match(withMatter, /matter_memory_upsert/);
 
+  const cliHint = formatMatterEnvelope('', {
+    matterId: 'root',
+    matterTitle: 'Test',
+    role: 'coordinator',
+    hasMcp: false,
+  });
+  for (const hint of [cliHint, withMatter]) {
+    assert.match(hint, /spawn_agent/);
+    assert.match(hint, /默认继承/);
+  }
+  assert.match(withMatter, /matter_session_note/);
+  assert.match(cliHint, /pier matter note/);
+  assert.match(cliHint, /pier send --as-agent/);
   const step1 = parseMatterEnvelope(withMatter);
   assert.equal(step1.matter?.matterId, 'matter-1');
   assert.equal(step1.matter?.role, 'coordinator');
@@ -417,7 +556,7 @@ test(
       dirCustom,
       'Organize only prompt',
       randomUUID(),
-      { matterContext: { matterId: sub.id, role: 'member', contextMode: 'organize' } },
+      { matterContext: { matterId: sub.id, role: 'member' } },
     );
     assert.equal(
       mockCustom.sessions.get(organizeCreated.nativeId)!.received[0],
@@ -432,7 +571,7 @@ test(
       randomUUID(),
       {
         pierMcp: 'read-write',
-        matterContext: { matterId: leaf.id, role: 'coordinator', contextMode: 'collaborate' },
+        matterContext: { matterId: leaf.id, role: 'coordinator' },
       },
     );
     const collabDelivered = mockCustom.sessions.get(collabCreated.nativeId)!.received[0];
@@ -612,6 +751,11 @@ test(
     const b2Native = dispB2.receipt.nativeId;
     assert.ok(dispB1.delegation && dispB2.delegation);
 
+    const initial = (await client.mattersWorkspace()).bindings.find((b) => b.sessionId === b1Id)!;
+    assert.equal(initial.workState, 'active');
+    assert.equal(initial.summary, 'Implement B1');
+    assert.equal(initial.indexedBy, 'dispatch');
+    assert.ok(initial.indexedSessionUpdatedAt);
     // 1. DAG cycle guard: direct & transitive cycles rejected with 409 delegation_cycle
     await assert.rejects(
       () =>
@@ -669,8 +813,22 @@ test(
       'Top M must NOT be woken prematurely while Mid A still has open child delegations',
     );
 
+    const afterCallback = (await client.getMatter(matter.id)).members.find(
+      (m) => m.sessionId === b1Id,
+    )!;
+    assert.ok(afterCallback.lastDigest?.includes('B1 completed'));
+    assert.equal(afterCallback.indexedSessionUpdatedAt, initial.indexedSessionUpdatedAt);
+    assert.equal(afterCallback.indexStatus, 'stale');
+    assert.equal(afterCallback.dirty, true);
     // 5. Mid A accepts B1 & B2 (marks both completed) and completes its turn -> bubbles up and wakes Top M!
-    await client.updateDelegation(dispB1.delegation.id, { status: 'completed' });
+    await client.updateDelegation(dispB1.delegation.id, {
+      status: 'completed',
+      lastSummary: 'Accepted',
+    });
+    const accepted = (await client.getMatter(matter.id)).members.find((m) => m.sessionId === b1Id)!;
+    assert.equal(accepted.workState, 'done');
+    assert.equal(accepted.lastDigest, 'Accepted');
+    assert.equal(accepted.indexStatus, 'stale');
     await client.updateDelegation(dispB2.delegation.id, { status: 'completed' });
     mock.setActivity(midRec.nativeId, 'idle', {
       assistantReply: 'Verified B1 & B2; both subsystems are ready.',
@@ -684,6 +842,11 @@ test(
     assert.equal(parsedTopCb.items[0].delegationId, delMA.id);
     assert.match(topRec.received[0], /Verified B1 & B2/);
 
+    await client.updateDelegation(delMA.id, { status: 'completed' });
+    assert.equal(
+      (await client.getMatter(matter.id)).members.find((m) => m.sessionId === midId)?.workState,
+      'active',
+    );
     // 6. Coordinator MCP session_send does NOT pause delegation, whereas direct human send DOES!
     const delMC = await client.createDelegation({
       matterId: matter.id,
@@ -704,6 +867,15 @@ test(
       'MCP session_send must NOT trigger human takeover pause',
     );
 
+    await execFileAsync(
+      process.execPath,
+      [cliEntry, 'send', workerCId, '--as-agent', '--text', 'Review next step'],
+      { env: { ...process.env, PIER_PORT: new URL(base).port, PIER_STATE_DIR: dir } },
+    );
+    assert.equal(
+      (await client.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
+      'active',
+    );
     // Direct human send pauses auto-callback!
     await client.send(workerCId, 'Human stepping in directly', randomUUID());
     const wsAfterHuman = await client.mattersWorkspace();
@@ -762,6 +934,149 @@ test(
     assert.deepEqual(escalated.escalation?.options, ['保留兼容层', '直接移除']);
   },
 );
+
+test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-indexing', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-roster-'));
+  const mock = createReactiveMockAdapter(dir);
+  const names = [
+    'active',
+    'lead',
+    'fresh',
+    'stale',
+    'done',
+    'done stale',
+    'archive',
+    'waiting',
+    'running',
+  ];
+  const records = names.map((name) =>
+    mock.addSession(name, {
+      activity: name === 'waiting' ? 'waiting-approval' : name === 'running' ? 'running' : 'idle',
+    }),
+  );
+  records.forEach((record, i) => {
+    record.updatedAt = new Date(Date.UTC(2025, 0, i + 1)).toISOString();
+  });
+  const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+  const journal = new SendJournal(dir);
+  const daemon = buildServer({ service, journal, extensions: [createMattersExtension()] });
+  const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    await daemon.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const client = new PierClient({ baseUrl: base, token: journal.token });
+  const root = await client.createMatter({ title: 'Root' });
+  const sub = await client.createMatter({ title: 'Branch', parentId: root.id });
+  const leaf = await client.createMatter({ title: 'Leaf', parentId: sub.id });
+  const ids = new Map((await client.list()).sessions.map((m) => [m.title, m.id]));
+  const id = (name: string) => ids.get(name)!;
+  for (const name of names) {
+    const binding = await client.assignSessionMatter(name === 'archive' ? leaf.id : root.id, {
+      sessionId: id(name),
+      role: name === 'lead' ? 'coordinator' : 'member',
+    });
+    assert.equal(binding.contextMode, name === 'lead' ? 'collaborate' : 'organize');
+  }
+  await assert.rejects(
+    () => client.dispatchMatterSession({ matterId: root.id, text: 'Task', goal: 'Goal', cwd: dir }),
+    (err: unknown) => err instanceof PierClientError && err.status === 400,
+  );
+  await assert.rejects(
+    () =>
+      client.dispatchMatterSession({
+        matterId: root.id,
+        text: 'Task',
+        goal: 'Goal',
+        supervisorSessionId: 'missing',
+      }),
+    (err: unknown) => err instanceof PierClientError && err.status === 400,
+  );
+  const note = client.updateMatterSessionIndex.bind(client);
+  assert.equal((await client.getMatter(root.id)).rosterSummary.unindexed, 8);
+  for (const input of [
+    {},
+    { tags: [' '] },
+    { summary: 'a'.repeat(501) },
+    { workState: 'other' as never },
+  ]) {
+    await assert.rejects(
+      () => note(id('fresh'), input),
+      (err: unknown) => err instanceof PierClientError && err.status === 400,
+    );
+  }
+  const reviewed = await note(id('fresh'), {
+    summary: 'Indexed',
+    tags: [' Test  suite ', 'test SUITE'],
+  });
+  assert.equal(reviewed.indexStatus, 'fresh');
+  assert.equal(reviewed.binding.indexedSessionUpdatedAt, records[2].updatedAt);
+  assert.deepEqual(reviewed.binding.tags, ['Test suite']);
+  for (const name of ['stale', 'done stale'])
+    await note(id(name), {
+      summary: 'In progress',
+      indexedSessionUpdatedAt: '2024-01-01T00:00:00Z',
+    });
+  for (const name of ['done', 'done stale']) await note(id(name), { workState: 'done' });
+  await note(id('archive'), { workState: 'archived' });
+  const all = await client.getMatter(root.id, { includeDescendants: true });
+  assert.deepEqual(
+    all.members.map((m) => m.title),
+    ['running', 'waiting', 'stale', 'lead', 'active', 'fresh', 'done stale', 'done', 'archive'],
+  );
+  assert.deepEqual(all.rosterSummary, {
+    total: 9,
+    returned: 9,
+    active: 6,
+    dirty: 6,
+    fresh: 1,
+    stale: 2,
+    unindexed: 6,
+    done: 2,
+    archived: 1,
+    running: 2,
+  });
+  const filtered = await client.getMatter(root.id, {
+    query: 'STALE',
+    onlyActive: true,
+    includeDescendants: true,
+  });
+  assert.deepEqual(filtered.rosterSummary, { ...all.rosterSummary, returned: 1 });
+  assert.equal(filtered.members[0].title, 'stale');
+  assert.equal(filtered.filters?.query, 'STALE');
+  for (const query of ['test SUITE', 'Indexed', id('fresh')])
+    assert.equal((await client.getMatter(root.id, { query })).members[0].sessionId, id('fresh'));
+  assert.equal(
+    (await client.getMatter(root.id, { query: 'leaf', includeDescendants: true })).members[0]
+      .matterId,
+    leaf.id,
+  );
+  assert.equal((await client.getMatter(root.id, { query: dir })).members.length, 8);
+  mock.setActivity(records[2].nativeId, 'idle', { assistantReply: 'Update' });
+  await waitFor(
+    async () =>
+      (await client.getMatter(root.id, { query: 'Indexed' })).members[0].indexStatus === 'stale',
+  );
+  assert.equal((await note(id('fresh'), { tags: [] })).dirty, true);
+  assert.equal((await note(id('fresh'), { summary: 'Updated' })).indexStatus, 'fresh');
+  assert.equal((await note(id('fresh'), { summary: null })).indexStatus, 'unindexed');
+  assert.equal(mock.sessions.get(records[2].nativeId)?.received.length, 0);
+  const links = [];
+  for (const name of ['lead', 'active'])
+    links.push(
+      await client.createDelegation({
+        matterId: root.id,
+        supervisorSessionId: id(name),
+        childSessionId: id('fresh'),
+        goal: 'Check',
+      }),
+    );
+  for (const [i, link] of links.entries()) {
+    await client.updateDelegation(link.id, { status: 'completed', lastSummary: 'Outcome' });
+    const child = (await client.getMatter(root.id, { query: 'Outcome' })).members[0];
+    assert.equal(child.workState, i === 0 ? 'active' : 'done');
+  }
+});
 
 test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-matters-mcp-cli-'));
@@ -822,11 +1137,16 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     content: 'Always verify builds.',
   });
 
+  const selection = {
+    provider: 'gateway',
+    model: 'alpha',
+    effort: 'medium',
+    permissionMode: 'review',
+  };
+  mock.selections.set(leadRec.nativeId, selection);
   const dispatchRes = await call('matter_dispatch', {
     matterId: subId,
     supervisorSessionId: leadId,
-    agent: 'codex',
-    cwd: dir,
     text: 'Verify MCP dispatch flow',
     goal: 'Verify dispatch',
     requestId: randomUUID(),
@@ -837,6 +1157,28 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const delegationId = (dispatchRes.structuredContent?.delegation as { id: string }).id;
   assert.ok(childSessionId && delegationId);
 
+  const createdNative = (dispatchRes.structuredContent?.receipt as { nativeId: string }).nativeId;
+  assert.deepEqual(mock.creations.get(createdNative), selection);
+  const leadContext = (
+    await call('matter_context', { sessionId: leadId, query: leadId, onlyActive: true })
+  ).structuredContent as unknown as MatterContextSnapshot;
+  assert.equal(leadContext.members[0].indexStatus, 'unindexed');
+  const mcpNote = await call('matter_session_note', {
+    sessionId: leadId,
+    summary: 'Lead overview',
+    tags: ['Lead'],
+  });
+  assert.equal(mcpNote.structuredContent?.indexStatus, 'fresh');
+  const scoped = (
+    await call('matter_context', {
+      matterId: rootId,
+      query: 'overview',
+      includeDescendants: true,
+      onlyActive: true,
+    })
+  ).structuredContent as unknown as MatterContextSnapshot;
+  assert.equal(scoped.rosterSummary.returned, 1);
+  assert.equal(scoped.members[0].sessionId, leadId);
   const ctxRes = await call('matter_context', { sessionId: childSessionId });
   assert.equal(ctxRes.isError, undefined);
   const ctxData = ctxRes.structuredContent as {
@@ -909,6 +1251,86 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   assert.equal(shown.members[0].role, 'coordinator');
   assert.equal(shown.memory.own[0].key, 'env');
 
+  const cli = async (...args: string[]) =>
+    JSON.parse(
+      (await execFileAsync(process.execPath, [cliEntry, 'matter', ...args], { env })).stdout,
+    );
+  assert.equal((await cli('show', cliMatter.id)).members[0].contextMode, 'collaborate');
+  mock.selections.delete(leadRec.nativeId);
+  mock.catalogSelections.set(leadRec.nativeId, selection);
+  const child = await cli(
+    'dispatch',
+    cliMatter.id,
+    '--supervisor',
+    leadId,
+    '--goal',
+    'Check CLI',
+    '--role',
+    'coordinator',
+    '--acceptance',
+    'Verified',
+    '--max-auto-rounds',
+    '2',
+  );
+  assert.deepEqual(mock.creations.get(child.nativeId), selection);
+  const childRec = mock.sessions.get(child.nativeId)!;
+  assert.equal(childRec.cwd, dir);
+  assert.ok(parseMatterEnvelope(childRec.received[0]).text === 'Check CLI');
+  const cliCtx = await cli(
+    'show',
+    rootId,
+    '--query',
+    'Check CLI',
+    '--only-active',
+    '--descendants',
+  );
+  assert.equal(cliCtx.members[0].summary, 'Check CLI');
+  assert.equal(cliCtx.members[0].role, 'coordinator');
+  mock.setActivity(child.nativeId, 'waiting-approval');
+  await waitFor(() =>
+    leadRec.received.some((text) =>
+      parseMatterCallbackEnvelope(text).items.some(
+        (item) => item.childSessionId === child.sessionId && item.status === 'waiting-approval',
+      ),
+    ),
+  );
+  const approval = (await cli('show', cliMatter.id)).delegations.find(
+    (d: { childSessionId: string }) => d.childSessionId === child.sessionId,
+  );
+  assert.equal(approval.status, 'waiting-approval');
+  assert.equal(approval.autoRounds, 0);
+  assert.equal(approval.pendingCallback, false);
+  const solo = await cli(
+    'dispatch',
+    cliMatter.id,
+    '--agent',
+    'codex',
+    '--cwd',
+    dir,
+    '--goal',
+    'Solo',
+    '--text',
+    'Work',
+    '--mcp',
+    'read',
+  );
+  assert.equal(mock.creations.get(solo.nativeId), undefined);
+  assert.equal(
+    (await cli('note', leadId, '--clear-summary', '--clear-tags')).indexStatus,
+    'unindexed',
+  );
+  const cliNote = await cli(
+    'note',
+    leadId,
+    '--summary',
+    'Verified',
+    '--tags',
+    'one,two',
+    '--state',
+    'active',
+  );
+  assert.equal(cliNote.indexStatus, 'fresh');
+  assert.deepEqual(cliNote.binding.tags, ['one', 'two']);
   // 3. CLI: pier --help advertises skill self-discovery & pier skill print / path / install work
   const helpOut = await execFileAsync(process.execPath, [cliEntry, '--help'], { env });
   assert.match(helpOut.stdout, /pier skill print/);
@@ -1046,6 +1468,32 @@ test(
     assert.match(drawerText ?? '', /继承自 AI Pier Dev/);
     assert.match(drawerText ?? '', /Keep native sessions clean\./);
 
+    await page.getByRole('tab', { name: /成员会话/ }).click();
+    const row = page.locator('.matter-member-item').filter({ hasText: 'Same Matter Worker' });
+    await row.getByText('未索引', { exact: true }).waitFor();
+    await row.getByRole('button', { name: '备注' }).click();
+    await row.getByLabel('会话摘要').fill('Reviewed UI');
+    await row.getByLabel('会话标签').fill('Web,layout');
+    await row.getByLabel('工作状态').selectOption('done');
+    await row.getByRole('button', { name: '保存备注' }).click();
+    await row.getByText('已索引', { exact: true }).waitFor();
+    await row.getByText('layout', { exact: true }).waitFor();
+    await row.getByText('已完成', { exact: true }).waitFor();
+    const saved = (await client.getMatter(sub.id, { query: 'layout' })).members[0];
+    assert.equal(saved.summary, 'Reviewed UI');
+    assert.deepEqual(saved.tags, ['Web', 'layout']);
+    assert.equal(saved.workState, 'done');
+    await page.getByLabel('搜索会话花名册').fill('layout');
+    assert.equal(await page.locator('.matter-member-item').count(), 1);
+    await page.getByLabel('只看活跃').check();
+    await page.getByText('没有匹配的会话。').waitFor();
+    await page.getByLabel('只看活跃').uncheck();
+    await row.getByRole('button', { name: '设为主控' }).click();
+    await row.getByText(/参与协作/).waitFor();
+    assert.equal(
+      (await client.getMatter(sub.id, { query: 'layout' })).members[0].contextMode,
+      'collaborate',
+    );
     // 5. Standalone session remains pure and has NO matter badge in header
     await page.keyboard.press('Escape');
     const standaloneId = (await client.list()).sessions.find(

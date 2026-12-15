@@ -11,6 +11,10 @@ import { Command, InvalidArgumentError, Option } from 'commander';
 import { conversationLimits } from '@ai-pier/core/agent-view';
 import {
   agentIdPattern,
+  matterSessionRoles,
+  matterSessionWorkStates,
+  type MatterSessionWorkState,
+  type MatterSessionRole,
   pierMcpAccessModes,
   providerIdPattern,
   providerWireApis,
@@ -744,6 +748,7 @@ program
   );
 program
   .command('send <session>')
+  .option('--as-agent', '主控通知，不触发人工接管')
   .description('向指定原会话发送追问（支持 --text 或标准输入）')
   .option('--text <text>', '追问文本（省略时从标准输入读取）')
   .option('--model <model>', '可选本轮模型名称')
@@ -764,6 +769,7 @@ program
         model?: string;
         effort?: string;
         permissionMode?: string;
+        asAgent?: boolean;
         mention: SessionMention[];
         requestId?: string;
       },
@@ -781,6 +787,7 @@ program
       console.error('operationId=' + requestId);
       output(
         await client().send(id, text, requestId, {
+          ...(options.asAgent && { actor: 'agent' }),
           ...(settings && { settings }),
           ...(options.mention.length && { mentions: options.mention }),
         }),
@@ -1276,19 +1283,132 @@ matterCommand
   .command('show <matterId>')
   .description('查看事项上下文、继承记忆、成员会话与托管进度')
   .option('--session <sessionId>', '可选聚焦会话 ID')
-  .action(async (matterId: string, opts: { session?: string }) =>
-    output(await client().getMatter(matterId, { sessionId: opts.session })),
+  .option('--query <text>', '搜索会话花名册')
+  .option('--only-active', '仅返回活跃成员')
+  .option('--descendants', '包含后代事项成员')
+  .action(
+    async (
+      matterId: string,
+      opts: { session?: string; query?: string; onlyActive?: boolean; descendants?: boolean },
+    ) =>
+      output(
+        await client().getMatter(matterId, {
+          sessionId: opts.session,
+          query: opts.query,
+          onlyActive: opts.onlyActive,
+          includeDescendants: opts.descendants,
+        }),
+      ),
+  );
+matterCommand
+  .command('note <sessionId>')
+  .description('更新事项会话索引')
+  .addOption(new Option('--summary <text>', '简短摘要').conflicts('clearSummary'))
+  .addOption(new Option('--tags <a,b>', '逗号分隔的标签').conflicts('clearTags'))
+  .addOption(new Option('--state <state>', '工作状态').choices([...matterSessionWorkStates]))
+  .option('--clear-summary', '清空摘要及水位')
+  .option('--clear-tags', '清空标签')
+  .action(
+    async (
+      sessionId: string,
+      opts: {
+        summary?: string;
+        tags?: string;
+        state?: MatterSessionWorkState;
+        clearSummary?: boolean;
+        clearTags?: boolean;
+      },
+    ) => {
+      output(
+        await client().updateMatterSessionIndex(sessionId, {
+          summary: opts.clearSummary ? null : opts.summary,
+          tags: opts.clearTags ? [] : opts.tags?.split(','),
+          workState: opts.state,
+        }),
+      );
+    },
+  );
+matterCommand
+  .command('dispatch <matterId>')
+  .description('派发正式事项子会话，默认继承主控配置')
+  .option('--agent <agent>', '目标运行时，无主控时必填')
+  .requiredOption('--goal <text>', '子任务目标')
+  .option('--cwd <dir>', '工作目录，无主控时默认当前目录')
+  .addOption(new Option('--text <text>', '首条指令，默认使用目标').conflicts('stdin'))
+  .option('--stdin', '从标准输入读取首条指令')
+  .option('--acceptance <text>', '验收标准')
+  .option('--supervisor <sessionId>', '回调主控会话 ID')
+  .addOption(
+    new Option('--role <role>', '子会话角色').choices([...matterSessionRoles]).default('member'),
+  )
+  .option('--device <deviceId>', '目标设备')
+  .option('--provider <id>', '模型通道')
+  .option('--model <model>', '模型')
+  .option('--effort <effort>', '思考深度')
+  .option('--permission-mode <mode>', '权限模式')
+  .addOption(
+    new Option('--mcp <mode>', 'Pier MCP 访问模式')
+      .choices([...pierMcpAccessModes])
+      .default('read-write'),
+  )
+  .option('--max-auto-rounds <n>', '自动推进轮次上限', (value) => {
+    const rounds = Number(value);
+    if (!Number.isInteger(rounds)) throw new InvalidArgumentError('自动推进轮次必须为整数');
+    return rounds;
+  })
+  .option('--request-id <uuid>', '幂等操作标识')
+  .action(
+    async (
+      matterId: string,
+      opts: ReplySettings & {
+        agent?: string;
+        goal: string;
+        cwd?: string;
+        text?: string;
+        stdin?: boolean;
+        acceptance?: string;
+        supervisor?: string;
+        role: MatterSessionRole;
+        device?: string;
+        mcp: PierMcpAccess;
+        maxAutoRounds?: number;
+        requestId?: string;
+      },
+    ) => {
+      const { provider, model, effort, permissionMode } = opts;
+      if (provider && !providerIdPattern.test(provider))
+        throw new InvalidArgumentError('无效的通道 ID');
+      const requestId = opts.requestId ?? randomUUID();
+      const text = opts.stdin ? await readText(process.stdin) : (opts.text ?? opts.goal);
+      console.error('operationId=' + requestId);
+      const { receipt } = await client().dispatchMatterSession({
+        matterId,
+        goal: opts.goal,
+        agent: opts.agent,
+        cwd: opts.cwd ?? (opts.supervisor ? undefined : process.cwd()),
+        text,
+        supervisorSessionId: opts.supervisor,
+        childRole: opts.role,
+        deviceId: opts.device,
+        settings: { provider, model, effort, permissionMode },
+        pierMcp: opts.mcp,
+        acceptanceCriteria: opts.acceptance,
+        maxAutoRounds: opts.maxAutoRounds,
+        requestId,
+      });
+      output(receipt);
+    },
   );
 matterCommand
   .command('assign <matterId> <sessionId>')
-  .description('将会话归入事项（默认仅归类，零注入）')
+  .description('将会话归入事项（主控默认协作，成员默认仅归类）')
   .option('--role <role>', '角色：member 或 coordinator', 'member')
-  .option('--mode <mode>', '协作模式：organize（仅归类）或 collaborate（参与协作）', 'organize')
+  .option('--mode <mode>', '协作模式：organize（仅归类）或 collaborate（参与协作）')
   .action(
     async (
       matterId: string,
       sessionId: string,
-      opts: { role: 'member' | 'coordinator'; mode: 'organize' | 'collaborate' },
+      opts: { role: 'member' | 'coordinator'; mode?: 'organize' | 'collaborate' },
     ) =>
       output(
         await client().assignSessionMatter(matterId, {

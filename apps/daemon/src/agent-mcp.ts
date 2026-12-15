@@ -279,7 +279,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     {
       title: '按需拉取事项上下文、继承记忆与托管进度',
       description:
-        '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、同组会话角色/状态及上下级托管任务（Pull-first，不污染对话正文）。',
+        '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、会话花名册与托管任务。先用 onlyActive、query、includeDescendants 筛选，再深读相关或有新进展的会话。',
       inputSchema: agentToolInputs.matter_context,
       annotations: readOnly,
     },
@@ -470,6 +470,23 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     );
 
     server.registerTool(
+      'matter_session_note',
+      {
+        title: '更新事项会话索引',
+        description:
+          '深读或验收后回写短摘要、标签和工作状态。非空摘要默认使用当前会话更新时间，空摘要清除水位，空数组清除标签。仅写事项库。',
+        inputSchema: agentToolInputs.matter_session_note,
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_session_note', args)),
+    );
+
+    server.registerTool(
       'matter_memory_upsert',
       {
         title: '沉淀或更新事项共享记忆',
@@ -507,7 +524,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
       {
         title: '非阻塞派发事项子会话（支持多层递归托管）',
         description:
-          '在指定事项或子事项下创建子会话（可跨设备、跨 Agent，支持将 childRole 设为 coordinator 实现主会话托管主会话），登记完成后自动回调唤醒当前主控会话验收，立刻返回不阻塞。',
+          '独立交付必须派发正式事项子会话，禁止用原生 subagent 替代。默认继承主控运行时、设备、工作目录及兼容配置，仅按用户要求或任务特长切换。childRole 可设 coordinator。完成后回调主控验收。',
         inputSchema: agentToolInputs.matter_dispatch,
         annotations: {
           readOnlyHint: false,

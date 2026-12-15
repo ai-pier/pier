@@ -516,6 +516,7 @@ const body = {
   required: ['text', 'requestId'],
   additionalProperties: false,
   properties: {
+    actor: { type: 'string', enum: ['agent'] },
     text: { type: 'string', maxLength: 64000 },
     images: replyImageSchema,
     settings: replySettingsSchema,
@@ -709,9 +710,19 @@ export function buildServer({
         await listener(info);
       } catch (err) {
         app.log.warn(
-          { error: err instanceof Error ? err.message : String(err), sessionId: info.sessionId },
+          {
+            code: err instanceof PierError ? err.code : 'session_created_failed',
+            sessionId: info.sessionId,
+            requestId: info.requestId,
+          },
           'pier.extension.session_created_failed',
         );
+        if (info.matterContext)
+          throw new PierError(
+            'matter_binding_failed',
+            '原生会话已创建，事项写入失败。请按操作标识核对回执。',
+            500,
+          );
       }
     }
   }
@@ -795,6 +806,18 @@ export function buildServer({
       return events.read(sessionId, () =>
         service.read(sessionId, { recentTurns, toolBodies: 'on-demand' }),
       );
+    },
+    async readSessionConfiguration(sessionId) {
+      const { session, provider, replySelection, canConfigureReply } = await service.read(
+        sessionId,
+        { recentTurns: 1, toolBodies: 'on-demand' },
+      );
+      // Some runtimes expose the current selection only in the model catalog.
+      const current =
+        canConfigureReply && !replySelection
+          ? (await service.replyModels(sessionId)).current
+          : replySelection;
+      return { session, provider, replySelection: current };
     },
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
@@ -2193,6 +2216,7 @@ export function buildServer({
           images?: ReplyImage[];
           settings?: ReplySettings;
           mentions?: SessionMention[];
+          actor?: 'agent';
         };
       }>(
         '/sessions/:id/messages',
@@ -2201,6 +2225,7 @@ export function buildServer({
           bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
         },
         async (req) => {
+          if (req.body.actor === 'agent') requireAdmin(req);
           const { text: rawText, requestId, images, settings, mentions } = req.body;
           assertMentionsAllowed(shareGrants.has(req), mentions);
           if (!rawText.trim() && !images?.length && !mentions?.length)
@@ -2236,7 +2261,8 @@ export function buildServer({
             });
             text = resolved.text;
           }
-          const isHumanSend = !isInternalAgentToolRequest(req.headers);
+          const isHumanSend =
+            req.body.actor !== 'agent' && !isInternalAgentToolRequest(req.headers);
           let onSendDelivered: Array<() => void | Promise<void>> = [];
           if (!shareGrants.has(req) && sendPromptContributors.length > 0) {
             const catalog = await loadCatalogOnce();

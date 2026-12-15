@@ -2,6 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   type DelegationStatus,
+  matchesMatterMember,
+  matterLimits,
+  type MatterMemberSummary,
+  type MatterSessionWorkState,
+  type UpdateMatterSessionIndexInput,
   type Matter,
   type MatterContextMode,
   type MatterSessionRole,
@@ -23,6 +28,93 @@ const delegationLabels: Record<DelegationStatus, string> = {
   completed: '已完成',
   cancelled: '已取消',
 };
+
+function MemberNote({
+  member,
+  pending,
+  onSave,
+  onCancel,
+}: {
+  member: MatterMemberSummary;
+  pending: boolean;
+  onSave: (input: UpdateMatterSessionIndexInput) => void;
+  onCancel: () => void;
+}) {
+  const [initial] = useState(member);
+  const [summary, setSummary] = useState(initial.summary ?? '');
+  const [tags, setTags] = useState(initial.tags?.join(', ') ?? '');
+  const [workState, setWorkState] = useState(initial.workState);
+  const [confirmProgress, setConfirmProgress] = useState(false);
+  const summaryChanged = summary !== (initial.summary ?? '') || confirmProgress;
+  const tagsChanged = tags !== (initial.tags?.join(', ') ?? '');
+  const stateChanged = workState !== initial.workState;
+  return (
+    <form
+      className="matter-inline-form matter-member-note"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave({
+          ...(summaryChanged && { summary, indexedSessionUpdatedAt: initial.updatedAt }),
+          ...(tagsChanged && {
+            tags: tags
+              .split(/[,，]/)
+              .map((tag) => tag.trim())
+              .filter(Boolean),
+          }),
+          ...(stateChanged && { workState }),
+        });
+      }}
+    >
+      <textarea
+        aria-label="会话摘要"
+        placeholder="简要记录目标、进展和下一步"
+        rows={3}
+        maxLength={matterLimits.sessionSummaryChars}
+        value={summary}
+        onChange={(e) => setSummary(e.target.value)}
+      />
+      {initial.indexStatus === 'stale' && summary === initial.summary && (
+        <label>
+          <input
+            type="checkbox"
+            checked={confirmProgress}
+            onChange={(e) => setConfirmProgress(e.target.checked)}
+          />{' '}
+          已核对新进展，沿用原摘要
+        </label>
+      )}
+      <div className="matter-inline-grid">
+        <input
+          aria-label="会话标签"
+          placeholder="标签，用逗号分隔"
+          value={tags}
+          onChange={(e) => setTags(e.target.value)}
+        />
+        <select
+          aria-label="工作状态"
+          value={workState}
+          onChange={(e) => setWorkState(e.target.value as MatterSessionWorkState)}
+        >
+          <option value="active">活跃</option>
+          <option value="done">已完成</option>
+          <option value="archived">已归档</option>
+        </select>
+      </div>
+      <div className="matter-member-actions">
+        <button
+          className="btn"
+          type="submit"
+          disabled={pending || !(summaryChanged || stateChanged || tagsChanged)}
+        >
+          保存备注
+        </button>
+        <button className="quiet-link-btn" type="button" onClick={onCancel}>
+          取消
+        </button>
+      </div>
+    </form>
+  );
+}
 
 export function MatterDrawer({
   client,
@@ -71,6 +163,9 @@ export function MatterDrawer({
   const [memContent, setMemContent] = useState('');
 
   // Add member & delegation state
+  const [query, setQuery] = useState('');
+  const [onlyActive, setOnlyActive] = useState(false);
+  const [editingSession, setEditingSession] = useState('');
   const [addSessionId, setAddSessionId] = useState('');
   const [addRole, setAddRole] = useState<MatterSessionRole>('member');
   const [addMode, setAddMode] = useState<MatterContextMode>('organize');
@@ -95,6 +190,9 @@ export function MatterDrawer({
 
   useEffect(() => {
     setEditingMeta(false);
+    setOnlyActive(false);
+    setQuery('');
+    setEditingSession('');
     setError('');
   }, [matterId]);
 
@@ -191,6 +289,27 @@ export function MatterDrawer({
     },
     onError: (err) => setError(problem(err)),
   });
+
+  const noteMutation = useMutation({
+    mutationFn: ({
+      sessionId,
+      input,
+    }: {
+      sessionId: string;
+      input: UpdateMatterSessionIndexInput;
+    }) => client.updateMatterSessionIndex(sessionId, input),
+    onSuccess: () => {
+      setError('');
+      setEditingSession('');
+      invalidate();
+    },
+    onError: (err) => setError(problem(err)),
+  });
+  const roster = detailQuery.data?.rosterSummary;
+  const visibleMembers =
+    detailQuery.data?.members.filter((member) =>
+      matchesMatterMember(member, { query, onlyActive }),
+    ) ?? [];
 
   const assignMutation = useMutation({
     mutationFn: (input: {
@@ -942,15 +1061,34 @@ export function MatterDrawer({
                 <div className="matter-panel">
                   <section className="matter-card">
                     <div className="matter-card-head">
-                      <h3>事项内会话（归类默认零注入，按需开启协作）</h3>
+                      <h3>
+                        共 {roster?.total} / 活跃 {roster?.active} / 有新进展 {roster?.dirty}
+                      </h3>
                     </div>
-                    {detailQuery.data.members.length === 0 ? (
+                    <div className="matter-roster-filter">
+                      <input
+                        type="search"
+                        aria-label="搜索会话花名册"
+                        placeholder="搜索标题、摘要、标签…"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                      />
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={onlyActive}
+                          onChange={(e) => setOnlyActive(e.target.checked)}
+                        />
+                        只看活跃
+                      </label>
+                    </div>
+                    {!visibleMembers.length ? (
                       <p className="empty" style={{ padding: '12px 0' }}>
-                        尚无会话归属此事项。
+                        {roster?.total ? '没有匹配的会话。' : '尚无会话归属此事项。'}
                       </p>
                     ) : (
                       <ul className="matter-member-list">
-                        {detailQuery.data.members.map((member) => (
+                        {visibleMembers.map((member) => (
                           <li key={member.sessionId} className="matter-member-item">
                             <button
                               type="button"
@@ -962,6 +1100,16 @@ export function MatterDrawer({
                             >
                               <strong>{member.title}</strong>
                               <span className="matter-member-badges">
+                                <span className={'matter-index-status is-' + member.indexStatus}>
+                                  {
+                                    { fresh: '已索引', stale: '有新进展', unindexed: '未索引' }[
+                                      member.indexStatus
+                                    ]
+                                  }
+                                </span>
+                                {member.workState !== 'active' && (
+                                  <span>{member.workState === 'done' ? '已完成' : '已归档'}</span>
+                                )}
                                 <span
                                   className={
                                     'matter-role-pill' +
@@ -979,7 +1127,34 @@ export function MatterDrawer({
                                 </span>
                               </span>
                             </button>
+                            {member.summary && (
+                              <p className="matter-roster-summary">{member.summary}</p>
+                            )}
+                            {member.tags?.length ? (
+                              <div className="matter-member-badges">
+                                {member.tags.map((tag) => (
+                                  <span key={tag} className="matter-roster-tag">
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+                            {member.indexStatus === 'stale' && member.lastDigest && (
+                              <p className="matter-roster-digest">{member.lastDigest}</p>
+                            )}
                             <div className="matter-member-actions">
+                              <button
+                                type="button"
+                                className="quiet-link-btn"
+                                aria-expanded={editingSession === member.sessionId}
+                                onClick={() =>
+                                  setEditingSession(
+                                    editingSession === member.sessionId ? '' : member.sessionId,
+                                  )
+                                }
+                              >
+                                备注
+                              </button>
                               <button
                                 type="button"
                                 className="quiet-link-btn"
@@ -988,30 +1163,30 @@ export function MatterDrawer({
                                     sessionId: member.sessionId,
                                     role: member.role === 'coordinator' ? 'member' : 'coordinator',
                                     contextMode:
-                                      member.role === 'coordinator'
-                                        ? member.contextMode
-                                        : 'collaborate',
+                                      member.role === 'coordinator' ? 'organize' : 'collaborate',
                                   })
                                 }
                               >
                                 {member.role === 'coordinator' ? '改为成员' : '设为主控'}
                               </button>
-                              <button
-                                type="button"
-                                className="quiet-link-btn"
-                                onClick={() =>
-                                  assignMutation.mutate({
-                                    sessionId: member.sessionId,
-                                    role: member.role,
-                                    contextMode:
-                                      member.contextMode === 'collaborate'
-                                        ? 'organize'
-                                        : 'collaborate',
-                                  })
-                                }
-                              >
-                                {member.contextMode === 'collaborate' ? '切为仅归类' : '开启协作'}
-                              </button>
+                              {(member.role === 'member' || member.contextMode === 'organize') && (
+                                <button
+                                  type="button"
+                                  className="quiet-link-btn"
+                                  onClick={() =>
+                                    assignMutation.mutate({
+                                      sessionId: member.sessionId,
+                                      role: member.role,
+                                      contextMode:
+                                        member.contextMode === 'collaborate'
+                                          ? 'organize'
+                                          : 'collaborate',
+                                    })
+                                  }
+                                >
+                                  {member.contextMode === 'collaborate' ? '切为仅归类' : '开启协作'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="quiet-link-btn is-danger"
@@ -1020,6 +1195,16 @@ export function MatterDrawer({
                                 移出
                               </button>
                             </div>
+                            {editingSession === member.sessionId && (
+                              <MemberNote
+                                member={member}
+                                onSave={(input) =>
+                                  noteMutation.mutate({ sessionId: member.sessionId, input })
+                                }
+                                pending={noteMutation.isPending}
+                                onCancel={() => setEditingSession('')}
+                              />
+                            )}
                           </li>
                         ))}
                       </ul>
@@ -1033,7 +1218,7 @@ export function MatterDrawer({
                         assignMutation.mutate({
                           sessionId: addSessionId,
                           role: addRole,
-                          contextMode: addMode,
+                          contextMode: addRole === 'coordinator' ? 'collaborate' : addMode,
                         });
                       }}
                     >
@@ -1058,7 +1243,8 @@ export function MatterDrawer({
                           <option value="coordinator">主控会话（Leader）</option>
                         </select>
                         <select
-                          value={addMode}
+                          disabled={addRole === 'coordinator'}
+                          value={addRole === 'coordinator' ? 'collaborate' : addMode}
                           onChange={(e) => setAddMode(e.target.value as MatterContextMode)}
                         >
                           <option value="organize">仅归类（零注入）</option>

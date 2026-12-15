@@ -60,8 +60,8 @@ export const docCatalog: readonly DocNavItem[] = [
       en: 'Recursive Matters, Memory & Delegation',
     },
     summary: {
-      zh: '可插拔无限级事项树、祖先继承记忆、同事项 @ 优先与多主会话非阻塞递归验收回调。',
-      en: 'Pluggable nested Matters, inherited memory, scoped @mentions, and recursive delegation.',
+      zh: '先筛选会话花名册，再按需深读并回写备注。主控可派发继承配置的子会话并接收验收回调。',
+      en: 'Filter the roster, review progress, share notes and dispatch children with inherited settings and callbacks.',
     },
     githubPath: { zh: 'docs/matters.md', en: 'docs/matters.en.md' },
   },
@@ -91,10 +91,10 @@ export const docCatalog: readonly DocNavItem[] = [
   {
     slug: 'api',
     group: 'customize',
-    title: { zh: 'CLI、MCP（24 工具）与 HTTP/SSE 参考', en: 'CLI, MCP (24 Tools) & HTTP/SSE API' },
+    title: { zh: 'CLI、MCP（25 工具）与 HTTP/SSE 参考', en: 'CLI, MCP (25 Tools) & HTTP/SSE API' },
     summary: {
-      zh: '完整的命令行参数、Agent Skill、24 个 stdio MCP 协作/事项工具与 REST/SSE 协议契约。',
-      en: 'Complete CLI reference, Agent Skill, 24 stdio MCP tools, and HTTP/SSE contracts.',
+      zh: '完整的命令行参数、Agent Skill、25 个 stdio MCP 协作/事项工具与 REST/SSE 协议契约。',
+      en: 'Complete CLI reference, Agent Skill, 25 stdio MCP tools, and HTTP/SSE contracts.',
     },
     githubPath: { zh: 'docs/api.md', en: 'docs/api.en.md' },
   },

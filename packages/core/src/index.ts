@@ -534,6 +534,17 @@ export {
   type SessionMentionMode,
 } from './mentions.ts';
 export {
+  compareMatterTimestamps,
+  computeMatterSessionIndexStatus,
+  defaultMatterContextMode,
+  matchesMatterMember,
+  matterSessionIndexStatuses,
+  matterSessionWorkStates,
+  type MatterSessionWorkState,
+  type MatterSessionIndexStatus,
+  type MatterContextFilter,
+  type MatterRosterSummary,
+  type UpdateMatterSessionIndexInput,
   delegationStatuses,
   formatMatterCallbackEnvelope,
   formatMatterEnvelope,

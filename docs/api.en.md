@@ -114,7 +114,9 @@ pier grant revoke "$SESSION_ID" "$GRANT_ID"
 # Recursive Matters, inherited memory & multi-coordinator delegation (see docs/matters.en.md; disable via PIER_DISABLE_MATTERS=1)
 pier matter list [--parent root]
 pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "Goals"] [--max-auto-rounds 3] [--no-auto-wake]
-pier matter show "$MATTER_ID"
+pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
+pier matter note "$SESSION_ID" [--summary <text> | --clear-summary] [--tags <a,b> | --clear-tags] [--state active|done|archived]
+pier matter dispatch "$MATTER_ID" --goal <text> [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
 pier matter assign "$MATTER_ID" "$SESSION_ID" [--role member|coordinator] [--mode organize|collaborate]
 pier matter unassign "$SESSION_ID"
 pier matter memory "$MATTER_ID" [--set <key> --title <title> --content <text> | --delete <key>]
@@ -128,6 +130,19 @@ pier skill install [--target agents|claude|codex|all]
 ```
 
 ---
+
+### Matter coordination
+
+1. Start with `matter_context` or `pier matter show`. Narrow a large roster with `onlyActive`, `query` and `includeDescendants`. Skip unrelated `fresh`, `done` and `archived` rows. Read only relevant `stale`, `unindexed` or matching sessions via `session_read` or `pier read`. After review or a milestone, share a short summary, tags and work state with other coordinators via `matter_session_note` or `pier matter note`.
+2. **Every independent deliverable must use a formal Pier child via `matter_dispatch` or `pier matter dispatch`.** This includes development, investigation, multi-file edits, long tests and work needing visibility, intervention or acceptance. Never substitute a private runtime subagent (`invoke_subagent`, `Agent`, `spawn_agent`). Users and peers cannot see or take over those runs in the Matter. Reserve them for one-off, read-only lookups within one turn with no deliverable.
+3. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Switch only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Use `session_send` or `pier send --as-agent` for coordinator updates so callbacks stay active.
+4. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
+
+`GET /api/matters/:matterId` accepts `query` (title, summary, tags, digest, cwd, session ID, Matter title), `onlyActive` and `includeDescendants` (1 or true). `rosterSummary` counts the scope before filtering except for `returned`. Running and approval come first, followed by active stale, unindexed and fresh work, then done and archived. Dirty means stale or active without a summary.
+
+`PATCH /api/matters/sessions/:sessionId/index` accepts partial `summary` (500 characters, null or empty clears the watermark), `tags` (8 × 40, [] clears), `workState`, `indexedBy` and `indexedSessionUpdatedAt`. A nonempty summary snapshots the current catalog time unless supplied explicitly. Returns `{ binding, indexStatus, dirty }`. No model calls. The SDK exposes `getMatter(id, filters)` and `updateMatterSessionIndex(id, input)`.
+
+`POST /api/matters/dispatch` accepts `matterId`, `goal`, `text` and optional overrides. Without a supervisor the CLI needs `--agent` and uses the working directory. CLI text defaults to the goal, MCP access to read-write. Changing runtime or device isolates settings, changing provider resets model and effort, changing model resets effort. Admin callers can send `actor: "agent"` to `POST /api/sessions/:id/messages`.
 
 ## MCP Tools
 
@@ -163,6 +178,7 @@ Register `pier mcp` as a stdio MCP server in your agent host. Pass `--access rea
 | `matter_create`            | `read-write`          | Create a root or nested sub-Matter with optional delegation policies (`defaultMaxAutoRounds`, `autoWakeSupervisors`).                                                                                |
 | `matter_memory_upsert`     | `read-write`          | Upsert a keyed Markdown shared-memory entry inherited automatically by descendant Matters.                                                                                                           |
 | `matter_memory_delete`     | `read-write`          | Delete a stale keyed memory entry from a Matter.                                                                                                                                                     |
+| `matter_session_note`      | `read-write`          | Patch one roster entry by sessionId.                                                                                                                                                                 |
 | `matter_dispatch`          | `read-write`          | Non-blocking child session spawn inside a Matter (supports cross-device creation and `childRole: "coordinator"` for recursive supervision) with automatic coalesced completion callbacks.            |
 | `matter_delegate`          | `read-write`          | Attach an existing session to a supervisor or update an existing delegation (`status: "completed"`, resume `paused-by-human`, reassign `supervisorSessionId`; DAG cycle-guarded).                    |
 | `matter_escalate`          | `read-write`          | Escalate blockers with structured options to the workspace `Needs Attention` queue (`toHuman: true`) or immediate parent supervisor (`toHuman: false`).                                              |
@@ -190,11 +206,12 @@ Authenticated requests send `Authorization: Bearer <token>`. Browser sessions re
 | `POST /api/sessions`                           | Owner                 | Create a native session on the local device (supports `mentions`, `settings`, `pierMcp`).                                                                                                          |
 | `POST /api/workspace/sessions`                 | Owner                 | Create a native session on any online workspace device (supports `mentions`, `settings`, `pierMcp`).                                                                                               |
 | `GET /api/workspace/devices`                   | Owner                 | List workspace devices, online status, session counts, and `creationAgents`.                                                                                                                       |
-| `POST /api/agent-tools`                        | Owner                 | Invoke any of the 24 MCP tools over HTTP (`{ tool, args }`); nodes forward automatically to the hub.                                                                                               |
+| `POST /api/agent-tools`                        | Owner                 | Invoke any of the 25 MCP tools over HTTP (`{ tool, args }`); nodes forward automatically to the hub.                                                                                               |
 | `GET /api/matters/workspace`                   | Owner only            | Read Matters workspace snapshot (matters, bindings, delegations, memory counts; returns `404` when extension is disabled).                                                                         |
 | `GET/POST /api/matters`                        | Owner only            | List or create arbitrary-depth Matters (cycle-guarded `409 matter_cycle`).                                                                                                                         |
 | `GET/PATCH/DELETE /api/matters/:matterId`      | Owner only            | Read Matter context + inherited memory, update metadata/parent/policy, or delete Matter (promotes children and returns sessions to standalone).                                                    |
 | `GET /api/matters/sessions/:id/context`        | Owner only            | Inspect one session's Matter binding and supervising/supervised delegations.                                                                                                                       |
+| `PATCH /api/matters/sessions/:sessionId/index` | Owner only            | Update a roster note.                                                                                                                                                                              |
 | `POST /api/matters/:matterId/sessions`         | Owner only            | Assign session role (`member`/`coordinator`) & mode (`organize`/`collaborate`); `DELETE /api/matters/sessions/:id` returns session to standalone.                                                  |
 | `GET/PUT/DELETE /api/matters/:matterId/memory` | Owner only            | Read effective inherited memory, upsert (`PUT`), or remove (`DELETE /:key`) keyed shared memory entries.                                                                                           |
 | `GET/POST /api/matters/delegations`            | Owner only            | List or create recursive delegations (`409 delegation_cycle`); paired with `POST /api/matters/dispatch`, `PATCH/DELETE /api/matters/delegations/:id`, and `POST .../escalate`.                     |

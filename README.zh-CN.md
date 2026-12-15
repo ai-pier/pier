@@ -56,7 +56,7 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 | ------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **1. 开箱即用 · 完整多设备工作台**          | 个人或团队希望零前端开发，立刻在 PC 与手机端统一调度多机 Agent 会话                      | `npm i -g @ai-pier/cli` + `pier runtime add codex claude agy-app` + `pier connect`（远程机一条命令后台入网：`pier connect --hub ... --pair <短配对码>`）                                   |
 | **2. 开箱即用 · 嵌入现成组件 / 零代码 Hub** | 已有 React/Vue 产品或 Go/Python/Java/Serverless 平台，想快速嵌入实时会话面板             | 直接引入 `<PierSessionPicker />` + `<PierSessionEmbed />`（`@ai-pier/react` / `@ai-pier/vue`），可选部署 `Dockerfile.hub`（HMAC-SHA256 Webhook 鉴权/ACL/事件）                             |
-| **3. 自由组装 · 自建 UI 与编排引擎**        | 平台团队需要打造定制化指挥台、自动化编排器或无头工作流                                   | 完全丢弃内置 Web 界面，直接基于 HTTP/SSE、`@ai-pier/sdk`（+ `/lifecycle`）、24 个标准 stdio MCP 工具、`@ai-pier/core/timeline` 或底层 `<MessageFlow />` / `<MessageBlock />` 拼装          |
+| **3. 自由组装 · 自建 UI 与编排引擎**        | 平台团队需要打造定制化指挥台、自动化编排器或无头工作流                                   | 完全丢弃内置 Web 界面，直接基于 HTTP/SSE、`@ai-pier/sdk`（+ `/lifecycle`）、25 个标准 stdio MCP 工具、`@ai-pier/core/timeline` 或底层 `<MessageFlow />` / `<MessageBlock />` 拼装          |
 | **4. 自由组装 · 嵌入式 Hub 与三类开放插件** | 需要打通企业 SSO、私有 Agent 运行时、内部代理网关或自定义 CLI 工作流（无需 Fork 核心仓） | 进程内嵌入 `@ai-pier/hub`（`createPierHub`）+ `createPierNode`，按需挂载 [`RuntimeExtension`](./docs/runtime-extensions.md)、[`ProviderExtension` 或 `CliExtension`](./docs/extensions.md) |
 
 ---
@@ -123,7 +123,7 @@ flowchart LR
 
   subgraph Primitives["开放平台原语层"]
     HTTP["HTTP / SSE 协议"]
-    MCP["Stdio MCP 服务（24 个工具）"]
+    MCP["Stdio MCP 服务（25 个工具）"]
     SDK["@ai-pier/sdk + 生命周期"]
     CLI["pier 命令行"]
   end
@@ -148,7 +148,7 @@ flowchart LR
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **多设备联邦聚合与一键入网**                 | 将开发机、Mac 与算力节点通过证书指纹固定的 WSS 接入同一汇总中心——支持一键后台入网（`pier connect --hub ... --pair <短配对码>` / `status` / `disconnect --stop`）、免配对码登录直连入网（`pier join --hub`）、设备元数据上报与离线设备定期清理（`DELETE /api/devices/offline`），以及桌面/IDE 进程内采集节点（`createPierNode`）。                                                                                                                      |
 | **三形态底座：自托管、嵌入式 & Webhook Hub** | 既可直接运行 `@ai-pier/cli` 作为独立自托管中心，也可通过 `Dockerfile.hub` + 环境变量启动零代码 Webhook 托管 Hub（HMAC-SHA256 签名委托鉴权/ACL/事件推送 + Chrome PNA 预检），或在自有 Node 24 后端内嵌 `@ai-pier/hub`（`createPierHub`）接入 `HubAuthPolicy`、批量会话状态查询（`POST /api/sessions/status`）、单会话能力凭证（`pier grant`）与进程内 `onEvent` 回调。                                                                                  |
-| **跨会话 MCP 协作与 Agent Skill**            | 标准 stdio MCP 服务（`pier mcp --access read \| read-write`），提供 24 个工具（含 `workspace_devices`、`sessions_find`、`session_read`、事件驱动 `session_wait`、`session_send` 跨设备传图与 `mentions`、`session_fork`、`workspace_session_create`、8 个 `matter_*` 事项工具与通道管理）；并内置标准 [`ai-pier` Agent Skill](./skills/ai-pier/SKILL.md)（支持 `pier skill print` / `pier skill install`），让任意命令行 Agent 零摸索熟练使用 `pier`。 |
+| **跨会话 MCP 协作与 Agent Skill**            | 标准 stdio MCP 服务（`pier mcp --access read \| read-write`），提供 25 个工具（含 `workspace_devices`、`sessions_find`、`session_read`、事件驱动 `session_wait`、`session_send` 跨设备传图与 `mentions`、`session_fork`、`workspace_session_create`、9 个 `matter_*` 事项工具与通道管理）；并内置标准 [`ai-pier` Agent Skill](./skills/ai-pier/SKILL.md)（支持 `pier skill print` / `pier skill install`），让任意命令行 Agent 零摸索熟练使用 `pier`。 |
 | **可插拔多级事项、继承记忆与多主控托管**     | 基于 [`PierServerExtension`](./docs/matters.md) 插件接入（独立 `matters.sqlite`，可设 `PIER_DISABLE_MATTERS=1` 关闭）：事项树与独立会话平级并存、无限级嵌套、祖先记忆继承（可替换 `MatterMemoryStore`）、同事项 `@` 优先、多主会话非阻塞递归派发与合并回调、自动轮次熔断、人工接管暂停，且对独立会话与仅归类（`organize`）会话保持绝对零污染。                                                                                                         |
 | **原生 `@session` 会话提及**                 | 贯穿 Core、Daemon、HTTP、SDK、MCP、CLI（`--mention <id[:mode]>`）、`@ai-pier/react`（`onOpenMention`）与 Web 前端的公共原语。默认按设备与协作状态智能决策（同机/已开 MCP 纯引用零 token 冗余；跨设备未开 MCP 自动附精炼摘要），单会话访客严格拦截（`403`）。                                                                                                                                                                                           |
 | **模型通道与无损 Fork 切换**                 | 在原生 CLI 认证与任意自定义/扩展代理 API 网关（`openai-responses`、`anthropic-messages`、`openai-chat`）之间快速切换，绝不污染 `~/.codex/config.toml` 或 `~/.claude/settings.json`。支持保存前连通性探测、上游 `/models` 实时模型发现与已有会话二次确认 Fork 切换。                                                                                                                                                                                    |
@@ -158,6 +158,13 @@ flowchart LR
 | **幂等投递与断线恢复**                       | 调用方生成 UUID `requestId`、SQLite 按会话写锁与投递账本、基于 `ETag`/`revision` 的紧凑读取缓存、支持游标重放与自动重置的 SSE 订阅。                                                                                                                                                                                                                                                                                                                   |
 
 ---
+
+### 事项主控工作方式
+
+1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
+2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
+3. 用 `supervisorSessionId` 或 `--supervisor` 指定自身会话以接收回调，子会话默认继承主控的运行时、目录、设备及兼容配置。仅当用户指定或任务确需特长时切换，例如用 Codex/Claude 严谨评审、用支持生图或多模态交互的模型、指定远程 `deviceId`。先用 `workspace_devices` 或 `pier doctor` 探测能力。周知子会话用 `session_send` 或 `pier send --as-agent`，避免暂停回调。
+4. 主控默认 `collaborate`，普通成员归类默认 `organize`，零注入。显式模式优先。派发的子会话参与协作。
 
 ## 快速开始
 

@@ -154,6 +154,10 @@ export interface PierServerExtensionHost {
   notifyWorkspaceChange(): void;
   listSessions(): Promise<SessionList>;
   readSession(sessionId: string, recentTurns?: number): Promise<Detail>;
+  /** Read the source-owned configuration for a new child without exposing transcript content. */
+  readSessionConfiguration(
+    sessionId: string,
+  ): Promise<Pick<Detail, 'session' | 'provider' | 'replySelection'>>;
   /** Dispatch a system-originated callback message to a local or remote session without triggering human takeover. */
   sendSystemMessage(sessionId: string, text: string, requestId: string): Promise<Receipt>;
   /** Create a local or remote native session via Pier's standard creation pipeline. */

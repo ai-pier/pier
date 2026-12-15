@@ -1,5 +1,8 @@
 import { EventSource } from 'eventsource';
 export {
+  computeMatterSessionIndexStatus,
+  matterSessionWorkStates,
+  matterSessionIndexStatuses,
   delegationStatuses,
   extractMentionDigest,
   formatMatterCallbackEnvelope,
@@ -38,6 +41,9 @@ export type {
   MatterCallbackEventItem,
   MatterContextMode,
   MatterContextSnapshot,
+  MatterContextFilter,
+  MatterSessionIndexStatus,
+  UpdateMatterSessionIndexInput,
   MatterDelegation,
   MatterEnvelopeInfo,
   MatterEscalation,
@@ -46,6 +52,8 @@ export type {
   MatterPolicy,
   MatterSessionBinding,
   MatterSessionRole,
+  MatterSessionWorkState,
+  MatterRosterSummary,
   MatterStatus,
   MatterWorkspaceSnapshot,
   ParsedMatterEnvelope,
@@ -91,6 +99,9 @@ import type {
   LiveConversation,
   Matter,
   MatterContextSnapshot,
+  MatterContextFilter,
+  MatterSessionIndexStatus,
+  UpdateMatterSessionIndexInput,
   MatterDelegation,
   MatterMemoryEntry,
   MatterSessionBinding,
@@ -269,6 +280,7 @@ type AgentTool =
   | 'matters_list'
   | 'matter_create'
   | 'matter_context'
+  | 'matter_session_note'
   | 'matter_memory_upsert'
   | 'matter_memory_delete'
   | 'matter_dispatch'
@@ -1037,6 +1049,7 @@ export class PierClient {
       images?: readonly ReplyImage[];
       settings?: ReplySettings;
       mentions?: readonly SessionMention[];
+      actor?: 'agent';
     } = {},
   ) {
     return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/messages', {
@@ -1046,6 +1059,7 @@ export class PierClient {
       body: JSON.stringify({
         text,
         requestId,
+        ...(options.actor && { actor: options.actor }),
         ...(options.images?.length && { images: options.images }),
         ...(options.settings && { settings: options.settings }),
         ...(options.mentions?.length && { mentions: options.mentions }),
@@ -1085,12 +1099,35 @@ export class PierClient {
       body: JSON.stringify(input),
     });
   }
-  getMatter(matterId: string, options: { sessionId?: string; signal?: AbortSignal } = {}) {
-    const query = options.sessionId ? '?sessionId=' + encodeURIComponent(options.sessionId) : '';
+  getMatter(
+    matterId: string,
+    options: MatterContextFilter & { sessionId?: string; signal?: AbortSignal } = {},
+  ) {
+    const params = new URLSearchParams();
+    if (options.sessionId) params.set('sessionId', options.sessionId);
+    if (options.query) params.set('query', options.query);
+    if (options.onlyActive) params.set('onlyActive', '1');
+    if (options.includeDescendants) params.set('includeDescendants', '1');
     return this.request<MatterContextSnapshot>(
-      '/api/matters/' + encodeURIComponent(matterId) + query,
+      '/api/matters/' + encodeURIComponent(matterId) + (params.size ? '?' + params : ''),
       { signal: options.signal },
     );
+  }
+  updateMatterSessionIndex(
+    sessionId: string,
+    input: UpdateMatterSessionIndexInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.request<{
+      binding: MatterSessionBinding;
+      indexStatus: MatterSessionIndexStatus;
+      dirty: boolean;
+    }>('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/index', {
+      signal: options.signal,
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
   }
   updateMatter(matterId: string, input: UpdateMatterInput, options: { signal?: AbortSignal } = {}) {
     return this.request<Matter>('/api/matters/' + encodeURIComponent(matterId), {
@@ -1171,9 +1208,9 @@ export class PierClient {
   dispatchMatterSession(
     input: {
       matterId: string;
-      supervisorSessionId: string;
-      agent: Agent;
-      cwd: string;
+      supervisorSessionId?: string;
+      agent?: Agent;
+      cwd?: string;
       text: string;
       goal: string;
       acceptanceCriteria?: string;

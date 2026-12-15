@@ -11,6 +11,14 @@ import {
   matterSessionRoles,
   matterStatuses,
   pierMcpAccessModes,
+  compareMatterTimestamps,
+  computeMatterSessionIndexStatus,
+  defaultMatterContextMode,
+  matchesMatterMember,
+  matterSessionWorkStates,
+  type MatterRosterSummary,
+  type MatterContextFilter,
+  type UpdateMatterSessionIndexInput,
   type Agent,
   type CreateDelegationInput,
   type CreateMatterInput,
@@ -19,7 +27,6 @@ import {
   type MatterMemberSummary,
   type PierMcpAccess,
   type ReplySettings,
-  type Session,
   type UpdateDelegationInput,
   type UpdateMatterInput,
   type UpsertMatterMemoryInput,
@@ -37,6 +44,103 @@ export { RecursiveDelegationEngine } from './engine.ts';
 
 const uuidParam = { type: 'string', minLength: 1, maxLength: 128 };
 const sessionIdParam = { type: 'string', minLength: 1, maxLength: 200 };
+
+type RosterQuery = {
+  sessionId?: string;
+  query?: string;
+  onlyActive?: string;
+  includeDescendants?: string;
+};
+const flag = { type: 'string', enum: ['0', '1', 'true', 'false'] };
+const rosterQuerySchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    sessionId: sessionIdParam,
+    query: { type: 'string', maxLength: 512 },
+    onlyActive: flag,
+    includeDescendants: flag,
+  },
+};
+function rosterFilters(input: RosterQuery): MatterContextFilter {
+  const query = input.query?.trim();
+  return {
+    ...(query && { query }),
+    ...(['1', 'true'].includes(input.onlyActive ?? '') && { onlyActive: true }),
+    ...(['1', 'true'].includes(input.includeDescendants ?? '') && { includeDescendants: true }),
+  };
+}
+
+function running(member: MatterMemberSummary) {
+  return member.activity?.state === 'running' || member.activity?.state === 'waiting-approval';
+}
+function priority(member: MatterMemberSummary) {
+  if (running(member)) return 0;
+  if (member.workState === 'archived') return 6;
+  if (member.workState === 'done') return member.indexStatus === 'stale' ? 4 : 5;
+  return { stale: 1, unindexed: 2, fresh: 3 }[member.indexStatus];
+}
+
+function selectRoster(roster: MatterMemberSummary[], filters: MatterContextFilter) {
+  const rosterSummary: MatterRosterSummary = {
+    total: roster.length,
+    returned: 0,
+    active: 0,
+    dirty: 0,
+    fresh: 0,
+    stale: 0,
+    unindexed: 0,
+    done: 0,
+    archived: 0,
+    running: 0,
+  };
+  for (const member of roster) {
+    rosterSummary[member.workState]++;
+    rosterSummary[member.indexStatus]++;
+    if (member.dirty) rosterSummary.dirty++;
+    if (running(member)) rosterSummary.running++;
+  }
+  const members = roster
+    .sort(
+      (a, b) =>
+        priority(a) - priority(b) ||
+        Number(b.role === 'coordinator') - Number(a.role === 'coordinator') ||
+        compareMatterTimestamps(b.updatedAt ?? '', a.updatedAt ?? '') ||
+        a.sessionId.localeCompare(b.sessionId),
+    )
+    .filter((m) => matchesMatterMember(m, filters));
+  rosterSummary.returned = members.length;
+  return { members, rosterSummary, ...(Object.keys(filters).length && { filters }) };
+}
+
+type SupervisorConfiguration = Awaited<
+  ReturnType<PierServerExtensionHost['readSessionConfiguration']>
+>;
+// Provider profiles belong to one device and runtime. Effort belongs to a model.
+export function dispatchTarget(
+  input: { agent?: Agent; cwd?: string; deviceId?: string; settings?: ReplySettings },
+  lead?: SupervisorConfiguration,
+) {
+  const agent = input.agent ?? lead?.session.agent;
+  const cwd = input.cwd ?? lead?.session.cwd;
+  const deviceId = input.deviceId ?? lead?.session.device?.id;
+  if (!agent) throw new PierError('invalid_request', '无法从主控继承运行时，请指定 agent。', 400);
+  if (!cwd) throw new PierError('invalid_request', '无法从主控继承目录，请指定 cwd。', 400);
+  const settings: ReplySettings = {};
+  if (lead && agent === lead.session.agent && deviceId === lead.session.device?.id) {
+    const current = lead.replySelection;
+    const provider = lead.provider ?? lead.session.provider ?? current?.provider;
+    if (provider) settings.provider = provider;
+    if (current?.permissionMode) settings.permissionMode = current.permissionMode;
+    if (!input.settings?.provider || input.settings.provider === (provider ?? 'native')) {
+      if (current?.model) settings.model = current.model;
+      if (current?.effort && (!input.settings?.model || input.settings.model === current.model))
+        settings.effort = current.effort;
+    }
+  }
+  Object.assign(settings, input.settings);
+  return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
+}
 
 export interface MattersExtensionOptions {
   memoryStore?: MatterMemoryStore;
@@ -65,11 +169,16 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
       unsubscribes.push(host.onEvent((event) => activeEngine.handleEvent(event)));
       unsubscribes.push(host.onHumanSend((sessionId) => activeEngine.handleHumanSend(sessionId)));
 
-      // 2. Strictly opt-in prompt contributor: ONLY fires when caller explicitly passes matterContext
-      //    with contextMode === 'collaborate'. Standalone & organize-only sessions get ZERO injection.
+      // Validate before native creation. Only collaborating sessions receive a role pointer.
       host.registerCreatePromptContributor(({ text, pierMcp, matterContext }) => {
-        if (matterContext.contextMode !== 'collaborate') return text;
         const matter = activeStore.requireMatter(matterContext.matterId);
+        if (matterContext.goal !== undefined && !matterContext.goal.trim())
+          throw new PierError('invalid_request', '任务目标不能为空。', 400);
+        if (
+          (matterContext.contextMode ?? defaultMatterContextMode(matterContext.role)) !==
+          'collaborate'
+        )
+          return text;
         const ancestors = activeStore.ancestorChain(matter.id);
         const memory = activeStore.effectiveMemory(matter.id);
         const memoryKeys = [
@@ -133,15 +242,29 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
 
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(
-        host.onSessionCreated(({ sessionId, requestId, matterContext }) => {
+        host.onSessionCreated(async ({ sessionId, requestId, matterContext }) => {
           if (!matterContext) return;
           const role = matterContext.role ?? 'member';
-          const contextMode = matterContext.contextMode ?? 'organize';
+          const contextMode = matterContext.contextMode ?? defaultMatterContextMode(role);
+          const goal = matterContext.goal?.trim();
+          const now = new Date().toISOString();
+          const createdSession = goal
+            ? (await host.listSessions()).sessions.find((s) => s.id === sessionId)
+            : undefined;
+          // A journal replay must not overwrite reviewed notes or reopen closed work.
+          if (activeStore.getBinding(sessionId)) return;
           activeStore.assignSession(matterContext.matterId, {
             sessionId,
             role,
             contextMode,
           });
+          if (goal)
+            activeStore.updateSessionIndex(sessionId, {
+              summary: goal.slice(0, matterLimits.sessionSummaryChars),
+              workState: 'active',
+              indexedBy: 'dispatch',
+              indexedSessionUpdatedAt: createdSession?.updatedAt ?? now,
+            });
           if (contextMode === 'collaborate') {
             activeStore.markSessionIntroduced(
               sessionId,
@@ -149,7 +272,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               requestId,
             );
           }
-          if (matterContext.supervisorSessionId && matterContext.goal) {
+          if (matterContext.supervisorSessionId && goal) {
             const existing = activeStore
               .listDelegations({
                 supervisorSessionId: matterContext.supervisorSessionId,
@@ -162,7 +285,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
                 matterId: matterContext.matterId,
                 supervisorSessionId: matterContext.supervisorSessionId,
                 childSessionId: sessionId,
-                goal: matterContext.goal,
+                goal,
                 acceptanceCriteria: matterContext.acceptanceCriteria,
                 maxAutoRounds: matterContext.maxAutoRounds,
               });
@@ -176,7 +299,10 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
       async function buildMatterContext(
         matterId: string,
         focusSessionId?: string,
+        filters: MatterContextFilter = {},
       ): Promise<MatterContextSnapshot> {
+        const catalog = await host.listSessions();
+        const sessionsById = new Map(catalog.sessions.map((s) => [s.id, s]));
         const matter = activeStore.requireMatter(matterId);
         const ancestors = activeStore.ancestorChain(matterId).map((a) => ({
           id: a.id,
@@ -188,14 +314,10 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
         const allBindings = activeStore.listBindings();
         const allDelegations = activeStore.listDelegations();
 
-        let sessionsById = new Map<string, Session>();
-        try {
-          const catalog = await host.listSessions();
-          sessionsById = new Map(catalog.sessions.map((s) => [s.id, s]));
-        } catch {
-          // Graceful fallback if catalog read fails transiently.
-        }
-
+        const scope = filters.includeDescendants
+          ? activeStore.subtreeIds(matterId)
+          : new Set([matterId]);
+        const titles = new Map(allMatters.map((m) => [m.id, m.title]));
         const directChildren = allMatters
           .filter((m) => m.parentId === matterId)
           .map((child) => {
@@ -223,10 +345,19 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           });
 
         const members: MatterMemberSummary[] = allBindings
-          .filter((b) => b.matterId === matterId)
+          .filter((b) => scope.has(b.matterId))
           .map((b) => {
             const live = sessionsById.get(b.sessionId);
             return {
+              matterId: b.matterId,
+              matterTitle: titles.get(b.matterId),
+              summary: b.summary,
+              tags: b.tags,
+              lastDigest: b.lastDigest,
+              workState: b.workState,
+              indexedAt: b.indexedAt,
+              indexedSessionUpdatedAt: b.indexedSessionUpdatedAt,
+              ...computeMatterSessionIndexStatus({ ...b, sessionUpdatedAt: live?.updatedAt }),
               sessionId: b.sessionId,
               title: live?.title || b.sessionId,
               ...(live?.agent && { agent: live.agent }),
@@ -251,7 +382,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           ancestors,
           children: directChildren,
           memory: activeStore.effectiveMemory(matterId),
-          members,
+          ...selectRoster(members, filters),
           delegations,
           ...(focusSessionId &&
             focusBinding && {
@@ -334,7 +465,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           },
         );
 
-        api.get<{ Params: { matterId: string }; Querystring: { sessionId?: string } }>(
+        api.get<{ Params: { matterId: string }; Querystring: RosterQuery }>(
           '/matters/:matterId',
           {
             schema: {
@@ -343,14 +474,11 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
                 required: ['matterId'],
                 properties: { matterId: uuidParam },
               },
-              querystring: {
-                type: 'object',
-                additionalProperties: false,
-                properties: { sessionId: sessionIdParam },
-              },
+              querystring: rosterQuerySchema,
             },
           },
-          async (req) => buildMatterContext(req.params.matterId, req.query.sessionId),
+          async (req) =>
+            buildMatterContext(req.params.matterId, req.query.sessionId, rosterFilters(req.query)),
         );
 
         api.patch<{ Params: { matterId: string }; Body: UpdateMatterInput }>(
@@ -412,10 +540,71 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           },
         );
 
-        api.get<{ Params: { sessionId: string } }>(
+        api.patch<{ Params: { sessionId: string }; Body: UpdateMatterSessionIndexInput }>(
+          '/matters/sessions/:sessionId/index',
+          {
+            schema: {
+              params: {
+                type: 'object',
+                required: ['sessionId'],
+                properties: { sessionId: sessionIdParam },
+              },
+              body: {
+                type: 'object',
+                additionalProperties: false,
+                minProperties: 1,
+                properties: {
+                  summary: {
+                    anyOf: [
+                      { type: 'string', maxLength: matterLimits.sessionSummaryChars },
+                      { type: 'null' },
+                    ],
+                  },
+                  tags: {
+                    type: 'array',
+                    maxItems: matterLimits.maxSessionTags,
+                    items: {
+                      type: 'string',
+                      minLength: 1,
+                      maxLength: matterLimits.sessionTagChars,
+                    },
+                  },
+                  workState: { type: 'string', enum: [...matterSessionWorkStates] },
+                  indexedSessionUpdatedAt: { type: 'string', minLength: 1, maxLength: 100 },
+                  indexedBy: sessionIdParam,
+                },
+              },
+            },
+          },
+          async (req) => {
+            const { sessionId } = req.params;
+            const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
+            const input = { ...req.body };
+            if (!activeStore.getBinding(sessionId))
+              throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+            if (input.summary?.trim() && input.indexedSessionUpdatedAt === undefined) {
+              if (!live?.updatedAt)
+                throw new PierError(
+                  'session_unavailable',
+                  '当前目录中缺少会话更新时间，无法确认索引水位。',
+                  409,
+                );
+              input.indexedSessionUpdatedAt = live.updatedAt;
+            }
+            const binding = activeStore.updateSessionIndex(sessionId, input);
+            host.notifyWorkspaceChange();
+            return {
+              binding,
+              ...computeMatterSessionIndexStatus({ ...binding, sessionUpdatedAt: live?.updatedAt }),
+            };
+          },
+        );
+
+        api.get<{ Params: { sessionId: string }; Querystring: RosterQuery }>(
           '/matters/sessions/:sessionId/context',
           {
             schema: {
+              querystring: rosterQuerySchema,
               params: {
                 type: 'object',
                 required: ['sessionId'],
@@ -426,7 +615,11 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           async (req) => {
             const binding = activeStore.getBinding(req.params.sessionId);
             if (!binding) return { bound: false, sessionId: req.params.sessionId };
-            const context = await buildMatterContext(binding.matterId, req.params.sessionId);
+            const context = await buildMatterContext(
+              binding.matterId,
+              req.params.sessionId,
+              rosterFilters(req.query),
+            );
             return { bound: true, ...context };
           },
         );
@@ -596,9 +789,9 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
         api.post<{
           Body: {
             matterId: string;
-            supervisorSessionId: string;
-            agent: Agent;
-            cwd: string;
+            supervisorSessionId?: string;
+            agent?: Agent;
+            cwd?: string;
             text: string;
             goal: string;
             acceptanceCriteria?: string;
@@ -616,7 +809,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               body: {
                 type: 'object',
                 additionalProperties: false,
-                required: ['matterId', 'supervisorSessionId', 'agent', 'cwd', 'text', 'goal'],
+                required: ['matterId', 'text', 'goal'],
                 properties: {
                   matterId: uuidParam,
                   supervisorSessionId: sessionIdParam,
@@ -631,10 +824,10 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
                     type: 'object',
                     additionalProperties: false,
                     properties: {
-                      model: { type: 'string', maxLength: 120 },
-                      effort: { type: 'string', maxLength: 32 },
-                      permissionMode: { type: 'string', maxLength: 64 },
-                      provider: { type: 'string', maxLength: 64 },
+                      model: { type: 'string', minLength: 1, maxLength: 128 },
+                      effort: { type: 'string', minLength: 1, maxLength: 32 },
+                      permissionMode: { type: 'string', minLength: 1, maxLength: 64 },
+                      provider: { type: 'string', minLength: 1, maxLength: 64 },
                     },
                   },
                   pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
@@ -652,27 +845,32 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             const {
               matterId,
               supervisorSessionId,
-              agent,
-              cwd,
               text,
               goal,
               acceptanceCriteria,
               childRole = 'member',
-              deviceId,
-              settings,
               pierMcp = 'read-write',
               maxAutoRounds,
               requestId = randomUUID(),
             } = req.body;
             activeStore.requireMatter(matterId);
+            if (!goal.trim() || !text.trim())
+              throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
+            let lead: SupervisorConfiguration | undefined;
+            if (supervisorSessionId) {
+              try {
+                lead = await host.readSessionConfiguration(supervisorSessionId);
+              } catch (error) {
+                if (!req.body.agent && error instanceof PierError && error.status === 404)
+                  throw new PierError('invalid_request', '主控会话不存在，无法继承 agent。', 400);
+                throw error;
+              }
+            }
             const receipt = await host.createSession({
-              deviceId,
-              agent,
-              cwd,
+              ...dispatchTarget(req.body, lead),
               text,
               requestId,
               pierMcp,
-              settings,
               matterContext: {
                 matterId,
                 role: childRole,
@@ -685,7 +883,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             });
             const childSessionId = receipt.sessionId;
             let delegation: MatterDelegation | undefined;
-            if (childSessionId) {
+            if (childSessionId && supervisorSessionId) {
               delegation = activeStore
                 .listDelegations({ supervisorSessionId, childSessionId })
                 .find((d) => d.matterId === matterId);

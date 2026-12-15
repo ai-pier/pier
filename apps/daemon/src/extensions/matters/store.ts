@@ -8,6 +8,9 @@ import {
   matterContextModes,
   matterLimits,
   matterMemoryKeyPattern,
+  defaultMatterContextMode,
+  matterSessionWorkStates,
+  type UpdateMatterSessionIndexInput,
   matterSessionRoles,
   matterStatuses,
   type AssignMatterSessionInput,
@@ -67,6 +70,13 @@ interface BindingRow {
   matter_id: string;
   role: string;
   context_mode: string;
+  summary: string | null;
+  tags_json: string | null;
+  work_state: MatterSessionBinding['workState'];
+  last_digest: string | null;
+  indexed_session_updated_at: string | null;
+  indexed_at: string | null;
+  indexed_by: string | null;
   introduced_signature: string | null;
   introduced_request_id: string | null;
   joined_at: string;
@@ -160,6 +170,15 @@ function mapBinding(row: BindingRow): MatterSessionBinding {
       ? row.context_mode
       : 'organize') as MatterContextMode,
     ...(row.introduced_signature && { introducedSignature: row.introduced_signature }),
+    workState: row.work_state,
+    ...(row.summary && { summary: row.summary }),
+    ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
+    ...(row.last_digest && { lastDigest: row.last_digest }),
+    ...(row.indexed_session_updated_at && {
+      indexedSessionUpdatedAt: row.indexed_session_updated_at,
+    }),
+    ...(row.indexed_at && { indexedAt: row.indexed_at }),
+    ...(row.indexed_by && { indexedBy: row.indexed_by }),
     joinedAt: row.joined_at,
     updatedAt: row.updated_at,
   };
@@ -348,11 +367,21 @@ export class MattersStore {
         this.db.prepare("PRAGMA table_info('matter_sessions')").all() as Array<{ name: string }>
       ).map((c) => c.name),
     );
-    if (!bindingCols.has('introduced_signature')) {
-      this.db.exec('ALTER TABLE matter_sessions ADD COLUMN introduced_signature TEXT');
-    }
-    if (!bindingCols.has('introduced_request_id')) {
-      this.db.exec('ALTER TABLE matter_sessions ADD COLUMN introduced_request_id TEXT');
+    const columns = {
+      introduced_signature: 'TEXT',
+      introduced_request_id: 'TEXT',
+      summary: 'TEXT',
+      tags_json: 'TEXT',
+      work_state:
+        "TEXT NOT NULL DEFAULT 'active' CHECK(work_state IN ('active','done','archived'))",
+      last_digest: 'TEXT',
+      indexed_session_updated_at: 'TEXT',
+      indexed_at: 'TEXT',
+      indexed_by: 'TEXT',
+    };
+    for (const [name, type] of Object.entries(columns)) {
+      if (!bindingCols.has(name))
+        this.db.exec(`ALTER TABLE matter_sessions ADD COLUMN ${name} ${type}`);
     }
     this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
   }
@@ -578,8 +607,7 @@ export class MattersStore {
     const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
     const existing = this.getBinding(sessionId);
     const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
-    const contextMode =
-      input.contextMode ?? (existing?.matterId === matterId ? existing.contextMode : 'organize');
+    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
     if (!matterSessionRoles.includes(role)) {
       throw new PierError('invalid_request', '会话角色无效。', 400);
     }
@@ -622,6 +650,72 @@ export class MattersStore {
     this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
     this.touch();
     return this.getBinding(sessionId)!;
+  }
+
+  updateSessionIndex(
+    sessionId: string,
+    input: UpdateMatterSessionIndexInput,
+  ): MatterSessionBinding {
+    const binding = this.getBinding(sessionId);
+    if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+    const workState = input.workState === undefined ? binding.workState : input.workState;
+    if (!matterSessionWorkStates.includes(workState))
+      throw new PierError('invalid_request', '会话工作状态无效。', 400);
+    const summary =
+      input.summary === undefined
+        ? binding.summary
+        : cleanOptional(input.summary ?? undefined, '会话摘要', matterLimits.sessionSummaryChars);
+    const indexedBy =
+      input.indexedBy === undefined
+        ? binding.indexedBy
+        : cleanRequired(input.indexedBy, '索引更新者', 200);
+    const watermark =
+      input.indexedSessionUpdatedAt === undefined
+        ? binding.indexedSessionUpdatedAt
+        : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
+    let tags = binding.tags;
+    if (input.tags !== undefined) {
+      if (!Array.isArray(input.tags) || input.tags.length > matterLimits.maxSessionTags)
+        throw new PierError('invalid_request', '会话标签数量超限。', 400);
+      const seen = new Set<string>();
+      tags = [];
+      for (const raw of input.tags) {
+        if (typeof raw !== 'string')
+          throw new PierError('invalid_request', '会话标签格式无效。', 400);
+        const tag = cleanRequired(
+          raw.replace(/\s+/g, ' '),
+          '会话标签',
+          matterLimits.sessionTagChars,
+        );
+        const key = tag.toLowerCase();
+        if (!seen.has(key)) tags.push(tag);
+        seen.add(key);
+      }
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE matter_sessions SET summary=?,tags_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
+      )
+      .run(
+        summary || null,
+        tags ? JSON.stringify(tags) : null,
+        workState,
+        (summary && watermark) || null,
+        now,
+        indexedBy ?? null,
+        now,
+        sessionId,
+      );
+    this.touch();
+    return this.getBinding(sessionId)!;
+  }
+
+  recordSessionDigest(sessionId: string, digest: string) {
+    const result = this.db
+      .prepare('UPDATE matter_sessions SET last_digest=?,updated_at=? WHERE session_id=?')
+      .run(digest.slice(0, matterLimits.sessionDigestChars), new Date().toISOString(), sessionId);
+    if (result.changes) this.touch();
   }
 
   getIntroductionState(sessionId: string): { signature?: string; requestId?: string } {
@@ -899,28 +993,45 @@ export class MattersStore {
     const completedAt = isTerminal ? (current.completedAt ?? now) : null;
     const pendingCallback =
       isTerminal || status === 'paused-by-human' ? 0 : current.pendingCallback ? 1 : 0;
-    this.db
-      .prepare(
-        `UPDATE matter_delegations
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `UPDATE matter_delegations
          SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, escalation_json = ?,
              pending_callback = ?, updated_at = ?, completed_at = ?
          WHERE id = ?`,
-      )
-      .run(
-        supervisor,
-        goal,
-        acceptanceCriteria,
-        status,
-        autoRounds,
-        maxAutoRounds,
-        lastSummary,
-        escalation ? JSON.stringify(escalation) : null,
-        pendingCallback,
-        now,
-        completedAt,
-        id,
-      );
+        )
+        .run(
+          supervisor,
+          goal,
+          acceptanceCriteria,
+          status,
+          autoRounds,
+          maxAutoRounds,
+          lastSummary,
+          escalation ? JSON.stringify(escalation) : null,
+          pendingCallback,
+          now,
+          completedAt,
+          id,
+        );
+      if (status === 'completed' && current.status !== 'completed') {
+        const childSessionId = current.childSessionId;
+        if (input.lastSummary && lastSummary) this.recordSessionDigest(childSessionId, lastSummary);
+        if (
+          this.getBinding(childSessionId)?.role === 'member' &&
+          !this.listDelegations({ childSessionId, onlyOpen: true }).length
+        ) {
+          this.updateSessionIndex(childSessionId, { workState: 'done' });
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
     this.touch();
     return this.requireDelegation(id);
   }

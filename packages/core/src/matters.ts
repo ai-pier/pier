@@ -6,6 +6,11 @@ export type MatterStatus = (typeof matterStatuses)[number];
 export const matterSessionRoles = ['member', 'coordinator'] as const;
 export type MatterSessionRole = (typeof matterSessionRoles)[number];
 
+export const matterSessionWorkStates = ['active', 'done', 'archived'] as const;
+export type MatterSessionWorkState = (typeof matterSessionWorkStates)[number];
+export const matterSessionIndexStatuses = ['fresh', 'stale', 'unindexed'] as const;
+export type MatterSessionIndexStatus = (typeof matterSessionIndexStatuses)[number];
+
 export const matterContextModes = ['organize', 'collaborate'] as const;
 export type MatterContextMode = (typeof matterContextModes)[number];
 
@@ -23,6 +28,10 @@ export type DelegationStatus = (typeof delegationStatuses)[number];
 export const matterMemoryKeyPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export const matterLimits = {
+  sessionSummaryChars: 500,
+  maxSessionTags: 8,
+  sessionTagChars: 40,
+  sessionDigestChars: 400,
   titleChars: 120,
   summaryChars: 2000,
   memoryTitleChars: 120,
@@ -53,7 +62,99 @@ export interface Matter {
   updatedAt: string;
 }
 
-export interface MatterSessionBinding {
+export function defaultMatterContextMode(role: MatterSessionRole = 'member'): MatterContextMode {
+  return role === 'coordinator' ? 'collaborate' : 'organize';
+}
+
+export interface UpdateMatterSessionIndexInput {
+  summary?: string | null;
+  tags?: string[];
+  workState?: MatterSessionWorkState;
+  indexedSessionUpdatedAt?: string;
+  indexedBy?: string;
+}
+
+export interface MatterRosterSummary {
+  total: number;
+  returned: number;
+  active: number;
+  dirty: number;
+  fresh: number;
+  stale: number;
+  unindexed: number;
+  done: number;
+  archived: number;
+  running: number;
+}
+
+export interface MatterContextFilter {
+  query?: string;
+  onlyActive?: boolean;
+  includeDescendants?: boolean;
+}
+
+export function computeMatterSessionIndexStatus({
+  summary,
+  workState,
+  indexedSessionUpdatedAt,
+  sessionUpdatedAt,
+}: {
+  summary?: string | null;
+  workState: MatterSessionWorkState;
+  indexedSessionUpdatedAt?: string;
+  sessionUpdatedAt?: string;
+}): { indexStatus: MatterSessionIndexStatus; dirty: boolean } {
+  let indexStatus: MatterSessionIndexStatus = 'unindexed';
+  if (summary?.trim()) {
+    indexStatus =
+      indexedSessionUpdatedAt &&
+      (!sessionUpdatedAt || compareMatterTimestamps(sessionUpdatedAt, indexedSessionUpdatedAt) <= 0)
+        ? 'fresh'
+        : 'stale';
+  }
+  return {
+    indexStatus,
+    dirty: indexStatus === 'stale' || (indexStatus === 'unindexed' && workState === 'active'),
+  };
+}
+
+export function compareMatterTimestamps(a: string, b: string) {
+  const iso = /^\d{4}-\d{2}-\d{2}(?:T|$)/;
+  if (iso.test(a) && iso.test(b)) {
+    const diff = Date.parse(a) - Date.parse(b);
+    if (!Number.isNaN(diff)) return diff;
+  }
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+export function matchesMatterMember(member: MatterMemberSummary, filter: MatterContextFilter) {
+  if (filter.onlyActive && member.workState !== 'active') return false;
+  const query = filter.query?.trim().toLowerCase();
+  return (
+    !query ||
+    [
+      member.title,
+      member.summary,
+      ...(member.tags ?? []),
+      member.lastDigest,
+      member.cwd,
+      member.sessionId,
+      member.matterTitle,
+    ].some((value) => value?.toLowerCase().includes(query))
+  );
+}
+
+interface MatterSessionIndex {
+  summary?: string;
+  tags?: string[];
+  workState: MatterSessionWorkState;
+  lastDigest?: string;
+  indexedSessionUpdatedAt?: string;
+  indexedAt?: string;
+}
+
+export interface MatterSessionBinding extends MatterSessionIndex {
+  indexedBy?: string;
   sessionId: string;
   matterId: string;
   role: MatterSessionRole;
@@ -124,7 +225,11 @@ export interface CreateMatterContext {
   maxAutoRounds?: number;
 }
 
-export interface MatterMemberSummary {
+export interface MatterMemberSummary extends MatterSessionIndex {
+  matterId?: string;
+  matterTitle?: string;
+  indexStatus: MatterSessionIndexStatus;
+  dirty: boolean;
   sessionId: string;
   title: string;
   agent?: Agent;
@@ -150,6 +255,8 @@ export interface MatterContextSnapshot {
     }
   >;
   memory: EffectiveMatterMemory;
+  rosterSummary: MatterRosterSummary;
+  filters?: MatterContextFilter;
   members: MatterMemberSummary[];
   delegations: MatterDelegation[];
   session?: {
@@ -305,9 +412,16 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
       );
     } else {
       lines.push(
-        '[hint] 你是本事项的主控会话（Coordinator，当前既有会话未挂载 Pier MCP）：专注理解用户场景诉求、统筹协调、推进目标与验收。若本机可执行 pier CLI，可用 `pier matter show/memory/delegate` 与 `pier send` 查看组内进展、沉淀共享记忆并周知冲突会话；否则请主动向用户同步分工建议、指出与既有进展的关联/冲突，或在需要自动派发与验收回调时建议在事项中新建带 MCP 的主控/子会话。',
+        '[hint] 你是本事项的主控会话（Coordinator，当前既有会话未挂载 Pier MCP）。先查重与派发，用 pier matter memory 记录决策，用 pier send --as-agent 周知受影响会话，避免误触发人工接管。派发时带 --supervisor 自身会话ID，完成后验收，遇到阻塞请向用户说明。',
       );
     }
+    lines.push(
+      info.hasMcp
+        ? '先查 matter_context 花名册（onlyActive/query/includeDescendants），再用 session_read 深读相关会话，读后或阶段收口用 matter_session_note 回写短摘要、标签与状态，供同组主控复用。'
+        : '先查 pier matter show 花名册（--only-active/--query/--descendants），再用 pier read 深读相关会话，读后或阶段收口用 pier matter note 回写短摘要、标签与状态，供同组主控复用。',
+      '跳过无关的 fresh/done/archived，只深读 stale/unindexed 或命中的会话。独立交付（开发、排障、多文件改动、长单测、需可见/介入/验收）必须用 matter_dispatch 或 pier matter dispatch 派发正式事项子会话。严禁用原生 subagent（invoke_subagent/Agent/spawn_agent）替代，用户和其他主控看不到也无法接管。仅允许单回合无独立交付物的一次性只读检索。',
+      '默认继承主控运行时、目录、设备与兼容配置。仅按用户指定或任务特长切换 agent/model/deviceId（如 Codex/Claude 评审、绘图/多模态模型、远程设备）。用 workspace_devices 或 pier doctor 探测能力，宿主提供 runtimes_list / devices_list 时也可按需查询。',
+    );
   } else if (info.hasMcp) {
     lines.push(
       '[hint] 你处于事项协作模式（执行成员）：需要项目背景或已定决策时调用 matter_context 按需读取继承记忆；若发现与组内约束冲突或遇到无法自主决定的阻塞问题，明确说明卡点与选项等待主控或用户决策。',
@@ -388,8 +502,11 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
     ...lines,
     CALLBACK_CLOSE,
     '',
-    '以上是你托管的下级会话最新进展。请用 session_read 核查详情并按验收标准决定：',
-    '1) 若有明确可自主修复的缺漏，直接 session_send 给对应子会话继续迭代；',
+    ...(items.some((item) => item.status === 'waiting-approval')
+      ? ['waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。']
+      : []),
+    '请用 session_read 或 pier read 核查待验收项，读后用 matter_session_note 或 pier matter note 更新索引。',
+    '1) 若有明确可自主修复的缺漏，用 session_send 或 pier send --as-agent 通知子会话继续迭代；',
     '2) 若已达标，用 matter_delegate(status="completed") 收口并按需用 matter_memory_upsert 沉淀关键结论，若还有后续无歧义步骤可继续派发；',
     '3) 若需要人工拍板、外部授权或已卡死，请调用 matter_escalate 将背景与建议选项升级给用户。',
   ].join('\n');

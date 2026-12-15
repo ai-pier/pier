@@ -59,7 +59,9 @@ pnpm pier grant revoke "$SESSION_ID" "$GRANT_ID"
 # 多级事项分组、共享记忆与多主控递归托管（详见 docs/matters.md；设 PIER_DISABLE_MATTERS=1 可完全关闭）
 pier matter list [--parent root]
 pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "事项目标"] [--max-auto-rounds 3] [--no-auto-wake]
-pier matter show "$MATTER_ID"
+pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
+pier matter note "$SESSION_ID" [--summary <text> | --clear-summary] [--tags <a,b> | --clear-tags] [--state active|done|archived]
+pier matter dispatch "$MATTER_ID" --goal <text> [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
 pier matter assign "$MATTER_ID" "$SESSION_ID" [--role member|coordinator] [--mode organize|collaborate]
 pier matter unassign "$SESSION_ID"
 pier matter memory "$MATTER_ID" [--set <key> --title <title> --content <text> | --delete <key>]
@@ -116,6 +118,19 @@ pnpm pier fork "$SESSION_ID" --provider local-gateway
 pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代理通道推进下一步"
 ```
 
+### 事项主控协作
+
+1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
+2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
+3. 用 `supervisorSessionId` 或 `--supervisor` 指定自身会话以接收回调，子会话默认继承主控的运行时、目录、设备及兼容配置。仅当用户指定或任务确需特长时切换，例如用 Codex/Claude 严谨评审、用支持生图或多模态交互的模型、指定远程 `deviceId`。先用 `workspace_devices` 或 `pier doctor` 探测能力。周知子会话用 `session_send` 或 `pier send --as-agent`，避免暂停回调。
+4. 主控默认 `collaborate`，普通成员归类默认 `organize`，零注入。显式模式优先。派发的子会话参与协作。
+
+`GET /api/matters/:matterId` 支持 `query`（标题、摘要、标签、回调预览、目录、会话 ID、事项名）、`onlyActive` 和 `includeDescendants`（1 或 true）。`rosterSummary` 除 `returned` 外均按过滤前范围统计。执行中与待审批优先，其后按活跃 stale、unindexed、fresh、已完成、已归档排序。dirty 包括 stale 和未索引的活跃会话。
+
+`PATCH /api/matters/sessions/:sessionId/index` 可部分更新 `summary`（500 字，null 或空串清除水位）、`tags`（8 个，每个 40 字，[] 清空）、`workState`、`indexedBy` 和 `indexedSessionUpdatedAt`。非空摘要默认快照目录更新时间，返回 `{ binding, indexStatus, dirty }`，无需调用模型。SDK 提供 `getMatter(id, filters)` 和 `updateMatterSessionIndex(id, input)`。
+
+`POST /api/matters/dispatch` 接收 `matterId`、`goal`、`text` 及可选覆盖参数。无主控时 CLI 必须传 `--agent`，目录默认当前目录。首条指令默认用目标，MCP 默认 read-write。更换运行时或设备时隔离配置，切换通道时重选模型和深度，切换模型时重选深度。管理员可向 `POST /api/sessions/:id/messages` 传 `actor: "agent"`。
+
 ## MCP 接入
 
 在运行 Pier 的机器上，把以下配置加入 Agent 宿主的 stdio MCP 服务。把文件路径换成源码仓库里的绝对路径。MCP 进程使用同一用户的私有状态目录。自定义端口或状态目录时，向 MCP 进程传入与服务一致的 `PIER_PORT` 和 `PIER_STATE_DIR`。
@@ -152,6 +167,7 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 | `matter_create`            | `read-write`          | 创建根级或嵌套子事项分组（可选配置 `defaultMaxAutoRounds` 与 `autoWakeSupervisors`）。                                                      |
 | `matter_memory_upsert`     | `read-write`          | 按 `key` 写入或更新事项共享记忆，供同事项及全部下级子事项按需继承读取。                                                                     |
 | `matter_memory_delete`     | `read-write`          | 删除指定 `key` 的过时事项共享记忆。                                                                                                         |
+| `matter_session_note`      | `read-write`          | 按 sessionId 更新会话花名册备注。                                                                                                           |
 | `matter_dispatch`          | `read-write`          | 在指定事项下非阻塞派发子会话（可跨设备、可设 `childRole: "coordinator"` 实现主会话托管主会话），登记自动验收回调并立即返回。                |
 | `matter_delegate`          | `read-write`          | 将已有会话纳入主控托管，或更新已有托管单（如验收通过设 `status: "completed"`、恢复人工接管、转交 `supervisorSessionId`，强校验 DAG 无环）。 |
 | `matter_escalate`          | `read-write`          | 将卡点与建议选项升级至工作台「待介入」（`toHuman: true`）或上级主控会话（`toHuman: false`）。                                               |
@@ -181,11 +197,12 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 | `POST /api/devices/pair-code`                  | 中心端生成短配对码，供 `pier connect --pair <CODE>` 一键入网。                                                                                                                                     |
 | `POST /api/devices/pair-with-code`             | 节点端使用短配对码向汇总中心换取正式设备凭证。                                                                                                                                                     |
 | `DELETE /api/devices/offline`                  | 批量清理离线超过 `?maxAgeDays=` 天（支持 `0..365`）的过期设备记录。                                                                                                                                |
-| `POST /api/agent-tools`                        | 使用 `{ tool, args }` 调用 24 个会话与事项工具。已配对节点将请求转发到中心。                                                                                                                       |
+| `POST /api/agent-tools`                        | 使用 `{ tool, args }` 调用 25 个会话与事项工具。已配对节点将请求转发到中心。                                                                                                                       |
 | `GET /api/matters/workspace`                   | 读取事项扩展工作区快照（事项树、会话绑定、托管关系与记忆计数；禁用扩展时返回 `404`）。                                                                                                             |
 | `GET/POST /api/matters`                        | 列出或创建多级事项分组（防环校验 `409 matter_cycle`）。                                                                                                                                            |
 | `GET/PATCH/DELETE /api/matters/:matterId`      | 读取事项上下文与祖先继承记忆、修改配置/父级，或删除事项（子节点自动上移、成员恢复独立）。                                                                                                          |
 | `GET /api/matters/sessions/:sessionId/context` | 读取单个会话的事项归属与上下级托管视角。                                                                                                                                                           |
+| `PATCH /api/matters/sessions/:sessionId/index` | 更新会话索引。                                                                                                                                                                                     |
 | `POST /api/matters/:matterId/sessions`         | 将已有会话归入事项或切换角色（`member`/`coordinator`）与协作模式（`organize`/`collaborate`）；`DELETE /api/matters/sessions/:sessionId` 恢复为独立会话。                                           |
 | `GET/PUT/DELETE /api/matters/:matterId/memory` | 读取有效继承记忆、按 `key` 写入/更新（`PUT`）或删除（`DELETE /:key`）共享记忆。                                                                                                                    |
 | `GET/POST /api/matters/delegations`            | 查询或建立递归托管关系（强校验 `409 delegation_cycle`）；另有 `POST /api/matters/dispatch`、`PATCH/DELETE /api/matters/delegations/:id` 与 `POST .../escalate`。                                   |

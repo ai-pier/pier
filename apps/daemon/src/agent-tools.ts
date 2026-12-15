@@ -8,6 +8,7 @@ import {
   matterLimits,
   matterMemoryKeyPattern,
   matterSessionRoles,
+  matterSessionWorkStates,
   pierMcpAccessModes,
   PierError,
   providerIdPattern,
@@ -239,7 +240,21 @@ export const agentToolInputs = {
       })
       .optional(),
   }),
+  matter_session_note: z.strictObject({
+    sessionId,
+    summary: z.string().max(matterLimits.sessionSummaryChars).nullable().optional(),
+    tags: z
+      .array(z.string().min(1).max(matterLimits.sessionTagChars))
+      .max(matterLimits.maxSessionTags)
+      .optional(),
+    workState: z.enum(matterSessionWorkStates).optional(),
+    indexedSessionUpdatedAt: z.string().min(1).max(100).optional(),
+    indexedBy: z.string().min(1).max(200).optional(),
+  }),
   matter_context: z.strictObject({
+    query: z.string().max(512).optional(),
+    onlyActive: z.boolean().optional(),
+    includeDescendants: z.boolean().optional(),
     matterId: z
       .string()
       .min(1)
@@ -274,8 +289,8 @@ export const agentToolInputs = {
       .min(1)
       .max(200)
       .describe('当前主控会话的完整 ID（完成后回调通知它）。'),
-    agent: z.string().regex(agentIdPattern).describe('目标运行时 ID（如 codex、claude、agy）。'),
-    cwd: z.string().min(1).max(4096).describe('子会话工作目录绝对路径。'),
+    agent: z.string().regex(agentIdPattern).optional().describe('默认继承主控运行时。'),
+    cwd: z.string().min(1).max(4096).optional().describe('默认继承主控工作目录。'),
     text: z.string().min(1).max(64_000).describe('发给子会话的首条任务指令。'),
     goal: z.string().min(1).max(matterLimits.goalChars).describe('任务目标一句话摘要。'),
     acceptanceCriteria: z
@@ -289,12 +304,7 @@ export const agentToolInputs = {
       .describe(
         '子会话角色：普通执行者用 member，下级分线主控用 coordinator（支持无限递归托管）。',
       ),
-    deviceId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('可选目标设备 ID；省略则在本机中心创建。'),
+    deviceId: z.string().min(1).max(128).optional().describe('默认继承主控设备。'),
     settings: settingsSchema.optional(),
     pierMcp: z.enum(pierMcpAccessModes).default('read-write'),
     maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
@@ -388,6 +398,10 @@ export const agentToolCall = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('operation_get'), args: agentToolInputs.operation_get }),
   z.strictObject({ tool: z.literal('matters_list'), args: agentToolInputs.matters_list }),
   z.strictObject({ tool: z.literal('matter_create'), args: agentToolInputs.matter_create }),
+  z.strictObject({
+    tool: z.literal('matter_session_note'),
+    args: agentToolInputs.matter_session_note,
+  }),
   z.strictObject({ tool: z.literal('matter_context'), args: agentToolInputs.matter_context }),
   z.strictObject({
     tool: z.literal('matter_memory_upsert'),
@@ -698,22 +712,31 @@ export function createAgentToolExecutor(
         case 'matter_create':
           request = { method: 'POST', url: '/api/matters', payload: call.args };
           break;
-        case 'matter_context':
-          if (call.args.matterId) {
-            const q = call.args.sessionId
-              ? '?sessionId=' + encodeURIComponent(call.args.sessionId)
-              : '';
-            request = {
-              method: 'GET',
-              url: '/api/matters/' + encodeURIComponent(call.args.matterId) + q,
-            };
-          } else {
-            request = {
-              method: 'GET',
-              url: '/api/matters/sessions/' + encodeURIComponent(call.args.sessionId!) + '/context',
-            };
-          }
+        case 'matter_context': {
+          const { matterId, sessionId, query, onlyActive, includeDescendants } = call.args;
+          const params = new URLSearchParams();
+          if (matterId && sessionId) params.set('sessionId', sessionId);
+          if (query) params.set('query', query);
+          if (onlyActive) params.set('onlyActive', '1');
+          if (includeDescendants) params.set('includeDescendants', '1');
+          const path = matterId
+            ? encodeURIComponent(matterId)
+            : 'sessions/' + encodeURIComponent(sessionId!) + '/context';
+          request = {
+            method: 'GET',
+            url: '/api/matters/' + path + (params.size ? '?' + params : ''),
+          };
           break;
+        }
+        case 'matter_session_note': {
+          const { sessionId, ...payload } = call.args;
+          request = {
+            method: 'PATCH',
+            url: '/api/matters/sessions/' + encodeURIComponent(sessionId) + '/index',
+            payload,
+          };
+          break;
+        }
         case 'matter_memory_upsert': {
           const { matterId, key, ...body } = call.args;
           request = {

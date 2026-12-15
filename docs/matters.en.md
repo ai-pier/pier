@@ -17,8 +17,8 @@ Running dozens of parallel coding-agent sessions across machines creates a class
    - Disable the entire module cleanly via `PIER_DISABLE_MATTERS=1` (or `extensions: []` when embedding the server).
    - **Strict Context Boundary**:
      - Standalone sessions: **zero injection**.
-     - Sessions assigned with `contextMode: 'organize'` (default): **zero injection**.
-     - Only sessions explicitly opted into `contextMode: 'collaborate'` receive a compact, **one-time** `<pier-matter>` pointer (on initial creation, or on the next reply after promoting an existing session — automatically stripped from chat bubbles in the Web UI). Full memory and peer state remain **pull-based via MCP**.
+     - Sessions assigned with `contextMode: 'organize'` (member default): **zero injection**.
+     - Sessions in `contextMode: 'collaborate'` receive a compact, **one-time** `<pier-matter>` pointer (on initial creation, or on the next reply after promoting an existing session — automatically stripped from chat bubbles in the Web UI). Full memory and peer state remain **pull-based via MCP**.
 3. **Arbitrary-Depth Composable Recursion**
    - Matters form an arbitrary-depth tree (`parentId`, cycle-guarded with `409 matter_cycle`). Deleting an intermediate Matter automatically promotes its child Matters and returns its sessions to standalone without losing native history.
    - Any Matter may have **multiple coordinators (`role: 'coordinator'`)**, and any coordinator can supervise lower sessions while itself being supervised by a higher coordinator (strict DAG cycle check `409 delegation_cycle`).
@@ -36,6 +36,15 @@ Each Matter maintains concise Markdown memory entries keyed by slug (`repos`, `a
 ---
 
 ## Multi-Coordinator Non-Blocking Delegation
+
+### Session roster and dispatch
+
+1. Start with `matter_context` or `pier matter show`. Narrow a large roster with `onlyActive`, `query` and `includeDescendants`. Skip unrelated `fresh`, `done` and `archived` rows. Read only relevant `stale`, `unindexed` or matching sessions via `session_read` or `pier read`. After review or a milestone, share a short summary, tags and work state with other coordinators via `matter_session_note` or `pier matter note`.
+2. **Every independent deliverable must use a formal Pier child via `matter_dispatch` or `pier matter dispatch`.** This includes development, investigation, multi-file edits, long tests and work needing visibility, intervention or acceptance. Never substitute a private runtime subagent (`invoke_subagent`, `Agent`, `spawn_agent`). Users and peers cannot see or take over those runs in the Matter. Reserve them for one-off, read-only lookups within one turn with no deliverable.
+3. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Switch only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Use `session_send` or `pier send --as-agent` for coordinator updates so callbacks stay active.
+4. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
+
+Only `matter_sessions` in `<stateDir>/matters.sqlite` stores the index. No native writes or background LLM calls maintain it. Dispatch seeds a summary from the first 500 characters of the goal. A note snapshots the catalog's `updatedAt`. Later progress makes the entry stale. A callback updates only the digest. Completion closes a member's work after the last open delegation, leaving coordinators active. The Members tab supports search, active-only filtering and inline editing.
 
 ### Coordinator Playbook
 
@@ -60,7 +69,7 @@ flowchart LR
 
 - **Coalesced Non-Interrupting Wakeups**: If a supervisor is `running` or `waiting-approval`, child completions queue silently and flush as a **single** coalesced `<pier-matter-events>` wakeup once the supervisor becomes `idle`.
 - **Middle-Layer Bubble-Up Guard**: A middle-layer coordinator does not prematurely wake its own parent supervisor while it still has open child delegations.
-- **Native Approval Transparency**: Native `waiting-approval` states propagate directly onto the delegation and surface in the workspace `Needs Attention` queue.
+- **Native Approval Transparency**: Native `waiting-approval` states propagate directly onto the delegation and surface in the workspace `Needs Attention` queue. With automatic wakeups enabled, the supervisor receives a notification without using a review round. Only the user handles approval.
 - **Human Takeover Protection (`paused-by-human`)**: Sending a direct human message to a delegated child automatically pauses auto-callbacks for that delegation (whereas coordinator MCP `session_send` does not); auto-callbacks can be resumed anytime from `MatterDrawer`.
 - **Circuit Breaker (`maxAutoRounds`)**: Each delegation defaults to `3` automatic review rounds (`0..10`), transitioning to `needs-human` with a structured escalation if exceeded.
 
@@ -86,11 +95,14 @@ pier matter create "AI Pier" --summary "Multi-device agent substrate"
 pier matter create "Runtime Extensions" --parent "$ROOT_ID" --max-auto-rounds 3
 
 # Inspect context, inherited memory, members, and delegations
-pier matter show "$MATTER_ID"
+pier matter show "$MATTER_ID" --only-active --query layout --descendants
+pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --goal "Review layout" --acceptance "Check narrow screens"
+pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done
+pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 
-# Assign/unassign sessions (default --mode organize = zero injection; --mode collaborate = one-time role intro)
-pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator --mode organize
-pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator --mode collaborate
+# Assign/unassign sessions (member default --mode organize = zero injection; --mode collaborate = one-time role intro)
+pier matter assign "$MATTER_ID" "$SESSION_ID" --role member
+pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator
 pier matter unassign "$SESSION_ID"
 
 # Read, upsert, or delete shared memory
@@ -105,10 +117,10 @@ pier matter escalate "$DELEGATION_ID" --reason "Confirm backwards compatibility"
 
 ### 3. MCP Tools & HTTP API
 
-The extension adds 8 MCP tools (see [api.en.md](./api.en.md)):
+The extension adds 9 MCP tools (see [api.en.md](./api.en.md)):
 
 - Read (`read` / `read-write`): `matters_list`, `matter_context`
-- Write / Orchestrate (`read-write`): `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`
+- Write / Orchestrate (`read-write`): `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`
 
 All REST routes live under admin-authenticated `/api/matters/*` (single-session share guests receive `403`). `POST /api/sessions` and `POST /api/workspace/sessions` accept an optional `matterContext` payload.
 

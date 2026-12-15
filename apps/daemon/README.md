@@ -2,7 +2,7 @@
 
 **English** · [简体中文](#中文简介) · [Home](../../README.md) · [Full API Reference](../../docs/api.en.md) · [Extensions Guide](../../docs/extensions.en.md)
 
-The main CLI, Fastify HTTP/SSE/WSS daemon, multi-device hub/node router, pluggable recursive Matters extension, stdio MCP server (24 tools), bundled `ai-pier` Agent Skill, and built-in Web Showcase for **AI Pier** (Node.js `>= 24.12`; on Node 20/22 run `nvm install 24 && nvm use 24` or use [`@ai-pier/setup`](../../packages/setup/README.md)).
+The main CLI, Fastify HTTP/SSE/WSS daemon, multi-device hub/node router, pluggable recursive Matters extension, stdio MCP server (25 tools), bundled `ai-pier` Agent Skill, and built-in Web Showcase for **AI Pier** (Node.js `>= 24.12`; on Node 20/22 run `nvm install 24 && nvm use 24` or use [`@ai-pier/setup`](../../packages/setup/README.md)).
 
 ```sh
 # Out-of-the-box workspace & one-command multi-device onboarding
@@ -42,7 +42,11 @@ pier extension add /abs/path/to/cli-ext.mjs
 pier matter list                                # Inspect matters workspace snapshot
 pier matter create "AI Pier" --summary "..."    # Create root or nested (--parent) matter
 pier matter show <matterId>                     # Read ancestors, inherited memory, members, delegations
-pier matter assign <matterId> <sessionId> --role coordinator --mode organize
+pier matter assign <matterId> <sessionId> --role coordinator
+pier matter show "$MATTER_ID" --only-active --query layout --descendants
+pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --goal "Review layout" --acceptance "Check narrow screens"
+pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done
+pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 pier matter memory <matterId> --set repos --title "Repos" --content "..."
 pier matter delegate <matterId> <supervisorId> <childId> --goal "..."
 pier matter escalate <delegationId> --reason "..." --option "Option A"
@@ -52,8 +56,13 @@ pier skill print                                # Print bundled ai-pier SKILL.md
 pier skill install --target all                 # Install Skill to ~/.agents, ~/.claude, ~/.codex
 pier share create <sessionId> --mode read-only --ttl 24
 pier grant create <sessionId> --mode read-only --ttl 3600
-pier mcp --access read-write                    # Start stdio MCP server (24 tools)
+pier mcp --access read-write                    # Start stdio MCP server (25 tools)
 ```
+
+1. Start with `matter_context` or `pier matter show`. Narrow a large roster with `onlyActive`, `query` and `includeDescendants`. Skip unrelated `fresh`, `done` and `archived` rows. Read only relevant `stale`, `unindexed` or matching sessions via `session_read` or `pier read`. After review or a milestone, share a short summary, tags and work state with other coordinators via `matter_session_note` or `pier matter note`.
+2. **Every independent deliverable must use a formal Pier child via `matter_dispatch` or `pier matter dispatch`.** This includes development, investigation, multi-file edits, long tests and work needing visibility, intervention or acceptance. Never substitute a private runtime subagent (`invoke_subagent`, `Agent`, `spawn_agent`). Users and peers cannot see or take over those runs in the Matter. Reserve them for one-off, read-only lookups within one turn with no deliverable.
+3. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Switch only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Use `session_send` or `pier send --as-agent` for coordinator updates so callbacks stay active.
+4. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
 
 Run `pier --help` for the full command tree. Programmatic Node.js tools can reuse the same local credentials via `@ai-pier/sdk/local`.
 
@@ -61,7 +70,7 @@ Run `pier --help` for the full command tree. Programmatic Node.js tools can reus
 
 ## 中文简介
 
-**AI Pier** 的主命令行、HTTP/SSE/WSS 服务、多设备汇总/采集节点、可插拔多级事项扩展、stdio MCP 服务（24 个工具）、内置 `ai-pier` Agent Skill 与内置 Web 样板间（需要 Node.js `>= 24.12`，开发机默认 Node 20/22 时可先 `nvm install 24 && nvm use 24` 或使用 [`@ai-pier/setup`](../../packages/setup/README.md)）。
+**AI Pier** 的主命令行、HTTP/SSE/WSS 服务、多设备汇总/采集节点、可插拔多级事项扩展、stdio MCP 服务（25 个工具）、内置 `ai-pier` Agent Skill 与内置 Web 样板间（需要 Node.js `>= 24.12`，开发机默认 Node 20/22 时可先 `nvm install 24 && nvm use 24` 或使用 [`@ai-pier/setup`](../../packages/setup/README.md)）。
 
 - `pier runtime add codex claude agy-app` / `pier connect --restart`：一键安装并注册本机运行时，若守护进程已运行可用 `--restart` 无损重载（保留既有配对）；`agy-app` 需本机或桌面端开启对应 Sidecar 才能读写活跃会话。
 - `pier start` / `pier connect --hub ... --pair <短配对码>` / `pier status` / `pier disconnect --stop`：开箱即用启动本机工作台，或一条命令后台接入汇总中心。
@@ -69,8 +78,13 @@ Run `pier --help` for the full command tree. Programmatic Node.js tools can reus
 - `pier expose tailscale` / `pier expose status` / `pier expose off` / `pier open --tailscale`：零服务器个人多机方案，通过 Tailscale Serve 自动暴露受信任私有 HTTPS 入口（免端口转发）并让 `pair-code` / `invite-device` 自动探测地址（详见[零服务器 Tailscale 指南](../../docs/zero-server-tailscale.md)）。
 - `pier send` / `pier create` / `pier fork`：支持 `--mention <sessionId[:auto|reference|summary]>` 附加原生 `@session` 提及，配合 `pier wait` 事件驱动等待终态。
 - `pier provider ...` / `pier provider extension ...` / `pier extension ...`：管理代理 API 网关、无损 Fork 切换，以及零 Fork 挂载网关插件与自定义 CLI 子命令（详见[扩展开发指南](../../docs/extensions.md)）。
-- `pier matter list|create|show|assign|unassign|memory|delegate|escalate`：管理多级事项分组、祖先继承共享记忆与多主控递归托管（详见[多级事项指南](../../docs/matters.md)，可设 `PIER_DISABLE_MATTERS=1` 关闭）。
+- `pier matter list|create|show|note|dispatch|assign|unassign|memory|delegate|escalate`：管理多级事项分组、祖先继承共享记忆与多主控递归托管（详见[多级事项指南](../../docs/matters.md)，可设 `PIER_DISABLE_MATTERS=1` 关闭）。
 - `pier skill print|path|install`：输出或一键安装内置的 `ai-pier` Agent Skill 到 `~/.agents/skills/`（及可选 `~/.claude/skills/`、`~/.codex/skills/`），让其他 Agent 零摸索掌握 `pier` CLI。
 - `pier share ...` / `pier grant ...`：签发单会话密码分享链接或嵌入式组件免密能力凭证。
-- `pier mcp --access read | read-write`：以标准 stdio MCP 向 Agent 暴露全部 24 个跨设备协同与事项编排工具。
+- `pier mcp --access read | read-write`：以标准 stdio MCP 向 Agent 暴露全部 25 个跨设备协同与事项编排工具。
 - 更多命令与接口见 [CLI、MCP 与 HTTP 参考](../../docs/api.md)。
+
+1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
+2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
+3. 用 `supervisorSessionId` 或 `--supervisor` 指定自身会话以接收回调，子会话默认继承主控的运行时、目录、设备及兼容配置。仅当用户指定或任务确需特长时切换，例如用 Codex/Claude 严谨评审、用支持生图或多模态交互的模型、指定远程 `deviceId`。先用 `workspace_devices` 或 `pier doctor` 探测能力。周知子会话用 `session_send` 或 `pier send --as-agent`，避免暂停回调。
+4. 主控默认 `collaborate`，普通成员归类默认 `organize`，零注入。显式模式优先。派发的子会话参与协作。

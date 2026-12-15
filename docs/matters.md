@@ -17,8 +17,8 @@
    - 设置 `PIER_DISABLE_MATTERS=1`（或在嵌入式 Hub 中传 `extensions: []`）即可彻底卸载该扩展，原生能力完全不受影响。
    - **严格隔离注入边界**：
      - 独立会话（未归入事项）：**零注入**；
-     - 归入事项但模式为 `organize`（仅归类，默认）：**零注入**；
-     - 仅显式开启 `collaborate`（参与协作）的会话，才会在创建首轮或切换为协作后的**下一条续聊**中附加**一次性**精简 `<pier-matter>` 指针（前端气泡自动剥离，不污染展示），具体背景与进展全部通过 MCP 按需拉取（Pull-first）。
+     - 归入事项但模式为 `organize`（普通成员默认）：**零注入**；
+     - 开启 `collaborate`（参与协作）的会话，才会在创建首轮或切换为协作后的**下一条续聊**中附加**一次性**精简 `<pier-matter>` 指针（前端气泡自动剥离，不污染展示），具体背景与进展全部通过 MCP 按需拉取（Pull-first）。
 3. **任意层级无限递归**
    - 事项树支持无限级父子嵌套（内置防环校验 `409 matter_cycle`），删除中间节点时自动将子事项上移、成员会话平滑恢复为独立会话。
    - 同一事项允许存在**多个主控会话（`coordinator`）**，且主控会话既可以托管执行子会话，也可以被更上层的主控会话托管（强制 DAG 无环校验 `409 delegation_cycle`），具体组织形态完全由用户决定。
@@ -36,6 +36,15 @@
 ---
 
 ## 多主会话与非阻塞递归托管
+
+### 会话花名册与派发
+
+1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
+2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
+3. 用 `supervisorSessionId` 或 `--supervisor` 指定自身会话以接收回调，子会话默认继承主控的运行时、目录、设备及兼容配置。仅当用户指定或任务确需特长时切换，例如用 Codex/Claude 严谨评审、用支持生图或多模态交互的模型、指定远程 `deviceId`。先用 `workspace_devices` 或 `pier doctor` 探测能力。周知子会话用 `session_send` 或 `pier send --as-agent`，避免暂停回调。
+4. 主控默认 `collaborate`，普通成员归类默认 `organize`，零注入。显式模式优先。派发的子会话参与协作。
+
+索引只写 `<stateDir>/matters.sqlite` 的 `matter_sessions`，不改原生会话，不调用后台 LLM。派发取目标前 500 字初始化摘要。备注记录目录的 `updatedAt` 水位，新进展会让摘要变为 stale。回调只更新摘要预览，不推进水位。最后一个未结托管验收完成时，普通成员转为 done，主控保持原状态。成员页可搜索、只看活跃、内联编辑备注。
 
 ### 主控会话职责规范
 
@@ -60,7 +69,7 @@ flowchart LR
 
 - **不打断正在对话的主控**：主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会暂存排队，等主控空闲后合并为**一条** `<pier-matter-events>` 唤醒验收。
 - **中层防提前冒泡**：中层主控自身还有未收口的下级托管任务时，其阶段性空闲**不会**提前惊动上级主控；待所有下级托管标记 `completed` 并完成本轮总结后，才自动向上汇报。
-- **原生审批透传**：子会话触发原生 `waiting-approval` 时，托管状态同步切为 `waiting-approval` 并直接浮出等待用户审批。
+- **原生审批透传**：子会话触发原生 `waiting-approval` 时，托管状态同步切为 `waiting-approval` 并直接浮出等待用户审批。启用自动唤醒时同时通知主控，不消耗验收轮次，仍由用户决定。
 - **人工接管保护（`paused-by-human`）**：当用户直接向某个被托管子会话发消息时，系统自动暂停该子会话的自动回调（避免主控抢话），而主控通过 MCP `session_send` 推进不受影响；用户随时可在抽屉一键「恢复自动回调」。
 - **自动推进熔断（`maxAutoRounds`）**：每条托管单默认上限 `3` 轮（可配 `0..10`），超限自动转入 `needs-human` 并附结构化升级原因，防止无限打回死循环。
 
@@ -86,11 +95,14 @@ pier matter create "AI Pier" --summary "跨设备 Agent 底座"
 pier matter create "运行时扩展" --parent "$ROOT_ID" --max-auto-rounds 3
 
 # 查看事项详情、祖先继承记忆、成员会话与托管进度
-pier matter show "$MATTER_ID"
+pier matter show "$MATTER_ID" --only-active --query layout --descendants
+pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --goal "Review layout" --acceptance "Check narrow screens"
+pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done
+pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 
-# 归类既有会话（默认 --mode organize 零注入；传 --mode collaborate 下次续聊自动告知角色）
-pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator --mode organize
-pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator --mode collaborate
+# 归类既有会话（成员默认 --mode organize 零注入；传 --mode collaborate 下次续聊自动告知角色）
+pier matter assign "$MATTER_ID" "$SESSION_ID" --role member
+pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator
 pier matter unassign "$SESSION_ID"
 
 # 管理共享记忆（自动展示父级继承记忆）
@@ -105,10 +117,10 @@ pier matter escalate "$DELEGATION_ID" --reason "需确认是否保留旧接口�
 
 ### 3. MCP 工具与 HTTP 端点
 
-事项扩展向 MCP 暴露 8 个标准工具（详见 [api.md](./api.md)）：
+事项扩展向 MCP 暴露 9 个标准工具（详见 [api.md](./api.md)）：
 
 - 只读（`read` / `read-write`）：`matters_list`、`matter_context`
-- 读写编排（`read-write`）：`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
+- 读写编排（`read-write`）：`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
 
 所有 HTTP 路由挂载在管理员鉴权的 `/api/matters/*` 命名空间下（单会话分享访客默认拒绝 `403`）；在 `POST /api/sessions` 或 `POST /api/workspace/sessions` 中可选传入 `matterContext` 直接在事项内创建会话。
 

@@ -117,11 +117,14 @@ export class RecursiveDelegationEngine {
       let changed = false;
       for (const delegation of incoming) {
         if (delegation.status === 'active' || delegation.status === 'reviewing') {
+          const pendingCallback = this.store.requireMatter(delegation.matterId).policy
+            .autoWakeSupervisors;
           this.store.transitionDelegation(delegation.id, {
             status: 'waiting-approval',
             lastChildActivity: 'waiting-approval',
-            pendingCallback: false,
+            pendingCallback,
           });
+          if (pendingCallback) this.scheduleFlush(delegation.supervisorSessionId);
           changed = true;
         }
       }
@@ -286,15 +289,25 @@ export class RecursiveDelegationEngine {
     this.flushTimers.set(supervisorSessionId, timer);
   }
 
-  private async readDigestSafe(sessionId: string): Promise<string> {
-    const timer = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('digest_timeout')), DIGEST_READ_TIMEOUT_MS),
-    );
+  private async readDigestSafe(sessionId: string): Promise<string | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new PierError('digest_timeout', '摘要读取超时。', 504)),
+        DIGEST_READ_TIMEOUT_MS,
+      );
+    });
     try {
-      const detail = await Promise.race([this.host.readSession(sessionId, 1), timer]);
+      const detail = await Promise.race([this.host.readSession(sessionId, 1), timeout]);
       return extractMentionDigest(detail);
-    } catch {
-      return '（暂无法拉取子会话最新摘要，请调用 session_read 查看详情）';
+    } catch (error) {
+      this.host.log('warn', 'pier.matters.digest_unavailable', {
+        sessionId,
+        code: error instanceof PierError ? error.code : 'read_failed',
+      });
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -308,13 +321,18 @@ export class RecursiveDelegationEngine {
 
     this.flushing.add(supervisorSessionId);
     try {
-      let sessionsById = new Map<string, Session>();
+      let sessionsById: Map<string, Session>;
       try {
         const list = await this.host.listSessions();
         sessionsById = new Map(list.sessions.map((s) => [s.id, s]));
-      } catch {
-        // Fall back to cached activity state if catalog read fails transiently.
+      } catch (error) {
+        this.host.log('warn', 'pier.matters.catalog_unavailable', {
+          supervisorSessionId,
+          code: error instanceof PierError ? error.code : 'catalog_failed',
+        });
+        return;
       }
+      if (this.closed) return;
 
       const liveSupervisor = sessionsById.get(supervisorSessionId);
       const cachedState = this.activityBySession.get(supervisorSessionId);
@@ -332,37 +350,38 @@ export class RecursiveDelegationEngine {
       });
       if (!batch.length) return;
 
-      const items: MatterCallbackEventItem[] = await Promise.all(
-        batch.map(async (delegation) => {
-          const child = sessionsById.get(delegation.childSessionId);
-          const matter = this.store.getMatter(delegation.matterId);
-          const digest = await this.readDigestSafe(delegation.childSessionId);
-          return {
-            delegationId: delegation.id,
-            childSessionId: delegation.childSessionId,
-            childTitle: child?.title || delegation.childSessionId,
-            matterId: delegation.matterId,
-            matterTitle: matter?.title || delegation.matterId,
-            goal: delegation.goal,
-            status: delegation.status,
-            autoRounds: delegation.autoRounds,
-            maxAutoRounds: delegation.maxAutoRounds,
-            digest,
-            ...(delegation.escalation && {
-              escalationReason: delegation.escalation.reason,
-              escalationOptions: delegation.escalation.options,
-            }),
-          };
-        }),
-      );
-
-      // Clear pendingCallback before dispatching to prevent duplicate delivery on concurrent events.
-      for (const item of items) {
-        this.store.transitionDelegation(item.delegationId, {
+      const digests = await Promise.all(batch.map((d) => this.readDigestSafe(d.childSessionId)));
+      if (this.closed) return;
+      // A human may have intervened or accepted the task during the native reads.
+      // Consume only the still-pending events before sending the coalesced callback.
+      const items: MatterCallbackEventItem[] = [];
+      for (const [index, original] of batch.entries()) {
+        const delegation = this.store.getDelegation(original.id);
+        if (!delegation?.pendingCallback || delegation.supervisorSessionId !== supervisorSessionId)
+          continue;
+        const { childSessionId, matterId } = delegation;
+        const digest = digests[index];
+        if (digest) this.store.recordSessionDigest(childSessionId, digest);
+        this.store.transitionDelegation(delegation.id, {
           pendingCallback: false,
-          lastSummary: item.digest,
+          lastSummary: digest,
+        });
+        items.push({
+          delegationId: delegation.id,
+          childSessionId,
+          childTitle: sessionsById.get(childSessionId)?.title || childSessionId,
+          matterId,
+          matterTitle: this.store.requireMatter(matterId).title,
+          goal: delegation.goal,
+          status: delegation.status,
+          autoRounds: delegation.autoRounds,
+          maxAutoRounds: delegation.maxAutoRounds,
+          digest: digest ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
+          escalationReason: delegation.escalation?.reason,
+          escalationOptions: delegation.escalation?.options,
         });
       }
+      if (!items.length) return;
 
       const callbackText = formatMatterCallbackEnvelope(items);
       try {
@@ -373,22 +392,17 @@ export class RecursiveDelegationEngine {
           delegationCount: items.length,
         });
       } catch (error) {
-        const message =
-          error instanceof PierError
-            ? error.message
-            : error instanceof Error
-              ? error.message
-              : '未知错误';
+        const code = error instanceof PierError ? error.code : 'send_failed';
         this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
           supervisorSessionId,
-          error: message,
+          code,
         });
         for (const item of items) {
           this.store.transitionDelegation(item.delegationId, {
             status: 'needs-human',
             pendingCallback: false,
             escalation: {
-              reason: `无法自动唤醒主控会话进行验收（${message}），请人工查看子会话结果。`,
+              reason: `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`,
               raisedBy: 'system',
               raisedAt: new Date().toISOString(),
             },
