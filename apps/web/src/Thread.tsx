@@ -5,9 +5,10 @@ import {
   type ParsedSessionMention,
   type Session,
 } from '@ai-pier/core';
-import { ActivityBadge, activityNames } from './ActivityBadge.tsx';
+import { ActivityBadge, activityLabel } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
 import { agentName, appBase, isStandaloneShowcase, navigate } from './environment.ts';
+import { useLocale } from './i18n.tsx';
 import {
   MessageFlow,
   SubmissionPreview,
@@ -70,6 +71,7 @@ export function Transcript({
   submissionView: ReturnType<typeof useSubmissionPreviews>;
   onOpenMention?(mention: ParsedSessionMention): void;
 }) {
+  const { isEn } = useLocale();
   const { messages, session } = detail;
   const { pending: submissions, imagePreviews } = submissionView;
   const [firstId, setFirstId] = useState<string | undefined>(
@@ -125,7 +127,7 @@ export function Transcript({
         ref={viewport}
         className="transcript"
         data-testid="transcript"
-        aria-label="对话记录"
+        aria-label={isEn ? 'Conversation transcript' : '对话记录'}
         onScroll={(event) => {
           const el = event.currentTarget;
           follow.current = nearTranscriptEnd(el);
@@ -230,7 +232,7 @@ export function Transcript({
             maintainPosition();
           }}
         >
-          ↓ 回到最新
+          ↓ {isEn ? 'Jump to latest' : '回到最新'}
         </button>
       )}
     </div>
@@ -260,6 +262,7 @@ export function ThreadHeader({
   onOpenMesh?(sessionId: string): void;
   onShare?(session: Session): void;
 }) {
+  const { locale, isEn } = useLocale();
   const directory = useRef<HTMLDetailsElement>(null);
   const header = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState(false);
@@ -310,7 +313,7 @@ export function ThreadHeader({
             <AgentLogo agent={session.agent} label={session.agentLabel} size="sm" />
             <div className="thread-head-copy">
               <h2 data-testid="thread-title" title={session.title}>
-                {session.title || '未命名会话'}
+                {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
               </h2>
               <span className="thread-head-meta">
                 {hasStatus && <ActivityBadge activity={session.activity} compact />}
@@ -357,18 +360,26 @@ export function ThreadHeader({
                 type="button"
                 className="icon-button thread-action-mesh"
                 onClick={() => onOpenMesh(session.id)}
-                aria-label="在协作网中查看"
-                title="在协作网中查看并互查其他会话"
+                aria-label={isEn ? 'Inspect in Mesh' : '在协作网中查看'}
+                title={
+                  isEn
+                    ? 'Inspect in Mesh view and collaborate with peer sessions'
+                    : '在协作网中查看并互查其他会话'
+                }
               >
                 <Icon name="network" size={15} />
               </button>
             )}
             {prompts.length > 0 && (
               <details className="head-menu" ref={directory}>
-                <summary className="icon-button" aria-label="对话目录" title="对话目录">
+                <summary
+                  className="icon-button"
+                  aria-label={isEn ? 'Turn outline' : '对话目录'}
+                  title={isEn ? 'Turn outline' : '对话目录'}
+                >
                   <Icon name="list" size={15} />
                 </summary>
-                <nav aria-label="对话目录">
+                <nav aria-label={isEn ? 'Turn outline' : '对话目录'}>
                   {prompts.map((m, i) => (
                     <button
                       type="button"
@@ -386,36 +397,46 @@ export function ThreadHeader({
               </details>
             )}
             <details className="head-menu">
-              <summary className="icon-button" aria-label="会话信息" title="会话信息">
+              <summary
+                className="icon-button"
+                aria-label={isEn ? 'Session details' : '会话信息'}
+                title={isEn ? 'Session details' : '会话信息'}
+              >
                 <Icon name="info" size={15} />
               </summary>
               <dl>
-                <dt>运行时</dt>
+                <dt>{isEn ? 'Runtime' : '运行时'}</dt>
                 <dd>
                   {agentName(session.agent, session.agentLabel)} ·{' '}
-                  {activityNames[session.activity.state]}
+                  {activityLabel(session.activity.state, locale)}
                 </dd>
-                <dt>模型通道</dt>
-                <dd>{proxyProviderLabel ?? '原生（默认）'}</dd>
+                <dt>{isEn ? 'Provider' : '模型通道'}</dt>
+                <dd>{proxyProviderLabel ?? (isEn ? 'Native (default)' : '原生（默认）')}</dd>
                 {detail && (
                   <>
-                    <dt>续聊状态</dt>
-                    <dd>{detail.access.mode === 'reply' ? '可续聊' : detail.access.reason}</dd>
+                    <dt>{isEn ? 'Access' : '续聊状态'}</dt>
+                    <dd>
+                      {detail.access.mode === 'reply'
+                        ? isEn
+                          ? 'Reply enabled'
+                          : '可续聊'
+                        : detail.access.reason}
+                    </dd>
                   </>
                 )}
                 {!isStandaloneShowcase() && (
                   <>
-                    <dt>详情视图</dt>
+                    <dt>{isEn ? 'Detail View' : '详情视图'}</dt>
                     <dd>
                       <a href={'/vue/#' + new URLSearchParams({ session: session.id })}>
-                        用 Vue 版查看
+                        {isEn ? 'Open Vue View' : '用 Vue 版查看'}
                       </a>
                     </dd>
                   </>
                 )}
-                <dt>工作目录</dt>
+                <dt>{isEn ? 'Directory' : '工作目录'}</dt>
                 <dd>{session.cwd || '—'}</dd>
-                <dt>会话 ID</dt>
+                <dt>{isEn ? 'Session ID' : '会话 ID'}</dt>
                 <dd>
                   <code>{session.id}</code>{' '}
                   <button
@@ -428,10 +449,10 @@ export function ThreadHeader({
                       });
                     }}
                   >
-                    {copied ? '已复制' : '复制'}
+                    {copied ? (isEn ? 'Copied' : '已复制') : isEn ? 'Copy' : '复制'}
                   </button>
                 </dd>
-                <dt>原生 ID</dt>
+                <dt>{isEn ? 'Native ID' : '原生 ID'}</dt>
                 <dd>
                   <code>{session.nativeId}</code>
                 </dd>

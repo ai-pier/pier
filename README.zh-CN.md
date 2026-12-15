@@ -11,14 +11,16 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 </p>
 
 <p>
+  <a href="https://ai-pier.github.io/pier/?lang=zh"><strong>在线文档站</strong></a> &nbsp;·&nbsp;
+  <a href="https://ai-pier.github.io/pier/demo/?lang=zh"><strong>在线交互 Demo</strong></a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="#核心场景与能力样板间">核心场景</a> &nbsp;·&nbsp;
   <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
-  <a href="./examples/README.zh-CN.md">代码示例</a> &nbsp;·&nbsp;
-  <a href="./docs/README.md">完整文档</a>
+  <a href="./examples/README.zh-CN.md">代码示例</a>
 </p>
 
 <p>
+  <img src="https://img.shields.io/badge/License-MIT-111827?style=flat-square" alt="MIT 开源协议" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12-111827?style=flat-square" alt="Node.js >= 24.12" />
   <img src="https://img.shields.io/badge/Protocol-HTTP%20%7C%20SSE%20%7C%20MCP%20%7C%20WSS-111827?style=flat-square" alt="开放协议" />
   <img src="https://img.shields.io/badge/UI%20Packages-React%2019%20%7C%20Vue%203-111827?style=flat-square" alt="React 19 与 Vue 3" />

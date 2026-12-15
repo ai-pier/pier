@@ -11,14 +11,16 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 </p>
 
 <p>
+  <a href="https://ai-pier.github.io/pier/?lang=en"><strong>Docs Portal</strong></a> &nbsp;·&nbsp;
+  <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>Live Demo</strong></a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#core-scenarios--showcase">Core Scenarios</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
-  <a href="./examples/README.md">Examples</a> &nbsp;·&nbsp;
-  <a href="./docs/README.md">Documentation</a>
+  <a href="./examples/README.md">Examples</a>
 </p>
 
 <p>
+  <img src="https://img.shields.io/badge/License-MIT-111827?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12-111827?style=flat-square" alt="Node.js >= 24.12" />
   <img src="https://img.shields.io/badge/Protocol-HTTP%20%7C%20SSE%20%7C%20MCP%20%7C%20WSS-111827?style=flat-square" alt="Open Protocols" />
   <img src="https://img.shields.io/badge/UI%20Packages-React%2019%20%7C%20Vue%203-111827?style=flat-square" alt="React 19 and Vue 3" />
@@ -27,7 +29,7 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 
 <br />
 
-<img src="./docs/images/showcase-context-handoff.png" alt="AI Pier — Cross-Device @session Context Handoff (Mac Codex @ Linux Devbox Agy)" width="100%" />
+<img src="./docs/images/showcase-context-handoff.en.png" alt="AI Pier — Cross-Device @session Context Handoff (Mac Codex @ Linux Devbox Agy)" width="100%" />
 
 </div>
 
@@ -73,7 +75,7 @@ The classic everyday multi-device workflow: investigate a bug or inspect logs in
 
 > Powered by: `SessionMention`, `pier send --mention`, `GET /api/sessions/search`, `session_read`, `POST /api/sessions/:id/messages`
 
-<img src="./docs/images/showcase-context-handoff.png" alt="Cross-Device @session Context Handoff — Mac Codex mentioning Linux Devbox Agy App" width="100%" />
+<img src="./docs/images/showcase-context-handoff.en.png" alt="Cross-Device @session Context Handoff — Mac Codex mentioning Linux Devbox Agy App" width="100%" />
 
 ### 2. All-to-All Mesh Collaboration (`Mesh`)
 
@@ -81,7 +83,7 @@ Break session silos across machines and runtimes. Any session — whether Codex 
 
 > Powered by: `sessions_find`, `session_read`, `session_send` (text + cross-device images), `operation_get`
 
-<img src="./docs/images/showcase-mesh.png" alt="All-to-All Mesh Collaboration Canvas" width="100%" />
+<img src="./docs/images/showcase-mesh.en.png" alt="All-to-All Mesh Collaboration Canvas" width="100%" />
 
 ### 3. 1,000+ Session Console & Native Rendering (`Console`)
 
@@ -94,7 +96,7 @@ Designed for high-concurrency workspaces on both desktop and mobile:
 
 > Powered by: `GET /api/sessions` (ETag 304), `GET /api/events` (SSE), `SessionMention`, `POST /api/sessions/:id/shares`, `MessageFlow`
 
-<img src="./docs/images/showcase-console.png" alt="1,000+ Session Console and Native Rendering" width="100%" />
+<img src="./docs/images/showcase-console.en.png" alt="1,000+ Session Console and Native Rendering" width="100%" />
 
 ---
 

@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { type Agent, type Session } from '@ai-pier/core';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
-import { centerDeviceName, DeviceBadge } from './DeviceBadge.tsx';
+import { centerDeviceLabel, DeviceBadge } from './DeviceBadge.tsx';
 import { CollaborationBadge } from './CollaborationBadge.tsx';
+import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
 import { agentName, displayTime } from './environment.ts';
@@ -40,12 +41,6 @@ interface Props {
   onClearForcedTriage?(): void;
 }
 
-const groupOptions: readonly SelectMenuOption[] = [
-  { value: 'none', label: '按时间', description: '按最近活跃统一排序' },
-  { value: 'space', label: '按项目', description: '按工作目录归组' },
-  { value: 'device', label: '按设备', description: '按来源设备归组' },
-];
-
 export function Sidebar({
   sessions,
   selected,
@@ -66,6 +61,23 @@ export function Sidebar({
   forcedTriage,
   onClearForcedTriage,
 }: Props) {
+  const { locale, isEn } = useLocale();
+  const centerLabel = centerDeviceLabel(locale);
+  const groupOptions = useMemo<readonly SelectMenuOption[]>(
+    () =>
+      isEn
+        ? [
+            { value: 'none', label: 'By Time', description: 'Unified chronological order' },
+            { value: 'space', label: 'By Project', description: 'Group by working directory' },
+            { value: 'device', label: 'By Device', description: 'Group by origin device' },
+          ]
+        : [
+            { value: 'none', label: '按时间', description: '按最近活跃统一排序' },
+            { value: 'space', label: '按项目', description: '按工作目录归组' },
+            { value: 'device', label: '按设备', description: '按来源设备归组' },
+          ],
+    [isEn],
+  );
   const [agent, setAgent] = useState<Agent>('');
   const [device, setDevice] = useState('all');
   const [search, setSearch] = useState('');
@@ -110,19 +122,19 @@ export function Sidebar({
 
   const deviceOptions = useMemo<SelectMenuOption[]>(() => {
     const opts: SelectMenuOption[] = [
-      { value: 'all', label: '全部设备' },
-      { value: 'center', label: centerDeviceName, dot: 'online' },
+      { value: 'all', label: isEn ? 'All Devices' : '全部设备' },
+      { value: 'center', label: centerLabel, dot: 'online' },
     ];
     for (const [id, info] of deviceEntries) {
       opts.push({
         value: id,
         label: info.name,
         dot: info.online ? 'online' : 'offline',
-        badge: info.online ? undefined : '离线',
+        badge: info.online ? undefined : isEn ? 'Offline' : '离线',
       });
     }
     return opts;
-  }, [deviceEntries]);
+  }, [deviceEntries, isEn, centerLabel]);
 
   const sourceNames = useMemo(() => {
     const labels = new Map<Agent, string>();
@@ -160,10 +172,10 @@ export function Sidebar({
         s.cwd,
         s.nativeId,
         agentName(s.agent, s.agentLabel),
-        s.device?.name ?? centerDeviceName,
+        s.device?.name ?? centerLabel,
       ].some((field) => field.toLowerCase().includes(needle));
     });
-  }, [sessions, activeAgent, search, activeDevice, triage, dismissals]);
+  }, [sessions, activeAgent, search, activeDevice, triage, dismissals, centerLabel]);
 
   const dismissibleInAttention = useMemo(
     () => (triage === 'attention' ? filtered.filter(isDismissibleAttention) : []),
@@ -176,9 +188,12 @@ export function Sidebar({
     }
     const buckets = new Map<string, { title: string; items: Session[] }>();
     for (const s of filtered) {
-      const key = groupMode === 'space' ? s.cwd || '未指定工作区' : (s.device?.id ?? 'center');
+      const key =
+        groupMode === 'space'
+          ? s.cwd || (isEn ? 'No workspace' : '未指定工作区')
+          : (s.device?.id ?? 'center');
       const title =
-        groupMode === 'space' ? projectBasename(s.cwd) : (s.device?.name ?? centerDeviceName);
+        groupMode === 'space' ? projectBasename(s.cwd) : (s.device?.name ?? centerLabel);
       const existing = buckets.get(key);
       if (existing) existing.items.push(s);
       else buckets.set(key, { title, items: [s] });
@@ -224,7 +239,7 @@ export function Sidebar({
           <span className="row-main">
             <AgentLogo agent={s.agent} label={s.agentLabel} size="sm" decorative />
             <span className="row-title">
-              <strong>{s.title || '未命名会话'}</strong>
+              <strong>{s.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
             </span>
             <time className="row-time" dateTime={s.updatedAt}>
               {displayTime(s.updatedAt)}
@@ -273,18 +288,18 @@ export function Sidebar({
   }
 
   return (
-    <aside aria-label="会话列表" className="sidebar">
+    <aside aria-label={isEn ? 'Session list' : '会话列表'} className="sidebar">
       <div className="side-tools">
         <div className="section-row">
           <h1>
-            <span>{demo || '会话'}</span>
+            <span>{demo || (isEn ? 'Sessions' : '会话')}</span>
             {!demo && <span className="count">{sessions.length}</span>}
           </h1>
           <div className="sidebar-actions">
             <SelectMenu
               variant="quiet"
               align="end"
-              ariaLabel="分组维度"
+              ariaLabel={isEn ? 'Group by' : '分组维度'}
               testId="sidebar-group-select"
               value={groupMode}
               options={groupOptions}
@@ -296,14 +311,16 @@ export function Sidebar({
               className="icon-button"
               disabled={refreshing}
               onClick={refresh}
-              aria-label={refreshing ? '刷新中…' : '刷新'}
-              title={refreshing ? '刷新中…' : '刷新'}
+              aria-label={
+                refreshing ? (isEn ? 'Refreshing…' : '刷新中…') : isEn ? 'Refresh' : '刷新'
+              }
+              title={refreshing ? (isEn ? 'Refreshing…' : '刷新中…') : isEn ? 'Refresh' : '刷新'}
             >
               <Icon name="refresh" size={14} />
             </button>
             <button type="button" className="btn btn-primary" onClick={create}>
               <Icon name="plus" size={13} />
-              <span>新建</span>
+              <span>{isEn ? 'New' : '新建'}</span>
             </button>
           </div>
         </div>
@@ -315,8 +332,8 @@ export function Sidebar({
           <input
             ref={searchRef}
             type="search"
-            placeholder="搜索会话、项目或 ID"
-            aria-label="搜索会话"
+            placeholder={isEn ? 'Search sessions, projects, or ID' : '搜索会话、项目或 ID'}
+            aria-label={isEn ? 'Search sessions' : '搜索会话'}
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
@@ -329,14 +346,18 @@ export function Sidebar({
         </label>
 
         <div className="triage-row">
-          <div className="triage-tabs" role="group" aria-label="状态分流">
+          <div
+            className="triage-tabs"
+            role="group"
+            aria-label={isEn ? 'Status filter' : '状态分流'}
+          >
             <button
               type="button"
               className="triage-tab"
               aria-pressed={triage === 'all'}
               onClick={() => setTriage('all')}
             >
-              全部
+              {isEn ? 'All' : '全部'}
             </button>
             <button
               type="button"
@@ -345,7 +366,7 @@ export function Sidebar({
               onClick={() => setTriage('attention')}
             >
               {attentionCount > 0 && <span className="triage-dot is-alert" />}
-              <span>待介入</span>
+              <span>{isEn ? 'Attention' : '待介入'}</span>
               {attentionCount > 0 && <span>{attentionCount}</span>}
             </button>
             <button
@@ -355,7 +376,7 @@ export function Sidebar({
               onClick={() => setTriage('running')}
             >
               {runningCount > 0 && <span className="triage-dot is-live" />}
-              <span>运行中</span>
+              <span>{isEn ? 'Running' : '运行中'}</span>
               {runningCount > 0 && <span>{runningCount}</span>}
             </button>
           </div>
@@ -364,7 +385,7 @@ export function Sidebar({
             <SelectMenu
               variant="quiet"
               align="end"
-              ariaLabel="筛选设备"
+              ariaLabel={isEn ? 'Filter by device' : '筛选设备'}
               testId="sidebar-device-select"
               value={activeDevice}
               options={deviceOptions}
@@ -378,7 +399,11 @@ export function Sidebar({
         </div>
 
         {sourceNames.size > 0 && (
-          <div className="filters" role="group" aria-label="筛选来源">
+          <div
+            className="filters"
+            role="group"
+            aria-label={isEn ? 'Filter by runtime' : '筛选来源'}
+          >
             {['', ...sourceNames.keys()].map((key) => (
               <button
                 type="button"
@@ -389,7 +414,7 @@ export function Sidebar({
                   setShown(100);
                 }}
               >
-                {key ? sourceNames.get(key) : '全部'}
+                {key ? sourceNames.get(key) : isEn ? 'All' : '全部'}
               </button>
             ))}
           </div>
@@ -430,16 +455,28 @@ export function Sidebar({
         {!filtered.length && (
           <p role="status" className="empty">
             {loading
-              ? '正在读取会话…'
+              ? isEn
+                ? 'Loading sessions…'
+                : '正在读取会话…'
               : sessions.length
                 ? triage === 'attention'
-                  ? '暂无待介入会话。'
+                  ? isEn
+                    ? 'No sessions need attention.'
+                    : '暂无待介入会话。'
                   : triage === 'running'
-                    ? '暂无运行中会话。'
-                    : '没有匹配的会话。'
+                    ? isEn
+                      ? 'No running sessions.'
+                      : '暂无运行中会话。'
+                    : isEn
+                      ? 'No matching sessions.'
+                      : '没有匹配的会话。'
                 : failure || issues.length
-                  ? '当前没有可展示的会话。'
-                  : '尚未发现原生会话。'}
+                  ? isEn
+                    ? 'No sessions available.'
+                    : '当前没有可展示的会话。'
+                  : isEn
+                    ? 'No native sessions discovered yet.'
+                    : '尚未发现原生会话。'}
           </p>
         )}
 

@@ -4,10 +4,14 @@ import type { Approval, Decision, Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { pierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
+import { useLocale } from './i18n.tsx';
 
-const decisionNames: Record<Decision, string> = { accept: '允许这一次', decline: '拒绝' };
+const decisionNamesZh: Record<Decision, string> = { accept: '允许这一次', decline: '拒绝' };
+const decisionNamesEn: Record<Decision, string> = { accept: 'Allow Once', decline: 'Decline' };
 
 export function Approvals({ session, client }: { session: Session; client: PierClient }) {
+  const { isEn } = useLocale();
+  const decisionNames = isEn ? decisionNamesEn : decisionNamesZh;
   const cache = useQueryClient();
   const mutationKey = ['review', session.id];
   const busy = useIsMutating({ mutationKey }) > 0;
@@ -33,7 +37,8 @@ export function Approvals({ session, client }: { session: Session; client: PierC
     },
     onSuccess: (list) => {
       setCards(list);
-      if (list.length === 0) setNotice('当前没有待确认操作。');
+      if (list.length === 0)
+        setNotice(isEn ? 'No pending approval requests.' : '当前没有待确认操作。');
     },
     onError,
   });
@@ -44,13 +49,20 @@ export function Approvals({ session, client }: { session: Session; client: PierC
     onMutate: clearFeedback,
     onSuccess: (_receipt, { card, choice }) => {
       setCards((items) => items.filter((item) => item.key !== card.key));
-      setNotice('已将“' + decisionNames[choice] + '”的决定发回原会话。执行结果请看后续对话记录。');
+      setNotice(
+        isEn
+          ? `Sent "${decisionNames[choice]}" back to the session. Check the transcript for progress.`
+          : '已将“' + decisionNames[choice] + '”的决定发回原会话。执行结果请看后续对话记录。',
+      );
       void cache.invalidateQueries({ queryKey: pierKeys.session(session.id) });
     },
     onError,
   });
   return (
-    <section className="approvals" aria-label="原生权限请求">
+    <section
+      className="approvals"
+      aria-label={isEn ? 'Native permission requests' : '原生权限请求'}
+    >
       <div className="reading">
         <div className="approvals-bar">
           <button
@@ -62,10 +74,10 @@ export function Approvals({ session, client }: { session: Session; client: PierC
               if (!cache.isMutating({ mutationKey })) inspect.mutate();
             }}
           >
-            查看待确认操作
+            {isEn ? 'Review Approvals' : '查看待确认操作'}
           </button>
           <span role="status" className="review-note">
-            {busy ? '正在联系原会话…' : notice}
+            {busy ? (isEn ? 'Contacting session…' : '正在联系原会话…') : notice}
           </span>
         </div>
         {failure && (

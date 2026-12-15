@@ -33,7 +33,7 @@ await mkdir(dirname(outdir), { recursive: true });
 const staging = await mkdtemp(join(dirname(outdir), '.' + basename(outdir) + '-build-'));
 try {
   const entryPoints = showcaseOnly
-    ? ['src/main.tsx', 'src/app.css']
+    ? ['src/main.tsx', 'src/app.css', 'src/docs-site/main.tsx', 'src/docs-site/docs.css']
     : ['src/main.tsx', 'src/app.css', 'src/vue-preview.ts', 'src/vue-preview.css'];
   const { metafile } = await build({
     entryPoints,
@@ -77,16 +77,56 @@ try {
   }
 
   if (showcaseOnly) {
-    const meta = [
+    const repoRoot = resolve('../..');
+    await cp(join(repoRoot, 'docs/images'), staging + '/images', { recursive: true });
+    const docSources = {
+      'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
+      workspace: { zh: 'docs/workspace.md', en: 'docs/workspace.en.md' },
+      'multi-device': { zh: 'docs/multi-device.md', en: 'docs/multi-device.en.md' },
+      'zero-server-tailscale': {
+        zh: 'docs/zero-server-tailscale.md',
+        en: 'docs/zero-server-tailscale.en.md',
+      },
+      api: { zh: 'docs/api.md', en: 'docs/api.en.md' },
+      architecture: { zh: 'docs/integration.md', en: 'docs/architecture.md' },
+      'runtime-extensions': {
+        zh: 'docs/runtime-extensions.md',
+        en: 'docs/runtime-extensions.en.md',
+      },
+      extensions: { zh: 'docs/extensions.md', en: 'docs/extensions.en.md' },
+      'hub-platform': { zh: 'packages/hub/README.md', en: 'packages/hub/README.md' },
+      development: { zh: 'docs/development.md', en: 'docs/development.en.md' },
+    };
+    const docsBundle = {};
+    for (const [slug, files] of Object.entries(docSources)) {
+      docsBundle[slug] = {
+        zh: await readFile(join(repoRoot, files.zh), 'utf8'),
+        en: await readFile(join(repoRoot, files.en), 'utf8'),
+      };
+    }
+    await writeFile(staging + '/docs-bundle.json', JSON.stringify(docsBundle));
+
+    const baseMeta = [
       `<meta name="pier-base" content="${basePrefix}" />`,
       `<meta name="pier-mode" content="showcase" />`,
     ].join('\n    ');
-    const showcaseHtml = page('src/main.tsx', 'src/app.css', meta).replace(
+    const portalHtml = page('src/docs-site/main.tsx', 'src/docs-site/docs.css', baseMeta).replace(
       /<title>.*?<\/title>/,
-      '<title>AI Pier — 开放的多设备 Agent 指挥作战样板间</title>',
+      '<title>AI Pier — Open Multi-Device Agent Substrate & Docs</title>',
     );
-    await writeFile(staging + '/index.html', showcaseHtml);
-    await writeFile(staging + '/404.html', showcaseHtml);
+    const demoHtml = page('src/main.tsx', 'src/app.css', baseMeta).replace(
+      /<title>.*?<\/title>/,
+      '<title>AI Pier — Interactive Showcase</title>',
+    );
+    await writeFile(staging + '/index.html', portalHtml);
+    await writeFile(staging + '/404.html', portalHtml);
+    await mkdir(staging + '/demo', { recursive: true });
+    await writeFile(staging + '/demo/index.html', demoHtml);
+    await mkdir(staging + '/examples', { recursive: true });
+    await writeFile(
+      staging + '/examples/index.html',
+      `<!doctype html><meta http-equiv="refresh" content="0;url=${basePrefix}demo/"><a href="${basePrefix}demo/">Open AI Pier Demo</a>`,
+    );
     await writeFile(staging + '/.nojekyll', '');
   } else {
     await writeFile(staging + '/index.html', page('src/main.tsx', 'src/app.css'));

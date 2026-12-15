@@ -198,7 +198,14 @@ function Preview({
             setRun(!run);
           }}
         >
-          {run ? '停止预览' : '运行预览'}
+          {typeof document !== 'undefined' &&
+          document.documentElement.lang.toLowerCase().startsWith('en')
+            ? run
+              ? 'Stop Preview'
+              : 'Run Preview'
+            : run
+              ? '停止预览'
+              : '运行预览'}
         </button>
       </header>
       {run && (

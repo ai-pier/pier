@@ -226,7 +226,14 @@ export function UserBubble({
       <div className="flow-user-meta">
         {long && (
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {open ? '收起' : '展开'}
+            {typeof document !== 'undefined' &&
+            document.documentElement.lang.toLowerCase().startsWith('en')
+              ? open
+                ? 'Collapse'
+                : 'Expand'
+              : open
+                ? '收起'
+                : '展开'}
           </button>
         )}
         {first.at && <Stamp at={first.at} pinned={pinnedTime} />}

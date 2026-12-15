@@ -171,6 +171,34 @@ test(
     await protocolDialog.getByText('设计初心：能力底座开放，样板间可拆可换').waitFor();
     await protocolDialog.getByRole('button', { name: '关闭' }).click();
 
+    // 3. Switch Showcase to English (EN) and verify bilingual UI + fixtures + URL sync
+    await page.getByTestId('locale-en').click();
+    assert.equal(new URL(page.url()).searchParams.get('lang'), 'en');
+    await page.getByRole('heading', { name: 'Session Mesh' }).waitFor();
+    await page.getByRole('button', { name: 'Simulate Cross-Device Review' }).waitFor();
+    await page.getByTestId('showcase-card-console').click();
+    await page
+      .getByTestId('showcase-card-console')
+      .getByText('Cross-Device @Context & Multi-Session Console')
+      .waitFor();
+    await page
+      .getByTestId('message-mention')
+      .first()
+      .getByText('@Investigate Payment Callback Timeout')
+      .waitFor();
+    await page
+      .getByLabel('Interactive showcase guide')
+      .getByRole('button', { name: 'Open Substrate' })
+      .click();
+    const enProtocol = page.getByRole('dialog', { name: 'Open Capability Substrate' });
+    await enProtocol.getByText('Design Philosophy: Open Substrate First').waitFor();
+    await enProtocol.getByRole('button', { name: 'Close' }).click();
+
+    // Switch cleanly back to Chinese (ZH)
+    await page.getByTestId('locale-zh').click();
+    assert.equal(new URL(page.url()).searchParams.get('lang'), 'zh');
+    await page.getByTestId('showcase-card-console').getByText('跨设备上下文直供').waitFor();
+
     assert.equal(new URL(page.url()).pathname, '/examples/');
     assert.deepEqual(requests, []);
     assert.deepEqual(errors, []);

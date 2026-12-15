@@ -47,6 +47,7 @@ import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
 import { Icon } from './Icon.tsx';
+import { LocaleProvider, useLocale } from './i18n.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import {
@@ -298,6 +299,7 @@ function Workspace({
   onGranted(token: string): void;
   demo?: DemoSource;
 }) {
+  const { isEn } = useLocale();
   const cache = useQueryClient();
   const { theme, toggle: toggleTheme } = useTheme();
   const lifecycle = useMemo(
@@ -546,14 +548,20 @@ function Workspace({
 
   const demoControls = demo && (
     <details className="demo-controls">
-      <summary>演示数据 · 连接与缓存</summary>
+      <summary>{isEn ? 'Demo Data · Stream & Cache' : '演示数据 · 连接与缓存'}</summary>
       <div className="demo-controls-buttons">
         <button
           type="button"
           className="text-button"
           onClick={disconnected ? () => demo.reconnect() : demo.disconnect}
         >
-          {disconnected ? '重连并补读' : '断开事件'}
+          {disconnected
+            ? isEn
+              ? 'Reconnect & Resync'
+              : '重连并补读'
+            : isEn
+              ? 'Disconnect SSE'
+              : '断开事件'}
         </button>
         <button
           type="button"
@@ -565,12 +573,16 @@ function Workspace({
             const result = await cache.fetchQuery({ ...options, staleTime: 0 });
             setDemoResult(
               previous === result
-                ? '版本未变，已复用缓存。'
-                : `取到最近 ${result.conversation.exchanges.length} 轮。`,
+                ? isEn
+                  ? 'Revision unchanged — ETag cache reused.'
+                  : '版本未变，已复用缓存。'
+                : isEn
+                  ? `Fetched last ${result.conversation.exchanges.length} turns.`
+                  : `取到最近 ${result.conversation.exchanges.length} 轮。`,
             );
           }}
         >
-          读最近 2 轮
+          {isEn ? 'Read Last 2 Turns' : '读最近 2 轮'}
         </button>
       </div>
       {demoResult && <p role="status">{demoResult}</p>}
@@ -639,7 +651,7 @@ function Workspace({
               attentionError={attentionError}
               onDismissAttention={dismissAttention}
               onRestoreAttention={restoreAttention}
-              demo={demo ? '样板间会话' : undefined}
+              demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
               demoControls={demoControls}
               forcedTriage={forcedTriage}
               onClearForcedTriage={() => setForcedTriage(undefined)}
@@ -668,7 +680,9 @@ function Workspace({
                     from: fromSessionId,
                     to: item.sessionId,
                     kind: 'query',
-                    label: `在消息中提及 @${item.title || item.sessionId}`,
+                    label: isEn
+                      ? `Mentioned @${item.title || item.sessionId} in message`
+                      : `在消息中提及 @${item.title || item.sessionId}`,
                     at: new Date().toISOString(),
                     status: 'done',
                   });
@@ -710,9 +724,14 @@ function Workspace({
             if (e.target === e.currentTarget) setDrawerSessionId('');
           }}
         >
-          <div className="slide-drawer" role="dialog" aria-modal="true" aria-label="穿透会话检查器">
+          <div
+            className="slide-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={isEn ? 'Live Peer Session Inspector' : '穿透会话检查器'}
+          >
             <div className="slide-drawer-bar">
-              <span>穿透下钻 · 实时原位会话</span>
+              <span>{isEn ? 'Live Peer Session · Slide-Over' : '穿透下钻 · 实时原位会话'}</span>
               <div style={{ display: 'flex', gap: 6 }}>
                 <button
                   type="button"
@@ -720,12 +739,12 @@ function Workspace({
                   style={{ height: 26, fontSize: 12 }}
                   onClick={() => openInConsole(drawerSessionId)}
                 >
-                  在主工作台打开
+                  {isEn ? 'Open in Console' : '在主工作台打开'}
                 </button>
                 <button
                   type="button"
                   className="icon-button"
-                  aria-label="关闭抽屉"
+                  aria-label={isEn ? 'Close drawer' : '关闭抽屉'}
                   onClick={() => setDrawerSessionId('')}
                 >
                   <Icon name="close" size={16} />
@@ -756,7 +775,9 @@ function Workspace({
                     from: fromSessionId,
                     to: item.sessionId,
                     kind: 'query',
-                    label: `在消息中提及 @${item.title || item.sessionId}`,
+                    label: isEn
+                      ? `Mentioned @${item.title || item.sessionId} in message`
+                      : `在消息中提及 @${item.title || item.sessionId}`,
                     at: new Date().toISOString(),
                     status: 'done',
                   });
@@ -885,22 +906,30 @@ if (
   location.pathname === '/examples/index.html'
 ) {
   const { createExampleSource } = await import('./examples-source.ts');
-  function DemoWorkspace() {
+  function DemoWorkspaceInner() {
+    const { locale } = useLocale();
     const [scenario] = useState<DemoScenarioId>(() => {
       const params = new URLSearchParams(location.search);
       const id = params.get('scenario') ?? params.get('view');
       return demoScenarioOptions.find((item) => item.id === id)?.id ?? 'context';
     });
-    const demo = useMemo(() => createExampleSource(scenario), [scenario]);
+    const demo = useMemo(() => createExampleSource(scenario, locale), [scenario, locale]);
     const queries = useMemo(
       () => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 1500 } } }),
       [demo],
     );
     useEffect(() => demo.close, [demo]);
     return (
-      <QueryClientProvider key={scenario} client={queries}>
+      <QueryClientProvider key={`${scenario}:${locale}`} client={queries}>
         <Workspace api={demo.client} onGranted={() => {}} demo={demo} />
       </QueryClientProvider>
+    );
+  }
+  function DemoWorkspace() {
+    return (
+      <LocaleProvider>
+        <DemoWorkspaceInner />
+      </LocaleProvider>
     );
   }
   root.render(<DemoWorkspace />);

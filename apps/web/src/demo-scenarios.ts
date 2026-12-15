@@ -1,3 +1,16 @@
+import type { UiLocale } from './i18n.tsx';
+
+export interface DemoScenarioSpec {
+  id: DemoScenarioId;
+  label: string;
+  title: string;
+  eyebrow: string;
+  goal: string;
+  action: string;
+  task: string;
+  report: string;
+}
+
 export const demoScenarios = {
   context: {
     id: 'context',
@@ -23,7 +36,36 @@ export const demoScenarios = {
   },
 } as const;
 
+export const demoScenariosEn: Record<DemoScenarioId, DemoScenarioSpec> = {
+  context: {
+    id: 'context',
+    label: 'Showcase · Cross-Device @Context Handoff (Mac Codex ↔ Linux Agy)',
+    title: 'Cross-Device @Session Context Handoff & Multi-Device Console',
+    eyebrow: 'Cross-Device Context Handoff · Mac Codex ↔ Linux Devbox Agy App',
+    goal: 'Type @ inside a Mac Codex session to pass live context from a Linux devbox Agy App investigation — zero copy-paste, with focused triage, QuickJS HTML dashboard, and SSE resync.',
+    action: 'Verify Cross-Device Fix',
+    task: 'Using the streaming flush root cause found in the Linux devbox Agy session, summarize the fix and P99 benchmark comparison.',
+    report:
+      'Verified fix using context from the Linux Devbox Agy App session: payment callback streaming now flushes per chunk immediately, reducing P99 TTFB latency from 74 ms to 42 ms (-42%), with 1,000+ session load tests and SSE resync passing.',
+  },
+  mesh: {
+    id: 'mesh',
+    label: 'Showcase · All-to-All Mesh Collaboration',
+    title: 'Cross-Device Peer Discovery & Multi-Model Review Mesh',
+    eyebrow: 'Mesh Collaboration · All-to-All Discovery, Read & Cross-Review',
+    goal: 'Break session silos: let sessions across machines and runtimes query context, share local screenshots, and run cross-model reviews.',
+    action: 'Trigger Cross-Model Review',
+    task: 'Read the latest context from the Mac UI session and Linux load-test session, then run a cross-model review.',
+    report:
+      'Completed cross-device mesh review: Mac UI changes match the gateway contract, Linux load tests confirm P99 latency dropped 42%, and the read-only security reviewer verified idempotency boundaries with zero regressions.',
+  },
+};
+
 export type DemoScenarioId = keyof typeof demoScenarios;
+
+export function getDemoScenario(id: DemoScenarioId, locale: UiLocale = 'zh'): DemoScenarioSpec {
+  return locale === 'en' ? demoScenariosEn[id] : demoScenarios[id];
+}
 
 export const demoScenarioOptions = Object.values(demoScenarios).map(({ id, label }) => ({
   id: id as DemoScenarioId,
