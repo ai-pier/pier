@@ -18,6 +18,9 @@ import { replyImageSchema, validateReplyImages } from './reply-images.ts';
 import {
   PierError,
   historyLimits,
+  matterContextModes,
+  matterLimits,
+  matterSessionRoles,
   replyImageLimits,
   agentIdPattern,
   pierMcpAccessModes,
@@ -31,6 +34,7 @@ import {
   shareModes,
   type Activity,
   type Agent,
+  type CreateMatterContext,
   type Detail,
   type DeviceEnrollInput,
   type DevicePairCodeResult,
@@ -39,6 +43,7 @@ import {
   type PierMcpAccess,
   type ProbeProviderDraftInput,
   type ProviderWireApi,
+  type Receipt,
   type ReplyImage,
   type ReplySettings,
   type SessionList,
@@ -52,6 +57,8 @@ import {
   type UpsertProviderInput,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
+import type { PierServerExtension, PierServerExtensionHost } from '@ai-pier/core/runtime';
+import { createMattersExtension } from './extensions/matters/index.ts';
 import { accessLinkPattern, type SendJournal, type ShareGrant } from './journal.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
@@ -93,6 +100,8 @@ export interface ServerDependencies {
   onEvent?: HubEventListener;
   /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
   suggestOrigin?: () => Promise<string | undefined>;
+  /** Optional pluggable server extensions; defaults to built-in matters extension unless PIER_DISABLE_MATTERS=1. */
+  extensions?: readonly PierServerExtension[];
 }
 const params = {
   type: 'object',
@@ -134,6 +143,20 @@ const sessionMentionsSchema = {
       cwd: { type: 'string', maxLength: 1024 },
       mode: { enum: [...sessionMentionModes] },
     },
+  },
+};
+const createMatterContextSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['matterId'],
+  properties: {
+    matterId: { type: 'string', minLength: 1, maxLength: 128 },
+    role: { type: 'string', enum: [...matterSessionRoles] },
+    contextMode: { type: 'string', enum: [...matterContextModes] },
+    supervisorSessionId: { type: 'string', minLength: 1, maxLength: 200 },
+    goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
+    acceptanceCriteria: { type: 'string', maxLength: matterLimits.acceptanceChars },
+    maxAutoRounds: { type: 'integer', minimum: 0, maximum: matterLimits.maxAutoRounds },
   },
 };
 const providerIdParams = {
@@ -513,6 +536,7 @@ export function buildServer({
   policy,
   onEvent,
   suggestOrigin,
+  extensions,
 }: ServerDependencies) {
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
   const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
@@ -585,12 +609,16 @@ export function buildServer({
     const principal =
       context?.principal ??
       (context?.ownerId ? { id: context.ownerId, role: 'user' as const } : undefined);
-    if (!principal || principal.role === 'admin') return {};
+    const baseHeaders: Record<string, string> = {
+      'x-pier-internal-secret': internalAgentSecret,
+      'x-pier-agent-tool': '1',
+    };
+    if (!principal || principal.role === 'admin') return { headers: baseHeaders };
     const nonce = randomBytes(16).toString('base64url');
     internalPrincipals.set(nonce, principal);
     return {
       headers: {
-        'x-pier-internal-secret': internalAgentSecret,
+        ...baseHeaders,
         'x-pier-internal-principal': nonce,
       },
       cleanup: () => {
@@ -598,6 +626,225 @@ export function buildServer({
       },
     };
   });
+  const activeExtensions: readonly PierServerExtension[] =
+    extensions !== undefined
+      ? extensions
+      : process.env.PIER_DISABLE_MATTERS === '1'
+        ? []
+        : [createMattersExtension()];
+  const extensionRouteRegistrars: Array<(api: unknown) => void> = [];
+  const humanSendListeners = new Set<(sessionId: string) => void>();
+  const sessionCreatedListeners = new Set<
+    (info: {
+      sessionId: string;
+      agent: Agent;
+      cwd: string;
+      deviceId?: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      matterContext?: CreateMatterContext;
+    }) => void | Promise<void>
+  >();
+  const createPromptContributors: Array<
+    (input: {
+      text: string;
+      pierMcp?: PierMcpAccess;
+      matterContext: CreateMatterContext;
+    }) => Promise<string> | string
+  > = [];
+  const sendPromptContributors: Array<
+    (input: {
+      sessionId: string;
+      text: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      isHumanSend: boolean;
+    }) =>
+      | Promise<{ text: string; onDelivered?(): void | Promise<void> }>
+      | { text: string; onDelivered?(): void | Promise<void> }
+  > = [];
+
+  async function applyCreatePromptContributors(
+    text: string,
+    pierMcp: PierMcpAccess | undefined,
+    matterContext: CreateMatterContext | undefined,
+  ): Promise<string> {
+    if (!matterContext || !createPromptContributors.length) return text;
+    let next = text;
+    for (const contributor of createPromptContributors) {
+      next = await contributor({ text: next, pierMcp, matterContext });
+    }
+    return next;
+  }
+
+  async function applySendPromptContributors(input: {
+    sessionId: string;
+    text: string;
+    requestId: string;
+    pierMcp?: PierMcpAccess;
+    isHumanSend: boolean;
+  }): Promise<{ text: string; onDelivered: Array<() => void | Promise<void>> }> {
+    if (!sendPromptContributors.length) return { text: input.text, onDelivered: [] };
+    let next = input.text;
+    const onDelivered: Array<() => void | Promise<void>> = [];
+    for (const contributor of sendPromptContributors) {
+      const result = await contributor({ ...input, text: next });
+      next = result.text;
+      if (result.onDelivered) onDelivered.push(result.onDelivered);
+    }
+    return { text: next, onDelivered };
+  }
+
+  async function notifySessionCreated(info: {
+    sessionId: string;
+    agent: Agent;
+    cwd: string;
+    deviceId?: string;
+    requestId: string;
+    pierMcp?: PierMcpAccess;
+    matterContext?: CreateMatterContext;
+  }) {
+    for (const listener of [...sessionCreatedListeners]) {
+      try {
+        await listener(info);
+      } catch (err) {
+        app.log.warn(
+          { error: err instanceof Error ? err.message : String(err), sessionId: info.sessionId },
+          'pier.extension.session_created_failed',
+        );
+      }
+    }
+  }
+
+  function isInternalAgentToolRequest(headers: Record<string, unknown>): boolean {
+    const rawSecret = headers['x-pier-internal-secret'];
+    const rawFlag = headers['x-pier-agent-tool'];
+    if (typeof rawSecret !== 'string' || rawFlag !== '1') return false;
+    const provided = Buffer.from(rawSecret);
+    return (
+      provided.length === internalAgentSecretBuf.length &&
+      timingSafeEqual(provided, internalAgentSecretBuf)
+    );
+  }
+
+  async function sendSystemCallbackMessage(
+    sessionId: string,
+    text: string,
+    requestId: string,
+  ): Promise<Receipt> {
+    if (service instanceof FederatedService && parseRemote(sessionId)) {
+      return (await service.dispatchRemote(sessionId, 'message', requestId, { text })) as Receipt;
+    }
+    if (hub?.store.operationRoute(requestId)) {
+      throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+    }
+    const { cwd, agent, deliver } = await service.prepareSend(
+      sessionId,
+      text,
+      undefined,
+      undefined,
+      requestId,
+    );
+    return journal.dispatch(
+      sessionId,
+      text,
+      requestId,
+      () => deliver((update) => events.stream({ id: sessionId, cwd, agent }, requestId, update)),
+      { cwd, kind: 'message' },
+    );
+  }
+
+  const extensionHost: PierServerExtensionHost = {
+    stateDir: journal.directory,
+    registerRoutes(register) {
+      extensionRouteRegistrars.push(register);
+    },
+    onEvent(listener) {
+      return events.subscribe(({ cwd, event }) => {
+        try {
+          listener(event, { cwd });
+        } catch (err) {
+          app.log.warn(
+            { error: err instanceof Error ? err.message : String(err) },
+            'pier.extension.event_failed',
+          );
+        }
+      });
+    },
+    onHumanSend(listener) {
+      humanSendListeners.add(listener);
+      return () => humanSendListeners.delete(listener);
+    },
+    onSessionCreated(listener) {
+      sessionCreatedListeners.add(listener);
+      return () => sessionCreatedListeners.delete(listener);
+    },
+    registerCreatePromptContributor(contributor) {
+      createPromptContributors.push(contributor);
+    },
+    registerSendPromptContributor(contributor) {
+      sendPromptContributors.push(contributor);
+    },
+    notifyWorkspaceChange() {
+      events.notifyDirectoryChange();
+    },
+    listSessions() {
+      return directory.read();
+    },
+    readSession(sessionId, recentTurns = 1) {
+      return events.read(sessionId, () =>
+        service.read(sessionId, { recentTurns, toolBodies: 'on-demand' }),
+      );
+    },
+    sendSystemMessage(sessionId, text, requestId) {
+      return sendSystemCallbackMessage(sessionId, text, requestId);
+    },
+    async createSession(input) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
+      const text = await applyCreatePromptContributors(
+        input.text,
+        input.pierMcp,
+        input.matterContext,
+      );
+      const creationPayload = {
+        agent: input.agent,
+        cwd: input.cwd,
+        text,
+        requestId: input.requestId,
+        ...(input.pierMcp && { pierMcp: input.pierMcp }),
+        ...(input.settings && { settings: input.settings }),
+      };
+      const receipt = isTargetRemote
+        ? await (async () => {
+            if (!(service instanceof FederatedService)) {
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            }
+            return service.createRemoteSession(input.deviceId!, {
+              ...creationPayload,
+              pierMcp: input.pierMcp ?? 'read-write',
+            });
+          })()
+        : await createNativeSession(service, journal, events, creationPayload);
+      if (receipt.sessionId) {
+        await notifySessionCreated({
+          sessionId: receipt.sessionId,
+          agent: input.agent,
+          cwd: input.cwd,
+          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
+          requestId: input.requestId,
+          pierMcp: input.pierMcp,
+          matterContext: input.matterContext,
+        });
+      }
+      return receipt;
+    },
+    log(level, msg, fields) {
+      if (fields) app.log[level](fields, msg);
+      else app.log[level](msg);
+    },
+  };
+  const extensionsReady = Promise.all(activeExtensions.map((ext) => ext.register(extensionHost)));
   const unsubscribeOnEvent = onEvent
     ? events.subscribe(({ cwd, event }) => {
         const { deviceId, ownerId } = resolveSessionOwner(hub, event.sessionId);
@@ -1531,7 +1778,7 @@ export function buildServer({
         if (!parsed.success) throw new PierError('invalid_request', '新会话请求无效。', 400);
         if (hub?.store.joined())
           throw new PierError('workspace_requires_center', '请通过汇总中心新建会话。', 409);
-        const { deviceId, mentions, ...creation } = parsed.data;
+        const { deviceId, mentions, matterContext, ...creation } = parsed.data;
         const principal = principals.get(req);
         if (principal?.role === 'user') {
           const target = hub?.store.get(deviceId);
@@ -1555,17 +1802,36 @@ export function buildServer({
                   : undefined,
             })
           : undefined;
-        const effectiveCreation = resolvedMentions
-          ? { ...creation, text: resolvedMentions.text }
-          : creation;
-        if (isTargetRemote) {
-          if (!(service instanceof FederatedService))
-            throw new PierError('device_not_found', '设备不存在。', 404);
-          return service.createRemoteSession(deviceId, effectiveCreation);
+        const withMentions = resolvedMentions ? resolvedMentions.text : creation.text;
+        const contributedText = await applyCreatePromptContributors(
+          withMentions,
+          creation.pierMcp,
+          matterContext,
+        );
+        const effectiveCreation = { ...creation, text: contributedText };
+        const receipt = isTargetRemote
+          ? await (async () => {
+              if (!(service instanceof FederatedService))
+                throw new PierError('device_not_found', '设备不存在。', 404);
+              return service.createRemoteSession(deviceId, effectiveCreation);
+            })()
+          : await (async () => {
+              if (hub?.store.operationRoute(effectiveCreation.requestId))
+                throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+              return createNativeSession(service, journal, events, effectiveCreation);
+            })();
+        if (receipt.sessionId) {
+          await notifySessionCreated({
+            sessionId: receipt.sessionId,
+            agent: effectiveCreation.agent,
+            cwd: effectiveCreation.cwd,
+            ...(isTargetRemote && { deviceId }),
+            requestId: effectiveCreation.requestId,
+            pierMcp: effectiveCreation.pierMcp,
+            matterContext,
+          });
         }
-        if (hub?.store.operationRoute(effectiveCreation.requestId))
-          throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-        return createNativeSession(service, journal, events, effectiveCreation);
+        return receipt;
       });
       api.post(
         '/agent-tools',
@@ -1759,6 +2025,7 @@ export function buildServer({
                 settings: replySettingsSchema,
                 mentions: sessionMentionsSchema,
                 pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+                matterContext: createMatterContextSchema,
               },
             },
           },
@@ -1767,7 +2034,9 @@ export function buildServer({
           requireAdmin(req);
           if (hub?.store.operationRoute(req.body.requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-          const { mentions, ...rest } = req.body;
+          const { mentions, matterContext, ...rest } = req.body as typeof req.body & {
+            matterContext?: CreateMatterContext;
+          };
           const resolved = mentions?.length
             ? await resolveAndFormatMentions({
                 text: rest.text,
@@ -1778,12 +2047,27 @@ export function buildServer({
                 directory,
               })
             : undefined;
-          return createNativeSession(
-            service,
-            journal,
-            events,
-            resolved ? { ...rest, text: resolved.text } : rest,
+          const withMentions = resolved ? resolved.text : rest.text;
+          const contributedText = await applyCreatePromptContributors(
+            withMentions,
+            rest.pierMcp,
+            matterContext,
           );
+          const receipt = await createNativeSession(service, journal, events, {
+            ...rest,
+            text: contributedText,
+          });
+          if (receipt.sessionId) {
+            await notifySessionCreated({
+              sessionId: receipt.sessionId,
+              agent: rest.agent,
+              cwd: rest.cwd,
+              requestId: rest.requestId,
+              pierMcp: rest.pierMcp,
+              matterContext,
+            });
+          }
+          return receipt;
         },
       );
       api.get<{ Params: { id: string }; Querystring: TranscriptReadOptions & { turns?: string } }>(
@@ -1922,9 +2206,20 @@ export function buildServer({
           if (!rawText.trim() && !images?.length && !mentions?.length)
             throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
           let text = rawText;
+          let cachedCatalog: SessionList | undefined;
+          const loadCatalogOnce = async () => {
+            if (!cachedCatalog) {
+              cachedCatalog = await directory.read().catch(() => ({
+                sessions: [],
+                issues: [],
+                catalog: { revision: 0 },
+              }));
+            }
+            return cachedCatalog;
+          };
           if (mentions?.length) {
             const principal = principals.get(req);
-            const catalog = await directory.read().catch(() => ({ sessions: [] }));
+            const catalog = await loadCatalogOnce();
             const receiver = catalog.sessions.find((s) => s.id === req.params.id);
             const resolved = await resolveAndFormatMentions({
               text: rawText,
@@ -1941,12 +2236,53 @@ export function buildServer({
             });
             text = resolved.text;
           }
-          if (service instanceof FederatedService && parseRemote(req.params.id))
-            return service.dispatchRemote(req.params.id, 'message', requestId, {
+          const isHumanSend = !isInternalAgentToolRequest(req.headers);
+          let onSendDelivered: Array<() => void | Promise<void>> = [];
+          if (!shareGrants.has(req) && sendPromptContributors.length > 0) {
+            const catalog = await loadCatalogOnce();
+            const receiver = catalog.sessions.find((s) => s.id === req.params.id);
+            const contributed = await applySendPromptContributors({
+              sessionId: req.params.id,
               text,
-              ...(images?.length && { images }),
-              ...(settings && { settings }),
+              requestId,
+              pierMcp: receiver?.pierMcp,
+              isHumanSend,
             });
+            text = contributed.text;
+            onSendDelivered = contributed.onDelivered;
+          }
+          if (isHumanSend) {
+            for (const listener of [...humanSendListeners]) {
+              try {
+                listener(req.params.id);
+              } catch {
+                // Ignore extension hook errors on human sends.
+              }
+            }
+          }
+          const commitSendDelivered = async () => {
+            for (const cb of onSendDelivered) {
+              try {
+                await cb();
+              } catch {
+                // Keep send acknowledgement resilient to extension post-hooks.
+              }
+            }
+          };
+          if (service instanceof FederatedService && parseRemote(req.params.id)) {
+            const remoteReceipt = await service.dispatchRemote(
+              req.params.id,
+              'message',
+              requestId,
+              {
+                text,
+                ...(images?.length && { images }),
+                ...(settings && { settings }),
+              },
+            );
+            await commitSendDelivered();
+            return remoteReceipt;
+          }
           if (hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           // Authorize before serving a retained receipt, including after a change of project scope.
@@ -1973,6 +2309,7 @@ export function buildServer({
             },
             { cwd, kind: 'message', images: fingerprints, settings },
           );
+          await commitSendDelivered();
           req.log.info(
             {
               session: req.params.id,
@@ -2452,6 +2789,17 @@ export function buildServer({
           return { ok: true };
         },
       );
+      await extensionsReady;
+      if (extensionRouteRegistrars.length) {
+        await api.register(async (extApi) => {
+          extApi.addHook('onRequest', async (req) => {
+            requireAdmin(req);
+          });
+          for (const register of extensionRouteRegistrars) {
+            register(extApi);
+          }
+        });
+      }
     },
     { prefix: '/api' },
   );
@@ -2462,6 +2810,16 @@ export function buildServer({
   }
   app.addHook('onClose', async () => {
     try {
+      for (const ext of activeExtensions) {
+        try {
+          await ext.close?.();
+        } catch (err) {
+          app.log.warn(
+            { extension: ext.id, error: err instanceof Error ? err.message : String(err) },
+            'pier.extension.close_failed',
+          );
+        }
+      }
       await node?.close();
       await observer.close();
       await service.close();

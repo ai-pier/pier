@@ -1,4 +1,8 @@
 import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { text as readText } from 'node:stream/consumers';
@@ -1215,6 +1219,209 @@ shareCommand
   .action(async (sessionId: string, shareId: string) =>
     output(await client().revokeSessionShare(sessionId, shareId)),
   );
+const matterCommand = program
+  .command('matter')
+  .description('管理多级事项分组、共享记忆与多主会话递归托管');
+matterCommand
+  .command('list')
+  .description('查看事项工作区快照或按父事项列出')
+  .option('--parent <matterId>', '按父事项 ID 筛选（传 root 仅看根级）')
+  .option('--all', '包含已归档事项')
+  .action(async (opts: { parent?: string; all?: boolean }) =>
+    output(
+      opts.parent !== undefined
+        ? await client().listMatters({
+            parentId: opts.parent === 'root' ? null : opts.parent,
+            includeArchived: !!opts.all,
+          })
+        : await client().mattersWorkspace(),
+    ),
+  );
+matterCommand
+  .command('create <title>')
+  .description('创建事项或子事项分组')
+  .option('--parent <matterId>', '上级事项 ID（支持多级嵌套）')
+  .option('--summary <text>', '事项背景与目标说明')
+  .option('--max-auto-rounds <n>', '默认自动推进打回上限（0-10）')
+  .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
+  .action(
+    async (
+      title: string,
+      opts: { parent?: string; summary?: string; maxAutoRounds?: string; autoWake?: boolean },
+    ) =>
+      output(
+        await client().createMatter({
+          title,
+          ...(opts.parent && { parentId: opts.parent }),
+          ...(opts.summary && { summary: opts.summary }),
+          policy: {
+            ...(opts.maxAutoRounds !== undefined && {
+              defaultMaxAutoRounds: Number(opts.maxAutoRounds),
+            }),
+            ...(opts.autoWake === false && { autoWakeSupervisors: false }),
+          },
+        }),
+      ),
+  );
+matterCommand
+  .command('show <matterId>')
+  .description('查看事项上下文、继承记忆、成员会话与托管进度')
+  .option('--session <sessionId>', '可选聚焦会话 ID')
+  .action(async (matterId: string, opts: { session?: string }) =>
+    output(await client().getMatter(matterId, { sessionId: opts.session })),
+  );
+matterCommand
+  .command('assign <matterId> <sessionId>')
+  .description('将会话归入事项（默认仅归类，零注入）')
+  .option('--role <role>', '角色：member 或 coordinator', 'member')
+  .option('--mode <mode>', '协作模式：organize（仅归类）或 collaborate（参与协作）', 'organize')
+  .action(
+    async (
+      matterId: string,
+      sessionId: string,
+      opts: { role: 'member' | 'coordinator'; mode: 'organize' | 'collaborate' },
+    ) =>
+      output(
+        await client().assignSessionMatter(matterId, {
+          sessionId,
+          role: opts.role,
+          contextMode: opts.mode,
+        }),
+      ),
+  );
+matterCommand
+  .command('unassign <sessionId>')
+  .description('将会话移出事项，恢复为独立会话')
+  .action(async (sessionId: string) => output(await client().unassignSessionMatter(sessionId)));
+matterCommand
+  .command('memory <matterId>')
+  .description('查看或写入事项共享记忆（自动展示父级继承记忆）')
+  .option('--set <key>', '写入或更新指定 key 的记忆')
+  .option('--title <title>', '记忆标题（配合 --set）')
+  .option('--content <text>', '记忆正文（配合 --set）')
+  .option('--delete <key>', '删除指定 key 的记忆')
+  .action(
+    async (
+      matterId: string,
+      opts: { set?: string; title?: string; content?: string; delete?: string },
+    ) => {
+      if (opts.delete) return output(await client().deleteMatterMemory(matterId, opts.delete));
+      if (opts.set) {
+        if (!opts.title || !opts.content) {
+          throw new InvalidArgumentError('--set 需要同时提供 --title 和 --content');
+        }
+        return output(
+          await client().upsertMatterMemory(matterId, {
+            key: opts.set,
+            title: opts.title,
+            content: opts.content,
+            updatedBy: 'cli',
+          }),
+        );
+      }
+      return output(await client().getMatterMemory(matterId));
+    },
+  );
+matterCommand
+  .command('delegate <matterId> <supervisorSessionId> <childSessionId>')
+  .description('建立递归托管关系（支持多主会话与多层主控托管主控）')
+  .requiredOption('--goal <text>', '子任务目标')
+  .option('--acceptance <text>', '验收标准')
+  .option('--max-auto-rounds <n>', '自动推进轮次上限')
+  .action(
+    async (
+      matterId: string,
+      supervisorSessionId: string,
+      childSessionId: string,
+      opts: { goal: string; acceptance?: string; maxAutoRounds?: string },
+    ) =>
+      output(
+        await client().createDelegation({
+          matterId,
+          supervisorSessionId,
+          childSessionId,
+          goal: opts.goal,
+          ...(opts.acceptance && { acceptanceCriteria: opts.acceptance }),
+          ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: Number(opts.maxAutoRounds) }),
+        }),
+      ),
+  );
+matterCommand
+  .command('escalate <delegationId>')
+  .description('将托管任务升级至工作台「待介入」')
+  .requiredOption('--reason <text>', '升级原因')
+  .option('--option <text...>', '可选建议方案（可重复传多次）')
+  .action(async (delegationId: string, opts: { reason: string; option?: string[] }) =>
+    output(
+      await client().escalateDelegation(delegationId, {
+        reason: opts.reason,
+        ...(opts.option?.length && { options: opts.option }),
+        raisedBy: 'cli',
+        toHuman: true,
+      }),
+    ),
+  );
+function resolveBundledSkillPath(): string {
+  const candidates = [
+    fileURLToPath(new URL('../../../skills/ai-pier/SKILL.md', import.meta.url)),
+    fileURLToPath(new URL('../../skills/ai-pier/SKILL.md', import.meta.url)),
+  ];
+  const found = candidates.find((p) => existsSync(p));
+  if (!found) {
+    throw new Error('未找到内置的 ai-pier SKILL.md，请确认 @ai-pier/cli 安装完整。');
+  }
+  return found;
+}
+const skillCommand = program
+  .command('skill')
+  .description('输出或安装内置的 ai-pier Agent Skill（帮助其他 Agent 零摸索掌握 pier CLI）');
+skillCommand
+  .command('print')
+  .description('将内置 ai-pier SKILL.md 原文输出到 stdout（供 Agent 自发现）')
+  .action(async () => {
+    const content = await readFile(resolveBundledSkillPath(), 'utf8');
+    process.stdout.write(content);
+  });
+skillCommand
+  .command('path')
+  .description('输出内置 ai-pier SKILL.md 绝对路径')
+  .action(() => {
+    output({ path: resolveBundledSkillPath() });
+  });
+skillCommand
+  .command('install')
+  .description('将 ai-pier Skill 安装到本机 Agent Skill 目录')
+  .addOption(
+    new Option('--target <target>', '安装目标目录集合')
+      .choices(['agents', 'claude', 'codex', 'all'])
+      .default('agents'),
+  )
+  .action(async (opts: { target: 'agents' | 'claude' | 'codex' | 'all' }) => {
+    const src = resolveBundledSkillPath();
+    const home = process.env.HOME || homedir();
+    const targets: string[] =
+      opts.target === 'all'
+        ? [
+            join(home, '.agents/skills/ai-pier/SKILL.md'),
+            join(home, '.claude/skills/ai-pier/SKILL.md'),
+            join(home, '.codex/skills/ai-pier/SKILL.md'),
+          ]
+        : [
+            join(
+              home,
+              opts.target === 'claude'
+                ? '.claude/skills/ai-pier/SKILL.md'
+                : opts.target === 'codex'
+                  ? '.codex/skills/ai-pier/SKILL.md'
+                  : '.agents/skills/ai-pier/SKILL.md',
+            ),
+          ];
+    for (const dest of targets) {
+      await mkdir(dirname(dest), { recursive: true });
+      await copyFile(src, dest);
+    }
+    output({ installed: targets, source: src });
+  });
 program
   .command('doctor')
   .description('检查连接和来源发现，不输出对话内容')

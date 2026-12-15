@@ -7,6 +7,7 @@ import {
   submissionProgress,
   type Agent,
   type Detail,
+  type MatterWorkspaceSnapshot,
   type ProviderProfile,
   type Session,
   type SessionMention,
@@ -71,6 +72,7 @@ export function Composer({
   onSwitchRuntime,
   onPreviewSession,
   onMentionSent,
+  mattersWorkspace,
 }: {
   id: string;
   detail: Detail;
@@ -86,6 +88,7 @@ export function Composer({
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
+  mattersWorkspace?: MatterWorkspaceSnapshot;
 }) {
   const { access } = detail;
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
@@ -134,6 +137,7 @@ export function Composer({
             currentCwd: detail.session.cwd,
             currentDeviceId: detail.session.device?.id,
             selectedIds: selectedMentionIds,
+            mattersWorkspace,
           })
         : [],
     [
@@ -144,6 +148,7 @@ export function Composer({
       detail.session.cwd,
       detail.session.device?.id,
       selectedMentionIds,
+      mattersWorkspace,
     ],
   );
 
@@ -707,6 +712,7 @@ export function Composer({
                   currentTitle={detail.session.title}
                   currentCwd={detail.session.cwd}
                   receiverDeviceId={remoteDeviceId}
+                  mattersWorkspace={mattersWorkspace}
                   selectedIds={selectedMentionIds}
                   highlightedIndex={mentionIndex}
                   onHighlightChange={setMentionIndex}

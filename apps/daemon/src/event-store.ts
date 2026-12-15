@@ -313,6 +313,9 @@ export class EventStore {
       ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
     this.bumpDirectory();
   }
+  notifyDirectoryChange() {
+    this.bumpDirectory();
+  }
   private bumpDirectory() {
     this.db.exec(`INSERT INTO event_settings VALUES('directory_revision','1')
       ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);

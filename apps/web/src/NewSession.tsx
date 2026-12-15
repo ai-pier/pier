@@ -5,6 +5,8 @@ import {
   nativeProviderId,
   sessionMentionLimits,
   type Agent,
+  type MatterSessionRole,
+  type MatterWorkspaceSnapshot,
   type ReplySettings,
   type Session,
   type SessionMention,
@@ -51,6 +53,8 @@ interface PendingCreation {
   proxyModel?: string;
   pierMcp?: boolean;
   mentions?: SessionMention[];
+  matterId?: string;
+  matterRole?: MatterSessionRole;
 }
 
 function pendingCreation(key: string): PendingCreation | undefined {
@@ -104,6 +108,8 @@ export function NewSession({
   close,
   demo = false,
   initialPreset = 'standard',
+  mattersWorkspace,
+  initialMatterContext,
   onCreated,
   onManageProviders,
 }: {
@@ -116,6 +122,8 @@ export function NewSession({
   close(): void;
   demo?: boolean;
   initialPreset?: CreationPreset;
+  mattersWorkspace?: MatterWorkspaceSnapshot;
+  initialMatterContext?: { matterId: string; role: MatterSessionRole };
   onCreated?(sessionId: string): void;
   onManageProviders?(): void;
 }) {
@@ -132,9 +140,22 @@ export function NewSession({
   );
   const [providerId, setProviderId] = useState(pending.current?.providerId ?? nativeProviderId);
   const [proxyModel, setProxyModel] = useState(pending.current?.proxyModel ?? '');
-  const [pierMcp, setPierMcp] = useState(
-    pending.current?.pierMcp === true || initialPreset !== 'standard',
+  const [matterId, setMatterId] = useState(
+    initialMatterContext?.matterId ?? pending.current?.matterId ?? '',
   );
+  const [matterRole, setMatterRole] = useState<MatterSessionRole>(
+    initialMatterContext?.role ?? pending.current?.matterRole ?? 'coordinator',
+  );
+  const [pierMcp, setPierMcp] = useState(
+    pending.current?.pierMcp === true ||
+      initialPreset !== 'standard' ||
+      !!initialMatterContext?.matterId,
+  );
+  const activeMatters = useMemo(
+    () => (mattersWorkspace?.matters ?? []).filter((m) => m.status === 'active'),
+    [mattersWorkspace],
+  );
+  const selectedMatter = activeMatters.find((m) => m.id === matterId);
 
   const inventory = useQuery({
     queryKey: ['new-session-devices'],
@@ -233,9 +254,11 @@ export function NewSession({
             currentCwd: cwd.trim(),
             currentDeviceId: deviceId || undefined,
             selectedIds: selectedMentionIds,
+            mattersWorkspace,
+            currentMatterId: matterId || undefined,
           })
         : [],
-    [mentionRange, sessions, cwd, deviceId, selectedMentionIds],
+    [mentionRange, sessions, cwd, deviceId, selectedMentionIds, mattersWorkspace, matterId],
   );
 
   function pickMention(target: Session) {
@@ -337,6 +360,7 @@ export function NewSession({
           proxyModel,
           pierMcp,
           mentions,
+          ...(matterId && { matterId, matterRole }),
         } satisfies PendingCreation),
       );
       const effectiveSettings: ReplySettings | undefined = usingProxy
@@ -348,6 +372,9 @@ export function NewSession({
         : permissionMode || modelSettings
           ? { ...modelSettings, ...(permissionMode && { permissionMode }) }
           : undefined;
+      const matterContext = matterId
+        ? { matterId, role: matterRole, contextMode: 'collaborate' as const }
+        : undefined;
       const receipt = deviceId
         ? await client.createWorkspaceSession({
             deviceId,
@@ -357,12 +384,14 @@ export function NewSession({
             requestId: request.current,
             ...(effectiveSettings && { settings: effectiveSettings }),
             ...(mentions.length && { mentions }),
+            ...(matterContext && { matterContext }),
           })
         : await client.create(agent, cwd.trim(), text, request.current, {
             images: await encodeImages(photos),
             settings: effectiveSettings,
             ...(mentions.length && { mentions }),
             ...(pierMcp && { pierMcp: 'read-write' }),
+            ...(matterContext && { matterContext }),
           });
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
@@ -377,6 +406,7 @@ export function NewSession({
       navigate(receipt.sessionId);
       close();
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
+      if (matterId) void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
     } catch (cause) {
       setError(problem(cause));
     } finally {
@@ -496,6 +526,47 @@ export function NewSession({
             />
           </div>
 
+          {activeMatters.length > 0 && (
+            <div className="launch-matter-row" data-testid="new-session-matter-row">
+              <Icon name="folder" size={13} />
+              <select
+                aria-label="所属事项"
+                value={matterId}
+                disabled={busy}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setMatterId(next);
+                  if (next && capabilities.data?.pierMcp) setPierMcp(true);
+                  changed();
+                }}
+              >
+                <option value="">独立会话（零事项注入）</option>
+                {activeMatters.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    事项：{m.title}
+                  </option>
+                ))}
+              </select>
+              {selectedMatter && (
+                <select
+                  aria-label="事项角色"
+                  value={matterRole}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setMatterRole(event.target.value as MatterSessionRole);
+                    changed();
+                  }}
+                >
+                  <option value="coordinator">主控会话</option>
+                  <option value="member">协作子会话</option>
+                </select>
+              )}
+              {selectedMatter && (
+                <small className="launch-matter-hint">仅此事项会话可按需拉取共享记忆</small>
+              )}
+            </div>
+          )}
+
           <div className="launch-composer-box" ref={composerBoxRef}>
             {mentions.length > 0 && (
               <SessionMentionChips
@@ -591,6 +662,8 @@ export function NewSession({
                 searchable={mentionButtonOpen && !mentionRange}
                 currentCwd={cwd.trim()}
                 receiverDeviceId={deviceId || undefined}
+                mattersWorkspace={mattersWorkspace}
+                currentMatterId={matterId || undefined}
                 selectedIds={selectedMentionIds}
                 highlightedIndex={mentionIndex}
                 onHighlightChange={setMentionIndex}

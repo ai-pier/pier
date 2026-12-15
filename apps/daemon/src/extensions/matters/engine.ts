@@ -1,0 +1,403 @@
+import { randomUUID } from 'node:crypto';
+import {
+  PierError,
+  extractMentionDigest,
+  formatMatterCallbackEnvelope,
+  matterLimits,
+  type Activity,
+  type MatterCallbackEventItem,
+  type MatterDelegation,
+  type PierEvent,
+  type Session,
+} from '@ai-pier/core';
+import type { PierServerExtensionHost } from '@ai-pier/core/runtime';
+import type { MattersStore } from './store.ts';
+
+const DIGEST_READ_TIMEOUT_MS = 4500;
+
+function eventActivityState(event: PierEvent): Activity['state'] | undefined {
+  if (
+    (event.type === 'session.activity' || event.type === 'session.discovered') &&
+    event.activity
+  ) {
+    return event.activity.state;
+  }
+  if (event.type === 'turn.started') return 'running';
+  if (event.type === 'turn.completed') return 'idle';
+  if (event.type === 'turn.failed') return 'failed';
+  if (event.type === 'turn.interrupted') return 'interrupted';
+  return undefined;
+}
+
+function isTerminalTurnEvent(event: PierEvent): boolean {
+  return (
+    event.type === 'turn.completed' ||
+    event.type === 'turn.failed' ||
+    event.type === 'turn.interrupted'
+  );
+}
+
+export class RecursiveDelegationEngine {
+  private readonly store: MattersStore;
+  private readonly host: PierServerExtensionHost;
+  private readonly coalesceMs: number;
+  private readonly activityBySession = new Map<string, Activity['state']>();
+  private readonly flushTimers = new Map<string, NodeJS.Timeout>();
+  private readonly flushing = new Set<string>();
+  private closed = false;
+
+  constructor(
+    store: MattersStore,
+    host: PierServerExtensionHost,
+    options?: { coalesceMs?: number },
+  ) {
+    this.store = store;
+    this.host = host;
+    this.coalesceMs = options?.coalesceMs ?? 800;
+  }
+
+  close() {
+    this.closed = true;
+    for (const timer of this.flushTimers.values()) clearTimeout(timer);
+    this.flushTimers.clear();
+  }
+
+  /** Called right after dispatching a fresh child session so its first idle transition triggers review. */
+  markChildRunning(delegationId: string, childSessionId: string) {
+    this.activityBySession.set(childSessionId, 'running');
+    this.store.transitionDelegation(delegationId, {
+      status: 'active',
+      lastChildActivity: 'running',
+      pendingCallback: false,
+    });
+  }
+
+  /** Sync initial activity if a delegation is attached to an already-running child session. */
+  observeDelegationCreated(delegation: MatterDelegation) {
+    const state = this.activityBySession.get(delegation.childSessionId);
+    if (state === 'running' || state === 'waiting-approval') {
+      this.store.transitionDelegation(delegation.id, {
+        status: state === 'waiting-approval' ? 'waiting-approval' : 'active',
+        lastChildActivity: state,
+      });
+    }
+  }
+
+  handleHumanSend(sessionId: string) {
+    if (this.closed) return;
+    const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
+    let changed = false;
+    for (const delegation of incoming) {
+      if (
+        delegation.status === 'active' ||
+        delegation.status === 'reviewing' ||
+        delegation.status === 'waiting-approval'
+      ) {
+        this.store.transitionDelegation(delegation.id, {
+          status: 'paused-by-human',
+          pendingCallback: false,
+          lastSummary: '用户已手动接管该子会话，已暂停自动回调。',
+        });
+        changed = true;
+      }
+    }
+    if (changed) this.host.notifyWorkspaceChange();
+  }
+
+  handleEvent(event: PierEvent) {
+    if (this.closed) return;
+    const nextState = eventActivityState(event);
+    if (!nextState) return;
+    const sessionId = event.sessionId;
+    const prevState = this.activityBySession.get(sessionId);
+    this.activityBySession.set(sessionId, nextState);
+
+    if (nextState === 'waiting-approval') {
+      const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
+      let changed = false;
+      for (const delegation of incoming) {
+        if (delegation.status === 'active' || delegation.status === 'reviewing') {
+          this.store.transitionDelegation(delegation.id, {
+            status: 'waiting-approval',
+            lastChildActivity: 'waiting-approval',
+            pendingCallback: false,
+          });
+          changed = true;
+        }
+      }
+      if (changed) this.host.notifyWorkspaceChange();
+      return;
+    }
+
+    if (nextState === 'running') {
+      const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
+      let changed = false;
+      for (const delegation of incoming) {
+        if (delegation.status === 'waiting-approval' || delegation.status === 'reviewing') {
+          this.store.transitionDelegation(delegation.id, {
+            status: 'active',
+            lastChildActivity: 'running',
+            pendingCallback: false,
+          });
+          changed = true;
+        } else if (delegation.status === 'active' && delegation.lastChildActivity !== 'running') {
+          this.store.transitionDelegation(delegation.id, { lastChildActivity: 'running' });
+          changed = true;
+        }
+      }
+      if (changed) this.host.notifyWorkspaceChange();
+      return;
+    }
+
+    if (nextState === 'idle' || nextState === 'failed' || nextState === 'interrupted') {
+      // 1. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
+      if (nextState === 'idle') {
+        const queued = this.store.listDelegations({
+          supervisorSessionId: sessionId,
+          onlyPendingCallbacks: true,
+        });
+        if (queued.length > 0) {
+          this.scheduleFlush(sessionId);
+        }
+      }
+
+      // 2. Recursive completion bubble-up: do NOT bubble up if this session is a middle-layer
+      //    coordinator still waiting on its own open child delegations!
+      if (this.store.hasOpenChildDelegations(sessionId)) {
+        return;
+      }
+
+      const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
+      if (!incoming.length) return;
+
+      const sawWork =
+        isTerminalTurnEvent(event) || prevState === 'running' || prevState === 'waiting-approval';
+
+      let changed = false;
+      for (const delegation of incoming) {
+        if (delegation.status !== 'active' && delegation.status !== 'waiting-approval') continue;
+        if (!sawWork && delegation.lastChildActivity !== 'running') continue;
+
+        const matter = this.store.getMatter(delegation.matterId);
+        const autoWake = matter?.policy.autoWakeSupervisors ?? true;
+
+        if (delegation.autoRounds >= delegation.maxAutoRounds) {
+          this.store.transitionDelegation(delegation.id, {
+            status: 'needs-human',
+            lastChildActivity: nextState,
+            pendingCallback: false,
+            lastSummary: `已达到自动推进轮次上限（${delegation.autoRounds}/${delegation.maxAutoRounds}），请人工确认结果或继续推进。`,
+            escalation: {
+              reason: `子任务已自动推进 ${delegation.autoRounds}/${delegation.maxAutoRounds} 轮仍未收口，已触发熔断等待人工核查。`,
+              options: [
+                '查看子会话并直接验收收口',
+                '重置自动轮次让主会话继续推进',
+                '手动接管子会话',
+              ],
+              raisedBy: 'system',
+              raisedAt: new Date().toISOString(),
+            },
+          });
+          changed = true;
+          continue;
+        }
+
+        if (!autoWake) {
+          this.store.transitionDelegation(delegation.id, {
+            status: 'reviewing',
+            lastChildActivity: nextState,
+            pendingCallback: false,
+          });
+          changed = true;
+          continue;
+        }
+
+        this.store.transitionDelegation(delegation.id, {
+          status: 'reviewing',
+          autoRounds: delegation.autoRounds + 1,
+          lastChildActivity: nextState,
+          pendingCallback: true,
+        });
+        changed = true;
+        this.scheduleFlush(delegation.supervisorSessionId);
+      }
+      if (changed) this.host.notifyWorkspaceChange();
+    }
+  }
+
+  escalate(
+    delegationId: string,
+    input: {
+      reason: string;
+      options?: readonly string[];
+      raisedBy?: string;
+      toHuman?: boolean;
+    },
+  ): MatterDelegation {
+    const delegation = this.store.requireDelegation(delegationId);
+    const reason = input.reason.trim();
+    if (!reason || reason.length > matterLimits.escalationReasonChars) {
+      throw new PierError(
+        'invalid_request',
+        `升级原因不能为空且不超过 ${matterLimits.escalationReasonChars} 字。`,
+        400,
+      );
+    }
+    const cleanOptions = (input.options ?? [])
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, matterLimits.maxEscalationOptions)
+      .map((item) => item.slice(0, matterLimits.escalationOptionChars));
+    const escalation = {
+      reason,
+      ...(cleanOptions.length && { options: cleanOptions }),
+      raisedBy: input.raisedBy?.trim() || 'coordinator',
+      raisedAt: new Date().toISOString(),
+    };
+    const toHuman = input.toHuman !== false;
+    const matter = this.store.getMatter(delegation.matterId);
+    const canWakeSupervisor =
+      !toHuman &&
+      (matter?.policy.autoWakeSupervisors ?? true) &&
+      delegation.autoRounds < delegation.maxAutoRounds;
+
+    const updated = this.store.transitionDelegation(delegation.id, {
+      status: canWakeSupervisor ? 'reviewing' : 'needs-human',
+      ...(canWakeSupervisor && { autoRounds: delegation.autoRounds + 1 }),
+      lastSummary: reason,
+      escalation,
+      pendingCallback: canWakeSupervisor,
+    })!;
+    if (canWakeSupervisor) {
+      this.scheduleFlush(updated.supervisorSessionId);
+    }
+    this.host.notifyWorkspaceChange();
+    return updated;
+  }
+
+  scheduleFlush(supervisorSessionId: string) {
+    if (this.closed) return;
+    if (this.flushTimers.has(supervisorSessionId)) return;
+    const timer = setTimeout(() => {
+      this.flushTimers.delete(supervisorSessionId);
+      void this.flushSupervisor(supervisorSessionId);
+    }, this.coalesceMs);
+    timer.unref();
+    this.flushTimers.set(supervisorSessionId, timer);
+  }
+
+  private async readDigestSafe(sessionId: string): Promise<string> {
+    const timer = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('digest_timeout')), DIGEST_READ_TIMEOUT_MS),
+    );
+    try {
+      const detail = await Promise.race([this.host.readSession(sessionId, 1), timer]);
+      return extractMentionDigest(detail);
+    } catch {
+      return '（暂无法拉取子会话最新摘要，请调用 session_read 查看详情）';
+    }
+  }
+
+  async flushSupervisor(supervisorSessionId: string): Promise<void> {
+    if (this.closed || this.flushing.has(supervisorSessionId)) return;
+    const pending = this.store.listDelegations({
+      supervisorSessionId,
+      onlyPendingCallbacks: true,
+    });
+    if (!pending.length) return;
+
+    this.flushing.add(supervisorSessionId);
+    try {
+      let sessionsById = new Map<string, Session>();
+      try {
+        const list = await this.host.listSessions();
+        sessionsById = new Map(list.sessions.map((s) => [s.id, s]));
+      } catch {
+        // Fall back to cached activity state if catalog read fails transiently.
+      }
+
+      const liveSupervisor = sessionsById.get(supervisorSessionId);
+      const cachedState = this.activityBySession.get(supervisorSessionId);
+      const liveState = liveSupervisor?.activity.state;
+      const supervisorState = liveState && liveState !== 'unknown' ? liveState : cachedState;
+      // Never interrupt a supervisor that is currently running or awaiting approval (e.g. chatting with human).
+      if (supervisorState === 'running' || supervisorState === 'waiting-approval') {
+        return;
+      }
+
+      // Re-read pending delegations inside the lock in case one was paused/cancelled while reading catalog.
+      const batch = this.store.listDelegations({
+        supervisorSessionId,
+        onlyPendingCallbacks: true,
+      });
+      if (!batch.length) return;
+
+      const items: MatterCallbackEventItem[] = await Promise.all(
+        batch.map(async (delegation) => {
+          const child = sessionsById.get(delegation.childSessionId);
+          const matter = this.store.getMatter(delegation.matterId);
+          const digest = await this.readDigestSafe(delegation.childSessionId);
+          return {
+            delegationId: delegation.id,
+            childSessionId: delegation.childSessionId,
+            childTitle: child?.title || delegation.childSessionId,
+            matterId: delegation.matterId,
+            matterTitle: matter?.title || delegation.matterId,
+            goal: delegation.goal,
+            status: delegation.status,
+            autoRounds: delegation.autoRounds,
+            maxAutoRounds: delegation.maxAutoRounds,
+            digest,
+            ...(delegation.escalation && {
+              escalationReason: delegation.escalation.reason,
+              escalationOptions: delegation.escalation.options,
+            }),
+          };
+        }),
+      );
+
+      // Clear pendingCallback before dispatching to prevent duplicate delivery on concurrent events.
+      for (const item of items) {
+        this.store.transitionDelegation(item.delegationId, {
+          pendingCallback: false,
+          lastSummary: item.digest,
+        });
+      }
+
+      const callbackText = formatMatterCallbackEnvelope(items);
+      try {
+        await this.host.sendSystemMessage(supervisorSessionId, callbackText, randomUUID());
+        this.activityBySession.set(supervisorSessionId, 'running');
+        this.host.log('info', 'pier.matters.supervisor_woken', {
+          supervisorSessionId,
+          delegationCount: items.length,
+        });
+      } catch (error) {
+        const message =
+          error instanceof PierError
+            ? error.message
+            : error instanceof Error
+              ? error.message
+              : '未知错误';
+        this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
+          supervisorSessionId,
+          error: message,
+        });
+        for (const item of items) {
+          this.store.transitionDelegation(item.delegationId, {
+            status: 'needs-human',
+            pendingCallback: false,
+            escalation: {
+              reason: `无法自动唤醒主控会话进行验收（${message}），请人工查看子会话结果。`,
+              raisedBy: 'system',
+              raisedAt: new Date().toISOString(),
+            },
+          });
+        }
+      }
+      this.host.notifyWorkspaceChange();
+    } finally {
+      this.flushing.delete(supervisorSessionId);
+    }
+  }
+}

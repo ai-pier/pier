@@ -142,6 +142,7 @@ await build({
   },
 });
 run(node, ['build.mjs', join(cli, 'apps/web/dist'), '--no-sourcemaps'], join(root, 'apps/web'));
+await cp(join(root, 'skills/ai-pier/SKILL.md'), join(cli, 'skills/ai-pier/SKILL.md'));
 await cp(join(root, 'apps/daemon/README.md'), join(cli, 'README.md'));
 await writeFile(
   join(cli, 'package.json'),

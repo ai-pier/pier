@@ -82,6 +82,7 @@ try {
     const docSources = {
       'quick-start': { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
       workspace: { zh: 'docs/workspace.md', en: 'docs/workspace.en.md' },
+      matters: { zh: 'docs/matters.md', en: 'docs/matters.en.md' },
       'multi-device': { zh: 'docs/multi-device.md', en: 'docs/multi-device.en.md' },
       'zero-server-tailscale': {
         zh: 'docs/zero-server-tailscale.md',

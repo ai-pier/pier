@@ -3,6 +3,7 @@ import type { UiLocale } from '../i18n.tsx';
 export type DocSlug =
   | 'quick-start'
   | 'workspace'
+  | 'matters'
   | 'multi-device'
   | 'zero-server-tailscale'
   | 'api'
@@ -52,6 +53,19 @@ export const docCatalog: readonly DocNavItem[] = [
     githubPath: { zh: 'docs/workspace.md', en: 'docs/workspace.en.md' },
   },
   {
+    slug: 'matters',
+    group: 'start',
+    title: {
+      zh: '多级事项分组、共享记忆与多主控托管',
+      en: 'Recursive Matters, Memory & Delegation',
+    },
+    summary: {
+      zh: '可插拔无限级事项树、祖先继承记忆、同事项 @ 优先与多主会话非阻塞递归验收回调。',
+      en: 'Pluggable nested Matters, inherited memory, scoped @mentions, and recursive delegation.',
+    },
+    githubPath: { zh: 'docs/matters.md', en: 'docs/matters.en.md' },
+  },
+  {
     slug: 'multi-device',
     group: 'multidevice',
     title: { zh: '多设备集中聚合与配对', en: 'Multi-Device Hub & Pairing' },
@@ -77,10 +91,10 @@ export const docCatalog: readonly DocNavItem[] = [
   {
     slug: 'api',
     group: 'customize',
-    title: { zh: 'CLI、MCP（16 工具）与 HTTP/SSE 参考', en: 'CLI, MCP (16 Tools) & HTTP/SSE API' },
+    title: { zh: 'CLI、MCP（24 工具）与 HTTP/SSE 参考', en: 'CLI, MCP (24 Tools) & HTTP/SSE API' },
     summary: {
-      zh: '完整的命令行参数、stdio MCP 跨会话协作工具集与 REST/SSE 协议契约。',
-      en: 'Complete CLI reference, 16 stdio MCP collaboration tools, and HTTP/SSE contracts.',
+      zh: '完整的命令行参数、Agent Skill、24 个 stdio MCP 协作/事项工具与 REST/SSE 协议契约。',
+      en: 'Complete CLI reference, Agent Skill, 24 stdio MCP tools, and HTTP/SSE contracts.',
     },
     githubPath: { zh: 'docs/api.md', en: 'docs/api.en.md' },
   },
@@ -145,6 +159,8 @@ export const docBySlug = new Map<DocSlug, DocNavItem>(docCatalog.map((item) => [
 export const mdFilenameToSlug: Record<string, DocSlug> = {
   'workspace.md': 'workspace',
   'workspace.en.md': 'workspace',
+  'matters.md': 'matters',
+  'matters.en.md': 'matters',
   'multi-device.md': 'multi-device',
   'multi-device.en.md': 'multi-device',
   'zero-server-tailscale.md': 'zero-server-tailscale',

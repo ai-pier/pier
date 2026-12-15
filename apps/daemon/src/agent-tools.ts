@@ -3,6 +3,11 @@ import type { FastifyInstance, InjectOptions } from 'fastify';
 import { z } from 'zod';
 import {
   agentIdPattern,
+  delegationStatuses,
+  matterContextModes,
+  matterLimits,
+  matterMemoryKeyPattern,
+  matterSessionRoles,
   pierMcpAccessModes,
   PierError,
   providerIdPattern,
@@ -50,11 +55,40 @@ function generateSharePassword(length = 12) {
   return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
 
+const matterContextSchema = z
+  .strictObject({
+    matterId: z.string().min(1).max(128).describe('目标事项分组 ID。'),
+    role: z
+      .enum(matterSessionRoles)
+      .optional()
+      .describe('角色：member（普通子会话）或 coordinator（主控会话）。'),
+    contextMode: z
+      .enum(matterContextModes)
+      .optional()
+      .describe('organize（仅归类，零注入）或 collaborate（开启事项协作上下文）。'),
+    supervisorSessionId: z.string().min(1).max(200).optional().describe('可选上级主控会话 ID。'),
+    goal: z.string().min(1).max(matterLimits.goalChars).optional().describe('委托子任务目标。'),
+    acceptanceCriteria: z
+      .string()
+      .max(matterLimits.acceptanceChars)
+      .optional()
+      .describe('子任务验收标准。'),
+    maxAutoRounds: z
+      .number()
+      .int()
+      .min(0)
+      .max(matterLimits.maxAutoRounds)
+      .optional()
+      .describe('自动推进打回上限（防死循环熔断）。'),
+  })
+  .optional();
+
 export const agentToolInputs = {
   workspace_devices: z.strictObject({ ifRevision: revision }),
   workspace_session_create: collaborativeCreationSchema.extend({
     deviceId: z.string().min(1).max(128),
     mentions: mentionsSchema,
+    matterContext: matterContextSchema,
   }),
   sessions_find: z.strictObject({
     query: z.string().max(512).default(''),
@@ -180,6 +214,147 @@ export const agentToolInputs = {
     shareId: z.string().regex(shareIdPattern),
   }),
   operation_get: z.strictObject({ requestId }),
+  matters_list: z.strictObject({
+    parentId: z
+      .string()
+      .max(128)
+      .optional()
+      .describe('可选父事项 ID；传 "root" 仅列出根级事项，省略列出全部活跃事项。'),
+    includeArchived: z.boolean().default(false).describe('是否包含已归档事项。'),
+  }),
+  matter_create: z.strictObject({
+    title: z.string().min(1).max(matterLimits.titleChars).describe('事项标题。'),
+    parentId: z
+      .string()
+      .min(1)
+      .max(128)
+      .nullable()
+      .optional()
+      .describe('可选上级事项 ID（支持多级嵌套）；省略或 null 为根级事项。'),
+    summary: z.string().max(matterLimits.summaryChars).optional().describe('事项背景与目标说明。'),
+    policy: z
+      .strictObject({
+        defaultMaxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
+        autoWakeSupervisors: z.boolean().optional(),
+      })
+      .optional(),
+  }),
+  matter_context: z.strictObject({
+    matterId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('事项 ID（与 sessionId 二选一，优先用于直接查看某事项）。'),
+    sessionId: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('会话 ID（自动解析该会话所属事项、继承记忆及上下级托管关系）。'),
+  }),
+  matter_memory_upsert: z.strictObject({
+    matterId: z.string().min(1).max(128).describe('要写入记忆的事项 ID。'),
+    key: z
+      .string()
+      .regex(matterMemoryKeyPattern)
+      .describe('记忆主题键（小写字母/数字/._-，如 architecture、decisions、status）。'),
+    title: z.string().min(1).max(matterLimits.memoryTitleChars).describe('记忆标题。'),
+    content: z.string().min(1).max(matterLimits.memoryContentChars).describe('Markdown 记忆正文。'),
+    updatedBy: z.string().max(200).optional().describe('更新者标识（如当前会话 ID）。'),
+  }),
+  matter_memory_delete: z.strictObject({
+    matterId: z.string().min(1).max(128).describe('事项 ID。'),
+    key: z.string().regex(matterMemoryKeyPattern).describe('要删除的记忆主题键。'),
+  }),
+  matter_dispatch: z.strictObject({
+    matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
+    supervisorSessionId: z
+      .string()
+      .min(1)
+      .max(200)
+      .describe('当前主控会话的完整 ID（完成后回调通知它）。'),
+    agent: z.string().regex(agentIdPattern).describe('目标运行时 ID（如 codex、claude、agy）。'),
+    cwd: z.string().min(1).max(4096).describe('子会话工作目录绝对路径。'),
+    text: z.string().min(1).max(64_000).describe('发给子会话的首条任务指令。'),
+    goal: z.string().min(1).max(matterLimits.goalChars).describe('任务目标一句话摘要。'),
+    acceptanceCriteria: z
+      .string()
+      .max(matterLimits.acceptanceChars)
+      .optional()
+      .describe('验收标准，供完成后核对。'),
+    childRole: z
+      .enum(matterSessionRoles)
+      .default('member')
+      .describe(
+        '子会话角色：普通执行者用 member，下级分线主控用 coordinator（支持无限递归托管）。',
+      ),
+    deviceId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('可选目标设备 ID；省略则在本机中心创建。'),
+    settings: settingsSchema.optional(),
+    pierMcp: z.enum(pierMcpAccessModes).default('read-write'),
+    maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
+    requestId: requestId.optional(),
+  }),
+  matter_delegate: z.strictObject({
+    delegationId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('更新已有托管单时传入；新建托管关注已有会话时省略。'),
+    matterId: z.string().min(1).max(128).optional().describe('新建托管单时必填：所属事项 ID。'),
+    supervisorSessionId: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('主控会话 ID（新建必填，更新时传新值可转交负责人）。'),
+    childSessionId: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('新建托管单时必填：被托管的子会话 ID。'),
+    goal: z
+      .string()
+      .min(1)
+      .max(matterLimits.goalChars)
+      .optional()
+      .describe('任务目标（新建必填）。'),
+    acceptanceCriteria: z.string().max(matterLimits.acceptanceChars).optional(),
+    status: z
+      .enum(delegationStatuses)
+      .optional()
+      .describe('更新状态：验收通过传 completed，取消传 cancelled，恢复回调传 active。'),
+    lastSummary: z.string().max(2000).optional().describe('更新结论或当前进展摘要。'),
+    maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
+    resetAutoRounds: z.boolean().optional().describe('重置自动打回计数。'),
+  }),
+  matter_escalate: z.strictObject({
+    delegationId: z.string().min(1).max(128).describe('要升级的托管任务 ID。'),
+    reason: z
+      .string()
+      .min(1)
+      .max(matterLimits.escalationReasonChars)
+      .describe('需要人工或上级处理的明确原因与卡点。'),
+    options: z
+      .array(z.string().min(1).max(matterLimits.escalationOptionChars))
+      .max(matterLimits.maxEscalationOptions)
+      .optional()
+      .describe('可选建议方案列表，方便直接拍板。'),
+    raisedBy: z.string().max(200).optional().describe('发起升级的会话 ID。'),
+    toHuman: z
+      .boolean()
+      .default(true)
+      .describe(
+        'true（默认）直接升级到工作台「待介入」交给人处理；false 先尝试上报给直接上级主控会话。',
+      ),
+  }),
 };
 
 export const agentToolCall = z.discriminatedUnion('tool', [
@@ -211,6 +386,20 @@ export const agentToolCall = z.discriminatedUnion('tool', [
     args: agentToolInputs.session_share_revoke,
   }),
   z.strictObject({ tool: z.literal('operation_get'), args: agentToolInputs.operation_get }),
+  z.strictObject({ tool: z.literal('matters_list'), args: agentToolInputs.matters_list }),
+  z.strictObject({ tool: z.literal('matter_create'), args: agentToolInputs.matter_create }),
+  z.strictObject({ tool: z.literal('matter_context'), args: agentToolInputs.matter_context }),
+  z.strictObject({
+    tool: z.literal('matter_memory_upsert'),
+    args: agentToolInputs.matter_memory_upsert,
+  }),
+  z.strictObject({
+    tool: z.literal('matter_memory_delete'),
+    args: agentToolInputs.matter_memory_delete,
+  }),
+  z.strictObject({ tool: z.literal('matter_dispatch'), args: agentToolInputs.matter_dispatch }),
+  z.strictObject({ tool: z.literal('matter_delegate'), args: agentToolInputs.matter_delegate }),
+  z.strictObject({ tool: z.literal('matter_escalate'), args: agentToolInputs.matter_escalate }),
 ]);
 export type AgentToolCall = z.output<typeof agentToolCall>;
 
@@ -232,6 +421,27 @@ export function parseAgentToolCall(input: unknown) {
     throw new PierError(
       'invalid_request',
       '请提供已保存的 providerId，或同时提供 wireApi 和 baseUrl 以验证草稿网关。',
+      400,
+    );
+  }
+  if (
+    parsed.data.tool === 'matter_context' &&
+    !parsed.data.args.matterId &&
+    !parsed.data.args.sessionId
+  ) {
+    throw new PierError('invalid_request', '请提供 matterId 或 sessionId 以读取事项上下文。', 400);
+  }
+  if (
+    parsed.data.tool === 'matter_delegate' &&
+    !parsed.data.args.delegationId &&
+    (!parsed.data.args.matterId ||
+      !parsed.data.args.supervisorSessionId ||
+      !parsed.data.args.childSessionId ||
+      !parsed.data.args.goal)
+  ) {
+    throw new PierError(
+      'invalid_request',
+      '新建托管单时必须提供 matterId、supervisorSessionId、childSessionId 和 goal；更新请传 delegationId。',
       400,
     );
   }
@@ -475,6 +685,95 @@ export function createAgentToolExecutor(
         case 'operation_get':
           request = { method: 'GET', url: '/api/operations/' + call.args.requestId };
           break;
+        case 'matters_list': {
+          const params = new URLSearchParams();
+          if (call.args.parentId !== undefined) params.set('parentId', call.args.parentId);
+          if (call.args.includeArchived) params.set('includeArchived', '1');
+          request = {
+            method: 'GET',
+            url: '/api/matters' + (params.size ? '?' + params : ''),
+          };
+          break;
+        }
+        case 'matter_create':
+          request = { method: 'POST', url: '/api/matters', payload: call.args };
+          break;
+        case 'matter_context':
+          if (call.args.matterId) {
+            const q = call.args.sessionId
+              ? '?sessionId=' + encodeURIComponent(call.args.sessionId)
+              : '';
+            request = {
+              method: 'GET',
+              url: '/api/matters/' + encodeURIComponent(call.args.matterId) + q,
+            };
+          } else {
+            request = {
+              method: 'GET',
+              url: '/api/matters/sessions/' + encodeURIComponent(call.args.sessionId!) + '/context',
+            };
+          }
+          break;
+        case 'matter_memory_upsert': {
+          const { matterId, key, ...body } = call.args;
+          request = {
+            method: 'PUT',
+            url:
+              '/api/matters/' + encodeURIComponent(matterId) + '/memory/' + encodeURIComponent(key),
+            payload: body,
+          };
+          break;
+        }
+        case 'matter_memory_delete':
+          request = {
+            method: 'DELETE',
+            url:
+              '/api/matters/' +
+              encodeURIComponent(call.args.matterId) +
+              '/memory/' +
+              encodeURIComponent(call.args.key),
+          };
+          break;
+        case 'matter_dispatch':
+          request = { method: 'POST', url: '/api/matters/dispatch', payload: call.args };
+          break;
+        case 'matter_delegate':
+          if (call.args.delegationId) {
+            const {
+              delegationId,
+              matterId: _omitMatter,
+              childSessionId: _omitChild,
+              ...patch
+            } = call.args;
+            request = {
+              method: 'PATCH',
+              url: '/api/matters/delegations/' + encodeURIComponent(delegationId),
+              payload: patch,
+            };
+          } else {
+            const {
+              delegationId: _omitId,
+              status: _omitStatus,
+              lastSummary: _omitSummary,
+              resetAutoRounds: _omitReset,
+              ...createBody
+            } = call.args;
+            request = {
+              method: 'POST',
+              url: '/api/matters/delegations',
+              payload: createBody,
+            };
+          }
+          break;
+        case 'matter_escalate': {
+          const { delegationId, ...body } = call.args;
+          request = {
+            method: 'POST',
+            url: '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/escalate',
+            payload: body,
+          };
+          break;
+        }
       }
 
       const res = await callInternal<object>(request, ifRevision);

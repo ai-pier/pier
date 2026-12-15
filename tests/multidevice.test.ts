@@ -668,6 +668,8 @@ test(
     }
     const readOnly = await connectMcp(remote, 'read');
     assert.deepEqual((await readOnly.listTools()).tools.map((tool) => tool.name).sort(), [
+      'matter_context',
+      'matters_list',
       'provider_models',
       'providers_list',
       'session_read',

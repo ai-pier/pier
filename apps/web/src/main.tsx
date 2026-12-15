@@ -20,6 +20,8 @@ import {
   historyLimits,
   type Agent,
   type Detail,
+  type MatterSessionRole,
+  type MatterWorkspaceSnapshot,
   type ParsedSessionMention,
   type Session,
   type SessionList,
@@ -42,6 +44,7 @@ import { Sidebar } from './Sidebar.tsx';
 import { Devices } from './Devices.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { MeshView } from './MeshView.tsx';
+import { MatterDrawer } from './MatterDrawer.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
@@ -109,6 +112,10 @@ function SessionThreadPane({
   onSwitchRuntime,
   onPreviewSession,
   onMentionSent,
+  mattersWorkspace,
+  onOpenMatter,
+  onAssignMatter,
+  onCreateMatter,
 }: {
   api: PierClient;
   lifecycle: WorkspaceLifecycle;
@@ -128,6 +135,10 @@ function SessionThreadPane({
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
+  mattersWorkspace?: MatterWorkspaceSnapshot;
+  onOpenMatter?(matterId: string): void;
+  onAssignMatter?(sessionId: string, matterId: string | null): void;
+  onCreateMatter?(): void;
 }) {
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
   const jumpTo = (messageId: string) => setJump({ sessionId: selected, messageId });
@@ -209,6 +220,10 @@ function SessionThreadPane({
         showDevice={catalogSessions.some((item) => item.device)}
         onOpenMesh={onOpenMesh}
         onShare={onShare}
+        mattersWorkspace={mattersWorkspace}
+        onOpenMatter={onOpenMatter}
+        onAssignMatter={onAssignMatter}
+        onCreateMatter={onCreateMatter}
       />
       {(detail.error || live.error) && !offline && (
         <div role="alert" className="detail-error problem">
@@ -259,6 +274,7 @@ function SessionThreadPane({
                 onSwitchRuntime={onSwitchRuntime}
                 onPreviewSession={onPreviewSession}
                 onMentionSent={onMentionSent}
+                mattersWorkspace={mattersWorkspace}
                 example={
                   demo && selected === demo.primarySessionId
                     ? { text: demo.scenario.task, label: demo.scenario.action }
@@ -327,8 +343,64 @@ function Workspace({
   const [creating, setCreating] = useState(() => hasPendingCreation(!!demo));
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
   const [creationSeed, setCreationSeed] = useState<
-    { deviceId?: string; agent?: Agent; cwd?: string; text?: string } | undefined
+    | {
+        deviceId?: string;
+        agent?: Agent;
+        cwd?: string;
+        text?: string;
+        matterContext?: { matterId: string; role: MatterSessionRole };
+      }
+    | undefined
   >();
+  const [activeMatterId, setActiveMatterId] = useState<string>('');
+  const [createMatterParentId, setCreateMatterParentId] = useState<string | null>(null);
+  const mattersQuery = useQuery({
+    queryKey: ['matters-workspace'],
+    queryFn: async ({ signal }) => {
+      try {
+        return await api.mattersWorkspace({ signal });
+      } catch (err) {
+        if (err instanceof PierClientError && err.status === 404) return null;
+        throw err;
+      }
+    },
+    enabled: !demo,
+    retry: false,
+  });
+  const mattersWorkspace: MatterWorkspaceSnapshot | undefined = mattersQuery.data ?? undefined;
+  const catalogRevision = catalogData?.catalog?.revision;
+  useEffect(() => {
+    if (!demo && catalogRevision !== undefined) {
+      void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
+    }
+  }, [demo, catalogRevision, cache]);
+  const assignSessionMatter = useCallback(
+    (sessionId: string, matterId: string | null) => {
+      const task =
+        matterId === null
+          ? api.unassignSessionMatter(sessionId)
+          : api.assignSessionMatter(matterId, {
+              sessionId,
+              role: 'member',
+              contextMode: 'organize',
+            });
+      void task.then(() => {
+        void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
+        void cache.invalidateQueries({ queryKey: ['matter-detail'] });
+      });
+    },
+    [api, cache],
+  );
+  const openCreateMatter = useCallback((parentId?: string | null) => {
+    setCreateMatterParentId(parentId ?? null);
+    setActiveMatterId('__create__');
+  }, []);
+  const openCreateSessionInMatter = useCallback((matterId: string, role: MatterSessionRole) => {
+    setActiveMatterId('');
+    setCreationSeed({ matterContext: { matterId, role } });
+    setCreationPreset('mesh');
+    setCreating(true);
+  }, []);
   const [showDevices, setShowDevices] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
@@ -521,6 +593,7 @@ function Workspace({
 
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
+    if (!demo) void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
     if (selected) {
       void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
     }
@@ -655,6 +728,10 @@ function Workspace({
               demoControls={demoControls}
               forcedTriage={forcedTriage}
               onClearForcedTriage={() => setForcedTriage(undefined)}
+              mattersWorkspace={mattersWorkspace}
+              onOpenMatter={mattersWorkspace ? (id) => setActiveMatterId(id) : undefined}
+              onCreateMatter={mattersWorkspace ? openCreateMatter : undefined}
+              onCreateInMatter={mattersWorkspace ? openCreateSessionInMatter : undefined}
             />
             <SessionThreadPane
               api={api}
@@ -673,6 +750,10 @@ function Workspace({
               onShare={demo ? undefined : setShareTarget}
               onManageProviders={() => setShowProviders(true)}
               onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
+              mattersWorkspace={mattersWorkspace}
+              onOpenMatter={mattersWorkspace ? (id) => setActiveMatterId(id) : undefined}
+              onAssignMatter={mattersWorkspace ? assignSessionMatter : undefined}
+              onCreateMatter={mattersWorkspace ? () => openCreateMatter(null) : undefined}
               onMentionSent={(fromSessionId, sentMentions) => {
                 for (const item of sentMentions) {
                   addMeshEdge({
@@ -768,6 +849,24 @@ function Workspace({
               onShare={demo ? undefined : setShareTarget}
               onManageProviders={() => setShowProviders(true)}
               onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
+              mattersWorkspace={mattersWorkspace}
+              onOpenMatter={
+                mattersWorkspace
+                  ? (id) => {
+                      setDrawerSessionId('');
+                      setActiveMatterId(id);
+                    }
+                  : undefined
+              }
+              onAssignMatter={mattersWorkspace ? assignSessionMatter : undefined}
+              onCreateMatter={
+                mattersWorkspace
+                  ? () => {
+                      setDrawerSessionId('');
+                      openCreateMatter(null);
+                    }
+                  : undefined
+              }
               onMentionSent={(fromSessionId, sentMentions) => {
                 for (const item of sentMentions) {
                   addMeshEdge({
@@ -804,6 +903,20 @@ function Workspace({
 
       {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
 
+      {activeMatterId && mattersWorkspace && (
+        <MatterDrawer
+          client={api}
+          workspace={mattersWorkspace}
+          sessions={sessions}
+          matterId={activeMatterId}
+          createParentId={createMatterParentId}
+          onClose={() => setActiveMatterId('')}
+          onSelectMatter={(nextId) => setActiveMatterId(nextId)}
+          onPickSession={openInConsole}
+          onCreateSessionInMatter={openCreateSessionInMatter}
+        />
+      )}
+
       {creating && (
         <NewSession
           client={api}
@@ -813,6 +926,8 @@ function Workspace({
           initialDeviceId={creationSeed?.deviceId}
           initialAgent={creationSeed?.agent}
           initialText={creationSeed?.text}
+          mattersWorkspace={mattersWorkspace}
+          initialMatterContext={creationSeed?.matterContext}
           initialCwd={
             creationSeed?.cwd ??
             (selectedSession?.device ? undefined : selectedSession?.cwd) ??

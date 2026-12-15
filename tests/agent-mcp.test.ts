@@ -65,6 +65,12 @@ test(
       CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
     const { tools } = await mcp.listTools();
     const mutatingTools = new Set([
+      'matter_create',
+      'matter_delegate',
+      'matter_dispatch',
+      'matter_escalate',
+      'matter_memory_delete',
+      'matter_memory_upsert',
       'provider_remove',
       'provider_upsert',
       'session_fork',
@@ -73,7 +79,20 @@ test(
       'session_share_revoke',
       'workspace_session_create',
     ]);
+    const nonIdempotentTools = new Set([
+      'matter_create',
+      'matter_escalate',
+      'session_share_create',
+    ]);
     assert.deepEqual(tools.map((t) => t.name).sort(), [
+      'matter_context',
+      'matter_create',
+      'matter_delegate',
+      'matter_dispatch',
+      'matter_escalate',
+      'matter_memory_delete',
+      'matter_memory_upsert',
+      'matters_list',
       'operation_get',
       'provider_models',
       'provider_probe',
@@ -93,7 +112,7 @@ test(
     ]);
     for (const tool of tools) {
       assert.equal(tool.annotations?.readOnlyHint, !mutatingTools.has(tool.name));
-      assert.equal(tool.annotations?.idempotentHint, tool.name !== 'session_share_create');
+      assert.equal(tool.annotations?.idempotentHint, !nonIdempotentTools.has(tool.name));
     }
     const find = await call('sessions_find', { query: 'MCP', agent: 'claude', limit: 1 });
     const [{ id: sessionId }] = (await service.list()).sessions;

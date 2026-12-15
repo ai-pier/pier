@@ -263,6 +263,29 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('session_shares_list', args)),
   );
 
+  server.registerTool(
+    'matters_list',
+    {
+      title: '列出多级事项分组',
+      description: '列出工作区中的多级事项分组树（与独立会话平级存在，支持按 parentId 筛选）。',
+      inputSchema: agentToolInputs.matters_list,
+      annotations: readOnly,
+    },
+    (args) => invoke(() => client.callAgentTool('matters_list', args)),
+  );
+
+  server.registerTool(
+    'matter_context',
+    {
+      title: '按需拉取事项上下文、继承记忆与托管进度',
+      description:
+        '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、同组会话角色/状态及上下级托管任务（Pull-first，不污染对话正文）。',
+      inputSchema: agentToolInputs.matter_context,
+      annotations: readOnly,
+    },
+    (args) => invoke(() => client.callAgentTool('matter_context', args)),
+  );
+
   if (access === 'read-write') {
     server.registerTool(
       'session_send',
@@ -427,6 +450,107 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
         annotations: readOnly,
       },
       (args) => invoke(() => client.callAgentTool('operation_get', args), args.requestId),
+    );
+
+    server.registerTool(
+      'matter_create',
+      {
+        title: '创建事项或子事项分组',
+        description:
+          '在根层或指定 parentId 下新建多级事项分组，支持配置自动推进轮次上限和自动唤醒策略。',
+        inputSchema: agentToolInputs.matter_create,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_create', args)),
+    );
+
+    server.registerTool(
+      'matter_memory_upsert',
+      {
+        title: '沉淀或更新事项共享记忆',
+        description:
+          '将已确认的项目目标、仓库规范、架构决策或阶段结论按 key 写入事项共享记忆，供同组及下级子事项会话按需继承读取。',
+        inputSchema: agentToolInputs.matter_memory_upsert,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_memory_upsert', args)),
+    );
+
+    server.registerTool(
+      'matter_memory_delete',
+      {
+        title: '删除事项记忆条目',
+        description: '删除事项中已过时的指定 key 共享记忆条目。',
+        inputSchema: agentToolInputs.matter_memory_delete,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_memory_delete', args)),
+    );
+
+    server.registerTool(
+      'matter_dispatch',
+      {
+        title: '非阻塞派发事项子会话（支持多层递归托管）',
+        description:
+          '在指定事项或子事项下创建子会话（可跨设备、跨 Agent，支持将 childRole 设为 coordinator 实现主会话托管主会话），登记完成后自动回调唤醒当前主控会话验收，立刻返回不阻塞。',
+        inputSchema: agentToolInputs.matter_dispatch,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_dispatch', args), args.requestId),
+    );
+
+    server.registerTool(
+      'matter_delegate',
+      {
+        title: '管理托管关系、验收收口或转交负责人',
+        description:
+          '将已有会话纳入主控会话关注列表，或更新已有托管单（如验收通过设 status="completed"、恢复人工暂停设 status="active"、或传新的 supervisorSessionId 转交负责人）。强制 DAG 无环校验。',
+        inputSchema: agentToolInputs.matter_delegate,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_delegate', args)),
+    );
+
+    server.registerTool(
+      'matter_escalate',
+      {
+        title: '升级卡点至人工「待介入」或上级主控',
+        description:
+          '当遇到需求/架构拍板、高风险外部授权或无法自主解决的卡点时，整理背景原因与建议选项并升级；toHuman=true（默认）直接浮到工作台「待介入」等待人工处理。',
+        inputSchema: agentToolInputs.matter_escalate,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+      },
+      (args) => invoke(() => client.callAgentTool('matter_escalate', args)),
     );
   }
   await server.connect(new StdioServerTransport());
