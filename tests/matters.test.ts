@@ -909,7 +909,11 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   assert.equal(shown.members[0].role, 'coordinator');
   assert.equal(shown.memory.own[0].key, 'env');
 
-  // 3. CLI: pier skill print / path / install
+  // 3. CLI: pier --help advertises skill self-discovery & pier skill print / path / install work
+  const helpOut = await execFileAsync(process.execPath, [cliEntry, '--help'], { env });
+  assert.match(helpOut.stdout, /pier skill print/);
+  assert.match(helpOut.stdout, /pier skill install/);
+
   const printedSkill = await execFileAsync(process.execPath, [cliEntry, 'skill', 'print'], {
     env,
   });

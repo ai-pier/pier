@@ -93,7 +93,16 @@ const cliVersion = readCliVersion();
 const program = new Command()
   .name('pier')
   .version(cliVersion, '-v, --version', '输出 Pier CLI 版本号')
-  .description('浏览与续聊本机原生 Agent 会话');
+  .description('浏览、协同与组织跨设备原生 Agent 会话')
+  .addHelpText(
+    'after',
+    [
+      '',
+      'Agent Guide (runtime-agnostic):',
+      '  Run `pier skill print` to read the complete CLI & Matters playbook (JSON shapes, zero-pollution rules, workflows).',
+      '  Run `pier skill path` for the bundled SKILL.md path, or `pier skill install [--target agents|claude|codex|all]` to install locally.',
+    ].join('\n'),
+  );
 const config = configuration();
 const base = 'http://127.0.0.1:' + config.port;
 const client = () => openLocalPier();
