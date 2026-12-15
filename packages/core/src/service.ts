@@ -1,0 +1,569 @@
+import { createHash } from 'node:crypto';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import type {
+  Adapter,
+  Agent,
+  CatalogScan,
+  Decision,
+  Detail,
+  DetailReadOptions,
+  PierMcpAccess,
+  ForkAdapterOptions,
+  HistoryPage,
+  HistoryObservationRequest,
+  HistoryRequest,
+  NativeChange,
+  NativeDetail,
+  NativeStreamUpdate,
+  NativeSession,
+  ReplyImage,
+  ReplySettings,
+  Session,
+  SessionList,
+  ToolBodyRef,
+} from './index.ts';
+import {
+  agentIdPattern,
+  agentName,
+  PierError,
+  historyLimits,
+  nativeIdPattern,
+  nativeProviderId,
+} from './index.ts';
+
+export interface Binding {
+  adapter: Adapter;
+  source: string;
+  label?: string;
+  /** Stable identity for the storage family. Compatible runtimes can keep existing public IDs. */
+  identityNamespace?: Agent;
+}
+type Scope = (session: Pick<NativeSession, 'cwd'>) => boolean;
+async function validatePermission(adapter: Adapter, mode?: string) {
+  if (
+    mode &&
+    (!adapter.permissionModes ||
+      !(await adapter.permissionModes()).some((item) => item.id === mode))
+  )
+    throw new PierError('permission_mode_unavailable', '当前来源不支持此权限模式。', 409);
+}
+function notFound(): never {
+  throw new PierError('session_not_found', '当前来源或授权范围中没有这段会话', 404);
+}
+
+type RuntimeV1AdapterCompat = {
+  readonly supportsDialogueMcp?: boolean;
+  dialogueMcpAccess?(nativeId: string): PierMcpAccess | undefined;
+};
+
+function adapterSupportsMcp(adapter: Adapter): boolean {
+  return (
+    adapter.supportsPierMcp === true ||
+    (adapter as Adapter & RuntimeV1AdapterCompat).supportsDialogueMcp === true
+  );
+}
+
+function adapterMcpAccess(adapter: Adapter, nativeId: string): PierMcpAccess | undefined {
+  return (
+    adapter.pierMcpAccess?.(nativeId) ??
+    (adapter as Adapter & RuntimeV1AdapterCompat).dialogueMcpAccess?.(nativeId)
+  );
+}
+
+function checkHistoryTurns(turns: number) {
+  if (!Number.isSafeInteger(turns) || turns < 1 || turns > historyLimits.maxTurns)
+    throw new PierError('invalid_request', '历史页的轮次数量无效。', 400);
+}
+
+// The ID encodes the configured data source, not a row position in a prior list.
+export class PierService {
+  private readonly bindings = new Map<string, Adapter>();
+  private readonly labels = new Map<Agent, string>();
+  private readonly visible: Scope;
+  constructor(bindings: Binding[], visible: Scope) {
+    if (typeof visible !== 'function') throw new Error('a visibility policy is required');
+    this.visible = visible;
+    for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
+      if (!source) throw new Error('a stable source identity is required');
+      if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
+        throw new Error('invalid runtime identity');
+      if (label) {
+        const previous = this.labels.get(adapter.agent);
+        if (previous && previous !== label)
+          throw new Error('conflicting runtime labels: ' + adapter.agent);
+        this.labels.set(adapter.agent, label);
+      }
+      const key =
+        identityNamespace + '.' + createHash('sha256').update(source).digest('hex').slice(0, 24);
+      const existing = this.bindings.get(key);
+      if (existing) {
+        throw new Error(
+          `duplicate source: ${key} (runtime "${adapter.agent}" conflicts with "${existing.agent}" on "${source}"; check runtimes.json or inherited environment variables such as CLAUDE_CONFIG_DIR)`,
+        );
+      }
+      this.bindings.set(key, adapter);
+    }
+  }
+
+  get agents(): Agent[] {
+    return [...new Set([...this.bindings.values()].map((a) => a.agent))];
+  }
+
+  runtimeSources() {
+    return this.agents.map((id) => {
+      const matching = [...this.bindings.values()].filter((adapter) => adapter.agent === id);
+      const wireApis = [...new Set(matching.flatMap((a) => a.supportedWireApis ?? []))];
+      return {
+        id,
+        label: agentName(id, this.labels.get(id)),
+        canCreate: matching.filter((adapter) => adapter.create).length === 1,
+        ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
+        ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
+      };
+    });
+  }
+
+  get sourceAgents() {
+    return [...this.bindings].map(([prefix, { agent }]) => ({ prefix, agent }));
+  }
+
+  private target(id: string) {
+    const split = id.lastIndexOf('.');
+    const key = id.slice(0, split);
+    const nativeId = id.slice(split + 1);
+    const adapter = this.bindings.get(key);
+    if (!adapter || !nativeIdPattern.test(nativeId)) return notFound();
+    return { adapter, nativeId };
+  }
+
+  private summary(id: string, adapter: Adapter, session: NativeSession): Session {
+    if (!nativeIdPattern.test(session.nativeId))
+      throw new PierError('invalid_native_id', '来源返回了无效会话身份', 502);
+    const pierMcp = adapterMcpAccess(adapter, session.nativeId);
+    const assignedProvider = adapter.sessionProvider?.(session.nativeId);
+    const provider =
+      assignedProvider && assignedProvider !== nativeProviderId ? assignedProvider : undefined;
+    const label = this.labels.get(adapter.agent);
+    return {
+      ...session,
+      agent: adapter.agent,
+      ...(label && { agentLabel: label }),
+      id,
+      activity: session.activity ?? { state: 'unknown' },
+      ...(pierMcp && { pierMcp }),
+      ...(provider && { provider }),
+    };
+  }
+
+  list(): Promise<SessionList> {
+    return this.localList();
+  }
+
+  /** Combine a published local directory with host-owned sources, if any. */
+  mergeCatalog(local: SessionList): SessionList {
+    return local;
+  }
+
+  /** The originating machine's native sources, excluding any federated devices. */
+  async localList(scan: CatalogScan = 'reconcile'): Promise<SessionList> {
+    const sources = [...this.bindings];
+    const results = await Promise.allSettled(
+      sources.map(async ([key, adapter]) => {
+        const issues: SessionList['issues'] = [];
+        const records = await adapter.list(({ code, message }) => {
+          issues.push({ agent: adapter.agent, code, message });
+        }, scan);
+        const sessions = records
+          .filter(this.visible)
+          .map((s) => this.summary(key + '.' + s.nativeId, adapter, s));
+        if (new Set(sessions.map((s) => s.id)).size !== sessions.length) {
+          throw new PierError('duplicate_session', '同一来源返回重复的会话身份', 502);
+        }
+        return { sessions, issues };
+      }),
+    );
+    const list: SessionList = { sessions: [], issues: [] };
+    results.forEach((result, i) => {
+      if (result.status === 'fulfilled') {
+        list.sessions.push(...result.value.sessions);
+        list.issues.push(...result.value.issues);
+      } else {
+        const err: unknown = result.reason;
+        list.issues.push({
+          agent: sources[i][1].agent,
+          code: err instanceof PierError ? err.code : 'source_unavailable',
+          message:
+            err instanceof PierError ? err.message : '无法读取此来源，请检查原生客户端和运行日志',
+        });
+      }
+    });
+    list.sessions.sort(
+      (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
+    );
+    return list;
+  }
+
+  async authorize(id: string) {
+    const target = this.target(id);
+    const { adapter, nativeId } = target;
+    const session = adapter.locate
+      ? await adapter.locate(nativeId)
+      : await adapter.lookup(nativeId);
+    if (session.nativeId !== target.nativeId)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    if (!this.visible(session)) return notFound();
+    return { ...target, session };
+  }
+
+  visibleRecord(id: string, cwd: string) {
+    return this.bindings.has(id.slice(0, id.lastIndexOf('.'))) && this.visible({ cwd });
+  }
+
+  async observe(
+    onChange: (id: string, change: NativeChange) => void,
+    onError: (agent: Agent, error: unknown) => void,
+  ) {
+    const stops = await Promise.all(
+      [...this.bindings].map(async ([source, adapter]) => {
+        try {
+          return await adapter.observe?.((change) => {
+            if (nativeIdPattern.test(change.nativeId))
+              onChange(source + '.' + change.nativeId, change);
+          });
+        } catch (error) {
+          onError(adapter.agent, error);
+        }
+      }),
+    );
+    return () => {
+      for (const stop of stops) stop?.();
+    };
+  }
+
+  authorizeRecord(id: string, cwd: string) {
+    this.target(id);
+    if (!this.visible({ cwd })) return notFound();
+  }
+
+  async read(id: string, options?: DetailReadOptions): Promise<Detail> {
+    if (options?.recentTurns !== undefined) checkHistoryTurns(options.recentTurns);
+    const { adapter, nativeId } = await this.authorize(id);
+    const detail = options ? await adapter.read(nativeId, options) : await adapter.read(nativeId);
+    return this.scopedDetail(id, adapter, nativeId, detail);
+  }
+
+  async readObserved(id: string, request: HistoryObservationRequest) {
+    const { adapter, nativeId } = await this.authorize(id);
+    const observation = adapter.readObserved
+      ? await adapter.readObserved(nativeId, request)
+      : { detail: await adapter.read(nativeId) };
+    return { ...observation, detail: this.scopedDetail(id, adapter, nativeId, observation.detail) };
+  }
+
+  private scopedDetail(
+    id: string,
+    adapter: Adapter,
+    nativeId: string,
+    detail: NativeDetail,
+  ): Detail {
+    if (detail.session.nativeId !== nativeId)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    if (!this.visible(detail.session)) return notFound();
+    const session = this.summary(id, adapter, detail.session);
+    return {
+      ...detail,
+      session,
+      acceptsImages: adapter.supportsImageInput === true && detail.access.mode === 'reply',
+      ...(session.provider && { provider: session.provider }),
+      ...(adapter.fork && { canFork: true }),
+      ...(adapter.forkRequiresPrompt && { forkRequiresPrompt: true }),
+    };
+  }
+
+  async readHistory(id: string, options: HistoryRequest): Promise<HistoryPage> {
+    checkHistoryTurns(options.turns);
+    if (!options.before || options.before.length > historyLimits.cursorLength)
+      throw new PierError('invalid_request', '历史游标无效。', 400);
+    const { adapter, nativeId } = await this.authorize(id);
+    if (!adapter.readHistory)
+      throw new PierError('history_unavailable', '此来源不提供历史分页。', 409);
+    const { source, ...page } = await adapter.readHistory(nativeId, options);
+    if (source.nativeId !== nativeId)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    if (!this.visible(source)) return notFound();
+    return { ...page, sessionId: id };
+  }
+  async readToolBody(id: string, ref: ToolBodyRef) {
+    const { adapter, nativeId } = await this.authorize(id);
+    if (!adapter.readToolBody)
+      throw new PierError('tool_body_unavailable', '此来源没有可加载的工具详情。', 404);
+    const { source, body } = await adapter.readToolBody(nativeId, ref);
+    if (source.nativeId !== nativeId)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    if (!this.visible(source)) return notFound();
+    return body;
+  }
+
+  async readHtml(id: string, key: string) {
+    const { adapter, nativeId } = await this.authorize(id);
+    if (!adapter.readHtml || !/^[a-f0-9]{64}$/.test(key))
+      throw new PierError('visualization_unavailable', '这段会话中没有该可视化。', 404);
+    return adapter.readHtml(nativeId, key);
+  }
+
+  async readImage(id: string, key: string) {
+    const { adapter, nativeId } = await this.authorize(id);
+    if (!adapter.readImage || !/^[a-f0-9]{64}$/.test(key))
+      throw new PierError('image_unavailable', '这段会话中没有该图片。', 404);
+    return adapter.readImage(nativeId, key);
+  }
+
+  async replyModels(id: string) {
+    const { adapter, nativeId } = await this.authorize(id);
+    if (!adapter.replyModels)
+      throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
+    return adapter.replyModels(nativeId);
+  }
+
+  async permissionModes(agent: Agent) {
+    const sources = [...this.bindings.values()].filter((adapter) => adapter.agent === agent);
+    if (sources.length !== 1) throw new PierError('source_unavailable', '无法确定原生来源。', 409);
+    return (await sources[0].permissionModes?.()) ?? [];
+  }
+
+  async sessionPermissionModes(id: string) {
+    const { adapter } = await this.authorize(id);
+    return (await adapter.permissionModes?.()) ?? [];
+  }
+
+  private async creationDirectory(cwd: string) {
+    if (!isAbsolute(cwd))
+      throw new PierError('invalid_directory', '请输入工作目录的绝对路径。', 400);
+    let directory: string;
+    try {
+      directory = await realpath(cwd);
+      if (!(await stat(directory)).isDirectory()) throw new Error('not a directory');
+    } catch {
+      throw new PierError('invalid_directory', '工作目录不存在或不可访问。', 400);
+    }
+    if (!this.visible({ cwd: directory })) return notFound();
+    return directory;
+  }
+
+  async createModels(agent: Agent, cwd: string) {
+    const sources = [...this.bindings.values()].filter(
+      (adapter) => adapter.agent === agent && adapter.create,
+    );
+    if (sources.length !== 1)
+      throw new PierError('create_unavailable', '当前来源无法确定新会话的创建位置。', 409);
+    if (!sources[0].createModels)
+      throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
+    return sources[0].createModels(await this.creationDirectory(cwd));
+  }
+
+  async prepareCreate(
+    agent: Agent,
+    cwd: string,
+    requestId: string,
+    text: string,
+    images?: readonly ReplyImage[],
+    settings?: ReplySettings,
+    pierMcp?: PierMcpAccess,
+  ) {
+    const sources = [...this.bindings].filter(
+      ([, adapter]) => adapter.agent === agent && adapter.create,
+    );
+    if (sources.length !== 1)
+      throw new PierError('create_unavailable', '当前来源无法确定新会话的创建位置。', 409);
+    const directory = await this.creationDirectory(cwd);
+    const [source, adapter] = sources[0];
+    if (images?.length && !adapter.supportsImageInput)
+      throw new PierError('image_input_unavailable', '此来源不支持图片输入。', 409);
+    if (pierMcp && !adapterSupportsMcp(adapter))
+      throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
+    if (
+      settings?.provider &&
+      settings.provider !== nativeProviderId &&
+      !adapter.supportedWireApis?.length
+    )
+      throw new PierError('provider_unavailable', '当前运行时暂不支持切换代理模型通道。', 409);
+    return {
+      cwd: directory,
+      session: source + '.' + requestId,
+      deliver: async (onStream?: (id: string, update: NativeStreamUpdate) => void) => {
+        await validatePermission(adapter, settings?.permissionMode);
+        if (
+          (settings?.model || settings?.effort) &&
+          !adapter.createModels &&
+          (!settings?.provider || settings.provider === nativeProviderId)
+        )
+          throw new PierError(
+            'reply_settings_unavailable',
+            '此来源由原生客户端管理模型设置。',
+            409,
+          );
+        const receipt = await adapter.create!(directory, text, images, settings, {
+          requestId,
+          ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
+          ...(onStream && {
+            onStream: (nativeId: string, update: NativeStreamUpdate) => {
+              if (!nativeIdPattern.test(nativeId))
+                throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+              onStream(source + '.' + nativeId, update);
+            },
+          }),
+        });
+        if (!nativeIdPattern.test(receipt.nativeId))
+          throw new PierError('delivery_unknown', '原生客户端未返回有效的会话身份。', 502);
+        return { ...receipt, sessionId: source + '.' + receipt.nativeId };
+      },
+    };
+  }
+
+  creationCapabilities(agent: Agent) {
+    const sources = [...this.bindings.values()].filter(
+      (adapter) => adapter.agent === agent && adapter.create,
+    );
+    return { pierMcp: sources.length === 1 && adapterSupportsMcp(sources[0]) };
+  }
+
+  pierCreationSources() {
+    return [...this.bindings]
+      .filter(([, adapter]) => adapter.create && this.creationCapabilities(adapter.agent).pierMcp)
+      .map(([source, { agent }]) => {
+        const label = this.labels.get(agent);
+        return { agent, source, ...(label && { label }) };
+      });
+  }
+
+  async prepareFork(
+    id: string,
+    options: Omit<ForkAdapterOptions, 'onStream'> & { requestId: string },
+  ) {
+    const { adapter, nativeId, session } = await this.authorize(id);
+    if (!adapter.fork) throw new PierError('fork_unavailable', '当前来源暂不支持 Fork 会话。', 409);
+    const source = id.slice(0, id.lastIndexOf('.'));
+    const { text, images, settings, pierMcp, requestId } = options;
+    if (images?.length && !adapter.supportsImageInput)
+      throw new PierError('image_input_unavailable', '此来源不支持图片输入。', 409);
+    if (pierMcp && !adapterSupportsMcp(adapter))
+      throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
+    if (adapter.forkRequiresPrompt && !text?.trim() && !images?.length)
+      throw new PierError('fork_prompt_required', '当前运行时 Fork 会话时需要提供首条消息。', 400);
+    return {
+      cwd: session.cwd,
+      agent: adapter.agent,
+      session: source + '.' + requestId,
+      deliver: async (onStream?: (sessionId: string, update: NativeStreamUpdate) => void) => {
+        await validatePermission(adapter, settings?.permissionMode);
+        const receipt = await adapter.fork!(nativeId, {
+          ...(text !== undefined && { text }),
+          ...(images?.length && { images }),
+          ...(settings && { settings }),
+          ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
+          requestId,
+          ...(onStream && {
+            onStream: (forkedNativeId: string, update: NativeStreamUpdate) => {
+              if (!nativeIdPattern.test(forkedNativeId))
+                throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+              onStream(source + '.' + forkedNativeId, update);
+            },
+          }),
+        });
+        if (!nativeIdPattern.test(receipt.nativeId))
+          throw new PierError('delivery_unknown', '原生客户端未返回有效的 Fork 会话身份。', 502);
+        return { ...receipt, sessionId: source + '.' + receipt.nativeId };
+      },
+    };
+  }
+
+  async prepareSend(
+    id: string,
+    text: string,
+    images?: readonly ReplyImage[],
+    settings?: ReplySettings,
+    requestId?: string,
+  ) {
+    const { adapter, nativeId, session } = await this.authorize(id);
+    const currentProvider =
+      adapter.sessionProvider?.(nativeId) ??
+      ('provider' in session && session.provider ? session.provider : nativeProviderId);
+    if (settings?.provider && settings.provider !== currentProvider) {
+      throw new PierError(
+        'fork_required',
+        '切换已有会话的模型通道需要 Fork 为新会话，请确认后执行 Fork。',
+        409,
+      );
+    }
+    return {
+      cwd: session.cwd,
+      agent: adapter.agent,
+      deliver: async (onStream?: (update: NativeStreamUpdate) => void) => {
+        await validatePermission(adapter, settings?.permissionMode);
+        if (images?.length && !adapter.supportsImageInput)
+          throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
+        if (
+          (settings?.model || settings?.effort) &&
+          !adapter.replyModels &&
+          currentProvider === nativeProviderId
+        )
+          throw new PierError(
+            'reply_settings_unavailable',
+            '此来源由原生客户端管理模型设置。',
+            409,
+          );
+        const receipt = requestId
+          ? await adapter.send(nativeId, text, images, settings, {
+              requestId,
+              ...(onStream && { onStream }),
+            })
+          : settings
+            ? await adapter.send(nativeId, text, images, settings)
+            : images?.length
+              ? await adapter.send(nativeId, text, images)
+              : await adapter.send(nativeId, text);
+        if (receipt.nativeId !== nativeId)
+          throw new PierError('delivery_unknown', '原生回执未对应目标会话，请核对原会话', 502);
+        return receipt;
+      },
+    };
+  }
+
+  async prepareInterrupt(id: string, turnId: string) {
+    const { adapter, nativeId, session } = await this.authorize(id);
+    return {
+      cwd: session.cwd,
+      deliver: async () => {
+        if (!adapter.interrupt)
+          throw new PierError('interrupt_unavailable', '此来源无法中断原生轮次。', 409);
+        await adapter.interrupt(nativeId, turnId);
+        return { nativeId, turnId };
+      },
+    };
+  }
+
+  async inspectApprovals(id: string) {
+    const { adapter, nativeId } = await this.authorize(id);
+    if (!adapter.inspectApprovals)
+      throw new PierError('review_unavailable', '请在原客户端查看权限请求', 409);
+    return adapter.inspectApprovals(nativeId);
+  }
+
+  async prepareDecision(id: string, key: string, decision: Decision) {
+    const { adapter, nativeId, session } = await this.authorize(id);
+    return {
+      cwd: session.cwd,
+      deliver: async () => {
+        if (!adapter.decideApproval)
+          throw new PierError('review_unavailable', '请在原客户端处理权限请求', 409);
+        await adapter.decideApproval(nativeId, key, decision);
+        return { nativeId };
+      },
+    };
+  }
+
+  async close() {
+    await Promise.all([...this.bindings.values()].map((a) => a.close?.()));
+  }
+}

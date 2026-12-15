@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { QueryClient, QueryObserver } from '@tanstack/query-core';
+import type { Detail, PierObservation, HistoryPage } from '@ai-pier/core';
+import type { Conversation, PierSubscriptionOptions } from '../src/index.ts';
+import {
+  createPierLifecycle,
+  createPierHistoryView,
+  visiblePierData,
+  type PierReadOutcome,
+} from '../src/lifecycle.ts';
+
+async function until(predicate: () => boolean) {
+  const deadline = Date.now() + 2000;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, 'expected the query to finish');
+    await delay(5);
+  }
+}
+
+function feed() {
+  let receiver: (event: PierObservation) => void;
+  let settings: PierSubscriptionOptions;
+  let stopped = false;
+  return {
+    subscribe(listener: typeof receiver, options: PierSubscriptionOptions) {
+      receiver = listener;
+      settings = options;
+      return () => {
+        stopped = true;
+      };
+    },
+    send(sessionId: string, type: PierObservation['type'], cursor?: number) {
+      receiver({ source: 'native', sessionId, type, cursor });
+    },
+    get settings() {
+      return settings;
+    },
+    get stopped() {
+      return stopped;
+    },
+  };
+}
+
+test('watch waits for the in-flight snapshot and refreshes the active session once per event batch', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let completeFirst!: (value: number) => void;
+  const first = new Promise<number>((resolve) => {
+    completeFirst = resolve;
+  });
+  let reads = 0;
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: stream.subscribe,
+      read: async () => (++reads === 1 ? first : reads),
+    },
+    cache,
+    { scope: 'team-a', batchMs: 0 },
+  );
+  const observer = new QueryObserver(cache, lifecycle.detailOptions('native-a'));
+  const stop = lifecycle.watch({ session: 'native-a', after: 50 });
+  t.after(() => {
+    stop();
+    cache.clear();
+  });
+  t.after(observer.subscribe(() => {}));
+  assert.equal(stream.settings.after, 50);
+  assert.equal(reads, 1);
+  stream.send('native-a', 'tool.completed', 51);
+  stream.send('native-a', 'turn.completed', 52);
+  await delay(15);
+  assert.equal(reads, 1);
+  completeFirst(1);
+  await until(() => observer.getCurrentResult().data === 2);
+  assert.equal(reads, 2);
+});
+
+test('resets revalidate scoped data and hooks can filter transient deltas and observe failure', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  const observations: string[] = [];
+  const connection: string[] = [];
+  const hookErrors: string[] = [];
+  let reads = 0;
+  const source = { subscribe: stream.subscribe, read: async () => ++reads };
+  const lifecycle = createPierLifecycle(source, cache, {
+    scope: 'team-a',
+    batchMs: 0,
+    onHookError: (name) => {
+      hookErrors.push(name);
+    },
+  });
+  const unrelated = createPierLifecycle(source, cache, { scope: 'team-b' });
+  const otherOptions = unrelated.detailOptions('native-a');
+  await cache.fetchQuery(otherOptions);
+  const observer = new QueryObserver(cache, lifecycle.detailOptions('native-a'));
+  t.after(() => cache.clear());
+  t.after(observer.subscribe(() => {}));
+  let changed = false;
+  const stop = lifecycle.watch({
+    onConnection: (notice) => {
+      connection.push(notice.state + ('reset' in notice && notice.reset ? ':reset' : ''));
+    },
+    onObservation: (event) => {
+      observations.push(event.type);
+      if (changed) throw new Error('observer failed');
+    },
+    refreshTransient: () => false,
+  });
+  t.after(stop);
+  await until(() => observer.getCurrentResult().data === 2);
+  stream.send('native-a', 'message.delta');
+  await delay(15);
+  assert.equal(reads, 2);
+  changed = true;
+  stream.send('native-a', 'message.delta', 3);
+  await until(() => observer.getCurrentResult().data === 3);
+  stream.settings.onError?.('disconnected', false);
+  stream.settings.onReady?.(9, true);
+  await until(() => observer.getCurrentResult().data === 4);
+  assert.deepEqual(connection, ['connecting', 'reconnecting', 'connected:reset']);
+  assert.deepEqual(observations, ['message.delta', 'message.delta']);
+  assert.deepEqual(hookErrors, ['onObservation']);
+  assert.equal(cache.getQueryData(otherOptions.queryKey), 1);
+  assert.equal(cache.getQueryState(otherOptions.queryKey)?.isInvalidated, false);
+  stop();
+  stream.send('native-a', 'turn.completed', 10);
+  await delay(15);
+  assert.equal(reads, 4);
+  assert.equal(stream.stopped, true);
+});
+
+test('compact reads reuse the same window revision and re-authorize after access denial', async (t) => {
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  const calls: Array<[number, string | undefined]> = [];
+  const outcomes: PierReadOutcome['outcome'][] = [];
+  let denied = false;
+  const conversation: Conversation = {
+    session: {
+      id: 'native-a',
+      nativeId: 'native-a',
+      title: 'Example',
+      cwd: '/project',
+      agent: 'codex',
+      updatedAt: '',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    exchanges: [],
+    hasEarlier: false,
+  };
+  const source = {
+    read: async () => conversation,
+    async readConversation(
+      _id: string,
+      { turns, ifRevision }: { turns: number; ifRevision?: string },
+    ) {
+      calls.push([turns, ifRevision]);
+      if (denied) throw Object.assign(new Error('denied'), { status: 403 });
+      const revision = 'rev-' + turns;
+      return ifRevision === revision
+        ? { changed: false as const, revision }
+        : { changed: true as const, revision, conversation };
+    },
+  };
+  const lifecycle = createPierLifecycle(source, cache, {
+    scope: 'team-a',
+    onRead: ({ outcome }) => {
+      outcomes.push(outcome);
+    },
+  });
+  const window = lifecycle.conversationOptions('native-a');
+  const read = () => cache.fetchQuery({ ...window, staleTime: 0 });
+  await read();
+  await read();
+  await cache.fetchQuery(lifecycle.conversationOptions('native-a', 3));
+  denied = true;
+  await assert.rejects(read, { status: 403 });
+  const cached = cache.getQueryState(window.queryKey);
+  assert.equal(visiblePierData(cached?.data, cached?.error), undefined);
+  denied = false;
+  await read();
+  assert.deepEqual(calls, [
+    [2, undefined],
+    [2, 'rev-2'],
+    [3, undefined],
+    [2, 'rev-2'],
+    [2, undefined],
+  ]);
+  assert.deepEqual(outcomes, ['updated', 'unchanged', 'updated', 'error', 'updated']);
+});
+
+test('a slow catalog refresh cannot block subsequent session updates', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let releaseCatalog!: () => void;
+  const blockedCatalog = new Promise<void>((resolve) => {
+    releaseCatalog = resolve;
+  });
+  let catalogReads = 0;
+  let sessionReads = 0;
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: stream.subscribe,
+      list: async () => {
+        if (++catalogReads > 1) await blockedCatalog;
+        return { sessions: [], issues: [] };
+      },
+      read: async () => ++sessionReads,
+    },
+    cache,
+    { scope: 'priority', batchMs: 0 },
+  );
+  const catalog = new QueryObserver(cache, lifecycle.catalogOptions());
+  const detail = new QueryObserver(cache, lifecycle.detailOptions('one'));
+  const stopCatalog = catalog.subscribe(() => {});
+  const stopDetail = detail.subscribe(() => {});
+  const stop = lifecycle.watch();
+  t.after(() => {
+    releaseCatalog();
+    stop();
+    stopCatalog();
+    stopDetail();
+    cache.clear();
+  });
+  await until(() => catalog.getCurrentResult().isSuccess && detail.getCurrentResult().data === 1);
+  stream.send('one', 'session.updated', 1);
+  await until(() => catalogReads === 2 && detail.getCurrentResult().data === 2);
+  stream.send('one', 'message.updated', 2);
+  await until(() => detail.getCurrentResult().data === 3);
+  assert.equal(catalogReads, 2, 'catalog is still held while the active conversation advances');
+  releaseCatalog();
+});
+
+test('a streamed delta updates the live query while a canonical history read is still pending', async (t) => {
+  const cache = new QueryClient();
+  const source = feed();
+  let releaseHistory!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    releaseHistory = resolve;
+  });
+  let historyReads = 0,
+    liveVersion = 1;
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: source.subscribe,
+      async read() {
+        const read = ++historyReads;
+        if (read === 2) await blocked;
+        return read;
+      },
+      async readLive(sessionId) {
+        return { sessionId, version: { epoch: 'device', sequence: liveVersion }, messages: [] };
+      },
+    },
+    cache,
+    { scope: 'live-only', batchMs: 0 },
+  );
+  const history = new QueryObserver(cache, lifecycle.detailOptions('one'));
+  const live = new QueryObserver(cache, lifecycle.liveOptions('one'));
+  const stopHistory = history.subscribe(() => {}),
+    stopLive = live.subscribe(() => {});
+  const stop = lifecycle.watch();
+  t.after(() => {
+    releaseHistory();
+    stop();
+    stopHistory();
+    stopLive();
+    cache.clear();
+  });
+  await until(() => history.getCurrentResult().data === 1 && live.getCurrentResult().isSuccess);
+  source.send('one', 'turn.started', 1);
+  await until(() => historyReads === 2);
+  liveVersion = 2;
+  source.send('one', 'message.delta', 2);
+  await until(() => live.getCurrentResult().data?.version.sequence === 2);
+  assert.equal(historyReads, 2);
+  assert.equal(history.getCurrentResult().data, 1);
+  releaseHistory();
+  await until(() => history.getCurrentResult().data === 2);
+  source.send('one', 'turn.completed', 3);
+  await until(() => history.getCurrentResult().data === 3);
+});
+
+test('history loading follows the retained boundary and ignores a reply from a discarded reading view', async () => {
+  function page(sessionId: string, ids: string[], before?: string): HistoryPage {
+    return {
+      sessionId,
+      history: { before },
+      turns: ids.map((id) => ({ id, status: 'completed' })),
+      messages: ids.map((id) => ({ id, turnId: id, role: 'user', text: id })),
+    };
+  }
+  const detail = (id: string, ids: string[], before?: string): Detail => ({
+    ...page(id, ids, before),
+    session: {
+      id,
+      nativeId: id,
+      title: id,
+      agent: 'codex',
+      cwd: '/project',
+      updatedAt: '',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+  });
+  const pending: ((value: HistoryPage) => void)[] = [];
+  const view = createPierHistoryView(() => new Promise((resolve) => pending.push(resolve)));
+  const ids = () => view.getSnapshot().page?.messages.map(({ id }) => id);
+  view.replaceHead(detail('one', ['c', 'd'], 'c'));
+  const first = view.loadEarlier();
+  view.replaceHead(detail('one', ['d', 'e'], 'd'));
+  assert.equal(view.getSnapshot().loadingEarlier, true);
+  pending[0](page('one', ['a', 'b']));
+  await first;
+  assert.deepEqual(ids(), ['a', 'b', 'c', 'd', 'e']);
+
+  view.replaceHead(detail('one', ['x', 'y'], 'x'));
+  const disappeared = view.loadEarlier();
+  view.replaceHead(undefined);
+  assert.equal(view.getSnapshot().page, undefined);
+  view.replaceHead(detail('one', ['x', 'y'], 'x'));
+  const current = view.loadEarlier();
+  pending[1](page('one', ['discarded']));
+  await disappeared;
+  assert.deepEqual(ids(), ['x', 'y']);
+  assert.equal(view.getSnapshot().loadingEarlier, true);
+  pending[2](page('one', ['z']));
+  await current;
+  assert.deepEqual(ids(), ['z', 'x', 'y']);
+});

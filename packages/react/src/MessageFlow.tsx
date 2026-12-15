@@ -1,0 +1,382 @@
+import { createContext, useContext, type ReactNode, memo, useMemo } from 'react';
+import type {
+  Agent,
+  Message,
+  ParsedSessionMention,
+  Presentation,
+  TurnSummary,
+} from '@ai-pier/core';
+import type { PierImageLoader, LocalImagePreview, TurnImage } from './image-loader.ts';
+import type { PierToolBodyLoader } from './tool-body-loader.ts';
+import { Visualization, type PierHtmlLoader } from './flow/Visualization.tsx';
+import { TurnImages } from './TurnImages.tsx';
+import { CardHistory } from './flow/CardHost.tsx';
+import { HtmlRuntimeAssets } from './flow/HtmlPreview.tsx';
+import { RichText } from './flow/RichText.tsx';
+import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
+import { UserBubble } from './flow/UserBubble.tsx';
+import { selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
+import { WorkDisclosure } from './WorkDisclosure.tsx';
+import { WorkSteps } from './WorkSteps.tsx';
+import { webLink } from './flow/view-data.ts';
+
+export { exchangeStartAt } from '@ai-pier/core/timeline';
+
+export interface FlowContext {
+  sessionId: string;
+  agent?: Agent;
+  exchange: ExchangeData;
+}
+export type Renderer<T> = (context: T & FlowContext & { preset: ReactNode }) => ReactNode;
+type Presented<K extends Presentation['kind']> = {
+  message: Message;
+  presentation: Extract<Presentation, { kind: K }>;
+};
+export interface MessageRenderers {
+  user?: Renderer<{ messages: readonly Message[] }>;
+  answer?: Renderer<{ message: Message }>;
+  card?: Renderer<Presented<'card'>>;
+  tool?: Renderer<Presented<'tool'>>;
+  reasoning?: Renderer<Presented<'reasoning'>>;
+  notice?: Renderer<Presented<'notice'>>;
+  plan?: Renderer<Presented<'plan'>>;
+  visualization?: Renderer<Presented<'visualization'>>;
+  attachment?: Renderer<{ messages: readonly Message[] }>;
+  work?: Renderer<{ steps: readonly Message[] }>;
+}
+type FlowScope = FlowContext & {
+  hideClock?: boolean;
+  client?: PierImageLoader & Partial<PierHtmlLoader>;
+  toolBodyLoader?: PierToolBodyLoader;
+  renderers?: MessageRenderers;
+  imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
+  onOpenMention?: (mention: ParsedSessionMention) => void;
+};
+const Scope = createContext<FlowScope | null>(null);
+function useScope() {
+  const context = useContext(Scope);
+  if (!context) throw new Error('Missing MessageFlow context');
+  return context;
+}
+function slot<T>(
+  renderer: Renderer<T> | undefined,
+  context: FlowContext,
+  data: T,
+  preset: ReactNode,
+) {
+  if (!renderer) return preset;
+  const { sessionId, agent, exchange } = context;
+  const result = renderer({ ...data, sessionId, agent, exchange, preset });
+  return result === undefined ? preset : result;
+}
+
+function Attachment({ message }: { message: Message }) {
+  const p = message.presentation;
+  if (p?.kind !== 'attachment') return null;
+  const name = p.name || message.text || '附件',
+    href = webLink(p.url);
+  return (
+    <div className="flow-attachment">
+      <small>附件</small>
+      {href ? (
+        <a href={href} target="_blank" rel="noopener noreferrer">
+          {name}
+        </a>
+      ) : (
+        <span>{name}</span>
+      )}
+      {p.mediaType && <small>{p.mediaType}</small>}
+    </div>
+  );
+}
+
+function image(m: Message) {
+  const p = m.presentation;
+  return p?.kind === 'attachment' && p.imageKey
+    ? { imageKey: p.imageKey, name: p.name }
+    : undefined;
+}
+
+function Attachments({ items }: { items: readonly Message[] }) {
+  const scope = useScope(),
+    { client, sessionId, imagePreviews } = scope;
+  const media = new Map<string, TurnImage>();
+  const files: Message[] = [];
+  for (const m of items) {
+    if (m.presentation?.kind !== 'attachment') continue;
+    const img = image(m);
+    if (img && client)
+      media.set(img.imageKey, { ...img, preview: imagePreviews?.get(img.imageKey) });
+    else files.push(m);
+  }
+  const preset = (
+    <>
+      {client && media.size > 0 && (
+        <TurnImages client={client} sessionId={sessionId} images={[...media.values()]} />
+      )}
+      {files.map((m) => (
+        <Attachment key={m.id} message={m} />
+      ))}
+    </>
+  );
+  return slot(
+    scope.renderers?.attachment,
+    scope,
+    { messages: items.filter((m) => m.presentation?.kind === 'attachment') },
+    preset,
+  );
+}
+
+function VisualizationBlock({
+  message,
+  presentation,
+}: {
+  message: Message;
+  presentation: Extract<Presentation, { kind: 'visualization' }>;
+}) {
+  const scope = useScope();
+  return slot(
+    scope.renderers?.visualization,
+    scope,
+    { message, presentation },
+    <Visualization
+      client={scope.client}
+      sessionId={scope.sessionId}
+      htmlKey={presentation.htmlKey}
+      mode={presentation.mode}
+      title={presentation.title}
+    />,
+  );
+}
+
+const Step = memo(function Step({ message, live = false }: { message: Message; live?: boolean }) {
+  const { presentation: p, text } = message;
+  const scope = useScope(),
+    { renderers } = scope;
+  let body;
+  switch (p?.kind) {
+    case 'tool':
+      body = slot(
+        renderers?.tool,
+        scope,
+        { message, presentation: p },
+        <ToolStep
+          tool={p}
+          live={scope.exchange.live}
+          client={scope.toolBodyLoader}
+          sessionId={scope.sessionId}
+        />,
+      );
+      break;
+    case 'reasoning':
+      body = slot(
+        renderers?.reasoning,
+        scope,
+        { message, presentation: p },
+        <Reasoning text={text} />,
+      );
+      break;
+    case 'plan':
+      body = slot(
+        renderers?.plan,
+        scope,
+        { message, presentation: p },
+        <PlanStep plan={p} text={text} active={live} />,
+      );
+      break;
+    case 'notice':
+      body = slot(
+        renderers?.notice,
+        scope,
+        { message, presentation: p },
+        <Notice notice={p} text={text} />,
+      );
+      break;
+    case 'visualization':
+      body = <VisualizationBlock message={message} presentation={p} />;
+      break;
+    case 'attachment':
+      body = <Attachments items={[message]} />;
+      break;
+    default:
+      body =
+        message.role === 'assistant' ? (
+          <RichText messageId={message.id} text={text} active={live} />
+        ) : message.role === 'user' ? (
+          <UserBubble messages={[message]} onOpenMention={scope.onOpenMention} />
+        ) : (
+          <Disclosure label={message.role === 'tool' ? '工具记录' : '系统记录'}>
+            <pre>{text}</pre>
+          </Disclosure>
+        );
+  }
+  return (
+    <div
+      className="flow-step"
+      data-testid="message"
+      data-message-id={message.id}
+      data-role={message.role}
+      data-kind={p?.kind}
+    >
+      {body}
+    </div>
+  );
+});
+
+function Exchange() {
+  const scope = useScope(),
+    { renderers, exchange, hideClock } = scope;
+  const { id, prompt, steps, answer, live, turn, startedAtMs, durationMs, images, showWork } =
+    exchange;
+  const inputAttachments = prompt.filter((m) => m.presentation?.kind === 'attachment');
+  return (
+    <section className="flow-exchange" data-turn={exchange.nativeTurnId ?? id} data-exchange={id}>
+      {!!prompt.length &&
+        slot(
+          renderers?.user,
+          scope,
+          { messages: prompt },
+          <UserBubble
+            messages={prompt}
+            pinnedTime={exchange.lastInput}
+            onOpenMention={scope.onOpenMention}
+            attachments={
+              inputAttachments.length ? <Attachments items={inputAttachments} /> : undefined
+            }
+          />,
+        )}
+      {showWork &&
+        slot(
+          renderers?.work,
+          scope,
+          { steps },
+          <WorkDisclosure
+            id={id}
+            live={live}
+            start={hideClock ? undefined : startedAtMs}
+            duration={durationMs}
+            status={turn?.status}
+            toolCount={steps.filter((message) => message.presentation?.kind === 'tool').length}
+          >
+            {steps.length > 0 && (
+              <WorkSteps
+                entries={exchange.workEntries}
+                live={live}
+                lastId={steps.at(-1)?.id}
+                renderStep={(message, active) => <Step message={message} live={active} />}
+              />
+            )}
+          </WorkDisclosure>,
+        )}
+      {!!images.length && <Attachments items={images} />}
+      {answer.map((m, i) => (
+        <article
+          className="entry entry-assistant"
+          data-testid="message"
+          data-role={m.role}
+          data-message-id={m.id}
+          key={m.id}
+        >
+          {slot(
+            renderers?.answer,
+            scope,
+            { message: m },
+            m.presentation?.kind === 'card' ? (
+              slot(
+                renderers?.card,
+                scope,
+                { message: m, presentation: m.presentation },
+                <span>{m.presentation.card.summary}</span>,
+              )
+            ) : m.presentation?.kind === 'visualization' ? (
+              <VisualizationBlock message={m} presentation={m.presentation} />
+            ) : m.presentation?.kind === 'notice' ? (
+              <Step message={m} live={false} />
+            ) : (
+              <RichText messageId={m.id} text={m.text} active={live && i === answer.length - 1} />
+            ),
+          )}
+          {m.provisional && (
+            <span className="flow-submission-status">
+              {m.provisionalFrom === 'mid-message'
+                ? '显示接入后收到的片段'
+                : '输出尚待原生记录确认'}
+            </span>
+          )}
+        </article>
+      ))}
+    </section>
+  );
+}
+
+export interface MessageFlowProps {
+  messages: readonly Message[];
+  /** Optional host styling hook for this transcript. */
+  className?: string;
+  sessionId: string;
+  agent?: Agent;
+  start?: number;
+  active?: boolean;
+  /** Suppress the duplicate live clock when the surrounding host shows the same turn’s elapsed time. */
+  hideClock?: boolean;
+  turns?: readonly TurnSummary[];
+  /** Enables authenticated native previews in the default attachment renderer. */
+  client?: PierImageLoader & Partial<PierHtmlLoader>;
+  toolBodyLoader?: PierToolBodyLoader;
+  /** URL of the deployed HTML preview assets, shared by fenced HTML and native visualizations. */
+  htmlRuntimeAssets?: string;
+  /** Callbacks may wrap their preset, return null to hide it, or return undefined to keep it. */
+  renderers?: MessageRenderers;
+  /** Local previews keyed by the matching native image. The native gallery owns the handoff. */
+  imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
+  /** Invoked when the user clicks an inline or trailing @session mention chip. */
+  onOpenMention?: (mention: ParsedSessionMention) => void;
+}
+export function MessageFlow({
+  messages,
+  className,
+  start = 0,
+  agent,
+  active = false,
+  hideClock = false,
+  turns,
+  client,
+  toolBodyLoader,
+  htmlRuntimeAssets,
+  sessionId,
+  renderers,
+  imagePreviews,
+  onOpenMention,
+}: MessageFlowProps) {
+  const groups = useMemo(
+    () => selectExchanges(messages, { start, turns, active }),
+    [messages, start, turns, active],
+  );
+  const inheritedAssets = useContext(HtmlRuntimeAssets);
+  return (
+    <HtmlRuntimeAssets.Provider value={htmlRuntimeAssets ?? inheritedAssets}>
+      <CardHistory messages={messages}>
+        <div data-pier-ui="" data-pier-transcript="" className={className}>
+          {groups.map((exchange) => (
+            <Scope.Provider
+              key={sessionId + ':' + exchange.id}
+              value={{
+                sessionId,
+                agent,
+                client,
+                toolBodyLoader,
+                exchange,
+                renderers,
+                hideClock,
+                imagePreviews,
+                onOpenMention,
+              }}
+            >
+              <Exchange />
+            </Scope.Provider>
+          ))}
+        </div>
+      </CardHistory>
+    </HtmlRuntimeAssets.Provider>
+  );
+}

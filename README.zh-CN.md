@@ -1,0 +1,298 @@
+<div align="center">
+
+# AI Pier
+
+**开放的多设备 Agent 指挥作战与会话协同底座**
+
+_基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue 组件，跨设备发现、实时观测、协同调度并加密分享原生 Agent 会话。自带的 Web 界面是一套开源能力样板间——你可以直接使用、按需拆解复用，或完全丢弃自带界面，自建属于自己的 Agent 指挥作战平台。_
+
+<p>
+  <a href="./README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong>
+</p>
+
+<p>
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#核心场景与能力样板间">核心场景</a> &nbsp;·&nbsp;
+  <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
+  <a href="./examples/README.zh-CN.md">代码示例</a> &nbsp;·&nbsp;
+  <a href="./docs/README.md">完整文档</a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12-111827?style=flat-square" alt="Node.js >= 24.12" />
+  <img src="https://img.shields.io/badge/Protocol-HTTP%20%7C%20SSE%20%7C%20MCP%20%7C%20WSS-111827?style=flat-square" alt="开放协议" />
+  <img src="https://img.shields.io/badge/UI%20Packages-React%2019%20%7C%20Vue%203-111827?style=flat-square" alt="React 19 与 Vue 3" />
+  <img src="https://img.shields.io/badge/Scope-%40ai--pier-111827?style=flat-square" alt="@ai-pier scope" />
+</p>
+
+<br />
+
+<img src="./docs/images/showcase-context-handoff.png" alt="AI Pier — 跨设备 @ 会话上下文直供（在 Mac Codex 中 @ 开发机 Agy App）" width="100%" />
+
+</div>
+
+---
+
+## 核心设计理念
+
+大多数 Agent 工具把你锁定在封闭界面里，或把对话复制进另一套独立后端。**AI Pier** 坚持三条底线原则：
+
+1. **能力底座开放，样板间可拆可换可丢弃**
+   所有能力都沉淀为可组合的平台原语：标准化 HTTP/SSE 接口、`@ai-pier/sdk`、标准 stdio MCP 工具、可嵌入的 `@ai-pier/react` / `@ai-pier/vue` 渲染组件，以及服务端强隔离的单会话密码分享。自带 Web 界面只是这套底座的**参考样板间**——你可以直接用、只复用局部组件，也可以**完全丢弃自带前端**，从零搭建自己的 Agent 指挥作战平台。
+2. **原生所有权归属原设备，绝不拷贝分叉历史**
+   原生运行时（Codex CLI、Claude Code、Agy CLI/App 或任何自定义 [`RuntimeExtension`](./docs/runtime-extensions.md)）始终是会话历史、写锁、模型目录、思考深度、权限模式与审批的唯一事实来源。汇总中心通过证书指纹校验的 WSS + JSON-RPC 聚合多台设备，并把读写与续聊路由回原设备执行。
+3. **为跨设备上下文传递与高并发多机日常而生**
+   管 1 个本机会话很简单，但把 **Mac 上的 Codex**、**Linux 开发机上的 Agy App / Claude Code** 以及几十上百个跨机并行会话打通才是真实刚需。Pier 原生内置**跨设备 `@session` 上下文直供**、**清爽注意力分流**、**全会话网状协作（Mesh）**与**单会话加密分享**。
+
+---
+
+## 两条接入路径：开箱即用 vs 自由组装
+
+不想定制？几分钟就能开箱跑起完整的多设备工作台或嵌入现成组件；想要深度定制？可以只取底层协议与插件扩展点，按需组装自己的 Agent 平台。
+
+| 接入路径                                    | 适合场景                                                                                 | 使用方式                                                                                                                                                                                   |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **1. 开箱即用 · 完整多设备工作台**          | 个人或团队希望零前端开发，立刻在 PC 与手机端统一调度多机 Agent 会话                      | `npm i -g @ai-pier/cli` + `pier runtime add codex claude agy-app` + `pier connect`（远程机一条命令后台入网：`pier connect --hub ... --pair <短配对码>`）                                   |
+| **2. 开箱即用 · 嵌入现成组件 / 零代码 Hub** | 已有 React/Vue 产品或 Go/Python/Java/Serverless 平台，想快速嵌入实时会话面板             | 直接引入 `<PierSessionPicker />` + `<PierSessionEmbed />`（`@ai-pier/react` / `@ai-pier/vue`），可选部署 `Dockerfile.hub`（HMAC-SHA256 Webhook 鉴权/ACL/事件）                             |
+| **3. 自由组装 · 自建 UI 与编排引擎**        | 平台团队需要打造定制化指挥台、自动化编排器或无头工作流                                   | 完全丢弃内置 Web 界面，直接基于 HTTP/SSE、`@ai-pier/sdk`（+ `/lifecycle`）、16 个标准 stdio MCP 工具、`@ai-pier/core/timeline` 或底层 `<MessageFlow />` / `<MessageBlock />` 拼装          |
+| **4. 自由组装 · 嵌入式 Hub 与三类开放插件** | 需要打通企业 SSO、私有 Agent 运行时、内部代理网关或自定义 CLI 工作流（无需 Fork 核心仓） | 进程内嵌入 `@ai-pier/hub`（`createPierHub`）+ `createPierNode`，按需挂载 [`RuntimeExtension`](./docs/runtime-extensions.md)、[`ProviderExtension` 或 `CliExtension`](./docs/extensions.md) |
+
+---
+
+## 核心场景与能力样板间
+
+启动服务后打开 `/examples/` 即可零配置、零私有接口调用体验全部典型场景；同一套界面也直接作用于你的真实多设备工作区。
+
+### 1. 跨设备上下文直供（在 Mac 的 Codex 中 `@` 开发机的 Agy 会话）
+
+最经典、每天都会用到的多设备工作流：你在 **Linux 开发机的 Agy App / Claude Code** 里排查完一个接口超时或堆栈根因，切回 **Mac 的 Codex** 改代码（或反过来）——不用再手动复制大段日志和结论，直接敲 **`@`** 即可把另一台机器上的会话上下文传过来。
+
+- **在任意对话敲 `@`（或命令行 `pier send --mention`）**：跨设备、跨运行时联想并提及任意在线或历史会话。
+- **自动省 Token 解析**：同机或已开协作（MCP）只传极轻量结构化引用；跨设备且未开协作时，自动从源设备提取精炼结论摘要随消息投递。
+- **一键穿透预览**：发出后渲染为干净的可点击 `@会话标题` 芯片，点一下右侧即可滑出源设备会话的实时原位记录，不打断当前节奏。
+
+> 底层原语：`SessionMention`、`pier send --mention`、`GET /api/sessions/search`、`session_read`、`POST /api/sessions/:id/messages`
+
+<img src="./docs/images/showcase-context-handoff.png" alt="跨设备上下文直供 — 在 Mac Codex 中 @ 开发机 Agy App 会话" width="100%" />
+
+### 2. 全会话网状协作（Mesh）
+
+打破跨设备、跨模型运行时的会话孤岛。分散在 Linux 构建机、Mac 工作站上的任意会话都可以互相发现、即时拉取对方最近上下文（`session_read`）、携带本机截图跨设备投递消息（`session_send` + `imagePaths`），实现跨模型交叉 Review 与接力排障。
+
+> 底层原语：`sessions_find`、`session_read`、`session_send`（支持跨设备传图）、`operation_get`
+
+<img src="./docs/images/showcase-mesh.png" alt="全会话网状协作画布" width="100%" />
+
+### 3. 千级会话工作台与原生渲染底座（Console）
+
+面向高并发多设备日常调度，同时深度适配桌面端与手机触控操作：
+
+- **清爽的注意力分流**：统一时间序会话列表 + `可协作` 标签 + 按时间 / 项目 / 设备筛选；「待介入」聚焦此刻需要审批/输入的实时阻塞与 72 小时内的近期失败（主动暂停和陈旧历史不打扰，单条/批量清理跨端持久化且锚定失败事件本身）。
+- **原生 `@session` 会话提及**：在任意对话或新建会话框输入 `@`（或点 `@` 按钮）即可智能联想并提及同机或跨设备会话；发出后渲染为干净的可点击内联芯片，点击即在右侧滑出穿透预览抽屉。底层自动按场景精简 token（同机或已开协作纯引用，跨设备未开协作自动附精炼结论摘要）。
+- **完整原生渲染**：可折叠工作步骤、按需延迟加载工具详情、流式代码差异、缩放图库、互动卡片、QuickJS 沙箱 HTML 看板——全部抽离在 `@ai-pier/react` 与 `@ai-pier/vue` 中供外部宿主复用。
+- **单会话密码分享**：为任意指定会话设置独立密码、权限（`仅查看` 或 `允许续聊`）与有效期，支持改密与立即撤销，服务端通过默认拒绝白名单严格隔离其他一切会话与设备。
+
+> 底层原语：`GET /api/sessions`（ETag 304）、`GET /api/events`（SSE）、`SessionMention`、`POST /api/sessions/:id/shares`、`MessageFlow`
+
+<img src="./docs/images/showcase-console.png" alt="千级会话工作台与原生渲染底座" width="100%" />
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  subgraph Devices["源设备（macOS / Linux）"]
+    R1["Codex CLI"]
+    R2["Claude Code"]
+    R3["自定义 RuntimeExtension v1"]
+    N["采集节点 Daemon（持有原生事实）"]
+    R1 & R2 & R3 --> N
+  end
+
+  subgraph Hub["汇总中心 / 本地 Daemon（Fastify + SQLite）"]
+    FED["多设备路由与证书固定 WSS"]
+    AUTH["鉴权与单会话分享硬隔离"]
+    EVT["可重放事件流（SSE）与幂等投递账本"]
+    N <-->|"Pinned WSS / JSON-RPC"| FED
+    FED --- EVT
+    FED --- AUTH
+  end
+
+  subgraph Primitives["开放平台原语层"]
+    HTTP["HTTP / SSE 协议"]
+    MCP["Stdio MCP 服务（16 个工具）"]
+    SDK["@ai-pier/sdk + 生命周期"]
+    CLI["pier 命令行"]
+  end
+
+  Hub --> HTTP & MCP & SDK & CLI
+
+  subgraph Consumers["直接使用、按需嵌入或完全自建"]
+    WEB["自带 Web 样板间（会话工作台 · 跨机 @ 上下文 · 协作网）"]
+    CUSTOM["自建 Agent 指挥平台（React · Vue · 移动端 · 编排器）"]
+    GUEST["独立隔离的单会话分享访客页"]
+  end
+
+  SDK & HTTP --> WEB & CUSTOM & GUEST
+  MCP -->|"跨会话发现、传图续聊与跨设备派发"| Devices
+```
+
+---
+
+## 核心能力矩阵
+
+| 能力维度                                     | 核心特性                                                                                                                                                                                                                                                                                                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **多设备联邦聚合与一键入网**                 | 将开发机、Mac 与算力节点通过证书指纹固定的 WSS 接入同一汇总中心——支持一键后台入网（`pier connect --hub ... --pair <短配对码>` / `status` / `disconnect --stop`）、免配对码登录直连入网（`pier join --hub`）、设备元数据上报与离线设备定期清理（`DELETE /api/devices/offline`），以及桌面/IDE 进程内采集节点（`createPierNode`）。                                     |
+| **三形态底座：自托管、嵌入式 & Webhook Hub** | 既可直接运行 `@ai-pier/cli` 作为独立自托管中心，也可通过 `Dockerfile.hub` + 环境变量启动零代码 Webhook 托管 Hub（HMAC-SHA256 签名委托鉴权/ACL/事件推送 + Chrome PNA 预检），或在自有 Node 24 后端内嵌 `@ai-pier/hub`（`createPierHub`）接入 `HubAuthPolicy`、批量会话状态查询（`POST /api/sessions/status`）、单会话能力凭证（`pier grant`）与进程内 `onEvent` 回调。 |
+| **跨会话 MCP 协作**                          | 标准 stdio MCP 服务（`pier mcp --access read \| read-write`），提供 16 个工具，涵盖 `workspace_devices`、`sessions_find`、`session_read`、事件驱动等待 `session_wait`（告别轮询）、`session_send`（含跨设备 `imagePaths` 传图与 `mentions`）、`session_fork`、`workspace_session_create`、模型通道管理与 `operation_get`。                                            |
+| **原生 `@session` 会话提及**                 | 贯穿 Core、Daemon、HTTP、SDK、MCP、CLI（`--mention <id[:mode]>`）、`@ai-pier/react`（`onOpenMention`）与 Web 前端的公共原语。默认按设备与协作状态智能决策（同机/已开 MCP 纯引用零 token 冗余；跨设备未开 MCP 自动附精炼摘要），单会话访客严格拦截（`403`）。                                                                                                          |
+| **模型通道与无损 Fork 切换**                 | 在原生 CLI 认证与任意自定义/扩展代理 API 网关（`openai-responses`、`anthropic-messages`、`openai-chat`）之间快速切换，绝不污染 `~/.codex/config.toml` 或 `~/.claude/settings.json`。支持保存前连通性探测、上游 `/models` 实时模型发现与已有会话二次确认 Fork 切换。                                                                                                   |
+| **单会话密码分享**                           | 贯穿 Core、Daemon、CLI（`pier share`）、SDK（`createSessionShare` / `loginShare`）与 Web 界面的通用能力。`scrypt` 加盐哈希、`read-only` / `reply` 双模式、有效期、改密即踢、立即撤销、路径脱敏与 API/SSE 默认拒绝隔离。                                                                                                                                               |
+| **可嵌入 React / Vue 组件**                  | 直接从 `@ai-pier/react` / `@ai-pier/vue` 引入开箱即用的 `PierSessionPicker` 与 `PierSessionEmbed`（内置 SSE 实时流、追问、审批、中断与凭证过期续期），或组合底层 `MessageFlow`（支持 `onOpenMention`）、`RunningBar`、`TurnImages`、`CardHost` 与 QuickJS 沙箱 `HtmlPreview`；也可用无 UI 的 `@ai-pier/core/timeline` 与 `@ai-pier/sdk/lifecycle` 自行绘制。          |
+| **三类开放插件扩展点（无需 Fork）**          | 通过本地 ESM 模块热插拔扩展：[`RuntimeExtension` v1](./docs/runtime-extensions.md) 接入自定义运行时（`runtimes.json`）、[`ProviderExtension` v1](./docs/extensions.md) 接入私有代理网关（`provider-extensions.json` + 协议翻译预留）、[`CliExtension` v1](./docs/extensions.md) 扩展自定义 CLI 子命令（`cli-extensions.json`）。                                      |
+| **幂等投递与断线恢复**                       | 调用方生成 UUID `requestId`、SQLite 按会话写锁与投递账本、基于 `ETag`/`revision` 的紧凑读取缓存、支持游标重放与自动重置的 SSE 订阅。                                                                                                                                                                                                                                  |
+
+---
+
+## 快速开始
+
+### 1. 从零安装到启动 — 单机开箱即用（macOS / Linux，Node.js `>= 24.12`）
+
+无需拉取仓库或手动编译。若开发机默认是 Node 20/22，先用 `nvm install 24 && nvm use 24` 切换（或使用免装 Node 的一键包 [`@ai-pier/setup`](./packages/setup/README.md)），随后全局安装 `@ai-pier/cli`、按需注册本机运行时并后台启动：
+
+```sh
+# 1. 全局安装 Pier CLI 与守护进程（如所处网络镜像同步滞后，可附加 --registry=https://registry.npmjs.org）
+npm install -g @ai-pier/cli
+pier --version
+
+# 2. 一键安装并注册本机 Agent 运行时（支持 codex / claude / agy / agy-app，无需手改 JSON）
+pier runtime add codex claude agy-app
+pier runtime list         # 若后台服务已在运行，执行 `pier connect --restart` 重启生效
+
+# 3. 后台启动本地服务（SSH 断连不退出；如需前台交互式启动可用 pier start）
+pier connect
+pier doctor               # 核验已发现运行时、会话数与健康状态（issues 应为空）
+pier status               # 查看守护进程 PID、版本号、角色与设备连接状态
+
+# 4. 打开 Web 控制台（或先零配置浏览 /examples/ 样板间）
+pier open --print         # 输出 10 分钟一次性本机登录链接（HTTPS 远程访问可用 pier password 查看密码）
+```
+
+> **远程 SSH 开发机如何打开？** Pier 默认安全监听 `127.0.0.1:4477`。在本地电脑浏览器打开 `pier open --print` 输出的链接前，请先将开发机的 `4477` 端口转发到本地：`ssh -N -L 4477:127.0.0.1:4477 <user>@<host>`（或在 IDE Remote-SSH 面板转发 `4477` 端口）；个人多机也可直接用 `pier expose tailscale` + `pier open --tailscale --print` 免转发访问。
+>
+> **关于 `agy-app` 运行时**：注册扩展本身可在任意机器完成；实际发现与读写 `agy-app` 活跃会话需要本机或桌面端已开启对应的 Sidecar 服务。
+
+### 2. 第二台机器一键短码入网（中心机 ↔ 远程节点示例）
+
+把第一台机器（例如 Linux 开发机）作为汇总中心，把笔记本或另一台开发机用两条命令接入同一工作区：
+
+```sh
+# 在机器 A（汇总中心）生成 10 分钟一次性短配对码与接入命令：
+pier pair-code --origin https://pier.example
+# 输出中会自动拼好带 --hub / --pair（及可选证书指纹 --pin）的一行命令：
+#   pier connect --hub https://pier.example --pair <短配对码> --pin <证书指纹>
+
+# 在机器 B（远程节点，完成第 1 节安装与 runtime add 后）直接粘贴执行：
+pier connect --hub https://pier.example --pair <短配对码> --pin <证书指纹>
+pier status               # 确认 role 为 "node" 且 hub.connection 为 "connected"
+
+# 回到机器 A（汇总中心）核验双机在线与汇总会话：
+pier workspace-devices
+```
+
+- **个人用户零服务器多机方案**：没有云服务器或反向代理时，可在常开机器上直接执行 `pier expose tailscale` 一键获得私有受信任 HTTPS 入口与接入命令（免 Nginx / 免自签证书），详见[零服务器多设备方案（Tailscale Serve）](./docs/zero-server-tailscale.md)。
+- **零依赖体验样板间**：直接访问 `http://127.0.0.1:4477/examples/`
+- **干净退出或解绑**：节点端运行 `pier disconnect --stop`；中心端移除设备运行 `pier revoke-device <deviceId>`
+- **从源码运行或二次开发**：`git clone https://github.com/ai-pier/pier.git && cd pier && bash start-device.sh`
+- **目标机器未安装 Node.js？** 直接使用[一键安装包](./packages/setup/README.md)。
+
+### 3. 为 Agent 接入跨会话 MCP 工具
+
+在你的 Agent 宿主中注册 `pier mcp`（`--access read` 为只读发现，`--access read-write` 开启跨会话投递、传图与跨设备派发）：
+
+```json
+{
+  "command": "pier",
+  "args": ["mcp", "--access", "read-write"]
+}
+```
+
+### 4. 为指定单个会话生成密码分享链接（Web / CLI / SDK）
+
+```sh
+# 创建单会话加密分享（省略 --password 时自动生成 12 位随机密码）
+pier share create "$SESSION_ID" --mode read-only --ttl 24 --origin https://pier.example
+
+# 改密（旧访客令牌立即失效）或立即撤销
+pier share password "$SESSION_ID" "$SHARE_ID" --password "new-secret-pass"
+pier share revoke "$SESSION_ID" "$SHARE_ID"
+```
+
+---
+
+## 可运行代码示例
+
+除浏览器内 `/examples/` 交互式样板间外，仓库还在 `examples/` 目录提供了直接基于 `@ai-pier/sdk` 编写的独立 TypeScript 示例：
+
+| 示例                  | 演示场景                                                                                                                              | 文件                                                                                                                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **跨设备上下文直供**  | 把 Linux 开发机上 Agy / Claude 会话的排查上下文通过 `@session` 提及（`client.send(..., { mentions })`）直接传递给 Mac 上的 Codex 会话 | [examples/cross-device-context/handoff-context.ts](./examples/cross-device-context/handoff-context.ts) · [说明](./examples/cross-device-context/README.zh-CN.md) |
+| **网状跨模型 Review** | 跨设备检索目标会话（`findWorkspaceSessions`）、带 `ifRevision` 缓存读取上下文并经 `session_send` 发起交叉评审                         | [examples/mesh-review/cross-review.ts](./examples/mesh-review/cross-review.ts) · [说明](./examples/mesh-review/README.md)                                        |
+| **单会话密码分享**    | 拥有者创建隔离分享、访客经 `loginShare()` 换取受限令牌、验证访问全量目录被 `403` 拦截并即时撤销                                       | [examples/session-share/share-session.ts](./examples/session-share/share-session.ts) · [说明](./examples/session-share/README.md)                                |
+
+运行方法见 [examples/README.zh-CN.md](./examples/README.zh-CN.md)。
+
+---
+
+## Monorepo 包清单（`@ai-pier/*`）
+
+| 包名                 | 职责                                                                                                                                             | 文档                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `@ai-pier/cli`       | CLI（`pier`）、Fastify HTTP/SSE/WSS 服务端、SQLite 账本、MCP 服务与内置 Web 样板间                                                               | [apps/daemon/README.md](./apps/daemon/README.md)                   |
+| `@ai-pier/hub`       | 可嵌入宿主 BFF/平台的多用户 Hub 服务端（`createPierHub`），支持 `HubAuthPolicy`、登录直连入网、免密单会话能力凭证与 `onEvent` 回调               | [packages/hub/README.md](./packages/hub/README.md)                 |
+| `@ai-pier/core`      | 会话、消息、事件、分享与 `RuntimeExtension` v1 协议契约；无 UI 时间线与流式归约函数                                                              | [docs/integration.md](./docs/integration.md)                       |
+| `@ai-pier/sdk`       | 类型安全 HTTP/SSE 客户端、本机鉴权入口（`/local`）、MCP 配置生成与框架无关生命周期（`/lifecycle`）                                               | [packages/sdk/README.zh-CN.md](./packages/sdk/README.zh-CN.md)     |
+| `@ai-pier/react`     | 可嵌入 React 19 的 `MessageFlow`、`RunningBar`、`TurnImages`、`CardHost` 与 QuickJS `HtmlPreview`                                                | [packages/react/README.zh-CN.md](./packages/react/README.zh-CN.md) |
+| `@ai-pier/vue`       | 可嵌入 Vue 3（`>= 3.3.8`）的 `MessageFlow`、`MessageBlock`、作用域插槽、自定义卡片注册表与 `HtmlPreview`                                         | [packages/vue/README.zh-CN.md](./packages/vue/README.zh-CN.md)     |
+| `@ai-pier/setup`     | 面向 macOS 与 Linux（x64 / arm64）的一键安装脚本（`install.sh`）                                                                                 | [packages/setup/README.md](./packages/setup/README.md)             |
+| `@ai-pier/runtime-*` | 独立运行时适配器（Codex CLI、Claude Code、Agy CLI、Agy App），位于 [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | [docs/runtime-extensions.md](./docs/runtime-extensions.md)         |
+
+---
+
+## 完整文档导航
+
+中英文双语文档总览见 [docs/README.md](./docs/README.md)：
+
+| 主题                                | 简体中文                                                         | English                                                                |
+| ----------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| **使用会话工作区与单会话分享**      | [docs/workspace.md](./docs/workspace.md)                         | [docs/workspace.en.md](./docs/workspace.en.md)                         |
+| **多设备汇总中心与配对**            | [docs/multi-device.md](./docs/multi-device.md)                   | [docs/multi-device.en.md](./docs/multi-device.en.md)                   |
+| **零服务器多设备方案（Tailscale）** | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) |
+| **CLI、MCP 与 HTTP 接口参考**       | [docs/api.md](./docs/api.md)                                     | [docs/api.en.md](./docs/api.en.md)                                     |
+| **架构设计、生命周期与嵌入指南**    | [docs/integration.md](./docs/integration.md)                     | [docs/architecture.md](./docs/architecture.md)                         |
+| **运行时扩展（协议 v1）**           | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       |
+| **代理网关与 CLI 插件扩展指南**     | [docs/extensions.md](./docs/extensions.md)                       | [docs/extensions.en.md](./docs/extensions.en.md)                       |
+| **开发、测试与打包验证**            | [docs/development.md](./docs/development.md)                     | [docs/development.en.md](./docs/development.en.md)                     |
+| **包命名与扩展边界**                | [docs/naming.md](./docs/naming.md)                               | —                                                                      |
+
+---
+
+## 已验证的原生客户端
+
+| 来源             | 已验证版本                             | 续聊条件                                                                                                    |
+| ---------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| **Codex CLI**    | `0.167.2`（`@ai-pier/runtime-codex`）  | 原工作目录可用；app-server 能定位同一会话并确认写入归属                                                     |
+| **Claude Code**  | `2.1.296`（`@ai-pier/runtime-claude`） | 原工作目录可用；原生会话确认未被其他活跃客户端占用                                                          |
+| **Agy CLI**      | `@ai-pier/runtime-agy`                 | 本机具备 `agy acp`；支持流式、图片、新建与动态 MCP                                                          |
+| **Agy App**      | `@ai-pier/runtime-agy-app`             | 开箱支持只读发现；启用内置 Sidecar `agentapi` 桥接后解锁续聊、新建、图片落盘传递与跨会话 MCP                |
+| **自定义运行时** | `RuntimeExtension` v1                  | 由各适配器按能力声明（`list` / `lookup` / `read` / `send`，可选 `create`、中断、传图、审批与 `sessionMcp`） |
+
+图片、模型目录、思考深度、权限模式、中断与审批能力均由原会话对应的运行时实时声明。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

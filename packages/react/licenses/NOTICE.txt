@@ -1,0 +1,17 @@
+The source files in src/flow/rich-content are adapted from Persona (nwverse/persona)
+at b8f82fd9bb4944eb279b3adee60d0c82b587c6a6. See Persona-MIT.txt.
+Local changes include module imports, Chinese card labels and formatting.
+
+Persona's streaming Markdown implementation credits Cindy (makecindy/cindy,
+Apache License 2.0) for its streamingMarkdownChunks algorithm. See Apache-2.0.txt.
+
+The HTML card runtime in src/flow/rich-content/html-runtime is adapted from Persona's
+web/src/lib/html-runtime, under the same MIT license. The distribution uses
+prebuilt static display and worker entry points for bundler-independent embedding.
+
+The bundled web shell uses chat control icons from Persona (MIT). The native
+agent marks identify OpenAI Codex and Anthropic Claude.
+
+The gallery uses the geometry from Persona web/src/lib/image-fit.ts and
+image-zoom.ts and viewing gestures from web/src/views/chat/ImageViewer.tsx,
+adapted to the authenticated image loader.

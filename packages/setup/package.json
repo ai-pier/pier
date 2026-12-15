@@ -1,0 +1,10 @@
+{
+  "name": "@ai-pier/setup",
+  "version": "0.1.0",
+  "description": "One-command Pier device setup for macOS and Linux",
+  "license": "MIT",
+  "files": [
+    "install.sh",
+    "README.md"
+  ]
+}

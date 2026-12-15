@@ -1,0 +1,202 @@
+# CLI, MCP & HTTP API Reference
+
+**English** · [简体中文](./api.md) · [Home](../README.md) · [SDK Guide](../packages/sdk/README.md)
+
+## CLI Reference
+
+Run `pnpm pier <command>` from the repository, or `pier <command>` when installed globally.
+
+### Discovery, Reading & Messaging
+
+```sh
+# Check local runtimes, session counts, and source issues
+pier doctor
+
+# Find sessions locally or across all paired workspace devices
+pier find --agent codex
+pier workspace-devices
+pier find --workspace --device "$DEVICE_ID" "gateway"
+
+# Read recent turns and send an idempotent follow-up
+pier read "$SESSION_ID" --turns 2
+OP_ID=$(node -e 'console.log(crypto.randomUUID())')
+printf '%s' 'Summarize the latest status in one sentence.' | pier send "$SESSION_ID" --request-id "$OP_ID"
+pier trace "$OP_ID"
+
+# Attach native @session mentions on send, create, or fork (repeatable; :auto | :reference | :summary)
+pier send "$SESSION_ID" --text "Cross-check against @Investigation" --mention "$OTHER_SESSION_ID"
+pier send "$SESSION_ID" --text "Include remote digest" --mention "$OTHER_SESSION_ID:summary"
+
+# Event-driven wait until the session reaches a terminal or approval state (no polling)
+pier wait "$SESSION_ID" --timeout 300
+
+# Stream real-time NDJSON events (optionally scoped to one session)
+pier events --session "$SESSION_ID" --after 42
+```
+
+### Single-Session Password Sharing
+
+```sh
+# Create a password-protected share (omitting --password auto-generates a 12-char password)
+pier share create "$SESSION_ID" --mode read-only --ttl 24 --origin https://pier.example
+
+# List active shares for a session
+pier share list "$SESSION_ID"
+
+# Rotate password (immediately invalidates existing guest tokens)
+pier share password "$SESSION_ID" "$SHARE_ID" --password "new-secret-pass"
+
+# Revoke share immediately
+pier share revoke "$SESSION_ID" "$SHARE_ID"
+```
+
+### Model Providers (Native / Proxy Gateways) & Fork Switching
+
+```sh
+# Create a local or cross-device session directly from CLI (with optional provider/model/MCP)
+pier create --agent codex --cwd /path/to/repo --provider local-gateway --model gpt-5.4 --text "Start investigation"
+
+# Probe an unsaved gateway draft, or register with --verify before saving
+pier provider probe --wire-api openai-responses --base-url http://127.0.0.1:4000/v1 --api-key-env LOCAL_GATEWAY_API_KEY
+pier provider add local-gateway \
+  --label "Local Gateway" \
+  --wire-api openai-responses \
+  --base-url http://127.0.0.1:4000/v1 \
+  --api-key-env LOCAL_GATEWAY_API_KEY \
+  --verify
+
+# List providers (native, extension-managed, and custom), probe, fetch live upstream models, or remove a custom gateway
+pier provider list
+pier provider test local-gateway
+pier provider models local-gateway --refresh
+pier provider remove local-gateway
+
+# Manage pluggable gateway extensions (provider-extensions.json) and CLI command extensions (cli-extensions.json)
+pier provider extension add /abs/path/to/gateway-ext.mjs
+pier provider extension list
+pier provider extension remove /abs/path/to/gateway-ext.mjs
+pier extension add /abs/path/to/my-cli-ext.mjs --options '{"env":"dev"}'
+pier extension list
+pier extension remove /abs/path/to/my-cli-ext.mjs
+
+# Switch provider on an existing session by forking into a new session (leaves the original untouched)
+pier fork "$SESSION_ID" --provider local-gateway
+pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "Continue on the proxy gateway"
+```
+
+### Workspace Access, Runtime Setup, One-Command Connect & Grants
+
+```sh
+pier runtime add codex claude agy-app    # Install & register local runtimes (agy-app needs local/desktop Sidecar)
+pier runtime list                        # List registered local runtimes
+pier runtime remove codex                # Remove a registered runtime
+pier connect [--restart]                 # Start or reload background daemon (keeps existing pairing)
+pier start                               # Start foreground workspace (use --no-open in SSH)
+pier open --print                        # Print loopback login link (forward port 4477 first over SSH)
+pier open --origin https://... --print   # Print a 10-minute one-time login link
+pier open --tailscale --print            # Print a 10-minute login link using detected Tailscale HTTPS origin
+pier password                            # Print the auto-generated workspace password
+pier expose tailscale [--https-port 8443] [--force] [--no-start] [--no-pair-code]  # Expose local Hub via Tailscale Serve private HTTPS
+pier expose status                       # Inspect Tailscale login, HTTPS cert, and Serve exposure status
+pier expose off [--https-port 8443]      # Disable only Pier's Tailscale Serve HTTPS port
+pier pair-code [--origin https://...]    # Generate a short pairing code (auto-detects Tailscale HTTPS if --origin omitted)
+pier connect --hub https://... --pair ABCD-EFGH  # Start background node daemon & pair in one step
+pier status                              # Check background node connection, health & detected tailscaleOrigin
+pier disconnect --stop                   # Unpair and stop the background daemon
+pier invite-device [--origin https://...]  # Create a one-time pairing link (auto-detects Tailscale HTTPS if --origin omitted)
+pier join                                # Read a pairing link from stdin and join a hub
+pier devices                             # List paired devices and live online status
+pier revoke-device <deviceId>            # Remove a paired device from the hub
+pier grant create "$SESSION_ID" --mode read-only --ttl 3600  # Mint passwordless single-session grant
+pier grant list "$SESSION_ID"
+pier grant revoke "$SESSION_ID" "$GRANT_ID"
+```
+
+---
+
+## MCP Tools
+
+Register `pier mcp` as a stdio MCP server in your agent host. Pass `--access read` for read-only discovery, or `--access read-write` for cross-session messaging, image forwarding, and hierarchical session creation.
+
+```json
+{
+  "command": "pier",
+  "args": ["mcp", "--access", "read-write"]
+}
+```
+
+| Tool                       | Access                | Purpose                                                                                                                                                                                              |
+| -------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace_devices`        | `read` / `read-write` | List hub and paired nodes with `deviceId`, online state, `sessionCount`, and `creationAgents`. Supports `ifRevision`.                                                                                |
+| `sessions_find`            | `read` / `read-write` | Search published sessions across devices by `query`, `deviceId`, `agent`, or `collaboration`. Paginated via `nextCursor`; supports `ifRevision`.                                                     |
+| `session_read`             | `read` / `read-write` | Read compact recent turns (`1..10`) and live activity from any authorized session. Supports `ifRevision`.                                                                                            |
+| `session_wait`             | `read` / `read-write` | Event-driven wait until a session reaches a target state (default: `idle`, `failed`, `interrupted`, or approval wait) — eliminates polling loops.                                                    |
+| `providers_list`           | `read` / `read-write` | List built-in `native`, extension-provided, and custom proxy gateways (never returns raw API keys).                                                                                                  |
+| `provider_models`          | `read` / `read-write` | Fetch live upstream model catalog from `/models` (or extension `listModels()`), with optional `refresh: true`.                                                                                       |
+| `session_shares_list`      | `read` / `read-write` | List active single-session password shares for a session.                                                                                                                                            |
+| `session_send`             | `read-write`          | Deliver text, local images (`imagePaths`, up to 4 files forwarded across devices), `mentions`, and optional `settings` to a target session with idempotent `requestId`.                              |
+| `session_fork`             | `read-write`          | Fork an existing session onto a target `settings.provider` / `model` (with optional `mentions`) while keeping the original session untouched (instant zero-turn on Codex; prompt-bearing on Claude). |
+| `workspace_session_create` | `read-write`          | Spawn a new collaborative native session on a specified online `deviceId` with optional `settings`, `mentions`, `pierMcp`, and `requestId`.                                                          |
+| `provider_probe`           | `read-write`          | Probe an existing `providerId` or an unsaved gateway draft (`wireApi` + `baseUrl`) for reachability, auth, and live `/models`.                                                                       |
+| `provider_upsert`          | `read-write`          | Add or update a custom proxy gateway (defaults to `verify: true` to probe upstream before writing `0600` `providers.json`; rejects extension-managed IDs).                                           |
+| `provider_remove`          | `read-write`          | Delete a custom proxy gateway (`native` and extension-managed providers are protected).                                                                                                              |
+| `session_share_create`     | `read-write`          | Create a password-protected single-session share (auto-generates a 12-char password when omitted).                                                                                                   |
+| `session_share_revoke`     | `read-write`          | Immediately revoke a single-session share link and invalidate its guest tokens.                                                                                                                      |
+| `operation_get`            | `read-write`          | Check durable send, creation, or fork status and native receipt by `requestId`.                                                                                                                      |
+
+---
+
+## HTTP & SSE API
+
+Authenticated requests send `Authorization: Bearer <token>`. Browser sessions redeem one-time links or sign in with the workspace password. Guest share tokens are issued by `POST /api/shares/:shareId/login` and strictly locked to one session by a server-side default-deny whitelist.
+
+| Endpoint                                    | Auth                  | Purpose                                                                                                                                                                                            |
+| ------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/sessions`                         | Owner                 | List catalog and source issues (`ETag` / `304`).                                                                                                                                                   |
+| `POST /api/sessions/status`                 | Owner                 | Batch lookup lightweight status (`activity`, `updatedAt`, `online`) for a list of `sessionIds`.                                                                                                    |
+| `POST /api/sessions/refresh`                | Owner                 | Trigger an immediate catalog reconciliation scan.                                                                                                                                                  |
+| `GET /api/sessions/search`                  | Owner                 | Search catalog (`query`, `deviceId`, `agent`, `collaboration`, `limit`, `cursor`, `If-None-Match`).                                                                                                |
+| `GET /api/directories`                      | Owner                 | Discover accessible local directories (`?path=`) for the New Session directory picker.                                                                                                             |
+| `GET /api/attention/dismissals`             | Owner                 | Read persistent cross-device dismissed failure watermarks (`sessionId -> stamp`).                                                                                                                  |
+| `POST /api/attention/dismiss`               | Owner                 | Persist dismissal watermarks (`{ items: [{ sessionId, updatedAt }] }`, anchored to `activity.since`).                                                                                              |
+| `POST /api/attention/restore`               | Owner                 | Restore dismissed failure alerts (`{ sessionIds? }`).                                                                                                                                              |
+| `GET /api/devices`                          | Owner                 | Return workspace role (`hub`/`node`), paired devices with `platform`/`nodeVersion`, and auto-detected `suggestedOrigin` (`PierWorkspace.suggestedOrigin`) when Tailscale Serve is active on a Hub. |
+| `POST /api/devices/pair-code`               | Owner                 | Generate a short pairing code for `pier connect --pair <CODE>`.                                                                                                                                    |
+| `POST /api/devices/pair-with-code`          | Owner (node)          | Redeem a short pairing code from a node against the target Hub.                                                                                                                                    |
+| `DELETE /api/devices/offline`               | Owner                 | Prune stale offline device records older than `?maxAgeDays=` (`0..365`).                                                                                                                           |
+| `POST /api/sessions`                        | Owner                 | Create a native session on the local device (supports `mentions`, `settings`, `pierMcp`).                                                                                                          |
+| `POST /api/workspace/sessions`              | Owner                 | Create a native session on any online workspace device (supports `mentions`, `settings`, `pierMcp`).                                                                                               |
+| `GET /api/workspace/devices`                | Owner                 | List workspace devices, online status, session counts, and `creationAgents`.                                                                                                                       |
+| `POST /api/agent-tools`                     | Owner                 | Invoke any of the 16 MCP tools over HTTP (`{ tool, args }`); nodes forward automatically to the hub.                                                                                               |
+| `GET /api/sessions/:id`                     | Owner · Guest\*       | Read session detail (`?turns=N&toolBodies=on-demand`). Sanitized for guest tokens.                                                                                                                 |
+| `GET /api/sessions/:id/conversation`        | Owner · Guest\*       | Read compact conversation (`?turns=N`, `ETag` / `304`). Sanitized for guest tokens.                                                                                                                |
+| `GET /api/sessions/:id/history`             | Owner · Guest\*       | Load earlier turns (`?before=<cursor>&turns=N&toolBodies=on-demand`).                                                                                                                              |
+| `GET /api/sessions/:id/tool-body`           | Owner · Guest\*       | Lazily fetch an individual tool payload (`?turnId&itemId&revision`).                                                                                                                               |
+| `GET /api/sessions/:id/live`                | Owner · Guest\*       | Read live streaming deltas and source version.                                                                                                                                                     |
+| `GET /api/sessions/:id/images/:key`         | Owner · Guest\*       | Fetch authorized raster image (`?size=thumb\|full`, transcoded WebP).                                                                                                                              |
+| `GET /api/sessions/:id/visualizations/:key` | Owner · Guest\*       | Fetch authorized HTML visualization fragment.                                                                                                                                                      |
+| `GET /api/sessions/:id/models`              | Owner · Reply Guest\* | Read available models, reasoning efforts, and current selection.                                                                                                                                   |
+| `GET /api/sessions/:id/permission-modes`    | Owner · Reply Guest\* | Read supported permission modes for the session's runtime.                                                                                                                                         |
+| `POST /api/sessions/:id/messages`           | Owner · Reply Guest\* | Send `{ text, requestId, images?, settings?, mentions? }` idempotently. In-place `provider` change returns `409 fork_required`; guest `mentions` returns `403`.                                    |
+| `POST /api/sessions/:id/fork`               | Owner only            | Fork an existing session onto a target `settings.provider` (with optional `mentions`; zero-turn on Codex; prompt-bearing on Claude Code).                                                          |
+| `GET/POST/DELETE /api/sessions/:id/grants`  | Owner only            | Mint, list, or revoke passwordless single-session capability tokens for embedded UIs.                                                                                                              |
+| `GET /api/providers`                        | Owner only            | List built-in `native`, extension-provided (`provider-extensions.json`), and custom gateways (never exposes raw API keys).                                                                         |
+| `POST /api/providers/probe`                 | Owner only            | Validate an unsaved custom gateway draft (reachability, auth, and live upstream `/models` discovery) before saving.                                                                                |
+| `GET /api/providers/:providerId/models`     | Owner only            | Fetch the live model catalog from upstream `/models` (or extension `listModels()`, with optional `?refresh=1`).                                                                                    |
+| `PUT /api/providers/:providerId`            | Owner only            | Upsert a custom proxy gateway (`label`, `wireApi`, `baseUrl`, `defaultModel?`, `models?`, `apiKeyEnv?`, `apiKey?`, `publicHeaders?`).                                                              |
+| `DELETE /api/providers/:providerId`         | Owner only            | Remove a custom proxy gateway (`native` and extension-managed providers cannot be deleted via HTTP).                                                                                               |
+| `POST /api/providers/:providerId/probe`     | Owner only            | Test a registered gateway's reachability, latency, and upstream `/models` discovery.                                                                                                               |
+| `POST /api/sessions/:id/interrupt`          | Owner · Reply Guest\* | Interrupt an active turn `{ turnId, requestId }`.                                                                                                                                                  |
+| `POST /api/sessions/:id/approvals/inspect`  | Owner only            | Inspect pending native permission prompts on the origin runtime.                                                                                                                                   |
+| `POST /api/sessions/:id/approvals/decision` | Owner only            | Submit `{ key, decision: 'accept'\|'decline', requestId }`.                                                                                                                                        |
+| `GET /api/operations/:requestId`            | Owner · Reply Guest\* | Query durable operation record (guests restricted to their shared session).                                                                                                                        |
+| `GET /api/sessions/:id/shares`              | Owner only            | List active password-protected shares for a session.                                                                                                                                               |
+| `POST /api/sessions/:id/shares`             | Owner only            | Create a single-session share (`{ password, mode?: 'read-only'\|'reply', ttlHours?: number\|null }`).                                                                                              |
+| `PATCH /api/sessions/:id/shares/:shareId`   | Owner only            | Rotate share password and immediately revoke existing guest sessions.                                                                                                                              |
+| `DELETE /api/sessions/:id/shares/:shareId`  | Owner only            | Revoke a share immediately.                                                                                                                                                                        |
+| `GET /api/shares/:shareId/status`           | Public                | Check if a share link is active; returns `{ available, mode, expiresAt }` only.                                                                                                                    |
+| `POST /api/shares/:shareId/login`           | Public                | Verify share password (rate-limited, CSRF-checked) and issue a single-session guest token.                                                                                                         |
+| `GET /share/:shareId`                       | Public                | Redirect (`302`) to `/#share=<shareId>`.                                                                                                                                                           |
+| `GET /api/events`                           | Owner · Guest\*       | SSE event stream (`Accept: text/event-stream`). Guests MUST pass `?session=<grantedSessionId>`.                                                                                                    |
+
+_\* Guest tokens are strictly locked to their single granted `sessionId`; any other session ID or route returns `403 share_scope_denied`._

@@ -1,0 +1,501 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { access, chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  agentIdPattern,
+  PierError,
+  type SessionMcpProvider,
+  type SessionProviderResolver,
+} from '@ai-pier/core';
+import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/runtime';
+import type { Binding } from '@ai-pier/core/service';
+import { z } from 'zod';
+
+const execFileAsync = promisify(execFile);
+const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
+const NPM_SPEC_PATTERN =
+  /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
+
+export const builtinRuntimeAliases: Readonly<Record<string, string>> = {
+  codex: '@ai-pier/runtime-codex',
+  claude: '@ai-pier/runtime-claude',
+  agy: '@ai-pier/runtime-agy',
+  'agy-app': '@ai-pier/runtime-agy-app',
+};
+
+export interface RuntimeConfigEntry {
+  module: string;
+  options?: Record<string, unknown>;
+}
+
+export interface RuntimeEntrySummary extends RuntimeConfigEntry {
+  id?: string;
+  label?: string;
+  exists: boolean;
+  error?: string;
+}
+
+export interface AddRuntimeResult {
+  target: string;
+  id: string;
+  label: string;
+  module: string;
+  installedFrom?: string;
+  updated: boolean;
+}
+
+const configSchema = z
+  .array(
+    z.strictObject({
+      module: z.string().refine(isAbsolute, 'Extension module paths must be absolute'),
+      options: z.record(z.string(), z.unknown()).optional(),
+    }),
+  )
+  .max(64);
+
+export function runtimesFile(stateDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const file = env.PIER_RUNTIME_CONFIG ?? join(stateDir, 'runtimes.json');
+  if (!isAbsolute(file)) throw new Error('PIER_RUNTIME_CONFIG must be an absolute path');
+  return file;
+}
+
+export function runtimePackagesDir(stateDir: string): string {
+  return join(stateDir, 'runtime-packages');
+}
+
+export async function readRuntimeEntries(
+  stateDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ file: string; entries: RuntimeConfigEntry[] }> {
+  const file = runtimesFile(stateDir, env);
+  const raw = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return '[]';
+    throw error;
+  });
+  return { file, entries: configSchema.parse(JSON.parse(raw)) };
+}
+
+async function writeRuntimeEntries(file: string, entries: readonly RuntimeConfigEntry[]) {
+  const dir = dirname(file);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700).catch(() => {});
+  const temp = file + '.' + randomBytes(6).toString('hex') + '.tmp';
+  await writeFile(temp, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600 });
+  await chmod(temp, 0o600);
+  await rename(temp, file);
+}
+
+export async function importRuntimeExtension(modulePath: string): Promise<RuntimeExtension> {
+  if (!isAbsolute(modulePath)) {
+    throw new PierError('invalid_request', '运行时扩展模块路径必须是绝对路径。', 400);
+  }
+  const { default: extension } = (await import(pathToFileURL(modulePath).href)) as {
+    default?: RuntimeExtension;
+  };
+  if (
+    extension?.protocolVersion !== runtimeProtocolVersion ||
+    typeof extension.id !== 'string' ||
+    !agentIdPattern.test(extension.id) ||
+    typeof extension.label !== 'string' ||
+    !extension.label.trim() ||
+    extension.label.length > 80 ||
+    typeof extension.create !== 'function'
+  ) {
+    throw new PierError(
+      'invalid_extension',
+      'Invalid runtime extension or protocol version: ' + modulePath,
+      400,
+    );
+  }
+  return extension;
+}
+
+function splitNpmSpec(spec: string): { name: string; hasVersion: boolean } {
+  if (spec.startsWith('@')) {
+    const slash = spec.indexOf('/');
+    const at = slash > 0 ? spec.indexOf('@', slash + 1) : -1;
+    return at > 0
+      ? { name: spec.slice(0, at), hasVersion: true }
+      : { name: spec, hasVersion: false };
+  }
+  const at = spec.indexOf('@');
+  return at > 0 ? { name: spec.slice(0, at), hasVersion: true } : { name: spec, hasVersion: false };
+}
+
+function expandShorthand(raw: string): string {
+  const trimmed = raw.trim();
+  const at = trimmed.startsWith('@') ? -1 : trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  const versionSuffix = at > 0 ? trimmed.slice(at) : '';
+  const alias = builtinRuntimeAliases[base.toLowerCase()];
+  return alias ? alias + versionSuffix : trimmed;
+}
+
+function pickExportPath(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object') return undefined;
+  const obj = value as Record<string, unknown>;
+  for (const key of ['import', 'node', 'default']) {
+    const picked = pickExportPath(obj[key]);
+    if (picked) return picked;
+  }
+  return undefined;
+}
+
+async function resolvePackageEntry(pkgDir: string): Promise<string> {
+  const pkgJsonPath = join(pkgDir, 'package.json');
+  const manifest = JSON.parse(await readFile(pkgJsonPath, 'utf8')) as {
+    exports?: unknown;
+    main?: string;
+  };
+  let rel: string | undefined;
+  if (typeof manifest.exports === 'string') {
+    rel = manifest.exports;
+  } else if (manifest.exports && typeof manifest.exports === 'object') {
+    const rootExport = (manifest.exports as Record<string, unknown>)['.'];
+    rel = pickExportPath(rootExport ?? manifest.exports);
+  }
+  const entry = resolve(pkgDir, rel ?? manifest.main ?? 'index.js');
+  await access(entry);
+  return entry;
+}
+
+async function findInstalledPackageDir(stateDir: string, pkgName: string): Promise<string | null> {
+  const localPkgDir = join(runtimePackagesDir(stateDir), 'node_modules', ...pkgName.split('/'));
+  if (existsSync(join(localPkgDir, 'package.json'))) return localPkgDir;
+
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgJson = req.resolve(`${pkgName}/package.json`);
+    return dirname(pkgJson);
+  } catch {
+    return null;
+  }
+}
+
+async function runNpmInstall(
+  installDir: string,
+  spec: string,
+  registry: string | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  await mkdir(installDir, { recursive: true, mode: 0o700 });
+  const pkgJsonPath = join(installDir, 'package.json');
+  if (!existsSync(pkgJsonPath)) {
+    await writeFile(
+      pkgJsonPath,
+      JSON.stringify({ name: 'pier-runtime-packages', private: true }, null, 2) + '\n',
+      { mode: 0o600 },
+    );
+  }
+  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const baseArgs = ['install', '--prefix', installDir, '--no-audit', '--no-fund', '--save-exact'];
+  if (registry) baseArgs.push('--registry', registry);
+  baseArgs.push(spec);
+
+  try {
+    await execFileAsync(npmBin, baseArgs, {
+      env,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+  } catch (error) {
+    const stderr = String((error as { stderr?: string })?.stderr ?? '');
+    const stdout = String((error as { stdout?: string })?.stdout ?? '');
+    const combined = `${stderr}\n${stdout}`;
+    const isNotFound = /E404|404 Not Found/i.test(combined);
+    const isOfficialPackage = spec.startsWith('@ai-pier/runtime-');
+    if (!registry && isNotFound && isOfficialPackage) {
+      const retryArgs = [
+        'install',
+        '--prefix',
+        installDir,
+        '--no-audit',
+        '--no-fund',
+        '--save-exact',
+        '--registry',
+        PUBLIC_NPM_REGISTRY,
+        spec,
+      ];
+      try {
+        await execFileAsync(npmBin, retryArgs, {
+          env,
+          maxBuffer: 10 * 1024 * 1024,
+        });
+        return;
+      } catch (retryError) {
+        const retryStderr = String((retryError as { stderr?: string })?.stderr ?? '').trim();
+        throw new PierError(
+          'runtime_install_failed',
+          `安装运行时扩展 ${spec} 失败：${retryStderr || (retryError instanceof Error ? retryError.message : String(retryError))}`,
+          500,
+        );
+      }
+    }
+    throw new PierError(
+      'runtime_install_failed',
+      `安装运行时扩展 ${spec} 失败：${stderr.trim() || (error instanceof Error ? error.message : String(error))}`,
+      500,
+    );
+  }
+}
+
+async function readInstallDeps(installDir: string): Promise<Record<string, string>> {
+  try {
+    const parsed = JSON.parse(await readFile(join(installDir, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+    };
+    return parsed.dependencies ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function looksLikeLocalPath(target: string): boolean {
+  return (
+    isAbsolute(target) ||
+    target.startsWith('./') ||
+    target.startsWith('../') ||
+    target.endsWith('.js') ||
+    target.endsWith('.mjs') ||
+    target.endsWith('.cjs') ||
+    target.endsWith('.ts') ||
+    target.endsWith('.tgz') ||
+    target.endsWith('.tar.gz')
+  );
+}
+
+async function resolveRuntimeTarget(
+  stateDir: string,
+  rawTarget: string,
+  opts: { registry?: string; upgrade?: boolean; env?: NodeJS.ProcessEnv },
+): Promise<{ modulePath: string; installedFrom?: string }> {
+  const env = opts.env ?? process.env;
+  const trimmed = rawTarget.trim();
+  if (!trimmed) throw new PierError('invalid_request', '运行时扩展标识不能为空。', 400);
+
+  if (looksLikeLocalPath(trimmed)) {
+    const absPath = resolve(trimmed);
+    if (!existsSync(absPath)) {
+      throw new PierError('invalid_request', `找不到指定的运行时文件：${absPath}`, 400);
+    }
+    if (absPath.endsWith('.tgz') || absPath.endsWith('.tar.gz')) {
+      const installDir = runtimePackagesDir(stateDir);
+      const before = await readInstallDeps(installDir);
+      await runNpmInstall(installDir, absPath, opts.registry, env);
+      const after = await readInstallDeps(installDir);
+      const matchedName =
+        Object.keys(after).find((name) => after[name]?.includes(absPath)) ??
+        Object.keys(after).find((name) => !(name in before)) ??
+        Object.keys(after).find((name) => after[name] !== before[name]);
+      if (!matchedName) {
+        throw new PierError('runtime_install_failed', `无法识别压缩包中的包名：${absPath}`, 500);
+      }
+      const pkgDir = join(installDir, 'node_modules', ...matchedName.split('/'));
+      return { modulePath: await resolvePackageEntry(pkgDir), installedFrom: absPath };
+    }
+    return { modulePath: absPath };
+  }
+
+  const expanded = expandShorthand(trimmed);
+  if (!NPM_SPEC_PATTERN.test(expanded)) {
+    throw new PierError(
+      'invalid_request',
+      `无法识别的运行时标识 "${rawTarget}"。可传入简称（${Object.keys(builtinRuntimeAliases).join(' / ')}）、npm 包名或本地模块路径。`,
+      400,
+    );
+  }
+  const { name, hasVersion } = splitNpmSpec(expanded);
+  if (!opts.upgrade && !hasVersion) {
+    const existingDir = await findInstalledPackageDir(stateDir, name);
+    if (existingDir) {
+      return { modulePath: await resolvePackageEntry(existingDir), installedFrom: name };
+    }
+  }
+  const installDir = runtimePackagesDir(stateDir);
+  await runNpmInstall(installDir, expanded, opts.registry, env);
+  const pkgDir = join(installDir, 'node_modules', ...name.split('/'));
+  return { modulePath: await resolvePackageEntry(pkgDir), installedFrom: expanded };
+}
+
+export async function listRuntimeEntries(
+  stateDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ file: string; entries: RuntimeEntrySummary[] }> {
+  const { file, entries } = await readRuntimeEntries(stateDir, env);
+  const summaries: RuntimeEntrySummary[] = [];
+  for (const entry of entries) {
+    const exists = existsSync(entry.module);
+    if (!exists) {
+      summaries.push({ ...entry, exists: false, error: '模块文件不存在' });
+      continue;
+    }
+    try {
+      const ext = await importRuntimeExtension(entry.module);
+      summaries.push({ ...entry, id: ext.id, label: ext.label, exists: true });
+    } catch (error) {
+      summaries.push({
+        ...entry,
+        exists: true,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { file, entries: summaries };
+}
+
+export async function addRuntimeEntries(
+  stateDir: string,
+  targets: readonly string[],
+  opts: {
+    options?: Record<string, unknown>;
+    registry?: string;
+    upgrade?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<{ file: string; added: AddRuntimeResult[]; restartRequired: true }> {
+  if (!targets.length) {
+    throw new PierError(
+      'invalid_request',
+      `请至少指定一个运行时，例如：pier runtime add ${Object.keys(builtinRuntimeAliases).join(' ')}`,
+      400,
+    );
+  }
+  if (targets.length > 1 && opts.options && Object.keys(opts.options).length > 0) {
+    throw new PierError(
+      'invalid_request',
+      '同时添加多个运行时时不能共用 --options，请单独为需要配置的运行时执行 add。',
+      400,
+    );
+  }
+  const env = opts.env ?? process.env;
+  const { file, entries } = await readRuntimeEntries(stateDir, env);
+
+  // Map existing entries by runtime id so re-adding an id cleanly replaces its path.
+  const existingIds = new Map<number, string>();
+  for (let i = 0; i < entries.length; i++) {
+    if (!existsSync(entries[i].module)) continue;
+    try {
+      const ext = await importRuntimeExtension(entries[i].module);
+      existingIds.set(i, ext.id);
+    } catch {
+      /* keep untouched */
+    }
+  }
+
+  const added: AddRuntimeResult[] = [];
+  for (const target of targets) {
+    const { modulePath, installedFrom } = await resolveRuntimeTarget(stateDir, target, opts);
+    const ext = await importRuntimeExtension(modulePath);
+    const entry: RuntimeConfigEntry = {
+      module: modulePath,
+      ...(opts.options && Object.keys(opts.options).length > 0 && { options: opts.options }),
+    };
+    const existingIndex = entries.findIndex(
+      (item, idx) => resolve(item.module) === modulePath || existingIds.get(idx) === ext.id,
+    );
+    if (existingIndex >= 0) {
+      entries[existingIndex] = entry;
+      existingIds.set(existingIndex, ext.id);
+    } else {
+      existingIds.set(entries.length, ext.id);
+      entries.push(entry);
+    }
+    added.push({
+      target,
+      id: ext.id,
+      label: ext.label,
+      module: modulePath,
+      ...(installedFrom && { installedFrom }),
+      updated: existingIndex >= 0,
+    });
+  }
+
+  await writeRuntimeEntries(file, entries);
+  return { file, added, restartRequired: true };
+}
+
+export async function removeRuntimeEntry(
+  stateDir: string,
+  target: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ file: string; removed: string; remaining: number; restartRequired: true }> {
+  const { file, entries } = await listRuntimeEntries(stateDir, env);
+  const trimmed = target.trim();
+  const expanded = expandShorthand(trimmed);
+  const { name: pkgName } = splitNpmSpec(expanded);
+  const pkgSegment = `/node_modules/${pkgName}/`;
+  const normalizedPath = isAbsolute(trimmed) || looksLikeLocalPath(trimmed) ? resolve(trimmed) : '';
+
+  const kept: RuntimeConfigEntry[] = [];
+  let removedCount = 0;
+  for (const item of entries) {
+    const matches =
+      item.id === trimmed ||
+      item.module === trimmed ||
+      (normalizedPath && resolve(item.module) === normalizedPath) ||
+      item.module.replaceAll('\\', '/').includes(pkgSegment);
+    if (matches) {
+      removedCount++;
+    } else {
+      kept.push({
+        module: item.module,
+        ...(item.options && Object.keys(item.options).length > 0 && { options: item.options }),
+      });
+    }
+  }
+  if (removedCount === 0) {
+    throw new PierError('runtime_not_found', `未在运行时清单中找到 "${target}"。`, 404);
+  }
+  await writeRuntimeEntries(file, kept);
+  return { file, removed: target, remaining: kept.length, restartRequired: true };
+}
+
+export async function loadRuntimes(
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+): Promise<Binding[]> {
+  const file = runtimesFile(state, env);
+  const config = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (!env.PIER_RUNTIME_CONFIG && error.code === 'ENOENT') return '[]';
+    throw error;
+  });
+  const entries = configSchema.parse(JSON.parse(config));
+  const bindings: Binding[] = [];
+  const agentIds = new Set<string>();
+  try {
+    for (const entry of entries) {
+      const extension = await importRuntimeExtension(entry.module);
+      if (agentIds.has(extension.id))
+        throw new Error('Duplicate runtime extension: ' + extension.id);
+      const binding = await extension.create({
+        env: Object.freeze({ ...env }),
+        options: Object.freeze(entry.options ?? {}),
+        sessionMcp: (source) => sessionMcp(extension.id + ':' + source),
+        ...(sessionProviders && {
+          providers: (source) => sessionProviders(extension.id + ':' + source),
+        }),
+      });
+      bindings.push({ ...binding, label: extension.label });
+      if (
+        !binding.source ||
+        binding.adapter?.agent !== extension.id ||
+        ['list', 'lookup', 'read', 'send'].some(
+          (name) => typeof binding.adapter[name as keyof typeof binding.adapter] !== 'function',
+        )
+      )
+        throw new Error('Runtime adapter does not match its registration: ' + extension.id);
+      agentIds.add(extension.id);
+    }
+    return bindings;
+  } catch (error) {
+    await Promise.allSettled(bindings.map(async ({ adapter }) => adapter?.close?.()));
+    throw error;
+  }
+}

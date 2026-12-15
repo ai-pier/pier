@@ -1,0 +1,74 @@
+# @ai-pier/vue
+
+**English** · [简体中文](./README.zh-CN.md) · [Home](../../README.md) · [Architecture](../../docs/architecture.md)
+
+Embeddable **Vue 3 (`>= 3.3.8`)** conversation components for AI Pier. Customize any segment with Vue scoped slots while sharing the exact same Markdown, diff, image viewer, card, and QuickJS HTML sandbox renderer as `@ai-pier/react` (bridged via Veaury).
+
+## Quick Start
+
+```vue
+<script setup lang="ts">
+import type { Detail } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import { MessageFlow, RunningBar } from '@ai-pier/vue';
+import '@ai-pier/vue/styles.css';
+
+defineProps<{ detail: Detail; client: PierClient }>();
+</script>
+
+<template>
+  <MessageFlow
+    :session-id="detail.session.id"
+    :agent="detail.session.agent"
+    :messages="detail.messages"
+    :turns="detail.turns"
+    :active="detail.session.activity.state === 'running'"
+    :client="client"
+    hide-clock
+  >
+    <template #answer="{ preset }">
+      <section class="team-answer"><component :is="preset" /></section>
+    </template>
+  </MessageFlow>
+  <RunningBar :activity="detail.session.activity" :turns="detail.turns" />
+</template>
+```
+
+## High-Level Drop-In Embedding (`PierSessionPicker` & `PierSessionEmbed`)
+
+Drop a ready-made device/session picker or live SSE session viewer/composer into any Vue 3 app:
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue';
+import { PierSessionPicker, PierSessionEmbed } from '@ai-pier/vue';
+import '@ai-pier/vue/styles.css';
+
+const selectedId = ref('');
+</script>
+
+<template>
+  <PierSessionPicker
+    hub-origin="https://hub.example.com"
+    :token="userToken"
+    :selected-session-id="selectedId"
+    @select="(session) => (selectedId = session.id)"
+  />
+  <PierSessionEmbed
+    v-if="selectedId"
+    hub-origin="https://hub.example.com"
+    :token="grantToken"
+    :session-id="selectedId"
+    mode="auto"
+    :on-token-expired="() => fetchFreshGrantToken(selectedId)"
+  />
+</template>
+```
+
+## Capabilities
+
+- **Scoped Slots**: Customize `user`, `answer`, `work`, `tool`, `reasoning`, `plan`, `notice`, `visualization`, and `attachment` on `MessageFlow`, plus `#leading` / `#trailing` on `RunningBar`.
+- **Single-Block Embedding (`MessageBlock`)**: Keep your existing chat list/pagination and delegate individual messages, tool records, and custom cards to `MessageBlock`.
+- **Custom Card Registry (`createPierCards`)**: Register Vue components per `(type, version)` globally via `app.use(extensions)` or per session via `:extensions`.
+- **HTML Sandbox (`HtmlPreview` + `buildHtmlRuntime`)**: Copy sandbox assets during build with `import { buildHtmlRuntime } from '@ai-pier/vue/build-html-runtime'` and optionally configure `htmlRuntimeAssets` for subpath or CDN hosting.
+- **Live Reference**: Open `/vue/#session=<SESSION_ID>` from a running Pier daemon (or see [vue-preview.ts](../../apps/web/src/vue-preview.ts) and [Host.vue](./test/fixtures/Host.vue)).

@@ -1,0 +1,50 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { PierError } from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import type { EventStore } from './event-store.ts';
+
+type PublishedCatalog = NonNullable<ReturnType<EventStore['catalogAfter']>>;
+
+/** All directory consumers read the observer's published inventory. Native authority stays with session operations. */
+export class SessionDirectory {
+  private readonly events: EventStore;
+  private readonly service: PierService;
+  private readonly shutdown: AbortSignal;
+  constructor(events: EventStore, service: PierService, shutdown: AbortSignal) {
+    this.events = events;
+    this.service = service;
+    this.shutdown = shutdown;
+  }
+
+  async local(minimumRequest = 0) {
+    const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(45_000)]);
+    while (!signal.aborted) {
+      const current = this.events.catalogAfter(0);
+      if (current && current.completed >= minimumRequest) return this.scoped(current);
+      try {
+        await delay(50, undefined, { signal });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+    throw new PierError('catalog_unavailable', '会话目录尚未采集完成。', 503);
+  }
+
+  scoped(current: PublishedCatalog): PublishedCatalog {
+    const unavailable = new Set(current.list.issues.map(({ agent }) => agent));
+    const sessions = current.list.sessions
+      .filter(({ id, cwd }) => this.service.visibleRecord(id, cwd))
+      .map((session) =>
+        unavailable.has(session.agent)
+          ? { ...session, activity: { state: 'unknown' as const } }
+          : session,
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    return { ...current, list: { ...current.list, sessions } };
+  }
+
+  async read(minimumRequest = 0) {
+    const { list, revision, observedAt, reconciledAt } = await this.local(minimumRequest);
+    return { ...this.service.mergeCatalog(list), catalog: { revision, observedAt, reconciledAt } };
+  }
+}

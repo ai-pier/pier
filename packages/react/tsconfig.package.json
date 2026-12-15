@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@ai-pier/core": ["../core/src/index.ts"],
+      "@ai-pier/core/*": ["../core/src/*.ts"],
+      "@ai-pier/sdk": ["../sdk/src/index.ts"]
+    }
+  },
+  "include": ["src/index.ts"]
+}

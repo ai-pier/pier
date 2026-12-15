@@ -1,0 +1,53 @@
+{
+  "name": "ai-pier",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open multi-device Agent substrate — @mention sessions across Mac & Linux devboxes to pass context between Codex, Claude Code & Agy, with HTTP/SSE, SDK, MCP, React/Vue UI & isolated sharing",
+  "license": "MIT",
+  "homepage": "https://github.com/ai-pier/pier",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-orchestration",
+    "multi-agent",
+    "mcp",
+    "model-context-protocol",
+    "codex",
+    "claude-code",
+    "react",
+    "vue",
+    "sdk"
+  ],
+  "type": "module",
+  "packageManager": "pnpm@11.8.0",
+  "engines": {
+    "node": ">=24.12",
+    "pnpm": ">=11 <12"
+  },
+  "scripts": {
+    "build": "pnpm typecheck && pnpm --filter @ai-pier/web build",
+    "build:pages": "pnpm typecheck && pnpm --filter @ai-pier/web exec node build.mjs ../../dist/pages --showcase --base /pier/ --no-sourcemaps",
+    "pack:distribution": "pnpm typecheck && node scripts/build-distributions.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "start": "node apps/daemon/src/cli.ts serve",
+    "open": "node apps/daemon/src/cli.ts open",
+    "pier": "node apps/daemon/src/cli.ts",
+    "test": "node scripts/test.mjs",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@types/node": "24.10.1",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "dts-bundle-generator": "9.5.1",
+    "esbuild": "0.27.2",
+    "playwright": "1.58.2",
+    "prettier": "3.7.4",
+    "typescript": "5.9.3"
+  }
+}

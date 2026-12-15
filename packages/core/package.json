@@ -1,0 +1,17 @@
+{
+  "name": "@ai-pier/core",
+  "version": "0.1.0",
+  "description": "Core session, timeline, live-stream, share, and RuntimeExtension v1 contracts for AI Pier",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./service": "./src/service.ts",
+    "./timeline": "./src/timeline.ts",
+    "./live": "./src/live.ts",
+    "./local": "./src/local.ts",
+    "./runtime": "./src/runtime.ts",
+    "./agent-view": "./src/agent-view.ts"
+  }
+}

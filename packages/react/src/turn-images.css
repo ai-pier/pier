@@ -1,0 +1,170 @@
+:where([data-pier-ui]).turn-images {
+  margin: 0;
+  min-width: 0;
+}
+:where([data-pier-ui]) .turn-image-strip {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 0;
+}
+:where([data-pier-ui]) .turn-image-strip button {
+  padding: 0;
+  border: 1px solid var(--pier-border, #dcdde2);
+  background: var(--pier-subtle-fill, #f7f7f9);
+  border-radius: 8px;
+  overflow: hidden;
+  cursor: zoom-in;
+  width: 61px;
+  height: 61px;
+  flex: none;
+}
+:where([data-pier-ui]) .turn-image-thumb {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+}
+:where([data-pier-ui]) .turn-image-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+:where([data-pier-ui]) .turn-image-status {
+  font-size: 11px;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .turn-image-dialog {
+  max-width: min(94vw, 1200px);
+  max-height: 90vh;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  color: inherit;
+  background: var(--pier-surface, #fff);
+}
+:where([data-pier-ui]) .turn-image-dialog::backdrop {
+  background: rgba(15, 19, 25, 0.75);
+}
+:where([data-pier-ui]) .turn-image-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+}
+:where([data-pier-ui]) .turn-image-bar,
+:where([data-pier-ui]) .turn-image-nav {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}
+:where([data-pier-ui]) .turn-image-bar strong {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .turn-image-bar span {
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .turn-image-nav {
+  justify-content: center;
+}
+:where([data-pier-ui]) .turn-image-full {
+  display: grid;
+  place-items: center;
+  min-width: min(72vw, 600px);
+  min-height: 160px;
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  background: var(--pier-code-fill, #f0f1f4);
+}
+:where([data-pier-ui]) .turn-image-full img {
+  max-width: 100%;
+  max-height: 72vh;
+  object-fit: contain;
+}
+
+:where([data-pier-ui]) .turn-image-strip > button:only-child {
+  width: 88px;
+  height: 88px;
+}
+
+:where([data-pier-ui]) .turn-image-dialog[open] {
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  background: #141518;
+  color: #f7f7fa;
+}
+:where([data-pier-ui]) .turn-image-panel {
+  height: 100%;
+  max-height: none;
+}
+:where([data-pier-ui]) .turn-image-viewer-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+:where([data-pier-ui]) .turn-image-viewport {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  touch-action: none;
+  user-select: none;
+  overscroll-behavior: contain;
+}
+:where([data-pier-ui]) .turn-image-viewport img {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  transform-origin: top left;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+:where([data-pier-ui]) .turn-image-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  flex-wrap: wrap;
+}
+:where([data-pier-ui]) .turn-image-dialog :is(button, a) {
+  color: inherit;
+  background: #303137;
+  border: 0;
+  border-radius: 20px;
+  padding: 7px 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+:where([data-pier-ui]) .turn-image-dialog button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+:where([data-pier-ui]) .turn-image-panel .turn-image-nav {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  right: 12px;
+  justify-content: space-between;
+  pointer-events: none;
+  padding: 0;
+  transform: translateY(-50%);
+}
+:where([data-pier-ui]) .turn-image-nav button {
+  pointer-events: auto;
+}
+:where([data-pier-ui])
+  .turn-image-panel:has(.turn-image-viewport:not([data-zoom='1']))
+  .turn-image-nav {
+  visibility: hidden;
+}

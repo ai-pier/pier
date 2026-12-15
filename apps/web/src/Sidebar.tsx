@@ -1,0 +1,507 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { type Agent, type Session } from '@ai-pier/core';
+import { ActivityBadge } from './ActivityBadge.tsx';
+import { AgentLogo } from './AgentLogo.tsx';
+import { centerDeviceName, DeviceBadge } from './DeviceBadge.tsx';
+import { CollaborationBadge } from './CollaborationBadge.tsx';
+import { Icon } from './Icon.tsx';
+import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
+import { agentName, displayTime } from './environment.ts';
+import {
+  isAttentionSession,
+  isDismissibleAttention,
+  isRecentFailedSession,
+  isRunningSession,
+  isSessionAttentionDismissed,
+  projectBasename,
+} from './orchestration.ts';
+
+type TriageFilter = 'all' | 'attention' | 'running';
+type GroupMode = 'none' | 'space' | 'device';
+
+interface Props {
+  sessions: Session[];
+  selected: string;
+  onPick(id: string): void;
+  issues: { agent: string; code: string; message: string }[];
+  loading: boolean;
+  failure: string;
+  refresh(): void;
+  refreshing: boolean;
+  create(): void;
+  providerLabels?: ReadonlyMap<string, string>;
+  dismissals?: Readonly<Record<string, string>>;
+  attentionError?: string;
+  onDismissAttention?(sessions: readonly Session[]): void;
+  onRestoreAttention?(sessionIds?: readonly string[]): void;
+  demo?: string;
+  demoControls?: ReactNode;
+  forcedTriage?: TriageFilter;
+  onClearForcedTriage?(): void;
+}
+
+const groupOptions: readonly SelectMenuOption[] = [
+  { value: 'none', label: '按时间', description: '按最近活跃统一排序' },
+  { value: 'space', label: '按项目', description: '按工作目录归组' },
+  { value: 'device', label: '按设备', description: '按来源设备归组' },
+];
+
+export function Sidebar({
+  sessions,
+  selected,
+  onPick,
+  issues,
+  loading,
+  failure,
+  refresh,
+  refreshing,
+  create,
+  providerLabels,
+  dismissals,
+  attentionError,
+  onDismissAttention,
+  onRestoreAttention,
+  demo,
+  demoControls,
+  forcedTriage,
+  onClearForcedTriage,
+}: Props) {
+  const [agent, setAgent] = useState<Agent>('');
+  const [device, setDevice] = useState('all');
+  const [search, setSearch] = useState('');
+  const [triage, setTriage] = useState<TriageFilter>('all');
+  const [groupMode, setGroupMode] = useState<GroupMode>('none');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [shown, setShown] = useState(100);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (forcedTriage) {
+      setTriage(forcedTriage);
+      onClearForcedTriage?.();
+    }
+  }, [forcedTriage, onClearForcedTriage]);
+
+  useEffect(() => {
+    function key(event: KeyboardEvent) {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === 'k' &&
+        searchRef.current?.offsetParent
+      ) {
+        event.preventDefault();
+        searchRef.current.focus();
+        searchRef.current.select();
+      }
+    }
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, []);
+
+  const deviceEntries = useMemo(() => {
+    const map = new Map<string, { name: string; online: boolean }>();
+    for (const { device: d } of sessions) {
+      if (d) map.set(d.id, { name: d.name, online: d.online });
+    }
+    return map;
+  }, [sessions]);
+
+  const activeDevice = device === 'center' || deviceEntries.has(device) ? device : 'all';
+
+  const deviceOptions = useMemo<SelectMenuOption[]>(() => {
+    const opts: SelectMenuOption[] = [
+      { value: 'all', label: '全部设备' },
+      { value: 'center', label: centerDeviceName, dot: 'online' },
+    ];
+    for (const [id, info] of deviceEntries) {
+      opts.push({
+        value: id,
+        label: info.name,
+        dot: info.online ? 'online' : 'offline',
+        badge: info.online ? undefined : '离线',
+      });
+    }
+    return opts;
+  }, [deviceEntries]);
+
+  const sourceNames = useMemo(() => {
+    const labels = new Map<Agent, string>();
+    for (const session of sessions)
+      labels.set(session.agent, agentName(session.agent, session.agentLabel));
+    for (const issue of issues)
+      if (!labels.has(issue.agent)) labels.set(issue.agent, agentName(issue.agent));
+    return labels;
+  }, [sessions, issues]);
+
+  const activeAgent = sourceNames.has(agent) ? agent : '';
+
+  const attentionCount = useMemo(
+    () => sessions.filter((s) => isAttentionSession(s, dismissals)).length,
+    [sessions, dismissals],
+  );
+  const dismissedCount = useMemo(
+    () =>
+      sessions.filter((s) => isRecentFailedSession(s) && isSessionAttentionDismissed(s, dismissals))
+        .length,
+    [sessions, dismissals],
+  );
+  const runningCount = useMemo(() => sessions.filter(isRunningSession).length, [sessions]);
+
+  const filtered = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (activeAgent && s.agent !== activeAgent) return false;
+      if (activeDevice !== 'all' && (s.device?.id ?? 'center') !== activeDevice) return false;
+      if (triage === 'attention' && !isAttentionSession(s, dismissals)) return false;
+      if (triage === 'running' && !isRunningSession(s)) return false;
+      if (!needle) return true;
+      return [
+        s.title,
+        s.cwd,
+        s.nativeId,
+        agentName(s.agent, s.agentLabel),
+        s.device?.name ?? centerDeviceName,
+      ].some((field) => field.toLowerCase().includes(needle));
+    });
+  }, [sessions, activeAgent, search, activeDevice, triage, dismissals]);
+
+  const dismissibleInAttention = useMemo(
+    () => (triage === 'attention' ? filtered.filter(isDismissibleAttention) : []),
+    [triage, filtered],
+  );
+
+  const groups = useMemo(() => {
+    if (groupMode === 'none') {
+      return filtered.length ? [{ key: 'all', title: '', items: filtered }] : [];
+    }
+    const buckets = new Map<string, { title: string; items: Session[] }>();
+    for (const s of filtered) {
+      const key = groupMode === 'space' ? s.cwd || '未指定工作区' : (s.device?.id ?? 'center');
+      const title =
+        groupMode === 'space' ? projectBasename(s.cwd) : (s.device?.name ?? centerDeviceName);
+      const existing = buckets.get(key);
+      if (existing) existing.items.push(s);
+      else buckets.set(key, { title, items: [s] });
+    }
+    return [...buckets.entries()]
+      .map(([key, value]) => ({ key, title: value.title, items: value.items }))
+      .sort((a, b) => {
+        const aLive = a.items.some((s) => isAttentionSession(s, dismissals) || isRunningSession(s))
+          ? 1
+          : 0;
+        const bLive = b.items.some((s) => isAttentionSession(s, dismissals) || isRunningSession(s))
+          ? 1
+          : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        return b.items.length - a.items.length;
+      });
+  }, [filtered, groupMode, dismissals]);
+
+  const hasMore = groups.some((g) => g.items.length > shown);
+
+  function renderSessionItem(s: Session) {
+    const isDismissed = isSessionAttentionDismissed(s, dismissals);
+    const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+    const hasActiveStatus =
+      !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
+    return (
+      <li
+        key={s.id}
+        className={
+          'session-item' +
+          (canDismiss ? ' has-dismiss' : '') +
+          (triage === 'attention' ? ' is-attention-mode' : '')
+        }
+      >
+        <button
+          className="session-row"
+          type="button"
+          aria-current={s.id === selected ? 'true' : undefined}
+          data-testid="session-row"
+          data-session-id={s.id}
+          onClick={() => onPick(s.id)}
+        >
+          <span className="row-main">
+            <AgentLogo agent={s.agent} label={s.agentLabel} size="sm" decorative />
+            <span className="row-title">
+              <strong>{s.title || '未命名会话'}</strong>
+            </span>
+            <time className="row-time" dateTime={s.updatedAt}>
+              {displayTime(s.updatedAt)}
+            </time>
+          </span>
+          <span className="row-meta">
+            {hasActiveStatus && <ActivityBadge activity={s.activity} compact />}
+            {s.pierMcp && <CollaborationBadge access={s.pierMcp} />}
+            {s.provider && s.provider !== 'native' && (
+              <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>
+            )}
+            {deviceEntries.size > 0 && (
+              <>
+                <DeviceBadge device={s.device} />
+                <span className="meta-sep" aria-hidden="true">
+                  ·
+                </span>
+              </>
+            )}
+            {s.cwd ? (
+              <span className="row-project" title={s.cwd}>
+                {projectBasename(s.cwd)}
+              </span>
+            ) : (
+              <span>{agentName(s.agent, s.agentLabel)}</span>
+            )}
+          </span>
+        </button>
+        {canDismiss && (
+          <button
+            type="button"
+            className="session-dismiss-btn"
+            aria-label="清理失败状态"
+            title="清理该失败状态，从待介入移除"
+            data-testid="session-dismiss-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              onDismissAttention([s]);
+            }}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <aside aria-label="会话列表" className="sidebar">
+      <div className="side-tools">
+        <div className="section-row">
+          <h1>
+            <span>{demo || '会话'}</span>
+            {!demo && <span className="count">{sessions.length}</span>}
+          </h1>
+          <div className="sidebar-actions">
+            <SelectMenu
+              variant="quiet"
+              align="end"
+              ariaLabel="分组维度"
+              testId="sidebar-group-select"
+              value={groupMode}
+              options={groupOptions}
+              minMenuWidth={168}
+              onChange={(next) => setGroupMode(next as GroupMode)}
+            />
+            <button
+              type="button"
+              className="icon-button"
+              disabled={refreshing}
+              onClick={refresh}
+              aria-label={refreshing ? '刷新中…' : '刷新'}
+              title={refreshing ? '刷新中…' : '刷新'}
+            >
+              <Icon name="refresh" size={14} />
+            </button>
+            <button type="button" className="btn btn-primary" onClick={create}>
+              <Icon name="plus" size={13} />
+              <span>新建</span>
+            </button>
+          </div>
+        </div>
+
+        <label className="search">
+          <span className="search-icon" aria-hidden="true">
+            <Icon name="search" size={13} />
+          </span>
+          <input
+            ref={searchRef}
+            type="search"
+            placeholder="搜索会话、项目或 ID"
+            aria-label="搜索会话"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setShown(100);
+            }}
+          />
+          <span className="search-kbd" aria-hidden="true">
+            ⌘K
+          </span>
+        </label>
+
+        <div className="triage-row">
+          <div className="triage-tabs" role="group" aria-label="状态分流">
+            <button
+              type="button"
+              className="triage-tab"
+              aria-pressed={triage === 'all'}
+              onClick={() => setTriage('all')}
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              className="triage-tab"
+              aria-pressed={triage === 'attention'}
+              onClick={() => setTriage('attention')}
+            >
+              {attentionCount > 0 && <span className="triage-dot is-alert" />}
+              <span>待介入</span>
+              {attentionCount > 0 && <span>{attentionCount}</span>}
+            </button>
+            <button
+              type="button"
+              className="triage-tab"
+              aria-pressed={triage === 'running'}
+              onClick={() => setTriage('running')}
+            >
+              {runningCount > 0 && <span className="triage-dot is-live" />}
+              <span>运行中</span>
+              {runningCount > 0 && <span>{runningCount}</span>}
+            </button>
+          </div>
+
+          {deviceEntries.size > 0 && (
+            <SelectMenu
+              variant="quiet"
+              align="end"
+              ariaLabel="筛选设备"
+              testId="sidebar-device-select"
+              value={activeDevice}
+              options={deviceOptions}
+              minMenuWidth={168}
+              onChange={(next) => {
+                setDevice(next);
+                setShown(100);
+              }}
+            />
+          )}
+        </div>
+
+        {sourceNames.size > 0 && (
+          <div className="filters" role="group" aria-label="筛选来源">
+            {['', ...sourceNames.keys()].map((key) => (
+              <button
+                type="button"
+                key={key || 'all'}
+                aria-pressed={key === activeAgent}
+                onClick={() => {
+                  setAgent(key);
+                  setShown(100);
+                }}
+              >
+                {key ? sourceNames.get(key) : '全部'}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="side-scroll">
+        {failure && (
+          <p role="alert" className="problem">
+            {failure}
+          </p>
+        )}
+        {issues.map((issue) => (
+          <p className="problem" key={issue.agent + ':' + issue.code}>
+            {agentName(issue.agent)} · {issue.message}
+          </p>
+        ))}
+
+        {attentionError && (
+          <p role="alert" className="problem" data-testid="attention-error">
+            {attentionError}
+          </p>
+        )}
+        {triage === 'attention' && dismissibleInAttention.length > 0 && onDismissAttention && (
+          <div className="triage-clear-bar" data-testid="attention-clear-bar">
+            <span>{dismissibleInAttention.length} 条近期失败记录</span>
+            <button
+              type="button"
+              className="triage-clear-btn"
+              data-testid="attention-clear-all"
+              onClick={() => onDismissAttention(dismissibleInAttention)}
+            >
+              全部清理
+            </button>
+          </div>
+        )}
+
+        {!filtered.length && (
+          <p role="status" className="empty">
+            {loading
+              ? '正在读取会话…'
+              : sessions.length
+                ? triage === 'attention'
+                  ? '暂无待介入会话。'
+                  : triage === 'running'
+                    ? '暂无运行中会话。'
+                    : '没有匹配的会话。'
+                : failure || issues.length
+                  ? '当前没有可展示的会话。'
+                  : '尚未发现原生会话。'}
+          </p>
+        )}
+
+        {groupMode === 'none'
+          ? groups[0] && (
+              <ul className="session-list">
+                {groups[0].items.slice(0, shown).map(renderSessionItem)}
+              </ul>
+            )
+          : groups.map((group) => {
+              const collapsed = !!collapsedGroups[group.key];
+              return (
+                <section className="session-group" key={group.key} aria-label={group.title}>
+                  <div className="session-group-head">
+                    <h2 className="session-group-title" title={group.title}>
+                      <span>{group.title}</span>
+                      <span className="session-group-count">{group.items.length}</span>
+                    </h2>
+                    <button
+                      type="button"
+                      className="session-group-toggle"
+                      onClick={() =>
+                        setCollapsedGroups((prev) => ({
+                          ...prev,
+                          [group.key]: !prev[group.key],
+                        }))
+                      }
+                    >
+                      <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
+                    </button>
+                  </div>
+                  {!collapsed && (
+                    <ul className="session-list">
+                      {group.items.slice(0, shown).map(renderSessionItem)}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
+
+        {hasMore && (
+          <button type="button" className="more" onClick={() => setShown(shown + 100)}>
+            显示更多会话
+          </button>
+        )}
+
+        {triage === 'attention' && dismissedCount > 0 && onRestoreAttention && (
+          <div className="triage-restored-foot" data-testid="attention-dismissed-foot">
+            <span>已清理 {dismissedCount} 条历史失败状态</span>
+            <button
+              type="button"
+              className="quiet-link-btn"
+              data-testid="attention-restore-all"
+              onClick={() => onRestoreAttention()}
+            >
+              恢复查看
+            </button>
+          </div>
+        )}
+      </div>
+
+      {demoControls && <div className="side-footer">{demoControls}</div>}
+    </aside>
+  );
+}

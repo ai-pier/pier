@@ -1,0 +1,75 @@
+import { delMany, get, setMany } from 'idb-keyval';
+import { replyImageLimits, type ReplyImage } from '@ai-pier/sdk';
+
+export interface DraftImage {
+  key: string;
+  name: string;
+  size: number;
+}
+const supported: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+export const acceptImages = [...supported].join(',');
+
+export function validateImages(existing: readonly DraftImage[], files: readonly File[]) {
+  if (files.some((f) => !supported.has(f.type)))
+    throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片。');
+  if (existing.length + files.length > replyImageLimits.count)
+    throw new Error('一次最多发送 ' + replyImageLimits.count + ' 张图片。');
+  if (files.some((f) => !f.size || f.size > replyImageLimits.bytesPerImage))
+    throw new Error(
+      '每张图片须大于 0 且不超过 ' + replyImageLimits.bytesPerImage / 1048576 + ' MiB。',
+    );
+  if ([...existing, ...files].reduce((s, f) => s + f.size, 0) > replyImageLimits.totalBytes)
+    throw new Error('图片合计最多 ' + replyImageLimits.totalBytes / 1048576 + ' MiB。');
+}
+export async function storeImages(files: readonly File[]): Promise<DraftImage[]> {
+  const images = files.map((f) => ({
+    key: 'photo-' + crypto.randomUUID(),
+    name: f.name,
+    size: f.size,
+  }));
+  await setMany(images.map((ref, i) => [ref.key, files[i]]));
+  return images;
+}
+export async function loadImage(ref: DraftImage): Promise<File> {
+  const photo = await get<File>(ref.key);
+  if (!photo) throw new Error('浏览器已清除图片草稿，请重新选择 ' + ref.name + '。');
+  return photo;
+}
+export function discardImages(images: readonly DraftImage[]) {
+  return delMany(images.map((ref) => ref.key));
+}
+async function encodeImage(ref: DraftImage): Promise<ReplyImage> {
+  const blob = await loadImage(ref);
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(blob);
+  });
+  return {
+    mediaType: blob.type as ReplyImage['mediaType'],
+    data: dataUrl.slice(dataUrl.indexOf(',') + 1),
+  };
+}
+
+export function encodeImages(images: readonly DraftImage[]) {
+  return Promise.all(images.map(encodeImage));
+}
+
+export function draftImageOptions(ref: DraftImage) {
+  return {
+    queryKey: ['draft-image', ref.key],
+    queryFn: () => encodeImage(ref),
+    staleTime: Infinity,
+    retry: false,
+  };
+}
+
+export function draftImageUrl(image: ReplyImage) {
+  return `data:${image.mediaType};base64,${image.data}`;
+}

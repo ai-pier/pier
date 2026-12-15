@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "vue": ["./node_modules/vue-floor/dist/vue.d.ts"],
+      "@ai-pier/core": ["../core/src/index.ts"],
+      "@ai-pier/core/*": ["../core/src/*.ts"],
+      "@ai-pier/sdk": ["../sdk/src/index.ts"],
+      "@ai-pier/react": ["../react/src/index.ts"]
+    }
+  },
+  "include": ["src/index.ts"]
+}

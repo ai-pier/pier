@@ -1,0 +1,67 @@
+import { agentIdPattern, pierMcpAccessModes, PierError } from '@ai-pier/core';
+import type { PierMcpAccess, ReplyImage, ReplySettings } from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import { z } from 'zod';
+import type { SendJournal } from './journal.ts';
+import type { EventStore } from './event-store.ts';
+import { validateReplyImages } from './reply-images.ts';
+import { settingsSchema } from './device-wire.ts';
+
+export const collaborativeCreationSchema = z.strictObject({
+  agent: z.string().regex(agentIdPattern),
+  cwd: z.string().min(1).max(4096),
+  text: z
+    .string()
+    .max(64_000)
+    .refine((text) => text.trim().length > 0),
+  requestId: z.uuid(),
+  pierMcp: z.enum(pierMcpAccessModes),
+  settings: settingsSchema.optional(),
+});
+
+export type CollaborativeCreation = z.infer<typeof collaborativeCreationSchema>;
+type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
+  pierMcp?: PierMcpAccess;
+  images?: ReplyImage[];
+  settings?: ReplySettings;
+};
+
+export async function createNativeSession(
+  service: PierService,
+  journal: SendJournal,
+  events: EventStore,
+  request: CreateSession,
+  expectedSession?: string,
+) {
+  const { agent, cwd, text, requestId, images, settings, pierMcp } = request;
+  if (!text.trim() && !images?.length)
+    throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+  const prepared = await service.prepareCreate(
+    agent,
+    cwd,
+    requestId,
+    text,
+    images,
+    settings,
+    pierMcp,
+  );
+  if (expectedSession && prepared.session !== expectedSession)
+    throw new PierError('source_identity_mismatch', '设备的会话来源已变化。', 409);
+  return journal.dispatch(
+    prepared.session,
+    text,
+    requestId,
+    () =>
+      prepared.deliver((id, update) =>
+        events.stream({ id, cwd: prepared.cwd, agent }, requestId, update),
+      ),
+    {
+      cwd: prepared.cwd,
+      kind: 'message',
+      images: images?.length ? await validateReplyImages(images) : undefined,
+      settings,
+      creation: true,
+      pierMcp,
+    },
+  );
+}

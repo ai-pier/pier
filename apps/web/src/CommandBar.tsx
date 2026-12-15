@@ -1,0 +1,152 @@
+import type { Session } from '@ai-pier/core';
+import { BrandMark } from './AgentLogo.tsx';
+import { isStandaloneShowcase } from './environment.ts';
+import { Icon } from './Icon.tsx';
+import {
+  isAttentionSession,
+  isRunningSession,
+  type ThemeMode,
+  type WorkspaceView,
+} from './orchestration.ts';
+
+export function CommandBar({
+  view,
+  onChangeView,
+  sessions,
+  dismissals,
+  demo,
+  theme,
+  onToggleTheme,
+  onOpenDevices,
+  onOpenProviders,
+  onOpenProtocol,
+}: {
+  view: WorkspaceView;
+  onChangeView(view: WorkspaceView): void;
+  sessions: readonly Session[];
+  dismissals?: Readonly<Record<string, string>>;
+  demo?: boolean;
+  theme: ThemeMode;
+  onToggleTheme(): void;
+  onOpenDevices(): void;
+  onOpenProviders(): void;
+  onOpenProtocol(): void;
+  onJumpAttention(): void;
+}) {
+  const hasAttention = sessions.some((s) => isAttentionSession(s, dismissals));
+  const hasRunning = sessions.some(isRunningSession);
+
+  return (
+    <nav className="nav-rail" aria-label="主导航">
+      <div className="nav-rail-brand" title={demo ? 'AI Pier 能力样板间' : 'AI Pier'}>
+        <BrandMark size={28} />
+      </div>
+
+      <div className="nav-rail-group" role="tablist" aria-label="工作台视图">
+        <button
+          type="button"
+          role="tab"
+          className="rail-btn"
+          aria-selected={view === 'console'}
+          aria-label="会话工作台"
+          title={`会话工作台（${sessions.length}）`}
+          onClick={() => onChangeView('console')}
+        >
+          <Icon name="terminal" size={16} />
+          <span className="rail-label">会话</span>
+          {(hasAttention || hasRunning) && (
+            <span className={'rail-btn-dot' + (!hasAttention && hasRunning ? ' is-live' : '')} />
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          className="rail-btn"
+          aria-selected={view === 'mesh'}
+          aria-label="网状协作"
+          title="全会话网状协作（Mesh）"
+          onClick={() => onChangeView('mesh')}
+        >
+          <Icon name="network" size={16} />
+          <span className="rail-label">协作网</span>
+        </button>
+      </div>
+
+      <div className="nav-rail-spacer" />
+
+      <div className="nav-rail-group">
+        <button
+          type="button"
+          className="rail-btn"
+          onClick={onOpenProviders}
+          aria-label="模型通道"
+          title="管理原生与代理 API 网关通道"
+          data-testid="nav-providers-btn"
+        >
+          <Icon name="gateway" size={16} />
+          <span className="rail-label">通道</span>
+        </button>
+
+        <button
+          type="button"
+          className="rail-btn"
+          onClick={onOpenDevices}
+          aria-label="设备"
+          title="设备与工作区配对"
+        >
+          <Icon name="device" size={16} />
+          <span className="rail-label">设备</span>
+        </button>
+
+        <button
+          type="button"
+          className="rail-btn"
+          onClick={onOpenProtocol}
+          aria-label="开放底座"
+          title="查看底层开放协议、SDK 与 MCP 原语"
+        >
+          <Icon name="code" size={16} />
+          <span className="rail-label">底座</span>
+        </button>
+
+        <button
+          type="button"
+          className="rail-btn"
+          onClick={onToggleTheme}
+          aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+          title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+        >
+          <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
+          <span className="rail-label">{theme === 'dark' ? '浅色' : '深色'}</span>
+        </button>
+
+        <span className="rail-divider" aria-hidden="true" />
+
+        {isStandaloneShowcase() ? (
+          <a
+            className="rail-btn"
+            href="https://github.com/ai-pier/pier"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="GitHub 仓库"
+            title="前往 GitHub 查看源码与文档"
+          >
+            <Icon name="arrowRight" size={16} />
+            <span className="rail-label">GitHub</span>
+          </a>
+        ) : (
+          <a
+            className="rail-btn"
+            href={demo ? '/' : '/examples/'}
+            aria-label={demo ? '返回真实工作区' : '能力样板间'}
+            title={demo ? '切回真实多设备工作区' : '打开零依赖能力样板间'}
+          >
+            <Icon name={demo ? 'arrowRight' : 'sparkles'} size={16} />
+            <span className="rail-label">{demo ? '真实台' : '样板间'}</span>
+          </a>
+        )}
+      </div>
+    </nav>
+  );
+}

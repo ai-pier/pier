@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { conversationLimits, selectConversation, selectSessions } from '../src/agent-view.ts';
+import type { Agent, Detail, Message, Session, SessionList } from '../src/index.ts';
+
+function session(id: string, title: string, cwd: string, agent: Agent = 'codex'): Session {
+  return {
+    id: agent + '.source.' + id,
+    nativeId: id,
+    agent,
+    title,
+    cwd,
+    updatedAt: '2026-09-01T00:00:00Z',
+    activity: { state: 'idle' },
+  };
+}
+const current = session('native', '搜索验收', '/repo/search');
+const issue = { agent: 'claude' as const, code: 'unavailable', message: 'source offline' };
+function detail(messages: Message[]): Detail {
+  return {
+    session: current,
+    access: { mode: 'read-only', reason: 'native transcript only' },
+    acceptsImages: false,
+    messages,
+  };
+}
+const message = (
+  id: string,
+  role: Message['role'],
+  text: string,
+  fields: Partial<Message> = {},
+): Message => ({ id, role, text, ...fields });
+
+test('search ranks full identities, exact titles and projects, retains ambiguity and native source issues', () => {
+  const title = session('t', 'Search', '/other');
+  const project = session('p', 'Other', 'C:\\repo\\Search', 'claude');
+  const duplicate = { ...title, id: 'claude.source.t', agent: 'claude' as const };
+  const input: SessionList = {
+    sessions: [project, current, title, duplicate],
+    issues: [issue],
+    machineId: 'machine',
+  };
+  assert.deepEqual(selectSessions(input, title.id).sessions, [title]);
+  assert.deepEqual(
+    selectSessions(input, 't')
+      .sessions.slice(0, 2)
+      .map((s) => s.id)
+      .sort(),
+    [title.id, duplicate.id].sort(),
+  );
+  const result = selectSessions(input, 'ＳＥＡＲＣＨ');
+  assert.deepEqual(
+    result.sessions
+      .slice(0, 2)
+      .map((s) => s.id)
+      .sort(),
+    [title.id, duplicate.id].sort(),
+  );
+  assert.ok(result.sessions.indexOf(project) > 1);
+  assert.deepEqual(selectSessions(input, 'repo other', { agent: 'claude' }).sessions, [project]);
+  assert.deepEqual(selectSessions(input, 'no match'), {
+    machineId: 'machine',
+    sessions: [],
+    issues: [issue],
+    totalMatches: 0,
+    omittedMatches: 0,
+  });
+  assert.deepEqual(selectSessions(input, '', { agent: 'codex' }).issues, []);
+  assert.deepEqual(input.sessions, [project, current, title, duplicate]);
+});
+
+test('no query returns the latest candidates within its default or explicit bounded limit', () => {
+  const sessions = Array.from({ length: 63 }, (_, i) => ({
+    ...current,
+    id: 's' + i,
+    updatedAt: new Date(i * 1000).toISOString(),
+  }));
+  const list = { sessions, issues: [] };
+  const result = selectSessions(list);
+  assert.equal(result.sessions.length, 10);
+  assert.equal(result.sessions[0].id, 's62');
+  assert.equal(result.omittedMatches, 53);
+  assert.equal(selectSessions(list, '', { limit: 80 }).sessions.length, 50);
+});
+
+test('keeps the transcript’s native steering boundaries, user attachments, and a stopped session’s access', () => {
+  const d = detail([
+    message('a', 'user', 'first', { turnId: 'same' }),
+    message('ra', 'assistant', 'first answer', { turnId: 'same' }),
+    message('b', 'user', 'second', { turnId: 'same', sourceMessageId: 'b' }),
+    message('image', 'user', 'image bytes must not travel', {
+      turnId: 'same',
+      sourceMessageId: 'b',
+      presentation: { kind: 'attachment', name: 'picture.png', imageKey: 'private-resource' },
+    }),
+    message('c', 'user', 'last', { turnId: 'same', sourceMessageId: 'c' }),
+    message('rc', 'assistant', 'last answer', { turnId: 'same', phase: 'final_answer' }),
+  ]);
+  const r = selectConversation(d);
+  assert.equal(r.hasEarlier, true);
+  assert.deepEqual(r.access, d.access);
+  assert.deepEqual(r.session, current);
+  assert.deepEqual(
+    r.exchanges.map((e) => [e.id, e.turnId, e.messages.map((m) => m.id)]),
+    [
+      ['b', 'same', ['b', 'image']],
+      ['c', 'same', ['c', 'rc']],
+    ],
+  );
+  assert.equal(r.exchanges[0].messages[1].text, 'picture.png');
+  assert.ok(!JSON.stringify(r).includes('private-resource'));
+  assert.equal(selectConversation(d, 10).hasEarlier, false);
+});
+
+test('retains full input and final slots ahead of recent commentary and failed tools, emits rows in native order', () => {
+  const secret = 'raw-tool-or-hidden-payload';
+  const notes = Array.from({ length: 18 }, (_, i) =>
+    message('ok' + i, 'tool', secret, {
+      presentation: {
+        kind: 'tool',
+        name: 'run ' + i,
+        input: secret,
+        output: { log: secret },
+        status: 'completed',
+      },
+    }),
+  );
+  const d = detail([
+    message('q', 'user', 'ask'),
+    message('redacted', 'assistant', secret, {
+      presentation: { kind: 'reasoning', redacted: true },
+    }),
+    message('empty', 'assistant', ' ', { presentation: { kind: 'reasoning' } }),
+    message('error', 'tool', secret, {
+      presentation: {
+        kind: 'tool',
+        name: 'run bootstrap',
+        input: secret,
+        output: secret,
+        status: 'failed',
+      },
+    }),
+    ...notes,
+    message('answer', 'assistant', 'conclusion', { phase: 'final_answer' }),
+    message('later', 'assistant', 'postscript', { phase: 'commentary' }),
+    message('legacy', 'tool', secret),
+  ]);
+  const [e] = selectConversation(d).exchanges;
+  assert.equal(e.messages.length, conversationLimits.messagesPerExchange);
+  assert.deepEqual(
+    e.messages.slice(0, 2).map((m) => m.id),
+    ['q', 'error'],
+  );
+  assert.deepEqual(
+    e.messages.slice(-3).map((m) => m.id),
+    ['answer', 'later', 'legacy'],
+  );
+  assert.equal(e.messages[1].status, 'failed');
+  assert.equal(e.messages.at(-1)?.text, '工具记录');
+  assert.equal(e.messages.find((m) => m.id === 'answer')?.phase, 'final_answer');
+  assert.equal(e.omittedMessages, d.messages.length - 2 - e.messages.length);
+  assert.ok(!JSON.stringify(e).includes(secret));
+});
+
+test('budgets retain user and answer, bound each exchange and preserve Unicode code points', () => {
+  const long = 'a'.repeat(conversationLimits.charactersPerMessage - 1) + '🧭' + 'b'.repeat(8000);
+  const d = detail([
+    message('q', 'user', long),
+    ...Array.from({ length: 20 }, (_, i) => message('n' + i, 'system', long)),
+    message('answer', 'assistant', long, { phase: 'final_answer' }),
+  ]);
+  const [e] = selectConversation(d).exchanges;
+  for (const m of [e.messages[0], e.messages.at(-1)!]) {
+    assert.equal(m.truncated, true);
+    assert.equal(m.text, 'a'.repeat(conversationLimits.charactersPerMessage - 1));
+  }
+  assert.equal(e.messages[0].id, 'q');
+  assert.equal(e.messages.at(-1)?.id, 'answer');
+  assert.ok(
+    e.messages.reduce((n, m) => n + m.text.length, 0) <= conversationLimits.charactersPerExchange,
+  );
+  assert.ok(e.omittedMessages > 0);
+});
+
+test('redacted-only history does not produce a visible exchange, count, identifier or earlier hint', () => {
+  const hidden = message('private-id', 'assistant', 'private', {
+    turnId: 'first',
+    presentation: { kind: 'reasoning', redacted: true },
+  });
+  const r = selectConversation(
+    detail([hidden, message('visible', 'assistant', 'answer', { turnId: 'tail' })]),
+    1,
+  );
+  assert.equal(r.hasEarlier, false);
+  assert.deepEqual(selectConversation(detail([hidden])).exchanges, []);
+  assert.ok(!JSON.stringify(r).includes('private-id'));
+  const open = selectConversation(
+    detail([hidden, { ...message('a', 'assistant', 'public!'), turnId: 'first' }]),
+  );
+  assert.equal(open.exchanges[0].id, 'a');
+});
+
+test('full view is capped at ten recent exchanges and keeps its chronology', () => {
+  const history = Array.from({ length: 15 }, (_, i) => message('m' + i, 'user', 'q' + i));
+  const r = selectConversation(detail(history), 100);
+  assert.equal(r.exchanges.length, 10);
+  assert.equal(r.exchanges[0].id, 'm5');
+  assert.equal(r.exchanges.at(-1)?.id, 'm14');
+  assert.equal(r.hasEarlier, true);
+});

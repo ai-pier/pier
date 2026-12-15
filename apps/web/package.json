@@ -1,0 +1,24 @@
+{
+  "name": "@ai-pier/web",
+  "description": "Open showcase Web app for AI Pier (Cross-Device Context Handoff, Console, Mesh, and Isolated Single-Session Share Viewer)",
+  "license": "MIT",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/react": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "@ai-pier/vue": "workspace:*",
+    "@floating-ui/react": "^0.27.20",
+    "@tanstack/react-query": "5.90.21",
+    "@tanstack/vue-query": "5.92.9",
+    "idb-keyval": "6.2.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "vue": "3.5.46"
+  }
+}

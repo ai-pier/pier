@@ -1,0 +1,103 @@
+import {
+  PierSessionEmbed as ReactPierSessionEmbed,
+  PierSessionPicker as ReactPierSessionPicker,
+  type PierSessionEmbedClient,
+  type PierSessionEmbedProps as ReactPierSessionEmbedProps,
+  type PierSessionPickerClient,
+  type PierSessionPickerProps as ReactPierSessionPickerProps,
+} from '@ai-pier/react';
+import type { Receipt, Session } from '@ai-pier/core';
+import { defineComponent, h, toRaw, type PropType } from 'vue';
+import { wrapReactComponent } from './bridge.ts';
+
+export type { PierSessionPickerClient, PierSessionEmbedClient };
+export type PierSessionPickerProps = ReactPierSessionPickerProps;
+export type PierSessionEmbedProps = Omit<ReactPierSessionEmbedProps, 'renderers'>;
+
+const PickerView = wrapReactComponent(ReactPierSessionPicker);
+const EmbedView = wrapReactComponent(ReactPierSessionEmbed);
+
+export const PierSessionPicker = defineComponent({
+  name: 'PierSessionPicker',
+  props: {
+    client: Object as PropType<PierSessionPickerProps['client']>,
+    hubOrigin: String,
+    token: String,
+    fetch: Function as PropType<PierSessionPickerProps['fetch']>,
+    selectedSessionId: String,
+    connectCommand: String,
+    emptyHint: String,
+    allowRemoveOfflineDevice: { type: Boolean, default: true },
+    live: { type: Boolean, default: true },
+    className: String,
+  },
+  emits: {
+    select: (_session: Session) => true,
+    error: (_error: Error) => true,
+  },
+  setup(props, { emit }) {
+    return () =>
+      h(PickerView, {
+        client: props.client ? toRaw(props.client) : undefined,
+        hubOrigin: props.hubOrigin,
+        token: props.token,
+        fetch: props.fetch,
+        selectedSessionId: props.selectedSessionId,
+        connectCommand: props.connectCommand,
+        emptyHint: props.emptyHint,
+        allowRemoveOfflineDevice: props.allowRemoveOfflineDevice,
+        live: props.live,
+        className: props.className,
+        onSelect: (session: Session) => emit('select', session),
+        onError: (error: Error) => emit('error', error),
+      } satisfies PierSessionPickerProps);
+  },
+});
+
+export const PierSessionEmbed = defineComponent({
+  name: 'PierSessionEmbed',
+  props: {
+    client: Object as PropType<PierSessionEmbedProps['client']>,
+    hubOrigin: String,
+    token: String,
+    fetch: Function as PropType<PierSessionEmbedProps['fetch']>,
+    sessionId: { type: String, required: true },
+    mode: {
+      type: String as PropType<PierSessionEmbedProps['mode']>,
+      default: 'auto',
+    },
+    recentTurns: { type: Number, default: 10 },
+    htmlRuntimeAssets: String,
+    showHeader: { type: Boolean, default: true },
+    /** Optional async callback returning a refreshed token when HTTP 401/403 occurs. */
+    onTokenExpired: Function as PropType<PierSessionEmbedProps['onTokenExpired']>,
+    className: String,
+  },
+  emits: {
+    sent: (_receipt: Receipt) => true,
+    error: (_error: Error) => true,
+    tokenExpired: () => true,
+  },
+  setup(props, { emit }) {
+    return () =>
+      h(EmbedView, {
+        client: props.client ? toRaw(props.client) : undefined,
+        hubOrigin: props.hubOrigin,
+        token: props.token,
+        fetch: props.fetch,
+        sessionId: props.sessionId,
+        mode: props.mode,
+        recentTurns: props.recentTurns,
+        htmlRuntimeAssets: props.htmlRuntimeAssets,
+        showHeader: props.showHeader,
+        className: props.className,
+        onSent: (receipt: Receipt) => emit('sent', receipt),
+        onError: (error: Error) => emit('error', error),
+        onTokenExpired: props.onTokenExpired
+          ? () => props.onTokenExpired?.()
+          : () => {
+              emit('tokenExpired');
+            },
+      } satisfies PierSessionEmbedProps);
+  },
+});

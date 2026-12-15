@@ -1,0 +1,146 @@
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { generateDtsBundle } from 'dts-bundle-generator';
+import { buildHtmlRuntime } from '@ai-pier/react/build-html-runtime';
+
+const root = dirname(fileURLToPath(import.meta.url));
+const dist = join(root, 'dist');
+await mkdir(dist, { recursive: true });
+const staging = await mkdtemp(join(dist, 'build-'));
+const target = join(dist, 'package');
+
+async function includeNotices(inputs) {
+  const roots = new Set();
+  const require = createRequire(new URL('../react/package.json', import.meta.url));
+  for (const item of [
+    ...inputs,
+    require.resolve('quickjs-emscripten-core'),
+    require.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
+  ]) {
+    const path = await realpath(resolve(root, item));
+    const offset = path.lastIndexOf(sep + 'node_modules' + sep);
+    if (offset < 0) continue;
+    const start = offset + (sep + 'node_modules' + sep).length;
+    const parts = path.slice(start).split(sep);
+    roots.add(join(path.slice(0, start), ...parts.slice(0, parts[0].startsWith('@') ? 2 : 1)));
+  }
+  for (const dir of roots) {
+    const manifest = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
+    const notices = (await readdir(dir, { withFileTypes: true })).filter(
+      (f) => f.isFile() && /^(?:licen[cs]e|copying|notice)(?:$|[._-])/i.test(f.name),
+    );
+    if (notices.length) {
+      const out = join(
+        staging,
+        'licenses',
+        'dependencies',
+        manifest.name.replace('/', '+') + '-' + manifest.version,
+      );
+      await mkdir(out, { recursive: true });
+      for (const file of notices) await copyFile(join(dir, file.name), join(out, file.name));
+    }
+  }
+}
+
+try {
+  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  const { metafile } = await build({
+    absWorkingDir: root,
+    entryPoints: { index: 'src/index.ts', styles: 'styles.css' },
+    outdir: staging,
+    bundle: true,
+    format: 'esm',
+    splitting: true,
+    chunkNames: 'chunks/[name]-[hash]',
+    platform: 'browser',
+    target: 'es2020',
+    jsx: 'automatic',
+    external: ['vue'],
+    minify: true,
+    legalComments: 'linked',
+    metafile: true,
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  // Keep framework identity in the host. Every other runtime comes from this tarball.
+  for (const out of Object.values(metafile.outputs)) {
+    for (const dep of out.imports)
+      if (dep.external && dep.path !== 'vue')
+        throw new Error('Unbundled runtime dependency: ' + dep.path);
+  }
+  const [declaration] = generateDtsBundle(
+    [
+      {
+        filePath: join(root, 'src/index.ts'),
+        libraries: {
+          inlinedLibraries: [
+            '@ai-pier/core',
+            '@ai-pier/sdk',
+            '@ai-pier/react',
+            '@types/react',
+            'csstype',
+          ],
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
+      },
+    ],
+    { preferredConfigPath: join(root, 'tsconfig.package.json') },
+  );
+  await writeFile(join(staging, 'index.d.ts'), declaration);
+  await buildHtmlRuntime(staging);
+  await copyFile(join(root, 'copy-html-runtime.mjs'), join(staging, 'build-html-runtime.mjs'));
+  await writeFile(
+    join(staging, 'build-html-runtime.d.mts'),
+    'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
+  );
+  await cp(join(root, '../react/licenses'), join(staging, 'licenses'), { recursive: true });
+  await includeNotices(Object.keys(metafile.inputs));
+  await copyFile(join(root, 'README.md'), join(staging, 'README.md'));
+  await writeFile(
+    join(staging, 'package.json'),
+    JSON.stringify(
+      {
+        name: process.env.PIER_VUE_PACKAGE_NAME || manifest.name,
+        version: process.env.PIER_PACKAGE_VERSION || manifest.version,
+        license: 'MIT',
+        description: manifest.description,
+        type: 'module',
+        main: './index.js',
+        module: './index.js',
+        types: './index.d.ts',
+        exports: {
+          '.': { types: './index.d.ts', import: './index.js' },
+          './styles.css': './styles.css',
+          './build-html-runtime': {
+            types: './build-html-runtime.d.mts',
+            import: './build-html-runtime.mjs',
+          },
+          './assets/pier-html/*': './assets/pier-html/*',
+        },
+        peerDependencies: manifest.peerDependencies,
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+  // The previous completed distribution remains usable until all new outputs exist.
+  await rm(target, { recursive: true, force: true });
+  await rename(staging, target);
+  console.log(target);
+} finally {
+  await rm(staging, { recursive: true, force: true });
+}

@@ -1,0 +1,81 @@
+# 安装与编写运行时扩展
+
+[English](./runtime-extensions.en.md) · **简体中文** · [返回项目首页](../README.zh-CN.md) · [架构与扩展](integration.md)
+
+Pier 在每台设备启动时加载该设备启用的运行时。汇总中心使用配对节点发布的来源、目录和能力请求原设备读写，中心可以只运行主程序。
+
+| 仓库                                                                          | 职责                                                                              |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | 工作区、CLI、SDK、运行时契约、设备路由和会话投递登记                              |
+| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | Codex CLI、Claude Code、Agy CLI、Agy App（含 Sidecar 桥接）与可复用的兼容历史处理 |
+| 自定义 / 私有扩展                                                             | 由开发者或企业按需单独发布的运行时扩展及其认证、权限和进程登记                    |
+
+## 安装
+
+### 方式一：一行 CLI 自动安装并注册（推荐，无需手写 JSON）
+
+```sh
+# 使用内置简称一键安装并写入 runtimes.json（自动隔离安装在状态目录下，无需 sudo）
+pier runtime add codex claude agy agy-app
+
+# 也可传入完整 npm 包名、本地 .tgz 压缩包或自定义 ESM 入口绝对路径
+pier runtime add @ai-pier/runtime-codex --options '{"profile":"/home/me/.codex"}'
+pier runtime add /abs/path/to/my-runtime/index.js
+
+# 查看、升级或移除已注册运行时
+pier runtime list
+pier runtime add codex --upgrade
+pier runtime remove codex
+```
+
+若本机使用自定义镜像源导致官方 `@ai-pier/runtime-*` 包报 404，命令会自动回退到 `https://registry.npmjs.org/`（亦可用 `--registry <url>` 显式指定私有源）。
+
+### 方式二：离线一键安装器 / 手动维护 `runtimes.json`
+
+使用离线一键安装器时，把所需的 `ai-pier-runtime-*.tgz` 放在 `install.sh` 旁边；如需同时自动注册自定义私有 scope 的扩展包（例如 `@my-org/runtime-*`），可设置 `PIER_EXTRA_RUNTIME_SCOPES=@my-org`。只处理其他设备会话的中心可只安装 `@ai-pier/cli`。每个采集节点装自己需要的运行时。
+
+手动配置时，可在状态目录中的 `runtimes.json` 填入已安装扩展入口的绝对路径（自定义路径用 `PIER_RUNTIME_CONFIG`）：
+
+```json
+[
+  {
+    "module": "/path/to/ai-pier-extensions/dist/codex/index.js",
+    "options": { "profile": "/home/me/.codex" }
+  },
+  {
+    "module": "/path/to/ai-pier-extensions/dist/claude/index.js"
+  }
+]
+```
+
+重启后运行 `pier doctor` 或打开网页的「新建」，即可看到安装的来源。打开现有会话时使用原来的路径和配置目录，即可沿用会话链接、投递记录和原生历史。
+
+自建工作台可以用 `PierClient.runtimes()` 读取本机的运行时 ID、显示名和新建能力。`workspaceDevices()` 返回远端设备能新建的协作来源及其显示名。启用 MCP 后，原生运行时会按自己的审批设置处理写入请求。
+
+## 编写扩展
+
+扩展是由设备管理员显式启用的本地 ESM 模块。默认导出实现 `@ai-pier/core/runtime` 的 [RuntimeExtension](../packages/core/src/runtime.ts)。当前协议版本为 `1`。模块应返回一个含适配器和稳定来源实例的绑定。
+
+```ts
+import type { RuntimeExtension } from '@ai-pier/core/runtime';
+import { createAdapter } from './adapter.js';
+
+export default {
+  protocolVersion: 1,
+  id: 'my-runtime',
+  label: 'My Runtime',
+  create({ env, options, sessionMcp }) {
+    const source = resolveProfile(env, options);
+    return { source, adapter: createAdapter(source, sessionMcp(source)) };
+  },
+} satisfies RuntimeExtension;
+```
+
+- `id` 需要和 `adapter.agent` 一致。使用小写字母起头，包含小写字母、数字或连字符，最多 24 字符。
+- `source` 指向持久的原生实例。沿用其他已接入来源的存储身份时，使用 `identityNamespace` 并保持原来源路径。
+- 原生 ID 保留 runtime 真实的标识，可包含 ASCII 字母、数字、下划线和连字符，最多 96 字符，首字符须为字母或数字。
+- `list`、`lookup`、`read`、`send` 是基本契约。能力由适配器可用的操作决定。`create`、中断、图片、历史分页、审批和事件观察是可选方法。
+- 写入必须在原生来源确认目标、权限和会话身份。流式增量和最终回执使用同一原生轮次。实现 `close` 释放监听器和子进程。
+- 如果支持给原生会话注入 MCP，用绑定提供的 `sessionMcp(source)` 取得宿主登记和服务器配置。设备中心无需了解具体运行时的启动格式。
+
+核心安装包可通过 `pnpm pack:distribution` 生成。构建独立扩展时使用生成的 `ai-pier-core-*.tgz`，或参考通用仓库里的构建脚本。已有 Pi 或 OpenCode 的宿主也能按同一契约实现自己的原生路由。 [Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md) · [OpenCode API](https://opencode.ai/docs/api/)

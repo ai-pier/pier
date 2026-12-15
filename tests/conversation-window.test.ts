@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import test from 'node:test';
+import type {
+  Adapter,
+  Detail,
+  DetailReadOptions,
+  Message,
+  NativeSession,
+} from '../packages/core/src/index.ts';
+import { selectConversation } from '../packages/core/src/agent-view.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { DeviceHub, remoteSession } from '../apps/daemon/src/device-hub.ts';
+import { DeviceNode } from '../apps/daemon/src/device-node.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { maxDeviceFrame } from '../apps/daemon/src/device-wire.ts';
+import { FederatedService } from '../apps/daemon/src/federated-service.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+
+const run = promisify(execFile);
+
+async function until(check: () => boolean) {
+  const deadline = Date.now() + 10_000;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error('The fixture device did not connect.');
+    await delay(25);
+  }
+}
+
+test('conversation projection preserves the source history cursor without inventing earlier rows', () => {
+  const detail: Detail = {
+    session: {
+      id: 'claude.source.' + randomUUID(),
+      nativeId: randomUUID(),
+      agent: 'claude',
+      cwd: '/fixture',
+      title: 'Latest source window',
+      updatedAt: '2026-12-01T00:00:00Z',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    messages: [{ id: 'latest', role: 'user', text: 'Latest question' }],
+    history: { before: 'source-issued-earlier-cursor' },
+  };
+  assert.equal(selectConversation(detail, 2).hasEarlier, true);
+  assert.equal(selectConversation({ ...detail, history: {} }, 2).hasEarlier, false);
+  assert.equal(selectConversation({ ...detail, messages: [] }, 2).hasEarlier, true);
+});
+
+test(
+  'HTTP and CLI conversation reads request native windows before crossing the device link',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-conversation-window-'));
+    const nativeId = randomUUID();
+    const native: NativeSession = {
+      nativeId,
+      cwd: root,
+      title: 'Large source transcript',
+      updatedAt: '2026-12-01T00:00:00Z',
+      activity: { state: 'idle' },
+    };
+    const requests: DetailReadOptions[] = [];
+    const largeOutput = 'x'.repeat(maxDeviceFrame + 128);
+    const fullHistory: Message[] = [
+      { id: 'old-question', role: 'user', text: largeOutput, turnId: 'old' },
+      { id: 'old-answer', role: 'assistant', text: 'Old answer', turnId: 'old' },
+    ];
+    let answer = 'Latest answer';
+    const toolRef = { turnId: 'latest', itemId: 'download', revision: 'a'.repeat(64) };
+    const source: Adapter = {
+      agent: 'claude',
+      list: async () => [native],
+      lookup: async (id) => {
+        assert.equal(id, nativeId);
+        return native;
+      },
+      read: async (id, options) => {
+        assert.equal(id, nativeId);
+        assert.ok(options?.recentTurns, 'A bounded public read must not load full native history.');
+        assert.equal(options.toolBodies, 'on-demand', 'Tool summaries do not need raw output.');
+        requests.push({ ...options });
+        const latest: Message[] = [
+          { id: 'previous-question', role: 'user', text: 'Previous question', turnId: 'previous' },
+          { id: 'previous-answer', role: 'assistant', text: 'Previous answer', turnId: 'previous' },
+          { id: 'latest-question', role: 'user', text: 'Latest question', turnId: 'latest' },
+          {
+            id: 'download',
+            role: 'tool',
+            text: 'Download archive',
+            turnId: 'latest',
+            presentation: {
+              kind: 'tool',
+              name: 'Download archive',
+              status: 'completed',
+              bodyRef: toolRef,
+            },
+          },
+          {
+            id: 'latest-answer',
+            role: 'assistant',
+            text: answer,
+            turnId: 'latest',
+            phase: 'final_answer',
+          },
+        ];
+        return {
+          session: native,
+          access: { mode: 'reply' },
+          messages: options.recentTurns === 1 ? latest.slice(2) : latest,
+          history: { before: 'source-issued-earlier-cursor' },
+        };
+      },
+      send: async () => {
+        throw new Error('This read-only fixture must never send.');
+      },
+    };
+    assert.ok(Buffer.byteLength(JSON.stringify(fullHistory)) > maxDeviceFrame);
+
+    async function setup(directory: string, name: string, adapters: Adapter[]) {
+      const journal = new SendJournal(directory);
+      const store = new DevicesStore(directory, name);
+      const hub = new DeviceHub(store);
+      const service = new FederatedService(
+        adapters.map((adapter) => ({ adapter, source: join(root, 'native-profile') })),
+        () => true,
+        hub,
+        journal,
+      );
+      const node = new DeviceNode(store, service, journal);
+      const server = buildServer({ service, journal, hub, node });
+      const url = await server.listen({ host: '127.0.0.1', port: 0 });
+      await node.start();
+      return {
+        journal,
+        store,
+        hub,
+        service,
+        node,
+        server,
+        url,
+        directory,
+        client: new PierClient({ baseUrl: url, token: journal.token }),
+      };
+    }
+    const center = await setup(join(root, 'center'), 'Center', []);
+    let remote = await setup(join(root, 'node'), 'Node', [source]);
+    t.after(async () => {
+      await remote.server.close();
+      await center.server.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const invitation = await center.client.deviceInvitation(center.url);
+    await remote.client.registerDevice(invitation.link);
+    await until(() => center.hub.online(remote.store.id));
+    const sourceId = remote.service.sourceAgents[0].prefix + '.' + nativeId;
+    const id = remoteSession(remote.store.id, sourceId);
+    const pairedId = remote.store.id;
+    const pairing = remote.store.joined();
+
+    // Direct reads use the public identity, without a preceding CLI list or show.
+    const first = await center.client.readConversation(id, { turns: 2 });
+    assert.ok(first.changed);
+    assert.equal(first.conversation.session.id, id);
+    assert.equal(first.conversation.session.nativeId, nativeId);
+    assert.equal(first.conversation.access.mode, 'reply');
+    assert.equal(first.conversation.hasEarlier, true);
+    assert.equal(first.conversation.exchanges.length, 2);
+    assert.match(JSON.stringify(first.conversation), /Download archive/);
+    assert.ok(Buffer.byteLength(JSON.stringify(first)) < 32 * 1024);
+    assert.ok(center.hub.online(pairedId));
+    assert.deepEqual(requests.at(-1), { recentTurns: 2, toolBodies: 'on-demand' });
+    assert.deepEqual(
+      await center.client.readConversation(id, { turns: 2, ifRevision: first.revision }),
+      { changed: false, revision: first.revision },
+    );
+    assert.ok(center.hub.online(pairedId));
+    answer = 'Updated source answer';
+    const changed = await center.client.readConversation(id, {
+      turns: 2,
+      ifRevision: first.revision,
+    });
+    assert.ok(changed.changed);
+    assert.notEqual(changed.revision, first.revision);
+    assert.match(JSON.stringify(changed.conversation), /Updated source answer/);
+    assert.equal(changed.conversation.hasEarlier, true);
+    const one = await center.client.readConversation(id, { turns: 1 });
+    assert.ok(one.changed);
+    assert.equal(one.conversation.exchanges.length, 1);
+    assert.equal(one.conversation.hasEarlier, true);
+    const defaultWindow = await center.client.readConversation(id);
+    assert.ok(defaultWindow.changed);
+    assert.equal(defaultWindow.conversation.exchanges.length, 2);
+    assert.deepEqual(requests.at(-1), { recentTurns: 2, toolBodies: 'on-demand' });
+    const readsBeforeInvalid = requests.length;
+    await assert.rejects(center.client.readConversation(id, { turns: 0 }), {
+      code: 'invalid_request',
+    });
+    assert.equal(requests.length, readsBeforeInvalid);
+
+    const { stdout } = await run(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url)),
+        'read',
+        id,
+        '--turns',
+        '2',
+      ],
+      {
+        env: {
+          ...process.env,
+          PIER_STATE_DIR: center.directory,
+          PIER_PORT: new URL(center.url).port,
+        },
+        timeout: 15_000,
+      },
+    );
+    const cli = JSON.parse(stdout);
+    assert.equal(cli.conversation.session.id, id);
+    assert.equal(cli.conversation.hasEarlier, true);
+    assert.match(JSON.stringify(cli.conversation), /Updated source answer/);
+    assert.ok(center.hub.online(pairedId));
+
+    await remote.server.close();
+    await until(() => !center.hub.online(pairedId));
+    remote = await setup(join(root, 'node'), 'Node', [source]);
+    assert.equal(remote.store.id, pairedId);
+    assert.deepEqual(remote.store.joined(), pairing);
+    await until(() => center.hub.online(pairedId));
+    const fresh = await center.client.readConversation(id, { turns: 2 });
+    assert.ok(fresh.changed);
+    assert.equal(fresh.conversation.session.id, id);
+    assert.equal(fresh.conversation.hasEarlier, true);
+    assert.ok(
+      requests.every(
+        (options) =>
+          options.recentTurns && options.recentTurns <= 2 && options.toolBodies === 'on-demand',
+      ),
+    );
+    assert.ok(center.hub.online(pairedId));
+  },
+);

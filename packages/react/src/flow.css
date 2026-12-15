@@ -1,0 +1,886 @@
+@import './prose.css';
+@import './turn-images.css';
+@import './embed.css';
+
+:where(:root) {
+  --pier-preset-canvas: #f7f7f9;
+  --pier-preset-user-fill: #dceaff;
+  --pier-preset-user-radius: 12px;
+  --pier-preset-user-padding: 10px 16px;
+}
+
+:where([data-pier-ui]) {
+  min-width: 0;
+  color: var(--pier-text, #17171b);
+  font-family: var(
+    --pier-font,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif
+  );
+  font-size: 15px;
+  line-height: 1.5;
+  text-align: start;
+}
+:where([data-pier-ui], [data-pier-ui] *) {
+  box-sizing: border-box;
+}
+:where([data-pier-ui]) :is(button, input, select, textarea) {
+  font-family: inherit;
+}
+:where([data-pier-ui]) :is(button, summary, [role='button'], a):focus-visible {
+  outline: 2px solid var(--pier-focus, #376fcb);
+  outline-offset: 2px;
+}
+:where([data-pier-ui]) :is(pre, code) {
+  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
+}
+:where([data-pier-ui]) .entry-assistant {
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-step {
+  margin: 8px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-disclosure,
+:where([data-pier-ui]) .flow-notice,
+:where([data-pier-ui]) .flow-redacted,
+:where([data-pier-ui]) .flow-attachment {
+  color: var(--pier-text, #17171b);
+  font-size: 13px;
+  border-left: 2px solid var(--pier-border, #dcdde2);
+  padding: 4px 0 4px 12px;
+}
+:where([data-pier-ui]) .flow-disclosure > summary,
+:where([data-pier-ui]) .flow-chart summary,
+:where([data-pier-ui]) .flow-diagram summary,
+:where([data-pier-ui]) .flow-card details > summary {
+  cursor: pointer;
+  padding: 4px 0;
+  line-height: 1.55;
+}
+:where([data-pier-ui]) .flow-disclosure > summary strong {
+  font-weight: 600;
+}
+:where([data-pier-ui])
+  .flow-disclosure:where(:not(.flow-tool, .flow-command-run))
+  > summary
+  > :not(:first-child),
+:where([data-pier-ui]) .flow-attachment > :not(:first-child) {
+  margin-left: 8px;
+}
+:where([data-pier-ui]) .flow-inside {
+  padding: 8px 0 4px 12px;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-inside p {
+  margin: 0.3em 0;
+}
+:where([data-pier-ui]) .flow-value > small,
+:where([data-pier-ui]) .flow-facts,
+:where([data-pier-ui]) .flow-redacted,
+:where([data-pier-ui]) .flow-attachment small,
+:where([data-pier-ui]) .flow-file small,
+:where([data-pier-ui]) .flow-plan small,
+:where([data-pier-ui]) .flow-code > div,
+:where([data-pier-ui]) .flow-card small {
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-value {
+  margin: 4px 0 8px;
+}
+:where([data-pier-ui]) .flow-inside pre,
+:where([data-pier-ui]) .flow-card pre,
+:where([data-pier-ui]) .flow-diagram pre {
+  font-size: 12px;
+  line-height: 1.65;
+  background: var(--pier-code-fill, #f0f1f4);
+  padding: 10px 12px;
+  margin: 4px 0;
+  overflow: auto;
+  max-height: 24rem;
+  border-radius: 6px;
+}
+:where([data-pier-ui]) .flow-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pier-muted, #696a73);
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-status-running {
+  color: #255c78;
+}
+:where([data-pier-ui]) .flow-status-completed {
+  color: #426847;
+}
+:where([data-pier-ui]) .flow-status-failed,
+:where([data-pier-ui]) .flow-status-interrupted {
+  color: var(--pier-error, #984133);
+}
+:where([data-pier-ui]) .flow-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  font-size: 11px;
+}
+:where([data-pier-ui]) .flow-filename {
+  font-family: monospace;
+}
+:where([data-pier-ui]) .flow-changes .flow-file {
+  margin: 6px 0;
+  border-left-color: var(--pier-border, #dcdde2);
+}
+:where([data-pier-ui]) .flow-diff span {
+  display: block;
+  min-height: 1em;
+  white-space: pre;
+  line-height: 1.5;
+}
+:where([data-pier-ui]) .flow-diff .added {
+  background: #e0eee1;
+  color: #265639;
+}
+:where([data-pier-ui]) .flow-diff .removed {
+  background: #f5e3df;
+  color: #844737;
+}
+:where([data-pier-ui]) .flow-diff .hunk {
+  color: #416781;
+}
+:where([data-pier-ui]) .flow-lines {
+  white-space: pre-wrap;
+}
+:where([data-pier-ui]) .flow-plan,
+:where([data-pier-ui]) .flow-card {
+  margin: 10px 0;
+  background: var(--pier-subtle-fill, #f7f7f9);
+  border: 1px solid var(--pier-border, #dcdde2);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+:where([data-pier-ui]) .flow-plan > div:first-child,
+:where([data-pier-ui]) .flow-plan li,
+:where([data-pier-ui]) .flow-card-row,
+:where([data-pier-ui]) .flow-stat {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+:where([data-pier-ui]) .flow-plan .markdown {
+  font-size: 13px;
+  margin-top: 8px;
+}
+:where([data-pier-ui]) .flow-plan ol {
+  margin: 8px 0 0;
+  padding: 0;
+}
+:where([data-pier-ui]) .flow-plan li {
+  padding: 4px 0;
+  border-top: 1px solid var(--pier-border, #dcdde2);
+}
+:where([data-pier-ui]) .flow-plan small {
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-questions ul {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+:where([data-pier-ui]) .flow-questions li span {
+  display: block;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-attachment a {
+  color: var(--pier-link, #345f9c);
+}
+:where([data-pier-ui]) .flow-code {
+  border: 1px solid var(--pier-border, #dcdde2);
+  background: var(--pier-subtle-fill, #f7f7f9);
+  border-radius: 7px;
+  margin: 0.7em 0;
+  overflow: hidden;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-code > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  font-size: 11px;
+}
+:where([data-pier-ui]) .flow-code > div > span {
+  margin-right: auto;
+}
+:where([data-pier-ui]) .flow-code button {
+  color: inherit;
+  background: none;
+  font: inherit;
+  border: none;
+  padding: 3px;
+  cursor: pointer;
+}
+:where([data-pier-ui]) .markdown .flow-code > pre {
+  margin: 0;
+  border-radius: 0;
+}
+:where([data-pier-ui]) .flow-card section + section {
+  margin-top: 10px;
+  border-top: 1px solid var(--pier-border, #dcdde2);
+  padding-top: 8px;
+}
+:where([data-pier-ui]) .flow-card-row {
+  padding: 6px 0;
+}
+:where([data-pier-ui]) .flow-card-row > span > span,
+:where([data-pier-ui]) .flow-metric > *,
+:where([data-pier-ui]) .flow-stat span,
+:where([data-pier-ui]) .flow-recorded-control > span {
+  display: block;
+}
+:where([data-pier-ui]) .flow-card-row small {
+  margin-left: 7px;
+}
+:where([data-pier-ui]) .flow-card-row > span > span,
+:where([data-pier-ui]) .flow-metric span,
+:where([data-pier-ui]) .flow-card figcaption {
+  font-size: 12px;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-metric {
+  padding: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+:where([data-pier-ui]) .flow-metric strong {
+  font-size: 1.55em;
+  line-height: 1.4;
+}
+:where([data-pier-ui]) .flow-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: 10px;
+}
+:where([data-pier-ui]) .flow-recorded-control {
+  border-left: 2px solid var(--pier-border, #dcdde2);
+  padding-left: 9px;
+}
+:where([data-pier-ui]) .flow-chart,
+:where([data-pier-ui]) .flow-diagram {
+  margin: 0.75em 0;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-chart summary,
+:where([data-pier-ui]) .flow-diagram summary {
+  font-size: 12px;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-canvas {
+  width: 100%;
+  height: clamp(10rem, 24vw, 16rem);
+  position: relative;
+}
+:where([data-pier-ui]) .flow-diagram > img {
+  max-width: 100%;
+  max-height: 45rem;
+  display: block;
+  margin: 0 auto;
+}
+:where([data-pier-ui]) .markdown math[display='block'] {
+  display: block;
+  overflow-x: auto;
+  padding-block: 4px;
+}
+@media (max-width: 600px) {
+  :where([data-pier-ui]) .flow-inside {
+    padding-left: 3px;
+  }
+  :where([data-pier-ui]) .flow-plan,
+  :where([data-pier-ui]) .flow-card {
+    padding: 10px;
+  }
+}
+
+:where([data-pier-ui]) .flow-exchange {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  margin: 0 0 44px;
+  width: 100%;
+}
+:where([data-pier-ui]) .flow-exchange .entry-assistant {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.6;
+}
+:where([data-pier-ui]) .flow-exchange .entry-assistant + .entry-assistant {
+  margin-top: -0.4em;
+}
+:where([data-pier-ui]) .flow-user {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: min(100%, 488px);
+  margin: 0 0 0 auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  box-sizing: border-box;
+  padding-left: min(12%, 2.75rem);
+}
+:where([data-pier-ui]) .flow-user-bubble {
+  max-width: 100%;
+  background: var(--pier-user-fill, var(--pier-preset-user-fill));
+  color: var(--pier-text, #17171b);
+  border-radius: var(--pier-preset-user-radius);
+  padding: var(--pier-preset-user-padding);
+}
+:where([data-pier-ui]) .flow-user-words {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 15px;
+  line-height: 1.6;
+}
+:where([data-pier-ui]) .flow-user-words[data-folded] {
+  max-height: 10lh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 12px), transparent);
+}
+:where([data-pier-ui]) .flow-mention-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid rgba(37, 99, 235, 0.26);
+  background: rgba(37, 99, 235, 0.09);
+  color: var(--link-color, #2563eb);
+  font-size: 0.92em;
+  font-weight: 550;
+  line-height: 1.45;
+  vertical-align: baseline;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-mention-inline.is-interactive {
+  cursor: pointer;
+}
+:where([data-pier-ui]) .flow-mention-inline.is-interactive:hover {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: rgba(37, 99, 235, 0.42);
+}
+:where([data-pier-ui]) .flow-mention-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+:where([data-pier-ui]) .flow-mention-bar:first-child {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--link-color, #2563eb);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.4;
+}
+:where([data-pier-ui]) .flow-mention-chip.is-interactive {
+  cursor: pointer;
+}
+:where([data-pier-ui]) .flow-mention-chip.is-interactive:hover {
+  background: rgba(37, 99, 235, 0.15);
+  border-color: rgba(37, 99, 235, 0.4);
+}
+:where([data-pier-ui]) .flow-mention-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-mention-chip small {
+  font-size: 10.5px;
+  font-weight: 450;
+  opacity: 0.78;
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-user-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-user-meta:empty {
+  display: none;
+}
+:where([data-pier-ui]) .flow-user-meta button {
+  font: inherit;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+:where([data-pier-ui]) .flow-work {
+  margin: 0;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-work-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  padding: 2px 0;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--pier-work-ink, #525252);
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+:where([data-pier-ui]) .flow-work-toggle:has(.flow-work-spinner) {
+  width: 100%;
+}
+:where([data-pier-ui]) .flow-work-toggle:has(.flow-work-spinner) .flow-work-chevron {
+  margin-inline-start: auto;
+}
+:where([data-pier-ui]) .flow-work-toggle:disabled {
+  opacity: 1;
+  cursor: default;
+}
+:where([data-pier-ui]) .flow-work-toggle:not(:disabled):hover {
+  color: var(--pier-text, #17171b);
+}
+:where([data-pier-ui]) .flow-work-chevron {
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+  margin: 0 5px 0 3px;
+}
+:where([data-pier-ui]) .flow-work-toggle[aria-expanded='true'] .flow-work-chevron {
+  transform: rotate(135deg);
+}
+:where([data-pier-ui]) .flow-work-error {
+  color: var(--pier-error, #984133);
+}
+:where([data-pier-ui]) .flow-work-clock {
+  font-variant-numeric: tabular-nums;
+}
+:where([data-pier-ui]) .flow-work-history,
+:where([data-pier-ui]) .flow-command-run > .flow-inside {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 8px;
+  margin-block-start: 4px;
+  padding: 2px 0 2px 12px;
+}
+:where([data-pier-ui]) .flow-work-history {
+  margin-inline-start: 6px;
+  border-inline-start: 2px solid var(--pier-work-rail, #ddd6cb);
+}
+:where([data-pier-ui]) .flow-work-history .flow-step {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+}
+:where([data-pier-ui]) .flow-work-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.5px solid #cbccd1;
+  border-top-color: var(--pier-muted, #696a73);
+  animation: ai-pier-work-spin 0.85s linear infinite;
+}
+@keyframes ai-pier-work-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :where([data-pier-ui]) .flow-work-spinner {
+    animation: none;
+  }
+}
+@media (pointer: coarse) {
+  :where([data-pier-ui]) .flow-work-toggle {
+    min-height: 40px;
+    margin-block: -8px;
+  }
+}
+@media (max-width: 639px) {
+  :where([data-pier-ui]) .flow-user-words,
+  :where([data-pier-ui]) .flow-exchange .entry-assistant {
+    font-size: 16px;
+  }
+}
+:where([data-pier-ui]) .hljs-comment,
+:where([data-pier-ui]) .hljs-quote {
+  color: #5b6d62;
+}
+:where([data-pier-ui]) .hljs-keyword,
+:where([data-pier-ui]) .hljs-selector-tag,
+:where([data-pier-ui]) .hljs-literal {
+  color: #7a467b;
+}
+:where([data-pier-ui]) .hljs-title,
+:where([data-pier-ui]) .hljs-function,
+:where([data-pier-ui]) .hljs-section,
+:where([data-pier-ui]) .hljs-name {
+  color: #285a77;
+}
+:where([data-pier-ui]) .hljs-number,
+:where([data-pier-ui]) .hljs-built_in,
+:where([data-pier-ui]) .hljs-attr {
+  color: #854d2c;
+}
+:where([data-pier-ui]) .hljs-string,
+:where([data-pier-ui]) .hljs-regexp,
+:where([data-pier-ui]) .hljs-addition {
+  color: #286343;
+}
+:where([data-pier-ui]) .hljs-deletion {
+  color: #913f36;
+}
+
+/* Persona ActionRow / ThinkingRow. The same slots align a mixed trace on either side. */
+:where([data-pier-ui]) :is(.flow-tool, .flow-command-run) {
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+:where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary,
+:where([data-pier-ui]) .flow-reason {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  gap: 6px;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 8px;
+  color: var(--pier-work-ink, #525252);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: start;
+  user-select: none;
+  list-style: none;
+  transition: background-color 150ms;
+}
+:where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary::-webkit-details-marker {
+  display: none;
+}
+:where([data-pier-ui]) .flow-command-run > summary {
+  padding: 2px 0;
+}
+:where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary:hover,
+:where([data-pier-ui]) .flow-reason[role='button']:hover {
+  background-color: var(--pier-tool-hover, #ececec);
+}
+:where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary:focus-visible,
+:where([data-pier-ui]) .flow-reason:focus-visible {
+  outline: 2px solid var(--pier-focus, #0285ff);
+  outline-offset: 1px;
+}
+:where([data-pier-ui]) :is(.flow-step-status, .flow-step-chevron) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  width: 16px;
+  flex: none;
+  color: var(--pier-work-ink, #525252);
+}
+:where([data-pier-ui]) .flow-step-status:is([data-status='failed'], [data-status='interrupted']) {
+  color: var(--pier-error, #b31d28);
+}
+:where([data-pier-ui]) .flow-step-chevron {
+  width: 18px;
+  margin-inline-start: auto;
+  border-radius: 8px;
+}
+:where([data-pier-ui]) .flow-step-chevron svg {
+  transition: transform 150ms;
+}
+:where([data-pier-ui]) :is(.flow-tool, .flow-command-run)[open] > summary .flow-step-chevron svg,
+:where([data-pier-ui]) .flow-reason[aria-expanded='true'] .flow-step-chevron svg {
+  transform: rotate(90deg);
+}
+:where([data-pier-ui]) summary:hover .flow-step-chevron:has(svg),
+:where([data-pier-ui]) .flow-reason[role='button']:hover .flow-step-chevron {
+  background-color: var(--pier-tool-control-hover, #e2e2e7);
+}
+:where([data-pier-ui])
+  :is(.flow-action-subject, .flow-action-heading, .flow-file-chip > span, .flow-thought) {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:where([data-pier-ui]) .flow-action-heading {
+  transform: translateY(1px);
+}
+:where([data-pier-ui]) .flow-action-verb {
+  flex: none;
+}
+:where([data-pier-ui]) .flow-action-subject {
+  font-weight: 500;
+}
+:where([data-pier-ui]) .flow-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  border-radius: 4px;
+  border: 1px solid var(--pier-border, #e4e4e9);
+  background: var(--pier-subtle-fill, #f7f7f9);
+  padding: 0.5px 5px;
+  font: 12px/1.385 var(--pier-mono, ui-monospace, monospace);
+}
+:where([data-pier-ui]) .flow-file-chip svg,
+:where([data-pier-ui]) .flow-command-run > summary > svg {
+  flex: none;
+}
+:where([data-pier-ui]) .flow-action-duration {
+  flex: none;
+  margin-inline-start: auto;
+  font: 12px/1.5 var(--pier-mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 1024px) {
+  :where([data-pier-ui]) .flow-action-duration + .flow-step-chevron {
+    margin-inline-start: 0;
+  }
+}
+@media (max-width: 1023px) {
+  :where([data-pier-ui]) .flow-action-duration {
+    display: none;
+  }
+}
+:where([data-pier-ui]) .flow-tool > .flow-inside {
+  margin: 4px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--pier-border, #e4e4e9);
+  border-radius: 6px;
+  background: var(--pier-detail-fill, #e8e8ed);
+}
+:where([data-pier-ui]) .flow-tool > .flow-inside .flow-value pre {
+  background: transparent;
+  margin: 2px 0;
+  padding: 2px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-reason[role='button'] {
+  cursor: pointer;
+}
+:where([data-pier-ui]) .flow-thought {
+  flex: 1;
+  color: var(--pier-thinking-ink, #a3a3a3);
+  font-style: italic;
+}
+:where([data-pier-ui]) .flow-thought strong {
+  font-weight: 500;
+}
+:where([data-pier-ui]) .flow-thought code {
+  font-style: normal;
+}
+:where([data-pier-ui]) .flow-reason[aria-expanded='true'] {
+  align-items: flex-start;
+}
+:where([data-pier-ui]) .flow-reason[aria-expanded='true'] .flow-thought {
+  white-space: pre-wrap;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  cursor: text;
+  user-select: text;
+}
+@media (pointer: coarse) {
+  :where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary,
+  :where([data-pier-ui]) .flow-reason {
+    min-height: 40px;
+  }
+  :where([data-pier-ui]) .flow-command-run > summary {
+    margin-block: -7.5px;
+  }
+}
+@media (max-width: 639px) {
+  :where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary,
+  :where([data-pier-ui]) .flow-reason {
+    font-size: 15px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :where([data-pier-ui]) :is(.flow-tool, .flow-command-run) > summary,
+  :where([data-pier-ui]) .flow-reason,
+  :where([data-pier-ui]) .flow-step-chevron svg {
+    transition: none;
+  }
+}
+
+:where([data-pier-ui]) .flow-diagram-stage {
+  position: absolute;
+  inset-inline-start: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+:where([data-pier-ui]) .flow-diagram {
+  position: relative;
+}
+
+:where([data-pier-ui]) .flow-html,
+:where([data-pier-ui]) .flow-card-field,
+:where([data-pier-ui]) .flow-confirm {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.65rem 0;
+}
+:where([data-pier-ui]) .flow-html header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+:where([data-pier-ui]) .flow-html iframe {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #cbd7cd;
+  border-radius: 6px;
+  background: white;
+}
+:where([data-pier-ui]) .flow-card-field input:not([type='checkbox']),
+:where([data-pier-ui]) .flow-card-field select,
+:where([data-pier-ui]) .flow-card-field textarea {
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  max-width: 100%;
+}
+:where([data-pier-ui]) .flow-card-field.flow-toggle {
+  display: flex;
+  align-items: center;
+}
+:where([data-pier-ui]) .flow-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e6ece8;
+}
+:where([data-pier-ui]) .flow-tag[data-tone='positive'] {
+  color: #24553a;
+  background: #dff2e4;
+}
+:where([data-pier-ui]) .flow-tag[data-tone='caution'],
+:where([data-pier-ui]) .flow-tag[data-tone='warning'] {
+  color: #6a4a12;
+  background: #fff0c8;
+}
+:where([data-pier-ui]) .flow-tag[data-tone='negative'],
+:where([data-pier-ui]) .flow-tag[data-tone='danger'] {
+  color: #832e36;
+  background: #ffe3e5;
+}
+:where([data-pier-ui]) .flow-tag[data-tone='accent'],
+:where([data-pier-ui]) .flow-tag[data-tone='info'] {
+  color: #285777;
+  background: #deeffa;
+}
+
+:where([data-pier-ui]) .flow-visualization {
+  max-inline-size: min(100%, 736px);
+}
+:where([data-pier-ui]) .flow-visualization[data-mode='wide'] {
+  max-inline-size: min(100%, 1024px);
+}
+
+:where([data-pier-transcript]) {
+  display: block;
+  width: 100%;
+}
+:where([data-pier-ui]) .flow-exchange:last-child {
+  margin-block-end: 0;
+}
+:where([data-pier-ui]) .flow-user-meta:has(time:not([data-pinned])):not(:has(button)) {
+  display: contents;
+}
+:where([data-pier-ui]) .flow-user-meta time:not([data-pinned]) {
+  position: absolute;
+  inset-inline-start: auto;
+  inset-inline-end: 100%;
+  bottom: 8px;
+  white-space: nowrap;
+  opacity: 0;
+}
+:where([data-pier-ui]) .flow-user:is(:hover, :focus-within) .flow-user-meta time {
+  opacity: 1;
+}
+
+:where([data-pier-ui]) .flow-card [data-tone='positive'] {
+  --pier-card-accent: #0e6e34;
+}
+:where([data-pier-ui]) .flow-card [data-tone='caution'] {
+  --pier-card-accent: #9c4700;
+}
+:where([data-pier-ui]) .flow-card [data-tone='danger'] {
+  --pier-card-accent: #b42b33;
+}
+:where([data-pier-ui]) .flow-card .flow-metric strong,
+:where([data-pier-ui]) .flow-card [data-tone] > button {
+  color: var(--pier-card-accent, inherit);
+}
+:where([data-pier-ui]) .flow-card progress {
+  accent-color: var(--pier-card-accent, auto);
+}
+
+@media (max-width: 639px) {
+  :where([data-pier-ui]) .flow-work-toggle {
+    font-size: 15px;
+  }
+}
+
+:where([data-pier-ui])[data-running-bar] {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--pier-text, #45454e);
+  padding: 0 5px 10px;
+  min-height: 34px;
+}
+:where([data-pier-ui])[data-running-bar] > svg {
+  color: var(--pier-link, #0066c9);
+}
+:where([data-pier-ui]) .flow-running-controls {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-running-clock {
+  font-variant-numeric: tabular-nums;
+}
+
+:where([data-pier-ui]) .flow-submission-status {
+  color: #737b89;
+  font-size: 12px;
+  margin-top: 4px;
+  text-align: right;
+}

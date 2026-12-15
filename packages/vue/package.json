@@ -1,0 +1,33 @@
+{
+  "name": "@ai-pier/vue",
+  "version": "0.1.0",
+  "description": "Embeddable Vue 3 conversation flow, scoped slots, custom card registry, and HTML preview components for AI Pier",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./styles.css",
+    "./build-html-runtime": "./build-html-runtime.mjs"
+  },
+  "peerDependencies": {
+    "vue": "^3.3.8"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/react": "workspace:*",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "veaury": "2.6.3"
+  },
+  "devDependencies": {
+    "dts-bundle-generator": "9.5.1",
+    "esbuild": "0.27.2",
+    "vue": "3.5.46",
+    "vue-floor": "npm:vue@3.3.8"
+  },
+  "scripts": {
+    "build:package": "node build-package.mjs",
+    "pack:portable": "pnpm run build:package && pnpm --dir dist/package pack --pack-destination .."
+  }
+}

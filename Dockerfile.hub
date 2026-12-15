@@ -1,0 +1,38 @@
+# Minimal Managed Hub image for running AI Pier as a stateful multi-user gateway
+# paired with any stateless BFF (Serverless, Go, Python, Java, Node.js).
+#
+# Build:
+#   docker build -f Dockerfile.hub -t ai-pier-hub:0.7.0 .
+#
+# Run:
+#   docker run -d --name pier-hub -p 4477:4477 \
+#     -v pier-state:/data/state \
+#     -e PIER_HOST=0.0.0.0 \
+#     -e PIER_STATE_DIR=/data/state \
+#     -e PIER_ALLOWED_ORIGINS=https://app.example.com \
+#     -e PIER_SERVICE_TOKENS=your-bff-service-token \
+#     -e PIER_AUTH_RESOLVE_URL=https://bff.example.com/internal/pier/auth \
+#     -e PIER_ENROLL_AUTH_URL=https://bff.example.com/internal/pier/enroll \
+#     -e PIER_SESSION_ACL_URL=https://bff.example.com/internal/pier/acl \
+#     -e PIER_EVENT_WEBHOOK_URL=https://bff.example.com/internal/pier/events \
+#     -e PIER_WEBHOOK_SECRET=your-hmac-secret \
+#     ai-pier-hub:0.7.0
+
+FROM node:24-slim
+
+ARG PIER_VERSION=0.7.0
+
+WORKDIR /app
+RUN npm install --no-audit --no-fund "@ai-pier/cli@${PIER_VERSION}" \
+  && mkdir -p /data/state \
+  && chmod 700 /data/state
+
+ENV PIER_HOST=0.0.0.0
+ENV PIER_PORT=4477
+ENV PIER_STATE_DIR=/data/state
+ENV PIER_LOG_LEVEL=info
+
+VOLUME ["/data/state"]
+EXPOSE 4477
+
+CMD ["npx", "--no-install", "pier", "serve"]

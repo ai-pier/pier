@@ -1,0 +1,31 @@
+{
+  "name": "@ai-pier/react",
+  "version": "0.1.0",
+  "description": "Embeddable React 19 conversation flow, tool steps, cards, and QuickJS HTML preview components for AI Pier",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./src/flow.css",
+    "./build-html-runtime": "./build-html-runtime.mjs"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "chart.js": "4.5.1",
+    "esbuild": "0.27.2",
+    "highlight.js": "11.11.1",
+    "mermaid": "12.3.0",
+    "quickjs-emscripten-core": "0.32.0",
+    "react-markdown": "10.1.0",
+    "rehype-katex": "7.0.1",
+    "remark-gfm": "4.0.1",
+    "remark-math": "6.0.0"
+  }
+}

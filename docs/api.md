@@ -1,0 +1,215 @@
+# CLI、MCP 与 HTTP 参考
+
+[English](./api.en.md) · **简体中文** · [返回项目首页](../README.zh-CN.md) · [SDK 快速开始](../packages/sdk/README.zh-CN.md) · [架构与扩展](integration.md)
+
+## CLI 查询与续聊
+
+先在运行 Pier 的机器上列出最近的 Codex 会话。
+
+```sh
+pnpm pier find --agent codex
+```
+
+将选中的 `sessions[].id` 复制到下面的 `SESSION_ID`。读取最近两段，并向选中的测试会话发送一条追问。
+
+```sh
+SESSION_ID='复制找到的完整会话 ID'
+pnpm pier read "$SESSION_ID" --turns 2
+OPERATION_ID=$(node -e 'console.log(crypto.randomUUID())')
+printf '%s' '请用一句话概括当前结果。' | pnpm pier send "$SESSION_ID" --request-id "$OPERATION_ID"
+pnpm pier trace "$OPERATION_ID"
+
+# 在发送、新建或 Fork 时附加原生 @session 会话提及（可重复传入，支持 :auto | :reference | :summary）
+pnpm pier send "$SESSION_ID" --text "对照 @问题排查 核对结论" --mention "$OTHER_SESSION_ID"
+pnpm pier send "$SESSION_ID" --text "带上对方结论一起分析" --mention "$OTHER_SESSION_ID:summary"
+
+# 事件驱动等待目标会话到达终态（idle / failed / interrupted / waiting-approval），告别轮询
+pnpm pier wait "$SESSION_ID" --timeout 300
+```
+
+### 一键入网、运行时安装与单会话能力凭证（`0.7+`）
+
+```sh
+# 一键安装并注册本机运行时扩展（codex / claude / agy / agy-app、npm 包或本地 ESM 路径）
+# 注意：agy-app 需要本机或桌面端开启对应 Sidecar 才能读写活跃会话；若守护进程已在运行，执行 `pier connect --restart` 重载生效
+pier runtime add codex claude agy-app
+pier runtime list
+pier runtime remove codex
+
+# 零服务器个人多机推荐：通过 Tailscale Serve 自动暴露私有 HTTPS（免云服务器/反代/自签证书）
+pier expose tailscale [--https-port 8443] [--force] [--no-start] [--no-pair-code]
+pier expose status
+pier expose off [--https-port 8443]
+pier open --print                  # 输出 127.0.0.1 一次性链接（SSH 远程打开前请先转发 4477 端口）
+pier open --tailscale --print
+
+# 中心端生成短配对码（省略 --origin 时自动探测本机 Tailscale HTTPS 入口），节点端一条命令后台接入
+pier pair-code [--origin https://pier.example]
+pier invite-device [--origin https://pier.example]
+pier connect [--restart]           # 启动或无损重启本机后台守护进程（保留既有配对状态）
+pier connect --hub https://pier.example --pair ABCD-EFGH
+pier status
+pier disconnect --stop
+
+# 签发免密单会话能力凭证（用于外部平台嵌入式组件或受限子 Agent）
+pnpm pier grant create "$SESSION_ID" --mode read-only --ttl 3600
+pnpm pier grant list "$SESSION_ID"
+pnpm pier grant revoke "$SESSION_ID" "$GRANT_ID"
+```
+
+已安装 CLI 的环境可直接使用 `pier`。从已配对节点查其他设备时，用 `workspace-devices`、`find --workspace` 和 `read --workspace`。从节点向另一台设备发送时，使用 [MCP 或 SDK 的工作区操作](../packages/sdk/README.zh-CN.md#续聊流式更新和缓存)。[跨设备命令示例](multi-device.md#按设备搜索)
+
+### 单会话密码分享命令
+
+```sh
+# 创建单会话加密分享（省略 --password 时自动生成 12 位随机密码）
+pnpm pier share create "$SESSION_ID" --mode read-only --ttl 24 --origin https://pier.example
+pnpm pier share list "$SESSION_ID"
+pnpm pier share password "$SESSION_ID" "$SHARE_ID" --password "new-secret-pass"
+pnpm pier share revoke "$SESSION_ID" "$SHARE_ID"
+```
+
+### 模型通道（原生 / 代理网关）与 Fork 切换命令
+
+```sh
+# 创建本机或跨设备新会话（支持指定代理通道、模型与 MCP 协作）
+pnpm pier create --agent codex --cwd /path/to/repo --provider local-gateway --model gpt-5.4 --text "开始分析"
+
+# 查看、验证与管理代理网关（含插件扩展清单）
+pnpm pier provider probe --wire-api openai-responses --base-url http://127.0.0.1:4000/v1 --api-key-env LOCAL_GATEWAY_API_KEY
+pnpm pier provider add local-gateway \
+  --label "Local Gateway" \
+  --wire-api openai-responses \
+  --base-url http://127.0.0.1:4000/v1 \
+  --api-key-env LOCAL_GATEWAY_API_KEY \
+  --verify
+pnpm pier provider list
+pnpm pier provider test local-gateway
+pnpm pier provider models local-gateway --refresh
+pnpm pier provider remove local-gateway
+pnpm pier provider extension add /abs/path/to/gateway-ext.mjs
+pnpm pier provider extension list
+pnpm pier provider extension remove /abs/path/to/gateway-ext.mjs
+
+# 可插拔 CLI 扩展命令（cli-extensions.json，便于开发者无 Fork 扩展 pier 子命令）
+pnpm pier extension add /abs/path/to/my-cli-ext.mjs --options '{"env":"dev"}'
+pnpm pier extension list
+pnpm pier extension remove /abs/path/to/my-cli-ext.mjs
+
+# 切换已有会话的模型通道（通过 Fork 保留原会话，生成绑定目标通道的新会话）
+pnpm pier fork "$SESSION_ID" --provider local-gateway
+pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代理通道推进下一步"
+```
+
+## MCP 接入
+
+在运行 Pier 的机器上，把以下配置加入 Agent 宿主的 stdio MCP 服务。把文件路径换成源码仓库里的绝对路径。MCP 进程使用同一用户的私有状态目录。自定义端口或状态目录时，向 MCP 进程传入与服务一致的 `PIER_PORT` 和 `PIER_STATE_DIR`。
+
+```json
+{
+  "command": "node",
+  "args": ["/absolute/path/to/ai-pier/apps/daemon/src/cli.ts", "mcp", "--access", "read"]
+}
+```
+
+已安装 CLI 时，`command` 可设为 `pier`，`args` 使用 `["mcp", "--access", "read"]`。切换为 `read-write` 后可调用发送和核对投递工具。
+
+| 工具                       | 权限                  | 用途                                                                                                                                     |
+| -------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace_devices`        | `read` / `read-write` | 枚举中心和采集节点，返回设备 ID、名称、在线状态、已发布会话数与 `creationAgents`。                                                       |
+| `sessions_find`            | `read` / `read-write` | 按 `query`、`deviceId`、`agent` 或 `collaboration` 搜索。默认 10 条，最多 50 条。可用 `nextCursor` 续读。                                |
+| `session_read`             | `read` / `read-write` | 按 `sessionId` 读取紧凑上下文，默认最近 2 段，最多 10 段，支持 `ifRevision`。                                                            |
+| `session_wait`             | `read` / `read-write` | 事件驱动等待指定会话进入目标状态（默认等待终态 `idle`/`failed`/`interrupted` 或审批等待），避免 Agent 轮询消耗。                         |
+| `providers_list`           | `read` / `read-write` | 列出内置原生、插件扩展与自定义代理网关通道（绝不暴露明文 API Key）。                                                                     |
+| `provider_models`          | `read` / `read-write` | 从上游代理网关 `/models`（或扩展 `listModels`）实时拉取可用模型列表，支持 `refresh: true`。                                              |
+| `session_shares_list`      | `read` / `read-write` | 列出指定会话当前有效的单会话密码分享记录。                                                                                               |
+| `session_send`             | `read-write`          | 传入 `sessionId`、`text`（及可选本机图片 `imagePaths`、`mentions`、`settings`）和幂等 `requestId` 向原会话投递。                         |
+| `session_fork`             | `read-write`          | 保留原会话不变，Fork 新会话并切换 `settings.provider` / `model`（支持 `mentions`；Codex 支持零消息即时 Fork；Claude Code 需带 `text`）。 |
+| `workspace_session_create` | `read-write`          | 在指定在线设备（`deviceId`、`agent`、`cwd`）新建协作原生会话，支持 `settings`、`mentions`、`pierMcp` 与幂等 `requestId`。                |
+| `provider_probe`           | `read-write`          | 验证已保存 `providerId` 或草稿代理网关（`wireApi` + `baseUrl`）连通性、鉴权与上游 `/models`。                                            |
+| `provider_upsert`          | `read-write`          | 新增或更新自定义代理网关（默认 `verify: true` 先验证上游再落盘 `0600` `providers.json`）。                                               |
+| `provider_remove`          | `read-write`          | 删除指定自定义代理网关（内置 `native` 与扩展通道受保护）。                                                                               |
+| `session_share_create`     | `read-write`          | 创建单会话密码分享链接（省略 `password` 自动生成 12 位随机密码）。                                                                       |
+| `session_share_revoke`     | `read-write`          | 立即撤销指定会话的单会话分享链接。                                                                                                       |
+| `operation_get`            | `read-write`          | 用相同的 `requestId` 查询投递、创建或 Fork 回执。                                                                                        |
+
+### 读取窗口与投递回执
+
+设备目录、搜索和紧凑历史返回 `revision`。已有同一设备清单、查询页或对话窗口的缓存时，可传 `ifRevision`。若结果相同，只回 `{ changed: false, revision }`。紧凑历史仍会向原设备复核权限、状态和内容。
+
+紧凑视图每段最多 12 条、3,200 个 UTF-16 单位。正文单条最多 1,400，过程单条最多 320。`truncated`、`omittedMessages`、`hasEarlier` 分别提示截断、省略记录及更早历史。要读完整消息和工具详情，可使用 CLI 的 `show` 或 SDK 的 `read`。
+
+发送成功回执表示原会话确认收到该次输入。Codex 回执提供 `turnId` 时，可与紧凑历史的 `exchange.turnId` 核对。正在执行的轮次可以收到追加输入，回复与状态仍由原生轮次决定。投递不明确时，先查同一个请求 ID 的回执及原会话，再决定是否再次发送。
+
+## HTTP 接口
+
+服务端客户端使用 `Authorization: Bearer <token>`。Web 工作区使用一次性链接兑换浏览器访问凭据。用 [SDK](../packages/sdk/README.md) 可复用相同协议。
+
+| 接口                                         | 用途                                                                                                                                                                                               |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/sessions`                          | 按更新时间返回目录和来源问题。                                                                                                                                                                     |
+| `POST /api/sessions/status`                  | 批量查询指定 `sessionIds` 的轻量状态（`activity`、`updatedAt`、`online` 等），适合外部仪表盘高频汇总。                                                                                             |
+| `GET /api/sessions/search`                   | 搜索直连服务目录。支持 `query`、`deviceId`、`agent`、`limit`、`cursor` 和 `If-None-Match`。                                                                                                        |
+| `GET /api/directories`                       | 探测本机可访问目录（支持 `?path=`），供新建会话目录选择器使用。                                                                                                                                    |
+| `GET /api/attention/dismissals`              | 读取当前用户跨端持久化的失败状态清理水位映射（`sessionId -> stamp`）。                                                                                                                             |
+| `POST /api/attention/dismiss`                | 持久化清理一条或多条失败/中断提示（`{ items: [{ sessionId, updatedAt }] }`，水位绑定 `activity.since`）。                                                                                          |
+| `POST /api/attention/restore`                | 恢复指定或全部已清理的历史失败提示（`{ sessionIds? }`）。                                                                                                                                          |
+| `GET /api/devices`                           | 返回本机工作区角色（`hub`/`node`）、已配对设备清单及元数据（`platform`、`nodeVersion`）；Hub 模式且本机开启 Tailscale Serve 时自动返回 `suggestedOrigin`（对应 `PierWorkspace.suggestedOrigin`）。 |
+| `POST /api/devices/pair-code`                | 中心端生成短配对码，供 `pier connect --pair <CODE>` 一键入网。                                                                                                                                     |
+| `POST /api/devices/pair-with-code`           | 节点端使用短配对码向汇总中心换取正式设备凭证。                                                                                                                                                     |
+| `DELETE /api/devices/offline`                | 批量清理离线超过 `?maxAgeDays=` 天（支持 `0..365`）的过期设备记录。                                                                                                                                |
+| `POST /api/agent-tools`                      | 使用 `{ tool, args }` 调用 16 个会话工具。已配对节点将请求转发到中心。                                                                                                                             |
+| `GET /api/sessions/:id`                      | 读取元数据、结构化消息、活动和可续聊状态。                                                                                                                                                         |
+| `GET /api/sessions/:id/conversation?turns=2` | 读取紧凑历史。用 `ETag` 和 `If-None-Match` 条件读取，未变时返回 304。                                                                                                                              |
+| `GET /api/sessions/:id/live`                 | 读取流式片段与来源版本。                                                                                                                                                                           |
+| `GET /api/sessions/:id/models`               | 读取可选模型、思考深度和当前设置。                                                                                                                                                                 |
+| `POST /api/sessions/:id/messages`            | 提交 `{ text, requestId, images?, settings?, mentions? }`，获取原生会话或轮次回执。原地切换 `provider` 返回 `409 fork_required`；单会话访客传 `mentions` 返回 `403`。                              |
+| `POST /api/sessions/:id/fork`                | 从已有会话 Fork 新会话并切换 `settings.provider`（支持 `mentions`；Codex 支持零消息即时 Fork；Claude Code 需带首条消息），幂等返回新 `sessionId`。                                                 |
+| `GET/POST/DELETE /api/sessions/:id/grants`   | 签发、列出或撤销免密单会话能力凭证（用于外部宿主嵌入 `PierSessionEmbed`）。                                                                                                                        |
+| `GET /api/providers`                         | 列出内置原生、插件扩展（`provider-extensions.json`）及自定义代理网关（绝不返回明文 `apiKey`）。支持 `?agent=` 与 `?wireApi=` 过滤。                                                                |
+| `POST /api/providers/probe`                  | 保存前验证自定义网关草稿（连通性、鉴权与上游 `/models` 实时模型探测）。                                                                                                                            |
+| `GET /api/providers/:providerId/models`      | 从上游代理网关或扩展的 `listModels()` 实时拉取可用模型目录（支持 `?refresh=1` 强制刷新）。                                                                                                         |
+| `PUT /api/providers/:providerId`             | 新增或更新自定义代理网关配置（`label`、`wireApi`、`baseUrl`、`defaultModel?`、`models?`、`apiKeyEnv?`、`apiKey?`、`publicHeaders?`）。                                                             |
+| `DELETE /api/providers/:providerId`          | 删除指定的自定义代理网关（内置 `native` 与扩展通道不可通过接口删除）。                                                                                                                             |
+| `POST /api/providers/:providerId/probe`      | 探测已注册通道的连通性、延迟与上游 `/models` 列表。                                                                                                                                                |
+| `GET /api/sessions/:id/images/:key`          | 鉴权读取图片。可选 `size=thumb` 或 `size=full`。                                                                                                                                                   |
+| `GET /api/sessions/:id/visualizations/:key`  | 鉴权读取当前会话发布的 HTML 片段。                                                                                                                                                                 |
+| `POST /api/sessions/:id/interrupt`           | 提交 `{ turnId, requestId }` 以中断可中断的轮次。                                                                                                                                                  |
+| `POST /api/sessions/:id/approvals/inspect`   | 用户明确查看时，从持有会话的原生运行时读取待确认请求。                                                                                                                                             |
+| `POST /api/sessions/:id/approvals/decision`  | 提交 `{ key, decision, requestId }`，服务校验原生请求身份及可选项。                                                                                                                                |
+| `GET /api/operations/:requestId`             | 查询投递记录、回执或错误。                                                                                                                                                                         |
+| `GET /api/sessions/:id/shares`               | 列出指定会话当前有效的密码分享链接。                                                                                                                                                               |
+| `POST /api/sessions/:id/shares`              | 创建单会话密码分享（`{ password, mode?: 'read-only' \| 'reply', ttlHours?: number \| null }`）。                                                                                                   |
+| `PATCH /api/sessions/:id/shares/:shareId`    | 修改分享密码并立即令旧访客会话失效。                                                                                                                                                               |
+| `DELETE /api/sessions/:id/shares/:shareId`   | 立即撤销单会话分享链接。                                                                                                                                                                           |
+| `GET /api/shares/:shareId/status`            | 公开接口：检查分享链接状态（权限模式与过期时间，不暴露会话标识或内容）。                                                                                                                           |
+| `POST /api/shares/:shareId/login`            | 公开接口：校验分享密码并签发严格绑定至单个会话的受限访客令牌。                                                                                                                                     |
+| `GET /api/events`                            | 订阅目录和会话变化（单会话访客仅允许传 `?session=<授权会话ID>`）。                                                                                                                                 |
+
+每次写入都使用完整会话 ID。HTTP 错误里的 `error.code` 用于客户端判断错误类型，响应的 `requestId` 用于定位网络请求。提交消息时由调用方提供的 `requestId` 标识一次业务操作，可跨网络请求核对。Claude 项目目录中出现同一个原生 UUID 对应多个有效记录时，目录会报告 `source_identity_conflict`，冲突会话的读取和发送会被拒绝。
+
+## 订阅事件
+
+```ts
+const stop = client.subscribe(
+  (event) => {
+    console.log(event.cursor, event.sessionId, event.type, event.activity?.state);
+  },
+  {
+    after: lastProcessedCursor,
+    onReady: (_cursor, reset) => {
+      if (reset) reloadSnapshot();
+    },
+  },
+);
+```
+
+首次订阅可省略 `after`，指定 `session` 可只订阅一段会话。处理事件后保存同一服务的游标，退出时调用 `stop()`。CLI 可从指定游标开始观察同一会话。
+
+```sh
+pnpm pier events --session "$SESSION_ID" --after 42
+```
+
+`GET /api/events` 使用 `Accept: text/event-stream`。首次收到 `ready` 后读目录或详情。事件携带会话 ID、游标、类型及必要状态，正文可从详情或实时接口获取。SDK 重连使用 `Last-Event-ID`。SQLite 保留最近 20,000 条通知，超出窗口后收到 `reset` 并重新读取快照。事件始终按当前项目范围过滤。
+
+`source: native` 标识原生运行时发来的轮次或条目事件，`source: snapshot` 表示通过原生快照对账确认的变化。增量粒度取决于来源。没有发布或保存的中间状态无法重放。

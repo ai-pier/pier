@@ -1,0 +1,2479 @@
+import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+import Fastify from 'fastify';
+import fastifySSE from '@fastify/sse';
+import { EventStore } from './event-store.ts';
+import { SessionDirectory } from './session-directory.ts';
+import { NativeObserver } from './observer.ts';
+import { sessionImageRoutes } from './session-images.ts';
+import { eventRoutes } from './event-stream.ts';
+import { agentReadRoutes, writeDiscovery } from './agent-routes.ts';
+import { agentToolInputs, createAgentToolExecutor, parseAgentToolCall } from './agent-tools.ts';
+import { createNativeSession } from './create-session.ts';
+import { listLocalDirectories } from './directories.ts';
+import serveStatic from '@fastify/static';
+import { replyImageSchema, validateReplyImages } from './reply-images.ts';
+import {
+  PierError,
+  historyLimits,
+  replyImageLimits,
+  agentIdPattern,
+  pierMcpAccessModes,
+  nativeProviderId,
+  providerIdPattern,
+  providerWireApis,
+  sessionMentionLimits,
+  sessionMentionModes,
+  sessionWaitTargets,
+  shareIdPattern,
+  shareModes,
+  type Activity,
+  type Agent,
+  type Detail,
+  type DeviceEnrollInput,
+  type DevicePairCodeResult,
+  type DevicePairRedeemInput,
+  type PierEvent,
+  type PierMcpAccess,
+  type ProbeProviderDraftInput,
+  type ProviderWireApi,
+  type ReplyImage,
+  type ReplySettings,
+  type SessionList,
+  type SessionMention,
+  type SessionStatusSummary,
+  type SessionWaitResult,
+  type SessionWaitUntil,
+  type ShareMode,
+  type ToolBodyRef,
+  type TranscriptReadOptions,
+  type UpsertProviderInput,
+} from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import { accessLinkPattern, type SendJournal, type ShareGrant } from './journal.ts';
+import { ProviderStore } from './provider-store.ts';
+import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
+import websocket from '@fastify/websocket';
+import { DeviceHub, parseRemote } from './device-hub.ts';
+import { FederatedService } from './federated-service.ts';
+import { hubOrigin, maxDeviceFrame } from './device-wire.ts';
+import type { DeviceNode } from './device-node.ts';
+import { enrollWithHub, invitationLink, joinHub, pairWithCode } from './device-pairing.ts';
+import { channel } from 'node:diagnostics_channel';
+import {
+  isLocalBrowser,
+  localBrowserApprovalRoutes,
+  type LocalBrowserApproval,
+} from './local-browser-approval.ts';
+import {
+  checkRequestOrigin,
+  matchesServiceToken,
+  normalizeAllowedOrigins,
+  prepareServiceTokens,
+  resolveSessionOwner,
+  type HubAuthPolicy,
+  type HubEventListener,
+  type HubPrincipal,
+  type HubSessionAction,
+} from './hub-policy.ts';
+
+export interface ServerDependencies {
+  service: PierService;
+  journal: SendJournal;
+  providers?: ProviderStore;
+  webRoot?: string;
+  logLevel?: string;
+  hub?: DeviceHub;
+  node?: DeviceNode;
+  tls?: { key: Buffer; cert: Buffer };
+  localBrowserApproval?: LocalBrowserApproval;
+  policy?: HubAuthPolicy;
+  onEvent?: HubEventListener;
+  /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
+  suggestOrigin?: () => Promise<string | undefined>;
+}
+const params = {
+  type: 'object',
+  required: ['id'],
+  properties: { id: { type: 'string', maxLength: 200 } },
+};
+const historyTurnCounts = {
+  enum: Array.from({ length: historyLimits.maxTurns }, (_, i) => String(i + 1)),
+};
+const toolBodyMode = { enum: ['on-demand'] };
+const replySettingsSchema = {
+  type: 'object',
+  anyOf: [
+    { required: ['model'] },
+    { required: ['effort'] },
+    { required: ['permissionMode'] },
+    { required: ['provider'] },
+  ],
+  additionalProperties: false,
+  properties: {
+    model: { type: 'string', maxLength: 128, pattern: '\\S' },
+    effort: { type: 'string', maxLength: 32, pattern: '\\S' },
+    permissionMode: { type: 'string', maxLength: 64, pattern: '\\S' },
+    provider: { type: 'string', pattern: providerIdPattern.source },
+  },
+};
+const sessionMentionsSchema = {
+  type: 'array',
+  maxItems: sessionMentionLimits.count,
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['sessionId'],
+    properties: {
+      sessionId: { type: 'string', minLength: 1, maxLength: 200 },
+      title: { type: 'string', maxLength: sessionMentionLimits.titleChars },
+      agent: { type: 'string', pattern: agentIdPattern.source },
+      deviceName: { type: 'string', maxLength: 128 },
+      cwd: { type: 'string', maxLength: 1024 },
+      mode: { enum: [...sessionMentionModes] },
+    },
+  },
+};
+const providerIdParams = {
+  type: 'object',
+  required: ['providerId'],
+  properties: { providerId: { type: 'string', pattern: providerIdPattern.source } },
+};
+const upsertProviderSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['label', 'wireApi', 'baseUrl'],
+  properties: {
+    label: { type: 'string', minLength: 1, maxLength: 80 },
+    wireApi: { enum: [...providerWireApis] },
+    baseUrl: { type: 'string', minLength: 1, maxLength: 2048 },
+    defaultModel: { type: 'string', maxLength: 128 },
+    models: {
+      type: 'array',
+      maxItems: 100,
+      items: { type: 'string', maxLength: 128 },
+    },
+    publicHeaders: {
+      type: 'object',
+      maxProperties: 24,
+      additionalProperties: { type: 'string', maxLength: 1024 },
+    },
+    apiKeyEnv: { type: 'string', maxLength: 128 },
+    apiKey: { type: 'string', maxLength: 4096 },
+    agents: {
+      type: 'array',
+      maxItems: 32,
+      items: { type: 'string', pattern: agentIdPattern.source },
+    },
+  },
+};
+const probeProviderDraftSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['wireApi', 'baseUrl'],
+  properties: {
+    wireApi: { enum: [...providerWireApis] },
+    baseUrl: { type: 'string', minLength: 1, maxLength: 2048 },
+    publicHeaders: {
+      type: 'object',
+      maxProperties: 24,
+      additionalProperties: { type: 'string', maxLength: 1024 },
+    },
+    apiKeyEnv: { type: 'string', maxLength: 128 },
+    apiKey: { type: 'string', maxLength: 4096 },
+    existingId: { type: 'string', pattern: providerIdPattern.source },
+  },
+};
+const forkBodySchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['requestId'],
+  properties: {
+    text: { type: 'string', maxLength: 64000 },
+    images: replyImageSchema,
+    settings: replySettingsSchema,
+    mentions: sessionMentionsSchema,
+    pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+    requestId: { type: 'string', format: 'uuid' },
+  },
+};
+const passwordSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['password'],
+  properties: { password: { type: 'string', minLength: 12, maxLength: 1024 } },
+};
+const shareIdParams = {
+  type: 'object',
+  required: ['shareId'],
+  properties: { shareId: { type: 'string', pattern: shareIdPattern.source } },
+};
+const sessionShareParams = {
+  type: 'object',
+  required: ['id', 'shareId'],
+  properties: {
+    id: { type: 'string', maxLength: 200 },
+    shareId: { type: 'string', pattern: shareIdPattern.source },
+  },
+};
+const sharePasswordSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['password'],
+  properties: { password: { type: 'string', minLength: 6, maxLength: 1024 } },
+};
+const createShareSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['password'],
+  properties: {
+    password: { type: 'string', minLength: 6, maxLength: 1024 },
+    mode: { enum: [...shareModes] },
+    ttlHours: {
+      anyOf: [{ type: 'null' }, { type: 'number', minimum: 1, maximum: 8760 }],
+    },
+  },
+};
+const sessionGrantParams = {
+  type: 'object',
+  required: ['id', 'grantId'],
+  properties: {
+    id: { type: 'string', maxLength: 200 },
+    grantId: { type: 'string', format: 'uuid' },
+  },
+};
+const createGrantSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    mode: { enum: [...shareModes] },
+    ttlSeconds: { type: 'integer', minimum: 60, maximum: 2_592_000 },
+    subject: { type: 'string', minLength: 1, maxLength: 256 },
+  },
+};
+const sessionWaitSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    until: { enum: [...sessionWaitTargets] },
+    afterCursor: { type: 'integer', minimum: 0 },
+    timeoutSeconds: { type: 'integer', minimum: 1, maximum: 300 },
+  },
+};
+const deviceEnrollBodySchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['deviceId', 'name', 'token'],
+  properties: {
+    deviceId: { type: 'string', format: 'uuid' },
+    name: { type: 'string', minLength: 1, maxLength: 128 },
+    token: { type: 'string', pattern: accessLinkPattern },
+    ownerId: { type: 'string', minLength: 1, maxLength: 256 },
+  },
+};
+const nodeEnrollBodySchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['origin', 'authToken'],
+  properties: {
+    origin: { type: 'string', minLength: 1, maxLength: 2048 },
+    authToken: { type: 'string', minLength: 1, maxLength: 4096 },
+    pin: { type: 'string', pattern: accessLinkPattern },
+    name: { type: 'string', minLength: 1, maxLength: 128 },
+  },
+};
+const nodePairCodeRedeemSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['origin', 'code'],
+  properties: {
+    origin: { type: 'string', minLength: 1, maxLength: 2048 },
+    code: { type: 'string', pattern: accessLinkPattern },
+    pin: { type: 'string', pattern: accessLinkPattern },
+    name: { type: 'string', minLength: 1, maxLength: 128 },
+  },
+};
+const batchSessionStatusSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['sessionIds'],
+  properties: {
+    sessionIds: {
+      type: 'array',
+      minItems: 0,
+      maxItems: 100,
+      items: { type: 'string', minLength: 1, maxLength: 200 },
+    },
+  },
+};
+async function passwordHash(password: string, salt: string) {
+  return new Promise<Buffer>((resolve, reject) => {
+    scryptCallback(
+      password,
+      salt,
+      32,
+      { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+      (error, key) => (error ? reject(error) : resolve(key)),
+    );
+  });
+}
+async function hashNewPassword(password: string) {
+  const salt = randomBytes(16).toString('base64url');
+  const derived = await passwordHash(password, salt);
+  return salt + ':' + derived.toString('base64url');
+}
+async function verifyPasswordHash(password: string, verifier: string) {
+  const [salt, encoded] = verifier.split(':');
+  if (!salt || !encoded) return false;
+  const actual = await passwordHash(password, salt);
+  const expectedHash = Buffer.from(encoded, 'base64url');
+  return actual.length === expectedHash.length && timingSafeEqual(actual, expectedHash);
+}
+const readOnlyShareRoutes = new Set([
+  '/api/sessions/:id',
+  '/api/sessions/:id/conversation',
+  '/api/sessions/:id/history',
+  '/api/sessions/:id/tool-body',
+  '/api/sessions/:id/live',
+  '/api/sessions/:id/images/:key',
+  '/api/sessions/:id/visualizations/:key',
+]);
+const readOnlySharePostRoutes = new Set(['/api/sessions/:id/wait']);
+const replyShareGetRoutes = new Set([
+  '/api/sessions/:id/models',
+  '/api/sessions/:id/permission-modes',
+]);
+const replySharePostRoutes = new Set(['/api/sessions/:id/messages', '/api/sessions/:id/interrupt']);
+
+function assertShareScope(
+  grant: ShareGrant,
+  method: string,
+  route: string | undefined,
+  paramsObj: Record<string, unknown> | undefined,
+  queryObj: Record<string, unknown> | undefined,
+) {
+  const targetId = typeof paramsObj?.id === 'string' ? paramsObj.id : undefined;
+  if (method === 'GET' && route === '/api/events') {
+    if (queryObj?.session === grant.sessionId) return;
+  } else if (method === 'GET' && route && readOnlyShareRoutes.has(route)) {
+    if (targetId === grant.sessionId) return;
+  } else if (method === 'POST' && route && readOnlySharePostRoutes.has(route)) {
+    if (targetId === grant.sessionId) return;
+  } else if (grant.mode === 'reply') {
+    if (method === 'GET' && route === '/api/operations/:requestId') return;
+    if (method === 'GET' && route && replyShareGetRoutes.has(route) && targetId === grant.sessionId)
+      return;
+    if (
+      method === 'POST' &&
+      route &&
+      replySharePostRoutes.has(route) &&
+      targetId === grant.sessionId
+    )
+      return;
+  }
+  throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+}
+
+const sessionReadRoutes = new Set([
+  '/api/sessions/:id',
+  '/api/sessions/:id/conversation',
+  '/api/sessions/:id/history',
+  '/api/sessions/:id/tool-body',
+  '/api/sessions/:id/live',
+  '/api/sessions/:id/images/:key',
+  '/api/sessions/:id/visualizations/:key',
+  '/api/sessions/:id/models',
+  '/api/sessions/:id/permission-modes',
+  '/api/sessions/:id/wait',
+]);
+const sessionReplyRoutes = new Set([
+  '/api/sessions/:id/messages',
+  '/api/sessions/:id/interrupt',
+  '/api/sessions/:id/fork',
+  '/api/sessions/:id/approvals/inspect',
+  '/api/sessions/:id/approvals/decision',
+]);
+const sessionManageRoutes = new Set([
+  '/api/sessions/:id/shares',
+  '/api/sessions/:id/shares/:shareId',
+  '/api/sessions/:id/grants',
+  '/api/sessions/:id/grants/:grantId',
+]);
+
+function sessionActionForRoute(
+  method: string,
+  route: string | undefined,
+  paramsObj: Record<string, unknown> | undefined,
+  queryObj: Record<string, unknown> | undefined,
+): { action: HubSessionAction; sessionId: string } | undefined {
+  if (!route) return undefined;
+  if (method === 'GET' && route === '/api/events' && typeof queryObj?.session === 'string') {
+    return { action: 'read', sessionId: queryObj.session };
+  }
+  const sessionId = typeof paramsObj?.id === 'string' ? paramsObj.id : undefined;
+  if (!sessionId) return undefined;
+  if (sessionReadRoutes.has(route)) return { action: 'read', sessionId };
+  if (sessionReplyRoutes.has(route)) return { action: 'reply', sessionId };
+  if (sessionManageRoutes.has(route)) return { action: 'manage', sessionId };
+  return undefined;
+}
+
+function matchesWaitEvent(until: SessionWaitUntil, event: PierEvent): string | undefined {
+  if (until === 'any_change') return event.type;
+  if (until === 'approval') {
+    if (event.type === 'session.activity' && event.activity?.state === 'waiting-approval') {
+      return 'activity:waiting-approval';
+    }
+    return undefined;
+  }
+  if (
+    event.type === 'turn.completed' ||
+    event.type === 'turn.failed' ||
+    event.type === 'turn.interrupted'
+  ) {
+    return event.type;
+  }
+  if (event.type === 'session.activity' && event.activity) {
+    if (until === 'idle' && event.activity.state === 'idle') return 'activity:idle';
+    if (
+      until === 'turn_end' &&
+      (event.activity.state === 'idle' ||
+        event.activity.state === 'waiting-approval' ||
+        event.activity.state === 'waiting-input')
+    ) {
+      return 'activity:' + event.activity.state;
+    }
+  }
+  return undefined;
+}
+
+function activityAfterEvent(event: PierEvent, fallback: Activity): Activity {
+  if (event.activity) return event.activity;
+  if (
+    event.type === 'turn.completed' ||
+    event.type === 'turn.failed' ||
+    event.type === 'turn.interrupted'
+  ) {
+    return { state: 'idle' };
+  }
+  return fallback;
+}
+
+function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail {
+  const projectName = detail.session.cwd.split(/[\\/]/).filter(Boolean).pop() ?? detail.session.cwd;
+  const {
+    pierMcp: _omitMcp,
+    device: _omitDevice,
+    provider: _omitSessionProvider,
+    ...session
+  } = detail.session;
+  const { provider: _omitProvider, ...restDetail } = detail;
+  const baseDetail: Detail = {
+    ...restDetail,
+    session: { ...session, cwd: projectName },
+    canReview: false,
+    canFork: false,
+    forkRequiresPrompt: false,
+  };
+  if (grant.mode === 'read-only') {
+    return {
+      ...baseDetail,
+      access: { mode: 'read-only', reason: '当前为只读分享会话，仅可查看内容。' },
+      canConfigureReply: false,
+      acceptsImages: false,
+      interruptibleTurnId: undefined,
+    };
+  }
+  return baseDetail;
+}
+const body = {
+  type: 'object',
+  required: ['text', 'requestId'],
+  additionalProperties: false,
+  properties: {
+    text: { type: 'string', maxLength: 64000 },
+    images: replyImageSchema,
+    settings: replySettingsSchema,
+    mentions: sessionMentionsSchema,
+    requestId: { type: 'string', format: 'uuid' },
+  },
+};
+export function buildServer({
+  service,
+  journal,
+  providers,
+  webRoot,
+  logLevel,
+  hub,
+  node,
+  tls,
+  localBrowserApproval,
+  policy,
+  onEvent,
+  suggestOrigin,
+}: ServerDependencies) {
+  const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
+  const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
+  const providerStore = providers ?? new ProviderStore(journal.directory, process.env);
+  const app = Fastify({
+    genReqId: () => randomUUID(),
+    ...(tls && { https: tls }),
+    logger: logLevel
+      ? {
+          level: logLevel,
+          redact: ['req.headers.authorization'],
+          serializers: {
+            // The search string can contain a user's topic. Keep routing and timing in access logs.
+            req: (req) => ({
+              method: req.method,
+              url: req.url?.split('?', 1)[0],
+              host: req.host,
+              remoteAddress: req.ip,
+            }),
+          },
+        }
+      : false,
+    bodyLimit: 512 * 1024,
+    routerOptions: { maxParamLength: 256 },
+    ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
+  });
+  const nativeDiagnostics = [
+    'ai-pier.codex.transport',
+    'ai-pier.codex.observation',
+    'ai-pier.claude.native',
+    'ai-pier.claude.stream',
+  ].map((name) => {
+    const source = channel(name);
+    const listener = (event: unknown) =>
+      app.log.warn({ source: name, event }, 'pier.native.diagnostic');
+    source.subscribe(listener);
+    return () => source.unsubscribe(listener);
+  });
+  const historyDiagnostics = channel('ai-pier.claude.history');
+  const logHistory = (event: unknown) => app.log.debug({ event }, 'pier.claude.history');
+  historyDiagnostics.subscribe(logHistory);
+  nativeDiagnostics.push(() => historyDiagnostics.unsubscribe(logHistory));
+  const operationDiagnostics = channel('ai-pier.operation');
+  const logOperation = (event: unknown) => app.log.warn({ event }, 'pier.operation.unconfirmed');
+  operationDiagnostics.subscribe(logOperation);
+  nativeDiagnostics.push(() => operationDiagnostics.unsubscribe(logOperation));
+  const deviceDiagnostics = channel('ai-pier.device.link');
+  const logDevice = (event: unknown) => app.log.warn({ event }, 'pier.device.handshake_failed');
+  deviceDiagnostics.subscribe(logDevice);
+  nativeDiagnostics.push(() => deviceDiagnostics.unsubscribe(logDevice));
+  const events = new EventStore(journal.directory);
+  const shutdown = new AbortController();
+  const directory = new SessionDirectory(events, service, shutdown.signal);
+  hub?.bindEvents(events);
+  node?.bindEvents(events, directory);
+  const reclassified = events.alignSourceAgents(service.sourceAgents);
+  if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
+  const observer = new NativeObserver(events, service, app.log);
+  app.addHook('onReady', async () => {
+    observer.start();
+  });
+  app.addHook('preClose', async () => {
+    shutdown.abort();
+  });
+  const expected = Buffer.from('Bearer ' + journal.token);
+  const internalAgentSecret = randomBytes(32).toString('base64url');
+  const internalAgentSecretBuf = Buffer.from(internalAgentSecret);
+  const internalPrincipals = new Map<string, HubPrincipal>();
+  const executeAgentTool = createAgentToolExecutor(app, journal.token, (context) => {
+    const principal =
+      context?.principal ??
+      (context?.ownerId ? { id: context.ownerId, role: 'user' as const } : undefined);
+    if (!principal || principal.role === 'admin') return {};
+    const nonce = randomBytes(16).toString('base64url');
+    internalPrincipals.set(nonce, principal);
+    return {
+      headers: {
+        'x-pier-internal-secret': internalAgentSecret,
+        'x-pier-internal-principal': nonce,
+      },
+      cleanup: () => {
+        internalPrincipals.delete(nonce);
+      },
+    };
+  });
+  const unsubscribeOnEvent = onEvent
+    ? events.subscribe(({ cwd, event }) => {
+        const { deviceId, ownerId } = resolveSessionOwner(hub, event.sessionId);
+        void Promise.resolve(onEvent(event, { cwd, deviceId, ownerId })).catch((err) => {
+          app.log.warn(
+            { error: err instanceof Error ? err.message : String(err) },
+            'pier.hub.event_listener_failed',
+          );
+        });
+      })
+    : undefined;
+  // The opaque preview frame renders vetted DOM instructions. Only its dedicated worker runs guest JS.
+  const appPolicy =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; frame-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  const previewPolicies = new Map([
+    [
+      '/assets/pier-html/frame.html',
+      "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+    ],
+    ['/assets/pier-html/worker.js', "default-src 'none'; script-src 'wasm-unsafe-eval'"],
+  ]);
+  app.addHook('onRequest', async (req, reply) => {
+    reply
+      .header('X-Request-Id', req.id)
+      .header('Cache-Control', 'no-store')
+      .header('Referrer-Policy', 'no-referrer')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header(
+        'Content-Security-Policy',
+        previewPolicies.get(req.url.split('?', 1)[0]) ?? appPolicy,
+      );
+    const originCheck = checkRequestOrigin(req, allowedOrigins);
+    if (originCheck.corsOrigin) {
+      reply
+        .header('Access-Control-Allow-Origin', originCheck.corsOrigin)
+        .header('Access-Control-Allow-Credentials', 'true')
+        .header('Access-Control-Expose-Headers', 'ETag, X-Request-Id')
+        .header('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS' && req.url.startsWith('/api/')) {
+      if (!originCheck.allowed) {
+        throw new PierError('origin_denied', '请求来源未在允许列表中。', 403);
+      }
+      if (
+        originCheck.corsOrigin &&
+        req.headers['access-control-request-private-network'] === 'true'
+      ) {
+        reply.header('Access-Control-Allow-Private-Network', 'true');
+      }
+      reply
+        .header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+        .header(
+          'Access-Control-Allow-Headers',
+          'Authorization, Content-Type, If-None-Match, Last-Event-ID, X-Request-Id',
+        )
+        .header('Access-Control-Max-Age', '600');
+      return reply.code(204).send();
+    }
+  });
+  app.setErrorHandler((error, req, reply) => {
+    const native = error instanceof PierError;
+    const validation =
+      !native &&
+      error instanceof Error &&
+      'statusCode' in error &&
+      typeof error.statusCode === 'number' &&
+      error.statusCode >= 400 &&
+      error.statusCode < 500;
+    const status = native ? error.status : validation ? Number(error.statusCode) : 500;
+    const code = native ? error.code : validation ? 'invalid_request' : 'internal_error';
+    req.log.warn(
+      {
+        code,
+        status,
+        route: req.routeOptions.url,
+        ...(status === 500 && error instanceof Error
+          ? { location: error.stack?.split('\n').slice(1, 4).join('\n') }
+          : {}),
+      },
+      'pier.request.failed',
+    );
+    reply.status(status).send({
+      error: {
+        code,
+        message: native ? error.message : validation ? '请求格式无效' : '服务内部错误',
+      },
+      requestId: req.id,
+    });
+  });
+  if (hub) {
+    app.post<{ Body: { code: string; deviceId: string; name: string; token: string } }>(
+      '/api/device-pair',
+      {
+        bodyLimit: 2048,
+        schema: {
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['code', 'deviceId', 'name', 'token'],
+            properties: {
+              code: { type: 'string', pattern: accessLinkPattern },
+              token: { type: 'string', pattern: accessLinkPattern },
+              deviceId: { type: 'string', format: 'uuid' },
+              name: { type: 'string', minLength: 1, maxLength: 128 },
+            },
+          },
+        },
+      },
+      async (req) => {
+        const result = hub.store.redeem(
+          req.body.code,
+          req.body.deviceId,
+          req.body.name,
+          req.body.token,
+        );
+        if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
+        return result;
+      },
+    );
+    app.post<{ Body: { deviceId: string; name: string; token: string; ownerId?: string } }>(
+      '/api/device-enroll',
+      {
+        bodyLimit: 4096,
+        schema: { body: deviceEnrollBodySchema },
+      },
+      async (req) => {
+        const header = req.headers.authorization ?? '';
+        const authBuf = Buffer.from(header);
+        const isMaster = authBuf.length === expected.length && timingSafeEqual(authBuf, expected);
+        const isAdmin = isMaster || matchesServiceToken(header, serviceTokens);
+        const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+        let ownerId: string | undefined;
+        let deviceName = req.body.name;
+        if (isAdmin) {
+          ownerId = req.body.ownerId;
+        } else if (policy?.authenticateEnroll) {
+          const enrolled = await policy.authenticateEnroll({
+            request: req,
+            bearerToken: bearer || undefined,
+            deviceId: req.body.deviceId,
+            name: req.body.name,
+          });
+          if (!enrolled?.ownerId?.trim()) {
+            throw new PierError('unauthorized', '设备登录凭证无效。', 401);
+          }
+          ownerId = enrolled.ownerId.trim();
+          if (enrolled.name?.trim()) deviceName = enrolled.name.trim();
+        } else {
+          throw new PierError('unauthorized', '当前服务未启用直接登录入网或凭证无效。', 401);
+        }
+        const result = hub.store.enroll(req.body.deviceId, deviceName, req.body.token, ownerId);
+        if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
+        return {
+          ...result,
+          deviceId: req.body.deviceId,
+          name: deviceName.trim(),
+        };
+      },
+    );
+    app.register(async (scope) => {
+      await scope.register(websocket, { options: { maxPayload: maxDeviceFrame } });
+      scope.get(
+        '/api/device-link',
+        {
+          websocket: true,
+          onRequest: async (req) => {
+            const id = req.headers['x-pier-device'];
+            const auth = req.headers.authorization;
+            if (
+              typeof id !== 'string' ||
+              !auth?.startsWith('Bearer ') ||
+              !hub.store.authorized(id, auth.slice(7))
+            )
+              throw new PierError('unauthorized', '设备凭证无效。', 401);
+            if (hub.store.joined())
+              throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
+            if (hub.busy(id)) throw new PierError('device_connected', '此设备已有连接。', 409);
+          },
+        },
+        (socket, req) => {
+          void hub.attach(String(req.headers['x-pier-device']), socket, executeAgentTool);
+        },
+      );
+    });
+  }
+  if (localBrowserApproval) localBrowserApprovalRoutes(app, journal, localBrowserApproval);
+  app.get('/api/access/password/status', async () => ({ enabled: !!journal.passwordVerifier() }));
+  app.post<{ Body: { password: string } }>(
+    '/api/access/password/login',
+    {
+      bodyLimit: 8192,
+      schema: { body: passwordSchema },
+    },
+    async (req) => {
+      const originCheck = checkRequestOrigin(req, allowedOrigins);
+      if (
+        !req.headers.origin ||
+        !originCheck.allowed ||
+        (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
+      )
+        throw new PierError('origin_denied', '请在工作区页面登录。', 403);
+      journal.takePasswordAttempt();
+      const verifier = journal.passwordVerifier();
+      if (!verifier) throw new PierError('password_unavailable', '尚未设置访问密码。', 401);
+      const [salt, encoded] = verifier.split(':');
+      const actual = await passwordHash(req.body.password, salt);
+      const expectedHash = Buffer.from(encoded, 'base64url');
+      if (actual.length !== expectedHash.length || !timingSafeEqual(actual, expectedHash))
+        throw new PierError('invalid_password', '密码不正确，请重新输入。', 401);
+      const token = journal.issuePasswordSession(verifier);
+      if (!token) throw new PierError('password_changed', '密码已更改，请重新登录。', 401);
+      return { token };
+    },
+  );
+  app.post<{ Body: { invite: string } }>(
+    '/api/access/redeem',
+    {
+      bodyLimit: 1024,
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['invite'],
+          properties: { invite: { type: 'string', pattern: accessLinkPattern } },
+        },
+      },
+    },
+    async (req) => {
+      if (!req.headers.origin || !checkRequestOrigin(req, allowedOrigins).allowed) {
+        throw new PierError('origin_denied', '请在工作区页面打开授权链接。', 403);
+      }
+      const token = journal.redeemAccessLink(req.body.invite);
+      return {
+        token,
+        ...(localBrowserApproval && isLocalBrowser(req) && { grant: journal.issueBrowserGrant() }),
+      };
+    },
+  );
+  app.get<{ Params: { shareId: string } }>(
+    '/share/:shareId',
+    { schema: { params: shareIdParams } },
+    async (req, reply) =>
+      reply
+        .code(302)
+        .header('Location', '/#share=' + req.params.shareId)
+        .send(),
+  );
+  app.get<{ Params: { shareId: string } }>(
+    '/api/shares/:shareId/status',
+    { schema: { params: shareIdParams } },
+    async (req) => {
+      const share = journal.getSessionShare(req.params.shareId);
+      if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);
+      return { available: true, mode: share.mode, expiresAt: share.expiresAt };
+    },
+  );
+  app.post<{ Params: { shareId: string }; Body: { password: string } }>(
+    '/api/shares/:shareId/login',
+    {
+      bodyLimit: 8192,
+      schema: { params: shareIdParams, body: sharePasswordSchema },
+    },
+    async (req) => {
+      const originCheck = checkRequestOrigin(req, allowedOrigins);
+      if (
+        !originCheck.allowed ||
+        (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
+      )
+        throw new PierError('origin_denied', '请在分享页面输入访问密码。', 403);
+      journal.takePasswordAttempt();
+      const share = journal.getSessionShare(req.params.shareId);
+      if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);
+      if (!(await verifyPasswordHash(req.body.password, share.verifier)))
+        throw new PierError('invalid_password', '分享密码不正确，请重新输入。', 401);
+      const issued = journal.issueShareSession(share.id, share.verifier);
+      if (!issued) throw new PierError('share_changed', '分享状态已变更，请重新输入密码。', 401);
+      return issued;
+    },
+  );
+  const shareGrants = new WeakMap<object, ShareGrant & { token: string }>();
+  const principals = new WeakMap<object, HubPrincipal>();
+  function requireAdmin(req: object) {
+    if (principals.get(req)?.role !== 'admin') {
+      throw new PierError('forbidden', '此操作仅限工作区管理员执行。', 403);
+    }
+  }
+  function filterCatalogForPrincipal<T extends SessionList>(list: T, principal?: HubPrincipal): T {
+    if (!principal || principal.role === 'admin') return list;
+    const owned = new Set((hub?.store.list(principal.id) ?? []).map((d) => d.id));
+    return {
+      ...list,
+      sessions: list.sessions.filter((s) => !!s.device && owned.has(s.device.id)),
+      issues: list.issues.filter((issue) => !!issue.deviceId && owned.has(issue.deviceId)),
+    };
+  }
+  async function authorizePrincipalSession(
+    principal: HubPrincipal,
+    action: HubSessionAction,
+    sessionId: string,
+  ) {
+    if (principal.role === 'admin') return;
+    const { deviceId, ownerId } = resolveSessionOwner(hub, sessionId);
+    if (policy?.authorizeSession) {
+      const allowed = await policy.authorizeSession(principal, action, {
+        sessionId,
+        deviceId,
+        ownerId,
+      });
+      if (!allowed) throw new PierError('session_access_denied', '无权访问此会话。', 403);
+      return;
+    }
+    if (!ownerId || ownerId !== principal.id) {
+      throw new PierError('session_access_denied', '无权访问此会话。', 403);
+    }
+  }
+  async function verifyShareableSession(id: string) {
+    const remote = parseRemote(id);
+    if (remote && service instanceof FederatedService) {
+      const known =
+        service.hub.store.get(remote.device)?.sessions.some((s) => s.id === remote.session) ===
+        true;
+      if (known) return;
+      const list = await directory.read();
+      if (list.sessions.some((s) => s.id === id)) return;
+      throw new PierError('session_not_found', '会话不存在。', 404);
+    }
+    await service.authorize(id);
+  }
+  app.register(
+    async (api) => {
+      api.addHook('onRequest', async (req) => {
+        if (!checkRequestOrigin(req, allowedOrigins).allowed) {
+          throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
+        }
+        const header = req.headers.authorization ?? '';
+        const authorization = Buffer.from(header);
+        const validMaster =
+          authorization.length === expected.length && timingSafeEqual(authorization, expected);
+        const validService = !validMaster && matchesServiceToken(header, serviceTokens);
+        const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+        if (validMaster) {
+          const internalSecret = req.headers['x-pier-internal-secret'];
+          const internalNonce = req.headers['x-pier-internal-principal'];
+          if (typeof internalSecret === 'string' && typeof internalNonce === 'string') {
+            const secretBuf = Buffer.from(internalSecret);
+            const scoped =
+              secretBuf.length === internalAgentSecretBuf.length &&
+              timingSafeEqual(secretBuf, internalAgentSecretBuf)
+                ? internalPrincipals.get(internalNonce)
+                : undefined;
+            if (!scoped) {
+              throw new PierError('unauthorized', '内部调用上下文无效。', 401);
+            }
+            principals.set(req, scoped);
+          } else {
+            principals.set(req, { id: 'admin', role: 'admin' });
+          }
+        } else if (validService || (bearer && journal.hasPasswordSession(bearer))) {
+          principals.set(req, { id: 'admin', role: 'admin' });
+        } else {
+          const grant = bearer ? journal.resolveShareSession(bearer) : undefined;
+          if (grant) {
+            shareGrants.set(req, { ...grant, token: bearer });
+            assertShareScope(
+              grant,
+              req.method,
+              req.routeOptions.url,
+              req.params as Record<string, unknown> | undefined,
+              req.query as Record<string, unknown> | undefined,
+            );
+            return;
+          }
+          const resolved = policy?.resolvePrincipal
+            ? await policy.resolvePrincipal(req)
+            : undefined;
+          if (!resolved) {
+            throw new PierError(
+              'unauthorized',
+              '请在运行服务的机器上用 Pier 的 open 命令获取授权链接',
+              401,
+            );
+          }
+          principals.set(req, resolved);
+        }
+        const principal = principals.get(req);
+        if (principal?.role === 'user') {
+          const check = sessionActionForRoute(
+            req.method,
+            req.routeOptions.url,
+            req.params as Record<string, unknown> | undefined,
+            req.query as Record<string, unknown> | undefined,
+          );
+          if (check) {
+            await authorizePrincipalSession(principal, check.action, check.sessionId);
+          }
+        }
+      });
+      const isRemoteDevice = (deviceId?: string) =>
+        !!deviceId && deviceId !== (hub?.store.id ?? hostname());
+      const assertDeviceOwner = (req: object, deviceId: string) => {
+        const principal = principals.get(req);
+        if (principal?.role === 'user') {
+          const target = hub?.store.get(deviceId);
+          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (target.ownerId !== principal.id)
+            throw new PierError('device_access_denied', '无权访问该设备。', 403);
+        }
+      };
+      api.get<{ Querystring: { deviceId?: string } }>(
+        '/runtimes',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return service.remoteRuntimes(req.query.deviceId!);
+          }
+          return service.runtimeSources();
+        },
+      );
+      api.get<{ Querystring: { path?: string } }>(
+        '/directories',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                path: { type: 'string', maxLength: 1024 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          requireAdmin(req);
+          return listLocalDirectories(req.query.path);
+        },
+      );
+      api.get('/attention/dismissals', async (req) => {
+        const scope = principals.get(req)?.id ?? 'admin';
+        return { dismissals: journal.attentionDismissals(scope) };
+      });
+      api.post<{ Body: { items: Array<{ sessionId: string; updatedAt: string }> } }>(
+        '/attention/dismiss',
+        {
+          bodyLimit: 64 * 1024,
+          schema: {
+            body: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['items'],
+              properties: {
+                items: {
+                  type: 'array',
+                  minItems: 1,
+                  maxItems: 500,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['sessionId', 'updatedAt'],
+                    properties: {
+                      sessionId: { type: 'string', minLength: 1, maxLength: 512 },
+                      updatedAt: { type: 'string', minLength: 1, maxLength: 64 },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const scope = principals.get(req)?.id ?? 'admin';
+          return { dismissals: journal.dismissAttention(req.body.items, scope) };
+        },
+      );
+      api.post<{ Body: { sessionIds?: string[] } }>(
+        '/attention/restore',
+        {
+          bodyLimit: 32 * 1024,
+          schema: {
+            body: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                sessionIds: {
+                  type: 'array',
+                  maxItems: 500,
+                  items: { type: 'string', minLength: 1, maxLength: 512 },
+                },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const scope = principals.get(req)?.id ?? 'admin';
+          return { dismissals: journal.restoreAttention(req.body.sessionIds, scope) };
+        },
+      );
+      api.get<{ Querystring: { agent?: Agent; wireApi?: ProviderWireApi; deviceId?: string } }>(
+        '/providers',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                agent: { type: 'string', pattern: agentIdPattern.source },
+                wireApi: { enum: [...providerWireApis] },
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return service.remoteProviders(req.query.deviceId!, req.query.wireApi);
+          }
+          return providerStore.list({
+            ...(req.query.agent && { agent: req.query.agent }),
+            ...(req.query.wireApi && { wireApis: [req.query.wireApi] }),
+          });
+        },
+      );
+      api.post<{ Body: ProbeProviderDraftInput }>(
+        '/providers/probe',
+        {
+          bodyLimit: 32 * 1024,
+          schema: { body: probeProviderDraftSchema },
+        },
+        async (req) => {
+          requireAdmin(req);
+          return providerStore.probeDraft(req.body);
+        },
+      );
+      api.get<{
+        Params: { providerId: string };
+        Querystring: { refresh?: string; deviceId?: string };
+      }>(
+        '/providers/:providerId/models',
+        {
+          schema: {
+            params: providerIdParams,
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                refresh: { enum: ['1', 'true'] },
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return service.remoteProviderModels(
+              req.query.deviceId!,
+              req.params.providerId,
+              refresh,
+            );
+          }
+          return providerStore.replyModels(req.params.providerId, { refresh });
+        },
+      );
+      api.put<{ Params: { providerId: string }; Body: Omit<UpsertProviderInput, 'id'> }>(
+        '/providers/:providerId',
+        {
+          bodyLimit: 32 * 1024,
+          schema: { params: providerIdParams, body: upsertProviderSchema },
+        },
+        async (req) => {
+          requireAdmin(req);
+          return providerStore.upsert({ ...req.body, id: req.params.providerId });
+        },
+      );
+      api.delete<{ Params: { providerId: string } }>(
+        '/providers/:providerId',
+        { schema: { params: providerIdParams } },
+        async (req) => {
+          requireAdmin(req);
+          if (!providerStore.remove(req.params.providerId))
+            throw new PierError('provider_not_found', '模型通道不存在。', 404);
+          return { ok: true };
+        },
+      );
+      api.post<{ Params: { providerId: string } }>(
+        '/providers/:providerId/probe',
+        { schema: { params: providerIdParams } },
+        async (req) => {
+          requireAdmin(req);
+          return providerStore.probe(req.params.providerId);
+        },
+      );
+      api.get('/access/password/generated', async (req, reply) => {
+        requireAdmin(req);
+        reply.header('Cache-Control', 'no-store');
+        return { password: journal.generatedPassword() ?? null };
+      });
+      await api.register(fastifySSE.default);
+      if (hub) {
+        api.get('/devices', async (req) => {
+          const principal = principals.get(req);
+          const ownerScope = principal?.role === 'user' ? principal.id : undefined;
+          const joined = hub.store.joined();
+          const suggestedOrigin =
+            !joined && suggestOrigin ? await suggestOrigin().catch(() => undefined) : undefined;
+          return {
+            id: hub.store.id,
+            name: hub.store.name,
+            role: joined ? 'node' : 'hub',
+            ...(suggestedOrigin && { suggestedOrigin }),
+            ...(joined && {
+              hub: {
+                id: joined.id,
+                origin: joined.origin,
+                connection: node?.status() ?? 'disconnected',
+              },
+            }),
+            devices: hub.store.list(ownerScope).map((d) => ({
+              id: d.id,
+              name: d.name,
+              ...(d.ownerId && { ownerId: d.ownerId }),
+              ...(d.platform && { platform: d.platform }),
+              ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
+              lastSeen: d.lastSeen,
+              online: hub.online(d.id),
+            })),
+          };
+        });
+        api.post<{ Body: { origin: string } }>(
+          '/devices/invitation',
+          {
+            schema: {
+              body: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['origin'],
+                properties: { origin: { type: 'string', minLength: 1, maxLength: 2048 } },
+              },
+            },
+          },
+          async (req) => {
+            const principal = principals.get(req);
+            const ownerId = principal?.role === 'user' ? principal.id : undefined;
+            return {
+              link: invitationLink(
+                hubOrigin(req.body.origin),
+                hub.store.id,
+                hub.store.issueInvitation(ownerId),
+                req.body.origin.startsWith('https:') ? hub.publicPin : undefined,
+              ),
+              expiresIn: 600,
+            };
+          },
+        );
+        api.post<{ Body: { origin?: string } }>(
+          '/devices/pair-code',
+          {
+            schema: {
+              body: {
+                type: 'object',
+                additionalProperties: false,
+                properties: { origin: { type: 'string', minLength: 1, maxLength: 2048 } },
+              },
+            },
+          },
+          async (req): Promise<DevicePairCodeResult> => {
+            const principal = principals.get(req);
+            const ownerId = principal?.role === 'user' ? principal.id : undefined;
+            const code = hub.store.issueInvitation(ownerId);
+            const normalizedOrigin = req.body?.origin ? hubOrigin(req.body.origin) : undefined;
+            const pinFlag =
+              normalizedOrigin?.startsWith('https:') && hub.publicPin
+                ? ` --pin ${hub.publicPin}`
+                : '';
+            return {
+              code,
+              hubId: hub.store.id,
+              expiresIn: 600,
+              ...(normalizedOrigin && {
+                command: `pier connect --hub ${normalizedOrigin} --pair ${code}${pinFlag}`,
+              }),
+            };
+          },
+        );
+        if (node)
+          api.post<{ Body: { invitation: string } }>(
+            '/devices/join',
+            {
+              bodyLimit: 4096,
+              schema: {
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['invitation'],
+                  properties: { invitation: { type: 'string', minLength: 1, maxLength: 3000 } },
+                },
+              },
+            },
+            async (req) => {
+              requireAdmin(req);
+              const joined = await joinHub(hub.store, req.body.invitation);
+              await node.start();
+              return joined;
+            },
+          );
+        if (node)
+          api.post<{ Body: DevicePairRedeemInput }>(
+            '/devices/pair-with-code',
+            {
+              bodyLimit: 4096,
+              schema: { body: nodePairCodeRedeemSchema },
+            },
+            async (req) => {
+              requireAdmin(req);
+              const paired = await pairWithCode(hub.store, req.body);
+              await node.reconnect();
+              return paired;
+            },
+          );
+        if (node)
+          api.post<{ Body: DeviceEnrollInput }>(
+            '/devices/enroll',
+            {
+              bodyLimit: 8192,
+              schema: { body: nodeEnrollBodySchema },
+            },
+            async (req) => {
+              requireAdmin(req);
+              const enrolled = await enrollWithHub(hub.store, req.body);
+              await node.reconnect();
+              return enrolled;
+            },
+          );
+        if (node)
+          api.post('/devices/leave', async (req) => {
+            requireAdmin(req);
+            const force =
+              typeof req.body === 'object' &&
+              req.body !== null &&
+              (req.body as { force?: unknown }).force === true;
+            node.leaveRevoked(force);
+            return { ok: true };
+          });
+        api.delete<{ Querystring: { maxAgeDays?: string } }>(
+          '/devices/offline',
+          {
+            schema: {
+              querystring: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  maxAgeDays: { type: 'string', pattern: '^(?:0|[1-9][0-9]{0,2})$' },
+                },
+              },
+            },
+          },
+          async (req) => {
+            requireAdmin(req);
+            const days = req.query.maxAgeDays ? Math.min(365, Number(req.query.maxAgeDays)) : 7;
+            const removed = hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
+            for (const item of removed) events.removeDevice(item.id, item.sessions);
+            return { removed: removed.map((item) => item.id) };
+          },
+        );
+        api.patch<{ Params: { id: string }; Body: { name: string } }>(
+          '/devices/:id',
+          {
+            schema: {
+              params: {
+                type: 'object',
+                required: ['id'],
+                properties: { id: { type: 'string', format: 'uuid' } },
+              },
+              body: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['name'],
+                properties: { name: { type: 'string', minLength: 1, maxLength: 128 } },
+              },
+            },
+          },
+          async (req) => {
+            const { id } = req.params;
+            const previous = hub.store.get(id);
+            const principal = principals.get(req);
+            if (principal?.role === 'user') {
+              if (!previous) throw new PierError('device_not_found', '设备不存在。', 404);
+              if (previous.ownerId !== principal.id)
+                throw new PierError('device_access_denied', '无权操作该设备。', 403);
+            }
+            const name = hub.store.rename(id, req.body.name);
+            if (previous && previous.name !== name)
+              events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
+            return { id, name };
+          },
+        );
+        api.delete<{ Params: { id: string } }>(
+          '/devices/:id',
+          {
+            schema: {
+              params: {
+                type: 'object',
+                required: ['id'],
+                properties: { id: { type: 'string', format: 'uuid' } },
+              },
+            },
+          },
+          async (req) => {
+            const existing = hub.store.get(req.params.id);
+            const principal = principals.get(req);
+            if (principal?.role === 'user') {
+              if (!existing) throw new PierError('device_not_found', '设备不存在。', 404);
+              if (existing.ownerId !== principal.id)
+                throw new PierError('device_access_denied', '无权操作该设备。', 403);
+            }
+            const sessions = existing?.sessions ?? [];
+            if (!hub.revoke(req.params.id))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            events.removeDevice(req.params.id, sessions);
+            return { ok: true };
+          },
+        );
+      }
+      eventRoutes(
+        api,
+        events,
+        service,
+        shutdown.signal,
+        (req) => {
+          const grant = shareGrants.get(req);
+          return !grant || !!journal.resolveShareSession(grant.token);
+        },
+        (req, sessionId) => {
+          const principal = principals.get(req);
+          if (!principal || principal.role === 'admin') return true;
+          const querySession = (req.query as { session?: string } | undefined)?.session;
+          if (typeof querySession === 'string') return sessionId === querySession;
+          return resolveSessionOwner(hub, sessionId).ownerId === principal.id;
+        },
+      );
+      sessionImageRoutes(api, service);
+      api.get<{ Params: { id: string; key: string } }>(
+        '/sessions/:id/visualizations/:key',
+        {
+          schema: {
+            params: {
+              type: 'object',
+              required: ['id', 'key'],
+              properties: {
+                id: { type: 'string', maxLength: 200 },
+                key: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+              },
+            },
+          },
+        },
+        async (req) => ({ html: await service.readHtml(req.params.id, req.params.key) }),
+      );
+      const creationFields = (sources: ReturnType<PierService['pierCreationSources']>) => ({
+        ...(sources.length > 0 && {
+          creationAgents: sources.map(({ agent }) => agent),
+          creationAgentLabels: Object.fromEntries(
+            sources.flatMap(({ agent, label }) => (label ? [[agent, label]] : [])),
+          ),
+        }),
+      });
+      agentReadRoutes(
+        api,
+        service,
+        events,
+        directory,
+        {
+          id: hub?.store.id ?? hostname(),
+          name: hub?.store.name ?? hostname(),
+          role: 'center',
+          online: true,
+          ...creationFields(service.pierCreationSources()),
+        },
+        () =>
+          hub?.store.list().map((d) => {
+            return {
+              id: d.id,
+              name: d.name,
+              role: 'node',
+              online: hub.online(d.id),
+              ...creationFields(hub.pierCreationSources(d.id)),
+            };
+          }) ?? [],
+        () => !!hub?.store.joined(),
+        (req, detail) => {
+          const grant = shareGrants.get(req);
+          return grant ? sanitizeSharedDetail(detail, grant) : detail;
+        },
+        (req) => {
+          const principal = principals.get(req);
+          if (!principal || principal.role === 'admin') return undefined;
+          return {
+            key: 'user:' + principal.id,
+            includeCenter: false,
+            devices: () =>
+              hub?.store.list(principal.id).map((d) => ({
+                id: d.id,
+                name: d.name,
+                role: 'node' as const,
+                online: hub.online(d.id),
+                ...creationFields(hub.pierCreationSources(d.id)),
+              })) ?? [],
+            filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
+          };
+        },
+      );
+      api.post('/workspace/sessions', async (req) => {
+        const parsed = agentToolInputs.workspace_session_create.safeParse(req.body);
+        if (!parsed.success) throw new PierError('invalid_request', '新会话请求无效。', 400);
+        if (hub?.store.joined())
+          throw new PierError('workspace_requires_center', '请通过汇总中心新建会话。', 409);
+        const { deviceId, mentions, ...creation } = parsed.data;
+        const principal = principals.get(req);
+        if (principal?.role === 'user') {
+          const target = hub?.store.get(deviceId);
+          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (target.ownerId !== principal.id)
+            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+        }
+        const localDeviceId = hub?.store.id ?? hostname();
+        const isTargetRemote = deviceId !== localDeviceId;
+        const resolvedMentions = mentions?.length
+          ? await resolveAndFormatMentions({
+              text: creation.text,
+              mentions,
+              receiverDeviceId: isTargetRemote ? deviceId : undefined,
+              receiverHasMcp: !!creation.pierMcp,
+              service,
+              directory,
+              authorizeMention:
+                principal?.role === 'user'
+                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId)
+                  : undefined,
+            })
+          : undefined;
+        const effectiveCreation = resolvedMentions
+          ? { ...creation, text: resolvedMentions.text }
+          : creation;
+        if (isTargetRemote) {
+          if (!(service instanceof FederatedService))
+            throw new PierError('device_not_found', '设备不存在。', 404);
+          return service.createRemoteSession(deviceId, effectiveCreation);
+        }
+        if (hub?.store.operationRoute(effectiveCreation.requestId))
+          throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+        return createNativeSession(service, journal, events, effectiveCreation);
+      });
+      api.post(
+        '/agent-tools',
+        {
+          bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
+        },
+        async (req) => {
+          const call = parseAgentToolCall(req.body);
+          if (hub?.store.joined()) {
+            if (!node) throw new PierError('hub_unreachable', '此采集节点未启动设备连接。', 503);
+            return node.callAgentTool(call);
+          }
+          const principal = principals.get(req);
+          return executeAgentTool(call, principal?.role === 'user' ? { principal } : undefined);
+        },
+      );
+      api.get<{ Params: { agent: Agent } }>(
+        '/sources/:agent/creation-capabilities',
+        {
+          schema: {
+            params: {
+              type: 'object',
+              required: ['agent'],
+              properties: { agent: { type: 'string', pattern: agentIdPattern.source } },
+            },
+          },
+        },
+        async (req) => service.creationCapabilities(req.params.agent),
+      );
+      api.get<{
+        Params: { agent: Agent };
+        Querystring: { cwd: string; provider?: string; deviceId?: string };
+      }>(
+        '/sources/:agent/create-models',
+        {
+          schema: {
+            params: {
+              type: 'object',
+              required: ['agent'],
+              properties: { agent: { type: 'string', pattern: agentIdPattern.source } },
+            },
+            querystring: {
+              type: 'object',
+              required: ['cwd'],
+              additionalProperties: false,
+              properties: {
+                cwd: { type: 'string', minLength: 1, maxLength: 4096 },
+                provider: { type: 'string', pattern: providerIdPattern.source },
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return service.remoteCreateModels(
+              req.query.deviceId!,
+              req.params.agent,
+              req.query.cwd,
+              req.query.provider,
+            );
+          }
+          return req.query.provider && req.query.provider !== nativeProviderId
+            ? providerStore.replyModels(req.query.provider)
+            : service.createModels(req.params.agent, req.query.cwd);
+        },
+      );
+      api.get<{ Params: { agent: Agent }; Querystring: { deviceId?: string } }>(
+        '/sources/:agent/permission-modes',
+        {
+          schema: {
+            params: {
+              type: 'object',
+              required: ['agent'],
+              properties: { agent: { type: 'string', pattern: agentIdPattern.source } },
+            },
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return service.remotePermissionModes(req.query.deviceId!, req.params.agent);
+          }
+          return service.permissionModes(req.params.agent);
+        },
+      );
+      api.get('/sessions', async (req, reply) => {
+        const principal = principals.get(req);
+        const rawResult = await directory.read();
+        const result = filterCatalogForPrincipal(rawResult, principal);
+        req.log.debug(
+          { sessions: result.sessions.length, revision: result.catalog.revision },
+          'pier.catalog.read',
+        );
+        reply.header('Cache-Control', 'private, no-store');
+        const discoveryKey =
+          principal?.role === 'user' ? 'sessions-v1/user/' + principal.id : 'sessions-v1';
+        return writeDiscovery(req, reply, discoveryKey, { ...result, machineId: hostname() });
+      });
+      api.post('/sessions/refresh', async (req) => {
+        requireAdmin(req);
+        const request = events.requestCatalog();
+        observer.wake();
+        return { ...(await directory.read(request)), machineId: hostname() };
+      });
+      api.post<{ Body: { sessionIds: string[] } }>(
+        '/sessions/status',
+        {
+          bodyLimit: 32 * 1024,
+          schema: { body: batchSessionStatusSchema },
+        },
+        async (req): Promise<{ statuses: SessionStatusSummary[] }> => {
+          const principal = principals.get(req);
+          const catalog = await directory.read();
+          const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
+          const statuses: SessionStatusSummary[] = [];
+          for (const id of req.body.sessionIds) {
+            if (principal?.role === 'user') {
+              try {
+                await authorizePrincipalSession(principal, 'read', id);
+              } catch {
+                statuses.push({ sessionId: id, found: false });
+                continue;
+              }
+            }
+            const found = byId.get(id);
+            if (!found) {
+              statuses.push({ sessionId: id, found: false });
+              continue;
+            }
+            const storedDevice = found.device ? hub?.store.get(found.device.id) : undefined;
+            statuses.push({
+              sessionId: id,
+              found: true,
+              title: found.title,
+              agent: found.agent,
+              cwd: found.cwd,
+              updatedAt: found.updatedAt,
+              activity: found.activity,
+              ...(found.device && {
+                device: {
+                  id: found.device.id,
+                  name: found.device.name,
+                  online: found.device.online,
+                  ...(storedDevice?.platform && { platform: storedDevice.platform }),
+                },
+              }),
+            });
+          }
+          return { statuses };
+        },
+      );
+      api.post<{
+        Body: {
+          agent: Agent;
+          cwd: string;
+          text: string;
+          requestId: string;
+          images?: ReplyImage[];
+          settings?: ReplySettings;
+          mentions?: SessionMention[];
+          pierMcp?: PierMcpAccess;
+        };
+      }>(
+        '/sessions',
+        {
+          bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
+          schema: {
+            body: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['agent', 'cwd', 'text', 'requestId'],
+              properties: {
+                agent: { type: 'string', pattern: agentIdPattern.source },
+                cwd: { type: 'string', minLength: 1, maxLength: 4096 },
+                text: { type: 'string', maxLength: 64000 },
+                requestId: { type: 'string', format: 'uuid' },
+                images: replyImageSchema,
+                settings: replySettingsSchema,
+                mentions: sessionMentionsSchema,
+                pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+              },
+            },
+          },
+        },
+        async (req) => {
+          requireAdmin(req);
+          if (hub?.store.operationRoute(req.body.requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          const { mentions, ...rest } = req.body;
+          const resolved = mentions?.length
+            ? await resolveAndFormatMentions({
+                text: rest.text,
+                mentions,
+                receiverDeviceId: undefined,
+                receiverHasMcp: !!rest.pierMcp,
+                service,
+                directory,
+              })
+            : undefined;
+          return createNativeSession(
+            service,
+            journal,
+            events,
+            resolved ? { ...rest, text: resolved.text } : rest,
+          );
+        },
+      );
+      api.get<{ Params: { id: string }; Querystring: TranscriptReadOptions & { turns?: string } }>(
+        '/sessions/:id',
+        {
+          schema: {
+            params,
+            querystring: {
+              type: 'object',
+              properties: { turns: historyTurnCounts, toolBodies: toolBodyMode },
+            },
+          },
+        },
+        async (req) => {
+          const options = {
+            recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
+            toolBodies: req.query.toolBodies,
+          };
+          const rawDetail = await events.read(req.params.id, () =>
+            service.read(req.params.id, options),
+          );
+          const grant = shareGrants.get(req);
+          const detail = grant ? sanitizeSharedDetail(rawDetail, grant) : rawDetail;
+          req.log.debug(
+            {
+              agent: detail.session.agent,
+              access: detail.access.mode,
+              messages: detail.messages.length,
+              turns: detail.turns?.length,
+              windowed: !!detail.history,
+              activity: detail.session.activity?.state,
+            },
+            'pier.read',
+          );
+          return detail;
+        },
+      );
+      api.get<{
+        Params: { id: string };
+        Querystring: TranscriptReadOptions & { before: string; turns: string };
+      }>(
+        '/sessions/:id/history',
+        {
+          schema: {
+            params,
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['before', 'turns'],
+              properties: {
+                turns: historyTurnCounts,
+                toolBodies: toolBodyMode,
+                before: { type: 'string', minLength: 1, maxLength: historyLimits.cursorLength },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const page = await service.readHistory(req.params.id, {
+            before: req.query.before,
+            turns: Number(req.query.turns),
+            toolBodies: req.query.toolBodies,
+          });
+          req.log.debug(
+            {
+              messages: page.messages.length,
+              turns: page.turns?.length,
+              hasEarlier: !!page.history?.before,
+            },
+            'pier.history.read',
+          );
+          return page;
+        },
+      );
+      api.get<{ Params: { id: string }; Querystring: ToolBodyRef }>(
+        '/sessions/:id/tool-body',
+        {
+          schema: {
+            params,
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['turnId', 'itemId', 'revision'],
+              properties: {
+                turnId: { type: 'string', minLength: 1, maxLength: 256 },
+                itemId: { type: 'string', minLength: 1, maxLength: 256 },
+                revision: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const body = await service.readToolBody(req.params.id, req.query);
+          req.log.debug({ turn: req.query.turnId, item: req.query.itemId }, 'pier.tool_body.read');
+          return body;
+        },
+      );
+      api.get<{ Params: { id: string } }>(
+        '/sessions/:id/live',
+        { schema: { params } },
+        async (req) => {
+          const { id } = req.params;
+          if (service instanceof FederatedService && parseRemote(id)) return service.remoteLive(id);
+          await service.authorize(id);
+          return events.readLive(id);
+        },
+      );
+      api.get<{ Params: { id: string } }>(
+        '/sessions/:id/models',
+        { schema: { params } },
+        async (req) => service.replyModels(req.params.id),
+      );
+      api.get<{ Params: { id: string } }>(
+        '/sessions/:id/permission-modes',
+        { schema: { params } },
+        async (req) => service.sessionPermissionModes(req.params.id),
+      );
+      api.post<{
+        Params: { id: string };
+        Body: {
+          text: string;
+          requestId: string;
+          images?: ReplyImage[];
+          settings?: ReplySettings;
+          mentions?: SessionMention[];
+        };
+      }>(
+        '/sessions/:id/messages',
+        {
+          schema: { params, body },
+          bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
+        },
+        async (req) => {
+          const { text: rawText, requestId, images, settings, mentions } = req.body;
+          assertMentionsAllowed(shareGrants.has(req), mentions);
+          if (!rawText.trim() && !images?.length && !mentions?.length)
+            throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+          let text = rawText;
+          if (mentions?.length) {
+            const principal = principals.get(req);
+            const catalog = await directory.read().catch(() => ({ sessions: [] }));
+            const receiver = catalog.sessions.find((s) => s.id === req.params.id);
+            const resolved = await resolveAndFormatMentions({
+              text: rawText,
+              mentions,
+              receiverSessionId: req.params.id,
+              receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
+              receiverHasMcp: !!receiver?.pierMcp,
+              service,
+              directory,
+              authorizeMention:
+                principal?.role === 'user'
+                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId)
+                  : undefined,
+            });
+            text = resolved.text;
+          }
+          if (service instanceof FederatedService && parseRemote(req.params.id))
+            return service.dispatchRemote(req.params.id, 'message', requestId, {
+              text,
+              ...(images?.length && { images }),
+              ...(settings && { settings }),
+            });
+          if (hub?.store.operationRoute(requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          // Authorize before serving a retained receipt, including after a change of project scope.
+          const { cwd, agent, deliver } = await service.prepareSend(
+            req.params.id,
+            text,
+            images,
+            settings,
+            requestId,
+          );
+          const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
+          const receipt = await journal.dispatch(
+            req.params.id,
+            text,
+            requestId,
+            () => {
+              req.log.info(
+                { session: req.params.id, operationId: requestId },
+                'pier.send.dispatch',
+              );
+              return deliver((update) =>
+                events.stream({ id: req.params.id, cwd, agent }, requestId, update),
+              );
+            },
+            { cwd, kind: 'message', images: fingerprints, settings },
+          );
+          req.log.info(
+            {
+              session: req.params.id,
+              operationId: requestId,
+              nativeTurn: receipt.turnId,
+              turnStatus: receipt.turnStatus,
+            },
+            'pier.send.acknowledged',
+          );
+          return receipt;
+        },
+      );
+      api.post<{
+        Params: { id: string };
+        Body: {
+          text?: string;
+          images?: ReplyImage[];
+          settings?: ReplySettings;
+          mentions?: SessionMention[];
+          pierMcp?: PierMcpAccess;
+          requestId: string;
+        };
+      }>(
+        '/sessions/:id/fork',
+        {
+          bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
+          schema: { params, body: forkBodySchema },
+        },
+        async (req) => {
+          const { text: rawText, images, settings, mentions, pierMcp, requestId } = req.body;
+          assertMentionsAllowed(shareGrants.has(req), mentions);
+          let text = rawText;
+          if (mentions?.length) {
+            const principal = principals.get(req);
+            const catalog = await directory.read().catch(() => ({ sessions: [] }));
+            const receiver = catalog.sessions.find((s) => s.id === req.params.id);
+            const resolved = await resolveAndFormatMentions({
+              text: rawText ?? '',
+              mentions,
+              receiverSessionId: req.params.id,
+              receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
+              receiverHasMcp: !!(pierMcp ?? receiver?.pierMcp),
+              service,
+              directory,
+              authorizeMention:
+                principal?.role === 'user'
+                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId)
+                  : undefined,
+            });
+            text = resolved.text;
+          }
+          if (service instanceof FederatedService && parseRemote(req.params.id))
+            return service.remoteFork(req.params.id, {
+              text,
+              images,
+              settings,
+              pierMcp,
+              requestId,
+            });
+          if (hub?.store.operationRoute(requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          const prepared = await service.prepareFork(req.params.id, {
+            text,
+            images,
+            settings,
+            pierMcp,
+            requestId,
+          });
+          const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
+          const receipt = await journal.dispatch(
+            prepared.session,
+            text ?? '',
+            requestId,
+            () => {
+              req.log.info(
+                {
+                  sourceSession: req.params.id,
+                  operationId: requestId,
+                  provider: settings?.provider,
+                },
+                'pier.fork.dispatch',
+              );
+              return prepared.deliver((id, update) =>
+                events.stream({ id, cwd: prepared.cwd, agent: prepared.agent }, requestId, update),
+              );
+            },
+            {
+              cwd: prepared.cwd,
+              kind: 'fork',
+              images: fingerprints,
+              settings,
+              creation: true,
+              sourceSession: req.params.id,
+              pierMcp,
+            },
+          );
+          observer.wake();
+          req.log.info(
+            {
+              sourceSession: req.params.id,
+              forkedSession: receipt.sessionId,
+              operationId: requestId,
+              provider: settings?.provider,
+            },
+            'pier.fork.acknowledged',
+          );
+          return receipt;
+        },
+      );
+      api.post<{ Params: { id: string }; Body: { turnId: string; requestId: string } }>(
+        '/sessions/:id/interrupt',
+        {
+          schema: {
+            params,
+            body: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['turnId', 'requestId'],
+              properties: {
+                turnId: { type: 'string', minLength: 1, maxLength: 256, pattern: '\\S' },
+                requestId: { type: 'string', format: 'uuid' },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const { turnId, requestId } = req.body;
+          if (service instanceof FederatedService && parseRemote(req.params.id))
+            return service.dispatchRemote(req.params.id, 'interrupt', requestId, { turnId });
+          if (hub?.store.operationRoute(requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          const { cwd, deliver } = await service.prepareInterrupt(req.params.id, turnId);
+          const receipt = await journal.dispatch(req.params.id, turnId, requestId, deliver, {
+            cwd,
+            kind: 'interrupt',
+          });
+          req.log.info(
+            { session: req.params.id, operationId: requestId, nativeTurn: turnId },
+            'pier.interrupt.acknowledged',
+          );
+          return receipt;
+        },
+      );
+      // Inspection is an explicit join to the original owner and may subscribe this client.
+      api.post<{ Params: { id: string } }>(
+        '/sessions/:id/approvals/inspect',
+        { schema: { params } },
+        async (req) => service.inspectApprovals(req.params.id),
+      );
+      api.post<{
+        Params: { id: string };
+        Body: { key: string; decision: 'accept' | 'decline'; requestId: string };
+      }>(
+        '/sessions/:id/approvals/decision',
+        {
+          schema: {
+            params,
+            body: {
+              type: 'object',
+              required: ['key', 'decision', 'requestId'],
+              additionalProperties: false,
+              properties: {
+                key: { type: 'string', minLength: 1, maxLength: 4096 },
+                decision: { enum: ['accept', 'decline'] },
+                requestId: { type: 'string', format: 'uuid' },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const { key, decision, requestId } = req.body;
+          if (service instanceof FederatedService && parseRemote(req.params.id)) {
+            await service.dispatchRemote(req.params.id, 'approval', requestId, { key, decision });
+            return { ok: true };
+          }
+          if (hub?.store.operationRoute(requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          const { cwd, deliver } = await service.prepareDecision(req.params.id, key, decision);
+          await journal.dispatch(
+            req.params.id,
+            JSON.stringify([key, decision]),
+            requestId,
+            deliver,
+            {
+              cwd,
+              kind: 'approval',
+            },
+          );
+          req.log.info(
+            { session: req.params.id, operationId: requestId, decision },
+            'pier.approval.returned',
+          );
+          return { ok: true };
+        },
+      );
+      api.post<{
+        Params: { id: string };
+        Body: { until?: SessionWaitUntil; afterCursor?: number; timeoutSeconds?: number };
+      }>(
+        '/sessions/:id/wait',
+        {
+          bodyLimit: 4096,
+          schema: { params, body: sessionWaitSchema },
+        },
+        async (req, reply): Promise<SessionWaitResult> => {
+          const sessionId = req.params.id;
+          const until: SessionWaitUntil = req.body?.until ?? 'turn_end';
+          const timeoutSeconds = req.body?.timeoutSeconds ?? 30;
+          const startCursor = events.bounds().last;
+          const detail = await service.read(sessionId, { recentTurns: 1, toolBodies: 'on-demand' });
+          let activity: Activity = detail.session.activity;
+          let seenCursor = req.body?.afterCursor ?? startCursor;
+
+          const scanReplay = (): SessionWaitResult | undefined => {
+            while (true) {
+              const page = events.replay(seenCursor, sessionId);
+              if (page.reset !== undefined) {
+                seenCursor = page.reset;
+                return undefined;
+              }
+              for (const row of page.rows) {
+                seenCursor = row.event.cursor;
+                if (row.event.activity) activity = row.event.activity;
+                const reason = matchesWaitEvent(until, row.event);
+                if (reason) {
+                  return {
+                    sessionId,
+                    matched: true,
+                    timedOut: false,
+                    reason,
+                    activity: activityAfterEvent(row.event, activity),
+                    cursor: row.event.cursor,
+                  };
+                }
+              }
+              if (page.rows.length < 128) return undefined;
+            }
+          };
+
+          if (req.body?.afterCursor !== undefined) {
+            const matched = scanReplay();
+            if (matched) return matched;
+          }
+          if (until === 'idle' && activity.state === 'idle') {
+            return {
+              sessionId,
+              matched: true,
+              timedOut: false,
+              reason: 'already_idle',
+              activity,
+              cursor: events.bounds().last,
+            };
+          }
+          if (until === 'approval' && activity.state === 'waiting-approval') {
+            return {
+              sessionId,
+              matched: true,
+              timedOut: false,
+              reason: 'already_waiting_approval',
+              activity,
+              cursor: events.bounds().last,
+            };
+          }
+
+          return await new Promise<SessionWaitResult>((resolve) => {
+            let settled = false;
+            const grant = shareGrants.get(req);
+            let timer: NodeJS.Timeout | undefined;
+            let poll: NodeJS.Timeout | undefined;
+            let unsubscribe: (() => void) | undefined;
+
+            const finish = (result: SessionWaitResult) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              if (poll) clearInterval(poll);
+              unsubscribe?.();
+              shutdown.signal.removeEventListener('abort', onAbort);
+              reply.raw.removeListener('close', onClose);
+              resolve(result);
+            };
+            const onAbort = () =>
+              finish({
+                sessionId,
+                matched: false,
+                timedOut: true,
+                reason: 'aborted',
+                activity,
+                cursor: seenCursor,
+              });
+            const onClose = () => {
+              if (!reply.raw.writableEnded) onAbort();
+            };
+
+            unsubscribe = events.subscribe(({ event }) => {
+              if (event.sessionId !== sessionId || event.cursor <= seenCursor) return;
+              seenCursor = event.cursor;
+              if (event.activity) activity = event.activity;
+              const reason = matchesWaitEvent(until, event);
+              if (reason) {
+                finish({
+                  sessionId,
+                  matched: true,
+                  timedOut: false,
+                  reason,
+                  activity: activityAfterEvent(event, activity),
+                  cursor: event.cursor,
+                });
+              }
+            });
+
+            const postSubscribeMatch = scanReplay();
+            if (postSubscribeMatch) {
+              finish(postSubscribeMatch);
+              return;
+            }
+            if (shutdown.signal.aborted) {
+              onAbort();
+              return;
+            }
+
+            shutdown.signal.addEventListener('abort', onAbort, { once: true });
+            reply.raw.once('close', onClose);
+            poll = setInterval(() => {
+              if (grant && !journal.resolveShareSession(grant.token)) {
+                finish({
+                  sessionId,
+                  matched: false,
+                  timedOut: true,
+                  reason: 'revoked',
+                  activity,
+                  cursor: seenCursor,
+                });
+                return;
+              }
+              const hit = scanReplay();
+              if (hit) finish(hit);
+            }, 500);
+            poll.unref();
+            timer = setTimeout(() => {
+              finish({
+                sessionId,
+                matched: false,
+                timedOut: true,
+                reason: 'timeout',
+                activity,
+                cursor: Math.max(seenCursor, events.bounds().last),
+              });
+            }, timeoutSeconds * 1000);
+            timer.unref();
+          });
+        },
+      );
+      api.get<{ Params: { requestId: string } }>(
+        '/operations/:requestId',
+        {
+          schema: {
+            params: {
+              type: 'object',
+              required: ['requestId'],
+              properties: { requestId: { type: 'string', format: 'uuid' } },
+            },
+          },
+        },
+        async (req) => {
+          const grant = shareGrants.get(req);
+          const principal = principals.get(req);
+          if (service instanceof FederatedService) {
+            const remote = await service.remoteOperation(req.params.requestId);
+            if (remote) {
+              if (grant && remote.sessionId !== grant.sessionId)
+                throw new PierError(
+                  'share_scope_denied',
+                  '当前分享权限仅限访问指定的单个会话。',
+                  403,
+                );
+              if (principal?.role === 'user') {
+                await authorizePrincipalSession(principal, 'read', remote.sessionId);
+              }
+              return remote;
+            }
+          }
+          const operation = journal.operation(req.params.requestId, (id, cwd) =>
+            service.authorizeRecord(id, cwd),
+          );
+          if (grant && operation.sessionId !== grant.sessionId)
+            throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+          if (principal?.role === 'user') {
+            await authorizePrincipalSession(principal, 'read', operation.sessionId);
+          }
+          return operation;
+        },
+      );
+      api.get<{ Params: { id: string } }>(
+        '/sessions/:id/grants',
+        { schema: { params } },
+        async (req) => {
+          await verifyShareableSession(req.params.id);
+          return journal.listSessionGrants(req.params.id);
+        },
+      );
+      api.post<{
+        Params: { id: string };
+        Body: { mode?: ShareMode; ttlSeconds?: number; subject?: string };
+      }>(
+        '/sessions/:id/grants',
+        {
+          bodyLimit: 4096,
+          schema: { params, body: createGrantSchema },
+        },
+        async (req) => {
+          await verifyShareableSession(req.params.id);
+          const mode: ShareMode = req.body?.mode ?? 'read-only';
+          return journal.issueSessionGrant(req.params.id, mode, {
+            ttlSeconds: req.body?.ttlSeconds,
+            subject: req.body?.subject,
+          });
+        },
+      );
+      api.delete<{ Params: { id: string; grantId: string } }>(
+        '/sessions/:id/grants/:grantId',
+        { schema: { params: sessionGrantParams } },
+        async (req) => {
+          if (!journal.revokeSessionGrant(req.params.id, req.params.grantId))
+            throw new PierError('grant_not_found', '该会话授权凭证不存在。', 404);
+          return { ok: true };
+        },
+      );
+      api.get<{ Params: { id: string } }>(
+        '/sessions/:id/shares',
+        { schema: { params } },
+        async (req) => {
+          await verifyShareableSession(req.params.id);
+          return journal.listSessionShares(req.params.id);
+        },
+      );
+      api.post<{
+        Params: { id: string };
+        Body: { password: string; mode?: ShareMode; ttlHours?: number | null };
+      }>(
+        '/sessions/:id/shares',
+        {
+          bodyLimit: 8192,
+          schema: { params, body: createShareSchema },
+        },
+        async (req) => {
+          await verifyShareableSession(req.params.id);
+          const mode: ShareMode = req.body.mode ?? 'read-only';
+          const verifier = await hashNewPassword(req.body.password);
+          const expiresAtMs =
+            req.body.ttlHours != null
+              ? Date.now() + Math.round(req.body.ttlHours * 3600 * 1000)
+              : null;
+          return journal.createSessionShare(req.params.id, mode, verifier, expiresAtMs);
+        },
+      );
+      api.patch<{ Params: { id: string; shareId: string }; Body: { password: string } }>(
+        '/sessions/:id/shares/:shareId',
+        {
+          bodyLimit: 8192,
+          schema: { params: sessionShareParams, body: sharePasswordSchema },
+        },
+        async (req) => {
+          await verifyShareableSession(req.params.id);
+          const verifier = await hashNewPassword(req.body.password);
+          if (!journal.updateSessionSharePassword(req.params.id, req.params.shareId, verifier))
+            throw new PierError('share_not_found', '该分享链接不存在或已过期。', 404);
+          return { ok: true };
+        },
+      );
+      api.delete<{ Params: { id: string; shareId: string } }>(
+        '/sessions/:id/shares/:shareId',
+        { schema: { params: sessionShareParams } },
+        async (req) => {
+          if (!journal.revokeSessionShare(req.params.id, req.params.shareId))
+            throw new PierError('share_not_found', '该分享链接不存在。', 404);
+          return { ok: true };
+        },
+      );
+    },
+    { prefix: '/api' },
+  );
+  if (webRoot) {
+    if (!existsSync(join(webRoot, 'index.html')))
+      throw new Error('缺少 Web 构建产物，请先运行 pnpm build');
+    app.register(serveStatic, { root: webRoot });
+  }
+  app.addHook('onClose', async () => {
+    try {
+      await node?.close();
+      await observer.close();
+      await service.close();
+      await hub?.close();
+      await providerStore.close();
+    } finally {
+      unsubscribeOnEvent?.();
+      for (const unsubscribe of nativeDiagnostics) unsubscribe();
+      events.close();
+      journal.close();
+      hub?.store.close();
+    }
+  });
+  return app;
+}

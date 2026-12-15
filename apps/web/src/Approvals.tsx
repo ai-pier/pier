@@ -1,0 +1,102 @@
+import { useState } from 'react';
+import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query';
+import type { Approval, Decision, Session } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import { pierKeys } from './pier-cache.ts';
+import { agentName, problem } from './environment.ts';
+
+const decisionNames: Record<Decision, string> = { accept: '允许这一次', decline: '拒绝' };
+
+export function Approvals({ session, client }: { session: Session; client: PierClient }) {
+  const cache = useQueryClient();
+  const mutationKey = ['review', session.id];
+  const busy = useIsMutating({ mutationKey }) > 0;
+  const [cards, setCards] = useState<Approval[]>([]);
+  const [notice, setNotice] = useState('');
+  const [failure, setFailure] = useState('');
+
+  function clearFeedback() {
+    setFailure('');
+    setNotice('');
+  }
+  function onError(err: unknown) {
+    // The native request may already have been cleared by another client.
+    setCards([]);
+    setFailure(problem(err));
+  }
+  const inspect = useMutation({
+    mutationKey,
+    mutationFn: () => client.approvals(session.id),
+    onMutate: () => {
+      clearFeedback();
+      setCards([]);
+    },
+    onSuccess: (list) => {
+      setCards(list);
+      if (list.length === 0) setNotice('当前没有待确认操作。');
+    },
+    onError,
+  });
+  const decide = useMutation({
+    mutationKey,
+    mutationFn: ({ card, choice }: { card: Approval; choice: Decision }) =>
+      client.decide(session.id, card.key, choice),
+    onMutate: clearFeedback,
+    onSuccess: (_receipt, { card, choice }) => {
+      setCards((items) => items.filter((item) => item.key !== card.key));
+      setNotice('已将“' + decisionNames[choice] + '”的决定发回原会话。执行结果请看后续对话记录。');
+      void cache.invalidateQueries({ queryKey: pierKeys.session(session.id) });
+    },
+    onError,
+  });
+  return (
+    <section className="approvals" aria-label="原生权限请求">
+      <div className="reading">
+        <div className="approvals-bar">
+          <button
+            type="button"
+            className="review-trigger"
+            data-testid="inspect-approvals"
+            disabled={busy}
+            onClick={() => {
+              if (!cache.isMutating({ mutationKey })) inspect.mutate();
+            }}
+          >
+            查看待确认操作
+          </button>
+          <span role="status" className="review-note">
+            {busy ? '正在联系原会话…' : notice}
+          </span>
+        </div>
+        {failure && (
+          <p role="alert" className="problem">
+            {failure}
+          </p>
+        )}
+        {cards.map((card) => (
+          <article className="approval-card" data-testid="approval-card" key={card.key}>
+            <div className="review-origin">
+              {agentName(session.agent, session.agentLabel)} · {session.cwd}
+            </div>
+            <h3>{card.title}</h3>
+            <pre>{card.description}</pre>
+            <div className="decision-actions">
+              {card.choices.map((choice) => (
+                <button
+                  type="button"
+                  key={choice}
+                  disabled={busy}
+                  onClick={() => {
+                    if (!cache.isMutating({ mutationKey })) decide.mutate({ card, choice });
+                  }}
+                >
+                  {decisionNames[choice]}
+                </button>
+              ))}
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}

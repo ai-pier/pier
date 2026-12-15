@@ -1,0 +1,39 @@
+import type { ReactNode } from 'react';
+import type { ParsedSessionMention } from '@ai-pier/core';
+import { UserBubble } from './flow/UserBubble.tsx';
+
+export interface SubmissionPreviewProps {
+  /** The same operation identity sent to the source; this preview is not a native receipt. */
+  requestId: string;
+  text: string;
+  at?: string;
+  attachments?: ReactNode;
+  mentions?: readonly ParsedSessionMention[];
+  onOpenMention?: (mention: ParsedSessionMention) => void;
+  accepted?: boolean;
+}
+
+/** A locally submitted message, kept separate from the source's authoritative history. */
+export function SubmissionPreview({
+  requestId,
+  text,
+  at,
+  attachments,
+  mentions,
+  onOpenMention,
+  accepted,
+}: SubmissionPreviewProps) {
+  return (
+    <div data-pier-ui="" data-testid="submission-preview">
+      <UserBubble
+        messages={[{ id: 'submission:' + requestId, role: 'user', text, at }]}
+        attachments={attachments}
+        mentions={mentions}
+        onOpenMention={onOpenMention}
+      />
+      <div className="flow-submission-status" role="status">
+        {accepted ? '已发送，正在同步会话记录' : '正在提交，等待原生会话确认'}
+      </div>
+    </div>
+  );
+}

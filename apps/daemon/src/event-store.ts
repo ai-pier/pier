@@ -1,0 +1,932 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  CatalogScan,
+  Activity,
+  Agent,
+  Detail,
+  PierEvent,
+  EventKind,
+  HistoryObservation,
+  HistoryObservationRequest,
+  Message,
+  LiveConversation,
+  LiveMessage,
+  NativeLiveText,
+  NativeTransition,
+  NativeStreamUpdate,
+  ObservedTurn,
+  Session,
+  SessionList,
+} from '@ai-pier/core';
+import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
+
+type StoredSession = {
+  id: string;
+  cwd: string;
+  agent: Agent;
+  summary: string;
+  state: string;
+  seen: number;
+  pending: number;
+  fresh: number;
+};
+type Emission = Omit<PierEvent, 'cursor' | 'observedAt' | 'sessionId' | 'agent' | 'source'>;
+type Scope = Pick<Session, 'id' | 'agent' | 'cwd'>;
+type LiveItem = {
+  turn: string;
+  item: string;
+  observer: string;
+  from_start: number;
+  text: string;
+  at: string;
+  phase: Message['phase'] | null;
+};
+type LiveRow = LiveMessage & { item: string };
+type ObservationWork = HistoryObservationRequest & {
+  pending: { turnId: string; revision: number }[];
+};
+export type DeviceCatalogSync = { force?: boolean; baseline?: { epoch: string; cursor: number } };
+export interface StoredEventRow {
+  cwd: string;
+  event: PierEvent;
+}
+export type EventStoreListener = (row: StoredEventRow) => void;
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const summaryHash = (s: Session) =>
+  hash([
+    s.title,
+    s.cwd,
+    s.updatedAt,
+    s.device?.id,
+    s.device?.name,
+    s.device?.online,
+    ...(s.pierMcp ? [s.pierMcp] : []),
+  ]);
+const working = (state?: string) =>
+  ['running', 'waiting-input', 'waiting-approval'].includes(state ?? '');
+const toolEvent: Record<string, EventKind> = {
+  running: 'tool.started',
+  completed: 'tool.completed',
+  failed: 'tool.failed',
+  interrupted: 'tool.interrupted',
+};
+
+/** The native transcript owns history. Partial native output is retained until its transcript row is observed. */
+export class EventStore {
+  private readonly db: DatabaseSync;
+  private readonly listeners = new Set<EventStoreListener>();
+  private pendingNotifications: StoredEventRow[] | null = null;
+  readonly collectorLock: DatabaseSync;
+  readonly epoch: string;
+  constructor(dir: string) {
+    this.db = new DatabaseSync(join(dir, 'events.sqlite'));
+    this.collectorLock = new DatabaseSync(join(dir, 'observer-lock.sqlite'));
+    this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
+      CREATE TABLE IF NOT EXISTS sources (agent TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, cwd TEXT, agent TEXT, summary TEXT,
+        state TEXT, seen INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS capabilities (session TEXT PRIMARY KEY, digest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS marks (session TEXT, id TEXT, digest TEXT, status TEXT, turn_id TEXT, PRIMARY KEY(session,id));
+      CREATE TABLE IF NOT EXISTS history_checkpoints (session TEXT PRIMARY KEY, turns TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS history_work (session TEXT NOT NULL, turn_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(session,turn_id));
+      CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, agent TEXT, cwd TEXT, at TEXT, payload TEXT);
+      CREATE TABLE IF NOT EXISTS native_queue (key TEXT PRIMARY KEY, session TEXT, at TEXT, payload TEXT);
+      CREATE TABLE IF NOT EXISTS event_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS local_catalog (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS remote_cursors (device TEXT NOT NULL, epoch TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(device,epoch));
+      CREATE TABLE IF NOT EXISTS live_messages (session TEXT NOT NULL, request TEXT NOT NULL, message TEXT NOT NULL, source TEXT, text TEXT NOT NULL, at TEXT NOT NULL, interrupted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,request,message));
+      CREATE TABLE IF NOT EXISTS live_items (session TEXT NOT NULL, turn TEXT NOT NULL, item TEXT NOT NULL, observer TEXT NOT NULL,
+        from_start INTEGER NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, phase TEXT, PRIMARY KEY(session,turn,item));
+      CREATE TABLE IF NOT EXISTS live_versions (session TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS native_lifecycle_unique ON events(session,json_extract(payload,'$.type'),json_extract(payload,'$.turnId'),ifnull(json_extract(payload,'$.itemId'),''))
+        WHERE json_extract(payload,'$.source')='native' AND json_extract(payload,'$.type') IN
+        ('turn.started','turn.completed','turn.failed','turn.interrupted','item.started','item.completed');
+      DROP INDEX IF EXISTS native_transitions;
+      CREATE INDEX IF NOT EXISTS session_events ON events(session,id);`);
+    this.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('marks') WHERE name='turn_id'").get())
+        this.db.exec('ALTER TABLE marks ADD COLUMN turn_id TEXT');
+    });
+    this.db.prepare('INSERT OR IGNORE INTO event_settings VALUES(?,?)').run('epoch', randomUUID());
+    this.epoch = String(
+      this.db.prepare('SELECT value FROM event_settings WHERE key=?').get('epoch')!.value,
+    );
+  }
+  private deviceCursor(device: string, epoch: string) {
+    return Number(
+      this.db
+        .prepare('SELECT cursor FROM remote_cursors WHERE device=? AND epoch=?')
+        .get(device, epoch)?.cursor ?? 0,
+    );
+  }
+  private saveDeviceCursor(device: string, epoch: string, cursor: number) {
+    this.db
+      .prepare(
+        `INSERT INTO remote_cursors VALUES(?,?,?)
+      ON CONFLICT(device,epoch) DO UPDATE SET cursor=excluded.cursor`,
+      )
+      .run(device, epoch, cursor);
+  }
+  subscribe(listener: EventStoreListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  private notify(rows: readonly StoredEventRow[]) {
+    if (!rows.length || !this.listeners.size) return;
+    for (const row of rows) {
+      for (const listener of [...this.listeners]) {
+        try {
+          listener(row);
+        } catch {
+          /* Isolate listener failures from durable event persistence. */
+        }
+      }
+    }
+  }
+  private enqueueNotification(row: StoredEventRow) {
+    if (this.pendingNotifications) this.pendingNotifications.push(row);
+    else this.notify([row]);
+  }
+  appendDeviceEvents(device: string, epoch: string, rows: { cwd: string; event: PierEvent }[]) {
+    return this.transaction(() => {
+      let cursor = this.deviceCursor(device, epoch);
+      const insert = this.db.prepare(
+        'INSERT OR IGNORE INTO events(session,agent,cwd,at,payload) VALUES(?,?,?,?,?)',
+      );
+      for (const { cwd, event } of rows) {
+        if (event.cursor <= cursor) continue;
+        const { cursor: sourceCursor, sessionId, agent, observedAt, ...payload } = event;
+        const fullSessionId = 'device.' + device + '.' + sessionId;
+        const result = insert.run(fullSessionId, agent, cwd, observedAt, JSON.stringify(payload));
+        if (Number(result.changes) > 0) {
+          this.enqueueNotification({
+            cwd,
+            event: {
+              ...payload,
+              cursor: Number(result.lastInsertRowid),
+              sessionId: fullSessionId,
+              agent,
+              observedAt,
+            } as PierEvent,
+          });
+        }
+        cursor = sourceCursor;
+      }
+      this.saveDeviceCursor(device, epoch, cursor);
+      return cursor;
+    });
+  }
+  /** Persist the native producer's partial text and its invalidation in one transaction. */
+  stream(
+    session: Pick<Session, 'id' | 'cwd' | 'agent'>,
+    request: string,
+    update: NativeStreamUpdate,
+  ) {
+    this.transaction(() => {
+      if (update.type === 'interrupted' || update.type === 'turnFailed') {
+        this.db
+          .prepare('UPDATE live_messages SET interrupted=1 WHERE session=? AND request=?')
+          .run(session.id, request);
+        if (update.type === 'turnFailed') {
+          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native');
+        } else {
+          this.emit(session, { type: 'message.failed' });
+        }
+        return;
+      }
+      if (update.type === 'start') {
+        this.db
+          .prepare('INSERT INTO live_messages(session,request,message,text,at) VALUES(?,?,?,?,?)')
+          .run(session.id, request, update.messageId, update.text ?? '', new Date().toISOString());
+      } else if (update.type === 'delta') {
+        const changed = this.db
+          .prepare(
+            'UPDATE live_messages SET text=text || ? WHERE session=? AND request=? AND message=? AND source IS NULL AND length(text)+length(?)<=4000000',
+          )
+          .run(update.text, session.id, request, update.messageId, update.text);
+        if (!changed.changes) throw new Error('Stream delta has no open message');
+      } else {
+        const changed = this.db
+          .prepare(
+            'UPDATE live_messages SET source=? WHERE session=? AND request=? AND message=? AND source IS NULL',
+          )
+          .run(update.sourceMessageId, session.id, request, update.messageId);
+        if (!changed.changes) throw new Error('Stream completion has no open message');
+      }
+      this.advanceLive(session.id);
+      this.emit(
+        session,
+        {
+          type:
+            update.type === 'complete'
+              ? 'message.completed'
+              : update.type === 'start'
+                ? 'message.started'
+                : 'message.delta',
+          messageId: update.messageId,
+        },
+        'native',
+      );
+    });
+  }
+  trackedScope(id: string): Scope | undefined {
+    return this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?').get(id) as
+      | Scope
+      | undefined;
+  }
+  requestCatalog() {
+    const row = this.db
+      .prepare(
+        `INSERT INTO event_settings VALUES('catalog_requested','1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1 RETURNING value`,
+      )
+      .get();
+    return Number(row?.value);
+  }
+  catalogWork() {
+    const row = this.db
+      .prepare(
+        `SELECT
+      (SELECT value FROM event_settings WHERE key='catalog_requested') AS requested,
+      (SELECT value FROM event_settings WHERE key='catalog_completed') AS completed,
+      (SELECT value FROM event_settings WHERE key='catalog_reconciled_at') AS reconciledAt`,
+      )
+      .get();
+    return {
+      requested: Number(row?.requested ?? 0),
+      completed: Number(row?.completed ?? 0),
+      reconciledAt: Number(row?.reconciledAt ?? 0),
+    };
+  }
+  catalogNeedsScan() {
+    const { requested, completed } = this.catalogWork();
+    return requested > completed;
+  }
+  directoryRevision() {
+    return this.settingNumber('directory_revision');
+  }
+  private settingNumber(key: string) {
+    return Number(
+      this.db.prepare('SELECT value FROM event_settings WHERE key=?').get(key)?.value ?? 0,
+    );
+  }
+  /** One SQLite snapshot of the local summaries and their source health. */
+  catalogAfter(revision: number) {
+    const row = this.db
+      .prepare(
+        `SELECT value AS revision,
+      COALESCE((SELECT value FROM event_settings WHERE key='catalog_completed'),'0') AS completed,
+      (SELECT value FROM event_settings WHERE key='catalog_observed_at') AS observedAt,
+      (SELECT value FROM event_settings WHERE key='catalog_reconciled_at') AS reconciledAt,
+      COALESCE((SELECT value FROM event_settings WHERE key='catalog_issues'),'[]') AS issues,
+      (SELECT json_group_array(json(payload)) FROM local_catalog) AS sessions
+      FROM event_settings WHERE key='catalog_revision' AND CAST(value AS INTEGER)>?`,
+      )
+      .get(revision);
+    if (!row) return;
+    return {
+      revision: Number(row.revision),
+      completed: Number(row.completed),
+      observedAt: typeof row.observedAt === 'string' ? row.observedAt : undefined,
+      reconciledAt:
+        row.reconciledAt == null ? undefined : new Date(Number(row.reconciledAt)).toISOString(),
+      list: {
+        sessions: JSON.parse(String(row.sessions)),
+        issues: JSON.parse(String(row.issues)),
+      } as SessionList,
+    };
+  }
+  private saveSummary(session: Session) {
+    return this.db
+      .prepare(
+        `INSERT INTO local_catalog VALUES(?,?)
+      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload`,
+      )
+      .run(session.id, JSON.stringify(session)).changes;
+  }
+  private bumpCatalog() {
+    this.db.exec(`INSERT INTO event_settings VALUES('catalog_revision','1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
+    this.bumpDirectory();
+  }
+  private bumpDirectory() {
+    this.db.exec(`INSERT INTO event_settings VALUES('directory_revision','1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
+  }
+  nativeText(session: Scope, sample: NativeLiveText) {
+    this.transaction(() => {
+      const { turnId, itemId, observerId, text, fromStart, phase } = sample;
+      const args = [session.id, turnId, itemId] as const;
+      const previous = this.db
+        .prepare('SELECT * FROM live_items WHERE session=? AND turn=? AND item=?')
+        .get(...args) as LiveItem | undefined;
+      if (previous) {
+        const upgradeToFullPrefix = fromStart && !previous.from_start;
+        // Two mid-item subscriptions have no common offset. Keep the selected
+        // observation unless a connection can prove the prefix from the start.
+        const sameOrigin = previous.observer === observerId || (fromStart && !!previous.from_start);
+        if (!upgradeToFullPrefix && (!sameOrigin || previous.text.startsWith(text))) return;
+        if (!upgradeToFullPrefix && !text.startsWith(previous.text))
+          throw new Error('Native text prefix diverged for the same turn and item');
+      }
+      this.db
+        .prepare(
+          `INSERT INTO live_items VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(session,turn,item) DO UPDATE SET observer=excluded.observer, from_start=excluded.from_start,
+          text=excluded.text, phase=COALESCE(excluded.phase,live_items.phase)`,
+        )
+        .run(
+          ...args,
+          observerId,
+          +fromStart,
+          text,
+          previous?.at ?? new Date().toISOString(),
+          phase ?? null,
+        );
+      this.advanceLive(session.id);
+      this.emit(
+        session,
+        { type: 'message.delta', turnId, itemId, messageId: `live:${turnId}:${itemId}` },
+        'native',
+      );
+    });
+  }
+  private advanceLive(id: string) {
+    this.db
+      .prepare(
+        `INSERT INTO live_versions VALUES(?,1)
+      ON CONFLICT(session) DO UPDATE SET sequence=sequence+1`,
+      )
+      .run(id);
+  }
+  private liveRows(id: string) {
+    return this.transaction(() => {
+      const sequence = Number(
+        this.db.prepare('SELECT sequence FROM live_versions WHERE session=?').get(id)?.sequence ??
+          0,
+      );
+      const items = this.db
+        .prepare('SELECT * FROM live_items WHERE session=? ORDER BY rowid')
+        .all(id) as unknown as LiveItem[];
+      const submissions = this.db
+        .prepare(
+          'SELECT request,message,source,text,at FROM live_messages WHERE session=? ORDER BY rowid',
+        )
+        .all(id) as unknown as {
+        request: string;
+        message: string;
+        source: string | null;
+        text: string;
+        at: string;
+      }[];
+      const messages: LiveRow[] = [
+        ...items.map(
+          (row): LiveRow => ({
+            id: `live:${row.turn}:${row.item}`,
+            turnId: row.turn,
+            item: row.item,
+            anchor: 'turn',
+            sourceMessageId: row.item,
+            at: row.at,
+            text: row.text,
+            phase: row.phase ?? undefined,
+            ...(row.from_start ? {} : { provisionalFrom: 'mid-message' }),
+          }),
+        ),
+        ...submissions.map(
+          (row): LiveRow => ({
+            id: `live:${row.request}:${row.message}`,
+            turnId: row.request,
+            item: row.message,
+            anchor: 'submission',
+            sourceMessageId: row.source ?? undefined,
+            at: row.at,
+            text: row.text,
+          }),
+        ),
+      ];
+      return { sessionId: id, version: { epoch: this.epoch, sequence }, messages };
+    }, false);
+  }
+  readLive(id: string): LiveConversation {
+    const snapshot = this.liveRows(id);
+    return {
+      ...snapshot,
+      messages: snapshot.messages.filter(({ text }) => text).map(({ item, ...message }) => message),
+    };
+  }
+  /** Sample live state before starting the native read. A slow read cannot claim a later live revision. */
+  async read(id: string, load: () => Promise<Detail>): Promise<Detail> {
+    const live = this.liveRows(id);
+    return this.overlay(await load(), live);
+  }
+  overlay(detail: Detail, live = this.liveRows(detail.session.id)): Detail {
+    // The source device has already projected and versioned its own transcript.
+    if (detail.session.device) return detail;
+    const reconciled = live.messages.filter((row) => canonicalMessage(detail.messages, row));
+    if (reconciled.length)
+      this.transaction(() => {
+        let removed = 0;
+        const removeItem = this.db.prepare(
+          'DELETE FROM live_items WHERE session=? AND turn=? AND item=?',
+        );
+        const removeSubmission = this.db.prepare(
+          'DELETE FROM live_messages WHERE session=? AND request=? AND message=? AND source=?',
+        );
+        for (const row of reconciled) {
+          const result =
+            row.anchor === 'turn'
+              ? removeItem.run(detail.session.id, row.turnId, row.item)
+              : removeSubmission.run(detail.session.id, row.turnId, row.item, row.sourceMessageId!);
+          removed += Number(result.changes);
+        }
+        if (removed) this.advanceLive(detail.session.id);
+      });
+    return {
+      ...detail,
+      liveVersion: live.version,
+      messages: projectLiveMessages(detail.messages, live.messages),
+    };
+  }
+  private transaction<T>(work: () => T, write = true): T {
+    this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    const batch = write ? ([] as StoredEventRow[]) : null;
+    if (batch) this.pendingNotifications = batch;
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      if (batch) this.pendingNotifications = null;
+      if (batch?.length) this.notify(batch);
+      return result;
+    } catch (err) {
+      if (batch) this.pendingNotifications = null;
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  alignSourceAgents(sources: ReadonlyArray<{ prefix: string; agent: Agent }>) {
+    return this.transaction(() => {
+      const catalog = this.db.prepare('UPDATE observed SET agent=? WHERE id GLOB ? AND agent<>?');
+      const replay = this.db.prepare('UPDATE events SET agent=? WHERE session GLOB ? AND agent<>?');
+      const summaries = this.db
+        .prepare(`UPDATE local_catalog SET payload=json_set(payload,'$.agent',?)
+        WHERE id GLOB ? AND json_extract(payload,'$.agent')<>?`);
+      let changed = 0;
+      for (const { prefix, agent } of sources) {
+        const pattern = prefix + '.*';
+        changed += Number(catalog.run(agent, pattern, agent).changes);
+        changed += Number(replay.run(agent, pattern, agent).changes);
+        if (summaries.run(agent, pattern, agent).changes) this.bumpCatalog();
+      }
+      return changed;
+    });
+  }
+  private emit(
+    session: Pick<Session, 'id' | 'agent' | 'cwd'>,
+    event: Emission,
+    source: 'snapshot' | 'native' = 'snapshot',
+  ) {
+    const at = new Date().toISOString();
+    const payload = { ...event, source };
+    const result = this.db
+      .prepare('INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)')
+      .run(session.id, session.agent, session.cwd, at, JSON.stringify(payload));
+    this.enqueueNotification({
+      cwd: session.cwd,
+      event: {
+        ...payload,
+        cursor: Number(result.lastInsertRowid),
+        sessionId: session.id,
+        agent: session.agent,
+        observedAt: at,
+      } as PierEvent,
+    });
+  }
+  queueNative(id: string, fact: NativeTransition) {
+    const key = JSON.stringify([id, fact.type, fact.turnId, fact.itemId]);
+    this.db
+      .prepare('INSERT OR IGNORE INTO native_queue VALUES(?,?,?,?)')
+      .run(key, id, new Date().toISOString(), JSON.stringify({ ...fact, source: 'native' }));
+  }
+  queueHistory(id: string, turnId: string) {
+    this.db
+      .prepare(
+        `INSERT INTO history_work SELECT id,?,1 FROM observed WHERE id=?
+      ON CONFLICT(session,turn_id) DO UPDATE SET revision=revision+1`,
+      )
+      .run(turnId, id);
+  }
+  historyWork(id: string): ObservationWork {
+    const checkpoint = this.db
+      .prepare('SELECT turns FROM history_checkpoints WHERE session=?')
+      .get(id);
+    const pending = this.db
+      .prepare('SELECT turn_id AS turnId,revision FROM history_work WHERE session=?')
+      .all(id) as ObservationWork['pending'];
+    return {
+      checkpoint: checkpoint ? (JSON.parse(String(checkpoint.turns)) as ObservedTurn[]) : undefined,
+      changedTurns: pending.map(({ turnId }) => turnId).filter(Boolean),
+      rewritten: pending.some(({ turnId }) => !turnId),
+      pending,
+    };
+  }
+  /** An observed source change invalidates a snapshot immediately, even during a catalog scan. */
+  publishHints(hints: ReadonlyMap<string, 'session' | 'messages'>) {
+    this.transaction(() => {
+      const find = this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?');
+      const insert = this.db.prepare(
+        'INSERT INTO events(session,agent,cwd,at,payload) VALUES(?,?,?,?,?)',
+      );
+      for (const [id, scope] of hints) {
+        const session = find.get(id);
+        if (!session) continue;
+        const at = new Date().toISOString();
+        const payload = {
+          type: (scope === 'session' ? 'session.updated' : 'transcript.changed') as EventKind,
+          source: 'native' as const,
+        };
+        const result = insert.run(id, session.agent, session.cwd, at, JSON.stringify(payload));
+        this.enqueueNotification({
+          cwd: String(session.cwd),
+          event: {
+            ...payload,
+            cursor: Number(result.lastInsertRowid),
+            sessionId: id,
+            agent: session.agent as Agent,
+            observedAt: at,
+          } as PierEvent,
+        });
+      }
+    });
+  }
+  deviceCatalog(
+    deviceId: string,
+    previous: Session[],
+    current: Session[],
+    sync: DeviceCatalogSync = {},
+  ) {
+    this.transaction(() => {
+      const { baseline } = sync;
+      const expiredReplay =
+        !!baseline && baseline.cursor > this.deviceCursor(deviceId, baseline.epoch);
+      // A gap invalidates open transcripts even when every session summary is identical.
+      // The replay checkpoint and those invalidations must survive together.
+      if (expiredReplay) this.saveDeviceCursor(deviceId, baseline.epoch, baseline.cursor);
+      const force = sync.force || expiredReplay;
+      const old = new Map(previous.map((session) => [session.id, session]));
+      let changed = force;
+      for (const session of current) {
+        const prior = old.get(session.id);
+        old.delete(session.id);
+        if (!prior || force || JSON.stringify(prior) !== JSON.stringify(session)) {
+          changed = true;
+          this.emit(
+            { ...session, id: `device.${deviceId}.${session.id}` },
+            { type: prior ? 'session.updated' : 'session.discovered' },
+          );
+        }
+      }
+      for (const session of old.values())
+        this.emit(
+          { ...session, id: `device.${deviceId}.${session.id}` },
+          { type: 'session.removed' },
+        );
+      if (changed || old.size) this.bumpDirectory();
+    });
+  }
+  removeDevice(deviceId: string, sessions: Session[]) {
+    const prefix = 'device.' + deviceId + '.';
+    this.transaction(() => {
+      const rows = this.db
+        .prepare('SELECT id,cwd,agent FROM observed WHERE substr(id,1,?)=?')
+        .all(prefix.length, prefix) as unknown as StoredSession[];
+      for (const row of rows) {
+        this.db.prepare('DELETE FROM events WHERE session=?').run(row.id);
+        this.db.prepare('DELETE FROM marks WHERE session=?').run(row.id);
+        this.db.prepare('DELETE FROM capabilities WHERE session=?').run(row.id);
+        this.db.prepare('DELETE FROM observed WHERE id=?').run(row.id);
+        this.db.prepare('DELETE FROM native_queue WHERE session=?').run(row.id);
+      }
+      for (const session of sessions)
+        this.emit({ ...session, id: prefix + session.id }, { type: 'session.removed' });
+      this.bumpDirectory();
+      this.db
+        .prepare('DELETE FROM live_messages WHERE substr(session,1,?)=?')
+        .run(prefix.length, prefix);
+    });
+  }
+  publishNative() {
+    // Two daemon readers can hear the same native frame. Only the owning session scope
+    // can publish it, and its native turn/item identity deduplicates the transition.
+    this.transaction(() => {
+      const inserted = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO events(session,agent,cwd,at,payload)
+        SELECT q.session,s.agent,s.cwd,q.at,q.payload FROM native_queue q JOIN observed s ON s.id=q.session
+        ORDER BY q.rowid
+        RETURNING id,session,agent,cwd,at,payload`,
+        )
+        .all();
+      for (const row of inserted) {
+        this.enqueueNotification({
+          cwd: String(row.cwd),
+          event: {
+            ...JSON.parse(String(row.payload)),
+            cursor: Number(row.id),
+            sessionId: String(row.session),
+            agent: row.agent as Agent,
+            observedAt: String(row.at),
+          } as PierEvent,
+        });
+      }
+      this.db.exec(`DELETE FROM native_queue WHERE session IN (SELECT id FROM observed)
+          OR at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour');`);
+    });
+  }
+  catalog(
+    list: SessionList,
+    visible: (id: string, cwd: string) => boolean,
+    agents: Agent[],
+    scan?: { mode: CatalogScan; request: number },
+  ) {
+    this.transaction(() => {
+      let changed = Number(
+        this.db
+          .prepare(
+            `INSERT INTO event_settings VALUES('catalog_issues',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value`,
+          )
+          .run(JSON.stringify(list.issues)).changes,
+      );
+      const previous = new Map(
+        (
+          this.db
+            .prepare("SELECT * FROM observed WHERE id NOT LIKE 'device.%'")
+            .all() as unknown as StoredSession[]
+        ).map((s) => [s.id, s]),
+      );
+      const known = new Set(
+        this.db
+          .prepare('SELECT agent FROM sources')
+          .all()
+          .map((r) => r.agent),
+      );
+      const healthy = agents.filter((a) => !list.issues.some((i) => i.agent === a));
+      for (const s of list.sessions) {
+        changed += Number(this.saveSummary(s));
+        const old = previous.get(s.id);
+        previous.delete(s.id);
+        const signature = summaryHash(s);
+        const activity = s.activity;
+        const fresh = !old && known.has(s.agent);
+        this.announceSummary(s, old, signature);
+        const pending = !!(
+          fresh ||
+          working(activity.state) ||
+          (old && (old.summary !== signature || old.state !== activity.state))
+        );
+        this.db
+          .prepare(
+            `INSERT INTO observed(id,cwd,agent,summary,state,pending,fresh) VALUES(?,?,?,?,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,state=excluded.state,
+          pending=max(observed.pending,excluded.pending)`,
+          )
+          .run(s.id, s.cwd, s.agent, signature, activity.state, +pending, +fresh);
+      }
+      for (const s of previous.values()) {
+        if (!visible(s.id, s.cwd)) {
+          changed += Number(
+            this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
+          );
+          this.db.prepare('DELETE FROM history_work WHERE session=?').run(s.id);
+          continue;
+        }
+        if (!healthy.includes(s.agent)) continue;
+        this.emit(s, { type: 'session.removed' });
+        this.db.prepare('DELETE FROM marks WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM history_work WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM capabilities WHERE session=?').run(s.id);
+        this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
+        this.db.prepare('DELETE FROM live_items WHERE session=?').run(s.id);
+        changed += Number(
+          this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
+        );
+      }
+      for (const agent of healthy)
+        this.db.prepare('INSERT OR IGNORE INTO sources VALUES (?)').run(agent);
+      const publish = this.db.prepare(
+        `INSERT INTO event_settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      );
+      const publishedAt = new Date();
+      publish.run('catalog_observed_at', publishedAt.toISOString());
+      if (scan?.mode === 'reconcile') {
+        publish.run('catalog_completed', String(scan.request));
+        publish.run('catalog_reconciled_at', String(publishedAt.getTime()));
+      }
+      if (changed) this.bumpCatalog();
+      this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
+    });
+  }
+  private announceSummary(s: Session, old: StoredSession | undefined, signature: string) {
+    const activity = s.activity;
+    if (!old) {
+      this.emit(s, { type: 'session.discovered', activity });
+      return;
+    }
+    if (old.state !== activity.state)
+      this.emit(s, {
+        type: 'session.activity',
+        activity,
+        previousState: old.state as Activity['state'],
+      });
+    if (old.summary !== signature) this.emit(s, { type: 'session.updated' });
+  }
+  known(id: string) {
+    return !!this.db.prepare('SELECT 1 FROM observed WHERE id=?').get(id);
+  }
+  pending(): string[] {
+    return this.db
+      .prepare(
+        `SELECT id FROM observed WHERE pending=1
+        UNION SELECT session FROM history_work JOIN observed ON session=id ORDER BY id`,
+      )
+      .all()
+      .map((s) => String(s.id));
+  }
+  detail(
+    {
+      session,
+      messages,
+      access,
+      canReview,
+      interruptibleTurnId,
+      acceptsImages,
+      canConfigureReply,
+      replySelection,
+      lastReplyModel,
+      resumesOnSend,
+    }: Detail,
+    history?: HistoryObservation,
+    work?: ObservationWork,
+  ) {
+    this.transaction(() => {
+      const observed = this.db
+        .prepare('SELECT * FROM observed WHERE id=?')
+        .get(session.id) as unknown as StoredSession | undefined;
+      if (!observed) return;
+      const activity = session.activity;
+      if (!session.device && this.saveSummary(session)) this.bumpCatalog();
+      const signature = summaryHash(session);
+      this.announceSummary(session, observed, signature);
+      const caps = hash([
+        access,
+        Boolean(canReview),
+        ...(interruptibleTurnId ? [interruptibleTurnId] : []),
+        ...(acceptsImages ? [true] : []),
+        ...(canConfigureReply ? ['configure-reply'] : []),
+        ...(replySelection ? [replySelection.model ?? null, replySelection.effort ?? null] : []),
+        ...(lastReplyModel ? [['last-reply-model', lastReplyModel]] : []),
+        ...(resumesOnSend ? ['resume-on-send'] : []),
+      ]);
+      const priorCaps = this.db
+        .prepare('SELECT digest FROM capabilities WHERE session=?')
+        .get(session.id);
+      if (priorCaps?.digest !== caps) {
+        if (priorCaps) this.emit(session, { type: 'session.capabilities' });
+        this.db.prepare('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
+      }
+      let priorMarks;
+      if (history) {
+        const ids = history.turns.map(({ id }) => id);
+        const inventory = new Set(ids),
+          read = new Set(history.readTurns);
+        if (
+          inventory.size !== ids.length ||
+          read.size !== history.readTurns.length ||
+          history.readTurns.some((id) => !inventory.has(id)) ||
+          work?.changedTurns.some((id) => inventory.has(id) && !read.has(id)) ||
+          messages.some(({ turnId }) => !turnId || !read.has(turnId)) ||
+          ((!work?.checkpoint || work.rewritten) && read.size !== inventory.size)
+        )
+          throw new Error('Inconsistent native transcript coverage');
+        // Missing messages are removals only inside a hydrated turn or a turn absent from the native inventory.
+        priorMarks = this.db
+          .prepare(
+            `SELECT id,digest,status,turn_id FROM marks WHERE session=? AND (
+          turn_id IS NULL OR turn_id IN (SELECT value FROM json_each(?)) OR turn_id NOT IN (SELECT value FROM json_each(?)))`,
+          )
+          .all(session.id, JSON.stringify(history.readTurns), JSON.stringify(ids));
+        this.db
+          .prepare(
+            `INSERT INTO history_checkpoints VALUES(?,?) ON CONFLICT(session) DO UPDATE SET turns=excluded.turns
+          WHERE turns<>excluded.turns`,
+          )
+          .run(session.id, JSON.stringify(history.turns));
+      } else {
+        priorMarks = this.db
+          .prepare('SELECT id,digest,status,turn_id FROM marks WHERE session=?')
+          .all(session.id);
+        this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(session.id);
+      }
+      const old = new Map(priorMarks.map((row) => [String(row.id), row]));
+      const announce = !!(observed.seen || observed.fresh);
+      const save = this.db.prepare(
+        'INSERT OR REPLACE INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)',
+      );
+      for (const m of messages) {
+        const before = old.get(m.id);
+        old.delete(m.id);
+        const digest = hash(m);
+        const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
+        const turnId = m.turnId ?? null;
+        if (before?.digest === digest) {
+          if (before.turn_id !== turnId)
+            save.run(session.id, m.id, digest, tool?.status ?? null, turnId);
+          continue;
+        }
+        if (announce || tool?.status === 'running') {
+          const type = tool
+            ? before?.status === tool.status
+              ? 'tool.updated'
+              : (toolEvent[tool.status] ?? 'tool.updated')
+            : before
+              ? 'message.updated'
+              : 'message.added';
+          this.emit(session, {
+            type,
+            messageId: m.id,
+            nativeType: m.nativeType,
+            turnId: m.turnId,
+            ...(tool && { tool: { name: tool.name, callId: tool.callId, status: tool.status } }),
+          });
+        }
+        save.run(session.id, m.id, digest, tool?.status ?? null, turnId);
+      }
+      for (const [id, row] of old) {
+        this.emit(session, {
+          type: 'message.removed',
+          messageId: id,
+          ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+        });
+        this.db.prepare('DELETE FROM marks WHERE session=? AND id=?').run(session.id, id);
+      }
+      const orderChanged = history?.turns.some(
+        ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
+      );
+      if (!observed.seen || work?.rewritten || orderChanged)
+        this.emit(session, { type: 'transcript.changed' });
+      const consumed = this.db.prepare(
+        'DELETE FROM history_work WHERE session=? AND turn_id=? AND revision=?',
+      );
+      for (const { turnId, revision } of work?.pending ?? [])
+        consumed.run(session.id, turnId, revision);
+      this.db
+        .prepare('UPDATE observed SET seen=1,pending=0,fresh=0,state=?,cwd=?,summary=? WHERE id=?')
+        .run(activity.state, session.cwd, signature, session.id);
+    });
+  }
+  bounds() {
+    const row = this.db
+      .prepare(
+        "SELECT (SELECT min(id) FROM events) AS first,(SELECT seq FROM sqlite_sequence WHERE name='events') AS last",
+      )
+      .get()!;
+    const last = Number(row.last ?? 0);
+    return { first: Number(row.first ?? (last ? last + 1 : 0)), last };
+  }
+  replay(after: number, sessionId?: string) {
+    return this.transaction(() => {
+      const { first, last } = this.bounds();
+      const reset = after < first - 1 || after > last ? last : undefined;
+      return { head: last, reset, rows: reset === undefined ? this.page(after, sessionId) : [] };
+    }, false);
+  }
+  page(after: number, sessionId?: string) {
+    const sql =
+      'SELECT id,session,agent,cwd,at,payload FROM events WHERE id>?' +
+      (sessionId ? ' AND session=?' : '') +
+      ' ORDER BY id LIMIT 128';
+    return this.db
+      .prepare(sql)
+      .all(after, ...(sessionId ? [sessionId] : []))
+      .map((row) => ({
+        cwd: String(row.cwd),
+        event: {
+          ...JSON.parse(String(row.payload)),
+          cursor: Number(row.id),
+          sessionId: String(row.session),
+          agent: row.agent,
+          observedAt: String(row.at),
+        } as PierEvent,
+      }));
+  }
+  close() {
+    this.collectorLock.close();
+    this.db.close();
+  }
+}

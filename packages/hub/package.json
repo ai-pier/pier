@@ -1,0 +1,17 @@
+{
+  "name": "@ai-pier/hub",
+  "version": "0.1.0",
+  "description": "Embeddable multi-user AI Pier Hub server with pluggable auth policy, device enrollment, capability grants, and real-time event hooks",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/daemon": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "fastify": "5.6.2"
+  }
+}

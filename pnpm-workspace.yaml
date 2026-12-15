@@ -1,0 +1,12 @@
+packages:
+  - apps/*
+  - packages/*
+allowBuilds:
+  esbuild: true
+  sharp: true
+  vue-demi: true
+# Veaury imports Vue at runtime. Resolve it from the same peer as the host.
+packageExtensions:
+  'veaury@2.6.3':
+    peerDependencies:
+      vue: '^3.3.8'

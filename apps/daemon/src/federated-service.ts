@@ -1,0 +1,429 @@
+import {
+  agentName,
+  PierError,
+  nativeProviderId,
+  type Agent,
+  type Decision,
+  type Detail,
+  type DetailReadOptions,
+  type PierMcpAccess,
+  type HistoryPage,
+  type HistoryRequest,
+  type LiveConversation,
+  type NativeChange,
+  type Operation,
+  type PermissionMode,
+  type ProviderProfile,
+  type ProviderWireApi,
+  type Receipt,
+  type ReplyImage,
+  type ReplyModels,
+  type ReplySettings,
+  type RuntimeSource,
+  type Session,
+  type SessionList,
+  type ToolBodyRef,
+} from '@ai-pier/core';
+import { PierService, type Binding } from '@ai-pier/core/service';
+import { z } from 'zod';
+import { DeviceHub, parseRemote, remoteSession } from './device-hub.ts';
+import {
+  historyMetadata,
+  historyPageSchema,
+  liveSchema,
+  localSessionId,
+  sessionSchema,
+  toolBodySchema,
+} from './device-wire.ts';
+import type { SendJournal } from './journal.ts';
+import type { CollaborativeCreation } from './create-session.ts';
+
+const detailSchema = z
+  .object({
+    session: sessionSchema,
+    access: z.object({ mode: z.enum(['reply', 'read-only']) }).passthrough(),
+    messages: z.array(z.unknown()).max(200000),
+    acceptsImages: z.boolean(),
+    history: historyMetadata.optional(),
+  })
+  .passthrough();
+/** Local adapters and remote devices share one public API; the remote source remains authoritative. */
+export class FederatedService extends PierService {
+  readonly hub: DeviceHub;
+  readonly journal: SendJournal;
+  constructor(
+    bindings: Binding[],
+    visible: (session: { cwd: string }) => boolean,
+    hub: DeviceHub,
+    journal: SendJournal,
+  ) {
+    super(bindings, visible);
+    this.hub = hub;
+    this.journal = journal;
+  }
+  private device(id: string) {
+    const ref = parseRemote(id);
+    if (!ref) throw new PierError('session_not_found', '会话不存在。', 404);
+    const device = this.hub.store.get(ref.device);
+    if (!device) throw new PierError('session_not_found', '设备不存在或已解除配对。', 404);
+    return { ...ref, info: device };
+  }
+  private decorate(
+    device: { id: string; name: string; lastSeen?: string; issues: SessionList['issues'] },
+    s: Session,
+  ): Session {
+    const online = this.hub.online(device.id);
+    const sourceUnavailable = device.issues.some((issue) => issue.agent === s.agent);
+    return {
+      ...s,
+      id: remoteSession(device.id, s.id),
+      activity: online && !sourceUnavailable ? s.activity : { state: 'unknown' },
+      device: {
+        id: device.id,
+        name: device.name,
+        online,
+        ...(sourceUnavailable && { sourceUnavailable: true }),
+        ...(device.lastSeen && { lastSeen: device.lastSeen }),
+      },
+    };
+  }
+  override async list(): Promise<SessionList> {
+    return this.mergeCatalog(await this.localList());
+  }
+  override mergeCatalog(local: SessionList): SessionList {
+    const devices = this.hub.store.list();
+    const remote = devices.flatMap((device) =>
+      device.sessions.map((s) => this.decorate(device, s)),
+    );
+    const sessions = [...local.sessions, ...remote].sort(
+      (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
+    );
+    const issues = devices.flatMap((device) =>
+      device.issues.map((issue) => ({
+        ...issue,
+        deviceId: device.id,
+        message: `${device.name}: ${issue.message}`,
+      })),
+    );
+    return { ...local, sessions, issues: [...local.issues, ...issues] };
+  }
+  override visibleRecord(id: string, cwd: string) {
+    const ref = parseRemote(id);
+    if (!ref) return super.visibleRecord(id, cwd);
+    return (
+      this.hub.store
+        .get(ref.device)
+        ?.sessions.some((s) => s.id === ref.session && s.cwd === cwd) === true
+    );
+  }
+  override authorizeRecord(id: string, cwd: string) {
+    if (!parseRemote(id)) return super.authorizeRecord(id, cwd);
+    if (!this.visibleRecord(id, cwd)) throw new PierError('session_not_found', '会话不存在。', 404);
+  }
+  override async observe(
+    onChange: (id: string, change: NativeChange) => void,
+    onError: (agent: Agent, error: unknown) => void,
+  ) {
+    return super.observe(onChange, onError);
+  }
+  override async read(id: string, options?: DetailReadOptions): Promise<Detail> {
+    if (!parseRemote(id)) return super.read(id, options);
+    const ref = this.device(id);
+    const data = detailSchema.parse(
+      await this.hub.call(ref.device, 'read', {
+        id: ref.session,
+        ...(this.hub.supportsHistoryWindows(ref.device) &&
+          options?.recentTurns !== undefined && { recentTurns: options.recentTurns }),
+        ...(this.hub.supportsLazyToolBodies(ref.device) &&
+          options?.toolBodies && { toolBodies: options.toolBodies }),
+      }),
+    ) as unknown as Detail;
+    if (data.session.id !== ref.session)
+      throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
+    return { ...data, session: this.decorate(ref.info, data.session) };
+  }
+  override async readHistory(id: string, options: HistoryRequest): Promise<HistoryPage> {
+    if (!parseRemote(id)) return super.readHistory(id, options);
+    const ref = this.device(id);
+    const page = historyPageSchema.parse(
+      await this.hub.call(ref.device, 'history', {
+        id: ref.session,
+        before: options.before,
+        turns: options.turns,
+        ...(this.hub.supportsLazyToolBodies(ref.device) &&
+          options.toolBodies && { toolBodies: options.toolBodies }),
+      }),
+    ) as HistoryPage;
+    if (page.sessionId !== ref.session)
+      throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
+    return { ...page, sessionId: id };
+  }
+  override async readToolBody(id: string, ref: ToolBodyRef) {
+    if (!parseRemote(id)) return super.readToolBody(id, ref);
+    const { device, session } = this.device(id);
+    return toolBodySchema.parse(await this.hub.call(device, 'toolBody', { id: session, ref }));
+  }
+  async remoteLive(id: string): Promise<LiveConversation> {
+    const ref = this.device(id);
+    const data = liveSchema.parse(await this.hub.call(ref.device, 'live', { id: ref.session }));
+    if (data.sessionId !== ref.session)
+      throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
+    return { ...data, sessionId: id };
+  }
+  override async replyModels(id: string) {
+    if (!parseRemote(id)) return super.replyModels(id);
+    const ref = this.device(id);
+    return this.hub.call<Awaited<ReturnType<PierService['replyModels']>>>(ref.device, 'models', {
+      id: ref.session,
+    });
+  }
+  override async sessionPermissionModes(id: string) {
+    if (!parseRemote(id)) return super.sessionPermissionModes(id);
+    const ref = this.device(id);
+    return this.hub.call<Awaited<ReturnType<PierService['sessionPermissionModes']>>>(
+      ref.device,
+      'permissions',
+      { id: ref.session },
+    );
+  }
+  remoteRuntimes(deviceId: string): RuntimeSource[] {
+    if (!this.hub.store.get(deviceId))
+      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    const sources = this.hub.pierCreationSources(deviceId);
+    const reportedWires = this.hub.runtimeWireApis(deviceId);
+    const supportsControls = this.hub.supportsCreationControls(deviceId);
+    const defaultWireFor = (agent: Agent): readonly ProviderWireApi[] | undefined => {
+      if (reportedWires?.[agent]?.length) return reportedWires[agent];
+      if (agent === 'codex') return ['openai-responses'];
+      if (agent === 'claude') return ['anthropic-messages'];
+      return undefined;
+    };
+    return sources.map((source) => {
+      const supportedWireApis = defaultWireFor(source.agent);
+      return {
+        id: source.agent,
+        label: agentName(source.agent, source.label),
+        canCreate: true,
+        ...(supportsControls && supportedWireApis?.length && { canFork: true }),
+        ...(supportedWireApis?.length && { supportedWireApis }),
+      };
+    });
+  }
+  async remoteCreateModels(
+    deviceId: string,
+    agent: Agent,
+    cwd: string,
+    provider?: string,
+  ): Promise<ReplyModels> {
+    const info = this.hub.store.get(deviceId);
+    if (!info) throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(deviceId))
+      throw new PierError('device_offline', '设备未连接，无法读取可用模型。', 503);
+    if (this.hub.supportsCreationControls(deviceId)) {
+      return this.hub.call<ReplyModels>(deviceId, 'createModels', {
+        agent,
+        cwd,
+        ...(provider && { provider }),
+      });
+    }
+    if (provider && provider !== nativeProviderId) {
+      throw new PierError(
+        'node_upgrade_required',
+        '目标远程节点版本较低，升级该设备上的 Pier 后即可使用代理模型通道。',
+        409,
+      );
+    }
+    // Graceful fallback for older nodes (e.g. 0.1.x): reuse an existing session's models RPC.
+    const sample = info.sessions.find((s) => s.agent === agent);
+    if (!sample) return { controls: { model: false, effort: false }, models: [] };
+    try {
+      return await this.hub.call<ReplyModels>(deviceId, 'models', { id: sample.id });
+    } catch {
+      return { controls: { model: false, effort: false }, models: [] };
+    }
+  }
+  async remotePermissionModes(deviceId: string, agent: Agent): Promise<PermissionMode[]> {
+    const info = this.hub.store.get(deviceId);
+    if (!info) throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(deviceId))
+      throw new PierError('device_offline', '设备未连接，无法读取权限模式。', 503);
+    if (this.hub.supportsCreationControls(deviceId)) {
+      return this.hub.call<PermissionMode[]>(deviceId, 'permissionModes', { agent });
+    }
+    const sample = info.sessions.find((s) => s.agent === agent);
+    if (!sample) return [];
+    try {
+      return await this.hub.call<PermissionMode[]>(deviceId, 'permissions', { id: sample.id });
+    } catch {
+      return [];
+    }
+  }
+  async remoteProviders(deviceId: string, wireApi?: ProviderWireApi): Promise<ProviderProfile[]> {
+    if (!this.hub.store.get(deviceId))
+      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(deviceId) || !this.hub.supportsCreationControls(deviceId)) {
+      return [
+        {
+          id: nativeProviderId,
+          label: '原生（默认）',
+          mode: 'native',
+          hasCredentials: true,
+        },
+      ];
+    }
+    return this.hub.call<ProviderProfile[]>(deviceId, 'providers', wireApi ? { wireApi } : {});
+  }
+  async remoteProviderModels(
+    deviceId: string,
+    providerId: string,
+    refresh = false,
+  ): Promise<ReplyModels> {
+    if (!this.hub.store.get(deviceId))
+      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(deviceId))
+      throw new PierError('device_offline', '设备未连接，无法读取模型列表。', 503);
+    if (!this.hub.supportsCreationControls(deviceId)) {
+      throw new PierError(
+        'node_upgrade_required',
+        '目标远程节点版本较低，升级该设备上的 Pier 后即可读取代理通道模型列表。',
+        409,
+      );
+    }
+    return this.hub.call<ReplyModels>(deviceId, 'providerModels', {
+      providerId,
+      ...(refresh && { refresh: true }),
+    });
+  }
+  async remoteFork(
+    id: string,
+    input: {
+      text?: string;
+      images?: ReplyImage[];
+      settings?: ReplySettings;
+      pierMcp?: PierMcpAccess;
+      requestId: string;
+    },
+  ): Promise<Receipt> {
+    const ref = this.device(id);
+    if (!this.hub.online(ref.device))
+      throw new PierError('device_offline', '设备未连接，无法 Fork 远程会话。', 503);
+    if (!this.hub.supportsCreationControls(ref.device)) {
+      throw new PierError(
+        'node_upgrade_required',
+        '目标远程节点版本较低，请升级该设备上的 Pier 后即可远程 Fork 切换通道。',
+        409,
+      );
+    }
+    if (this.journal.hasOperation(input.requestId))
+      throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
+    const receipt = await this.hub.call<Receipt>(
+      ref.device,
+      'fork',
+      { id: ref.session, ...input },
+      () => {
+        this.hub.store.registerOperation(input.requestId, ref.device, ref.session, 'fork', input);
+      },
+    );
+    return {
+      ...receipt,
+      ...(receipt.sessionId && { sessionId: remoteSession(ref.device, receipt.sessionId) }),
+    };
+  }
+  override async readHtml(id: string, key: string) {
+    if (!parseRemote(id)) return super.readHtml(id, key);
+    const ref = this.device(id);
+    return (await this.hub.call<{ html: string }>(ref.device, 'html', { id: ref.session, key }))
+      .html;
+  }
+  override async readImage(id: string, key: string) {
+    if (!parseRemote(id)) return super.readImage(id, key);
+    const ref = this.device(id);
+    const result = await this.hub.call<{ data: string }>(ref.device, 'image', {
+      id: ref.session,
+      key,
+    });
+    if (typeof result.data !== 'string' || result.data.length > 34_000_000)
+      throw new PierError('image_too_large', '远程图片超过大小限制。', 413);
+    return new Uint8Array(Buffer.from(result.data, 'base64'));
+  }
+  override async inspectApprovals(id: string) {
+    if (!parseRemote(id)) return super.inspectApprovals(id);
+    const ref = this.device(id);
+    return this.hub.call<Awaited<ReturnType<PierService['inspectApprovals']>>>(
+      ref.device,
+      'inspect',
+      { id: ref.session },
+    );
+  }
+  async remoteOperation(requestId: string): Promise<Operation | undefined> {
+    const route = this.hub.store.operationRoute(requestId);
+    if (!route) return;
+    let op: Operation;
+    try {
+      op = await this.hub.call<Operation>(route.device, 'operation', { requestId });
+    } catch (error) {
+      if (error instanceof PierError && error.code === 'operation_not_found')
+        throw new PierError('delivery_unknown', '远程设备尚未确认此操作，请核对原会话。', 409);
+      throw error;
+    }
+    if (op.sessionId !== route.session)
+      throw new PierError('source_identity_mismatch', '操作回执不属于目标会话。', 502);
+    return {
+      ...op,
+      sessionId: remoteSession(route.device, route.session),
+      ...(op.receipt?.sessionId && {
+        receipt: { ...op.receipt, sessionId: remoteSession(route.device, op.receipt.sessionId) },
+      }),
+    };
+  }
+  async createRemoteSession(device: string, input: CollaborativeCreation): Promise<Receipt> {
+    if (!this.hub.store.get(device))
+      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(device))
+      throw new PierError('device_offline', '设备未连接，无法新建会话。', 503);
+    const { agent, requestId, settings, ...rest } = input;
+    const hasSettings =
+      !!settings && Object.values(settings).some((value) => value !== undefined && value !== '');
+    if (hasSettings && !this.hub.supportsCreationControls(device)) {
+      throw new PierError(
+        'node_upgrade_required',
+        '目标远程节点版本较低，请升级该设备上的 Pier 后即可在新建时指定模型、通道或权限模式（保留默认设置可直接创建）。',
+        409,
+      );
+    }
+    const payload = {
+      agent,
+      requestId,
+      ...rest,
+      ...(hasSettings && { settings }),
+    };
+    const binding = this.hub.pierCreationSources(device).find((item) => item.agent === agent);
+    if (!binding)
+      throw new PierError('create_unavailable', '此设备的所选来源暂不支持新建 MCP 会话。', 409);
+    if (this.journal.hasOperation(requestId))
+      throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
+    const session = binding.source + '.' + requestId;
+    const receipt = await this.hub.call<Receipt>(device, 'create', { ...payload, session }, () => {
+      this.hub.store.registerOperation(requestId, device, session, 'create', payload);
+    });
+    const id = receipt.sessionId;
+    if (id !== binding.source + '.' + receipt.nativeId || !localSessionId.safeParse(id).success)
+      throw new PierError('source_identity_mismatch', '设备未返回有效的新会话身份。', 502);
+    return { ...receipt, sessionId: remoteSession(device, id) };
+  }
+  async dispatchRemote(
+    id: string,
+    kind: 'message' | 'interrupt' | 'approval',
+    requestId: string,
+    payload: object,
+  ) {
+    const ref = this.device(id);
+    if (this.journal.hasOperation(requestId))
+      throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
+    const method = kind === 'message' ? 'send' : kind === 'interrupt' ? 'interrupt' : 'decision';
+    // The origin authorizes the native session before executing or returning a recorded receipt.
+    return this.hub.call(ref.device, method, { id: ref.session, requestId, ...payload }, () => {
+      this.hub.store.registerOperation(requestId, ref.device, ref.session, kind, payload);
+    });
+  }
+}

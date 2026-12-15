@@ -1,0 +1,26 @@
+{
+  "name": "@ai-pier/daemon",
+  "version": "0.1.0",
+  "description": "Fastify HTTP/SSE/WSS daemon, multi-device hub/node router, SQLite journal, single-session share auth, CLI, and stdio MCP server",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "@fastify/sse": "0.4.0",
+    "@fastify/static": "8.3.0",
+    "@fastify/websocket": "11.2.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "commander": "14.0.2",
+    "fastify": "5.6.2",
+    "open": "11.0.0",
+    "sharp": "0.34.5",
+    "vscode-jsonrpc": "10.0.2",
+    "ws": "8.18.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.1"
+  }
+}
