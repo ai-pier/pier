@@ -17,12 +17,29 @@ export {
 export {
   composeCardReply,
   formatWorkDuration,
+  parseFileLink,
+  formatFileLinkLabel,
+  classifyFileLinkIcon,
   type CardReply,
+  type FileLinkIconKind,
+  type FileLinkRef,
   type PierHtmlLoader,
   type PierImageLoader,
   type OpenTarget,
   type TurnImage,
 } from '@ai-pier/react';
+export {
+  PierSidePane,
+  PierArtifactPreview,
+  type ArtifactViewMode,
+  type PierArtifactLoader,
+  type PierArtifactPreviewProps,
+  type PierSidePaneAction,
+  type PierSidePaneProps,
+  type PierSidePaneSlots,
+  type PierSidePaneTabIcon,
+  type PierSidePaneTabItem,
+} from './SidePane.ts';
 
 export {
   PierCard,

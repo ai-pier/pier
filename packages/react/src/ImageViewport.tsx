@@ -78,6 +78,17 @@ export function ImageViewport({ src, mime, name, page, close }: Props) {
     const keyboard = (e: KeyboardEvent) => {
       const { fit, room } = layout.current;
       if (!fit || e.ctrlKey || e.metaKey || !['+', '=', '-', '0'].includes(e.key)) return;
+      if (!el.getClientRects().length) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       update(

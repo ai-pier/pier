@@ -1,0 +1,169 @@
+import {
+  computed,
+  defineComponent,
+  h,
+  toRaw,
+  type PropType,
+  type SlotsType,
+  type VNodeChild,
+} from 'vue';
+import {
+  PierArtifactPreview as ReactPierArtifactPreview,
+  PierSidePane as ReactPierSidePane,
+  type ArtifactViewMode,
+  type FileLinkRef,
+  type PierArtifactLoader,
+  type PierArtifactPreviewProps as ReactPierArtifactPreviewProps,
+  type PierSidePaneAction,
+  type PierSidePaneProps as ReactPierSidePaneProps,
+  type PierSidePaneTabIcon,
+  type PierSidePaneTabItem as ReactPierSidePaneTabItem,
+} from '@ai-pier/react';
+import { slotNode, wrapReactComponent } from './bridge.ts';
+
+export type { ArtifactViewMode, PierArtifactLoader, PierSidePaneAction, PierSidePaneTabIcon };
+export type PierArtifactPreviewProps = ReactPierArtifactPreviewProps;
+
+export interface PierSidePaneTabItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  subtitleMono?: boolean;
+  icon?: PierSidePaneTabIcon;
+  closable?: boolean;
+  keepMounted?: boolean;
+  actionButtons?: readonly PierSidePaneAction[];
+  /** Optional per-tab Vue render function, or render all tab bodies through the `#tab` slot. */
+  render?: (context: { isActive: boolean }) => VNodeChild;
+}
+
+export type PierSidePaneProps = Omit<
+  ReactPierSidePaneProps,
+  'tabs' | 'headerExtras' | 'onFocusCapture' | 'onPointerDownCapture'
+> & {
+  tabs: readonly PierSidePaneTabItem[];
+};
+
+export type PierSidePaneSlots = {
+  tab?: (context: { tab: PierSidePaneTabItem; isActive: boolean }) => VNodeChild;
+  actions?: (context: { tab: PierSidePaneTabItem }) => VNodeChild;
+  headerExtras?: () => VNodeChild;
+};
+
+const SidePaneView = wrapReactComponent(ReactPierSidePane);
+const ArtifactPreviewView = wrapReactComponent(ReactPierArtifactPreview);
+
+export const PierSidePane = defineComponent({
+  name: 'PierSidePane',
+  props: {
+    open: { type: Boolean, required: true },
+    tabs: { type: Array as PropType<readonly PierSidePaneTabItem[]>, required: true },
+    activeTabId: String,
+    onSelectTab: Function as PropType<PierSidePaneProps['onSelectTab']>,
+    onCloseTab: Function as PropType<PierSidePaneProps['onCloseTab']>,
+    onClose: { type: Function as PropType<PierSidePaneProps['onClose']>, required: true },
+    locale: String as PropType<PierSidePaneProps['locale']>,
+    theme: String as PropType<PierSidePaneProps['theme']>,
+    maximized: { type: Boolean, default: undefined },
+    onMaximizedChange: Function as PropType<PierSidePaneProps['onMaximizedChange']>,
+    storageKey: {
+      type: [String, Boolean] as PropType<string | false | undefined>,
+      default: undefined,
+    },
+    defaultWidth: Number,
+    minWidth: Number,
+    minMainWidth: Number,
+    dockBreakpoint: Number,
+    ariaLabel: String,
+    className: String,
+  },
+  slots: Object as SlotsType<PierSidePaneSlots>,
+  setup(props, { slots }) {
+    const reactTabs = computed<ReactPierSidePaneTabItem[]>(() =>
+      props.tabs.map((tab) => {
+        const rawTab = toRaw(tab);
+        return {
+          id: rawTab.id,
+          title: rawTab.title,
+          subtitle: rawTab.subtitle,
+          subtitleMono: rawTab.subtitleMono,
+          icon: rawTab.icon,
+          closable: rawTab.closable,
+          keepMounted: rawTab.keepMounted,
+          actionButtons: rawTab.actionButtons,
+          actions: slots.actions ? slotNode(() => slots.actions!({ tab: rawTab })) : undefined,
+          content: ({ isActive }) => {
+            if (rawTab.render) return slotNode(() => rawTab.render!({ isActive }));
+            if (slots.tab) return slotNode(() => slots.tab!({ tab: rawTab, isActive }));
+            return null;
+          },
+        };
+      }),
+    );
+
+    return () =>
+      h(SidePaneView, {
+        open: props.open,
+        tabs: reactTabs.value,
+        activeTabId: props.activeTabId,
+        onSelectTab: props.onSelectTab,
+        onCloseTab: props.onCloseTab,
+        onClose: props.onClose,
+        locale: props.locale,
+        theme: props.theme,
+        maximized: props.maximized,
+        onMaximizedChange: props.onMaximizedChange,
+        storageKey: (props.storageKey as unknown) === true ? undefined : props.storageKey,
+        defaultWidth: props.defaultWidth,
+        minWidth: props.minWidth,
+        minMainWidth: props.minMainWidth,
+        dockBreakpoint: props.dockBreakpoint,
+        ariaLabel: props.ariaLabel,
+        className: props.className,
+        headerExtras: slots.headerExtras ? slotNode(() => slots.headerExtras!()) : undefined,
+      } satisfies ReactPierSidePaneProps);
+  },
+});
+
+export const PierArtifactPreview = defineComponent({
+  name: 'PierArtifactPreview',
+  props: {
+    client: { type: Object as PropType<PierArtifactLoader>, required: true },
+    sessionId: { type: String, required: true },
+    path: { type: String, required: true },
+    name: String,
+    startLine: Number,
+    endLine: Number,
+    locale: String as PropType<PierArtifactPreviewProps['locale']>,
+    theme: String as PropType<PierArtifactPreviewProps['theme']>,
+    refreshKey: Number,
+    viewMode: String as PropType<ArtifactViewMode>,
+    onViewModeChange: Function as PropType<PierArtifactPreviewProps['onViewModeChange']>,
+    onArtifactLoaded: Function as PropType<PierArtifactPreviewProps['onArtifactLoaded']>,
+    showToolbar: { type: Boolean, default: true },
+    htmlSandboxUrl: String,
+    onOpenFile: Function as PropType<(ref: FileLinkRef) => void>,
+    className: String,
+  },
+  setup(props) {
+    return () =>
+      h(ArtifactPreviewView, {
+        client: toRaw(props.client),
+        sessionId: props.sessionId,
+        path: props.path,
+        name: props.name,
+        startLine: props.startLine,
+        endLine: props.endLine,
+        locale: props.locale,
+        theme: props.theme,
+        refreshKey: props.refreshKey,
+        viewMode: props.viewMode,
+        onViewModeChange: props.onViewModeChange,
+        onArtifactLoaded: props.onArtifactLoaded,
+        showToolbar: props.showToolbar,
+        htmlSandboxUrl: props.htmlSandboxUrl,
+        onOpenFile: props.onOpenFile,
+        className: props.className,
+      } satisfies ReactPierArtifactPreviewProps);
+  },
+});

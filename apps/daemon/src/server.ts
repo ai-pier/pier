@@ -1028,6 +1028,10 @@ export function buildServer({
       "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
     ],
     ['/assets/pier-html/worker.js', "default-src 'none'; script-src 'wasm-unsafe-eval'"],
+    [
+      '/assets/pier-artifact-sandbox.html',
+      "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+    ],
   ]);
   app.addHook('onRequest', async (req, reply) => {
     reply

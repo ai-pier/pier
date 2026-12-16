@@ -16,14 +16,28 @@ import type {
   PierWebMount,
   PierWebSlot,
   PierWebSlotContexts,
+  PierSidePaneCleanup,
+  PierSidePaneClient,
+  PierSidePaneContext,
+  PierSidePaneTabRegistration,
+  PierSidePaneVisibilityContext,
   BubblePresentation,
   MentionRank,
 } from '@ai-pier/core/plugin';
 import { BubbleTransformer } from '@ai-pier/react';
 
 type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
-type Actions = Pick<PierWebPluginHost, 'selectSession' | 'openNewSession' | 'refreshCatalog'>;
+type Actions = Pick<
+  PierWebPluginHost,
+  'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab'
+>;
 type Slot = { id: string; name: PierWebSlot; mount: PierWebMount<never> };
+export interface RegisteredSidePaneTab {
+  key: string;
+  pluginId: string;
+  tab: PierSidePaneTabRegistration;
+  sequence: number;
+}
 function report(id: string) {
   console.error('Pier web plugin failed', id);
 }
@@ -34,21 +48,35 @@ function safely<T>(id: string, fn: () => T) {
     report(id);
   }
 }
-function runtime() {
+function runtime(initialApi?: PierClient) {
   let version = 0;
+  let sidePaneSequence = 0;
   const views = new Set<() => void>();
   const listeners = new Set<() => void>();
   const slots = new Set<Slot>();
+  const sidePaneTabs = new Set<RegisteredSidePaneTab>();
   const transformers = new Set<Callback<'registerBubbleTransformer'>>();
   const rankers = new Set<Callback<'registerMentionRanker'>>();
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
   let state: PierWebState = { sessions: [], devices: [], runtimes: [] };
   let actions: Actions;
+  let sidePaneClient: PierSidePaneClient = initialApi
+    ? {
+        request: initialApi.requestJson.bind(initialApi),
+        readArtifact: initialApi.readArtifact.bind(initialApi),
+      }
+    : {
+        request: () => Promise.reject(new Error('Workspace API unavailable')),
+      };
   function invalidate() {
     version++;
     views.forEach((fn) => fn());
   }
   function start(api: PierClient, cache: QueryClient) {
+    sidePaneClient = {
+      request: api.requestJson.bind(api),
+      readArtifact: api.readArtifact.bind(api),
+    };
     const controller = new AbortController();
     const { signal } = controller;
     const stops = new Set<() => void>();
@@ -110,6 +138,26 @@ function runtime() {
               if ([...slots].some((s) => s.id === id && s.name === name))
                 throw new Error('Duplicate plugin slot');
               return add(slots, { id, name, mount: mount as PierWebMount<never> });
+            },
+            registerSidePaneTab(tab) {
+              const tabId = tab?.id?.trim();
+              if (!tabId) throw new Error('Side pane tab id is required');
+              const key = `${id}:${tabId}`;
+              if ([...sidePaneTabs].some((entry) => entry.key === key)) {
+                throw new Error('Duplicate plugin side pane tab');
+              }
+              return add(sidePaneTabs, {
+                key,
+                pluginId: id,
+                tab: { ...tab, id: tabId },
+                sequence: ++sidePaneSequence,
+              });
+            },
+            openSidePaneTab(tabId) {
+              const direct = [...sidePaneTabs].find(
+                (entry) => entry.key === tabId || (entry.pluginId === id && entry.tab.id === tabId),
+              );
+              actions.openSidePaneTab(direct?.key ?? `${id}:${tabId}`);
             },
             registerBubbleTransformer: (fn) =>
               add(transformers, (text) => safely(id, () => fn(text)) ?? { text }),
@@ -175,6 +223,19 @@ function runtime() {
   return {
     start,
     slots,
+    sidePaneTabs,
+    getSidePaneClient: () => sidePaneClient,
+    visibleSidePaneTabs(ctx: PierSidePaneVisibilityContext): RegisteredSidePaneTab[] {
+      return [...sidePaneTabs]
+        .filter((entry) => {
+          if (!entry.tab.isVisible) return true;
+          return safely(entry.pluginId, () => entry.tab.isVisible!(ctx)) === true;
+        })
+        .sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100) || a.sequence - b.sequence);
+    },
+    getSidePaneTab(key: string): RegisteredSidePaneTab | undefined {
+      return [...sidePaneTabs].find((entry) => entry.key === key || entry.tab.id === key);
+    },
     subscribe: (fn: () => void) => {
       views.add(fn);
       return () => {
@@ -250,7 +311,7 @@ export function PluginProvider({
   children: React.ReactNode;
 }) {
   const cache = useQueryClient();
-  const host = useMemo(runtime, [api]);
+  const host = useMemo(() => runtime(api), [api]);
   useLayoutEffect(() => host.update(state, actions));
   useEffect(() => api && host.start(api, cache), [api, host, cache]);
   const version = useSyncExternalStore(host.subscribe, host.snapshot);
@@ -283,6 +344,41 @@ function Mount({ slot, context }: { slot: Slot; context: unknown }) {
     ref: node,
     style: { display: 'contents' },
     'data-plugin': slot.id,
+  });
+}
+export function PluginSidePaneTabMount({
+  entry,
+  context,
+}: {
+  entry: RegisteredSidePaneTab;
+  context: PierSidePaneContext;
+}) {
+  const node = useRef<HTMLDivElement>(null);
+  const handle = useRef<PierSidePaneCleanup>(undefined);
+  useLayoutEffect(() => {
+    if (!node.current) return;
+    handle.current = safely(entry.pluginId, () => entry.tab.mount(node.current!, context));
+    return () => {
+      const current = handle.current;
+      handle.current = undefined;
+      if (typeof current === 'function') {
+        safely(entry.pluginId, current);
+      } else if (current && typeof current === 'object') {
+        safely(entry.pluginId, () => current.dispose?.());
+      }
+    };
+  }, [entry]);
+  useLayoutEffect(() => {
+    const current = handle.current;
+    if (current && typeof current === 'object') {
+      safely(entry.pluginId, () => current.update?.(context));
+    }
+  });
+  return createElement('div', {
+    ref: node,
+    className: 'pier-plugin-sidepane-host',
+    'data-plugin': entry.pluginId,
+    'data-sidepane-tab': entry.tab.id,
   });
 }
 export function PluginSlot<K extends PierWebSlot>({

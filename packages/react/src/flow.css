@@ -1,6 +1,7 @@
 @import './prose.css';
 @import './turn-images.css';
 @import './embed.css';
+@import './side-pane.css';
 
 :where(:root) {
   --pier-preset-canvas: #f7f7f9;

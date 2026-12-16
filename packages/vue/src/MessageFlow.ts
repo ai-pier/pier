@@ -80,6 +80,7 @@ export const MessageFlow = defineComponent({
     client: Object as PropType<MessageFlowProps['client']>,
     toolBodyLoader: Object as PropType<MessageFlowProps['toolBodyLoader']>,
     onOpenMention: Function as PropType<MessageFlowProps['onOpenMention']>,
+    onOpenFile: Function as PropType<MessageFlowProps['onOpenFile']>,
   },
   slots: Object as SlotsType<MessageFlowSlots>,
   setup(props, { slots }) {
@@ -122,6 +123,7 @@ export const MessageFlow = defineComponent({
         client: props.client && toRaw(props.client),
         toolBodyLoader: props.toolBodyLoader && toRaw(props.toolBodyLoader),
         onOpenMention: props.onOpenMention,
+        onOpenFile: props.onOpenFile,
         messages: messages.value,
         turns: turns.value,
         renderers,

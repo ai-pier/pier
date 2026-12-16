@@ -76,6 +76,7 @@ export function Composer({
   onSwitchRuntime,
   onPreviewSession,
   onMentionSent,
+  shortcutsActive = true,
 }: {
   id: string;
   sendMode?: TurnDelivery['mode'];
@@ -92,6 +93,7 @@ export function Composer({
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
+  shortcutsActive?: boolean;
 }) {
   const { access } = detail;
   const { steerableTurnId, queueableTurnId, queuedMessages } = detail;
@@ -100,6 +102,7 @@ export function Composer({
     client,
     stale,
     operationOptions,
+    shortcutsActive,
   });
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const { isEn } = useLocale();

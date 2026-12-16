@@ -68,6 +68,10 @@ try {
     return basePrefix + relative(staging, resolve(path)).split(sep).join('/');
   }
   await buildHtmlRuntime(staging);
+  await writeFile(
+    join(staging, 'assets', 'pier-artifact-sandbox.html'),
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"></head><body style="margin:0;background:#fff"><script>addEventListener('message',function h(e){if(e.source!==parent||!e.data||e.data.type!=='pier:artifact-html'||typeof e.data.html!=='string')return;removeEventListener('message',h);document.open();document.write(e.data.html);document.close();});parent.postMessage({type:'pier:artifact-sandbox-ready'},'*');</script></body></html>`,
+  );
   await cp('src/brands', staging + '/brands', { recursive: true });
   await cp('../../packages/react/licenses', staging + '/licenses', { recursive: true });
   function page(script, styles, extraHead = '') {

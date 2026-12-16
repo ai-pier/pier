@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import Markdown, { type Components } from 'react-markdown';
+import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { normalizeMath, hasMath } from './rich-content/math.ts';
 import { HighlightedCode } from './HighlightedCode.tsx';
@@ -21,14 +21,201 @@ import { HtmlPreview } from './HtmlPreview.tsx';
 import { CompatibleCard } from './Cards.tsx';
 import { Diagram } from './Diagram.tsx';
 import { webLink } from './view-data.ts';
+import {
+  classifyFileLinkIcon,
+  formatLineSuffix,
+  parseFileLink,
+  type FileLinkIconKind,
+  type FileLinkRef,
+} from './file-link.ts';
+
+export const FileLinkHandler = createContext<((ref: FileLinkRef) => void) | undefined>(undefined);
 
 const blockScope = createContext<{ offset: number; ids: ReadonlyMap<number, string> }>({
   offset: 0,
   ids: new Map(),
 });
 const pending = createContext(false);
-const remarkPlugins = [remarkGfm];
+
+interface MdastNode {
+  type: string;
+  value?: string;
+  url?: string;
+  children?: MdastNode[];
+}
+
+const bareFilePattern = /file:\/\/[^\s<>"'`)\]]+/gi;
+const skipBareFileParents = new Set(['code', 'inlineCode', 'link', 'linkReference', 'html']);
+
+function trimTrailingPunctuation(raw: string): { matched: string; trailing: string } {
+  let candidate = raw;
+  let trailing = '';
+  while (candidate && /[.,;:!?'"`)\]}。，；）】]$/.test(candidate)) {
+    const parsed = parseFileLink(candidate);
+    if (parsed && !/[.,;:!?'"`)\]}。，；）】]$/.test(parsed.path)) {
+      return { matched: candidate, trailing };
+    }
+    trailing = candidate.slice(-1) + trailing;
+    candidate = candidate.slice(0, -1);
+  }
+  return { matched: candidate, trailing };
+}
+
+function remarkBareFileLinks() {
+  return (tree: MdastNode) => {
+    const walk = (node: MdastNode) => {
+      if (!Array.isArray(node.children) || skipBareFileParents.has(node.type)) return;
+      const nextChildren: MdastNode[] = [];
+      let changed = false;
+      for (const child of node.children) {
+        if (
+          child.type === 'text' &&
+          typeof child.value === 'string' &&
+          child.value.toLowerCase().includes('file://')
+        ) {
+          bareFilePattern.lastIndex = 0;
+          const text = child.value;
+          let cursor = 0;
+          let match: RegExpExecArray | null;
+          let matchedAny = false;
+          while ((match = bareFilePattern.exec(text)) !== null) {
+            const { matched, trailing } = trimTrailingPunctuation(match[0]);
+            if (!parseFileLink(matched)) continue;
+            matchedAny = true;
+            if (match.index > cursor) {
+              nextChildren.push({ type: 'text', value: text.slice(cursor, match.index) });
+            }
+            nextChildren.push({
+              type: 'link',
+              url: matched,
+              children: [{ type: 'text', value: matched }],
+            });
+            if (trailing) {
+              nextChildren.push({ type: 'text', value: trailing });
+            }
+            cursor = match.index + match[0].length;
+          }
+          if (matchedAny) {
+            if (cursor < text.length) {
+              nextChildren.push({ type: 'text', value: text.slice(cursor) });
+            }
+            changed = true;
+            continue;
+          }
+        }
+        walk(child);
+        nextChildren.push(child);
+      }
+      if (changed) node.children = nextChildren;
+    };
+    walk(tree);
+  };
+}
+
+const extraRemarkPlugins = [remarkBareFileLinks];
+const remarkPlugins = [remarkGfm, remarkBareFileLinks];
 const MathMarkdown = lazy(() => import('./MathMarkdown.tsx'));
+
+function richTextUrlTransform(value: string): string {
+  if (parseFileLink(value)) return value;
+  return defaultUrlTransform(value);
+}
+
+function FileTypeIcon({ kind }: { kind: FileLinkIconKind }) {
+  return (
+    <svg
+      className={`flow-file-chip-icon is-${kind}`}
+      aria-hidden="true"
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {kind === 'html' || kind === 'code' ? (
+        <path d="m8 9-4 3 4 3M16 9l4 3-4 3M13.5 5l-3 14" />
+      ) : kind === 'image' ? (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="m21 16-5-5L6 20" />
+        </>
+      ) : kind === 'markdown' ? (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6M8 13h8M8 17h5" />
+        </>
+      ) : (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function FileLinkChip({ file, onOpen }: { file: FileLinkRef; onOpen: (ref: FileLinkRef) => void }) {
+  const kind = classifyFileLinkIcon(file.name);
+  const lineSuffix = formatLineSuffix(file.startLine, file.endLine);
+  const fullTarget = file.path + lineSuffix;
+  return (
+    <button
+      type="button"
+      className={`flow-file-chip is-${kind}`}
+      data-testid="file-link-chip"
+      data-file-path={file.path}
+      data-file-kind={kind}
+      title={fullTarget}
+      onClick={() => onOpen(file)}
+    >
+      <FileTypeIcon kind={kind} />
+      <span className="flow-file-chip-label">
+        <span className="flow-file-chip-name">{file.name}</span>
+        {lineSuffix && <span className="flow-file-chip-lines">{lineSuffix}</span>}
+      </span>
+    </button>
+  );
+}
+
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const onOpenFile = useContext(FileLinkHandler);
+  const external = webLink(href);
+  if (external) {
+    return (
+      <a href={external} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    );
+  }
+  const fileRef = parseFileLink(href);
+  if (fileRef && onOpenFile) {
+    return <FileLinkChip file={fileRef} onOpen={onOpenFile} />;
+  }
+  return <span>{children}</span>;
+}
+
+function MarkdownImage({ alt, src }: { alt?: string; src?: string }) {
+  const onOpenFile = useContext(FileLinkHandler);
+  const external = webLink(src);
+  if (external) {
+    return (
+      <span className="flow-recorded-image">
+        <a href={external} target="_blank" rel="noopener noreferrer">
+          查看图片{alt ? ' · ' + alt : ''}
+        </a>
+      </span>
+    );
+  }
+  const fileRef = parseFileLink(src);
+  if (fileRef && onOpenFile) {
+    return <FileLinkChip file={fileRef} onOpen={onOpenFile} />;
+  }
+  return <span className="flow-recorded-image">{'［图片' + (alt ? ' · ' + alt : '') + '］'}</span>;
+}
 
 function Code({ code, language }: { code: string; language: string }) {
   const [notice, setNotice] = useState('');
@@ -100,25 +287,8 @@ function Fence({
 
 const components: Components = {
   pre: Fence,
-  img: ({ alt, src }) => (
-    <span className="flow-recorded-image">
-      {webLink(src) ? (
-        <a href={webLink(src)} target="_blank" rel="noopener noreferrer">
-          查看图片{alt ? ' · ' + alt : ''}
-        </a>
-      ) : (
-        '［图片' + (alt ? ' · ' + alt : '') + '］'
-      )}
-    </span>
-  ),
-  a: ({ href, children }) =>
-    webLink(href) ? (
-      <a href={webLink(href)} target="_blank" rel="noopener noreferrer">
-        {children}
-      </a>
-    ) : (
-      <span>{children}</span>
-    ),
+  img: MarkdownImage,
+  a: MarkdownLink,
   input: ({ checked }) => <input type="checkbox" checked={!!checked} disabled />,
 };
 
@@ -129,7 +299,11 @@ const Chunk = memo(function Chunk({ content, growing }: { content: string; growi
       ? normalizeMath(source)
       : source;
   const plain = (
-    <Markdown components={components} remarkPlugins={remarkPlugins}>
+    <Markdown
+      components={components}
+      remarkPlugins={remarkPlugins}
+      urlTransform={richTextUrlTransform}
+    >
       {text}
     </Markdown>
   );
@@ -137,7 +311,12 @@ const Chunk = memo(function Chunk({ content, growing }: { content: string; growi
     <pending.Provider value={growing}>
       {hasMath(text) ? (
         <Suspense fallback={plain}>
-          <MathMarkdown source={text} components={components} />
+          <MathMarkdown
+            source={text}
+            components={components}
+            urlTransform={richTextUrlTransform}
+            extraRemarkPlugins={extraRemarkPlugins}
+          />
         </Suspense>
       ) : (
         plain
@@ -150,11 +329,15 @@ export const RichText = memo(function RichText({
   text,
   active = false,
   messageId,
+  onOpenFile,
 }: {
   messageId?: string;
   text: string;
   active?: boolean;
+  onOpenFile?: (ref: FileLinkRef) => void;
 }) {
+  const inheritedOnOpenFile = useContext(FileLinkHandler);
+  const effectiveOnOpenFile = onOpenFile ?? inheritedOnOpenFile;
   const visible = useThrottledText(text, active);
   const chunks = useMemo(() => splitChunks(visible), [visible]);
   const ids = useMemo(
@@ -168,7 +351,7 @@ export const RichText = memo(function RichText({
       ),
     [visible, messageId],
   );
-  return (
+  const content = (
     <div className="markdown">
       {chunks.map((chunk, index) => (
         <blockScope.Provider key={chunk.start} value={{ offset: chunk.start, ids }}>
@@ -176,5 +359,10 @@ export const RichText = memo(function RichText({
         </blockScope.Provider>
       ))}
     </div>
+  );
+  return onOpenFile ? (
+    <FileLinkHandler.Provider value={effectiveOnOpenFile}>{content}</FileLinkHandler.Provider>
+  ) : (
+    content
   );
 });

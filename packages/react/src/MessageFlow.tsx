@@ -12,7 +12,8 @@ import { Visualization, type PierHtmlLoader } from './flow/Visualization.tsx';
 import { TurnImages } from './TurnImages.tsx';
 import { CardHistory } from './flow/CardHost.tsx';
 import { HtmlRuntimeAssets } from './flow/HtmlPreview.tsx';
-import { RichText } from './flow/RichText.tsx';
+import { FileLinkHandler, RichText } from './flow/RichText.tsx';
+import { parseFileLink, type FileLinkRef } from './flow/file-link.ts';
 import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 import { UserBubble } from './flow/UserBubble.tsx';
 import { selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
@@ -51,6 +52,7 @@ type FlowScope = FlowContext & {
   renderers?: MessageRenderers;
   imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
   onOpenMention?: (mention: ParsedSessionMention) => void;
+  onOpenFile?: (ref: FileLinkRef) => void;
 };
 const Scope = createContext<FlowScope | null>(null);
 function useScope() {
@@ -71,10 +73,12 @@ function slot<T>(
 }
 
 function Attachment({ message }: { message: Message }) {
+  const scope = useScope();
   const p = message.presentation;
   if (p?.kind !== 'attachment') return null;
   const name = p.name || message.text || '附件',
-    href = webLink(p.url);
+    href = webLink(p.url),
+    fileRef = !href ? parseFileLink(p.url) : undefined;
   return (
     <div className="flow-attachment">
       <small>附件</small>
@@ -82,6 +86,17 @@ function Attachment({ message }: { message: Message }) {
         <a href={href} target="_blank" rel="noopener noreferrer">
           {name}
         </a>
+      ) : fileRef && scope.onOpenFile ? (
+        <button
+          type="button"
+          className="flow-file-chip"
+          data-testid="file-link-chip"
+          data-file-path={fileRef.path}
+          title={fileRef.path}
+          onClick={() => scope.onOpenFile!(fileRef)}
+        >
+          <span className="flow-file-chip-name">{fileRef.name}</span>
+        </button>
       ) : (
         <span>{name}</span>
       )}
@@ -331,6 +346,8 @@ export interface MessageFlowProps {
   imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
   /** Invoked when the user clicks an inline or trailing @session mention chip. */
   onOpenMention?: (mention: ParsedSessionMention) => void;
+  /** Invoked when the user clicks a `file://` inline artifact chip. */
+  onOpenFile?: (ref: FileLinkRef) => void;
 }
 export function MessageFlow({
   messages,
@@ -347,6 +364,7 @@ export function MessageFlow({
   renderers,
   imagePreviews,
   onOpenMention,
+  onOpenFile,
 }: MessageFlowProps) {
   const groups = useMemo(
     () => selectExchanges(messages, { start, turns, active }),
@@ -355,28 +373,31 @@ export function MessageFlow({
   const inheritedAssets = useContext(HtmlRuntimeAssets);
   return (
     <HtmlRuntimeAssets.Provider value={htmlRuntimeAssets ?? inheritedAssets}>
-      <CardHistory messages={messages}>
-        <div data-pier-ui="" data-pier-transcript="" className={className}>
-          {groups.map((exchange) => (
-            <Scope.Provider
-              key={sessionId + ':' + exchange.id}
-              value={{
-                sessionId,
-                agent,
-                client,
-                toolBodyLoader,
-                exchange,
-                renderers,
-                hideClock,
-                imagePreviews,
-                onOpenMention,
-              }}
-            >
-              <Exchange />
-            </Scope.Provider>
-          ))}
-        </div>
-      </CardHistory>
+      <FileLinkHandler.Provider value={onOpenFile}>
+        <CardHistory messages={messages}>
+          <div data-pier-ui="" data-pier-transcript="" className={className}>
+            {groups.map((exchange) => (
+              <Scope.Provider
+                key={sessionId + ':' + exchange.id}
+                value={{
+                  sessionId,
+                  agent,
+                  client,
+                  toolBodyLoader,
+                  exchange,
+                  renderers,
+                  hideClock,
+                  imagePreviews,
+                  onOpenMention,
+                  onOpenFile,
+                }}
+              >
+                <Exchange />
+              </Scope.Provider>
+            ))}
+          </div>
+        </CardHistory>
+      </FileLinkHandler.Provider>
     </HtmlRuntimeAssets.Provider>
   );
 }

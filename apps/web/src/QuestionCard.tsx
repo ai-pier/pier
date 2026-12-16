@@ -16,6 +16,7 @@ interface Props {
   client: PierClient;
   stale: boolean;
   operationOptions: ReturnType<typeof createPierLifecycle>['operationOptions'];
+  shortcutsActive?: boolean;
 }
 
 export function useQuestionCard(requests: PendingQuestion[] = [], props: Props) {
@@ -62,6 +63,7 @@ function QuestionCard({
   client,
   operationOptions,
   stale,
+  shortcutsActive = true,
   expanded,
   toggle,
   finish,
@@ -169,6 +171,8 @@ function QuestionCard({
   useEffect(() => {
     if (!expanded) return;
     function shortcut(e: KeyboardEvent) {
+      const form = card.current;
+      if (!form || !form.getClientRects().length) return;
       if (
         e.isComposing ||
         e.keyCode === 229 ||
@@ -180,17 +184,27 @@ function QuestionCard({
         document.querySelector('dialog[open], [popover]:popover-open, details.head-menu[open]')
       )
         return;
+      const openModal = document.querySelector('[role="dialog"][aria-modal="true"]');
+      if (openModal && !openModal.contains(form)) return;
+      const ownComposer = form.closest('.composer');
+      const targetNode = e.target instanceof Node ? e.target : null;
+      const targetInsideCard = !!targetNode && form.contains(targetNode);
+      const targetInsideOwnComposer = !!targetNode && !!ownComposer?.contains(targetNode);
       if (e.key === 'Escape') {
-        if (
-          e.target !== document.body &&
-          !(e.target instanceof HTMLElement && e.target.closest('.composer'))
-        )
+        if (e.target === document.body) {
+          if (!shortcutsActive) return;
+        } else if (!targetInsideCard && !targetInsideOwnComposer) {
           return;
+        }
         e.preventDefault();
         toggle();
         return;
       }
-      if (e.target !== document.body && !card.current?.contains(e.target as Node)) return;
+      if (e.target === document.body) {
+        if (!shortcutsActive) return;
+      } else if (!targetInsideCard) {
+        return;
+      }
       if (e.target === document.body && e.key === 'Enter') {
         e.preventDefault();
         submit('submit');

@@ -70,14 +70,14 @@ test(
     assert.equal(await page.getByRole('tab', { name: '层级作战台' }).count(), 0);
     assert.equal(await page.getByRole('link', { name: '进入真实会话' }).getAttribute('href'), '/');
 
-    // Click cross-device @mention chip in Mac Codex prompt -> opens Linux Devbox Agy App in slide-over drawer
+    // Click cross-device @mention chip in Mac Codex prompt -> opens Linux Devbox Agy App in right-side PierSidePane
     const chip = page.getByTestId('message-mention').first();
     await chip.getByText('@排查支付回调超时与堆栈定位').waitFor();
     await chip.click();
-    const drawer = page.getByRole('dialog', { name: '穿透会话检查器' });
-    await drawer.getByText('stream-writer.ts', { exact: false }).waitFor();
-    await drawer.getByRole('button', { name: '关闭抽屉' }).click();
-    await drawer.waitFor({ state: 'detached' });
+    const sidePane = page.getByTestId('pier-side-pane');
+    await sidePane.getByText('stream-writer.ts', { exact: false }).waitFor();
+    await sidePane.getByTestId('side-pane-close').click();
+    await sidePane.waitFor({ state: 'detached' });
 
     // Type '@' in Mac Codex composer -> inline mention popover shows cross-device sessions
     const replyInput = page.getByTestId('reply-input');

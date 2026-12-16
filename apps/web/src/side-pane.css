@@ -1,0 +1,79 @@
+/* ==========================================================================
+   Pier Web — Unified Right Side Pane Layout & Overrides
+   ========================================================================== */
+.shell-workspace {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+@media (max-width: 760px) {
+  .shell:not(.has-selection) .shell-workspace {
+    display: none;
+  }
+}
+
+@media (min-width: 1024px) and (max-width: 1240px) {
+  .shell.has-side-pane .sidebar {
+    width: 256px;
+  }
+}
+
+/* Keep peer session thread compact and clean when docked inside PierSidePane */
+.pier-side-pane .thread {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pier-side-pane .thread-head {
+  height: 42px;
+  min-height: 42px;
+  padding: 0 12px;
+}
+
+.pier-side-pane .thread-head .back {
+  display: none !important;
+}
+
+.pier-side-pane .transcript .reading {
+  padding: 14px 16px 22px;
+}
+
+.pier-side-pane .composer > .reading {
+  padding: 8px 12px 10px;
+}
+
+.pier-plugin-sidepane-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.pier-sp-plugin-launch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pier-sp-plugin-launch:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+}

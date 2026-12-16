@@ -33,6 +33,26 @@ export { WorkDisclosure, type WorkDisclosureProps } from './WorkDisclosure.tsx';
 export { RunningBar, type RunningBarProps } from './RunningBar.tsx';
 
 export { RichText } from './flow/RichText.tsx';
+export {
+  parseFileLink,
+  formatFileLinkLabel,
+  classifyFileLinkIcon,
+  type FileLinkIconKind,
+  type FileLinkRef,
+} from './flow/file-link.ts';
+export {
+  PierSidePane,
+  type PierSidePaneAction,
+  type PierSidePaneProps,
+  type PierSidePaneTabIcon,
+  type PierSidePaneTabItem,
+} from './PierSidePane.tsx';
+export {
+  PierArtifactPreview,
+  type ArtifactViewMode,
+  type PierArtifactLoader,
+  type PierArtifactPreviewProps,
+} from './PierArtifactPreview.tsx';
 export { Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 export {
   runningBarPresentation,

@@ -4,6 +4,7 @@ import type {
   Detail,
   PermissionMode,
   Session,
+  SessionArtifact,
   RuntimeSource,
   PierEvent,
   PierMcpAccess,
@@ -228,6 +229,41 @@ export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
   dispose(): void;
 }
+export interface PierSidePaneClient {
+  request<T = unknown>(path: string, init?: RequestInit): Promise<T>;
+  readArtifact?(
+    sessionId: string,
+    filePath: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<SessionArtifact>;
+}
+export interface PierSidePaneContext {
+  sessionId?: string;
+  deviceId?: string;
+  cwd?: string;
+  client: PierSidePaneClient;
+  locale: 'zh' | 'en';
+  theme: 'light' | 'dark';
+  isActive: boolean;
+  close(): void;
+}
+export type PierSidePaneVisibilityContext = Pick<
+  PierSidePaneContext,
+  'sessionId' | 'deviceId' | 'cwd' | 'locale' | 'theme'
+>;
+export type PierSidePaneCleanup =
+  | (() => void)
+  | { update?(ctx: PierSidePaneContext): void; dispose?(): void }
+  | void;
+export interface PierSidePaneTabRegistration {
+  id: string;
+  title: string;
+  icon?: string;
+  order?: number;
+  keepMounted?: boolean;
+  isVisible?(ctx: PierSidePaneVisibilityContext): boolean;
+  mount(container: HTMLElement, ctx: PierSidePaneContext): PierSidePaneCleanup;
+}
 export interface PierWebSlotContexts {
   'sidebar.top': {
     sessions: readonly Session[];
@@ -251,6 +287,7 @@ export interface PierWebSlotContexts {
     busy: boolean;
     enableMcp(): void;
   };
+  'workbench.sidePane': PierSidePaneContext;
   overlay: Record<string, never>;
 }
 export type PierWebSlot = keyof PierWebSlotContexts;
@@ -285,6 +322,8 @@ export interface PierWebPluginHost {
     name: K,
     mount: PierWebMount<PierWebSlotContexts[K]>,
   ): () => void;
+  registerSidePaneTab(tab: PierSidePaneTabRegistration): () => void;
+  openSidePaneTab(tabId: string): void;
   registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
   registerMentionRanker(
     fn: (context: {

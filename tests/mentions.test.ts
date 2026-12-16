@@ -463,11 +463,11 @@ test(
       const transcriptText = await page.getByTestId('transcript').innerText();
       assert.equal(transcriptText.includes('<pier-mentions>'), false);
 
-      // Click the inline @数据核对-问题排查 chip -> opens slide-over preview drawer showing target's conversation!
+      // Click the inline @数据核对-问题排查 chip -> opens right-side PierSidePane tab showing target's conversation!
       await inlineMention.click();
-      const drawer = page.getByRole('dialog', { name: '穿透会话检查器' });
-      await drawer.waitFor();
-      await drawer.getByText('排查结论：时区按 UTC+8 对齐即可消除偏差。').waitFor();
+      const sidePane = page.getByTestId('pier-side-pane');
+      await sidePane.waitFor();
+      await sidePane.getByText('排查结论：时区按 UTC+8 对齐即可消除偏差。').waitFor();
     } finally {
       await browser?.close();
       await nodeServer.close();

@@ -1,5 +1,5 @@
 import { PluginSlot } from './plugin-host.ts';
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   parseMentionEnvelope,
   type Detail,
@@ -13,6 +13,7 @@ import { useLocale } from './i18n.tsx';
 import {
   MessageFlow,
   SubmissionPreview,
+  type FileLinkRef,
   type PierToolBodyLoader,
   type MessageRenderers,
 } from '@ai-pier/react';
@@ -70,6 +71,7 @@ export function Transcript({
   toolBodyLoader,
   submissionView,
   onOpenMention,
+  onOpenFile,
 }: {
   prompts: Prompts;
   detail: Detail;
@@ -80,6 +82,7 @@ export function Transcript({
   toolBodyLoader?: PierToolBodyLoader;
   submissionView: ReturnType<typeof useSubmissionPreviews>;
   onOpenMention?(mention: ParsedSessionMention): void;
+  onOpenFile?(ref: FileLinkRef): void;
 }) {
   const { isEn } = useLocale();
   const { messages, session } = detail;
@@ -196,6 +199,7 @@ export function Transcript({
             agent={session.agent}
             active={session.activity?.state === 'running'}
             onOpenMention={onOpenMention}
+            onOpenFile={onOpenFile}
           />
           {submissions.map(({ outgoing, at, status }) => (
             <SubmissionPreview
@@ -260,6 +264,7 @@ export function ThreadHeader({
   showDevice = false,
   onOpenMesh,
   onShare,
+  sidePaneTriggers,
 }: {
   prompts: Prompts;
   session?: Session;
@@ -271,6 +276,7 @@ export function ThreadHeader({
   showDevice?: boolean;
   onOpenMesh?(sessionId: string): void;
   onShare?(session: Session): void;
+  sidePaneTriggers?: ReactNode;
 }) {
   const { locale, isEn } = useLocale();
   const directory = useRef<HTMLDetailsElement>(null);
@@ -354,6 +360,7 @@ export function ThreadHeader({
           </div>
 
           <div className="thread-head-actions">
+            {sidePaneTriggers}
             <PluginSlot name="session.header.actions" context={{ session, isEn }} />
             {onShare && (
               <button

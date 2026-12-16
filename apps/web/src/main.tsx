@@ -17,6 +17,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
+import type { FileLinkRef } from '@ai-pier/react';
 import {
   historyLimits,
   type Agent,
@@ -48,7 +49,7 @@ import { ProtocolDrawer } from './ProtocolDrawer.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
-import { Icon } from './Icon.tsx';
+import { PluginSidePaneTriggers, SidePaneHost, type SidePaneEntry } from './SidePaneHost.tsx';
 import { LocaleProvider, useLocale } from './i18n.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
@@ -112,7 +113,12 @@ function SessionThreadPane({
   onManageProviders,
   onSwitchRuntime,
   onPreviewSession,
+  onOpenFile,
   onMentionSent,
+  sidePaneTriggers,
+  shortcutsActive = true,
+  onActivatePane,
+  ariaLabel,
 }: {
   api: PierClient;
   sendMode: TurnDelivery['mode'];
@@ -132,7 +138,12 @@ function SessionThreadPane({
   onManageProviders?(): void;
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
+  onOpenFile?(sessionId: string, ref: FileLinkRef): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
+  sidePaneTriggers?: ReactNode;
+  shortcutsActive?: boolean;
+  onActivatePane?(): void;
+  ariaLabel?: string;
 }) {
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
   const jumpTo = (messageId: string) => setJump({ sessionId: selected, messageId });
@@ -195,7 +206,12 @@ function SessionThreadPane({
   const session = current?.session ?? listed;
 
   return (
-    <main className="thread" aria-label="当前会话">
+    <main
+      className="thread"
+      aria-label={ariaLabel || '当前会话'}
+      onFocusCapture={onActivatePane}
+      onPointerDownCapture={onActivatePane}
+    >
       {disconnected && (
         <p role="status" className="connection-note">
           事件连接已断开，当前显示上次读取的状态。
@@ -218,6 +234,7 @@ function SessionThreadPane({
         showDevice={catalogSessions.some((item) => item.device)}
         onOpenMesh={onOpenMesh}
         onShare={onShare}
+        sidePaneTriggers={sidePaneTriggers}
       />
       {(detail.error || live.error) && !offline && (
         <div role="alert" className="detail-error problem">
@@ -251,6 +268,7 @@ function SessionThreadPane({
                       ? (mention: ParsedSessionMention) => onPreviewSession(mention.sessionId)
                       : undefined
                   }
+                  onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
                 />
               </SessionCards>
               {current.canReview && !stale && <Approvals session={current.session} client={api} />}
@@ -265,6 +283,7 @@ function SessionThreadPane({
                 offline={offline}
                 operationOptions={lifecycle.operationOptions}
                 client={api}
+                shortcutsActive={shortcutsActive}
                 onManageProviders={onManageProviders}
                 onSwitchRuntime={onSwitchRuntime}
                 onPreviewSession={onPreviewSession}
@@ -309,7 +328,7 @@ function Workspace({
   onGranted(token: string): void;
   demo?: DemoSource;
 }) {
-  const { isEn } = useLocale();
+  const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const { theme, toggle: toggleTheme } = useTheme();
   const sendMode = useSendMode();
@@ -488,10 +507,108 @@ function Workspace({
     [api, cache, demo, applyPendingDismissals],
   );
   const [shareTarget, setShareTarget] = useState<Session | null>(null);
-  const [drawerSessionId, setDrawerSessionId] = useState<string>('');
+  const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
+  const [activeSideTabId, setActiveSideTabId] = useState<string>('');
+  const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
   const [meshFocusId, setMeshFocusId] = useState<string>('');
   const [forcedTriage, setForcedTriage] = useState<'attention' | 'running' | undefined>();
   const [demoResult, setDemoResult] = useState('');
+
+  const openArtifactTab = useCallback((sourceSessionId: string, ref: FileLinkRef) => {
+    const id = `artifact:${sourceSessionId}:${ref.path}`;
+    setSidePaneEntries((prev) => {
+      const existing = prev.find((item) => item.id === id);
+      if (existing && existing.kind === 'artifact') {
+        return prev.map((item) =>
+          item.id === id && item.kind === 'artifact'
+            ? { ...item, name: ref.name, startLine: ref.startLine, endLine: ref.endLine }
+            : item,
+        );
+      }
+      return [
+        ...prev,
+        {
+          id,
+          kind: 'artifact',
+          sessionId: sourceSessionId,
+          path: ref.path,
+          name: ref.name,
+          startLine: ref.startLine,
+          endLine: ref.endLine,
+          viewMode: 'preview',
+          refreshKey: 0,
+        },
+      ];
+    });
+    setActiveSideTabId(id);
+    setActivePane('side-pane');
+  }, []);
+
+  const openSessionSideTab = useCallback(
+    (targetSessionId: string) => {
+      if (!targetSessionId) return;
+      const id = `session:${targetSessionId}`;
+      const match = sessions.find((item) => item.id === targetSessionId);
+      setSidePaneEntries((prev) => {
+        if (prev.some((item) => item.id === id)) return prev;
+        return [...prev, { id, kind: 'session', sessionId: targetSessionId, title: match?.title }];
+      });
+      setActiveSideTabId(id);
+      setActivePane('side-pane');
+    },
+    [sessions],
+  );
+
+  const openPluginSideTab = useCallback((pluginTabKey: string) => {
+    if (!pluginTabKey) return;
+    const id = `plugin:${pluginTabKey}`;
+    setSidePaneEntries((prev) => {
+      if (prev.some((item) => item.id === id)) return prev;
+      return [...prev, { id, kind: 'plugin', pluginTabKey }];
+    });
+    setActiveSideTabId(id);
+    setActivePane('side-pane');
+  }, []);
+
+  const closeSideTab = useCallback((tabId: string) => {
+    setSidePaneEntries((prev) => {
+      const idx = prev.findIndex((item) => item.id === tabId);
+      if (idx < 0) return prev;
+      const next = prev.filter((item) => item.id !== tabId);
+      setActiveSideTabId((current) => {
+        if (current !== tabId) return current;
+        if (!next.length) return '';
+        return next[Math.min(idx, next.length - 1)].id;
+      });
+      if (!next.length) setActivePane('main');
+      return next;
+    });
+  }, []);
+
+  const closeSidePane = useCallback(() => {
+    setSidePaneEntries([]);
+    setActiveSideTabId('');
+    setActivePane('main');
+  }, []);
+
+  const updateArtifactTab = useCallback(
+    (
+      tabId: string,
+      patch: Partial<
+        Pick<
+          Extract<SidePaneEntry, { kind: 'artifact' }>,
+          'viewMode' | 'refreshKey' | 'artifactKind' | 'name'
+        >
+      >,
+    ) => {
+      setSidePaneEntries((prev) =>
+        prev.map((item) =>
+          item.id === tabId && item.kind === 'artifact' ? { ...item, ...patch } : item,
+        ),
+      );
+    },
+    [],
+  );
 
   // Mesh edges (in-memory for demo, localStorage persisted for real workspace)
   const [meshEdges, setMeshEdges] = useState<MeshEdge[]>(() =>
@@ -506,6 +623,25 @@ function Workspace({
       });
     },
     [demo],
+  );
+
+  const handleMentionSent = useCallback(
+    (fromSessionId: string, sentMentions: readonly SessionMention[]) => {
+      for (const item of sentMentions) {
+        addMeshEdge({
+          id: crypto.randomUUID(),
+          from: fromSessionId,
+          to: item.sessionId,
+          kind: 'query',
+          label: isEn
+            ? `Mentioned @${item.title || item.sessionId} in message`
+            : `在消息中提及 @${item.title || item.sessionId}`,
+          at: new Date().toISOString(),
+          status: 'done',
+        });
+      }
+    },
+    [addMeshEdge, isEn],
   );
 
   const selected = locationId;
@@ -524,15 +660,6 @@ function Workspace({
       if (token) forgetPasswordSession(token);
     }
   }, [catalog.error]);
-
-  useEffect(() => {
-    if (!drawerSessionId) return;
-    function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape') setDrawerSessionId('');
-    }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [drawerSessionId]);
 
   if (catalog.error instanceof PierClientError && catalog.error.status === 401)
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
@@ -556,13 +683,13 @@ function Workspace({
   const selectedDetailData = visiblePierData(selectedDetail.data, selectedDetail.error);
 
   function openInConsole(sessionId: string) {
-    setDrawerSessionId('');
+    closeSideTab(`session:${sessionId}`);
     navigate(sessionId);
     setView('console');
   }
 
   function openInMesh(sessionId: string) {
-    setDrawerSessionId('');
+    closeSidePane();
     setMeshFocusId(sessionId);
     setView('mesh');
   }
@@ -628,6 +755,67 @@ function Workspace({
     [demo],
   );
 
+  const sidePaneOpen = sidePaneEntries.length > 0;
+  const activeSideEntry =
+    sidePaneEntries.find((item) => item.id === activeSideTabId) ?? sidePaneEntries[0];
+  const sidePaneHasActiveSession = sidePaneOpen && activeSideEntry?.kind === 'session';
+  const mainShortcutsActive = !sidePaneHasActiveSession || activePane === 'main';
+
+  const sidePaneElement = (
+    <SidePaneHost
+      open={sidePaneOpen}
+      entries={sidePaneEntries}
+      activeTabId={activeSideTabId}
+      api={api}
+      sessions={sessions}
+      currentSession={selectedSession}
+      locale={locale}
+      theme={theme}
+      onSelectTab={(tabId) => {
+        setActiveSideTabId(tabId);
+        setActivePane('side-pane');
+      }}
+      onCloseTab={closeSideTab}
+      onClose={closeSidePane}
+      onUpdateArtifact={updateArtifactTab}
+      onOpenFile={openArtifactTab}
+      onOpenInConsole={openInConsole}
+      onActivatePane={() => setActivePane('side-pane')}
+      renderSessionPane={(sessionId, isActive) => (
+        <SessionThreadPane
+          api={api}
+          sendMode={sendMode.mode}
+          lifecycle={lifecycle}
+          toolBodyLoader={toolBodyLoader}
+          selected={sessionId}
+          catalogSessions={sessions}
+          catalogData={catalogData}
+          providerLabels={providerLabels}
+          dismissals={dismissals}
+          onDismissAttention={dismissAttention}
+          disconnected={disconnected}
+          onRefresh={refresh}
+          demo={demo}
+          onOpenMesh={openInMesh}
+          onShare={demo ? undefined : setShareTarget}
+          onManageProviders={() => setShowProviders(true)}
+          onPreviewSession={openSessionSideTab}
+          onOpenFile={openArtifactTab}
+          onMentionSent={handleMentionSent}
+          shortcutsActive={activePane === 'side-pane' && isActive}
+          onActivatePane={() => setActivePane('side-pane')}
+          ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
+          onSwitchRuntime={(seed) => {
+            closeSidePane();
+            setCreationSeed(seed);
+            setCreationPreset('standard');
+            setCreating(true);
+          }}
+        />
+      )}
+    />
+  );
+
   return (
     <PluginProvider
       api={demo ? undefined : api}
@@ -639,8 +827,9 @@ function Workspace({
       actions={{
         selectSession: openInConsole,
         refreshCatalog: refresh,
+        openSidePaneTab: openPluginSideTab,
         openNewSession(opts) {
-          setDrawerSessionId('');
+          closeSidePane();
           setCreationPreset(opts?.enableMcp ? 'mesh' : 'standard');
           setCreationSeed({ pluginData: opts?.pluginData, text: opts?.titleHint });
           setCreating(true);
@@ -673,7 +862,13 @@ function Workspace({
           )}
 
           {view === 'console' && (
-            <div className={'shell' + (locationId ? ' has-selection' : '')}>
+            <div
+              className={
+                'shell' +
+                (locationId ? ' has-selection' : '') +
+                (sidePaneOpen ? ' has-side-pane' : '')
+              }
+            >
               <Sidebar
                 sessions={sessions}
                 selected={selected}
@@ -702,145 +897,69 @@ function Workspace({
                 forcedTriage={forcedTriage}
                 onClearForcedTriage={() => setForcedTriage(undefined)}
               />
-              <SessionThreadPane
-                api={api}
-                sendMode={sendMode.mode}
-                lifecycle={lifecycle}
-                toolBodyLoader={toolBodyLoader}
-                selected={selected}
-                catalogSessions={sessions}
-                catalogData={catalogData}
-                providerLabels={providerLabels}
-                dismissals={dismissals}
-                onDismissAttention={dismissAttention}
-                disconnected={disconnected}
-                onRefresh={refresh}
-                demo={demo}
-                onOpenMesh={openInMesh}
-                onShare={demo ? undefined : setShareTarget}
-                onManageProviders={() => setShowProviders(true)}
-                onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
-                onMentionSent={(fromSessionId, sentMentions) => {
-                  for (const item of sentMentions) {
-                    addMeshEdge({
-                      id: crypto.randomUUID(),
-                      from: fromSessionId,
-                      to: item.sessionId,
-                      kind: 'query',
-                      label: isEn
-                        ? `Mentioned @${item.title || item.sessionId} in message`
-                        : `在消息中提及 @${item.title || item.sessionId}`,
-                      at: new Date().toISOString(),
-                      status: 'done',
-                    });
+              <div className="shell-workspace">
+                <SessionThreadPane
+                  api={api}
+                  sendMode={sendMode.mode}
+                  lifecycle={lifecycle}
+                  toolBodyLoader={toolBodyLoader}
+                  selected={selected}
+                  catalogSessions={sessions}
+                  catalogData={catalogData}
+                  providerLabels={providerLabels}
+                  dismissals={dismissals}
+                  onDismissAttention={dismissAttention}
+                  disconnected={disconnected}
+                  onRefresh={refresh}
+                  demo={demo}
+                  onOpenMesh={openInMesh}
+                  onShare={demo ? undefined : setShareTarget}
+                  onManageProviders={() => setShowProviders(true)}
+                  onPreviewSession={openSessionSideTab}
+                  onOpenFile={openArtifactTab}
+                  onMentionSent={handleMentionSent}
+                  shortcutsActive={mainShortcutsActive}
+                  onActivatePane={() => setActivePane('main')}
+                  sidePaneTriggers={
+                    <PluginSidePaneTriggers
+                      session={selectedSession}
+                      locale={locale}
+                      theme={theme}
+                      onOpenPluginTab={openPluginSideTab}
+                    />
                   }
-                }}
-                onSwitchRuntime={(seed) => {
-                  setCreationSeed(seed);
-                  setCreationPreset('standard');
-                  setCreating(true);
-                }}
-              />
+                  onSwitchRuntime={(seed) => {
+                    setCreationSeed(seed);
+                    setCreationPreset('standard');
+                    setCreating(true);
+                  }}
+                />
+                {sidePaneElement}
+              </div>
             </div>
           )}
 
           {view === 'mesh' && (
-            <MeshView
-              client={api}
-              sessions={sessions}
-              edges={meshEdges}
-              onAddEdge={addMeshEdge}
-              initialFocusId={meshFocusId}
-              onInspectThread={(id) => setDrawerSessionId(id)}
-              onOpenInConsole={openInConsole}
-              onCreateSession={() => {
-                setCreationSeed(undefined);
-                setCreationPreset('mesh');
-                setCreating(true);
-              }}
-              demo={!!demo}
-            />
-          )}
-        </div>
-
-        {drawerSessionId && (
-          <div
-            className="drawer-backdrop"
-            role="presentation"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setDrawerSessionId('');
-            }}
-          >
-            <div
-              className="slide-drawer"
-              role="dialog"
-              aria-modal="true"
-              aria-label={isEn ? 'Live Peer Session Inspector' : '穿透会话检查器'}
-            >
-              <div className="slide-drawer-bar">
-                <span>{isEn ? 'Live Peer Session · Slide-Over' : '穿透下钻 · 实时原位会话'}</span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ height: 26, fontSize: 12 }}
-                    onClick={() => openInConsole(drawerSessionId)}
-                  >
-                    {isEn ? 'Open in Console' : '在主工作台打开'}
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    aria-label={isEn ? 'Close drawer' : '关闭抽屉'}
-                    onClick={() => setDrawerSessionId('')}
-                  >
-                    <Icon name="close" size={16} />
-                  </button>
-                </div>
-              </div>
-              <SessionThreadPane
-                api={api}
-                sendMode={sendMode.mode}
-                lifecycle={lifecycle}
-                toolBodyLoader={toolBodyLoader}
-                selected={drawerSessionId}
-                catalogSessions={sessions}
-                catalogData={catalogData}
-                providerLabels={providerLabels}
-                dismissals={dismissals}
-                onDismissAttention={dismissAttention}
-                disconnected={disconnected}
-                onRefresh={refresh}
-                demo={demo}
-                onOpenMesh={openInMesh}
-                onShare={demo ? undefined : setShareTarget}
-                onManageProviders={() => setShowProviders(true)}
-                onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
-                onMentionSent={(fromSessionId, sentMentions) => {
-                  for (const item of sentMentions) {
-                    addMeshEdge({
-                      id: crypto.randomUUID(),
-                      from: fromSessionId,
-                      to: item.sessionId,
-                      kind: 'query',
-                      label: isEn
-                        ? `Mentioned @${item.title || item.sessionId} in message`
-                        : `在消息中提及 @${item.title || item.sessionId}`,
-                      at: new Date().toISOString(),
-                      status: 'done',
-                    });
-                  }
-                }}
-                onSwitchRuntime={(seed) => {
-                  setDrawerSessionId('');
-                  setCreationSeed(seed);
-                  setCreationPreset('standard');
+            <div className="shell-workspace">
+              <MeshView
+                client={api}
+                sessions={sessions}
+                edges={meshEdges}
+                onAddEdge={addMeshEdge}
+                initialFocusId={meshFocusId}
+                onInspectThread={openSessionSideTab}
+                onOpenInConsole={openInConsole}
+                onCreateSession={() => {
+                  setCreationSeed(undefined);
+                  setCreationPreset('mesh');
                   setCreating(true);
                 }}
+                demo={!!demo}
               />
+              {sidePaneElement}
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
         {shareTarget && (
           <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />

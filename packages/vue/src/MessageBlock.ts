@@ -8,6 +8,7 @@ import {
   Notice,
   PlanStep,
   HtmlRuntimeAssets,
+  type FileLinkRef,
   type PierToolBodyLoader,
 } from '@ai-pier/react';
 import { PierCard, type PierCards } from './PierCard.ts';
@@ -22,6 +23,7 @@ const TextView = wrapReactComponent(
     messageId: string;
     text: string;
     active: boolean;
+    onOpenFile?: (ref: FileLinkRef) => void;
   }) =>
     createElement(
       HtmlRuntimeAssets.Provider,
@@ -44,6 +46,7 @@ export const MessageBlock = defineComponent({
     htmlRuntimeAssets: String,
     extensions: Object as PropType<PierCards>,
     toolBodyLoader: Object as PropType<PierToolBodyLoader>,
+    onOpenFile: Function as PropType<(ref: FileLinkRef) => void>,
   },
   slots: Object as SlotsType<{
     text?: (context: { message: Message }) => VNodeChild;
@@ -84,6 +87,7 @@ export const MessageBlock = defineComponent({
               text,
               active,
               htmlRuntimeAssets: props.htmlRuntimeAssets,
+              onOpenFile: props.onOpenFile,
             })
           );
       }
