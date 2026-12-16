@@ -1490,6 +1490,10 @@ test(
     // 2. Open the collaborating coordinator session -> <pier-matter> XML is stripped from user bubble!
     await page.locator(`[data-session-id="${createdLead.sessionId}"]`).first().click();
     await page.waitForSelector('[data-testid="thread-matter-badge"]');
+    await page
+      .locator('[data-testid="transcript"]')
+      .getByText('Lead this matters feature')
+      .waitFor();
     const transcriptText = await page.locator('[data-testid="transcript"]').textContent();
     assert.match(transcriptText ?? '', /Lead this matters feature/);
     assert.ok(
