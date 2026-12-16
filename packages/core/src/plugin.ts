@@ -3,6 +3,7 @@ import type {
   AttentionItem,
   Detail,
   PermissionMode,
+  ProviderProfile,
   Session,
   SessionArtifact,
   RuntimeSource,
@@ -144,6 +145,14 @@ export interface PluginPrincipal {
   metadata?: Record<string, unknown>;
 }
 export type PluginResourceAction = 'read' | 'write' | 'manage';
+export type PluginSessionAction = 'read' | 'reply' | 'manage' | 'mention';
+export interface PluginRuntimeRoot {
+  agent: Agent;
+  label: string;
+  sourcePrefix: string;
+  rootDir: string;
+  identityNamespace: Agent;
+}
 export interface PluginResourceDescriptor {
   type: string;
   id: string;
@@ -197,6 +206,18 @@ export interface PierPluginServerHost {
     action: PluginResourceAction,
     resource: PluginResourceDescriptor,
   ): Promise<boolean>;
+  /** Authorize a route request against a specific session using the host's session ACL policy. */
+  authorizeSession(
+    request: unknown,
+    action: PluginSessionAction,
+    sessionId: string,
+  ): Promise<boolean>;
+  /** List sessions visible to the caller of `request` (filtered by principal ownership / ACL). */
+  listSessionsForRequest(request: unknown): Promise<SessionList>;
+  /** Read-only public metadata of configured and extension providers (zero secrets). */
+  listProviders(): ProviderProfile[];
+  /** Read-only profile root directories of loaded local runtime bindings. */
+  listRuntimeRoots(): PluginRuntimeRoot[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
   registerAttentionProvider(provider: PluginAttentionProvider): void;
   /** Emit a plugin-scoped event (`plugin.<pluginId>.<type>`) to Hub webhooks and SSE listeners. */
@@ -371,6 +392,29 @@ export interface PierSidePaneTabRegistration {
   isVisible?(ctx: PierSidePaneVisibilityContext): boolean;
   mount(container: HTMLElement, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
+export interface PierWorkspaceViewContext {
+  client: PierSidePaneClient;
+  locale: 'zh' | 'en';
+  isEn: boolean;
+  theme: 'light' | 'dark';
+  isActive: boolean;
+  selectSession(id: string): void;
+  openSidePaneTab(tabId: string): void;
+  navigateView(viewId: string): void;
+}
+export type PierWorkspaceViewCleanup =
+  | (() => void)
+  | { update?(ctx: PierWorkspaceViewContext): void; dispose?(): void }
+  | void;
+export interface PierWorkspaceViewRegistration {
+  id: string;
+  title: string | { zh: string; en: string };
+  description?: string | { zh: string; en: string };
+  icon?: string;
+  order?: number;
+  keepMounted?: boolean;
+  mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
+}
 export interface PierWebSlotContexts {
   'sidebar.top': {
     sessions: readonly Session[];
@@ -440,6 +484,8 @@ export interface PierWebPluginHost {
   ): () => void;
   registerSidePaneTab(tab: PierSidePaneTabRegistration): () => void;
   openSidePaneTab(tabId: string): void;
+  registerWorkspaceView(view: PierWorkspaceViewRegistration): () => void;
+  openWorkspaceView(viewId: string): void;
   registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
   registerMentionRanker(
     fn: (context: {

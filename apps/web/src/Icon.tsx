@@ -179,9 +179,21 @@ const paths = {
       <path d="m16 17 5-5-5-5M21 12H9" />
     </g>
   ),
+  barChart: (
+    <g>
+      <path d="M4 20h16" />
+      <rect x="6" y="12" width="3" height="8" rx="1" />
+      <rect x="11" y="7" width="3" height="13" rx="1" />
+      <rect x="16" y="4" width="3" height="16" rx="1" />
+    </g>
+  ),
 };
 
 export type IconName = keyof typeof paths;
+
+export function hasIconName(name: string | undefined): name is IconName {
+  return typeof name === 'string' && Object.hasOwn(paths, name);
+}
 
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
   return (

@@ -83,6 +83,10 @@ function checkHistoryTurns(turns: number) {
 // The ID encodes the configured data source, not a row position in a prior list.
 export class PierService {
   private readonly bindings = new Map<string, Adapter>();
+  private readonly roots = new Map<
+    string,
+    { agent: Agent; label: string; sourcePrefix: string; rootDir: string; identityNamespace: Agent }
+  >();
   private readonly labels = new Map<Agent, string>();
   private readonly visible: Scope;
   constructor(bindings: Binding[], visible: Scope) {
@@ -107,11 +111,22 @@ export class PierService {
         );
       }
       this.bindings.set(key, adapter);
+      this.roots.set(key, {
+        agent: adapter.agent,
+        label: agentName(adapter.agent, this.labels.get(adapter.agent)),
+        sourcePrefix: key,
+        rootDir: source,
+        identityNamespace,
+      });
     }
   }
 
   get agents(): Agent[] {
     return [...new Set([...this.bindings.values()].map((a) => a.agent))];
+  }
+
+  runtimeRoots() {
+    return [...this.roots.values()].map((entry) => ({ ...entry }));
   }
 
   runtimeSources() {

@@ -1,0 +1,51 @@
+{
+  "name": "@ai-pier/plugin-usage",
+  "version": "0.1.0",
+  "description": "Official PierPlugin v1 multi-channel token usage analytics plugin for AI Pier (exact incremental parsers for Claude Code, Codex, Agy CLI & Agy App, private SQLite rollups, multi-tenant ACL, CLI, read-only MCP, Pier Web view, and React/Vue dashboards)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/usage"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./ui": "./src/ui/index.ts",
+    "./vue": "./src/vue/index.ts",
+    "./ui.css": "./src/ui/usage.css"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "vue": "^3.3.8"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "zod": "4.6.7",
+    "commander": "14.0.2"
+  },
+  "devDependencies": {
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "vue": "3.5.46",
+    "esbuild": "0.27.2"
+  },
+  "pierWeb": "../dist/web/"
+}

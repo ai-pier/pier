@@ -18,7 +18,9 @@ import {
   type PluginResourceAction,
   type PluginResourceDescriptor,
   type PluginRouteOptions,
+  type PluginSessionAction,
 } from '@ai-pier/core/plugin';
+import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { validatePlugin } from './plugins.ts';
 
@@ -86,6 +88,12 @@ export interface PluginHostBindings {
     action: PluginResourceAction,
     resource: PluginResourceDescriptor,
   ): Promise<boolean>;
+  authorizeSession(
+    request: unknown,
+    action: PluginSessionAction,
+    sessionId: string,
+  ): Promise<boolean>;
+  listSessionsForRequest(request: unknown): Promise<SessionList>;
   registerAttentionProvider(pluginId: string, provider: PluginAttentionProvider): void;
   emitPluginEvent(pluginId: string, event: PluginEventInput): void;
   forwardInternalAuth(req: FastifyRequest): {
@@ -117,6 +125,8 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
         | 'registerRoutes'
         | 'getRequestPrincipal'
         | 'authorizeResource'
+        | 'authorizeSession'
+        | 'listSessionsForRequest'
         | 'registerAttentionProvider'
         | 'emitPluginEvent'
         | 'options'
@@ -164,6 +174,12 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
           },
           authorizeResource(request, action, resource) {
             return bindings.authorizeResource(id, request, action, resource);
+          },
+          authorizeSession(request, action, sessionId) {
+            return bindings.authorizeSession(request, action, sessionId);
+          },
+          listSessionsForRequest(request) {
+            return bindings.listSessionsForRequest(request);
           },
           registerAttentionProvider(provider) {
             bindings.registerAttentionProvider(id, provider);

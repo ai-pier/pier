@@ -3,15 +3,18 @@ import type { Session } from '@ai-pier/core';
 import { BrandMark } from './AgentLogo.tsx';
 import { isStandaloneShowcase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
-import { Icon } from './Icon.tsx';
+import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
 import {
   isAttentionSession,
   isRunningSession,
   type useSendMode,
   type ThemeMode,
-  type WorkspaceView,
 } from './orchestration.ts';
+
+function localizedText(value: string | { zh: string; en: string }, isEn: boolean): string {
+  return typeof value === 'string' ? value : isEn ? value.en : value.zh;
+}
 
 export function CommandBar({
   view,
@@ -26,8 +29,8 @@ export function CommandBar({
   onOpenProviders,
   onOpenProtocol,
 }: {
-  view: WorkspaceView;
-  onChangeView(view: WorkspaceView): void;
+  view: string;
+  onChangeView(view: string): void;
   sessions: readonly Session[];
   dismissals?: Readonly<Record<string, string>>;
   demo?: boolean;
@@ -46,6 +49,7 @@ export function CommandBar({
     (s) => isAttentionSession(s, dismissals) || partition.attention.has(s.id),
   );
   const hasRunning = sessions.some(isRunningSession);
+  const pluginViews = plugins.listWorkspaceViews();
   const settings = useRef<HTMLDialogElement>(null);
 
   return (
@@ -90,6 +94,29 @@ export function CommandBar({
           <Icon name="network" size={16} />
           <span className="rail-label">{isEn ? 'Mesh' : '协作网'}</span>
         </button>
+
+        {pluginViews.map((entry) => {
+          const title = localizedText(entry.view.title, isEn);
+          const desc = entry.view.description ? localizedText(entry.view.description, isEn) : title;
+          const iconName = hasIconName(entry.view.icon) ? entry.view.icon : 'layers';
+          return (
+            <button
+              key={entry.key}
+              type="button"
+              role="tab"
+              className="rail-btn"
+              aria-selected={view === entry.key}
+              aria-label={desc}
+              title={desc}
+              data-plugin={entry.pluginId}
+              data-workspace-view-tab={entry.view.id}
+              onClick={() => onChangeView(entry.key)}
+            >
+              <Icon name={iconName} size={16} />
+              <span className="rail-label">{title}</span>
+            </button>
+          );
+        })}
       </div>
 
       <div className="nav-rail-spacer" />

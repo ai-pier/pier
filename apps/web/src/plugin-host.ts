@@ -21,6 +21,9 @@ import type {
   PierSidePaneContext,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
+  PierWorkspaceViewCleanup,
+  PierWorkspaceViewContext,
+  PierWorkspaceViewRegistration,
   BubblePresentation,
   MentionRank,
   SidebarSessionMenuItem,
@@ -30,13 +33,19 @@ import { BubbleTransformer } from '@ai-pier/react';
 type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
 type Actions = Pick<
   PierWebPluginHost,
-  'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab'
+  'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab' | 'openWorkspaceView'
 >;
 type Slot = { id: string; name: PierWebSlot; mount: PierWebMount<never> };
 export interface RegisteredSidePaneTab {
   key: string;
   pluginId: string;
   tab: PierSidePaneTabRegistration;
+  sequence: number;
+}
+export interface RegisteredWorkspaceView {
+  key: string;
+  pluginId: string;
+  view: PierWorkspaceViewRegistration;
   sequence: number;
 }
 function report(id: string) {
@@ -52,10 +61,12 @@ function safely<T>(id: string, fn: () => T) {
 function runtime(initialApi?: PierClient) {
   let version = 0;
   let sidePaneSequence = 0;
+  let workspaceViewSequence = 0;
   const views = new Set<() => void>();
   const listeners = new Set<() => void>();
   const slots = new Set<Slot>();
   const sidePaneTabs = new Set<RegisteredSidePaneTab>();
+  const workspaceViews = new Set<RegisteredWorkspaceView>();
   const transformers = new Set<Callback<'registerBubbleTransformer'>>();
   const rankers = new Set<Callback<'registerMentionRanker'>>();
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
@@ -161,6 +172,27 @@ function runtime(initialApi?: PierClient) {
               );
               actions.openSidePaneTab(direct?.key ?? `${id}:${tabId}`);
             },
+            registerWorkspaceView(view) {
+              const viewId = view?.id?.trim();
+              if (!viewId) throw new Error('Workspace view id is required');
+              const key = `${id}:${viewId}`;
+              if ([...workspaceViews].some((entry) => entry.key === key)) {
+                throw new Error('Duplicate plugin workspace view');
+              }
+              return add(workspaceViews, {
+                key,
+                pluginId: id,
+                view: { ...view, id: viewId },
+                sequence: ++workspaceViewSequence,
+              });
+            },
+            openWorkspaceView(viewId) {
+              const direct = [...workspaceViews].find(
+                (entry) =>
+                  entry.key === viewId || (entry.pluginId === id && entry.view.id === viewId),
+              );
+              actions.openWorkspaceView(direct?.key ?? viewId);
+            },
             registerBubbleTransformer: (fn) =>
               add(transformers, (text) => safely(id, () => fn(text)) ?? { text }),
             registerSidebarPartitioner: (fn) =>
@@ -231,7 +263,16 @@ function runtime(initialApi?: PierClient) {
     start,
     slots,
     sidePaneTabs,
+    workspaceViews,
     getSidePaneClient: () => sidePaneClient,
+    listWorkspaceViews(): RegisteredWorkspaceView[] {
+      return [...workspaceViews].sort(
+        (a, b) => (a.view.order ?? 100) - (b.view.order ?? 100) || a.sequence - b.sequence,
+      );
+    },
+    getWorkspaceView(key: string): RegisteredWorkspaceView | undefined {
+      return [...workspaceViews].find((entry) => entry.key === key || entry.view.id === key);
+    },
     visibleSidePaneTabs(ctx: PierSidePaneVisibilityContext): RegisteredSidePaneTab[] {
       return [...sidePaneTabs]
         .filter((entry) => {
@@ -398,6 +439,41 @@ export function PluginSidePaneTabMount({
     className: 'pier-plugin-sidepane-host',
     'data-plugin': entry.pluginId,
     'data-sidepane-tab': entry.tab.id,
+  });
+}
+export function PluginWorkspaceViewMount({
+  entry,
+  context,
+}: {
+  entry: RegisteredWorkspaceView;
+  context: PierWorkspaceViewContext;
+}) {
+  const node = useRef<HTMLDivElement>(null);
+  const handle = useRef<PierWorkspaceViewCleanup>(undefined);
+  useLayoutEffect(() => {
+    if (!node.current) return;
+    handle.current = safely(entry.pluginId, () => entry.view.mount(node.current!, context));
+    return () => {
+      const current = handle.current;
+      handle.current = undefined;
+      if (typeof current === 'function') {
+        safely(entry.pluginId, current);
+      } else if (current && typeof current === 'object') {
+        safely(entry.pluginId, () => current.dispose?.());
+      }
+    };
+  }, [entry]);
+  useLayoutEffect(() => {
+    const current = handle.current;
+    if (current && typeof current === 'object') {
+      safely(entry.pluginId, () => current.update?.(context));
+    }
+  });
+  return createElement('div', {
+    ref: node,
+    className: 'pier-plugin-workspace-view',
+    'data-plugin': entry.pluginId,
+    'data-workspace-view': entry.view.id,
   });
 }
 export function PluginSlot<K extends PierWebSlot>({

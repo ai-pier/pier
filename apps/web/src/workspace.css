@@ -5781,9 +5781,9 @@
   }
   .rail-btn {
     width: auto;
-    padding: 5px 9px;
+    padding: 4px 6px;
     flex-direction: row;
-    gap: 4px;
+    gap: 3px;
     flex-shrink: 0;
   }
   .rail-btn-dot {
@@ -5796,8 +5796,8 @@
     font-size: 12px;
   }
   .nav-rail-group:last-child .rail-btn {
-    width: 28px;
-    height: 28px;
+    width: 24px;
+    height: 26px;
     padding: 0;
   }
   .nav-rail-group:last-child .rail-label {

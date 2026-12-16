@@ -1,4 +1,4 @@
-import { PluginSlot, usePlugins, PluginProvider } from './plugin-host.ts';
+import { PluginSlot, PluginWorkspaceViewMount, usePlugins, PluginProvider } from './plugin-host.ts';
 import {
   useCallback,
   useEffect,
@@ -65,7 +65,6 @@ import {
   useTheme,
   type MeshEdge,
   type ThemeMode,
-  type WorkspaceView,
 } from './orchestration.ts';
 import {
   isStandaloneShowcase,
@@ -357,11 +356,54 @@ function SessionThreadPane({
   );
 }
 
-function initialView(demo?: DemoSource): WorkspaceView {
+function initialView(demo?: DemoSource): string {
   const param = new URLSearchParams(location.search).get('view');
   if (param === 'console' || param === 'mesh') return param;
+  if (!demo && param && /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/.test(param)) {
+    return param;
+  }
   if (demo) return demo.scenarioId === 'mesh' ? 'mesh' : 'console';
   return 'console';
+}
+
+function PluginWorkspaceViewOutlet({
+  viewKey,
+  locale,
+  theme,
+  onSelectSession,
+  onOpenSidePaneTab,
+  onNavigateView,
+  sidePaneElement,
+}: {
+  viewKey: string;
+  locale: 'zh' | 'en';
+  theme: ThemeMode;
+  onSelectSession(id: string): void;
+  onOpenSidePaneTab(tabId: string): void;
+  onNavigateView(next: string): void;
+  sidePaneElement: ReactNode;
+}) {
+  const plugins = usePlugins();
+  const entry = plugins.getWorkspaceView(viewKey);
+  if (!entry) return null;
+  return (
+    <div className="shell-workspace">
+      <PluginWorkspaceViewMount
+        entry={entry}
+        context={{
+          client: plugins.getSidePaneClient(),
+          locale,
+          isEn: locale === 'en',
+          theme,
+          isActive: true,
+          selectSession: onSelectSession,
+          openSidePaneTab: onOpenSidePaneTab,
+          navigateView: onNavigateView,
+        }}
+      />
+      {sidePaneElement}
+    </div>
+  );
 }
 
 function Workspace({
@@ -398,7 +440,7 @@ function Workspace({
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
 
-  const [view, setView] = useState<WorkspaceView>(() => initialView(demo));
+  const [view, setView] = useState<string>(() => initialView(demo));
   const [creating, setCreating] = useState(() => hasPendingCreation(!!demo));
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
   const [creationSeed, setCreationSeed] = useState<
@@ -789,7 +831,7 @@ function Workspace({
   );
 
   const selectView = useCallback(
-    (next: WorkspaceView) => {
+    (next: string) => {
       setView(next);
       if (demo) {
         const url = new URL(location.href);
@@ -875,6 +917,7 @@ function Workspace({
         selectSession: openInConsole,
         refreshCatalog: refresh,
         openSidePaneTab: openPluginSideTab,
+        openWorkspaceView: selectView,
         openNewSession(opts) {
           closeSidePane();
           setCreationPreset(opts?.enableMcp ? 'mesh' : 'standard');
@@ -902,7 +945,7 @@ function Workspace({
         <div className="app-main">
           {demo && (
             <ShowcaseGuide
-              view={view}
+              view={view === 'mesh' ? 'mesh' : 'console'}
               onSelectView={selectView}
               onOpenProtocol={() => setShowProtocol(true)}
             />
@@ -1007,13 +1050,30 @@ function Workspace({
               {sidePaneElement}
             </div>
           )}
+
+          {view !== 'console' && view !== 'mesh' && (
+            <PluginWorkspaceViewOutlet
+              viewKey={view}
+              locale={locale}
+              theme={theme}
+              onSelectSession={openInConsole}
+              onOpenSidePaneTab={openPluginSideTab}
+              onNavigateView={selectView}
+              sidePaneElement={sidePaneElement}
+            />
+          )}
         </div>
 
         {shareTarget && (
           <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
         )}
 
-        {showProtocol && <ProtocolDrawer view={view} onClose={() => setShowProtocol(false)} />}
+        {showProtocol && (
+          <ProtocolDrawer
+            view={view === 'mesh' ? 'mesh' : 'console'}
+            onClose={() => setShowProtocol(false)}
+          />
+        )}
 
         {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
 

@@ -495,6 +495,140 @@ const previewPluginPkg = await buildOfficialPlugin({
     'Official PierPlugin v1 browser & local dev server preview plugin for AI Pier workbench.sidePane with headless Chromium remote viewport and isolated sandbox fallback',
   external: ['playwright', 'playwright-core'],
 });
+
+const usageRoot = join(root, 'plugins/usage');
+const usagePkg = join(staging, 'plugin-usage');
+const usageEntry = join(usageRoot, 'src/index.ts');
+const usageUiEntry = join(usageRoot, 'src/ui/index.ts');
+const usageVueEntry = join(usageRoot, 'src/vue/index.ts');
+const usageManifest = JSON.parse(await readFile(join(usageRoot, 'package.json'), 'utf8'));
+const { metafile: usageMetafile } = await build({
+  metafile: true,
+  absWorkingDir: root,
+  entryPoints: [usageEntry],
+  outfile: join(usagePkg, 'dist/index.js'),
+  platform: 'node',
+  format: 'esm',
+  target: 'node24',
+  bundle: true,
+  banner: {
+    js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url);',
+  },
+});
+const { metafile: usageUiMetafile } = await build({
+  metafile: true,
+  absWorkingDir: usageRoot,
+  entryPoints: { index: 'src/ui/index.ts', usage: 'src/ui/usage.css' },
+  outdir: join(usagePkg, 'dist/ui'),
+  platform: 'browser',
+  format: 'esm',
+  target: 'es2020',
+  jsx: 'automatic',
+  bundle: true,
+  external: [...pluginUiExternals],
+  minify: true,
+  legalComments: 'linked',
+  define: { 'process.env.NODE_ENV': '"production"' },
+});
+for (const out of Object.values(usageUiMetafile.outputs)) {
+  for (const dep of out.imports)
+    if (dep.external && !pluginUiExternals.has(dep.path))
+      throw new Error('Unbundled usage UI runtime dependency: ' + dep.path);
+}
+const { metafile: usageVueMetafile } = await build({
+  metafile: true,
+  absWorkingDir: usageRoot,
+  entryPoints: { index: 'src/vue/index.ts' },
+  outdir: join(usagePkg, 'dist/vue'),
+  platform: 'browser',
+  format: 'esm',
+  target: 'es2020',
+  jsx: 'automatic',
+  bundle: true,
+  external: ['vue'],
+  minify: true,
+  legalComments: 'linked',
+  define: { 'process.env.NODE_ENV': '"production"' },
+});
+for (const out of Object.values(usageVueMetafile.outputs)) {
+  for (const dep of out.imports)
+    if (dep.external && dep.path !== 'vue')
+      throw new Error('Unbundled usage Vue runtime dependency: ' + dep.path);
+}
+const usageWebInputs = JSON.parse(await readFile(join(usageRoot, 'dist/web-inputs.json'), 'utf8'));
+await includeNotices(
+  [
+    ...Object.keys(usageMetafile.inputs),
+    ...Object.keys(usageUiMetafile.inputs).map((file) => resolve(usageRoot, file)),
+    ...Object.keys(usageVueMetafile.inputs).map((file) => resolve(usageRoot, file)),
+    ...usageWebInputs.map((file) => resolve(usageRoot, file)),
+  ],
+  root,
+  usagePkg,
+);
+const [usageTypes, usageUiTypes, usageVueTypes] = generateDtsBundle(
+  [
+    {
+      filePath: usageEntry,
+      libraries: {
+        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+        importedLibraries: ['node:sqlite'],
+        allowedTypesLibraries: [],
+      },
+      output: { exportReferencedTypes: false },
+    },
+    {
+      filePath: usageUiEntry,
+      libraries: {
+        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+        importedLibraries: ['react'],
+        allowedTypesLibraries: [],
+      },
+      output: { exportReferencedTypes: false },
+    },
+    {
+      filePath: usageVueEntry,
+      libraries: {
+        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk', '@types/react', 'csstype'],
+        importedLibraries: ['vue'],
+        allowedTypesLibraries: [],
+      },
+      output: { exportReferencedTypes: false },
+    },
+  ],
+  { preferredConfigPath: join(usageRoot, 'tsconfig.package.json') },
+);
+await writeFile(join(usagePkg, 'dist/index.d.ts'), usageTypes);
+await writeFile(join(usagePkg, 'dist/ui/index.d.ts'), usageUiTypes);
+await writeFile(join(usagePkg, 'dist/vue/index.d.ts'), usageVueTypes);
+await cp(join(usageRoot, 'dist/web'), join(usagePkg, 'web'), { recursive: true });
+await copyFile(join(usageRoot, 'SKILL.md'), join(usagePkg, 'SKILL.md'));
+await copyFile(join(usageRoot, 'README.md'), join(usagePkg, 'README.md'));
+await writeFile(
+  join(usagePkg, 'package.json'),
+  JSON.stringify(
+    {
+      name: usageManifest.name,
+      version,
+      license: usageManifest.license || 'MIT',
+      ...repoMeta('plugins/usage'),
+      description: usageManifest.description,
+      type: 'module',
+      pierWeb: '../web/',
+      exports: {
+        '.': { types: './dist/index.d.ts', import: './dist/index.js' },
+        './ui': { types: './dist/ui/index.d.ts', import: './dist/ui/index.js' },
+        './vue': { types: './dist/vue/index.d.ts', import: './dist/vue/index.js' },
+        './ui.css': './dist/ui/usage.css',
+      },
+      peerDependencies: usageManifest.peerDependencies,
+      peerDependenciesMeta: usageManifest.peerDependenciesMeta,
+      engines: { node: '>=24.12' },
+    },
+    null,
+    2,
+  ) + '\n',
+);
 const reactRoot = join(root, 'packages/react');
 const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'), 'utf8'));
 const reactExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
@@ -634,6 +768,7 @@ try {
     pluginPkg,
     terminalPluginPkg,
     previewPluginPkg,
+    usagePkg,
     setupPkg,
   ]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));

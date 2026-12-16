@@ -846,11 +846,19 @@ export function buildServer({
     | 'registerRoutes'
     | 'getRequestPrincipal'
     | 'authorizeResource'
+    | 'authorizeSession'
+    | 'listSessionsForRequest'
     | 'registerAttentionProvider'
     | 'emitPluginEvent'
     | 'options'
   > = {
     stateDir: journal.directory,
+    listProviders() {
+      return providerStore.list();
+    },
+    listRuntimeRoots() {
+      return service.runtimeRoots();
+    },
     onEvent(listener) {
       return events.subscribe(({ cwd, event }) => {
         if (event.source === 'plugin') return;
@@ -1398,6 +1406,25 @@ export function buildServer({
     },
     authorizeResource(pluginId, request, action, resource) {
       return authorizePluginResource(pluginId, request, action, resource);
+    },
+    async authorizeSession(request, action, sessionId) {
+      if (!request || typeof request !== 'object') return false;
+      const principal = principals.get(request);
+      if (!principal) return false;
+      if (principal.role === 'admin') return true;
+      try {
+        await authorizePrincipalSession(principal, action, sessionId, request as FastifyRequest);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async listSessionsForRequest(request) {
+      if (!request || typeof request !== 'object') return { sessions: [], issues: [] };
+      const principal = principals.get(request);
+      if (!principal) return { sessions: [], issues: [] };
+      const list = await directory.read();
+      return filterCatalogForPrincipal(list, principal);
     },
     registerAttentionProvider(pluginId, provider) {
       attentionProviders.push({ pluginId, provider });

@@ -1,0 +1,130 @@
+import { createRoot } from 'react-dom/client';
+import type {
+  PierSidePaneContext,
+  PierWebPluginHost,
+  PierWebSlotContexts,
+  PierWorkspaceViewContext,
+} from '@ai-pier/core/plugin';
+import { PierUsageBadge } from '../ui/PierUsageBadge.tsx';
+import { PierUsageDashboard } from '../ui/PierUsageDashboard.tsx';
+import { PierUsageSessionPane } from '../ui/PierUsageSessionPane.tsx';
+
+function detectInitialLocale(): 'zh' | 'en' {
+  if (typeof document !== 'undefined') {
+    const lang = document.documentElement.lang || '';
+    if (/^en\b/i.test(lang)) return 'en';
+    if (/^zh\b/i.test(lang)) return 'zh';
+  }
+  return 'zh';
+}
+
+export function register(host: PierWebPluginHost) {
+  const initialLocale = detectInitialLocale();
+  const hostClient = {
+    requestJson: <T,>(path: string, init?: RequestInit) => host.request<T>(path, init),
+  };
+
+  // 1. Primary navigation full-screen workspace dashboard view
+  const unregisterView = host.registerWorkspaceView({
+    id: 'dashboard',
+    title: { zh: '用量', en: 'Usage' },
+    description: { zh: '多通道 Token 用量看板', en: 'Multi-channel token usage dashboard' },
+    icon: 'barChart',
+    order: 30,
+    mount(container, initialCtx) {
+      const root = createRoot(container, {
+        onUncaughtError: () => console.error('Pier usage dashboard render failed'),
+      });
+      const render = (ctx: PierWorkspaceViewContext) => {
+        root.render(
+          <PierUsageDashboard
+            client={ctx.client}
+            locale={ctx.locale}
+            theme={ctx.theme}
+            onSelectSession={(sessionId) => ctx.selectSession(sessionId)}
+          />,
+        );
+      };
+      render(initialCtx);
+      return {
+        update(nextCtx) {
+          render(nextCtx);
+        },
+        dispose() {
+          queueMicrotask(() => root.unmount());
+        },
+      };
+    },
+  });
+
+  // 2. Right workbench quick side pane tab (launched via the session header token pill without duplicating header triggers)
+  const unregisterSidePane = host.registerSidePaneTab({
+    id: 'usage',
+    title: initialLocale === 'en' ? 'Usage' : '用量',
+    icon: 'activity',
+    order: 30,
+    keepMounted: false,
+    isVisible() {
+      return false;
+    },
+    mount(container, initialCtx) {
+      const root = createRoot(container, {
+        onUncaughtError: () => console.error('Pier usage sidepane render failed'),
+      });
+      const render = (ctx: PierSidePaneContext) => {
+        root.render(
+          <PierUsageSessionPane
+            client={ctx.client}
+            sessionId={ctx.sessionId}
+            locale={ctx.locale}
+            theme={ctx.theme}
+            onOpenDashboard={() => host.openWorkspaceView('dashboard')}
+          />,
+        );
+      };
+      render(initialCtx);
+      return {
+        update(nextCtx) {
+          render(nextCtx);
+        },
+        dispose() {
+          queueMicrotask(() => root.unmount());
+        },
+      };
+    },
+  });
+
+  // 3. Lightweight session header token pill -> opens right side pane
+  const unregisterBadge = host.registerSlot('session.header.actions', (container, initialCtx) => {
+    const root = createRoot(container, {
+      onUncaughtError: () => console.error('Pier usage badge render failed'),
+    });
+    const render = (ctx: PierWebSlotContexts['session.header.actions']) => {
+      const state = host.getState();
+      root.render(
+        <PierUsageBadge
+          client={hostClient}
+          sessionId={ctx.session.id}
+          locale={ctx.isEn ? 'en' : 'zh'}
+          refreshKey={`${ctx.session.updatedAt}:${state.catalogRevision ?? 0}`}
+          onClick={() => host.openSidePaneTab('usage')}
+        />,
+      );
+    };
+    render(initialCtx);
+    return {
+      update(nextCtx) {
+        render(nextCtx);
+      },
+      dispose() {
+        queueMicrotask(() => root.unmount());
+      },
+    };
+  });
+
+  return () => {
+    unregisterBadge();
+    unregisterSidePane();
+    unregisterView();
+  };
+}
