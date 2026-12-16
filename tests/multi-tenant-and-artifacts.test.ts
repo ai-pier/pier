@@ -29,6 +29,7 @@ import {
   createWebhookHubPolicy,
 } from '../packages/hub/src/index.ts';
 import { MattersClient, MattersStore, createMattersPlugin } from '../plugins/matters/src/index.ts';
+import type { PierPlugin } from '../packages/core/src/plugin.ts';
 
 const run = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -1269,4 +1270,286 @@ test('Task 5: secure file:// artifact preview (local + federated RPC, whitelist,
   } finally {
     hub.hub.supportsArtifacts = origSupports;
   }
+});
+
+test('Task 6: role-scoped plugin discovery & signed pier_assets cookie isolation for user/admin/share/grant', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-t2-plugin-assets-'));
+  const hubDir = join(root, 'hub');
+  const hubNoUserAssetsDir = join(root, 'hub-no-user-assets');
+  const nodeDir = join(root, 'node');
+  const assetDir = join(root, 'assets');
+  await Promise.all([
+    mkdir(hubDir, { mode: 0o700 }),
+    mkdir(hubNoUserAssetsDir, { mode: 0o700 }),
+    mkdir(nodeDir, { mode: 0o700 }),
+    mkdir(assetDir, { mode: 0o700 }),
+  ]);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const adminJs = join(assetDir, 'admin-only.js');
+  const adminCss = join(assetDir, 'admin-only.css');
+  await Promise.all([
+    writeFile(adminJs, 'export const secretAdminAsset = "admin-only-js";\n'),
+    writeFile(adminCss, '.admin-only { color: crimson; }\n'),
+  ]);
+
+  const adminOnlyPlugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'admin-ops',
+    name: 'Admin Ops',
+    version: '1.0.0',
+    web: { entryFile: adminJs, cssFile: adminCss },
+    server(host) {
+      host.registerRoutes((api) => {
+        (api as { get(path: string, handler: () => unknown): void }).get('/admin-ops/ping', () => ({
+          ok: true,
+        }));
+      });
+    },
+  };
+
+  const userNoWebPlugin: PierPlugin = {
+    protocolVersion: 1,
+    id: 'user-headless',
+    name: 'User Headless',
+    version: '1.0.0',
+    server(host) {
+      host.registerRoutes(
+        (api) => {
+          (api as { get(path: string, handler: () => unknown): void }).get(
+            '/user-headless/ping',
+            () => ({ ok: true }),
+          );
+        },
+        { allowUserPrincipals: true },
+      );
+    },
+  };
+
+  const policy = {
+    resolvePrincipal(req: { headers: Record<string, string | string[] | undefined> }) {
+      if (req.headers.authorization === 'Bearer alice-tok')
+        return { id: 'alice', role: 'user' as const };
+      if (req.headers.authorization === 'Bearer boss-tok')
+        return { id: 'boss', role: 'admin' as const };
+      return undefined;
+    },
+  };
+
+  const hub = createPierHub({
+    stateDir: hubDir,
+    policy,
+    plugins: [createMattersPlugin(), adminOnlyPlugin],
+  });
+  const baseUrl = await hub.listen();
+  t.after(() => hub.close());
+
+  // Pair a node so we can also mint a real password Share token alongside SessionGrant
+  const aliceClient = new PierClient({ baseUrl, token: 'alice-tok' });
+  const mockAdapter = createMockAdapter(nodeDir, 'Shared Session');
+  const node = createPierNode({
+    stateDir: nodeDir,
+    name: 'alice-node',
+    bindings: [{ adapter: mockAdapter.adapter, source: nodeDir }],
+  });
+  t.after(() => node.close());
+  await node.pairWithCode({
+    origin: baseUrl,
+    code: (await aliceClient.createDevicePairCode({ origin: baseUrl })).code,
+  });
+  const sessionId = await waitFor(async () => (await aliceClient.list()).sessions[0]?.id);
+
+  // 1. role: 'user' sees ONLY allowUserPrincipals plugins (matters), never admin-only plugins,
+  //    and receives a user-scoped signed pier_assets cookie.
+  const userPluginsRes = await fetch(`${baseUrl}/api/plugins`, {
+    headers: { authorization: 'Bearer alice-tok' },
+  });
+  assert.equal(userPluginsRes.status, 200);
+  const userSummaries = (await userPluginsRes.json()) as Array<{
+    id: string;
+    web?: { entryUrl: string; cssUrl?: string };
+  }>;
+  assert.deepEqual(
+    userSummaries.map((s) => s.id),
+    ['matters'],
+  );
+  const userSetCookie = userPluginsRes.headers.get('set-cookie') ?? '';
+  assert.match(
+    userSetCookie,
+    /^pier_assets=user\.\d+\.[a-f0-9]{64}; Path=\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict/,
+  );
+  const userCookiePair = userSetCookie.split(';', 1)[0];
+
+  // 2. With user cookie (no Authorization header): matters JS/CSS -> 200, admin-only & unknown -> 403
+  const mattersJs = await fetch(`${baseUrl}/api/plugins/matters/web/entry.js`, {
+    headers: { cookie: userCookiePair },
+  });
+  assert.equal(mattersJs.status, 200);
+  assert.equal(mattersJs.headers.get('content-type'), 'text/javascript; charset=utf-8');
+  assert.equal(mattersJs.headers.get('cache-control'), 'no-store');
+  assert.ok((await mattersJs.text()).length > 0);
+
+  const mattersCss = await fetch(`${baseUrl}/api/plugins/matters/web/style.css`, {
+    headers: { cookie: userCookiePair },
+  });
+  assert.equal(mattersCss.status, 200);
+  assert.equal(mattersCss.headers.get('content-type'), 'text/css; charset=utf-8');
+  assert.equal(mattersCss.headers.get('cache-control'), 'no-store');
+  assert.ok((await mattersCss.text()).length > 0);
+
+  for (const blockedPath of [
+    '/api/plugins/admin-ops/web/entry.js',
+    '/api/plugins/admin-ops/web/style.css',
+    '/api/plugins/unknown-plugin/web/entry.js',
+  ]) {
+    const cookieBlocked = await fetch(baseUrl + blockedPath, {
+      headers: { cookie: userCookiePair },
+    });
+    assert.equal(cookieBlocked.status, 403, `user cookie must be 403 on ${blockedPath}`);
+    const bearerBlocked = await fetch(baseUrl + blockedPath, {
+      headers: { authorization: 'Bearer alice-tok' },
+    });
+    assert.equal(bearerBlocked.status, 403, `user bearer must be 403 on ${blockedPath}`);
+  }
+
+  // User bearer token can also load allowUserPrincipals plugin web assets directly
+  const userBearerJs = await fetch(`${baseUrl}/api/plugins/matters/web/entry.js`, {
+    headers: { authorization: 'Bearer alice-tok' },
+  });
+  assert.equal(userBearerJs.status, 200);
+  await userBearerJs.arrayBuffer();
+
+  // 3. Tampering, scope escalation, expiry, legacy format, and non-asset replay all rejected (401)
+  const tamperedScopeCookie = userCookiePair.replace('pier_assets=user.', 'pier_assets=admin.');
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/plugins/admin-ops/web/entry.js`, {
+        headers: { cookie: tamperedScopeCookie },
+      })
+    ).status,
+    401,
+  );
+  const expiredTs = String(Date.now() - 10_000);
+  const expiredHmac = createHmac('sha256', hub.masterToken)
+    .update(`plugin-assets:user:${expiredTs}`)
+    .digest('hex');
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/plugins/matters/web/entry.js`, {
+        headers: { cookie: `pier_assets=user.${expiredTs}.${expiredHmac}` },
+      })
+    ).status,
+    401,
+  );
+  const legacyTs = String(Date.now() + 60_000);
+  const legacyHmac = createHmac('sha256', hub.masterToken)
+    .update('plugin-assets:' + legacyTs)
+    .digest('hex');
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/plugins/matters/web/entry.js`, {
+        headers: { cookie: `pier_assets=${legacyTs}.${legacyHmac}` },
+      })
+    ).status,
+    401,
+  );
+  for (const replayPath of ['/api/plugins', '/api/sessions', '/api/matters/workspace']) {
+    assert.equal(
+      (await fetch(baseUrl + replayPath, { headers: { cookie: userCookiePair } })).status,
+      401,
+      `user asset cookie must not authenticate ${replayPath}`,
+    );
+  }
+
+  // 4. Standalone / admin (master token AND webhook admin principal) sees all plugins and gets admin cookie
+  for (const adminHeader of ['Bearer ' + hub.masterToken, 'Bearer boss-tok']) {
+    const adminPluginsRes = await fetch(`${baseUrl}/api/plugins`, {
+      headers: { authorization: adminHeader },
+    });
+    assert.equal(adminPluginsRes.status, 200);
+    const adminSummaries = (await adminPluginsRes.json()) as Array<{ id: string }>;
+    assert.deepEqual(
+      adminSummaries.map((s) => s.id),
+      ['matters', 'admin-ops'],
+    );
+    const adminSetCookie = adminPluginsRes.headers.get('set-cookie') ?? '';
+    assert.match(adminSetCookie, /^pier_assets=admin\.\d+\.[a-f0-9]{64};/);
+    const adminCookiePair = adminSetCookie.split(';', 1)[0];
+
+    for (const okPath of [
+      '/api/plugins/matters/web/entry.js',
+      '/api/plugins/matters/web/style.css',
+      '/api/plugins/admin-ops/web/entry.js',
+      '/api/plugins/admin-ops/web/style.css',
+    ]) {
+      const res = await fetch(baseUrl + okPath, { headers: { cookie: adminCookiePair } });
+      assert.equal(res.status, 200, `admin cookie must access ${okPath}`);
+      await res.arrayBuffer();
+    }
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/plugins/missing/web/entry.js`, {
+          headers: { cookie: adminCookiePair },
+        })
+      ).status,
+      404,
+    );
+  }
+
+  // 5. External password Share, SessionGrant, and unauthenticated visitors are strictly rejected
+  const share = await aliceClient.createSessionShare(sessionId, {
+    password: 'share-pass-123',
+    mode: 'read-only',
+  });
+  const anonClient = new PierClient({ baseUrl });
+  const shareAuth = await anonClient.loginShare(share.id, 'share-pass-123');
+  const sessionGrant = hub.issueSessionGrant(sessionId, { mode: 'read-only' });
+
+  for (const guestToken of [shareAuth.token, sessionGrant.token]) {
+    const pluginsRes = await fetch(`${baseUrl}/api/plugins`, {
+      headers: { authorization: 'Bearer ' + guestToken },
+    });
+    assert.equal(pluginsRes.status, 403);
+    assert.equal(pluginsRes.headers.get('set-cookie'), null);
+
+    for (const assetPath of [
+      '/api/plugins/matters/web/entry.js',
+      '/api/plugins/matters/web/style.css',
+      '/api/plugins/admin-ops/web/entry.js',
+    ]) {
+      const res = await fetch(baseUrl + assetPath, {
+        headers: {
+          authorization: 'Bearer ' + guestToken,
+          cookie: userCookiePair,
+        },
+      });
+      assert.equal(res.status, 403);
+    }
+  }
+
+  // Unauthenticated visitor -> 401 and no cookie
+  const unauthPlugins = await fetch(`${baseUrl}/api/plugins`);
+  assert.equal(unauthPlugins.status, 401);
+  assert.equal(unauthPlugins.headers.get('set-cookie'), null);
+  assert.equal((await fetch(`${baseUrl}/api/plugins/matters/web/entry.js`)).status, 401);
+
+  // 6. When visible user plugins have no web assets, GET /api/plugins MUST NOT issue pier_assets cookie
+  const hubNoUserAssets = createPierHub({
+    stateDir: hubNoUserAssetsDir,
+    policy,
+    plugins: [adminOnlyPlugin, userNoWebPlugin],
+  });
+  const noAssetsUrl = await hubNoUserAssets.listen();
+  t.after(() => hubNoUserAssets.close());
+
+  const userHeadlessRes = await fetch(`${noAssetsUrl}/api/plugins`, {
+    headers: { authorization: 'Bearer alice-tok' },
+  });
+  assert.equal(userHeadlessRes.status, 200);
+  const headlessList = (await userHeadlessRes.json()) as Array<{ id: string }>;
+  assert.deepEqual(
+    headlessList.map((s) => s.id),
+    ['user-headless'],
+  );
+  assert.equal(userHeadlessRes.headers.get('set-cookie'), null);
 });

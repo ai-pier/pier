@@ -24,20 +24,29 @@ import { validatePlugin } from './plugins.ts';
 
 const assetRoot = '/api/plugins/';
 const assetRoutes = ['/plugins/:id/web/entry.js', '/plugins/:id/web/style.css'];
-function signAssetExpiry(key: string, expires: string) {
-  return createHmac('sha256', key)
-    .update('plugin-assets:' + expires)
-    .digest('hex');
+export type PluginAssetScope = 'admin' | 'user';
+function signAssetExpiry(key: string, scope: PluginAssetScope, expires: string) {
+  return createHmac('sha256', key).update(`plugin-assets:${scope}:${expires}`).digest('hex');
 }
-export function authorizedAsset(req: FastifyRequest, key: string) {
+export function authorizedAsset(req: FastifyRequest, key: string): PluginAssetScope | undefined {
   if (req.method !== 'GET' || !assetRoutes.some((route) => req.routeOptions.url === '/api' + route))
-    return false;
-  const match = /(?:^|;\s*)pier_assets=(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '');
-  return (
-    !!match &&
-    Number(match[1]) > Date.now() &&
-    timingSafeEqual(Buffer.from(match[2]), Buffer.from(signAssetExpiry(key, match[1])))
+    return undefined;
+  const match = /(?:^|;\s*)pier_assets=(admin|user)\.(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(
+    req.headers.cookie ?? '',
   );
+  if (!match) return undefined;
+  const scope = match[1] as PluginAssetScope;
+  const expires = match[2];
+  const signature = Buffer.from(match[3]);
+  const expected = Buffer.from(signAssetExpiry(key, scope, expires));
+  if (
+    !Number.isFinite(Number(expires)) ||
+    Number(expires) <= Date.now() ||
+    signature.length !== expected.length ||
+    !timingSafeEqual(signature, expected)
+  )
+    return undefined;
+  return scope;
 }
 function mode(access: unknown): PierMcpAccess {
   if (access === undefined) return 'read-write';
@@ -182,25 +191,29 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
         if (handle?.close) closers.push({ id, close: handle.close.bind(handle) });
       }
       api.get('/plugins', async (req, reply) => {
-        requireAdmin(req);
+        const principal = bindings.getRequestPrincipal(req);
+        if (!principal) throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
+        const scope: PluginAssetScope = principal.role === 'admin' ? 'admin' : 'user';
+        const visible =
+          scope === 'admin' ? summaries : summaries.filter((s) => userEnabledPlugins.has(s.id));
         // Browser module and stylesheet requests cannot supply Authorization.
-        if (assets.size) {
+        if (visible.some((s) => assets.has(s.id))) {
           const expiry = String(Date.now() + 120000);
           reply.header(
             'Set-Cookie',
-            'pier_assets=' +
-              expiry +
-              '.' +
-              signAssetExpiry(token, expiry) +
-              '; Path=/api/plugins/; Max-Age=120; HttpOnly; SameSite=Strict' +
+            `pier_assets=${scope}.${expiry}.${signAssetExpiry(token, scope, expiry)}; Path=/api/plugins/; Max-Age=120; HttpOnly; SameSite=Strict` +
               (req.protocol === 'https' ? '; Secure' : ''),
           );
         }
-        return summaries;
+        return visible;
       });
       for (const [i, path] of assetRoutes.entries()) {
         api.get<{ Params: { id: string } }>(path, async (req, reply) => {
-          requireAdmin(req);
+          const principal = bindings.getRequestPrincipal(req);
+          if (!principal) throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
+          if (principal.role !== 'admin' && !userEnabledPlugins.has(req.params.id)) {
+            requireAdmin(req);
+          }
           const asset = assets.get(req.params.id);
           const file = i === 0 ? asset?.entryFile : asset?.cssFile;
           if (!file) throw new PierError('not_found', 'Plugin asset not registered', 404);

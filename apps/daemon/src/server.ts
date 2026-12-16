@@ -1450,6 +1450,7 @@ export function buildServer({
           authorization.length === expected.length && timingSafeEqual(authorization, expected);
         const validService = !validMaster && matchesServiceToken(header, serviceTokens);
         const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+        const assetScope = !header ? authorizedAsset(req, journal.token) : undefined;
         if (validMaster) {
           const internalSecret = req.headers['x-pier-internal-secret'];
           const internalNonce = req.headers['x-pier-internal-principal'];
@@ -1468,11 +1469,13 @@ export function buildServer({
             principals.set(req, { id: 'admin', role: 'admin' });
           }
         } else if (
-          (!header && authorizedAsset(req, journal.token)) ||
+          assetScope === 'admin' ||
           validService ||
           (bearer && journal.hasPasswordSession(bearer))
         ) {
           principals.set(req, { id: 'admin', role: 'admin' });
+        } else if (assetScope === 'user') {
+          principals.set(req, { id: 'plugin-assets', role: 'user' });
         } else {
           const grant = bearer ? journal.resolveShareSession(bearer) : undefined;
           if (grant) {

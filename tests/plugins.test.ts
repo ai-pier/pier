@@ -157,6 +157,12 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   assert.ok((await api.list()).catalog!.revision > before);
   assert.equal(summary.capabilities.mcpTools, 9);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
+  const pluginsRes = await fetch(baseUrl + '/api/plugins', {
+    headers: { authorization: 'Bearer ' + hub.masterToken },
+  });
+  assert.equal(pluginsRes.status, 200);
+  const adminCookie = (pluginsRes.headers.get('set-cookie') ?? '').split(';', 1)[0];
+  assert.match(adminCookie, /^pier_assets=admin\.\d+\.[a-f0-9]{64}$/);
   for (const [url, type] of [
     [summary.web!.entryUrl, 'text/javascript'],
     [summary.web!.cssUrl!, 'text/css'],
@@ -169,6 +175,10 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
     assert.equal(res.headers.get('content-type'), type + '; charset=utf-8');
     assert.equal(res.headers.get('cache-control'), 'no-store');
     await res.arrayBuffer();
+    const cookieRes = await fetch(baseUrl + url, { headers: { cookie: adminCookie } });
+    assert.equal(cookieRes.status, 200);
+    assert.equal(cookieRes.headers.get('content-type'), type + '; charset=utf-8');
+    await cookieRes.arrayBuffer();
   }
   const guest = new PierClient({ baseUrl, token: hub.issueSessionGrant('fixture').token });
   for (const path of [
