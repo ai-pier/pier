@@ -12,6 +12,12 @@ import {
   type PierPluginServerHost,
   type PluginAgentToolDescriptor,
   type PluginAgentToolDefinition,
+  type PluginAttentionProvider,
+  type PluginEventInput,
+  type PluginPrincipal,
+  type PluginResourceAction,
+  type PluginResourceDescriptor,
+  type PluginRouteOptions,
 } from '@ai-pier/core/plugin';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { validatePlugin } from './plugins.ts';
@@ -58,12 +64,35 @@ function checkTool(tool: PluginAgentToolDefinition) {
   if (tool.inputSchema.$async) throw new Error('Asynchronous JSON Schema is not supported');
   return validate;
 }
+export interface PluginHostBindings {
+  registerRoutes(
+    pluginId: string,
+    register: (api: unknown) => void,
+    options?: PluginRouteOptions,
+  ): void;
+  getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
+  authorizeResource(
+    pluginId: string,
+    request: unknown,
+    action: PluginResourceAction,
+    resource: PluginResourceDescriptor,
+  ): Promise<boolean>;
+  registerAttentionProvider(pluginId: string, provider: PluginAttentionProvider): void;
+  emitPluginEvent(pluginId: string, event: PluginEventInput): void;
+  forwardInternalAuth(req: FastifyRequest): {
+    headers: Record<string, string>;
+    cleanup?: () => void;
+  };
+}
+
 export function pluginServer(plugins: readonly PierPlugin[], token: string) {
   const summaries: PierPluginSummary[] = [];
   const assets = new Map<string, NonNullable<PierPlugin['web']>>();
+  const userEnabledPlugins = new Set<string>();
   const tools = new Map<
     string,
     {
+      pluginId: string;
       descriptor: PluginAgentToolDescriptor;
       handler: PluginAgentToolDefinition['handler'];
       validate: ReturnType<typeof checkTool>;
@@ -73,7 +102,17 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
   return {
     async register(
       api: FastifyInstance,
-      host: Omit<PierPluginServerHost, 'registerAgentTool' | 'options'>,
+      host: Omit<
+        PierPluginServerHost,
+        | 'registerAgentTool'
+        | 'registerRoutes'
+        | 'getRequestPrincipal'
+        | 'authorizeResource'
+        | 'registerAttentionProvider'
+        | 'emitPluginEvent'
+        | 'options'
+      >,
+      bindings: PluginHostBindings,
       requireAdmin: (req: object) => void,
       core: (input: unknown, req: FastifyRequest) => Promise<object>,
     ) {
@@ -106,9 +145,22 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
         const handle = await plugin.server?.({
           ...host,
           options: Object.freeze({}),
-          registerRoutes(register) {
+          registerRoutes(register, options) {
             capabilities.routes = true;
-            host.registerRoutes(register);
+            if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
+            bindings.registerRoutes(id, register, options);
+          },
+          getRequestPrincipal(request) {
+            return bindings.getRequestPrincipal(request);
+          },
+          authorizeResource(request, action, resource) {
+            return bindings.authorizeResource(id, request, action, resource);
+          },
+          registerAttentionProvider(provider) {
+            bindings.registerAttentionProvider(id, provider);
+          },
+          emitPluginEvent(event) {
+            bindings.emitPluginEvent(id, event);
           },
           registerAgentTool(tool) {
             if (Object.hasOwn(agentToolInputs, tool.name) || tools.has(tool.name))
@@ -123,7 +175,7 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
               inputSchema,
               annotations,
             });
-            tools.set(tool.name, { handler, descriptor, validate });
+            tools.set(tool.name, { pluginId: id, handler, descriptor, validate });
             capabilities.mcpTools++;
           },
         });
@@ -159,9 +211,12 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
         });
       }
       api.get<{ Querystring: { access?: string } }>('/agent/tools', async (req) => {
-        requireAdmin(req);
+        const principal = bindings.getRequestPrincipal(req);
+        if (!principal) throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
+        if (principal.role !== 'admin' && userEnabledPlugins.size === 0) requireAdmin(req);
         const access = mode(req.query.access);
         return [...tools.values()]
+          .filter((t) => principal.role === 'admin' || userEnabledPlugins.has(t.pluginId))
           .map((t) => t.descriptor)
           .filter((t) => access === 'read-write' || t.access === 'read');
       });
@@ -180,7 +235,8 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
           )
             throw new PierError('forbidden', 'Write access required', 403);
           if (!plugin) return core({ tool: name, args: req.body }, req);
-          requireAdmin(req);
+          if (!userEnabledPlugins.has(plugin.pluginId)) requireAdmin(req);
+          else if (!bindings.getRequestPrincipal(req)) requireAdmin(req);
           if (!plugin.validate(req.body))
             throw new PierError('invalid_request', 'Invalid tool arguments', 400);
           try {
@@ -189,17 +245,25 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
               async request({ method, url, payload }) {
                 if (!url.startsWith('/api/') || (access === 'read' && method !== 'GET'))
                   throw new PierError('forbidden', 'Invalid tool request', 403);
-                const res = await api.inject({
-                  method,
-                  url,
-                  payload,
-                  headers: { authorization: 'Bearer ' + token },
-                });
-                if (res.statusCode >= 400) {
-                  const { error } = res.json();
-                  throw new PierError(error.code, error.message, res.statusCode);
+                const forwarded = bindings.forwardInternalAuth(req);
+                try {
+                  const res = await api.inject({
+                    method,
+                    url,
+                    payload,
+                    headers: {
+                      authorization: 'Bearer ' + token,
+                      ...forwarded.headers,
+                    },
+                  });
+                  if (res.statusCode >= 400) {
+                    const { error } = res.json();
+                    throw new PierError(error.code, error.message, res.statusCode);
+                  }
+                  return res.json<object>();
+                } finally {
+                  forwarded.cleanup?.();
                 }
-                return res.json<object>();
               },
             });
           } catch (e) {

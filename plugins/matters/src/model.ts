@@ -53,6 +53,30 @@ export const matterLimits = {
 export const matterDefaultPermissionModes = ['full-access', 'auto', 'ask'] as const;
 export type MatterDefaultPermissionMode = (typeof matterDefaultPermissionModes)[number];
 
+export const matterGrantModes = ['read-only', 'collaborate'] as const;
+export type MatterGrantMode = (typeof matterGrantModes)[number];
+
+export interface MatterGrantSummary {
+  grantId: string;
+  matterId: string;
+  mode: MatterGrantMode;
+  subject?: string;
+  issuedBy?: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface IssuedMatterGrant extends MatterGrantSummary {
+  token: string;
+}
+
+export interface IssueMatterGrantInput {
+  mode?: MatterGrantMode;
+  /** Lifetime in seconds (default 3600, min 1, max 2592000). */
+  ttlSeconds?: number;
+  subject?: string;
+}
+
 export interface MatterPolicy {
   defaultMaxAutoRounds: number;
   autoWakeSupervisors: boolean;
@@ -71,6 +95,8 @@ export interface Matter {
   title: string;
   summary: string;
   status: MatterStatus;
+  ownerId?: string;
+  scopeKey?: string;
   policy: MatterPolicy;
   createdAt: string;
   updatedAt: string;
@@ -295,6 +321,8 @@ export interface CreateMatterInput {
   title: string;
   parentId?: string | null;
   summary?: string;
+  ownerId?: string;
+  scopeKey?: string;
   policy?: MatterPolicyInput;
 }
 
@@ -303,6 +331,7 @@ export interface UpdateMatterInput {
   parentId?: string | null;
   summary?: string;
   status?: MatterStatus;
+  scopeKey?: string | null;
   policy?: MatterPolicyInput;
 }
 

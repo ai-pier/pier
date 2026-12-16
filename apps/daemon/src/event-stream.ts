@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { EventStore } from './event-store.ts';
 
@@ -10,6 +11,7 @@ export function eventRoutes(
   shutdown: AbortSignal,
   isAuthorized?: (req: FastifyRequest) => boolean,
   canReceiveEvent?: (req: FastifyRequest, sessionId: string, cwd: string) => boolean,
+  canReceivePluginEvent?: (req: FastifyRequest, event: PierEvent) => boolean,
 ) {
   api.get<{ Querystring: { after?: string; session?: string } }>(
     '/events',
@@ -58,6 +60,11 @@ export function eventRoutes(
           }
           for (const { cwd, event } of page.rows) {
             cursor = event.cursor;
+            if (event.source === 'plugin') {
+              if (canReceivePluginEvent && !canReceivePluginEvent(req, event)) continue;
+              await reply.sse.send({ id: String(cursor), event: 'plugin', data: event });
+              continue;
+            }
             if (canReceiveEvent && !canReceiveEvent(req, event.sessionId, cwd)) continue;
             if (
               (event.type === 'session.removed' && event.sessionId.startsWith('device.')) ||

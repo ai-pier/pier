@@ -15,12 +15,24 @@ export interface HubPrincipal {
   metadata?: Record<string, unknown>;
 }
 
-export type HubSessionAction = 'read' | 'reply' | 'manage';
+export type HubSessionAction = 'read' | 'reply' | 'manage' | 'mention';
 
 export interface HubSessionAuthContext {
   sessionId: string;
   deviceId?: string;
   ownerId?: string;
+  /** Optional inbound HTTP request (for forwarding allowlisted trace/routing headers to ACL webhooks). */
+  request?: FastifyRequest;
+}
+
+export type HubResourceAction = 'read' | 'write' | 'manage';
+
+export interface HubResourceAuthContext {
+  pluginId: string;
+  resourceType: string;
+  resourceId: string;
+  ownerId?: string;
+  scopeKey?: string;
   /** Optional inbound HTTP request (for forwarding allowlisted trace/routing headers to ACL webhooks). */
   request?: FastifyRequest;
 }
@@ -58,6 +70,16 @@ export interface HubAuthPolicy {
   ) => boolean | Promise<boolean>;
 
   /**
+   * Fine-grained authorization callback for `role: 'user'` callers accessing a plugin-owned resource
+   * when `context.ownerId !== principal.id`. When omitted, non-owner access fails closed.
+   */
+  authorizeResource?: (
+    principal: HubPrincipal,
+    action: HubResourceAction,
+    context: HubResourceAuthContext,
+  ) => boolean | Promise<boolean>;
+
+  /**
    * Authenticate login-driven device enrollment (`POST /api/device-enroll`) without manual pairing codes.
    * Return `{ ownerId }` to bind the device to that user, or `undefined` to reject with 401.
    */
@@ -80,6 +102,7 @@ export interface HubEventMetadata {
   cwd: string;
   deviceId?: string;
   ownerId?: string;
+  pluginId?: string;
 }
 
 export type HubEventListener = (

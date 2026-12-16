@@ -54,6 +54,27 @@ export class RecursiveDelegationEngine {
     this.coalesceMs = options?.coalesceMs ?? 800;
   }
 
+  private emitDelegationEscalated(delegation: MatterDelegation) {
+    const matter = this.store.getMatter(delegation.matterId);
+    this.host.emitPluginEvent({
+      type: 'delegation.escalated',
+      resourceId: delegation.id,
+      sessionId: delegation.childSessionId,
+      ...(matter?.ownerId && { ownerId: matter.ownerId }),
+      payload: {
+        delegationId: delegation.id,
+        matterId: delegation.matterId,
+        supervisorSessionId: delegation.supervisorSessionId,
+        childSessionId: delegation.childSessionId,
+        status: delegation.status,
+        goal: delegation.goal,
+        ...(delegation.escalation?.reason && { reason: delegation.escalation.reason }),
+        ...(delegation.escalation?.options && { options: delegation.escalation.options }),
+        ...(delegation.escalation?.raisedBy && { raisedBy: delegation.escalation.raisedBy }),
+      },
+    });
+  }
+
   close() {
     this.closed = true;
     for (const timer of this.flushTimers.values()) clearTimeout(timer);
@@ -183,7 +204,7 @@ export class RecursiveDelegationEngine {
         const autoWake = matter?.policy.autoWakeSupervisors ?? true;
 
         if (delegation.autoRounds >= delegation.maxAutoRounds) {
-          this.store.transitionDelegation(delegation.id, {
+          const escalated = this.store.transitionDelegation(delegation.id, {
             status: 'needs-human',
             lastChildActivity: nextState,
             pendingCallback: false,
@@ -199,6 +220,7 @@ export class RecursiveDelegationEngine {
               raisedAt: new Date().toISOString(),
             },
           });
+          if (escalated) this.emitDelegationEscalated(escalated);
           changed = true;
           continue;
         }
@@ -272,6 +294,7 @@ export class RecursiveDelegationEngine {
     if (canWakeSupervisor) {
       this.scheduleFlush(updated.supervisorSessionId);
     }
+    this.emitDelegationEscalated(updated);
     this.host.notifyWorkspaceChange();
     return updated;
   }
@@ -396,7 +419,7 @@ export class RecursiveDelegationEngine {
           code,
         });
         for (const item of items) {
-          this.store.transitionDelegation(item.delegationId, {
+          const escalated = this.store.transitionDelegation(item.delegationId, {
             status: 'needs-human',
             pendingCallback: false,
             escalation: {
@@ -405,6 +428,7 @@ export class RecursiveDelegationEngine {
               raisedAt: new Date().toISOString(),
             },
           });
+          if (escalated) this.emitDelegationEscalated(escalated);
         }
       }
       this.host.notifyWorkspaceChange();

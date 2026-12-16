@@ -65,6 +65,8 @@ export interface WebhookHubPolicyOptions {
   enrollAuthUrl?: string;
   /** HTTP POST endpoint receiving `{ principal, action, sessionId, deviceId, ownerId }` and returning `{ allowed: boolean }`. */
   sessionAclUrl?: string;
+  /** HTTP POST endpoint receiving `{ principal, action, pluginId, resourceType, resourceId, ownerId, scopeKey }` and returning `{ allowed: boolean }`. */
+  resourceAclUrl?: string;
   /** HTTP POST endpoint receiving `{ event, metadata }` asynchronously for every committed Pier event. */
   eventWebhookUrl?: string;
   /** Optional shared secret used to sign webhook requests with `X-Pier-Webhook-Signature: sha256=<hex>`. */
@@ -171,6 +173,7 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
   const authResolveUrl = validateWebhookUrl(options.authResolveUrl, 'authResolveUrl');
   const enrollAuthUrl = validateWebhookUrl(options.enrollAuthUrl, 'enrollAuthUrl');
   const sessionAclUrl = validateWebhookUrl(options.sessionAclUrl, 'sessionAclUrl');
+  const resourceAclUrl = validateWebhookUrl(options.resourceAclUrl, 'resourceAclUrl');
   const timeoutMs = options.timeoutMs ?? 5000;
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const secret = options.webhookSecret?.trim() || undefined;
@@ -249,6 +252,26 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
         try {
           const data = await postWebhookJson<{ allowed?: boolean }>(
             sessionAclUrl,
+            { principal, action, ...aclContext },
+            {
+              secret,
+              timeoutMs,
+              fetchImpl,
+              forwardedHeaders: pickSafeForwardedHeaders(request, forwardAllowlist),
+            },
+          );
+          return data?.allowed === true;
+        } catch {
+          return false;
+        }
+      },
+    }),
+    ...(resourceAclUrl && {
+      async authorizeResource(principal, action, context): Promise<boolean> {
+        const { request, ...aclContext } = context;
+        try {
+          const data = await postWebhookJson<{ allowed?: boolean }>(
+            resourceAclUrl,
             { principal, action, ...aclContext },
             {
               secret,

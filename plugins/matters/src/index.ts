@@ -10,6 +10,7 @@ import {
   pierMcpAccessModes,
   resolveInheritedPermissionMode,
   type Agent,
+  type AttentionItem,
   type PermissionMode,
   type PierMcpAccess,
   type ReplySettings,
@@ -20,6 +21,7 @@ import {
   formatMatterEnvelope,
   matterContextModes,
   matterDefaultPermissionModes,
+  matterGrantModes,
   matterLimits,
   matterMemoryKeyPattern,
   matterSessionRoles,
@@ -29,7 +31,11 @@ import {
   defaultMatterContextMode,
   matchesMatterMember,
   matterSessionWorkStates,
+  type DelegationStatus,
+  type IssueMatterGrantInput,
+  type Matter,
   type MatterDefaultPermissionMode,
+  type MatterGrantSummary,
   type MatterRosterSummary,
   type MatterContextFilter,
   type UpdateMatterSessionIndexInput,
@@ -46,6 +52,7 @@ import {
   pluginProtocolVersion,
   type PierPlugin,
   type PierPluginServerHost,
+  type PluginResourceAction,
 } from '@ai-pier/core/runtime';
 import { RecursiveDelegationEngine } from './engine.ts';
 import { MattersStore, type MatterMemoryStore } from './store.ts';
@@ -202,16 +209,141 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         throw new Error('Invalid coalesceMs');
       const store = new MattersStore(host.stateDir, options.memoryStore);
       const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
+      const matterGrants = new WeakMap<object, MatterGrantSummary>();
+
+      async function canAccessMatter(
+        req: unknown,
+        action: PluginResourceAction,
+        matter: Matter,
+      ): Promise<boolean> {
+        if (req && typeof req === 'object') {
+          const grant = matterGrants.get(req);
+          if (grant) {
+            if (grant.matterId !== matter.id) return false;
+            if (action === 'read') return true;
+            if (action === 'write') return grant.mode === 'collaborate';
+            return false;
+          }
+        }
+        return host.authorizeResource(req, action, {
+          type: 'matter',
+          id: matter.id,
+          ...(matter.ownerId !== undefined && { ownerId: matter.ownerId }),
+          ...(matter.scopeKey !== undefined && { scopeKey: matter.scopeKey }),
+        });
+      }
+
+      async function assertMatterAccess(
+        req: unknown,
+        action: PluginResourceAction,
+        matter: Matter,
+      ): Promise<void> {
+        if (await canAccessMatter(req, action, matter)) return;
+        if (req && typeof req === 'object' && matterGrants.has(req)) {
+          throw new PierError('matter_grant_denied', '当前事项授权令牌无权执行此操作。', 403);
+        }
+        throw new PierError('matter_access_denied', '无权访问或操作此事项。', 403);
+      }
+
+      function assertNoMatterGrant(req: unknown): void {
+        if (req && typeof req === 'object' && matterGrants.has(req)) {
+          throw new PierError('matter_grant_denied', '当前事项授权令牌仅限访问指定事项。', 403);
+        }
+      }
+
+      function emitDelegationTransitionEvent(
+        type: 'delegation.escalated' | 'delegation.completed' | 'delegation.cancelled',
+        delegation: MatterDelegation,
+        extra?: Record<string, unknown>,
+      ) {
+        const matter = store.getMatter(delegation.matterId);
+        host.emitPluginEvent({
+          type,
+          resourceId: delegation.id,
+          sessionId: delegation.childSessionId,
+          ...(matter?.ownerId && { ownerId: matter.ownerId }),
+          payload: {
+            delegationId: delegation.id,
+            matterId: delegation.matterId,
+            supervisorSessionId: delegation.supervisorSessionId,
+            childSessionId: delegation.childSessionId,
+            status: delegation.status,
+            goal: delegation.goal,
+            ...(delegation.lastSummary && { lastSummary: delegation.lastSummary }),
+            ...(delegation.escalation?.reason && { reason: delegation.escalation.reason }),
+            ...(delegation.escalation?.options && { options: delegation.escalation.options }),
+            ...extra,
+          },
+        });
+      }
+
+      // Register plugin attention provider: surface needs-human delegations into GET /api/attention
+      // while strictly respecting multi-tenant resource isolation.
+      host.registerAttentionProvider(async (ctx) => {
+        const needingHuman = store.listDelegations({ statuses: ['needs-human'] });
+        const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
+        const items: AttentionItem[] = [];
+        for (const delegation of needingHuman) {
+          if (
+            filterSet &&
+            !filterSet.has(delegation.childSessionId) &&
+            !filterSet.has(delegation.supervisorSessionId)
+          ) {
+            continue;
+          }
+          const matter = store.getMatter(delegation.matterId);
+          if (!matter) continue;
+          if (ctx.principal?.role === 'user') {
+            const allowed = ctx.request
+              ? await host.authorizeResource(ctx.request, 'read', {
+                  type: 'matter',
+                  id: matter.id,
+                  ...(matter.ownerId !== undefined && { ownerId: matter.ownerId }),
+                  ...(matter.scopeKey !== undefined && { scopeKey: matter.scopeKey }),
+                })
+              : matter.ownerId === ctx.principal.id;
+            if (!allowed) continue;
+          }
+          items.push({
+            id: `plugin:matters:delegation:${delegation.id}`,
+            source: 'matters',
+            reason: 'needs-human',
+            severity: 'urgent',
+            title: `${matter.title}: ${delegation.goal}`,
+            ...(delegation.escalation?.reason || delegation.lastSummary
+              ? { summary: delegation.escalation?.reason ?? delegation.lastSummary }
+              : {}),
+            sessionId: delegation.childSessionId,
+            resourceId: delegation.id,
+            parentResourceId: matter.id,
+            at: delegation.escalation?.raisedAt ?? delegation.updatedAt,
+            dismissible: false,
+            metadata: {
+              matterId: matter.id,
+              matterTitle: matter.title,
+              delegationId: delegation.id,
+              supervisorSessionId: delegation.supervisorSessionId,
+              childSessionId: delegation.childSessionId,
+              status: delegation.status,
+              ...(delegation.escalation?.options && { options: delegation.escalation.options }),
+            },
+          });
+        }
+        return items;
+      });
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
       unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
       unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
 
       // Validate before native creation. Only collaborating sessions receive a role pointer.
-      host.registerCreatePromptContributor(({ text, pierMcp, pluginData }) => {
+      host.registerCreatePromptContributor(async ({ text, pierMcp, pluginData, request }) => {
         const matterContext = readMatterContext(pluginData);
         if (!matterContext) return text;
         const matter = store.requireMatter(matterContext.matterId);
+        if (request) {
+          await assertMatterAccess(request, 'write', matter);
+        }
         if (matterContext.goal !== undefined && !matterContext.goal.trim())
           throw new PierError('invalid_request', '任务目标不能为空。', 400);
         if (
@@ -333,30 +465,74 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         }),
       );
 
+      async function buildEffectiveMemoryForRequest(matterId: string, req?: unknown) {
+        const memory = store.effectiveMemory(matterId);
+        if (!req) return memory;
+        if (typeof req === 'object' && matterGrants.has(req)) {
+          return { matterId: memory.matterId, ancestors: [], own: memory.own };
+        }
+        const principal = host.getRequestPrincipal(req);
+        if (!principal || principal.role === 'admin') return memory;
+        const visibleAncestors = [];
+        for (const group of memory.ancestors) {
+          const ancestor = store.getMatter(group.matterId);
+          if (ancestor && (await canAccessMatter(req, 'read', ancestor))) {
+            visibleAncestors.push(group);
+          }
+        }
+        return { matterId: memory.matterId, ancestors: visibleAncestors, own: memory.own };
+      }
+
       async function buildMatterContext(
         matterId: string,
         focusSessionId?: string,
         filters: MatterContextFilter = {},
+        req?: unknown,
       ): Promise<MatterContextSnapshot> {
         const catalog = await host.listSessions();
         const sessionsById = new Map(catalog.sessions.map((s) => [s.id, s]));
         const matter = store.requireMatter(matterId);
-        const ancestors = store.ancestorChain(matterId).map((a) => ({
-          id: a.id,
-          parentId: a.parentId,
-          title: a.title,
-          summary: a.summary,
-        }));
         const allMatters = store.listMatters({ includeArchived: true });
+        const byMatterId = new Map(allMatters.map((m) => [m.id, m]));
+        const readableMatterIds = new Set<string>([matterId]);
+        if (req) {
+          const isGrant = typeof req === 'object' && matterGrants.has(req);
+          const principal = host.getRequestPrincipal(req);
+          if (!isGrant && (!principal || principal.role === 'admin')) {
+            for (const m of allMatters) readableMatterIds.add(m.id);
+          } else if (!isGrant) {
+            for (const m of allMatters) {
+              if (m.id === matterId || (await canAccessMatter(req, 'read', m))) {
+                readableMatterIds.add(m.id);
+              }
+            }
+          }
+        } else {
+          for (const m of allMatters) readableMatterIds.add(m.id);
+        }
+        const ancestors = store
+          .ancestorChain(matterId)
+          .filter((a) => readableMatterIds.has(a.id))
+          .map((a) => ({
+            id: a.id,
+            parentId: a.parentId,
+            title: a.title,
+            summary: a.summary,
+          }));
         const allBindings = store.listBindings();
         const allDelegations = store.listDelegations();
 
-        const scope = filters.includeDescendants ? store.subtreeIds(matterId) : new Set([matterId]);
+        const rawScope = filters.includeDescendants
+          ? store.subtreeIds(matterId)
+          : new Set([matterId]);
+        const scope = new Set([...rawScope].filter((id) => readableMatterIds.has(id)));
         const titles = new Map(allMatters.map((m) => [m.id, m.title]));
         const directChildren = allMatters
-          .filter((m) => m.parentId === matterId)
+          .filter((m) => m.parentId === matterId && readableMatterIds.has(m.id))
           .map((child) => {
-            const subtree = store.subtreeIds(child.id);
+            const subtree = new Set(
+              [...store.subtreeIds(child.id)].filter((id) => readableMatterIds.has(id)),
+            );
             const subBindings = allBindings.filter((b) => subtree.has(b.matterId));
             const subDelegations = allDelegations.filter((d) => subtree.has(d.matterId));
             return {
@@ -411,688 +587,1034 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
         const delegations = allDelegations.filter((d) => d.matterId === matterId);
         const focusBinding = focusSessionId ? store.getBinding(focusSessionId) : undefined;
+        const focusAllowed =
+          focusBinding &&
+          readableMatterIds.has(focusBinding.matterId) &&
+          byMatterId.has(focusBinding.matterId);
 
         return {
           matter,
           ancestors,
           children: directChildren,
-          memory: store.effectiveMemory(matterId),
+          memory: await buildEffectiveMemoryForRequest(matterId, req),
           ...selectRoster(members, filters),
           delegations,
           ...(focusSessionId &&
-            focusBinding && {
+            focusAllowed && {
               session: {
                 sessionId: focusSessionId,
                 role: focusBinding.role,
                 contextMode: focusBinding.contextMode,
-                supervisedBy: allDelegations.filter((d) => d.childSessionId === focusSessionId),
-                supervising: allDelegations.filter((d) => d.supervisorSessionId === focusSessionId),
+                supervisedBy: allDelegations.filter(
+                  (d) => d.childSessionId === focusSessionId && readableMatterIds.has(d.matterId),
+                ),
+                supervising: allDelegations.filter(
+                  (d) =>
+                    d.supervisorSessionId === focusSessionId && readableMatterIds.has(d.matterId),
+                ),
               },
             }),
         };
       }
 
-      // 4. Mount REST routes inside Pier's authenticated /api scope.
-      host.registerRoutes((rawApi) => {
-        const api = rawApi as FastifyInstance;
+      // 4. Mount REST routes inside Pier's authenticated /api scope (multi-tenant & MatterGrant aware).
+      host.registerRoutes(
+        (rawApi) => {
+          const api = rawApi as FastifyInstance;
 
-        api.get('/matters/workspace', async () => store.workspaceSnapshot());
+          api.get('/matters/workspace', async (req) => {
+            assertNoMatterGrant(req);
+            const snapshot = store.workspaceSnapshot();
+            const principal = host.getRequestPrincipal(req);
+            if (!principal || principal.role === 'admin') return snapshot;
+            const visibleMatters: Matter[] = [];
+            for (const matter of snapshot.matters) {
+              if (await canAccessMatter(req, 'read', matter)) visibleMatters.push(matter);
+            }
+            const visibleIds = new Set(visibleMatters.map((m) => m.id));
+            const memoryCounts: Record<string, number> = {};
+            for (const [id, count] of Object.entries(snapshot.memoryCounts)) {
+              if (visibleIds.has(id)) memoryCounts[id] = count;
+            }
+            return {
+              ...snapshot,
+              matters: visibleMatters,
+              bindings: snapshot.bindings.filter((b) => visibleIds.has(b.matterId)),
+              delegations: snapshot.delegations.filter((d) => visibleIds.has(d.matterId)),
+              memoryCounts,
+            };
+          });
 
-        api.get<{ Querystring: { parentId?: string; includeArchived?: string } }>(
-          '/matters',
-          {
-            schema: {
-              querystring: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  parentId: { type: 'string', maxLength: 128 },
-                  includeArchived: { type: 'string', enum: ['0', '1', 'true', 'false'] },
+          api.get<{ Querystring: { parentId?: string; includeArchived?: string } }>(
+            '/matters',
+            {
+              schema: {
+                querystring: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    parentId: { type: 'string', maxLength: 128 },
+                    includeArchived: { type: 'string', enum: ['0', '1', 'true', 'false'] },
+                  },
                 },
               },
             },
-          },
-          async (req) => {
-            const parentId =
-              req.query.parentId === undefined
-                ? undefined
-                : req.query.parentId === '' || req.query.parentId === 'root'
-                  ? null
-                  : req.query.parentId;
-            const includeArchived =
-              req.query.includeArchived === '1' || req.query.includeArchived === 'true';
-            return { matters: store.listMatters({ parentId, includeArchived }) };
-          },
-        );
+            async (req) => {
+              assertNoMatterGrant(req);
+              const parentId =
+                req.query.parentId === undefined
+                  ? undefined
+                  : req.query.parentId === '' || req.query.parentId === 'root'
+                    ? null
+                    : req.query.parentId;
+              const includeArchived =
+                req.query.includeArchived === '1' || req.query.includeArchived === 'true';
+              const listed = store.listMatters({ parentId, includeArchived });
+              const principal = host.getRequestPrincipal(req);
+              if (!principal || principal.role === 'admin') return { matters: listed };
+              const visible: Matter[] = [];
+              for (const matter of listed) {
+                if (await canAccessMatter(req, 'read', matter)) visible.push(matter);
+              }
+              return { matters: visible };
+            },
+          );
 
-        api.post<{ Body: CreateMatterInput }>(
-          '/matters',
-          {
-            schema: {
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['title'],
-                properties: {
-                  title: { type: 'string', minLength: 1, maxLength: matterLimits.titleChars },
-                  parentId: { anyOf: [{ type: 'null' }, uuidParam] },
-                  summary: { type: 'string', maxLength: matterLimits.summaryChars },
-                  policy: {
-                    type: 'object',
-                    additionalProperties: false,
-                    properties: {
-                      defaultMaxAutoRounds: {
-                        type: 'integer',
-                        minimum: 0,
-                        maximum: matterLimits.maxAutoRounds,
-                      },
-                      autoWakeSupervisors: { type: 'boolean' },
-                      defaultPermissionMode: {
-                        anyOf: [
-                          { type: 'null' },
-                          { type: 'string', enum: [...matterDefaultPermissionModes] },
-                        ],
+          api.post<{ Body: CreateMatterInput }>(
+            '/matters',
+            {
+              schema: {
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['title'],
+                  properties: {
+                    title: { type: 'string', minLength: 1, maxLength: matterLimits.titleChars },
+                    parentId: { anyOf: [{ type: 'null' }, uuidParam] },
+                    summary: { type: 'string', maxLength: matterLimits.summaryChars },
+                    ownerId: { type: 'string', minLength: 1, maxLength: 256 },
+                    scopeKey: { type: 'string', minLength: 1, maxLength: 128 },
+                    policy: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        defaultMaxAutoRounds: {
+                          type: 'integer',
+                          minimum: 0,
+                          maximum: matterLimits.maxAutoRounds,
+                        },
+                        autoWakeSupervisors: { type: 'boolean' },
+                        defaultPermissionMode: {
+                          anyOf: [
+                            { type: 'null' },
+                            { type: 'string', enum: [...matterDefaultPermissionModes] },
+                          ],
+                        },
                       },
                     },
                   },
                 },
               },
             },
-          },
-          async (req) => {
-            const matter = store.createMatter(req.body);
-            host.notifyWorkspaceChange();
-            return matter;
-          },
-        );
-
-        api.get<{ Params: { matterId: string }; Querystring: RosterQuery }>(
-          '/matters/:matterId',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId'],
-                properties: { matterId: uuidParam },
-              },
-              querystring: rosterQuerySchema,
+            async (req) => {
+              assertNoMatterGrant(req);
+              const principal = host.getRequestPrincipal(req);
+              if (req.body.parentId) {
+                const parent = store.requireMatter(req.body.parentId);
+                await assertMatterAccess(req, 'write', parent);
+              }
+              let ownerId = req.body.ownerId;
+              if (principal?.role === 'user') {
+                if (ownerId && ownerId.trim() !== principal.id) {
+                  throw new PierError('matter_access_denied', '不能代其他用户创建事项。', 403);
+                }
+                ownerId = principal.id;
+              }
+              const matter = store.createMatter({ ...req.body, ownerId });
+              host.notifyWorkspaceChange();
+              return matter;
             },
-          },
-          async (req) =>
-            buildMatterContext(req.params.matterId, req.query.sessionId, rosterFilters(req.query)),
-        );
+          );
 
-        api.patch<{ Params: { matterId: string }; Body: UpdateMatterInput }>(
-          '/matters/:matterId',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId'],
-                properties: { matterId: uuidParam },
+          api.get<{ Params: { matterId: string }; Querystring: RosterQuery }>(
+            '/matters/:matterId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
+                querystring: rosterQuerySchema,
               },
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  title: { type: 'string', minLength: 1, maxLength: matterLimits.titleChars },
-                  parentId: { anyOf: [{ type: 'null' }, uuidParam] },
-                  summary: { type: 'string', maxLength: matterLimits.summaryChars },
-                  status: { type: 'string', enum: [...matterStatuses] },
-                  policy: {
-                    type: 'object',
-                    additionalProperties: false,
-                    properties: {
-                      defaultMaxAutoRounds: {
-                        type: 'integer',
-                        minimum: 0,
-                        maximum: matterLimits.maxAutoRounds,
-                      },
-                      autoWakeSupervisors: { type: 'boolean' },
-                      defaultPermissionMode: {
-                        anyOf: [
-                          { type: 'null' },
-                          { type: 'string', enum: [...matterDefaultPermissionModes] },
-                        ],
+            },
+            async (req) => {
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'read', matter);
+              return buildMatterContext(
+                req.params.matterId,
+                req.query.sessionId,
+                rosterFilters(req.query),
+                req,
+              );
+            },
+          );
+
+          api.patch<{ Params: { matterId: string }; Body: UpdateMatterInput }>(
+            '/matters/:matterId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    title: { type: 'string', minLength: 1, maxLength: matterLimits.titleChars },
+                    parentId: { anyOf: [{ type: 'null' }, uuidParam] },
+                    summary: { type: 'string', maxLength: matterLimits.summaryChars },
+                    status: { type: 'string', enum: [...matterStatuses] },
+                    scopeKey: {
+                      anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 128 }],
+                    },
+                    policy: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        defaultMaxAutoRounds: {
+                          type: 'integer',
+                          minimum: 0,
+                          maximum: matterLimits.maxAutoRounds,
+                        },
+                        autoWakeSupervisors: { type: 'boolean' },
+                        defaultPermissionMode: {
+                          anyOf: [
+                            { type: 'null' },
+                            { type: 'string', enum: [...matterDefaultPermissionModes] },
+                          ],
+                        },
                       },
                     },
                   },
                 },
               },
             },
-          },
-          async (req) => {
-            const matter = store.updateMatter(req.params.matterId, req.body);
-            host.notifyWorkspaceChange();
-            return matter;
-          },
-        );
+            async (req) => {
+              assertNoMatterGrant(req);
+              const existing = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'write', existing);
+              if (req.body.parentId && req.body.parentId !== existing.parentId) {
+                const parent = store.requireMatter(req.body.parentId);
+                await assertMatterAccess(req, 'write', parent);
+              }
+              const matter = store.updateMatter(req.params.matterId, req.body);
+              host.notifyWorkspaceChange();
+              return matter;
+            },
+          );
 
-        api.delete<{ Params: { matterId: string } }>(
-          '/matters/:matterId',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId'],
-                properties: { matterId: uuidParam },
+          api.delete<{ Params: { matterId: string } }>(
+            '/matters/:matterId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
               },
             },
-          },
-          async (req) => {
-            const deleted = store.deleteMatter(req.params.matterId);
-            if (!deleted) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
-            host.notifyWorkspaceChange();
-            return { deleted: true, matterId: req.params.matterId };
-          },
-        );
+            async (req) => {
+              assertNoMatterGrant(req);
+              const existing = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'manage', existing);
+              const deleted = store.deleteMatter(req.params.matterId);
+              if (!deleted) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+              host.notifyWorkspaceChange();
+              return { deleted: true, matterId: req.params.matterId };
+            },
+          );
 
-        api.patch<{ Params: { sessionId: string }; Body: UpdateMatterSessionIndexInput }>(
-          '/matters/sessions/:sessionId/index',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['sessionId'],
-                properties: { sessionId: sessionIdParam },
+          api.get<{ Params: { matterId: string } }>(
+            '/matters/:matterId/grants',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
               },
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                minProperties: 1,
-                properties: {
-                  summary: {
-                    anyOf: [
-                      { type: 'string', maxLength: matterLimits.sessionSummaryChars },
-                      { type: 'null' },
-                    ],
+            },
+            async (req) => {
+              assertNoMatterGrant(req);
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'manage', matter);
+              return store.listMatterGrants(req.params.matterId);
+            },
+          );
+
+          api.post<{ Params: { matterId: string }; Body: IssueMatterGrantInput }>(
+            '/matters/:matterId/grants',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    mode: { type: 'string', enum: [...matterGrantModes] },
+                    ttlSeconds: { type: 'integer', minimum: 1, maximum: 2_592_000 },
+                    subject: { type: 'string', minLength: 1, maxLength: 256 },
                   },
-                  tags: {
-                    type: 'array',
-                    maxItems: matterLimits.maxSessionTags,
-                    items: {
+                },
+              },
+            },
+            async (req) => {
+              assertNoMatterGrant(req);
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'manage', matter);
+              const principal = host.getRequestPrincipal(req);
+              return store.issueMatterGrant(req.params.matterId, {
+                ...(req.body ?? {}),
+                issuedBy: principal?.id ?? 'admin',
+              });
+            },
+          );
+
+          api.delete<{ Params: { matterId: string; grantId: string } }>(
+            '/matters/:matterId/grants/:grantId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId', 'grantId'],
+                  properties: {
+                    matterId: uuidParam,
+                    grantId: { type: 'string', format: 'uuid' },
+                  },
+                },
+              },
+            },
+            async (req) => {
+              assertNoMatterGrant(req);
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'manage', matter);
+              if (!store.revokeMatterGrant(req.params.matterId, req.params.grantId)) {
+                throw new PierError('grant_not_found', '该事项授权凭证不存在。', 404);
+              }
+              return { ok: true };
+            },
+          );
+
+          api.patch<{ Params: { sessionId: string }; Body: UpdateMatterSessionIndexInput }>(
+            '/matters/sessions/:sessionId/index',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['sessionId'],
+                  properties: { sessionId: sessionIdParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  minProperties: 1,
+                  properties: {
+                    summary: {
+                      anyOf: [
+                        { type: 'string', maxLength: matterLimits.sessionSummaryChars },
+                        { type: 'null' },
+                      ],
+                    },
+                    tags: {
+                      type: 'array',
+                      maxItems: matterLimits.maxSessionTags,
+                      items: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: matterLimits.sessionTagChars,
+                      },
+                    },
+                    workState: { type: 'string', enum: [...matterSessionWorkStates] },
+                    indexedSessionUpdatedAt: { type: 'string', minLength: 1, maxLength: 100 },
+                    indexedBy: sessionIdParam,
+                  },
+                },
+              },
+            },
+            async (req) => {
+              const { sessionId } = req.params;
+              const existingBinding = store.getBinding(sessionId);
+              if (!existingBinding) {
+                assertNoMatterGrant(req);
+                throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+              }
+              await assertMatterAccess(req, 'write', store.requireMatter(existingBinding.matterId));
+              const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
+              const input = { ...req.body };
+              if (input.summary?.trim() && input.indexedSessionUpdatedAt === undefined) {
+                if (!live?.updatedAt)
+                  throw new PierError(
+                    'session_unavailable',
+                    '当前目录中缺少会话更新时间，无法确认索引水位。',
+                    409,
+                  );
+                input.indexedSessionUpdatedAt = live.updatedAt;
+              }
+              const binding = store.updateSessionIndex(sessionId, input);
+              host.notifyWorkspaceChange();
+              return {
+                binding,
+                ...computeMatterSessionIndexStatus({
+                  ...binding,
+                  sessionUpdatedAt: live?.updatedAt,
+                }),
+              };
+            },
+          );
+
+          api.get<{ Params: { sessionId: string }; Querystring: RosterQuery }>(
+            '/matters/sessions/:sessionId/context',
+            {
+              schema: {
+                querystring: rosterQuerySchema,
+                params: {
+                  type: 'object',
+                  required: ['sessionId'],
+                  properties: { sessionId: sessionIdParam },
+                },
+              },
+            },
+            async (req) => {
+              const binding = store.getBinding(req.params.sessionId);
+              if (!binding) {
+                assertNoMatterGrant(req);
+                return { bound: false, sessionId: req.params.sessionId };
+              }
+              await assertMatterAccess(req, 'read', store.requireMatter(binding.matterId));
+              const context = await buildMatterContext(
+                binding.matterId,
+                req.params.sessionId,
+                rosterFilters(req.query),
+                req,
+              );
+              return { bound: true, ...context };
+            },
+          );
+
+          api.post<{
+            Params: { matterId: string };
+            Body: {
+              sessionId: string;
+              role?: 'member' | 'coordinator';
+              contextMode?: 'organize' | 'collaborate';
+            };
+          }>(
+            '/matters/:matterId/sessions',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['sessionId'],
+                  properties: {
+                    sessionId: sessionIdParam,
+                    role: { type: 'string', enum: [...matterSessionRoles] },
+                    contextMode: { type: 'string', enum: [...matterContextModes] },
+                  },
+                },
+              },
+            },
+            async (req) => {
+              const targetMatter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'write', targetMatter);
+              const existingBinding = store.getBinding(req.body.sessionId);
+              if (existingBinding && existingBinding.matterId !== req.params.matterId) {
+                const previousMatter = store.getMatter(existingBinding.matterId);
+                if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
+              }
+              const binding = store.assignSession(req.params.matterId, req.body);
+              host.notifyWorkspaceChange();
+              return binding;
+            },
+          );
+
+          api.delete<{
+            Params: { sessionId: string };
+            Querystring: { cancelDelegations?: string };
+          }>(
+            '/matters/sessions/:sessionId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['sessionId'],
+                  properties: { sessionId: sessionIdParam },
+                },
+                querystring: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    cancelDelegations: flag,
+                  },
+                },
+              },
+            },
+            async (req) => {
+              const existingBinding = store.getBinding(req.params.sessionId);
+              if (existingBinding) {
+                await assertMatterAccess(
+                  req,
+                  'write',
+                  store.requireMatter(existingBinding.matterId),
+                );
+              } else {
+                assertNoMatterGrant(req);
+              }
+              const cancelDelegations =
+                req.query.cancelDelegations === undefined
+                  ? true
+                  : !['0', 'false'].includes(req.query.cancelDelegations);
+              const result = store.unassignSessionWithDetails(req.params.sessionId, {
+                cancelDelegations,
+              });
+              for (const cancelled of result.cancelledDelegations) {
+                emitDelegationTransitionEvent('delegation.cancelled', cancelled, {
+                  trigger: 'session_unassigned',
+                });
+              }
+              if (result.unbound) host.notifyWorkspaceChange();
+              return {
+                unbound: result.unbound,
+                sessionId: req.params.sessionId,
+                cancelledDelegationIds: result.cancelledDelegations.map((d) => d.id),
+              };
+            },
+          );
+
+          api.get<{ Params: { matterId: string } }>(
+            '/matters/:matterId/memory',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId'],
+                  properties: { matterId: uuidParam },
+                },
+              },
+            },
+            async (req) => {
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'read', matter);
+              return buildEffectiveMemoryForRequest(req.params.matterId, req);
+            },
+          );
+
+          api.put<{
+            Params: { matterId: string; key: string };
+            Body: Omit<UpsertMatterMemoryInput, 'key'>;
+          }>(
+            '/matters/:matterId/memory/:key',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId', 'key'],
+                  properties: {
+                    matterId: uuidParam,
+                    key: { type: 'string', pattern: matterMemoryKeyPattern.source },
+                  },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['title', 'content'],
+                  properties: {
+                    title: {
                       type: 'string',
                       minLength: 1,
-                      maxLength: matterLimits.sessionTagChars,
+                      maxLength: matterLimits.memoryTitleChars,
                     },
+                    content: {
+                      type: 'string',
+                      minLength: 1,
+                      maxLength: matterLimits.memoryContentChars,
+                    },
+                    updatedBy: { type: 'string', maxLength: 200 },
                   },
-                  workState: { type: 'string', enum: [...matterSessionWorkStates] },
-                  indexedSessionUpdatedAt: { type: 'string', minLength: 1, maxLength: 100 },
-                  indexedBy: sessionIdParam,
                 },
               },
             },
-          },
-          async (req) => {
-            const { sessionId } = req.params;
-            const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
-            const input = { ...req.body };
-            if (!store.getBinding(sessionId))
-              throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
-            if (input.summary?.trim() && input.indexedSessionUpdatedAt === undefined) {
-              if (!live?.updatedAt)
-                throw new PierError(
-                  'session_unavailable',
-                  '当前目录中缺少会话更新时间，无法确认索引水位。',
-                  409,
-                );
-              input.indexedSessionUpdatedAt = live.updatedAt;
-            }
-            const binding = store.updateSessionIndex(sessionId, input);
-            host.notifyWorkspaceChange();
-            return {
-              binding,
-              ...computeMatterSessionIndexStatus({ ...binding, sessionUpdatedAt: live?.updatedAt }),
+            async (req) => {
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'write', matter);
+              const entry = store.upsertMemory(req.params.matterId, {
+                key: req.params.key,
+                ...req.body,
+              });
+              host.notifyWorkspaceChange();
+              return entry;
+            },
+          );
+
+          api.delete<{ Params: { matterId: string; key: string } }>(
+            '/matters/:matterId/memory/:key',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['matterId', 'key'],
+                  properties: {
+                    matterId: uuidParam,
+                    key: { type: 'string', pattern: matterMemoryKeyPattern.source },
+                  },
+                },
+              },
+            },
+            async (req) => {
+              const matter = store.requireMatter(req.params.matterId);
+              await assertMatterAccess(req, 'write', matter);
+              const deleted = store.removeMemory(req.params.matterId, req.params.key);
+              if (!deleted)
+                throw new PierError('memory_not_found', '未找到指定的分组记忆条目。', 404);
+              host.notifyWorkspaceChange();
+              return { deleted: true, matterId: req.params.matterId, key: req.params.key };
+            },
+          );
+
+          api.get<{
+            Querystring: {
+              matterId?: string;
+              status?: string;
+              supervisorSessionId?: string;
+              childSessionId?: string;
+              onlyOpen?: string;
             };
-          },
-        );
-
-        api.get<{ Params: { sessionId: string }; Querystring: RosterQuery }>(
-          '/matters/sessions/:sessionId/context',
-          {
-            schema: {
-              querystring: rosterQuerySchema,
-              params: {
-                type: 'object',
-                required: ['sessionId'],
-                properties: { sessionId: sessionIdParam },
-              },
-            },
-          },
-          async (req) => {
-            const binding = store.getBinding(req.params.sessionId);
-            if (!binding) return { bound: false, sessionId: req.params.sessionId };
-            const context = await buildMatterContext(
-              binding.matterId,
-              req.params.sessionId,
-              rosterFilters(req.query),
-            );
-            return { bound: true, ...context };
-          },
-        );
-
-        api.post<{
-          Params: { matterId: string };
-          Body: {
-            sessionId: string;
-            role?: 'member' | 'coordinator';
-            contextMode?: 'organize' | 'collaborate';
-          };
-        }>(
-          '/matters/:matterId/sessions',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId'],
-                properties: { matterId: uuidParam },
-              },
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['sessionId'],
-                properties: {
-                  sessionId: sessionIdParam,
-                  role: { type: 'string', enum: [...matterSessionRoles] },
-                  contextMode: { type: 'string', enum: [...matterContextModes] },
-                },
-              },
-            },
-          },
-          async (req) => {
-            const binding = store.assignSession(req.params.matterId, req.body);
-            host.notifyWorkspaceChange();
-            return binding;
-          },
-        );
-
-        api.delete<{ Params: { sessionId: string } }>(
-          '/matters/sessions/:sessionId',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['sessionId'],
-                properties: { sessionId: sessionIdParam },
-              },
-            },
-          },
-          async (req) => {
-            const unbound = store.unassignSession(req.params.sessionId);
-            if (unbound) host.notifyWorkspaceChange();
-            return { unbound, sessionId: req.params.sessionId };
-          },
-        );
-
-        api.get<{ Params: { matterId: string } }>(
-          '/matters/:matterId/memory',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId'],
-                properties: { matterId: uuidParam },
-              },
-            },
-          },
-          async (req) => store.effectiveMemory(req.params.matterId),
-        );
-
-        api.put<{
-          Params: { matterId: string; key: string };
-          Body: Omit<UpsertMatterMemoryInput, 'key'>;
-        }>(
-          '/matters/:matterId/memory/:key',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId', 'key'],
-                properties: {
-                  matterId: uuidParam,
-                  key: { type: 'string', pattern: matterMemoryKeyPattern.source },
-                },
-              },
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['title', 'content'],
-                properties: {
-                  title: { type: 'string', minLength: 1, maxLength: matterLimits.memoryTitleChars },
-                  content: {
-                    type: 'string',
-                    minLength: 1,
-                    maxLength: matterLimits.memoryContentChars,
-                  },
-                  updatedBy: { type: 'string', maxLength: 200 },
-                },
-              },
-            },
-          },
-          async (req) => {
-            const entry = store.upsertMemory(req.params.matterId, {
-              key: req.params.key,
-              ...req.body,
-            });
-            host.notifyWorkspaceChange();
-            return entry;
-          },
-        );
-
-        api.delete<{ Params: { matterId: string; key: string } }>(
-          '/matters/:matterId/memory/:key',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['matterId', 'key'],
-                properties: {
-                  matterId: uuidParam,
-                  key: { type: 'string', pattern: matterMemoryKeyPattern.source },
-                },
-              },
-            },
-          },
-          async (req) => {
-            const deleted = store.removeMemory(req.params.matterId, req.params.key);
-            if (!deleted)
-              throw new PierError('memory_not_found', '未找到指定的分组记忆条目。', 404);
-            host.notifyWorkspaceChange();
-            return { deleted: true, matterId: req.params.matterId, key: req.params.key };
-          },
-        );
-
-        api.post<{ Body: CreateDelegationInput }>(
-          '/matters/delegations',
-          {
-            schema: {
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['matterId', 'supervisorSessionId', 'childSessionId', 'goal'],
-                properties: {
-                  matterId: uuidParam,
-                  supervisorSessionId: sessionIdParam,
-                  childSessionId: sessionIdParam,
-                  goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
-                  acceptanceCriteria: { type: 'string', maxLength: matterLimits.acceptanceChars },
-                  maxAutoRounds: {
-                    type: 'integer',
-                    minimum: 0,
-                    maximum: matterLimits.maxAutoRounds,
+          }>(
+            '/matters/delegations',
+            {
+              schema: {
+                querystring: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    matterId: uuidParam,
+                    status: { type: 'string', maxLength: 256 },
+                    supervisorSessionId: sessionIdParam,
+                    childSessionId: sessionIdParam,
+                    onlyOpen: flag,
                   },
                 },
               },
             },
-          },
-          async (req) => {
-            const delegation = store.createDelegation(req.body);
-            engine.observeDelegationCreated(delegation);
-            host.notifyWorkspaceChange();
-            return store.requireDelegation(delegation.id);
-          },
-        );
+            async (req) => {
+              const statuses = req.query.status
+                ? req.query.status
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : undefined;
+              if (statuses?.some((s) => !delegationStatuses.includes(s as DelegationStatus))) {
+                throw new PierError('invalid_request', '托管任务状态筛选无效。', 400);
+              }
+              const onlyOpen = req.query.onlyOpen === '1' || req.query.onlyOpen === 'true';
+              const grant = matterGrants.get(req);
+              let matterId = req.query.matterId;
+              if (grant) {
+                if (matterId && matterId !== grant.matterId) {
+                  throw new PierError(
+                    'matter_grant_denied',
+                    '当前事项授权令牌仅限访问指定事项。',
+                    403,
+                  );
+                }
+                matterId = grant.matterId;
+              } else if (matterId) {
+                const matter = store.requireMatter(matterId);
+                await assertMatterAccess(req, 'read', matter);
+              }
+              const listed = store.listDelegations({
+                ...(matterId && { matterId }),
+                ...(statuses?.length && { statuses: statuses as DelegationStatus[] }),
+                ...(req.query.supervisorSessionId && {
+                  supervisorSessionId: req.query.supervisorSessionId,
+                }),
+                ...(req.query.childSessionId && { childSessionId: req.query.childSessionId }),
+                ...(onlyOpen && { onlyOpen: true }),
+              });
+              if (grant || matterId) return { delegations: listed };
+              const principal = host.getRequestPrincipal(req);
+              if (!principal || principal.role === 'admin') return { delegations: listed };
+              const cache = new Map<string, boolean>();
+              const visible: MatterDelegation[] = [];
+              for (const delegation of listed) {
+                let allowed = cache.get(delegation.matterId);
+                if (allowed === undefined) {
+                  const matter = store.getMatter(delegation.matterId);
+                  allowed = matter ? await canAccessMatter(req, 'read', matter) : false;
+                  cache.set(delegation.matterId, allowed);
+                }
+                if (allowed) visible.push(delegation);
+              }
+              return { delegations: visible };
+            },
+          );
 
-        api.post<{
-          Body: {
-            matterId: string;
-            supervisorSessionId?: string;
-            agent?: Agent;
-            cwd?: string;
-            text: string;
-            goal: string;
-            acceptanceCriteria?: string;
-            childRole?: 'member' | 'coordinator';
-            deviceId?: string;
-            settings?: ReplySettings;
-            pierMcp?: PierMcpAccess;
-            maxAutoRounds?: number;
-            requestId?: string;
-          };
-        }>(
-          '/matters/dispatch',
-          {
-            schema: {
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['matterId', 'text', 'goal'],
-                properties: {
-                  matterId: uuidParam,
-                  supervisorSessionId: sessionIdParam,
-                  agent: { type: 'string', pattern: agentIdPattern.source },
-                  cwd: { type: 'string', minLength: 1, maxLength: 4096 },
-                  text: { type: 'string', minLength: 1, maxLength: 64_000 },
-                  goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
-                  acceptanceCriteria: { type: 'string', maxLength: matterLimits.acceptanceChars },
-                  childRole: { type: 'string', enum: [...matterSessionRoles] },
-                  deviceId: { type: 'string', minLength: 1, maxLength: 128 },
-                  settings: {
-                    type: 'object',
-                    additionalProperties: false,
-                    properties: {
-                      model: { type: 'string', minLength: 1, maxLength: 128 },
-                      effort: { type: 'string', minLength: 1, maxLength: 32 },
-                      permissionMode: { type: 'string', minLength: 1, maxLength: 64 },
-                      provider: { type: 'string', minLength: 1, maxLength: 64 },
+          api.post<{ Body: CreateDelegationInput }>(
+            '/matters/delegations',
+            {
+              schema: {
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['matterId', 'supervisorSessionId', 'childSessionId', 'goal'],
+                  properties: {
+                    matterId: uuidParam,
+                    supervisorSessionId: sessionIdParam,
+                    childSessionId: sessionIdParam,
+                    goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
+                    acceptanceCriteria: {
+                      type: 'string',
+                      maxLength: matterLimits.acceptanceChars,
+                    },
+                    maxAutoRounds: {
+                      type: 'integer',
+                      minimum: 0,
+                      maximum: matterLimits.maxAutoRounds,
                     },
                   },
-                  pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
-                  maxAutoRounds: {
-                    type: 'integer',
-                    minimum: 0,
-                    maximum: matterLimits.maxAutoRounds,
-                  },
-                  requestId: { type: 'string', format: 'uuid' },
                 },
               },
             },
-          },
-          async (req) => {
-            const {
-              matterId,
-              supervisorSessionId,
-              text,
-              goal,
-              acceptanceCriteria,
-              childRole = 'member',
-              pierMcp,
-              maxAutoRounds,
-              requestId = randomUUID(),
-            } = req.body;
-            const matter = store.requireMatter(matterId);
-            if (!goal.trim() || !text.trim())
-              throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
-            let lead: SupervisorConfiguration | undefined;
-            if (supervisorSessionId) {
-              try {
-                lead = await host.readSessionConfiguration(supervisorSessionId);
-              } catch (error) {
-                if (!req.body.agent && error instanceof PierError && error.status === 404)
-                  throw new PierError('invalid_request', '主控会话不存在，无法继承 agent。', 400);
-                throw error;
-              }
-            }
-            const targetAgent = req.body.agent ?? lead?.session.agent;
-            const targetDeviceId = req.body.deviceId ?? lead?.session.device?.id;
-            let targetPermissionModes: readonly PermissionMode[] | undefined;
-            if (
-              targetAgent &&
-              !req.body.settings?.permissionMode &&
-              (lead?.replySelection?.permissionMode || matter.policy.defaultPermissionMode)
-            ) {
-              try {
-                targetPermissionModes = await host.permissionModes(targetAgent, targetDeviceId);
-              } catch (error) {
-                if (
-                  error instanceof PierError &&
-                  (error.code === 'permissions_unavailable' || error.code === 'source_unavailable')
-                ) {
-                  targetPermissionModes = [];
-                } else {
+            async (req) => {
+              const matter = store.requireMatter(req.body.matterId);
+              await assertMatterAccess(req, 'write', matter);
+              const delegation = store.createDelegation(req.body);
+              engine.observeDelegationCreated(delegation);
+              host.notifyWorkspaceChange();
+              return store.requireDelegation(delegation.id);
+            },
+          );
+
+          api.post<{
+            Body: {
+              matterId: string;
+              supervisorSessionId?: string;
+              agent?: Agent;
+              cwd?: string;
+              text: string;
+              goal: string;
+              acceptanceCriteria?: string;
+              childRole?: 'member' | 'coordinator';
+              deviceId?: string;
+              settings?: ReplySettings;
+              pierMcp?: PierMcpAccess;
+              maxAutoRounds?: number;
+              requestId?: string;
+            };
+          }>(
+            '/matters/dispatch',
+            {
+              schema: {
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['matterId', 'text', 'goal'],
+                  properties: {
+                    matterId: uuidParam,
+                    supervisorSessionId: sessionIdParam,
+                    agent: { type: 'string', pattern: agentIdPattern.source },
+                    cwd: { type: 'string', minLength: 1, maxLength: 4096 },
+                    text: { type: 'string', minLength: 1, maxLength: 64_000 },
+                    goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
+                    acceptanceCriteria: {
+                      type: 'string',
+                      maxLength: matterLimits.acceptanceChars,
+                    },
+                    childRole: { type: 'string', enum: [...matterSessionRoles] },
+                    deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+                    settings: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        model: { type: 'string', minLength: 1, maxLength: 128 },
+                        effort: { type: 'string', minLength: 1, maxLength: 32 },
+                        permissionMode: { type: 'string', minLength: 1, maxLength: 64 },
+                        provider: { type: 'string', minLength: 1, maxLength: 64 },
+                      },
+                    },
+                    pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+                    maxAutoRounds: {
+                      type: 'integer',
+                      minimum: 0,
+                      maximum: matterLimits.maxAutoRounds,
+                    },
+                    requestId: { type: 'string', format: 'uuid' },
+                  },
+                },
+              },
+            },
+            async (req) => {
+              assertNoMatterGrant(req);
+              const {
+                matterId,
+                supervisorSessionId,
+                text,
+                goal,
+                acceptanceCriteria,
+                childRole = 'member',
+                pierMcp,
+                maxAutoRounds,
+                requestId = randomUUID(),
+              } = req.body;
+              const matter = store.requireMatter(matterId);
+              await assertMatterAccess(req, 'write', matter);
+              if (!goal.trim() || !text.trim())
+                throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
+              let lead: SupervisorConfiguration | undefined;
+              if (supervisorSessionId) {
+                try {
+                  lead = await host.readSessionConfiguration(supervisorSessionId);
+                } catch (error) {
+                  if (!req.body.agent && error instanceof PierError && error.status === 404)
+                    throw new PierError('invalid_request', '主控会话不存在，无法继承 agent。', 400);
                   throw error;
                 }
               }
-            }
-            const target = dispatchTarget(req.body, lead, {
-              targetPermissionModes,
-              policyDefaultPermissionMode: matter.policy.defaultPermissionMode,
-            });
-            const effectivePierMcp =
-              pierMcp !== undefined
-                ? pierMcp
-                : (await host.creationCapabilities(target.agent, target.deviceId)).pierMcp
-                  ? 'read-write'
-                  : undefined;
-            const receipt = await host.createSession({
-              ...target,
-              text,
-              requestId,
-              ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
-              pluginData: {
-                matters: {
-                  matterId,
-                  role: childRole,
-                  contextMode: 'collaborate',
-                  supervisorSessionId,
-                  goal,
-                  acceptanceCriteria,
-                  maxAutoRounds,
-                },
-              },
-            });
-            const childSessionId = receipt.sessionId;
-            let delegation: MatterDelegation | undefined;
-            if (childSessionId && supervisorSessionId) {
-              delegation = store
-                .listDelegations({ supervisorSessionId, childSessionId })
-                .find((d) => d.matterId === matterId);
-            }
-            return { receipt, delegation };
-          },
-        );
-
-        api.patch<{ Params: { delegationId: string }; Body: UpdateDelegationInput }>(
-          '/matters/delegations/:delegationId',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['delegationId'],
-                properties: { delegationId: uuidParam },
-              },
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  supervisorSessionId: sessionIdParam,
-                  goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
-                  acceptanceCriteria: { type: 'string', maxLength: matterLimits.acceptanceChars },
-                  status: { type: 'string', enum: [...delegationStatuses] },
-                  maxAutoRounds: {
-                    type: 'integer',
-                    minimum: 0,
-                    maximum: matterLimits.maxAutoRounds,
+              const targetAgent = req.body.agent ?? lead?.session.agent;
+              const targetDeviceId = req.body.deviceId ?? lead?.session.device?.id;
+              let targetPermissionModes: readonly PermissionMode[] | undefined;
+              if (
+                targetAgent &&
+                !req.body.settings?.permissionMode &&
+                (lead?.replySelection?.permissionMode || matter.policy.defaultPermissionMode)
+              ) {
+                try {
+                  targetPermissionModes = await host.permissionModes(targetAgent, targetDeviceId);
+                } catch (error) {
+                  if (
+                    error instanceof PierError &&
+                    (error.code === 'permissions_unavailable' ||
+                      error.code === 'source_unavailable')
+                  ) {
+                    targetPermissionModes = [];
+                  } else {
+                    throw error;
+                  }
+                }
+              }
+              const target = dispatchTarget(req.body, lead, {
+                targetPermissionModes,
+                policyDefaultPermissionMode: matter.policy.defaultPermissionMode,
+              });
+              const effectivePierMcp =
+                pierMcp !== undefined
+                  ? pierMcp
+                  : (await host.creationCapabilities(target.agent, target.deviceId)).pierMcp
+                    ? 'read-write'
+                    : undefined;
+              const receipt = await host.createSession({
+                ...target,
+                text,
+                requestId,
+                request: req,
+                ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
+                pluginData: {
+                  matters: {
+                    matterId,
+                    role: childRole,
+                    contextMode: 'collaborate',
+                    supervisorSessionId,
+                    goal,
+                    acceptanceCriteria,
+                    maxAutoRounds,
                   },
-                  lastSummary: { type: 'string', maxLength: 2000 },
-                  resetAutoRounds: { type: 'boolean' },
-                  escalation: {
-                    anyOf: [
-                      { type: 'null' },
-                      {
-                        type: 'object',
-                        additionalProperties: false,
-                        required: ['reason', 'raisedBy', 'raisedAt'],
-                        properties: {
-                          reason: { type: 'string', maxLength: matterLimits.escalationReasonChars },
-                          options: {
-                            type: 'array',
-                            maxItems: matterLimits.maxEscalationOptions,
-                            items: {
+                },
+              });
+              const childSessionId = receipt.sessionId;
+              let delegation: MatterDelegation | undefined;
+              if (childSessionId && supervisorSessionId) {
+                delegation = store
+                  .listDelegations({ supervisorSessionId, childSessionId })
+                  .find((d) => d.matterId === matterId);
+              }
+              return { receipt, delegation };
+            },
+          );
+
+          api.patch<{ Params: { delegationId: string }; Body: UpdateDelegationInput }>(
+            '/matters/delegations/:delegationId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['delegationId'],
+                  properties: { delegationId: uuidParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    supervisorSessionId: sessionIdParam,
+                    goal: { type: 'string', minLength: 1, maxLength: matterLimits.goalChars },
+                    acceptanceCriteria: {
+                      type: 'string',
+                      maxLength: matterLimits.acceptanceChars,
+                    },
+                    status: { type: 'string', enum: [...delegationStatuses] },
+                    maxAutoRounds: {
+                      type: 'integer',
+                      minimum: 0,
+                      maximum: matterLimits.maxAutoRounds,
+                    },
+                    lastSummary: { type: 'string', maxLength: 2000 },
+                    resetAutoRounds: { type: 'boolean' },
+                    escalation: {
+                      anyOf: [
+                        { type: 'null' },
+                        {
+                          type: 'object',
+                          additionalProperties: false,
+                          required: ['reason', 'raisedBy', 'raisedAt'],
+                          properties: {
+                            reason: {
                               type: 'string',
-                              maxLength: matterLimits.escalationOptionChars,
+                              maxLength: matterLimits.escalationReasonChars,
                             },
+                            options: {
+                              type: 'array',
+                              maxItems: matterLimits.maxEscalationOptions,
+                              items: {
+                                type: 'string',
+                                maxLength: matterLimits.escalationOptionChars,
+                              },
+                            },
+                            raisedBy: { type: 'string', maxLength: 200 },
+                            raisedAt: { type: 'string', maxLength: 64 },
+                            resolvedAt: { type: 'string', maxLength: 64 },
+                            resolution: { type: 'string', maxLength: 1000 },
                           },
-                          raisedBy: { type: 'string', maxLength: 200 },
-                          raisedAt: { type: 'string', maxLength: 64 },
-                          resolvedAt: { type: 'string', maxLength: 64 },
-                          resolution: { type: 'string', maxLength: 1000 },
                         },
-                      },
-                    ],
+                      ],
+                    },
                   },
                 },
               },
             },
-          },
-          async (req) => {
-            const delegation = store.updateDelegation(req.params.delegationId, req.body);
-            host.notifyWorkspaceChange();
-            return delegation;
-          },
-        );
+            async (req) => {
+              const previous = store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', store.requireMatter(previous.matterId));
+              const delegation = store.updateDelegation(req.params.delegationId, req.body);
+              if (delegation.status !== previous.status) {
+                if (delegation.status === 'needs-human') {
+                  emitDelegationTransitionEvent('delegation.escalated', delegation);
+                } else if (delegation.status === 'completed') {
+                  emitDelegationTransitionEvent('delegation.completed', delegation);
+                } else if (delegation.status === 'cancelled') {
+                  emitDelegationTransitionEvent('delegation.cancelled', delegation);
+                }
+              }
+              host.notifyWorkspaceChange();
+              return delegation;
+            },
+          );
 
-        api.post<{
-          Params: { delegationId: string };
-          Body: {
-            reason: string;
-            options?: string[];
-            raisedBy?: string;
-            toHuman?: boolean;
-          };
-        }>(
-          '/matters/delegations/:delegationId/escalate',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['delegationId'],
-                properties: { delegationId: uuidParam },
-              },
-              body: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['reason'],
-                properties: {
-                  reason: {
-                    type: 'string',
-                    minLength: 1,
-                    maxLength: matterLimits.escalationReasonChars,
+          api.post<{
+            Params: { delegationId: string };
+            Body: {
+              reason: string;
+              options?: string[];
+              raisedBy?: string;
+              toHuman?: boolean;
+            };
+          }>(
+            '/matters/delegations/:delegationId/escalate',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['delegationId'],
+                  properties: { delegationId: uuidParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['reason'],
+                  properties: {
+                    reason: {
+                      type: 'string',
+                      minLength: 1,
+                      maxLength: matterLimits.escalationReasonChars,
+                    },
+                    options: {
+                      type: 'array',
+                      maxItems: matterLimits.maxEscalationOptions,
+                      items: { type: 'string', maxLength: matterLimits.escalationOptionChars },
+                    },
+                    raisedBy: { type: 'string', maxLength: 200 },
+                    toHuman: { type: 'boolean' },
                   },
-                  options: {
-                    type: 'array',
-                    maxItems: matterLimits.maxEscalationOptions,
-                    items: { type: 'string', maxLength: matterLimits.escalationOptionChars },
-                  },
-                  raisedBy: { type: 'string', maxLength: 200 },
-                  toHuman: { type: 'boolean' },
                 },
               },
             },
-          },
-          async (req) => engine.escalate(req.params.delegationId, req.body),
-        );
+            async (req) => {
+              const existing = store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', store.requireMatter(existing.matterId));
+              return engine.escalate(req.params.delegationId, req.body);
+            },
+          );
 
-        api.delete<{ Params: { delegationId: string } }>(
-          '/matters/delegations/:delegationId',
-          {
-            schema: {
-              params: {
-                type: 'object',
-                required: ['delegationId'],
-                properties: { delegationId: uuidParam },
+          api.delete<{ Params: { delegationId: string } }>(
+            '/matters/delegations/:delegationId',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['delegationId'],
+                  properties: { delegationId: uuidParam },
+                },
               },
             },
+            async (req) => {
+              assertNoMatterGrant(req);
+              const existing = store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', store.requireMatter(existing.matterId));
+              const deleted = store.deleteDelegation(req.params.delegationId);
+              if (!deleted)
+                throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+              host.notifyWorkspaceChange();
+              return { deleted: true, delegationId: req.params.delegationId };
+            },
+          );
+        },
+        {
+          allowUserPrincipals: true,
+          authenticateRequest(rawReq) {
+            if (!rawReq || typeof rawReq !== 'object') return false;
+            const headers = (rawReq as { headers?: Record<string, unknown> }).headers;
+            const auth = typeof headers?.authorization === 'string' ? headers.authorization : '';
+            if (!auth.startsWith('Bearer ')) return false;
+            const token = auth.slice(7).trim();
+            const grant = store.resolveMatterGrant(token);
+            if (!grant) return false;
+            matterGrants.set(rawReq, grant);
+            return true;
           },
-          async (req) => {
-            const deleted = store.deleteDelegation(req.params.delegationId);
-            if (!deleted)
-              throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
-            host.notifyWorkspaceChange();
-            return { deleted: true, delegationId: req.params.delegationId };
-          },
-        );
-      });
+        },
+      );
       return {
         close() {
           for (const stop of unsubscribes.splice(0)) stop();

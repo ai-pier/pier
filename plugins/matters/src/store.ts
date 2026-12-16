@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +7,7 @@ import {
   delegationStatuses,
   matterContextModes,
   matterDefaultPermissionModes,
+  matterGrantModes,
   matterLimits,
   matterMemoryKeyPattern,
   defaultMatterContextMode,
@@ -20,11 +21,15 @@ import {
   type DelegationStatus,
   type EffectiveMatterMemory,
   type InheritedMemoryGroup,
+  type IssueMatterGrantInput,
+  type IssuedMatterGrant,
   type Matter,
   type MatterContextMode,
   type MatterDefaultPermissionMode,
   type MatterDelegation,
   type MatterEscalation,
+  type MatterGrantMode,
+  type MatterGrantSummary,
   type MatterMemoryEntry,
   type MatterPolicy,
   type MatterSessionBinding,
@@ -61,11 +66,23 @@ interface MatterRow {
   title: string;
   summary: string;
   status: string;
+  owner_id: string | null;
+  scope_key: string | null;
   default_max_auto_rounds: number;
   auto_wake_supervisors: number;
   default_permission_mode: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface MatterGrantRow {
+  id: string;
+  matter_id: string;
+  mode: string;
+  subject: string | null;
+  issued_by: string | null;
+  expires: number;
+  created_at: string;
 }
 
 interface BindingRow {
@@ -156,6 +173,37 @@ function cleanDefaultPermissionMode(
   return value;
 }
 
+function cleanOptionalId(
+  value: string | null | undefined,
+  label: string,
+  maxChars = 128,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > maxChars) {
+    throw new PierError('invalid_request', `${label}长度不能超过 ${maxChars} 字符。`, 400);
+  }
+  return trimmed;
+}
+
+const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+
+function mapMatterGrant(row: MatterGrantRow): MatterGrantSummary {
+  return {
+    grantId: row.id,
+    matterId: row.matter_id,
+    mode: (matterGrantModes.includes(row.mode as MatterGrantMode)
+      ? row.mode
+      : 'read-only') as MatterGrantMode,
+    ...(row.subject && { subject: row.subject }),
+    ...(row.issued_by && { issuedBy: row.issued_by }),
+    expiresAt: new Date(row.expires).toISOString(),
+    createdAt: row.created_at,
+  };
+}
+
 function mapMatter(row: MatterRow): Matter {
   const defaultPermissionMode =
     row.default_permission_mode &&
@@ -172,6 +220,8 @@ function mapMatter(row: MatterRow): Matter {
     status: (matterStatuses.includes(row.status as MatterStatus)
       ? row.status
       : 'active') as MatterStatus,
+    ...(row.owner_id && { ownerId: row.owner_id }),
+    ...(row.scope_key && { scopeKey: row.scope_key }),
     policy: {
       defaultMaxAutoRounds: row.default_max_auto_rounds,
       autoWakeSupervisors: row.auto_wake_supervisors === 1,
@@ -319,6 +369,7 @@ export class SqliteMatterMemoryStore implements MatterMemoryStore {
 
 export class MattersStore {
   private readonly db: DatabaseSync;
+  private readonly grantSigningKey: string;
   readonly memory: MatterMemoryStore;
   private rev = 1;
 
@@ -329,12 +380,18 @@ export class MattersStore {
     this.db.exec(`PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS matter_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS matters (
         id TEXT PRIMARY KEY,
         parent_id TEXT REFERENCES matters(id) ON DELETE SET NULL,
         title TEXT NOT NULL,
         summary TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+        owner_id TEXT,
+        scope_key TEXT,
         default_max_auto_rounds INTEGER NOT NULL DEFAULT 3,
         auto_wake_supervisors INTEGER NOT NULL DEFAULT 1,
         default_permission_mode TEXT,
@@ -342,6 +399,17 @@ export class MattersStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS matters_parent ON matters(parent_id);
+      CREATE TABLE IF NOT EXISTS matter_grants (
+        id TEXT PRIMARY KEY,
+        digest TEXT UNIQUE NOT NULL,
+        matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK(mode IN ('read-only','collaborate')),
+        subject TEXT,
+        issued_by TEXT,
+        expires INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS matter_grants_matter ON matter_grants(matter_id);
       CREATE TABLE IF NOT EXISTS matter_sessions (
         session_id TEXT PRIMARY KEY,
         matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
@@ -385,7 +453,7 @@ export class MattersStore {
       CREATE INDEX IF NOT EXISTS matter_delegations_matter ON matter_delegations(matter_id);
       CREATE INDEX IF NOT EXISTS matter_delegations_supervisor ON matter_delegations(supervisor_session_id);
       CREATE INDEX IF NOT EXISTS matter_delegations_child ON matter_delegations(child_session_id);`);
-    // Safe migration for pre-existing matters.sqlite databases.
+    // Safe idempotent migration for pre-existing matters.sqlite databases.
     const matterCols = new Set(
       (this.db.prepare("PRAGMA table_info('matters')").all() as Array<{ name: string }>).map(
         (c) => c.name,
@@ -394,6 +462,20 @@ export class MattersStore {
     if (!matterCols.has('default_permission_mode')) {
       this.db.exec('ALTER TABLE matters ADD COLUMN default_permission_mode TEXT');
     }
+    if (!matterCols.has('owner_id')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN owner_id TEXT');
+    }
+    if (!matterCols.has('scope_key')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN scope_key TEXT');
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS matters_owner ON matters(owner_id)');
+    this.db
+      .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
+      .run('grant_signing_key', randomBytes(32).toString('base64url'));
+    this.grantSigningKey = String(
+      this.db.prepare('SELECT value FROM matter_settings WHERE key = ?').get('grant_signing_key')!
+        .value,
+    );
     const bindingCols = new Set(
       (
         this.db.prepare("PRAGMA table_info('matter_sessions')").all() as Array<{ name: string }>
@@ -523,6 +605,8 @@ export class MattersStore {
     const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
     const parentId = input.parentId ?? null;
     this.assertValidParent(undefined, parentId);
+    const ownerId = cleanOptionalId(input.ownerId, '事项所有者', 256) ?? null;
+    const scopeKey = cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null;
     const defaultMaxAutoRounds = clampRounds(
       input.policy?.defaultMaxAutoRounds,
       matterLimits.defaultMaxAutoRounds,
@@ -536,14 +620,16 @@ export class MattersStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO matters(id, parent_id, title, summary, status, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+        `INSERT INTO matters(id, parent_id, title, summary, status, owner_id, scope_key, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         parentId,
         title,
         summary,
+        ownerId,
+        scopeKey,
         defaultMaxAutoRounds,
         autoWakeSupervisors ? 1 : 0,
         defaultPermissionMode ?? null,
@@ -572,6 +658,10 @@ export class MattersStore {
     if (!matterStatuses.includes(status)) {
       throw new PierError('invalid_request', '事项状态无效。', 400);
     }
+    const scopeKey =
+      input.scopeKey !== undefined
+        ? (cleanOptionalId(input.scopeKey, '作用域标识', 128) ?? null)
+        : (current.scopeKey ?? null);
     const defaultPermissionMode = cleanDefaultPermissionMode(
       input.policy?.defaultPermissionMode,
       current.policy.defaultPermissionMode,
@@ -588,7 +678,7 @@ export class MattersStore {
     this.db
       .prepare(
         `UPDATE matters
-         SET parent_id = ?, title = ?, summary = ?, status = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, updated_at = ?
+         SET parent_id = ?, title = ?, summary = ?, status = ?, scope_key = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -596,6 +686,7 @@ export class MattersStore {
         title,
         summary,
         status,
+        scopeKey,
         policy.defaultMaxAutoRounds,
         policy.autoWakeSupervisors ? 1 : 0,
         policy.defaultPermissionMode ?? null,
@@ -786,13 +877,161 @@ export class MattersStore {
     if (Number(res.changes) > 0) this.touch();
   }
 
-  unassignSession(sessionId: string): boolean {
-    const res = this.db.prepare('DELETE FROM matter_sessions WHERE session_id = ?').run(sessionId);
-    if (Number(res.changes) > 0) {
-      this.touch();
-      return true;
+  private signMatterGrant(matterId: string, mode: MatterGrantMode, payload: string): string {
+    return createHmac('sha256', this.grantSigningKey)
+      .update(`matter-grant:v1:${matterId}:${mode}:${payload}`)
+      .digest('base64url');
+  }
+
+  issueMatterGrant(
+    matterId: string,
+    input: IssueMatterGrantInput & { issuedBy?: string } = {},
+  ): IssuedMatterGrant {
+    this.requireMatter(matterId);
+    const mode: MatterGrantMode = input.mode ?? 'read-only';
+    if (!matterGrantModes.includes(mode)) {
+      throw new PierError('invalid_request', '事项授权模式无效。', 400);
     }
-    return false;
+    const ttlSeconds = input.ttlSeconds ?? 3600;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 30 * 86400) {
+      throw new PierError('invalid_request', '事项授权有效期需在 1 秒至 30 天之间。', 400);
+    }
+    const subject = cleanOptionalId(input.subject, '授权主体标识', 256) ?? null;
+    const issuedBy = cleanOptionalId(input.issuedBy, '签发者标识', 256) ?? null;
+    const grantId = randomUUID();
+    const nonce = randomBytes(24).toString('base64url');
+    const payload = `${grantId}.${nonce}`;
+    const signature = this.signMatterGrant(matterId, mode, payload);
+    const token = `pmg_${payload}.${signature}`;
+    const now = Date.now();
+    const expiresMs = now + Math.trunc(ttlSeconds) * 1000;
+    const createdAt = new Date(now).toISOString();
+    this.db.prepare('DELETE FROM matter_grants WHERE expires <= ?').run(now);
+    this.db
+      .prepare(
+        `INSERT INTO matter_grants(id, digest, matter_id, mode, subject, issued_by, expires, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(grantId, sha256Hex(token), matterId, mode, subject, issuedBy, expiresMs, createdAt);
+    return {
+      grantId,
+      matterId,
+      mode,
+      ...(subject && { subject }),
+      ...(issuedBy && { issuedBy }),
+      expiresAt: new Date(expiresMs).toISOString(),
+      createdAt,
+      token,
+    };
+  }
+
+  resolveMatterGrant(token: string): MatterGrantSummary | undefined {
+    if (!token.startsWith('pmg_')) return undefined;
+    const parts = token.slice(4).split('.');
+    if (parts.length !== 3) return undefined;
+    const [grantId, nonce, providedSig] = parts;
+    if (!grantId || !nonce || !providedSig) return undefined;
+    const now = Date.now();
+    const row = this.db
+      .prepare(
+        `SELECT g.id, g.matter_id, g.mode, g.subject, g.issued_by, g.expires, g.created_at
+         FROM matter_grants g
+         JOIN matters m ON m.id = g.matter_id
+         WHERE g.id = ? AND g.digest = ? AND g.expires > ?`,
+      )
+      .get(grantId, sha256Hex(token), now) as unknown as MatterGrantRow | undefined;
+    if (!row) return undefined;
+    const mode = row.mode as MatterGrantMode;
+    const expectedSig = this.signMatterGrant(row.matter_id, mode, `${grantId}.${nonce}`);
+    const providedBuf = Buffer.from(providedSig);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+      return undefined;
+    }
+    return mapMatterGrant(row);
+  }
+
+  listMatterGrants(matterId: string): MatterGrantSummary[] {
+    this.requireMatter(matterId);
+    const now = Date.now();
+    this.db.prepare('DELETE FROM matter_grants WHERE expires <= ?').run(now);
+    const rows = this.db
+      .prepare(
+        `SELECT id, matter_id, mode, subject, issued_by, expires, created_at
+         FROM matter_grants
+         WHERE matter_id = ?
+         ORDER BY created_at DESC`,
+      )
+      .all(matterId) as unknown as MatterGrantRow[];
+    return rows.map(mapMatterGrant);
+  }
+
+  revokeMatterGrant(matterId: string, grantId: string): boolean {
+    const removed = this.db
+      .prepare('DELETE FROM matter_grants WHERE id = ? AND matter_id = ?')
+      .run(grantId, matterId);
+    return Number(removed.changes) > 0;
+  }
+
+  unassignSessionWithDetails(
+    sessionId: string,
+    options: { cancelDelegations?: boolean } = {},
+  ): { unbound: boolean; matterId?: string; cancelledDelegations: MatterDelegation[] } {
+    const cancelDelegations = options.cancelDelegations !== false;
+    const binding = this.getBinding(sessionId);
+    if (!binding) return { unbound: false, cancelledDelegations: [] };
+    const now = new Date().toISOString();
+    let cancelledIds: string[] = [];
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db
+        .prepare('DELETE FROM matter_sessions WHERE session_id = ?')
+        .run(sessionId);
+      if (Number(res.changes) === 0) {
+        this.db.exec('COMMIT');
+        return { unbound: false, cancelledDelegations: [] };
+      }
+      if (cancelDelegations) {
+        const openRows = this.db
+          .prepare(
+            `SELECT id FROM matter_delegations
+             WHERE matter_id = ?
+               AND (child_session_id = ? OR supervisor_session_id = ?)
+               AND status NOT IN ('completed', 'cancelled')`,
+          )
+          .all(binding.matterId, sessionId, sessionId) as Array<{ id: string }>;
+        cancelledIds = openRows.map((row) => row.id);
+        if (cancelledIds.length) {
+          this.db
+            .prepare(
+              `UPDATE matter_delegations
+               SET status = 'cancelled',
+                   pending_callback = 0,
+                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
+                   updated_at = ?,
+                   completed_at = COALESCE(completed_at, ?)
+               WHERE matter_id = ?
+                 AND (child_session_id = ? OR supervisor_session_id = ?)
+                 AND status NOT IN ('completed', 'cancelled')`,
+            )
+            .run(now, now, binding.matterId, sessionId, sessionId);
+        }
+      }
+      this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, binding.matterId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.touch();
+    const cancelledDelegations = cancelledIds
+      .map((id) => this.getDelegation(id))
+      .filter((d): d is MatterDelegation => Boolean(d));
+    return { unbound: true, matterId: binding.matterId, cancelledDelegations };
+  }
+
+  unassignSession(sessionId: string, options?: { cancelDelegations?: boolean }): boolean {
+    return this.unassignSessionWithDetails(sessionId, options).unbound;
   }
 
   effectiveMemory(matterId: string): EffectiveMatterMemory {
@@ -839,6 +1078,7 @@ export class MattersStore {
     matterId?: string;
     supervisorSessionId?: string;
     childSessionId?: string;
+    statuses?: readonly DelegationStatus[];
     onlyOpen?: boolean;
     onlyPendingCallbacks?: boolean;
   }): MatterDelegation[] {
@@ -855,6 +1095,12 @@ export class MattersStore {
     if (filter?.childSessionId) {
       clauses.push('child_session_id = ?');
       params.push(filter.childSessionId);
+    }
+    if (filter?.statuses?.length) {
+      const valid = filter.statuses.filter((status) => delegationStatuses.includes(status));
+      if (!valid.length) return [];
+      clauses.push(`status IN (${valid.map(() => '?').join(', ')})`);
+      params.push(...valid);
     }
     if (filter?.onlyOpen) {
       clauses.push("status NOT IN ('completed','cancelled')");

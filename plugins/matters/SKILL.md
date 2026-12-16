@@ -27,15 +27,18 @@ pier send "$CHILD_ID" --as-agent --text "Include the compact view"
 # 4. Assign or unassign sessions
 pier matter assign "$MATTER_ID" "$SESSION_ID" --role member --mode organize
 pier matter assign "$MATTER_ID" "$LEAD_ID" --role coordinator --mode collaborate
-pier matter unassign "$SESSION_ID"                    # Returns session to standalone
+pier matter unassign "$SESSION_ID"                    # Returns session to standalone & cancels its open delegations in that matter (pass --keep-delegations to preserve)
 
 # 5. Read / upsert / delete shared memory (lowercase slug keys: ^[a-z0-9][a-z0-9._-]{0,63}$)
 pier matter memory "$MATTER_ID"
 pier matter memory "$MATTER_ID" --set architecture --title "Architecture" --content "Key invariants..."
 pier matter memory "$MATTER_ID" --delete architecture
 
-# 6. Recursive delegation & human escalation
+# 6. Recursive delegation, inspection, lifecycle closure & human escalation
 pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "Ship feature" --acceptance "Tests green"
+pier matter delegations "$MATTER_ID" --status active,needs-human    # Inspect delegations (omit matterId for all, or add --open)
+pier matter delegation "$DELEGATION_ID" --status completed --summary "Verified and accepted"
+pier matter delegation "$DELEGATION_ID" --status cancelled
 pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
 ```
 
@@ -60,6 +63,6 @@ When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI
 4. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
 5. If work already exists, report progress and notify affected peers before dispatching. For recursive coordination use `childRole: "coordinator"` or `--role coordinator`.
 6. **Steward shared memory**: Record settled constraints, architecture choices, and milestones with `matter_memory_upsert` (`pier matter memory --set`).
-7. **Review & escalate**: Review completed child sessions via `session_read`, send focused fixes with `session_send`, close accepted delegations via `matter_delegate(status="completed")`, and call `matter_escalate` when human sign-off is required.
+7. **Review & escalate**: Review completed child sessions via `session_read` (`pier read`), send focused fixes with `session_send` (`pier send --as-agent`), inspect open delegations via `pier matter delegations`, close accepted delegations via `matter_delegate(status="completed")` (`pier matter delegation "$DELEGATION_ID" --status completed`), and call `matter_escalate` (`pier matter escalate`) when human sign-off is required.
 
 - If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_context`, `matter_session_note`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_dispatch` and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).

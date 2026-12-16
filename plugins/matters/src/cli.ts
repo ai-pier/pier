@@ -11,9 +11,11 @@ import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { MattersClient } from './client.ts';
 import {
+  delegationStatuses,
   matterDefaultPermissionModes,
   matterSessionRoles,
   matterSessionWorkStates,
+  type DelegationStatus,
   type MatterDefaultPermissionMode,
   type MatterSessionRole,
   type MatterSessionWorkState,
@@ -220,8 +222,15 @@ export function registerCli(ctx: PierPluginCliContext) {
     );
   matterCommand
     .command('unassign <sessionId>')
-    .description('将会话移出事项，恢复为独立会话')
-    .action(async (sessionId: string) => output(await client().unassignSessionMatter(sessionId)));
+    .description('将会话移出事项，恢复为独立会话（默认级联取消原事项下该会话未完结的托管单）')
+    .option('--keep-delegations', '保留原事项下未完结的托管单，不自动取消', false)
+    .action(async (sessionId: string, opts: { keepDelegations?: boolean }) =>
+      output(
+        await client().unassignSessionMatter(sessionId, {
+          ...(opts.keepDelegations && { cancelDelegations: false }),
+        }),
+      ),
+    );
   matterCommand
     .command('memory <matterId>')
     .description('查看或写入事项共享记忆（自动展示父级继承记忆）')
@@ -274,6 +283,105 @@ export function registerCli(ctx: PierPluginCliContext) {
             ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: Number(opts.maxAutoRounds) }),
           }),
         ),
+    );
+  matterCommand
+    .command('delegations [matterId]')
+    .description('列出事项托管单详情（可按事项 ID、状态、主控/子会话或仅未完结筛选）')
+    .option(
+      '--status <statuses>',
+      `按状态筛选（逗号分隔，可选值：${delegationStatuses.join(', ')}）`,
+    )
+    .option('--supervisor <sessionId>', '按主控会话 ID 筛选')
+    .option('--child <sessionId>', '按子会话 ID 筛选')
+    .option('--open', '仅列出未完结（非 completed / cancelled）的托管单')
+    .action(
+      async (
+        matterId: string | undefined,
+        opts: { status?: string; supervisor?: string; child?: string; open?: boolean },
+      ) => {
+        const statuses = opts.status
+          ? opts.status
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        if (statuses?.some((s) => !delegationStatuses.includes(s as DelegationStatus))) {
+          throw new InvalidArgumentError(
+            `无效的托管状态，可选值：${delegationStatuses.join(', ')}`,
+          );
+        }
+        output(
+          await client().listDelegations({
+            ...(matterId && { matterId }),
+            ...(statuses?.length && { status: statuses as DelegationStatus[] }),
+            ...(opts.supervisor && { supervisorSessionId: opts.supervisor }),
+            ...(opts.child && { childSessionId: opts.child }),
+            ...(opts.open && { onlyOpen: true }),
+          }),
+        );
+      },
+    );
+  matterCommand
+    .command('delegation <delegationId> [nestedId]')
+    .description(
+      '查询/更新/收口指定托管单（支持 `pier matter delegation <id> --status completed|cancelled|active` 或 `delegation update <id> ...`）',
+    )
+    .addOption(
+      new Option(
+        '--status <status>',
+        '目标托管状态（验收通过用 completed，取消用 cancelled，恢复用 active）',
+      ).choices([...delegationStatuses]),
+    )
+    .option('--summary <text>', '更新结论或进展摘要')
+    .option('--supervisor <sessionId>', '转交主控会话 ID')
+    .option('--goal <text>', '更新任务目标')
+    .option('--acceptance <text>', '更新验收标准')
+    .option('--max-auto-rounds <n>', '更新自动推进轮次上限', (value) => {
+      const rounds = Number(value);
+      if (!Number.isInteger(rounds)) throw new InvalidArgumentError('自动推进轮次必须为整数');
+      return rounds;
+    })
+    .option('--reset-auto-rounds', '重置自动推进计数')
+    .option('--clear-escalation', '清除当前人工升级记录')
+    .action(
+      async (
+        first: string,
+        second: string | undefined,
+        opts: {
+          status?: DelegationStatus;
+          summary?: string;
+          supervisor?: string;
+          goal?: string;
+          acceptance?: string;
+          maxAutoRounds?: number;
+          resetAutoRounds?: boolean;
+          clearEscalation?: boolean;
+        },
+      ) => {
+        const isUpdateAlias = first === 'update' && Boolean(second);
+        const isDeleteAlias = first === 'delete' && Boolean(second);
+        const delegationId = isUpdateAlias || isDeleteAlias ? second! : first;
+        if (isDeleteAlias) {
+          output(await client().deleteDelegation(delegationId));
+          return;
+        }
+        const patch = {
+          ...(opts.status !== undefined && { status: opts.status }),
+          ...(opts.summary !== undefined && { lastSummary: opts.summary }),
+          ...(opts.supervisor !== undefined && { supervisorSessionId: opts.supervisor }),
+          ...(opts.goal !== undefined && { goal: opts.goal }),
+          ...(opts.acceptance !== undefined && { acceptanceCriteria: opts.acceptance }),
+          ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: opts.maxAutoRounds }),
+          ...(opts.resetAutoRounds && { resetAutoRounds: true }),
+          ...(opts.clearEscalation && { escalation: null }),
+        };
+        if (Object.keys(patch).length === 0) {
+          throw new InvalidArgumentError(
+            '请至少指定一个更新项，例如 `--status completed`、`--status cancelled`、`--status active` 或 `--summary "..."`。',
+          );
+        }
+        output(await client().updateDelegation(delegationId, patch));
+      },
     );
   matterCommand
     .command('escalate <delegationId>')

@@ -151,7 +151,8 @@ program
       config.serviceTokens.length ||
       config.webhooks.authResolveUrl ||
       config.webhooks.enrollAuthUrl ||
-      config.webhooks.sessionAclUrl,
+      config.webhooks.sessionAclUrl ||
+      config.webhooks.resourceAclUrl,
     );
     const policy = hasPolicyConfig
       ? createWebhookHubPolicy({
@@ -160,6 +161,7 @@ program
           authResolveUrl: config.webhooks.authResolveUrl,
           enrollAuthUrl: config.webhooks.enrollAuthUrl,
           sessionAclUrl: config.webhooks.sessionAclUrl,
+          resourceAclUrl: config.webhooks.resourceAclUrl,
           webhookSecret: config.webhooks.webhookSecret,
           webhookForwardHeaders: config.webhooks.webhookForwardHeaders,
         })

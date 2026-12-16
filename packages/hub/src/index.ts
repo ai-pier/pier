@@ -40,6 +40,8 @@ import {
   type HubEventListener,
   type HubEventMetadata,
   type HubPrincipal,
+  type HubResourceAction,
+  type HubResourceAuthContext,
   type HubSessionAction,
   type HubSessionAuthContext,
 } from '../../../apps/daemon/src/hub-policy.ts';
@@ -92,6 +94,8 @@ export type {
   HubEventListener,
   HubEventMetadata,
   HubPrincipal,
+  HubResourceAction,
+  HubResourceAuthContext,
   HubSessionAction,
   HubSessionAuthContext,
   IssuedSessionGrant,

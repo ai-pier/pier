@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AttentionItem,
   Detail,
   PermissionMode,
   Session,
@@ -64,12 +65,69 @@ export interface PierPluginSummary extends Pick<
   capabilities: { routes: boolean; mcpTools: number; cli: boolean; web: boolean; skill: boolean };
   web?: { entryUrl: string; cssUrl?: string };
 }
+export interface PluginPrincipal {
+  id: string;
+  role: 'admin' | 'user';
+  metadata?: Record<string, unknown>;
+}
+export type PluginResourceAction = 'read' | 'write' | 'manage';
+export interface PluginResourceDescriptor {
+  type: string;
+  id: string;
+  ownerId?: string;
+  scopeKey?: string;
+}
+export interface PluginRouteOptions {
+  /**
+   * Allow authenticated `role: 'user'` principals to reach this plugin's routes.
+   * Plugins enabling this MUST enforce `host.authorizeResource(...)` on every resource operation.
+   * Defaults to `false` (admin-only, fail-closed).
+   */
+  allowUserPrincipals?: boolean;
+  /**
+   * Optional plugin-scoped request authenticator (e.g. short-lived capability tokens).
+   * Only consulted on routes registered by this plugin when standard Pier auth did not identify a caller.
+   * Never grants access to Core routes or other plugins.
+   */
+  authenticateRequest?: (request: unknown) => boolean | Promise<boolean>;
+}
+export interface PluginAttentionContext {
+  principal?: PluginPrincipal;
+  sessionIds?: readonly string[];
+  request?: unknown;
+}
+export type PluginAttentionProvider = (
+  ctx: PluginAttentionContext,
+) => Promise<AttentionItem[]> | AttentionItem[];
+export interface PluginEventInput {
+  type: string;
+  resourceId?: string;
+  sessionId?: string;
+  ownerId?: string;
+  payload?: Record<string, unknown>;
+}
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
   registerAgentTool(tool: PluginAgentToolDefinition): void;
   /** Mount extension HTTP routes inside the authenticated Pier /api scope. */
-  registerRoutes(register: (api: unknown) => void): void;
+  registerRoutes(register: (api: unknown) => void, options?: PluginRouteOptions): void;
+  /** Read the authenticated caller principal for a route request, if present. */
+  getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
+  /**
+   * Authorize a route request against a plugin-owned resource. The host automatically attaches `pluginId`.
+   * Standalone/admin callers return `true`; `role: 'user'` callers pass when `resource.ownerId === principal.id`,
+   * otherwise deferring to the Hub's `authorizeResource` policy (fail-closed when absent or false).
+   */
+  authorizeResource(
+    request: unknown,
+    action: PluginResourceAction,
+    resource: PluginResourceDescriptor,
+  ): Promise<boolean>;
+  /** Register an attention provider merged into the unified `GET /api/attention` feed. */
+  registerAttentionProvider(provider: PluginAttentionProvider): void;
+  /** Emit a plugin-scoped event (`plugin.<pluginId>.<type>`) to Hub webhooks and SSE listeners. */
+  emitPluginEvent(event: PluginEventInput): void;
   /** Subscribe to Pier's durable native event stream (running/idle/approval/failed transitions). */
   onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
   /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
@@ -92,6 +150,7 @@ export interface PierPluginServerHost {
       text: string;
       pierMcp?: PierMcpAccess;
       pluginData?: Record<string, unknown>;
+      request?: unknown;
     }) => Promise<string> | string,
   ): void;
   /**
@@ -139,6 +198,7 @@ export interface PierPluginServerHost {
     pierMcp?: PierMcpAccess;
     settings?: ReplySettings;
     pluginData?: Record<string, unknown>;
+    request?: unknown;
   }): Promise<Receipt>;
   log(
     level: 'debug' | 'info' | 'warn' | 'error',

@@ -21,6 +21,7 @@ import {
   type ReplySettings,
   type RuntimeSource,
   type Session,
+  type SessionArtifact,
   type SessionList,
   type ToolBodyRef,
 } from '@ai-pier/core';
@@ -37,6 +38,30 @@ import {
 } from './device-wire.ts';
 import type { SendJournal } from './journal.ts';
 import type { CollaborativeCreation } from './create-session.ts';
+
+const sessionArtifactSchema = z
+  .object({
+    path: z.string().min(1).max(4096),
+    name: z.string().min(1).max(512),
+    kind: z.enum(['html', 'markdown', 'code', 'image', 'text']),
+    mimeType: z.string().min(1).max(128),
+    language: z.string().min(1).max(64).optional(),
+    size: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(5 * 1024 * 1024),
+    truncated: z.boolean().optional(),
+    content: z
+      .string()
+      .max(4 * 1024 * 1024)
+      .optional(),
+    dataBase64: z
+      .string()
+      .max(8 * 1024 * 1024)
+      .optional(),
+  })
+  .strict();
 
 const detailSchema = z
   .object({
@@ -345,6 +370,25 @@ export class FederatedService extends PierService {
     if (typeof result.data !== 'string' || result.data.length > 34_000_000)
       throw new PierError('image_too_large', '远程图片超过大小限制。', 413);
     return new Uint8Array(Buffer.from(result.data, 'base64'));
+  }
+  override async readArtifact(id: string, filePath: string): Promise<SessionArtifact> {
+    if (!parseRemote(id)) return super.readArtifact(id, filePath);
+    const ref = this.device(id);
+    if (!this.hub.online(ref.device))
+      throw new PierError('device_offline', '设备未连接，无法预览远程产物。', 503);
+    if (!this.hub.supportsArtifacts(ref.device)) {
+      throw new PierError(
+        'artifact_unsupported',
+        '目标远程节点版本较低，暂不支持 file:// 产物安全预览，请升级该设备上的 Pier。',
+        501,
+      );
+    }
+    return sessionArtifactSchema.parse(
+      await this.hub.call<SessionArtifact>(ref.device, 'readArtifact', {
+        id: ref.session,
+        path: filePath,
+      }),
+    );
   }
   override async inspectApprovals(id: string) {
     if (!parseRemote(id)) return super.inspectApprovals(id);

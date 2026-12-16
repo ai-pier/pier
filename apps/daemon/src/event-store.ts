@@ -491,6 +491,47 @@ export class EventStore {
       return changed;
     });
   }
+  publishPluginEvent(
+    pluginId: string,
+    input: {
+      type: string;
+      resourceId?: string;
+      sessionId?: string;
+      ownerId?: string;
+      payload?: Record<string, unknown>;
+    },
+  ): PierEvent {
+    if (!/^[a-z][a-z0-9._-]{0,127}$/.test(input.type)) {
+      throw new Error('Invalid plugin event type: ' + input.type);
+    }
+    return this.transaction(() => {
+      const at = new Date().toISOString();
+      const eventId = randomUUID();
+      const sessionId = input.sessionId?.trim() ?? '';
+      const fullType = `plugin.${pluginId}.${input.type}` as EventKind;
+      const body = {
+        eventId,
+        type: fullType,
+        source: 'plugin' as const,
+        pluginId,
+        ...(input.resourceId && { resourceId: input.resourceId }),
+        ...(input.ownerId && { ownerId: input.ownerId }),
+        ...(input.payload && { payload: input.payload }),
+      };
+      const result = this.db
+        .prepare('INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)')
+        .run(sessionId, pluginId, '', at, JSON.stringify(body));
+      const event: PierEvent = {
+        ...body,
+        cursor: Number(result.lastInsertRowid),
+        sessionId,
+        agent: pluginId,
+        observedAt: at,
+      };
+      this.enqueueNotification({ cwd: '', event });
+      return event;
+    });
+  }
   private emit(
     session: Pick<Session, 'id' | 'agent' | 'cwd'>,
     event: Emission,

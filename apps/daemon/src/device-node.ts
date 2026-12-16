@@ -274,7 +274,10 @@ export class DeviceNode {
         this.cursor = reset;
         this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
       } else {
-        const rows = page.filter((row) => localSessionId.safeParse(row.event.sessionId).success);
+        const rows = page.filter(
+          (row) =>
+            row.event.source !== 'plugin' && localSessionId.safeParse(row.event.sessionId).success,
+        );
         const catalog = events.catalogAfter(this.catalogRevision);
         if (catalog) {
           const latest = directory.scoped(catalog);
@@ -342,6 +345,7 @@ export class DeviceNode {
       historyWindows: true,
       lazyToolBodies: true,
       creationControls: true,
+      artifacts: true,
       creationSources: this.service
         .pierCreationSources()
         .map(({ agent, source }) => ({ agent, source })),
@@ -521,6 +525,9 @@ export class DeviceNode {
     serve('image', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({
       data: Buffer.from(await this.service.readImage(p.id, p.key)).toString('base64'),
     }));
+    serve('readArtifact', session.extend({ path: z.string().min(1).max(4096) }), async (p) =>
+      this.service.readArtifact(p.id, p.path),
+    );
     serve(
       'send',
       session.extend({

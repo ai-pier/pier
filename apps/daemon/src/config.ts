@@ -36,6 +36,7 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
       authResolveUrl: env.PIER_AUTH_RESOLVE_URL?.trim() || undefined,
       enrollAuthUrl: env.PIER_ENROLL_AUTH_URL?.trim() || undefined,
       sessionAclUrl: env.PIER_SESSION_ACL_URL?.trim() || undefined,
+      resourceAclUrl: env.PIER_RESOURCE_ACL_URL?.trim() || undefined,
       eventWebhookUrl: env.PIER_EVENT_WEBHOOK_URL?.trim() || undefined,
       webhookSecret: env.PIER_WEBHOOK_SECRET?.trim() || undefined,
       webhookForwardHeaders,

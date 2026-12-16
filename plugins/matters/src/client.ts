@@ -3,11 +3,15 @@ import type {
   AssignMatterSessionInput,
   CreateDelegationInput,
   CreateMatterInput,
+  DelegationStatus,
   EffectiveMatterMemory,
+  IssueMatterGrantInput,
+  IssuedMatterGrant,
   Matter,
   MatterContextFilter,
   MatterContextSnapshot,
   MatterDelegation,
+  MatterGrantSummary,
   MatterMemoryEntry,
   MatterSessionBinding,
   MatterSessionIndexStatus,
@@ -114,11 +118,50 @@ export class MattersClient {
       },
     );
   }
-  unassignSessionMatter(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.api.requestJson<{ unbound: boolean; sessionId: string }>(
-      '/api/matters/sessions/' + encodeURIComponent(sessionId),
+  issueMatterGrant(
+    matterId: string,
+    input: IssueMatterGrantInput = {},
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<IssuedMatterGrant>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/grants',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(input.mode !== undefined && { mode: input.mode }),
+          ...(input.ttlSeconds !== undefined && { ttlSeconds: input.ttlSeconds }),
+          ...(input.subject !== undefined && { subject: input.subject }),
+        }),
+      },
+    );
+  }
+  listMatterGrants(matterId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<MatterGrantSummary[]>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/grants',
+      options,
+    );
+  }
+  revokeMatterGrant(matterId: string, grantId: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<{ ok: true }>(
+      '/api/matters/' + encodeURIComponent(matterId) + '/grants/' + encodeURIComponent(grantId),
       { signal: options.signal, method: 'DELETE' },
     );
+  }
+  unassignSessionMatter(
+    sessionId: string,
+    options: { cancelDelegations?: boolean; signal?: AbortSignal } = {},
+  ) {
+    const query = options.cancelDelegations === false ? '?cancelDelegations=0' : '';
+    return this.api.requestJson<{
+      unbound: boolean;
+      sessionId: string;
+      cancelledDelegationIds: string[];
+    }>('/api/matters/sessions/' + encodeURIComponent(sessionId) + query, {
+      signal: options.signal,
+      method: 'DELETE',
+    });
   }
   getMatterMemory(matterId: string, options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<EffectiveMatterMemory>(
@@ -147,6 +190,31 @@ export class MattersClient {
       '/api/matters/' + encodeURIComponent(matterId) + '/memory/' + encodeURIComponent(key),
       { signal: options.signal, method: 'DELETE' },
     );
+  }
+  async listDelegations(
+    options: {
+      matterId?: string;
+      status?: DelegationStatus | readonly DelegationStatus[];
+      supervisorSessionId?: string;
+      childSessionId?: string;
+      onlyOpen?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ) {
+    const params = new URLSearchParams();
+    if (options.matterId) params.set('matterId', options.matterId);
+    if (options.status) {
+      const list = Array.isArray(options.status) ? options.status : [options.status];
+      if (list.length) params.set('status', list.join(','));
+    }
+    if (options.supervisorSessionId) params.set('supervisorSessionId', options.supervisorSessionId);
+    if (options.childSessionId) params.set('childSessionId', options.childSessionId);
+    if (options.onlyOpen) params.set('onlyOpen', '1');
+    const res = await this.api.requestJson<{ delegations: MatterDelegation[] }>(
+      '/api/matters/delegations' + (params.size ? '?' + params : ''),
+      { signal: options.signal },
+    );
+    return res.delegations;
   }
   createDelegation(input: CreateDelegationInput, options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<MatterDelegation>('/api/matters/delegations', {

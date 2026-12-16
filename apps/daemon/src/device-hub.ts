@@ -42,6 +42,7 @@ interface Link {
   historyWindows?: boolean;
   lazyToolBodies?: boolean;
   creationControls?: boolean;
+  artifacts?: boolean;
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
 }
@@ -68,6 +69,9 @@ export class DeviceHub {
   }
   supportsCreationControls(id: string) {
     return this.links.get(id)?.creationControls === true;
+  }
+  supportsArtifacts(id: string) {
+    return this.links.get(id)?.artifacts === true;
   }
   runtimeWireApis(id: string) {
     return this.links.get(id)?.runtimeWireApis;
@@ -182,6 +186,7 @@ export class DeviceHub {
           historyWindows: z.boolean().optional(),
           lazyToolBodies: z.boolean().optional(),
           creationControls: z.boolean().optional(),
+          artifacts: z.boolean().optional(),
           creationSources: z.array(pierCreationSource).max(64).optional(),
           runtimeLabels: z
             .record(z.string().regex(agentIdPattern), z.string().min(1).max(80))
@@ -206,6 +211,7 @@ export class DeviceHub {
       link.historyWindows = hello.historyWindows;
       link.lazyToolBodies = hello.lazyToolBodies;
       link.creationControls = hello.creationControls;
+      link.artifacts = hello.artifacts;
       link.runtimeWireApis = hello.runtimeWireApis;
       link.creationSources = hello.creationSources?.map((source) => {
         const label = hello.runtimeLabels?.[source.agent];

@@ -542,7 +542,8 @@ export type EventKind =
   | 'tool.completed'
   | 'tool.failed'
   | 'tool.interrupted'
-  | 'tool.updated';
+  | 'tool.updated'
+  | `plugin.${string}`;
 
 /** A source observation. Only durable observations have a replay cursor. */
 export interface PierObservation {
@@ -551,7 +552,11 @@ export interface PierObservation {
   type: EventKind;
   sessionId: string;
   observedAt?: string;
-  source: 'snapshot' | 'native';
+  source: 'snapshot' | 'native' | 'plugin';
+  pluginId?: string;
+  resourceId?: string;
+  ownerId?: string;
+  payload?: Record<string, unknown>;
   turnId?: string;
   itemId?: string;
   activity?: Activity;
@@ -651,6 +656,36 @@ export {
   type SessionMention,
   type SessionMentionMode,
 } from './mentions.ts';
+
+export {
+  FAILED_ATTENTION_WINDOW_MS,
+  attentionEventStamp,
+  computeSessionAttention,
+  isAttentionSession,
+  isDismissibleAttention,
+  isRecentFailedSession,
+  isSessionAttentionDismissed,
+  sortAttentionItems,
+  type AttentionItem,
+  type AttentionReason,
+  type AttentionSeverity,
+  type AttentionSnapshot,
+  type ComputeSessionAttentionOptions,
+} from './attention.ts';
+
+export type SessionArtifactKind = 'html' | 'markdown' | 'code' | 'image' | 'text';
+
+export interface SessionArtifact {
+  path: string;
+  name: string;
+  kind: SessionArtifactKind;
+  mimeType: string;
+  language?: string;
+  size: number;
+  truncated?: boolean;
+  content?: string;
+  dataBase64?: string;
+}
 
 export class PierError extends Error {
   readonly [pierError] = true;

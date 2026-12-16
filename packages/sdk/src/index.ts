@@ -2,9 +2,16 @@ import type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core
 export type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
 import { EventSource } from 'eventsource';
 export {
+  FAILED_ATTENTION_WINDOW_MS,
+  attentionEventStamp,
+  computeSessionAttention,
   extractMentionDigest,
   formatMentionEnvelope,
+  isAttentionSession,
+  isDismissibleAttention,
   isPierTurnTerminal,
+  isRecentFailedSession,
+  isSessionAttentionDismissed,
   nativeProviderId,
   parseMentionEnvelope,
   providerIdPattern,
@@ -17,11 +24,19 @@ export {
   shareIdPattern,
   shareModes,
   shouldAutoSummarizeMention,
+  sortAttentionItems,
 } from '@ai-pier/core';
 export type {
+  AttentionItem,
+  AttentionReason,
+  AttentionSeverity,
+  AttentionSnapshot,
+  ComputeSessionAttentionOptions,
   ParsedSessionMention,
   ReplyImage,
   ResolvedSessionMention,
+  SessionArtifact,
+  SessionArtifactKind,
   SessionMention,
   SessionMentionMode,
 } from '@ai-pier/core';
@@ -36,6 +51,7 @@ import type {
 import type { Agent, PierEvent, ReplyImage } from '@ai-pier/core';
 import type {
   Approval,
+  AttentionSnapshot,
   CreateSessionShareInput,
   Decision,
   Detail,
@@ -63,6 +79,7 @@ import type {
   TurnDelivery,
   RuntimeSource,
   PermissionMode,
+  SessionArtifact,
   SessionGrantSummary,
   SessionList,
   SessionMention,
@@ -239,6 +256,7 @@ export interface PierSubscriptionOptions {
   session?: string;
   onReady?: (cursor: number, reset: boolean) => void;
   onCatalog?: (revision: number) => void;
+  onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
 }
 
@@ -324,6 +342,15 @@ export class PierClient {
   }
   generatedAccessPassword() {
     return this.request<{ password: string | null }>('/api/access/password/generated', {});
+  }
+  attention(options: { sessionIds?: readonly string[]; signal?: AbortSignal } = {}) {
+    const params = new URLSearchParams();
+    if (options.sessionIds !== undefined) {
+      params.set('sessionIds', options.sessionIds.join(','));
+    }
+    return this.request<AttentionSnapshot>('/api/attention' + (params.size ? '?' + params : ''), {
+      signal: options.signal,
+    });
   }
   async attentionDismissals(options: { signal?: AbortSignal } = {}) {
     const res = await this.request<{ dismissals: Record<string, string> }>(
@@ -486,6 +513,15 @@ export class PierClient {
     );
     return result.html;
   }
+  readArtifact(sessionId: string, filePath: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<SessionArtifact>(
+      '/api/sessions/' +
+        encodeURIComponent(sessionId) +
+        '/artifact?path=' +
+        encodeURIComponent(filePath),
+      { signal: options.signal },
+    );
+  }
   /** Execute a conversation MCP tool in the current workspace, via the center when paired. */
   callAgentTool(tool: AgentTool, args: Record<string, unknown>) {
     return this.workspaceTool<object>(tool, args);
@@ -536,6 +572,9 @@ export class PierClient {
       },
     });
     stream.addEventListener('pier', (e) => onEvent(JSON.parse(e.data) as PierEvent));
+    stream.addEventListener('plugin', (e) =>
+      options.onPluginEvent?.(JSON.parse(e.data) as PierEvent),
+    );
     stream.addEventListener('catalog', (e) => {
       const { revision } = JSON.parse(e.data) as { revision: number };
       if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);

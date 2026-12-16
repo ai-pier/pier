@@ -22,6 +22,7 @@ import type {
   ReplyImage,
   ReplySettings,
   Session,
+  SessionArtifact,
   SessionList,
   ToolBodyRef,
 } from './index.ts';
@@ -33,6 +34,7 @@ import {
   nativeIdPattern,
   nativeProviderId,
 } from './index.ts';
+import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
 
 export interface Binding {
   adapter: Adapter;
@@ -321,6 +323,31 @@ export class PierService {
     if (!adapter.readImage || !/^[a-f0-9]{64}$/.test(key))
       throw new PierError('image_unavailable', '这段会话中没有该图片。', 404);
     return adapter.readImage(nativeId, key);
+  }
+
+  async readArtifact(id: string, filePath: string): Promise<SessionArtifact> {
+    const { adapter, nativeId } = await this.authorize(id);
+    const detail = await adapter.read(nativeId);
+    if (detail.session.nativeId !== nativeId)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    if (!this.visible(detail.session)) return notFound();
+    const messages = [...detail.messages];
+    let before = detail.history?.before;
+    const maxPages = 25;
+    let pages = 0;
+    while (before && adapter.readHistory && pages < maxPages) {
+      pages += 1;
+      const page = await adapter.readHistory(nativeId, { before, turns: historyLimits.maxTurns });
+      if (page.source.nativeId !== nativeId)
+        throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+      if (!this.visible(page.source)) return notFound();
+      messages.push(...page.messages);
+      const nextBefore = page.history?.before;
+      if (!nextBefore || nextBefore === before) break;
+      before = nextBefore;
+    }
+    const referencedPaths = extractSessionArtifactReferences(messages);
+    return readSessionArtifactFile(filePath, referencedPaths);
   }
 
   async replyModels(id: string) {

@@ -18,6 +18,7 @@ import serveStatic from '@fastify/static';
 import { replyImageSchema, validateReplyImages } from './reply-images.ts';
 import {
   PierError,
+  computeSessionAttention,
   historyLimits,
   replyImageLimits,
   agentIdPattern,
@@ -30,8 +31,11 @@ import {
   sessionWaitTargets,
   shareIdPattern,
   shareModes,
+  sortAttentionItems,
   type Activity,
   type Agent,
+  type AttentionItem,
+  type AttentionSnapshot,
   type Detail,
   type DeviceEnrollInput,
   type DevicePairCodeResult,
@@ -55,8 +59,13 @@ import {
   type UpsertProviderInput,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
-import type { PierPlugin, PierPluginServerHost } from '@ai-pier/core/plugin';
-import { pluginServer, authorizedAsset } from './plugin-server.ts';
+import type {
+  PierPlugin,
+  PierPluginServerHost,
+  PluginAttentionProvider,
+  PluginRouteOptions,
+} from '@ai-pier/core/plugin';
+import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
 import { accessLinkPattern, type SendJournal, type ShareGrant } from './journal.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
@@ -394,6 +403,7 @@ const sessionReadRoutes = new Set([
   '/api/sessions/:id/live',
   '/api/sessions/:id/images/:key',
   '/api/sessions/:id/visualizations/:key',
+  '/api/sessions/:id/artifact',
   '/api/sessions/:id/models',
   '/api/sessions/:id/permission-modes',
   '/api/sessions/:id/wait',
@@ -649,7 +659,18 @@ export function buildServer({
     };
   });
   const registry = pluginServer(plugins, journal.token);
-  const extensionRouteRegistrars: Array<(api: unknown) => void> = [];
+  const extensionRouteRegistrations: Array<{
+    pluginId: string;
+    register: (api: unknown) => void;
+    allowUserPrincipals: boolean;
+    authenticateRequest?: PluginRouteOptions['authenticateRequest'];
+  }> = [];
+  const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
+  const pluginRouteAuthenticators = new Map<
+    string,
+    { pluginId: string; authenticate: NonNullable<PluginRouteOptions['authenticateRequest']> }
+  >();
+  const pluginAuthenticated = new WeakMap<object, string>();
   const humanSendListeners = new Set<(sessionId: string) => void>();
   const sessionCreatedListeners = new Set<
     (info: {
@@ -667,6 +688,7 @@ export function buildServer({
       text: string;
       pierMcp?: PierMcpAccess;
       pluginData?: Record<string, unknown>;
+      request?: unknown;
     }) => Promise<string> | string
   > = [];
   const sendPromptContributors: Array<
@@ -685,6 +707,7 @@ export function buildServer({
     text: string,
     pierMcp: PierMcpAccess | undefined,
     pluginData: Record<string, unknown> | undefined,
+    request?: unknown,
   ): Promise<string> {
     if (pluginData !== undefined) {
       const invalid = () =>
@@ -707,7 +730,7 @@ export function buildServer({
 
     let next = text;
     for (const contributor of createPromptContributors) {
-      next = await contributor({ text: next, pierMcp, pluginData });
+      next = await contributor({ text: next, pierMcp, pluginData, request });
     }
     return next;
   }
@@ -817,13 +840,20 @@ export function buildServer({
     );
   }
 
-  const extensionHost: Omit<PierPluginServerHost, 'registerAgentTool' | 'options'> = {
+  const extensionHost: Omit<
+    PierPluginServerHost,
+    | 'registerAgentTool'
+    | 'registerRoutes'
+    | 'getRequestPrincipal'
+    | 'authorizeResource'
+    | 'registerAttentionProvider'
+    | 'emitPluginEvent'
+    | 'options'
+  > = {
     stateDir: journal.directory,
-    registerRoutes(register) {
-      extensionRouteRegistrars.push(register);
-    },
     onEvent(listener) {
       return events.subscribe(({ cwd, event }) => {
+        if (event.source === 'plugin') return;
         try {
           listener(event, { cwd });
         } catch (err) {
@@ -911,7 +941,25 @@ export function buildServer({
     async createSession(input) {
       const localDeviceId = hub?.store.id ?? hostname();
       const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
-      const text = await applyCreatePromptContributors(input.text, input.pierMcp, input.pluginData);
+      if (input.request) {
+        const caller = principals.get(input.request as object);
+        if (caller?.role === 'user') {
+          if (!input.deviceId) {
+            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
+          }
+          const target = hub?.store.get(input.deviceId);
+          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (target.ownerId !== caller.id) {
+            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+          }
+        }
+      }
+      const text = await applyCreatePromptContributors(
+        input.text,
+        input.pierMcp,
+        input.pluginData,
+        input.request,
+      );
       const creationPayload = {
         agent: input.agent,
         cwd: input.cwd,
@@ -954,8 +1002,16 @@ export function buildServer({
   };
   const unsubscribeOnEvent = onEvent
     ? events.subscribe(({ cwd, event }) => {
-        const { deviceId, ownerId } = resolveSessionOwner(hub, event.sessionId);
-        void Promise.resolve(onEvent(event, { cwd, deviceId, ownerId })).catch((err) => {
+        const sessionOwner = event.sessionId ? resolveSessionOwner(hub, event.sessionId) : {};
+        const ownerId = event.ownerId ?? sessionOwner.ownerId;
+        void Promise.resolve(
+          onEvent(event, {
+            cwd,
+            ...(sessionOwner.deviceId && { deviceId: sessionOwner.deviceId }),
+            ...(ownerId && { ownerId }),
+            ...(event.pluginId && { pluginId: event.pluginId }),
+          }),
+        ).catch((err) => {
           app.log.warn(
             { error: err instanceof Error ? err.message : String(err) },
             'pier.hub.event_listener_failed',
@@ -1272,20 +1328,99 @@ export function buildServer({
   ) {
     if (principal.role === 'admin') return;
     const { deviceId, ownerId } = resolveSessionOwner(hub, sessionId);
+    const deny = () => {
+      if (action === 'mention') {
+        throw new PierError('mention_access_denied', '无权提及或引用目标会话。', 403);
+      }
+      throw new PierError('session_access_denied', '无权访问此会话。', 403);
+    };
     if (policy?.authorizeSession) {
-      const allowed = await policy.authorizeSession(principal, action, {
-        sessionId,
-        deviceId,
-        ownerId,
-        ...(request && { request }),
-      });
-      if (!allowed) throw new PierError('session_access_denied', '无权访问此会话。', 403);
+      let allowed = false;
+      try {
+        allowed =
+          (await policy.authorizeSession(principal, action, {
+            sessionId,
+            deviceId,
+            ownerId,
+            ...(request && { request }),
+          })) === true;
+      } catch {
+        allowed = false;
+      }
+      if (!allowed) deny();
       return;
     }
-    if (!ownerId || ownerId !== principal.id) {
-      throw new PierError('session_access_denied', '无权访问此会话。', 403);
+    if (!ownerId || ownerId !== principal.id) deny();
+  }
+  async function authorizePluginResource(
+    pluginId: string,
+    req: unknown,
+    action: 'read' | 'write' | 'manage',
+    resource: { type: string; id: string; ownerId?: string; scopeKey?: string },
+  ): Promise<boolean> {
+    if (!req || typeof req !== 'object') return false;
+    const principal = principals.get(req);
+    if (!principal) return false;
+    if (principal.role === 'admin') return true;
+    if (resource.ownerId !== undefined && resource.ownerId === principal.id) return true;
+    if (!policy?.authorizeResource) return false;
+    try {
+      return (
+        (await policy.authorizeResource(principal, action, {
+          pluginId,
+          resourceType: resource.type,
+          resourceId: resource.id,
+          ...(resource.ownerId !== undefined && { ownerId: resource.ownerId }),
+          ...(resource.scopeKey !== undefined && { scopeKey: resource.scopeKey }),
+          request: req as FastifyRequest,
+        })) === true
+      );
+    } catch {
+      return false;
     }
   }
+  const pluginBindings: PluginHostBindings = {
+    registerRoutes(pluginId, register, options) {
+      extensionRouteRegistrations.push({
+        pluginId,
+        register,
+        allowUserPrincipals: options?.allowUserPrincipals === true,
+        authenticateRequest: options?.authenticateRequest,
+      });
+    },
+    getRequestPrincipal(request) {
+      if (!request || typeof request !== 'object') return undefined;
+      return principals.get(request);
+    },
+    authorizeResource(pluginId, request, action, resource) {
+      return authorizePluginResource(pluginId, request, action, resource);
+    },
+    registerAttentionProvider(pluginId, provider) {
+      attentionProviders.push({ pluginId, provider });
+    },
+    emitPluginEvent(pluginId, event) {
+      events.publishPluginEvent(pluginId, event);
+    },
+    forwardInternalAuth(req) {
+      const principal = principals.get(req);
+      const baseHeaders: Record<string, string> = {
+        'x-pier-internal-secret': internalAgentSecret,
+        'x-pier-agent-tool': '1',
+      };
+      if (!principal || principal.role === 'admin') return { headers: baseHeaders };
+      const nonce = randomBytes(16).toString('base64url');
+      internalPrincipals.set(nonce, principal);
+      return {
+        headers: {
+          ...baseHeaders,
+          'x-pier-internal-principal': nonce,
+        },
+        cleanup: () => {
+          internalPrincipals.delete(nonce);
+        },
+      };
+    },
+  };
   async function verifyShareableSession(id: string) {
     const remote = parseRemote(id);
     if (remote && service instanceof FederatedService) {
@@ -1351,6 +1486,22 @@ export function buildServer({
             ? await policy.resolvePrincipal(req)
             : undefined;
           if (!resolved) {
+            const routeKey = req.routeOptions.url
+              ? `${req.method.toUpperCase()}:${req.routeOptions.url}`
+              : '';
+            const pluginAuth = routeKey ? pluginRouteAuthenticators.get(routeKey) : undefined;
+            if (pluginAuth) {
+              let ok = false;
+              try {
+                ok = (await pluginAuth.authenticate(req)) === true;
+              } catch {
+                ok = false;
+              }
+              if (ok) {
+                pluginAuthenticated.set(req, pluginAuth.pluginId);
+                return;
+              }
+            }
             throw new PierError(
               'unauthorized',
               '请在运行服务的机器上用 Pier 的 open 命令获取授权链接',
@@ -1422,6 +1573,91 @@ export function buildServer({
         async (req) => {
           requireAdmin(req);
           return listLocalDirectories(req.query.path);
+        },
+      );
+      api.get<{ Querystring: { sessionIds?: string } }>(
+        '/attention',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                sessionIds: { type: 'string', maxLength: 8192 },
+              },
+            },
+          },
+        },
+        async (req): Promise<AttentionSnapshot> => {
+          const principal = principals.get(req);
+          const scope = principal?.id ?? 'admin';
+          const dismissals = journal.attentionDismissals(scope);
+          const requestedIds =
+            req.query.sessionIds !== undefined
+              ? req.query.sessionIds
+                  .split(',')
+                  .map((item) => item.trim())
+                  .filter(Boolean)
+                  .slice(0, 500)
+              : undefined;
+          const rawCatalog = await directory.read();
+          let visibleSessions = filterCatalogForPrincipal(rawCatalog, principal).sessions;
+          if (principal?.role === 'user' && requestedIds?.length && policy?.authorizeSession) {
+            const visibleSet = new Set(visibleSessions.map((s) => s.id));
+            const byId = new Map(rawCatalog.sessions.map((s) => [s.id, s]));
+            const extras = [];
+            for (const id of requestedIds) {
+              if (visibleSet.has(id)) continue;
+              const candidate = byId.get(id);
+              if (!candidate) continue;
+              try {
+                await authorizePrincipalSession(principal, 'read', id, req);
+                extras.push(candidate);
+              } catch {
+                /* Unauthorized session remains invisible. */
+              }
+            }
+            if (extras.length) visibleSessions = [...visibleSessions, ...extras];
+          }
+          const coreItems = computeSessionAttention(visibleSessions, {
+            dismissals,
+            sessionIds: requestedIds,
+          });
+          const requestedSet = requestedIds !== undefined ? new Set(requestedIds) : undefined;
+          const pluginItems: AttentionItem[] = [];
+          for (const { pluginId, provider } of attentionProviders) {
+            try {
+              const supplied = await provider({
+                principal,
+                request: req,
+                ...(requestedIds !== undefined && { sessionIds: requestedIds }),
+              });
+              for (const item of supplied ?? []) {
+                if (requestedSet) {
+                  if (!item.sessionId || !requestedSet.has(item.sessionId)) continue;
+                }
+                pluginItems.push({
+                  ...item,
+                  source: item.source || pluginId,
+                });
+              }
+            } catch (err) {
+              req.log.warn(
+                {
+                  plugin: pluginId,
+                  code: err instanceof PierError ? err.code : 'attention_provider_failed',
+                },
+                'pier.plugin.attention_failed',
+              );
+            }
+          }
+          const items = sortAttentionItems([...coreItems, ...pluginItems]);
+          return {
+            generatedAt: new Date().toISOString(),
+            total: items.length,
+            items,
+            dismissals,
+          };
         },
       );
       api.get('/attention/dismissals', async (req) => {
@@ -1832,6 +2068,18 @@ export function buildServer({
           if (typeof querySession === 'string') return sessionId === querySession;
           return resolveSessionOwner(hub, sessionId).ownerId === principal.id;
         },
+        (req, event) => {
+          if (shareGrants.has(req)) return false;
+          const principal = principals.get(req);
+          if (!principal) return false;
+          const querySession = (req.query as { session?: string } | undefined)?.session;
+          if (typeof querySession === 'string' && event.sessionId !== querySession) return false;
+          if (principal.role === 'admin') return true;
+          if (event.ownerId) return event.ownerId === principal.id;
+          if (event.sessionId)
+            return resolveSessionOwner(hub, event.sessionId).ownerId === principal.id;
+          return false;
+        },
       );
       sessionImageRoutes(api, service);
       api.get<{ Params: { id: string; key: string } }>(
@@ -1849,6 +2097,37 @@ export function buildServer({
           },
         },
         async (req) => ({ html: await service.readHtml(req.params.id, req.params.key) }),
+      );
+      api.get<{ Params: { id: string }; Querystring: { path: string } }>(
+        '/sessions/:id/artifact',
+        {
+          schema: {
+            params,
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['path'],
+              properties: {
+                path: { type: 'string', minLength: 1, maxLength: 4096 },
+              },
+            },
+          },
+        },
+        async (req, reply) => {
+          if (shareGrants.has(req)) {
+            throw new PierError(
+              'share_scope_denied',
+              '外部单会话分享默认禁止预览宿主机 file:// 产物。',
+              403,
+            );
+          }
+          const artifact = await service.readArtifact(req.params.id, req.query.path);
+          reply
+            .type('application/json; charset=utf-8')
+            .header('X-Content-Type-Options', 'nosniff')
+            .header('Cache-Control', 'no-store');
+          return artifact;
+        },
       );
       const creationFields = (sources: ReturnType<PierService['pierCreationSources']>) => ({
         ...(sources.length > 0 && {
@@ -1928,7 +2207,7 @@ export function buildServer({
               directory,
               authorizeMention:
                 principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId, req)
+                  ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
                   : undefined,
             })
           : undefined;
@@ -1937,6 +2216,7 @@ export function buildServer({
           withMentions,
           creation.pierMcp,
           pluginData,
+          req,
         );
         const effectiveCreation = { ...creation, text: contributedText };
         const receipt = isTargetRemote
@@ -2189,6 +2469,7 @@ export function buildServer({
             withMentions,
             rest.pierMcp,
             pluginData,
+            req,
           );
           const receipt = await createNativeSession(service, journal, events, {
             ...rest,
@@ -2374,7 +2655,7 @@ export function buildServer({
               directory,
               authorizeMention:
                 principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId, req)
+                  ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
                   : undefined,
             });
             text = resolved.text;
@@ -2515,7 +2796,7 @@ export function buildServer({
               directory,
               authorizeMention:
                 principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId, req)
+                  ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
                   : undefined,
             });
             text = resolved.text;
@@ -2785,6 +3066,7 @@ export function buildServer({
             };
 
             unsubscribe = events.subscribe(({ event }) => {
+              if (event.source === 'plugin') return;
               if (event.sessionId !== sessionId || event.cursor <= seenCursor) return;
               seenCursor = event.cursor;
               if (event.activity) activity = event.activity;
@@ -2969,15 +3251,37 @@ export function buildServer({
           return { ok: true };
         },
       );
-      await registry.register(api, extensionHost, requireAdmin, dispatchCore);
-      if (extensionRouteRegistrars.length) {
+      await registry.register(api, extensionHost, pluginBindings, requireAdmin, dispatchCore);
+      for (const reg of extensionRouteRegistrations) {
         await api.register(async (extApi) => {
-          extApi.addHook('onRequest', async (req) => {
-            requireAdmin(req);
-          });
-          for (const register of extensionRouteRegistrars) {
-            register(extApi);
+          if (reg.authenticateRequest) {
+            extApi.addHook('onRoute', (routeOptions) => {
+              const methods = Array.isArray(routeOptions.method)
+                ? routeOptions.method
+                : [routeOptions.method];
+              for (const method of methods) {
+                const key = `${method.toUpperCase()}:${routeOptions.url}`;
+                if (pluginRouteAuthenticators.has(key)) {
+                  throw new Error('Duplicate plugin route authenticator: ' + key);
+                }
+                pluginRouteAuthenticators.set(key, {
+                  pluginId: reg.pluginId,
+                  authenticate: reg.authenticateRequest!,
+                });
+              }
+            });
           }
+          extApi.addHook('onRequest', async (req) => {
+            if (pluginAuthenticated.get(req) === reg.pluginId) return;
+            if (!reg.allowUserPrincipals) {
+              requireAdmin(req);
+              return;
+            }
+            if (!principals.has(req)) {
+              throw new PierError('forbidden', '无权访问此扩展接口。', 403);
+            }
+          });
+          reg.register(extApi);
         });
       }
     },
