@@ -1,0 +1,1035 @@
+/* ==========================================================================
+   @ai-pier/plugin-git — Cross-Device Git Diff Review & Commit Workbench
+   Aligned with AI Pier Light & Dark Quiet Minimalist Operations Tokens
+   ========================================================================== */
+.pier-git {
+  --git-bg: var(--bg-canvas, var(--pier-preset-canvas, #ffffff));
+  --git-code-bg: var(--pier-code-fill, var(--bg-code, #f8f9fb));
+  --git-subtle: var(--pier-subtle-fill, var(--bg-subtle, #f3f4f6));
+  --git-hover: var(--bg-hover, #eceef1);
+  --git-active: var(--bg-active, #e5e9f0);
+  --git-border: var(--pier-border, var(--border-default, rgba(17, 24, 39, 0.1)));
+  --git-border-subtle: var(--border-subtle, rgba(17, 24, 39, 0.065));
+  --git-fg: var(--pier-text, var(--ink-primary, #111827));
+  --git-secondary: var(--ink-secondary, #4b5563);
+  --git-muted: var(--pier-muted, var(--ink-muted, #6b7280));
+  --git-faint: var(--ink-faint, #9ca3af);
+  --git-accent: var(--accent, var(--pier-focus, #18181b));
+  --git-accent-fg: var(--ink-inverse, #ffffff);
+
+  /* Semantic Git Status & High-Contrast Soft Diff Tints (Light) */
+  --git-add-fg: #15803d;
+  --git-add-bg: rgba(22, 163, 74, 0.11);
+  --git-add-gutter: rgba(22, 163, 74, 0.18);
+  --git-del-fg: #b91c1c;
+  --git-del-bg: rgba(220, 38, 38, 0.1);
+  --git-del-gutter: rgba(220, 38, 38, 0.16);
+  --git-mod-fg: #b45309;
+  --git-mod-bg: rgba(217, 119, 6, 0.12);
+  --git-rename-fg: #1d4ed8;
+  --git-rename-bg: rgba(37, 99, 235, 0.11);
+  --git-conflict-fg: #7e22ce;
+  --git-conflict-bg: rgba(147, 51, 234, 0.12);
+  --git-hunk-bg: rgba(37, 99, 235, 0.065);
+  --git-hunk-fg: #1e40af;
+  --git-danger: var(--pier-error, var(--tone-danger, #dc2626));
+  --git-danger-bg: var(--tone-danger-bg, #fef2f2);
+  --git-danger-border: var(--tone-danger-border, rgba(220, 38, 38, 0.22));
+  --git-warn-bg: var(--tone-attention-bg, #fffbeb);
+  --git-warn-fg: var(--tone-attention, #b45309);
+  --git-warn-border: var(--tone-attention-border, rgba(217, 119, 6, 0.25));
+  --git-toast-bg: var(--tone-running-bg, #ecfdf5);
+  --git-toast-fg: var(--tone-running, #047857);
+
+  --git-mono: var(
+    --pier-mono,
+    var(--font-mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace)
+  );
+  --git-sans: var(
+    --pier-font,
+    var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif)
+  );
+
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--git-bg);
+  color: var(--git-fg);
+  font-family: var(--git-sans);
+  overflow: hidden;
+}
+
+[data-theme='dark'] .pier-git,
+.pier-git[data-pier-theme='dark'] {
+  --git-bg: var(--bg-canvas, #14171e);
+  --git-code-bg: var(--pier-code-fill, var(--bg-code, #0d1117));
+  --git-subtle: var(--pier-subtle-fill, var(--bg-subtle, #1d222c));
+  --git-hover: var(--bg-hover, #232936);
+  --git-active: var(--bg-active, #272e3d);
+  --git-border: var(--pier-border, var(--border-default, rgba(255, 255, 255, 0.11)));
+  --git-border-subtle: var(--border-subtle, rgba(255, 255, 255, 0.07));
+  --git-fg: var(--pier-text, var(--ink-primary, #e6edf3));
+  --git-secondary: var(--ink-secondary, #d1d5db);
+  --git-muted: var(--pier-muted, var(--ink-muted, #9ca3af));
+  --git-faint: var(--ink-faint, #6b7280);
+  --git-accent: var(--accent, var(--pier-focus, #f3f4f6));
+  --git-accent-fg: var(--ink-inverse, #0c0e12);
+
+  /* Calibrated Luminous Dark-Mode Diff Tints */
+  --git-add-fg: #4ade80;
+  --git-add-bg: rgba(34, 197, 94, 0.14);
+  --git-add-gutter: rgba(34, 197, 94, 0.22);
+  --git-del-fg: #f87171;
+  --git-del-bg: rgba(239, 68, 68, 0.15);
+  --git-del-gutter: rgba(239, 68, 68, 0.24);
+  --git-mod-fg: #fbbf24;
+  --git-mod-bg: rgba(245, 158, 11, 0.16);
+  --git-rename-fg: #60a5fa;
+  --git-rename-bg: rgba(96, 165, 250, 0.15);
+  --git-conflict-fg: #c084fc;
+  --git-conflict-bg: rgba(192, 132, 252, 0.16);
+  --git-hunk-bg: rgba(59, 130, 246, 0.13);
+  --git-hunk-fg: #93c5fd;
+  --git-danger: var(--pier-error, var(--tone-danger, #f87171));
+  --git-danger-bg: var(--tone-danger-bg, rgba(239, 68, 68, 0.13));
+  --git-danger-border: var(--tone-danger-border, rgba(248, 113, 113, 0.26));
+  --git-warn-bg: var(--tone-attention-bg, rgba(245, 158, 11, 0.13));
+  --git-warn-fg: var(--tone-attention, #fbbf24);
+  --git-warn-border: var(--tone-attention-border, rgba(251, 191, 36, 0.25));
+  --git-toast-bg: var(--tone-running-bg, rgba(16, 185, 129, 0.14));
+  --git-toast-fg: var(--tone-running, #34d399);
+}
+
+/* Top Repository Header */
+.pier-git-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 10px;
+  background: var(--git-bg);
+  border-bottom: 1px solid var(--git-border-subtle);
+  min-width: 0;
+}
+
+.pier-git-repo-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.pier-git-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 170px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--git-subtle);
+  border: 1px solid var(--git-border-subtle);
+  font-family: var(--git-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--git-fg);
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.pier-git-branch svg {
+  flex-shrink: 0;
+  color: var(--git-muted);
+}
+
+.pier-git-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-git-ab {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--git-hunk-bg);
+  color: var(--git-hunk-fg);
+  font-family: var(--git-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-git-counts {
+  font-size: 11.5px;
+  color: var(--git-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pier-git-ro-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--git-warn-bg);
+  border: 1px solid var(--git-warn-border);
+  color: var(--git-warn-fg);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-git-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pier-git-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--git-subtle);
+  border: 1px solid var(--git-border-subtle);
+}
+
+.pier-git-seg button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--git-muted);
+  font-family: var(--git-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pier-git-seg button.is-active {
+  background: var(--git-bg);
+  color: var(--git-fg);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs, 0 1px 2px rgba(0, 0, 0, 0.06));
+}
+
+.pier-git-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--git-border);
+  background: var(--git-bg);
+  color: var(--git-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pier-git-icon-btn:hover:not(:disabled) {
+  background: var(--git-hover);
+  color: var(--git-fg);
+}
+
+.pier-git-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-git-toast {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  background: var(--git-toast-bg);
+  border-bottom: 1px solid var(--git-border-subtle);
+  color: var(--git-toast-fg);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.pier-git-error-banner {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  background: var(--git-danger-bg);
+  border-bottom: 1px solid var(--git-danger-border);
+  color: var(--git-danger);
+  font-size: 12px;
+}
+
+/* Main Split Body */
+.pier-git-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pier-git-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--git-muted);
+  font-size: 12.5px;
+}
+
+.pier-git-empty-title {
+  color: var(--git-fg);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.pier-git-empty-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--git-mono);
+  font-size: 11px;
+  color: var(--git-muted);
+}
+
+.pier-git-empty-inline {
+  padding: 20px 14px;
+  text-align: center;
+  color: var(--git-muted);
+  font-size: 12px;
+}
+
+/* Grouped Staged / Changes File List */
+.pier-git-file-list {
+  flex: 0 0 auto;
+  max-height: 36%;
+  min-height: 84px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--git-border);
+  background: var(--git-bg);
+}
+
+.pier-git-body.is-mobile .pier-git-file-list {
+  flex: 1;
+  max-height: none;
+  border-bottom: 0;
+}
+
+.pier-git-group {
+  padding-bottom: 4px;
+}
+
+.pier-git-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--git-subtle);
+  border-bottom: 1px solid var(--git-border-subtle);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--git-secondary);
+}
+
+.pier-git-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 0 4px;
+  color: var(--git-muted);
+  font-family: var(--git-sans);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.pier-git-link-btn:hover:not(:disabled) {
+  color: var(--git-fg);
+  text-decoration: underline;
+}
+
+.pier-git-file-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 4px 10px;
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid var(--git-border-subtle);
+}
+
+.pier-git-file-row:hover {
+  background: var(--git-hover);
+}
+
+.pier-git-file-row.is-selected {
+  background: var(--git-active);
+}
+
+.pier-git-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  font-family: var(--git-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.pier-git-status-badge.is-add {
+  background: var(--git-add-bg);
+  color: var(--git-add-fg);
+}
+
+.pier-git-status-badge.is-del {
+  background: var(--git-del-bg);
+  color: var(--git-del-fg);
+}
+
+.pier-git-status-badge.is-mod {
+  background: var(--git-mod-bg);
+  color: var(--git-mod-fg);
+}
+
+.pier-git-status-badge.is-rename {
+  background: var(--git-rename-bg);
+  color: var(--git-rename-fg);
+}
+
+.pier-git-status-badge.is-conflict {
+  background: var(--git-conflict-bg);
+  color: var(--git-conflict-fg);
+}
+
+.pier-git-file-names {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.pier-git-file-name {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--git-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+  max-width: 65%;
+}
+
+.pier-git-file-dir {
+  font-family: var(--git-mono);
+  font-size: 11px;
+  color: var(--git-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pier-git-file-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--git-mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-git-stat-add {
+  color: var(--git-add-fg);
+}
+
+.pier-git-stat-del {
+  color: var(--git-del-fg);
+}
+
+.pier-git-stat-bin {
+  font-size: 10px;
+  color: var(--git-muted);
+}
+
+.pier-git-row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--git-border);
+  background: var(--git-bg);
+  color: var(--git-secondary);
+  font-family: var(--git-mono);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pier-git-row-action:hover:not(:disabled) {
+  background: var(--git-accent);
+  border-color: var(--git-accent);
+  color: var(--git-accent-fg);
+}
+
+.pier-git-row-action:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Unified Diff Viewer */
+.pier-git-diff-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--git-code-bg);
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.pier-git-diff-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 10px;
+  background: var(--git-bg);
+  border-bottom: 1px solid var(--git-border-subtle);
+  min-width: 0;
+}
+
+.pier-git-diff-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pier-git-diff-path {
+  font-family: var(--git-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--git-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pier-git-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--git-subtle);
+  border: 1px solid var(--git-border-subtle);
+  color: var(--git-muted);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-git-scope-pill.is-staged {
+  background: var(--git-add-bg);
+  color: var(--git-add-fg);
+  border-color: transparent;
+}
+
+.pier-git-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--git-border);
+  background: var(--git-bg);
+  color: var(--git-secondary);
+  font-family: var(--git-sans);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.pier-git-btn:hover:not(:disabled) {
+  background: var(--git-hover);
+  color: var(--git-fg);
+}
+
+.pier-git-btn.is-primary {
+  border-color: var(--git-accent);
+  background: var(--git-accent);
+  color: var(--git-accent-fg);
+}
+
+.pier-git-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.pier-git-btn.is-review {
+  color: var(--git-fg);
+  background: var(--git-subtle);
+}
+
+.pier-git-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-git-trunc-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--git-warn-bg);
+  border-bottom: 1px solid var(--git-warn-border);
+  color: var(--git-warn-fg);
+  font-size: 11.5px;
+}
+
+.pier-git-trunc-text {
+  min-width: 0;
+}
+
+.pier-git-diff-scroll {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--git-code-bg);
+}
+
+.pier-git-diff-files {
+  min-width: 100%;
+  width: max-content;
+}
+
+.pier-git-diff-subfile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  background: var(--git-subtle);
+  border-top: 1px solid var(--git-border);
+  border-bottom: 1px solid var(--git-border-subtle);
+  font-family: var(--git-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--git-fg);
+}
+
+.pier-git-hunk-head {
+  padding: 4px 10px;
+  background: var(--git-hunk-bg);
+  color: var(--git-hunk-fg);
+  font-family: var(--git-mono);
+  font-size: 11.5px;
+  border-top: 1px solid var(--git-border-subtle);
+  border-bottom: 1px solid var(--git-border-subtle);
+  white-space: pre;
+}
+
+.pier-git-diff-line {
+  display: flex;
+  align-items: stretch;
+  font-family: var(--git-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  cursor: pointer;
+}
+
+.pier-git-diff-line:hover {
+  filter: brightness(0.97);
+}
+
+[data-theme='dark'] .pier-git-diff-line:hover,
+.pier-git[data-pier-theme='dark'] .pier-git-diff-line:hover {
+  filter: brightness(1.08);
+}
+
+.pier-git-diff-line.is-add {
+  background: var(--git-add-bg);
+}
+
+.pier-git-diff-line.is-del {
+  background: var(--git-del-bg);
+}
+
+.pier-git-diff-line.is-meta {
+  color: var(--git-muted);
+  font-style: italic;
+}
+
+.pier-git-diff-line.is-commenting {
+  outline: 1px solid var(--git-accent);
+  outline-offset: -1px;
+}
+
+.pier-git-ln {
+  width: 38px;
+  padding: 0 6px;
+  text-align: right;
+  color: var(--git-faint);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  flex-shrink: 0;
+  border-right: 1px solid var(--git-border-subtle);
+}
+
+.pier-git-diff-line.is-add .pier-git-ln {
+  background: var(--git-add-gutter);
+  color: var(--git-add-fg);
+}
+
+.pier-git-diff-line.is-del .pier-git-ln {
+  background: var(--git-del-gutter);
+  color: var(--git-del-fg);
+}
+
+.pier-git-ln-cue {
+  width: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--git-hunk-fg);
+  opacity: 0;
+  user-select: none;
+  flex-shrink: 0;
+  transition: opacity 110ms ease;
+}
+
+.pier-git-diff-line:hover .pier-git-ln-cue,
+.pier-git-diff-line.is-commenting .pier-git-ln-cue {
+  opacity: 0.9;
+}
+
+.pier-git-code {
+  flex: 1;
+  padding: 0 10px 0 2px;
+  white-space: pre;
+  color: var(--git-fg);
+}
+
+.pier-git-sign {
+  display: inline-block;
+  width: 12px;
+  user-select: none;
+  font-weight: 700;
+}
+
+.pier-git-diff-line.is-add .pier-git-sign {
+  color: var(--git-add-fg);
+}
+
+.pier-git-diff-line.is-del .pier-git-sign {
+  color: var(--git-del-fg);
+}
+
+/* Inline & File-Level Review Comment Composer */
+.pier-git-file-comment-wrap,
+.pier-git-inline-comment-wrap {
+  padding: 8px 10px;
+  background: var(--git-bg);
+  border-top: 1px solid var(--git-border);
+  border-bottom: 1px solid var(--git-border);
+}
+
+.pier-git-inline-comment-wrap {
+  position: sticky;
+  left: 0;
+  width: 100cqi;
+  max-width: 100cqi;
+}
+
+.pier-git-comment-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-width: 100%;
+}
+
+.pier-git-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-git-comment-ref {
+  font-family: var(--git-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--git-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-git-comment-hint {
+  font-size: 10.5px;
+  color: var(--git-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-git-comment-input {
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--git-border);
+  background: var(--git-subtle);
+  color: var(--git-fg);
+  font-family: var(--git-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.pier-git-comment-input:focus {
+  outline: none;
+  border-color: var(--git-accent);
+  background: var(--git-bg);
+}
+
+.pier-git-comment-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Bottom Compact Local Commit Bar */
+.pier-git-commit-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 10px;
+  background: var(--git-bg);
+  border-top: 1px solid var(--git-border);
+}
+
+.pier-git-commit-error {
+  font-size: 11.5px;
+  color: var(--git-danger);
+}
+
+.pier-git-commit-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pier-git-commit-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--git-border);
+  background: var(--git-subtle);
+  color: var(--git-fg);
+  font-family: var(--git-sans);
+  font-size: 12.5px;
+}
+
+.pier-git-commit-input::placeholder {
+  color: var(--git-muted);
+  font-size: 12px;
+}
+
+.pier-git-commit-input:focus {
+  outline: none;
+  border-color: var(--git-accent);
+  background: var(--git-bg);
+}
+
+.pier-git-commit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--git-accent);
+  background: var(--git-accent);
+  color: var(--git-accent-fg);
+  font-family: var(--git-sans);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.pier-git-commit-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* Commit History List */
+.pier-git-history-list {
+  flex: 0 0 auto;
+  max-height: 44%;
+  overflow-y: auto;
+  background: var(--git-bg);
+  border-bottom: 1px solid var(--git-border);
+}
+
+.pier-git-history-list.is-full,
+.pier-git-body.is-mobile .pier-git-history-list {
+  flex: 1;
+  max-height: none;
+  border-bottom: 0;
+}
+
+.pier-git-commit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--git-border-subtle);
+  cursor: pointer;
+}
+
+.pier-git-commit-item:hover {
+  background: var(--git-hover);
+}
+
+.pier-git-commit-item.is-selected {
+  background: var(--git-active);
+}
+
+.pier-git-commit-top {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pier-git-commit-sha {
+  font-family: var(--git-mono);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--git-hunk-fg);
+  flex-shrink: 0;
+}
+
+.pier-git-commit-subject {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--git-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pier-git-commit-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--git-muted);
+}
+
+.pier-git-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--git-subtle);
+  border: 1px solid var(--git-border-subtle);
+  font-family: var(--git-mono);
+  font-size: 10px;
+  color: var(--git-secondary);
+}
+
+/* Mobile 390px Responsive Tightening */
+@media (max-width: 640px) {
+  .pier-git-header {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .pier-git-counts {
+    display: none;
+  }
+
+  .pier-git-branch {
+    max-width: 136px;
+  }
+
+  .pier-git-diff-bar {
+    padding: 5px 8px;
+    gap: 6px;
+  }
+
+  .pier-git-ln {
+    width: 30px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
+
+  .pier-git-ln-cue {
+    width: 14px;
+  }
+
+  .pier-git-diff-line {
+    font-size: 11.5px;
+  }
+
+  .pier-git-commit-bar {
+    padding: 6px 8px;
+  }
+}

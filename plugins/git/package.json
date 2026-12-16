@@ -1,0 +1,32 @@
+{
+  "name": "@ai-pier/plugin-git",
+  "version": "0.1.0",
+  "description": "Official PierPlugin v1 cross-device Git Diff review & local commit plugin for AI Pier (isomorphic node RPC, zero-shell execFile Git runner, multi-tenant ACL, read-only MCP, lazy CLI, standalone skill, and workbench.sidePane Diff reviewer with Composer context feedback)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/git"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "commander": "14.0.2"
+  },
+  "devDependencies": {
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "esbuild": "0.27.2"
+  },
+  "pierWeb": "../dist/web/"
+}
