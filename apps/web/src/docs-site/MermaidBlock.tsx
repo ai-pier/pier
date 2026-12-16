@@ -2,6 +2,12 @@ import { useEffect, useId, useMemo, useState, type CSSProperties } from 'react';
 import type { UiLocale } from '../i18n.tsx';
 import { Icon } from '../Icon.tsx';
 import type { ThemeMode } from '../orchestration.ts';
+import {
+  ExpandIcon,
+  MediaLightbox,
+  extractSvgViewBox,
+  type LightboxMedia,
+} from './MediaLightbox.tsx';
 
 type MermaidModule = typeof import('mermaid').default;
 
@@ -67,22 +73,17 @@ function getThemeVariables(theme: ThemeMode): Record<string, string | boolean> {
   };
 }
 
-function extractSvgViewBoxWidth(svgMarkup: string): number | null {
-  const match = /viewBox="[^"]*?\s+([0-9.]+)\s+[0-9.]+"/.exec(svgMarkup);
-  if (!match) return null;
-  const w = Number.parseFloat(match[1]);
-  return Number.isFinite(w) && w > 0 ? w : null;
-}
-
 async function renderMermaidSvg(
   baseId: string,
   code: string,
   theme: ThemeMode,
-): Promise<{ svg: string; naturalWidth: number | null }> {
+): Promise<{ svg: string; naturalWidth: number | null; naturalHeight: number | null }> {
   const mermaid = await loadMermaid();
   const renderId = `${baseId}-${++renderCounter}`;
 
-  let result: { svg: string; naturalWidth: number | null } | undefined;
+  let result:
+    | { svg: string; naturalWidth: number | null; naturalHeight: number | null }
+    | undefined;
   let caught: unknown;
 
   const task = renderQueue.then(async () => {
@@ -108,9 +109,11 @@ async function renderMermaidSvg(
         },
       });
       const rendered = await mermaid.render(renderId, code);
+      const viewBox = extractSvgViewBox(rendered.svg);
       result = {
         svg: rendered.svg,
-        naturalWidth: extractSvgViewBoxWidth(rendered.svg),
+        naturalWidth: viewBox?.width ?? null,
+        naturalHeight: viewBox?.height ?? null,
       };
     } catch (err) {
       caught = err;
@@ -143,26 +146,33 @@ export function MermaidBlock({
   );
   const [state, setState] = useState<{
     key: string;
+    code: string;
     svg?: string;
     naturalWidth?: number | null;
+    naturalHeight?: number | null;
     error?: string;
   } | null>(null);
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
 
   const renderKey = `${theme}:${code}`;
 
   useEffect(() => {
+    setLightboxOpen(false);
+  }, [code]);
+
+  useEffect(() => {
     let active = true;
     void renderMermaidSvg(baseId, code, theme)
-      .then(({ svg, naturalWidth }) => {
+      .then(({ svg, naturalWidth, naturalHeight }) => {
         if (!active) return;
-        setState({ key: renderKey, svg, naturalWidth });
+        setState({ key: renderKey, code, svg, naturalWidth, naturalHeight });
       })
       .catch((err) => {
         if (!active) return;
         const message = err instanceof Error ? err.message : String(err);
-        setState({ key: renderKey, error: message });
+        setState({ key: renderKey, code, error: message });
       });
     return () => {
       active = false;
@@ -170,7 +180,9 @@ export function MermaidBlock({
   }, [baseId, code, theme, renderKey]);
 
   const current = state?.key === renderKey ? state : null;
+  const activeSvgState = current?.svg ? current : state?.code === code && state.svg ? state : null;
   const isEn = locale === 'en';
+  const diagramLabel = isEn ? 'Mermaid Diagram' : 'Mermaid 流程图';
   const svgContainerStyle = useMemo(() => {
     const w = current?.naturalWidth;
     if (!w) return undefined;
@@ -182,14 +194,40 @@ export function MermaidBlock({
     return style as CSSProperties;
   }, [current?.naturalWidth]);
 
+  const lightboxMedia: LightboxMedia | null = useMemo(() => {
+    if (!lightboxOpen || !activeSvgState?.svg) return null;
+    return {
+      kind: 'svg',
+      svg: activeSvgState.svg,
+      title: diagramLabel,
+      naturalWidth: activeSvgState.naturalWidth ?? null,
+      naturalHeight: activeSvgState.naturalHeight ?? null,
+    };
+  }, [lightboxOpen, activeSvgState, diagramLabel]);
+
   return (
     <figure className="docs-mermaid-wrap" data-testid="docs-mermaid">
-      <div className="docs-code-head docs-mermaid-head">
+      <div className="docs-code-head docs-mermaid-head" data-locale={locale}>
         <span className="docs-mermaid-label">
           <Icon name="network" size={12} />
-          <span>{isEn ? 'Mermaid Diagram' : 'Mermaid 流程图'}</span>
+          <span className="docs-mermaid-label-text">
+            Mermaid
+            <span className="docs-mermaid-label-suffix">{isEn ? ' Diagram' : ' 流程图'}</span>
+          </span>
         </span>
         <div className="docs-mermaid-actions">
+          <button
+            type="button"
+            className="docs-copy-btn"
+            data-testid="docs-mermaid-expand"
+            disabled={!activeSvgState?.svg}
+            title={isEn ? 'Expand diagram fullscreen' : '全屏放大查看流程图'}
+            aria-label={isEn ? 'Expand diagram' : '放大流程图'}
+            onClick={() => setLightboxOpen(true)}
+          >
+            <ExpandIcon size={12} />
+            <span>{isEn ? 'Expand' : '放大'}</span>
+          </button>
           <button
             type="button"
             className="docs-copy-btn"
@@ -228,7 +266,21 @@ export function MermaidBlock({
           <code>{code}</code>
         </pre>
       ) : current?.svg ? (
-        <div className="docs-mermaid-canvas">
+        <div
+          className="docs-mermaid-canvas is-zoomable"
+          data-testid="docs-mermaid-canvas"
+          role="button"
+          tabIndex={0}
+          title={isEn ? 'Click to expand diagram' : '点击放大查看流程图'}
+          aria-label={isEn ? 'Expand Mermaid diagram' : '放大查看 Mermaid 流程图'}
+          onClick={() => setLightboxOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setLightboxOpen(true);
+            }
+          }}
+        >
           <div
             className="docs-mermaid-svg"
             style={svgContainerStyle}
@@ -251,6 +303,13 @@ export function MermaidBlock({
           {isEn ? 'Rendering diagram…' : '正在绘制流程图…'}
         </div>
       )}
+
+      <MediaLightbox
+        media={lightboxMedia}
+        locale={locale}
+        theme={theme}
+        onClose={() => setLightboxOpen(false)}
+      />
     </figure>
   );
 }
