@@ -3,6 +3,63 @@ import { isAbsolute, relative, sep } from 'node:path';
 import { localPierConfig, sourcePath } from '@ai-pier/core/local';
 
 export { sourcePath };
+
+/**
+ * Validate and normalize a public reverse-proxy base path prefix (e.g. `'/pier-hub'`).
+ * Returns `''` for `undefined`, `''`, or `'/'`.
+ * Throws a descriptive error for unsafe or malformed values (control chars, whitespace,
+ * Cookie/URL delimiters, backslashes, double slashes, or `.`/`..` path segments).
+ */
+export function normalizePublicBasePath(value: string | undefined): string {
+  if (value === undefined || value === '') return '';
+  if (typeof value !== 'string') {
+    throw new Error('Invalid publicBasePath: must be a string');
+  }
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error('Invalid publicBasePath: must not contain control characters');
+  }
+  if (/\s/.test(value)) {
+    throw new Error('Invalid publicBasePath: must not contain whitespace');
+  }
+  if (/[;?#\\]/.test(value)) {
+    throw new Error('Invalid publicBasePath: must not contain ";", "?", "#", or "\\\\"');
+  }
+  if (/[^\x21-\x7e]/.test(value)) {
+    throw new Error('Invalid publicBasePath: must contain only printable ASCII characters');
+  }
+  if (!value.startsWith('/')) {
+    throw new Error('Invalid publicBasePath: must start with "/"');
+  }
+  if (value.includes('//')) {
+    throw new Error('Invalid publicBasePath: must not contain "//"');
+  }
+  if (value === '/') return '';
+  const normalized = value.endsWith('/') ? value.slice(0, -1) : value;
+  const segments = normalized.slice(1).split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw new Error('Invalid publicBasePath: must not contain "." or ".." path segments');
+    }
+    if (segment.includes('%')) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        throw new Error('Invalid publicBasePath: invalid percent-encoding');
+      }
+      if (decoded === '.' || decoded === '..' || /[\x00-\x1f\x7f/\\;]/.test(decoded)) {
+        throw new Error('Invalid publicBasePath: contains forbidden encoded path segment');
+      }
+    }
+  }
+  return normalized;
+}
+
+function parseBooleanEnv(raw?: string): boolean {
+  const normalized = raw?.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
 export function configuration(env: NodeJS.ProcessEnv = process.env) {
   let roots: string[] | null = null;
   if (env.PIER_PROJECTS !== undefined) {
@@ -15,6 +72,16 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
     }
     roots = raw.map((path: string) => realpathSync.native(path));
   }
+  let publicBasePath: string;
+  try {
+    publicBasePath = normalizePublicBasePath(env.PIER_PUBLIC_BASE_PATH);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Invalid PIER_PUBLIC_BASE_PATH: ${detail.replace(/^Invalid publicBasePath:\s*/, '')}`,
+    );
+  }
+  const trustForwardedPrefix = parseBooleanEnv(env.PIER_TRUST_FORWARDED_PREFIX);
   const splitCsv = (raw?: string) =>
     (raw ?? '')
       .split(',')
@@ -28,6 +95,8 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
     ...localPierConfig(env),
     host: env.PIER_HOST?.trim() || '127.0.0.1',
     publicCert: env.PIER_PUBLIC_CERT ? sourcePath(env.PIER_PUBLIC_CERT) : undefined,
+    publicBasePath,
+    trustForwardedPrefix,
     roots,
     allowedOrigins,
     serviceTokens,

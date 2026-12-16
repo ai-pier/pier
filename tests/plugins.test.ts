@@ -3,6 +3,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile, readFile, readdir } from 'node:fs/promises';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -12,8 +13,9 @@ import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createPierHub } from '../packages/hub/src/index.ts';
+import { createPierHub, normalizePublicBasePath } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { configuration } from '../apps/daemon/src/config.ts';
 import {
   addPluginEntries,
   builtinPluginAliases,
@@ -781,4 +783,611 @@ test('NodePluginRuntime isolates failing node() plugins without blocking healthy
       }),
     { code: 'plugin_unavailable_on_device' },
   );
+});
+
+async function createSampleWebPlugin(rootDir: string, id = 'web-demo'): Promise<PierPlugin> {
+  const entryFile = join(rootDir, `${id}-entry.js`);
+  const cssFile = join(rootDir, `${id}-style.css`);
+  await writeFile(
+    entryFile,
+    `export const pluginLoaded = ${JSON.stringify(id)};\nexport function marker() { return 'ok:' + pluginLoaded; }\n`,
+  );
+  await writeFile(cssFile, 'body[data-styled="1"] { color: rgb(12, 34, 56); }\n');
+  return {
+    protocolVersion: 1,
+    id,
+    name: 'Web Demo',
+    version: '1.0.0',
+    web: { entryFile, cssFile },
+    server(host) {
+      host.registerRoutes(
+        (api) => {
+          (api as { get: (path: string, handler: () => unknown) => void }).get(
+            `/${id}/ping`,
+            () => ({ ok: true }),
+          );
+        },
+        { allowUserPrincipals: true },
+      );
+    },
+  };
+}
+
+async function startSubpathProxy(
+  t: TestContext,
+  prefix: string,
+  targetOrigin: string,
+  extraHeaders?: Record<string, string>,
+): Promise<string> {
+  const target = new URL(targetOrigin);
+  const proxy = createHttpServer((req, res) => {
+    const reqUrl = req.url ?? '/';
+    if (reqUrl === '/app') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head></head><body data-styled="1">host</body></html>');
+      return;
+    }
+    if (reqUrl !== prefix && !reqUrl.startsWith(prefix + '/')) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('proxy not found');
+      return;
+    }
+    const upstreamPath = reqUrl.slice(prefix.length) || '/';
+    const upstreamReq = httpRequest(
+      {
+        hostname: target.hostname,
+        port: Number(target.port),
+        method: req.method,
+        path: upstreamPath,
+        headers: {
+          ...req.headers,
+          ...extraHeaders,
+        },
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(res);
+      },
+    );
+    upstreamReq.on('error', (error) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+      }
+      res.end(error.message);
+    });
+    req.pipe(upstreamReq);
+  });
+  await new Promise<void>((resolveListen, rejectListen) => {
+    proxy.once('error', rejectListen);
+    proxy.listen(0, '127.0.0.1', () => resolveListen());
+  });
+  t.after(async () => {
+    await new Promise<void>((resolveClose) => proxy.close(() => resolveClose()));
+  });
+  const address = proxy.address();
+  assert.ok(address && typeof address === 'object');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+test('normalizePublicBasePath and configuration validate and normalize subpath prefixes strictly', () => {
+  assert.equal(normalizePublicBasePath(undefined), '');
+  assert.equal(normalizePublicBasePath(''), '');
+  assert.equal(normalizePublicBasePath('/'), '');
+  assert.equal(normalizePublicBasePath('/pier-hub'), '/pier-hub');
+  assert.equal(normalizePublicBasePath('/pier-hub/'), '/pier-hub');
+  assert.equal(normalizePublicBasePath('/a/b/'), '/a/b');
+  assert.equal(normalizePublicBasePath('/tenant-a/v1.0/pier_hub'), '/tenant-a/v1.0/pier_hub');
+
+  const invalidValues = [
+    'pier-hub',
+    'https://host.example/pier-hub',
+    '//',
+    '///',
+    '/pier-hub//',
+    '/a//b',
+    '/evil; Domain=attacker.com',
+    '/evil;Path=/',
+    '/a?x=1',
+    '/a#frag',
+    '/a\\b',
+    '/a b',
+    ' /pier-hub',
+    '/pier-hub ',
+    '/a\tb',
+    '/a\nb',
+    '/a\r\nSet-Cookie: a=1',
+    '/a\x00b',
+    '/a\x7fb',
+    '/.',
+    '/..',
+    '/../etc',
+    '/a/../b',
+    '/a/./b',
+    '/a/%2e%2e/b',
+    '/a/%2f/b',
+    '/中文',
+  ];
+  for (const invalid of invalidValues) {
+    assert.throws(
+      () => normalizePublicBasePath(invalid),
+      /Invalid publicBasePath/,
+      `Expected normalizePublicBasePath to reject ${JSON.stringify(invalid)}`,
+    );
+  }
+
+  const defaults = configuration({});
+  assert.equal(defaults.publicBasePath, '');
+  assert.equal(defaults.trustForwardedPrefix, false);
+
+  assert.equal(configuration({ PIER_PUBLIC_BASE_PATH: '/' }).publicBasePath, '');
+  assert.equal(configuration({ PIER_PUBLIC_BASE_PATH: '/pier-hub/' }).publicBasePath, '/pier-hub');
+  assert.equal(configuration({ PIER_PUBLIC_BASE_PATH: '/a/b/' }).publicBasePath, '/a/b');
+  assert.throws(
+    () => configuration({ PIER_PUBLIC_BASE_PATH: '/evil; Domain=attacker.com' }),
+    /Invalid PIER_PUBLIC_BASE_PATH/,
+  );
+
+  for (const truthy of ['1', 'true', 'TRUE', ' True ', 'yes', 'YES', ' Yes ']) {
+    assert.equal(
+      configuration({ PIER_TRUST_FORWARDED_PREFIX: truthy }).trustForwardedPrefix,
+      true,
+      `Expected PIER_TRUST_FORWARDED_PREFIX=${JSON.stringify(truthy)} to be true`,
+    );
+  }
+  for (const falsy of ['', '0', 'false', 'no', 'off', '2']) {
+    assert.equal(
+      configuration({ PIER_TRUST_FORWARDED_PREFIX: falsy }).trustForwardedPrefix,
+      false,
+      `Expected PIER_TRUST_FORWARDED_PREFIX=${JSON.stringify(falsy)} to be false`,
+    );
+  }
+});
+
+test('pier_assets Set-Cookie respects publicBasePath, trustForwardedPrefix, Secure flag, and rejects unsafe prefixes', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'pier-cookie-path-'));
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+  const demoPlugin = await createSampleWebPlugin(workDir);
+
+  // Fail-fast on invalid static publicBasePath in createPierHub.
+  assert.throws(
+    () =>
+      createPierHub({
+        stateDir: join(workDir, 'invalid-hub'),
+        plugins: [demoPlugin],
+        publicBasePath: '/evil; Domain=attacker.com',
+      }),
+    /Invalid publicBasePath/,
+  );
+  assert.throws(
+    () =>
+      createPierHub({
+        stateDir: join(workDir, 'invalid-traversal'),
+        plugins: [demoPlugin],
+        publicBasePath: '/../etc',
+      }),
+    /Invalid publicBasePath/,
+  );
+
+  // (a) Default configuration keeps Path=/api/plugins/ and ignores forged X-Forwarded-Prefix / X-Forwarded-Proto.
+  const defaultHub = createPierHub({
+    stateDir: join(workDir, 'default-hub'),
+    plugins: [demoPlugin],
+  });
+  t.after(async () => {
+    await defaultHub.close();
+  });
+  const defaultRes = await defaultHub.app.inject({
+    method: 'GET',
+    url: '/api/plugins',
+    headers: { authorization: 'Bearer ' + defaultHub.masterToken },
+  });
+  assert.equal(defaultRes.statusCode, 200);
+  assert.match(
+    String(defaultRes.headers['set-cookie'] ?? ''),
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+  );
+
+  // (c) Default trustForwardedPrefix: false completely ignores forged X-Forwarded-Prefix and X-Forwarded-Proto.
+  const forgedDefaultRes = await defaultHub.app.inject({
+    method: 'GET',
+    url: '/api/plugins',
+    headers: {
+      authorization: 'Bearer ' + defaultHub.masterToken,
+      'x-forwarded-prefix': '/evil',
+      'x-forwarded-proto': 'https',
+    },
+  });
+  assert.equal(forgedDefaultRes.statusCode, 200);
+  assert.match(
+    String(forgedDefaultRes.headers['set-cookie'] ?? ''),
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+  );
+
+  // (b) Static publicBasePath '/pier-hub' and '/pier-hub/' both produce Path=/pier-hub/api/plugins/.
+  for (const [label, configuredBase] of [
+    ['no-trailing-slash', '/pier-hub'],
+    ['with-trailing-slash', '/pier-hub/'],
+  ] as const) {
+    const hub = createPierHub({
+      stateDir: join(workDir, `static-${label}`),
+      plugins: [demoPlugin],
+      publicBasePath: configuredBase,
+    });
+    t.after(async () => {
+      await hub.close();
+    });
+    const res = await hub.app.inject({
+      method: 'GET',
+      url: '/api/plugins',
+      headers: {
+        authorization: 'Bearer ' + hub.masterToken,
+        'x-forwarded-prefix': '/evil',
+      },
+    });
+    assert.equal(res.statusCode, 200);
+    assert.match(
+      String(res.headers['set-cookie'] ?? ''),
+      /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/pier-hub\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+    );
+  }
+
+  // (d) trustForwardedPrefix: true honors valid X-Forwarded-Prefix & X-Forwarded-Proto and safely falls back on malicious headers.
+  const trustedHub = createPierHub({
+    stateDir: join(workDir, 'trusted-hub'),
+    plugins: [demoPlugin],
+    publicBasePath: '/fallback/',
+    trustForwardedPrefix: true,
+  });
+  t.after(async () => {
+    await trustedHub.close();
+  });
+
+  const validPrefixRes = await trustedHub.app.inject({
+    method: 'GET',
+    url: '/api/plugins',
+    headers: {
+      authorization: 'Bearer ' + trustedHub.masterToken,
+      'x-forwarded-prefix': '/tenant-a/pier',
+    },
+  });
+  assert.equal(validPrefixRes.statusCode, 200);
+  assert.match(
+    String(validPrefixRes.headers['set-cookie'] ?? ''),
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/tenant-a\/pier\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+  );
+
+  // Comma-separated X-Forwarded-Prefix takes first entry; X-Forwarded-Proto=https, http adds ; Secure.
+  const multiProxyRes = await trustedHub.app.inject({
+    method: 'GET',
+    url: '/api/plugins',
+    headers: {
+      authorization: 'Bearer ' + trustedHub.masterToken,
+      'x-forwarded-prefix': '/tenant-a/pier/ , /ignored-inner',
+      'x-forwarded-proto': 'https, http',
+    },
+  });
+  assert.equal(multiProxyRes.statusCode, 200);
+  assert.match(
+    String(multiProxyRes.headers['set-cookie'] ?? ''),
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/tenant-a\/pier\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict; Secure$/,
+  );
+
+  // Explicit root X-Forwarded-Prefix: / normalizes to '' -> Path=/api/plugins/.
+  const rootPrefixRes = await trustedHub.app.inject({
+    method: 'GET',
+    url: '/api/plugins',
+    headers: {
+      authorization: 'Bearer ' + trustedHub.masterToken,
+      'x-forwarded-prefix': '/',
+      'x-forwarded-proto': 'http, https',
+    },
+  });
+  assert.equal(rootPrefixRes.statusCode, 200);
+  assert.match(
+    String(rootPrefixRes.headers['set-cookie'] ?? ''),
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+  );
+
+  // Malicious X-Forwarded-Prefix values never inject Cookie attributes or cause 500; they fall back to static '/fallback'.
+  for (const malicious of [
+    '/evil; Domain=attacker.com',
+    '/../etc',
+    '/a/../b',
+    '/a//b',
+    '/a?x=1',
+    '/a#frag',
+    '/a\\b',
+    'no-leading-slash',
+    '/a/%2e%2e/secret',
+  ]) {
+    const res = await trustedHub.app.inject({
+      method: 'GET',
+      url: '/api/plugins',
+      headers: {
+        authorization: 'Bearer ' + trustedHub.masterToken,
+        'x-forwarded-prefix': malicious,
+      },
+    });
+    assert.equal(res.statusCode, 200, `Malicious prefix ${malicious} must not crash with 500`);
+    const cookie = String(res.headers['set-cookie'] ?? '');
+    assert.match(
+      cookie,
+      /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/fallback\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+      `Malicious prefix ${malicious} must fall back to static publicBasePath`,
+    );
+    assert.equal(cookie.includes('Domain='), false);
+  }
+});
+
+test('real subpath reverse proxy + Chromium browser end-to-end loads plugin JS/CSS via pier_assets cookie (multi-tenant & pier serve)', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'pier-subpath-e2e-'));
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+  const demoPlugin = await createSampleWebPlugin(workDir, 'subpath-demo');
+  const userPolicy = {
+    resolvePrincipal(req: { headers: Record<string, string | string[] | undefined> }) {
+      if (req.headers['x-host-user'] === 'alice-session') {
+        return { id: 'alice', role: 'user' as const };
+      }
+      return undefined;
+    },
+  };
+
+  // 1. Control group: Hub WITHOUT publicBasePath behind /pier-hub proxy fails browser asset fetch with 401.
+  const unconfiguredHub = createPierHub({
+    stateDir: join(workDir, 'hub-no-base'),
+    plugins: [demoPlugin],
+    policy: userPolicy,
+  });
+  t.after(async () => {
+    await unconfiguredHub.close();
+  });
+  const unconfiguredOrigin = await unconfiguredHub.listen();
+  const unconfiguredProxy = await startSubpathProxy(t, '/pier-hub', unconfiguredOrigin);
+
+  // 2. Fixed group: Hub WITH publicBasePath '/pier-hub/' behind /pier-hub proxy succeeds end-to-end in Chromium.
+  const configuredHub = createPierHub({
+    stateDir: join(workDir, 'hub-with-base'),
+    plugins: [demoPlugin],
+    policy: userPolicy,
+    publicBasePath: '/pier-hub/',
+  });
+  t.after(async () => {
+    await configuredHub.close();
+  });
+  const configuredOrigin = await configuredHub.listen();
+  const configuredProxy = await startSubpathProxy(t, '/pier-hub', configuredOrigin);
+
+  // 3. Real `pier serve` process configured via PIER_PUBLIC_BASE_PATH + PIER_TRUST_FORWARDED_PREFIX.
+  const cliStateDir = join(workDir, 'serve-state');
+  const cliHomeDir = join(workDir, 'serve-home');
+  await mkdir(cliStateDir, { recursive: true, mode: 0o700 });
+  await mkdir(cliHomeDir, { recursive: true });
+  const cliPluginFile = join(workDir, 'serve-web-plugin.mjs');
+  await writeFile(
+    cliPluginFile,
+    `export default {
+  protocolVersion: 1,
+  id: 'serve-web',
+  name: 'Serve Web',
+  version: '1.0.0',
+  web: {
+    entryFile: ${JSON.stringify(demoPlugin.web!.entryFile)},
+    cssFile: ${JSON.stringify(demoPlugin.web!.cssFile)},
+  },
+};\n`,
+  );
+  await writeFile(
+    join(cliStateDir, 'plugins.json'),
+    JSON.stringify([{ id: 'serve-web', module: cliPluginFile, source: cliPluginFile }], null, 2) +
+      '\n',
+    { mode: 0o600 },
+  );
+
+  // Verify invalid PIER_PUBLIC_BASE_PATH fails fast on `pier serve` startup.
+  const badServe = await run(process.execPath, [cli, 'serve'], {
+    env: {
+      ...process.env,
+      HOME: cliHomeDir,
+      PIER_STATE_DIR: cliStateDir,
+      PIER_PUBLIC_BASE_PATH: '/bad; Domain=attacker.com',
+    },
+  }).then(
+    () => ({ exitCode: 0, stderr: '' }),
+    (err: { code?: number; stderr?: string }) => ({
+      exitCode: typeof err.code === 'number' ? err.code : 1,
+      stderr: String(err.stderr ?? ''),
+    }),
+  );
+  assert.notEqual(badServe.exitCode, 0);
+  assert.match(badServe.stderr, /Invalid PIER_PUBLIC_BASE_PATH/);
+
+  const servePort = await allocateFreePort();
+  const serveEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: cliHomeDir,
+    PIER_STATE_DIR: cliStateDir,
+    PIER_PORT: String(servePort),
+    PIER_HOST: '127.0.0.1',
+    PIER_PUBLIC_BASE_PATH: '/pier-hub/',
+    PIER_TRUST_FORWARDED_PREFIX: 'true',
+  };
+  delete serveEnv.PIER_PLUGINS_CONFIG;
+  delete serveEnv.PIER_PLUGINS;
+
+  const serveChild = spawn(process.execPath, [cli, 'serve'], {
+    env: serveEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const serveStderr: string[] = [];
+  serveChild.stderr?.on('data', (chunk: Buffer) => serveStderr.push(chunk.toString('utf8')));
+  t.after(async () => {
+    await stopSpawnedProcess(serveChild);
+  });
+
+  const serveOrigin = `http://127.0.0.1:${servePort}`;
+  let serveReady = false;
+  const readyDeadline = Date.now() + 20_000;
+  while (Date.now() < readyDeadline) {
+    if (serveChild.exitCode !== null) {
+      throw new Error(`pier serve exited early (${serveChild.exitCode}):\n${serveStderr.join('')}`);
+    }
+    try {
+      const res = await fetch(serveOrigin + '/readyz');
+      if (res.ok) {
+        serveReady = true;
+        break;
+      }
+    } catch {
+      /* waiting */
+    }
+    await delay(50);
+  }
+  assert.equal(serveReady, true);
+
+  const serveJournal = new SendJournal(cliStateDir);
+  const serveMasterToken = serveJournal.token;
+  serveJournal.close();
+
+  // Verify X-Forwarded-Prefix + X-Forwarded-Proto & malicious fallback directly against live `pier serve`.
+  const forwardedRes = await fetch(serveOrigin + '/api/plugins', {
+    headers: {
+      authorization: 'Bearer ' + serveMasterToken,
+      'x-forwarded-prefix': '/tenant-live/pier/',
+      'x-forwarded-proto': 'https',
+    },
+  });
+  assert.equal(forwardedRes.status, 200);
+  assert.match(
+    forwardedRes.headers.get('set-cookie') ?? '',
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/tenant-live\/pier\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict; Secure$/,
+  );
+  const maliciousLiveRes = await fetch(serveOrigin + '/api/plugins', {
+    headers: {
+      authorization: 'Bearer ' + serveMasterToken,
+      'x-forwarded-prefix': '/evil; Domain=attacker.com',
+    },
+  });
+  assert.equal(maliciousLiveRes.status, 200);
+  assert.match(
+    maliciousLiveRes.headers.get('set-cookie') ?? '',
+    /^pier_assets=admin\.\d+\.[a-f0-9]{64}; Path=\/pier-hub\/api\/plugins\/; Max-Age=120; HttpOnly; SameSite=Strict$/,
+  );
+
+  const serveProxy = await startSubpathProxy(t, '/pier-hub', serveOrigin);
+
+  // Real Chromium browser verification across all three subpath proxies.
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(async () => {
+    await browser.close();
+  });
+
+  // Control: browser does NOT send Path=/api/plugins/ cookie to /pier-hub/api/plugins/:id/web/entry.js -> 401.
+  {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(unconfiguredProxy + '/app');
+      const result = await page.evaluate(async () => {
+        const listRes = await fetch('/pier-hub/api/plugins', {
+          headers: { 'x-host-user': 'alice-session' },
+        });
+        const assetRes = await fetch('/pier-hub/api/plugins/subpath-demo/web/entry.js');
+        return { listStatus: listRes.status, assetStatus: assetRes.status };
+      });
+      assert.equal(result.listStatus, 200);
+      assert.equal(result.assetStatus, 401);
+    } finally {
+      await context.close();
+    }
+  }
+
+  // Fixed multi-tenant Hub: browser automatically sends pier_assets=user... cookie to /pier-hub/api/plugins/:id/web/{entry.js,style.css} -> 200.
+  {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const assetStatuses = new Map<string, number>();
+      page.on('response', (response) => {
+        const path = new URL(response.url()).pathname;
+        if (path.startsWith('/pier-hub/api/plugins/subpath-demo/web/')) {
+          assetStatuses.set(path, response.status());
+        }
+      });
+      await page.goto(configuredProxy + '/app');
+      const result = await page.evaluate(async () => {
+        const listRes = await fetch('/pier-hub/api/plugins', {
+          headers: { 'x-host-user': 'alice-session' },
+        });
+        const list = (await listRes.json()) as Array<{
+          id: string;
+          web?: { entryUrl: string; cssUrl?: string };
+        }>;
+        const entry = list[0]?.web?.entryUrl;
+        const css = list[0]?.web?.cssUrl;
+        const mod = (await import(/* @vite-ignore */ '/pier-hub' + entry)) as {
+          marker: () => string;
+        };
+        const cssLoaded = await new Promise<boolean>((resolveCss) => {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = '/pier-hub' + css;
+          link.onload = () => resolveCss(true);
+          link.onerror = () => resolveCss(false);
+          document.head.append(link);
+        });
+        return {
+          listStatus: listRes.status,
+          marker: mod.marker(),
+          cssLoaded,
+          bodyColor: getComputedStyle(document.body).color,
+        };
+      });
+      assert.equal(result.listStatus, 200);
+      assert.equal(result.marker, 'ok:subpath-demo');
+      assert.equal(result.cssLoaded, true);
+      assert.equal(result.bodyColor, 'rgb(12, 34, 56)');
+      assert.equal(assetStatuses.get('/pier-hub/api/plugins/subpath-demo/web/entry.js'), 200);
+      assert.equal(assetStatuses.get('/pier-hub/api/plugins/subpath-demo/web/style.css'), 200);
+      const cookies = await context.cookies(configuredProxy + '/pier-hub/api/plugins/');
+      const assetCookie = cookies.find((c) => c.name === 'pier_assets');
+      assert.ok(assetCookie);
+      assert.equal(assetCookie.path, '/pier-hub/api/plugins/');
+      assert.equal(assetCookie.httpOnly, true);
+      assert.equal(assetCookie.sameSite, 'Strict');
+      assert.match(assetCookie.value, /^user\.\d+\.[a-f0-9]{64}$/);
+    } finally {
+      await context.close();
+    }
+  }
+
+  // Real `pier serve` behind /pier-hub subpath proxy: Chromium loads entry.js with cookie -> 200.
+  {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(serveProxy + '/app');
+      const result = await page.evaluate(async (token: string) => {
+        const listRes = await fetch('/pier-hub/api/plugins', {
+          headers: { authorization: 'Bearer ' + token },
+        });
+        const assetRes = await fetch('/pier-hub/api/plugins/serve-web/web/entry.js');
+        return {
+          listStatus: listRes.status,
+          assetStatus: assetRes.status,
+          body: await assetRes.text(),
+        };
+      }, serveMasterToken);
+      assert.equal(result.listStatus, 200);
+      assert.equal(result.assetStatus, 200);
+      assert.match(result.body, /export function marker/);
+    } finally {
+      await context.close();
+    }
+  }
 });

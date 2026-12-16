@@ -81,6 +81,7 @@ import type {
   PluginWebSocketHandle,
   PluginWebSocketOptions,
 } from '@ai-pier/core/plugin';
+import { normalizePublicBasePath } from './config.ts';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
 import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
 import {
@@ -138,6 +139,10 @@ export interface ServerDependencies {
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
   isShuttingDown?: () => boolean;
+  /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
+  publicBasePath?: string;
+  /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */
+  trustForwardedPrefix?: boolean;
 }
 const params = {
   type: 'object',
@@ -615,7 +620,10 @@ export function buildServer({
   pluginFailures = [],
   version,
   isShuttingDown,
+  publicBasePath,
+  trustForwardedPrefix,
 }: ServerDependencies) {
+  const normalizedPublicBasePath = normalizePublicBasePath(publicBasePath);
   const serverVersion = version?.trim() || readDefaultServerVersion();
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
   const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
@@ -748,7 +756,10 @@ export function buildServer({
       },
     };
   });
-  const registry = pluginServer(plugins, journal.token);
+  const registry = pluginServer(plugins, journal.token, {
+    publicBasePath: normalizedPublicBasePath,
+    trustForwardedPrefix,
+  });
   const extensionRouteRegistrations: Array<{
     pluginId: string;
     register: (api: unknown) => void;

@@ -33,11 +33,42 @@ import {
 } from '@ai-pier/core/plugin';
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
+import { normalizePublicBasePath } from './config.ts';
 import { formatPluginRemediationHint, validatePlugin, type PluginLoadFailure } from './plugins.ts';
+
+export { normalizePublicBasePath };
 
 const assetRoot = '/api/plugins/';
 const assetRoutes = ['/plugins/:id/web/entry.js', '/plugins/:id/web/style.css'];
 export type PluginAssetScope = 'admin' | 'user';
+export interface PluginServerOptions {
+  publicBasePath?: string;
+  trustForwardedPrefix?: boolean;
+}
+function firstHeaderValue(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return undefined;
+  return raw.split(',', 1)[0].replace(/^[ \t]+|[ \t]+$/g, '');
+}
+function resolveCookieBasePath(
+  req: FastifyRequest,
+  staticBasePath: string,
+  trustForwardedPrefix: boolean,
+): string {
+  if (!trustForwardedPrefix) return staticBasePath;
+  const candidate = firstHeaderValue(req.headers['x-forwarded-prefix']);
+  if (!candidate) return staticBasePath;
+  try {
+    return normalizePublicBasePath(candidate);
+  } catch {
+    return staticBasePath;
+  }
+}
+function isSecureAssetRequest(req: FastifyRequest, trustForwardedPrefix: boolean): boolean {
+  if (req.protocol === 'https') return true;
+  if (!trustForwardedPrefix) return false;
+  return firstHeaderValue(req.headers['x-forwarded-proto'])?.toLowerCase() === 'https';
+}
 function signAssetExpiry(key: string, scope: PluginAssetScope, expires: string) {
   return createHmac('sha256', key).update(`plugin-assets:${scope}:${expires}`).digest('hex');
 }
@@ -139,7 +170,13 @@ export interface PluginHostBindings {
   beginPluginRegistration?(pluginId: string): () => void;
 }
 
-export function pluginServer(plugins: readonly PierPlugin[], token: string) {
+export function pluginServer(
+  plugins: readonly PierPlugin[],
+  token: string,
+  options?: PluginServerOptions,
+) {
+  const staticBasePath = normalizePublicBasePath(options?.publicBasePath);
+  const trustForwardedPrefix = options?.trustForwardedPrefix === true;
   const summaries: PierPluginSummary[] = [];
   const failuresList: PluginLoadFailure[] = [];
   const assets = new Map<string, NonNullable<PierPlugin['web']>>();
@@ -348,10 +385,12 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
         // Browser module and stylesheet requests cannot supply Authorization.
         if (visible.some((s) => assets.has(s.id))) {
           const expiry = String(Date.now() + 120000);
+          const cookiePath =
+            resolveCookieBasePath(req, staticBasePath, trustForwardedPrefix) + assetRoot;
+          const secureAttr = isSecureAssetRequest(req, trustForwardedPrefix) ? '; Secure' : '';
           reply.header(
             'Set-Cookie',
-            `pier_assets=${scope}.${expiry}.${signAssetExpiry(token, scope, expiry)}; Path=/api/plugins/; Max-Age=120; HttpOnly; SameSite=Strict` +
-              (req.protocol === 'https' ? '; Secure' : ''),
+            `pier_assets=${scope}.${expiry}.${signAssetExpiry(token, scope, expiry)}; Path=${cookiePath}; Max-Age=120; HttpOnly; SameSite=Strict${secureAttr}`,
           );
         }
         return visible;

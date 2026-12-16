@@ -193,6 +193,8 @@ program
       node,
       version: cliVersion,
       isShuttingDown: () => shuttingDown,
+      publicBasePath: config.publicBasePath,
+      trustForwardedPrefix: config.trustForwardedPrefix,
       localBrowserApproval: platformBrowserApproval(),
       suggestOrigin: createTailscaleOriginSuggester(config.port),
       ...(policy && { policy }),

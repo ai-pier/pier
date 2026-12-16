@@ -17,6 +17,7 @@ import {
   type ShareMode,
 } from '@ai-pier/core';
 import { PierService, type Binding } from '@ai-pier/core/service';
+import { normalizePublicBasePath } from '../../../apps/daemon/src/config.ts';
 import { DeviceHub, parseRemote, remoteSession } from '../../../apps/daemon/src/device-hub.ts';
 import { DeviceNode } from '../../../apps/daemon/src/device-node.ts';
 import {
@@ -64,6 +65,7 @@ export {
   createWebhookEventListener,
   createWebhookHubPolicy,
   isForbiddenWebhookForwardHeader,
+  normalizePublicBasePath,
   normalizeWebhookForwardHeaders,
   DeviceHub,
   DeviceNode,
@@ -135,6 +137,10 @@ export interface CreatePierHubOptions {
   onEvent?: HubEventListener;
   /** Environment variables used for resolving provider credentials (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
+  /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
+  publicBasePath?: string;
+  /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */
+  trustForwardedPrefix?: boolean;
 }
 
 export interface HubDeviceSummary {
@@ -180,6 +186,7 @@ export interface PierHubInstance {
 
 /** Create a self-contained, embeddable Pier Hub ready for standalone or multi-user BFF integration. */
 export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
+  const publicBasePath = normalizePublicBasePath(options.publicBasePath);
   mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
   const journal = new SendJournal(options.stateDir);
   const providers = new ProviderStore(options.stateDir, options.env ?? process.env);
@@ -205,6 +212,8 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
     logLevel: options.logLevel,
     webRoot: options.webRoot,
     policy: options.policy,
+    publicBasePath,
+    trustForwardedPrefix: options.trustForwardedPrefix,
     onEvent: async (event, metadata) => {
       for (const listener of [...listeners]) {
         await listener(event, metadata);

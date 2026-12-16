@@ -203,7 +203,7 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 | `POST /api/devices/pair-code`                  | 中心端生成短配对码，供 `pier connect --pair <CODE>` 一键入网。                                                                                                                                                                                                 |
 | `POST /api/devices/pair-with-code`             | 节点端使用短配对码向汇总中心换取正式设备凭证。                                                                                                                                                                                                                 |
 | `DELETE /api/devices/offline`                  | 批量清理离线超过 `?maxAgeDays=` 天（支持 `0..365`）的过期设备记录。                                                                                                                                                                                            |
-| `GET /api/plugins`                             | 返回插件清单与已声明的浏览器资源地址。                                                                                                                                                                                                                         |
+| `GET /api/plugins`                             | 返回插件清单与已声明的浏览器资源地址（含前端资源时签发 `pier_assets` Cookie）。                                                                                                                                                                                |
 | `GET /api/agent/tools?access=read`             | 按 read 或 read-write 返回插件工具描述。                                                                                                                                                                                                                       |
 | `POST /api/agent/tools/:toolName`              | 请求体为参数对象。插件工具与路由仅安装后可用，分享访客无权访问。                                                                                                                                                                                               |
 | `POST /api/agent-tools`                        | 使用 `{ tool, args }` 调用 16 个核心工具。已配对节点将请求转发到中心。                                                                                                                                                                                         |
@@ -248,6 +248,9 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 会话详情的 `pendingQuestions` 只列出当前可回答的请求。每次提交一个请求，`answers` 按题目 `id` 填写选项 `value` 数组，自填内容用 `customId ?? id` 对应的单元素数组。仅当 `skip` 为 `decline` 时可提交 `{ key, action: "skip", requestId }`。为 `local` 时仅在本地隐藏，为 `none` 时不可跳过。遇到 `question_stale` 时刷新详情，投递结果不明时按 `requestId` 查询回执，避免重复发送。
 
 每次写入都使用完整会话 ID。HTTP 错误里的 `error.code` 用于客户端判断错误类型，响应的 `requestId` 用于定位网络请求。提交消息时由调用方提供的 `requestId` 标识一次业务操作，可跨网络请求核对。Claude 项目目录中出现同一个原生 UUID 对应多个有效记录时，目录会报告 `source_identity_conflict`，冲突会话的读取和发送会被拒绝。
+
+在同域子路径反代场景下（例如反代将 `/pier-hub/api/*` 剥离前缀转发至 `/api/*`），可通过环境变量 `PIER_PUBLIC_BASE_PATH`（或 `createPierHub` / `buildServer` 的 `publicBasePath`）配置外部路径前缀，使 `pier_assets` Cookie 的 `Path` 自动设为 `<basePath>/api/plugins/`。
+如需动态信任反代注入的 `X-Forwarded-Prefix` 与 `X-Forwarded-Proto`，需显式开启 `PIER_TRUST_FORWARDED_PREFIX=true`（或 `trustForwardedPrefix: true`，默认 `false`）；非法或恶意前缀值会被自动忽略并回退至静态配置。
 
 ## 订阅事件
 
