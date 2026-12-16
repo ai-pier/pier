@@ -43,11 +43,13 @@ let outdirArg;
 let baseArg = '/';
 let showcaseOnly = false;
 let noSourcemaps = false;
+let noSplitting = false;
 let docsOverlayArg;
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
   if (arg === '--no-sourcemaps') noSourcemaps = true;
+  else if (arg === '--no-splitting') noSplitting = true;
   else if (arg === '--showcase') showcaseOnly = true;
   else if (arg === '--base') baseArg = args[++i] ?? '/';
   else if (arg.startsWith('--base=')) baseArg = arg.slice('--base='.length);
@@ -427,9 +429,9 @@ try {
     entryPoints,
     outdir: staging,
     entryNames: 'assets/[name]-[hash]',
-    chunkNames: 'assets/chunk-[hash]',
+    ...(noSplitting ? { publicPath: basePrefix } : { chunkNames: 'assets/chunk-[hash]' }),
     assetNames: 'assets/[name]-[hash]',
-    splitting: true,
+    splitting: !noSplitting,
     bundle: true,
     loader: { '.woff2': 'file' },
     minify: true,
