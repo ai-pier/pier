@@ -74,3 +74,18 @@ pnpm pier read --workspace "$SESSION_ID"
 - 中心持久化设备身份、最近一次完整的目录快照及事件游标。链路恢复后从确认过的游标继续。超过保留窗口时，节点发布新基线，中心据此通知客户端重读源详情。
 - 读取、续聊、审批和中断到原设备执行。中心保存请求 ID 与转发路由，原设备保存操作结果。原生项目目录、会话占用、模型和权限限制继续适用。[运行时扩展](runtime-extensions.md)
 - 每台节点各有配对凭证。中心保存凭证哈希，节点的本机状态目录包含自己的凭证。设备链路使用 WebSocket 和 JSON-RPC。浏览器用 SSE 接收会话事件。
+
+## 生产托管与 SQLite WAL 运维
+
+通过 `Dockerfile.hub` 部署托管汇总中心时，建议遵循以下生产实践（完整配置示例见 [`packages/hub/README.md`](../packages/hub/README.md)）：
+
+- **健康探针**：服务暴露只读无鉴权探针 `GET /healthz`（进程存活与版本号）和 `GET /readyz`（检查核心 SQLite 存储就绪状态，停机排空或存储不可用时返回 `503`）。`Dockerfile.hub` 已内置基于 `/healthz` 的 `HEALTHCHECK`。
+- **配置化插件与 Webhook 安全头白名单**：默认加载 0 插件；构建镜像时可通过 `--build-arg PIER_PLUGINS=@ai-pier/plugin-matters` 预装并在运行期通过 `-e PIER_PLUGINS=...` 按需启用。如需将灰度泳道或链路追踪头透传至同步鉴权 Webhook，可通过 `PIER_WEBHOOK_FORWARD_HEADERS` 指定白名单（系统硬编码屏蔽 `authorization`、`cookie`、`host`、`content-length`、`transfer-encoding`、`connection`、`x-forwarded-*` 及 `x-pier-*` 等敏感头）。
+- **优雅停机与 SQLite WAL Checkpoint**：将 `PIER_STATE_DIR`（默认 `/data/state`）挂载到单写者本地块存储（避免 NFS/SMB 多写者共享 WAL）。`Dockerfile.hub` 直接以 PID 1 运行 `pier serve`，收到 `SIGTERM` / `SIGINT` 后 `/readyz` 立即切为 `503`，关闭活跃连接并对 `devices.sqlite`、`journal.sqlite`、`events.sqlite` 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 后干净退出（Kubernetes 建议设置 `terminationGracePeriodSeconds >= 30`）。
+- **在线热备份**：运行期间切勿直接 `cp` 活跃 `.sqlite` 文件（未 checkpoint 的 `.sqlite-wal` 会导致副本损坏），应使用 SQLite 在线备份命令生成一致性快照：
+
+```sh
+for db in devices.sqlite journal.sqlite events.sqlite; do
+  [ -f "/data/state/$db" ] && sqlite3 "/data/state/$db" ".timeout 5000" ".backup '/backups/$db'"
+done
+```

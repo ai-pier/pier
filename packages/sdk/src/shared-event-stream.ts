@@ -1,0 +1,415 @@
+import type { EventKind, PierEvent } from '@ai-pier/core';
+import type { PierSubscriptionOptions } from './index.ts';
+
+export type SharedEventStreamState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed';
+
+export interface PierEventStreamSource {
+  subscribe(onEvent: (event: PierEvent) => void, options?: PierSubscriptionOptions): () => void;
+}
+
+type TimerHandle = ReturnType<typeof globalThis.setTimeout>;
+export type SharedStreamSetTimeout = (fn: () => void, ms: number) => TimerHandle;
+export type SharedStreamClearTimeout = (id: TimerHandle) => void;
+
+export interface SharedEventStreamOptions {
+  /** Optional durable cursor to resume from when the first subscriber connects. */
+  after?: number;
+  /** Initial reconnect delay in milliseconds (default: 1000). */
+  initialReconnectDelayMs?: number;
+  /** Maximum reconnect delay cap in milliseconds (default: 30000). */
+  maxReconnectDelayMs?: number;
+  /** Exponential backoff factor per consecutive attempt (default: 2). */
+  backoffFactor?: number;
+  /** Symmetric jitter ratio in [0, 1] to avoid thundering-herd reconnects (default: 0.25). */
+  jitterRatio?: number;
+  /**
+   * Optional grace window (ms) before closing the underlying connection when the last subscriber
+   * leaves (default: 0 = close immediately).
+   */
+  closeGraceMs?: number;
+  /** Predicate deciding whether a failed stream should auto-reconnect (default: skip 401/403). */
+  shouldReconnect?: (status?: number, closed?: boolean) => boolean;
+  /** Random source in [0, 1) for deterministic jitter in tests (default: Math.random). */
+  random?: () => number;
+  /** Timer factory override for deterministic tests. */
+  setTimeout?: SharedStreamSetTimeout;
+  /** Timer cancellation override for deterministic tests. */
+  clearTimeout?: SharedStreamClearTimeout;
+  /** Invoked when a subscriber callback throws so one consumer cannot break sibling listeners. */
+  onSubscriberError?: (error: unknown) => void;
+}
+
+export interface SharedEventSubscriptionOptions {
+  /** Filter events to a single session ID. */
+  sessionId?: string;
+  /** Alias for `sessionId`, matching `PierSubscriptionOptions`. */
+  session?: string;
+  /** Filter events to a specific list of session IDs. */
+  sessionIds?: readonly string[];
+  /** Filter events to a single event kind. */
+  type?: EventKind;
+  /** Filter events to a list of event kinds. */
+  types?: readonly EventKind[];
+  /** Optional cursor hint used only if the shared stream has not established a cursor yet. */
+  after?: number;
+  onReady?: (cursor: number, reset: boolean) => void;
+  onCatalog?: (revision: number) => void;
+  onError?: (message: string, closed: boolean, status?: number) => void;
+  onStateChange?: (state: SharedEventStreamState) => void;
+}
+
+interface SubscriberEntry {
+  onEvent: (event: PierEvent) => void;
+  sessions?: ReadonlySet<string>;
+  types?: ReadonlySet<EventKind>;
+  onReady?: (cursor: number, reset: boolean) => void;
+  onCatalog?: (revision: number) => void;
+  onError?: (message: string, closed: boolean, status?: number) => void;
+  onStateChange?: (state: SharedEventStreamState) => void;
+}
+
+const DEFAULT_INITIAL_DELAY_MS = 1_000;
+const DEFAULT_MAX_DELAY_MS = 30_000;
+const DEFAULT_BACKOFF_FACTOR = 2;
+const DEFAULT_JITTER_RATIO = 0.25;
+
+function defaultShouldReconnect(status?: number): boolean {
+  return status !== 401 && status !== 403;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function computeBackoffDelay(
+  attempt: number,
+  initialMs: number,
+  maxMs: number,
+  factor: number,
+  jitterRatio: number,
+  random: () => number,
+): number {
+  const base = Math.min(maxMs, initialMs * Math.pow(factor, Math.max(0, attempt - 1)));
+  if (jitterRatio <= 0) return Math.max(0, Math.round(base));
+  const sample = clamp(random(), 0, 1);
+  const multiplier = 1 + (sample * 2 - 1) * jitterRatio;
+  return Math.max(0, Math.min(maxMs, Math.round(base * multiplier)));
+}
+
+/**
+ * Framework-agnostic reference-counted SSE multiplexer for AI Pier.
+ *
+ * Multiple embedded widgets (attention badge, device list, multiple session panels) can share one
+ * underlying `PierClient.subscribe` connection instead of exhausting per-origin browser SSE limits.
+ */
+export class SharedEventStream {
+  private readonly source: PierEventStreamSource;
+  private readonly initialDelayMs: number;
+  private readonly maxDelayMs: number;
+  private readonly backoffFactor: number;
+  private readonly jitterRatio: number;
+  private readonly closeGraceMs: number;
+  private readonly shouldReconnect: (status?: number, closed?: boolean) => boolean;
+  private readonly random: () => number;
+  private readonly scheduleTimeout: SharedStreamSetTimeout;
+  private readonly cancelTimeout: SharedStreamClearTimeout;
+  private readonly onSubscriberError?: (error: unknown) => void;
+
+  private readonly subscribers = new Set<SubscriberEntry>();
+  private _state: SharedEventStreamState = 'idle';
+  private _lastCursor: number | undefined;
+  private _reconnectAttempts = 0;
+  private disposed = false;
+  private generation = 0;
+  private stopUnderlying?: () => void;
+  private reconnectTimer?: ReturnType<typeof globalThis.setTimeout>;
+  private closeGraceTimer?: ReturnType<typeof globalThis.setTimeout>;
+
+  constructor(source: PierEventStreamSource, options: SharedEventStreamOptions = {}) {
+    this.source = source;
+    this._lastCursor =
+      options.after !== undefined && Number.isSafeInteger(options.after)
+        ? options.after
+        : undefined;
+    this.initialDelayMs = Math.max(0, options.initialReconnectDelayMs ?? DEFAULT_INITIAL_DELAY_MS);
+    this.maxDelayMs = Math.max(
+      this.initialDelayMs,
+      options.maxReconnectDelayMs ?? DEFAULT_MAX_DELAY_MS,
+    );
+    this.backoffFactor = Math.max(1, options.backoffFactor ?? DEFAULT_BACKOFF_FACTOR);
+    this.jitterRatio = clamp(options.jitterRatio ?? DEFAULT_JITTER_RATIO, 0, 1);
+    this.closeGraceMs = Math.max(0, options.closeGraceMs ?? 0);
+    this.shouldReconnect = options.shouldReconnect ?? defaultShouldReconnect;
+    this.random = options.random ?? Math.random;
+    this.scheduleTimeout =
+      options.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms));
+    this.cancelTimeout = options.clearTimeout ?? ((id: TimerHandle) => globalThis.clearTimeout(id));
+    this.onSubscriberError = options.onSubscriberError;
+  }
+
+  get state(): SharedEventStreamState {
+    return this._state;
+  }
+
+  get subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
+  get lastCursor(): number | undefined {
+    return this._lastCursor;
+  }
+
+  get reconnectAttempts(): number {
+    return this._reconnectAttempts;
+  }
+
+  /**
+   * Register a subscriber on the shared stream. Opens the underlying SSE connection when the
+   * first subscriber arrives and closes it cleanly when the last subscriber unsubscribes.
+   */
+  subscribe = (
+    onEvent: (event: PierEvent) => void,
+    options: SharedEventSubscriptionOptions = {},
+  ): (() => void) => {
+    if (this.disposed) {
+      throw new Error('SharedEventStream has been closed');
+    }
+
+    const sessionList: string[] = [];
+    if (options.sessionId) sessionList.push(options.sessionId);
+    if (options.session) sessionList.push(options.session);
+    if (options.sessionIds?.length) sessionList.push(...options.sessionIds);
+
+    const typeList: EventKind[] = [];
+    if (options.type) typeList.push(options.type);
+    if (options.types?.length) typeList.push(...options.types);
+
+    if (
+      this._lastCursor === undefined &&
+      options.after !== undefined &&
+      Number.isSafeInteger(options.after)
+    ) {
+      this._lastCursor = options.after;
+    }
+
+    const entry: SubscriberEntry = {
+      onEvent,
+      sessions: sessionList.length ? new Set(sessionList) : undefined,
+      types: typeList.length ? new Set(typeList) : undefined,
+      onReady: options.onReady,
+      onCatalog: options.onCatalog,
+      onError: options.onError,
+      onStateChange: options.onStateChange,
+    };
+
+    if (this.closeGraceTimer !== undefined) {
+      this.cancelTimeout(this.closeGraceTimer);
+      this.closeGraceTimer = undefined;
+    }
+
+    this.subscribers.add(entry);
+
+    if (this._state === 'idle' || (this._state === 'closed' && !this.disposed)) {
+      this.connect();
+    } else if (this._state === 'open') {
+      this.invokeCallback(() => entry.onStateChange?.('open'));
+      const cursor = this._lastCursor;
+      if (cursor !== undefined && entry.onReady) {
+        queueMicrotask(() => {
+          if (this.subscribers.has(entry) && this._state === 'open') {
+            this.invokeCallback(() => entry.onReady?.(cursor, false));
+          }
+        });
+      }
+    } else {
+      this.invokeCallback(() => entry.onStateChange?.(this._state));
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (!this.subscribers.delete(entry)) return;
+      if (this.subscribers.size === 0 && !this.disposed) {
+        if (this.closeGraceMs > 0) {
+          this.closeGraceTimer = this.scheduleTimeout(() => {
+            this.closeGraceTimer = undefined;
+            if (this.subscribers.size === 0 && !this.disposed) {
+              this.teardownToIdle();
+            }
+          }, this.closeGraceMs);
+        } else {
+          this.teardownToIdle();
+        }
+      }
+    };
+  };
+
+  /** Permanently close the shared stream, cancel pending timers, and release all subscribers. */
+  close = (): void => {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearTimers();
+    this.stopCurrentUnderlying();
+    this._reconnectAttempts = 0;
+    this.setState('closed');
+    this.subscribers.clear();
+  };
+
+  private invokeCallback(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      this.onSubscriberError?.(error);
+    }
+  }
+
+  private setState(next: SharedEventStreamState): void {
+    if (this._state === next) return;
+    this._state = next;
+    for (const sub of [...this.subscribers]) {
+      if (!this.subscribers.has(sub)) continue;
+      this.invokeCallback(() => sub.onStateChange?.(next));
+    }
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== undefined) {
+      this.cancelTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    if (this.closeGraceTimer !== undefined) {
+      this.cancelTimeout(this.closeGraceTimer);
+      this.closeGraceTimer = undefined;
+    }
+  }
+
+  private stopCurrentUnderlying(): void {
+    this.generation += 1;
+    const stop = this.stopUnderlying;
+    this.stopUnderlying = undefined;
+    if (stop) {
+      try {
+        stop();
+      } catch {
+        // Ignore teardown errors from an already-closed EventSource/stream.
+      }
+    }
+  }
+
+  private teardownToIdle(): void {
+    this.clearTimers();
+    this.stopCurrentUnderlying();
+    this._reconnectAttempts = 0;
+    this.setState('idle');
+  }
+
+  private connect(): void {
+    if (this.disposed || this.subscribers.size === 0) return;
+    this.clearTimers();
+    this.stopCurrentUnderlying();
+
+    const gen = this.generation;
+    this.setState(this._reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
+
+    const handleFailure = (message: string, closed: boolean, status?: number) => {
+      if (gen !== this.generation || this.disposed) return;
+
+      for (const sub of [...this.subscribers]) {
+        if (!this.subscribers.has(sub)) continue;
+        this.invokeCallback(() => sub.onError?.(message, closed, status));
+      }
+
+      if (this.subscribers.size === 0 || this.disposed) {
+        if (!this.disposed) this.teardownToIdle();
+        return;
+      }
+
+      this.stopCurrentUnderlying();
+
+      if (!this.shouldReconnect(status, closed)) {
+        this._reconnectAttempts = 0;
+        this.setState('closed');
+        return;
+      }
+
+      this._reconnectAttempts += 1;
+      const delayMs = computeBackoffDelay(
+        this._reconnectAttempts,
+        this.initialDelayMs,
+        this.maxDelayMs,
+        this.backoffFactor,
+        this.jitterRatio,
+        this.random,
+      );
+      this.setState('reconnecting');
+      this.reconnectTimer = this.scheduleTimeout(() => {
+        this.reconnectTimer = undefined;
+        if (!this.disposed && this.subscribers.size > 0) {
+          this.connect();
+        }
+      }, delayMs);
+    };
+
+    try {
+      const stop = this.source.subscribe(
+        (event) => {
+          if (gen !== this.generation || this.disposed) return;
+          if (Number.isSafeInteger(event.cursor)) {
+            this._lastCursor =
+              this._lastCursor === undefined
+                ? event.cursor
+                : Math.max(this._lastCursor, event.cursor);
+          }
+          for (const sub of [...this.subscribers]) {
+            if (!this.subscribers.has(sub)) continue;
+            if (sub.sessions && !sub.sessions.has(event.sessionId)) continue;
+            if (sub.types && !sub.types.has(event.type)) continue;
+            this.invokeCallback(() => sub.onEvent(event));
+          }
+        },
+        {
+          ...(this._lastCursor !== undefined && { after: this._lastCursor }),
+          onReady: (cursor, reset) => {
+            if (gen !== this.generation || this.disposed) return;
+            if (Number.isSafeInteger(cursor)) {
+              this._lastCursor = cursor;
+            }
+            this._reconnectAttempts = 0;
+            this.setState('open');
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              this.invokeCallback(() => sub.onReady?.(cursor, reset));
+            }
+          },
+          onCatalog: (revision) => {
+            if (gen !== this.generation || this.disposed) return;
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              this.invokeCallback(() => sub.onCatalog?.(revision));
+            }
+          },
+          onError: (message, closed, status) => {
+            handleFailure(message, closed, status);
+          },
+        },
+      );
+      if (gen === this.generation && !this.disposed) {
+        this.stopUnderlying = stop;
+      } else {
+        stop();
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      handleFailure(message, true);
+    }
+  }
+}
+
+/** Create a reference-counted shared SSE stream backed by a single `PierClient.subscribe` link. */
+export function createSharedEventStream(
+  client: PierEventStreamSource,
+  options?: SharedEventStreamOptions,
+): SharedEventStream {
+  return new SharedEventStream(client, options);
+}

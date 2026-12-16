@@ -11,6 +11,7 @@ export {
 } from './SessionEmbed.tsx';
 export { SubmissionPreview, type SubmissionPreviewProps } from './SubmissionPreview.tsx';
 export type { FlowContext, MessageFlowProps, MessageRenderers, Renderer } from './MessageFlow.tsx';
+export type { ParsedSessionMention } from '@ai-pier/core';
 export type { PierHtmlLoader } from './flow/Visualization.tsx';
 export { TurnImages } from './TurnImages.tsx';
 export type { PierImageLoader, LocalImagePreview, TurnImage } from './image-loader.ts';

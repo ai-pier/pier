@@ -49,6 +49,9 @@ const effortNamesEn: Record<string, string> = {
 const knownPermissionLabelsEn: Record<string, string> = {
   dontAsk: 'Auto Deny',
   acceptEdits: 'Auto-Accept Edits',
+  'accept-edits': 'Auto-Accept Edits',
+  auto: 'Auto Mode',
+  default: 'Default',
   plan: 'Plan Mode',
   bypassPermissions: 'Full Access',
   'full-access': 'Full Access',
@@ -70,6 +73,9 @@ const effortNames: Record<string, string> = {
 const knownPermissionLabels: Record<string, string> = {
   dontAsk: '自动拒绝',
   acceptEdits: '自动接受编辑',
+  'accept-edits': '自动接受编辑',
+  auto: '自动模式',
+  default: '默认（请求批准）',
   plan: '计划模式',
   bypassPermissions: '完全访问',
   'full-access': '完全访问',
@@ -242,18 +248,19 @@ export function ExecutionPanel({
   const permMap = isEn ? knownPermissionLabelsEn : knownPermissionLabels;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
 
-  const selectedPermission = permissionsQuery.data?.find((m) => m.id === permissionMode);
+  const effectivePermissionId = permissionMode ?? modelCurrent?.permissionMode;
+  const selectedPermission = permissionsQuery.data?.find((m) => m.id === effectivePermissionId);
   const defaultPermission = permissionsQuery.data?.find((m) => m.isDefault);
   const permissionLabel = showPermissions
     ? (selectedPermission?.label ??
-      (permissionMode
-        ? (permMap[permissionMode] ?? permissionMode)
+      (effectivePermissionId
+        ? (permMap[effectivePermissionId] ?? effectivePermissionId)
         : (defaultPermission?.label ?? (isEn ? 'Default' : '默认权限'))))
     : undefined;
   const isElevatedPermission =
-    permissionMode === 'bypassPermissions' ||
-    permissionMode === 'full-access' ||
-    (!permissionMode &&
+    effectivePermissionId === 'bypassPermissions' ||
+    effectivePermissionId === 'full-access' ||
+    (!effectivePermissionId &&
       (defaultPermission?.id === 'bypassPermissions' || defaultPermission?.id === 'full-access'));
 
   const showModelSection =
@@ -888,7 +895,7 @@ export function ExecutionPanel({
                                 onClick={() => {
                                   if (
                                     item.requiresConfirmation &&
-                                    permissionMode !== item.id &&
+                                    effectivePermissionId !== item.id &&
                                     !window.confirm(
                                       '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
                                     )

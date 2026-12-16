@@ -3,11 +3,20 @@ set -euo pipefail
 umask 077
 
 readonly node_version=24.17.0
-readonly registry=${PIER_NPM_REGISTRY:-https://registry.npmjs.org}
-readonly runtime_mirror=${PIER_NODE_MIRROR:-https://nodejs.org/dist}
+registry=${PIER_NPM_REGISTRY:-https://registry.npmjs.org}
+runtime_mirror=${PIER_NODE_MIRROR:-https://nodejs.org/dist}
+cli_version=${PIER_CLI_VERSION:-latest}
 readonly install_root=${PIER_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ai-pier}
 runtime_stage=''
 cli_stage=''
+
+hub_origin=''
+pair_code=''
+invitation_link=''
+enroll_token=''
+device_name=''
+cert_pin=''
+passthrough_args=()
 
 cleanup() {
   if [[ -n "$runtime_stage" ]]; then rm -rf -- "$runtime_stage"; fi
@@ -19,6 +28,148 @@ fail() {
   printf '%s\n' "$1" >&2
   exit 1
 }
+
+usage() {
+  cat <<'EOF'
+Usage: install.sh [options]
+
+Options:
+  --hub <origin>          Hub origin URL to pair with after installation
+  --pair <code>           One-time pairing code from the Hub (requires --hub)
+  --invitation <link>     Full pier://pair invitation link
+  --token <token>         Bearer token for direct Hub enrollment (requires --hub)
+  --name <name>           Optional device display name
+  --pin <sha256>          Optional HTTPS certificate SHA-256 fingerprint
+  --registry <url>        npm registry URL (default: https://registry.npmjs.org)
+  --node-mirror <url>     Node.js download mirror (default: https://nodejs.org/dist)
+  --cli-version <ver>     @ai-pier/cli version or dist-tag when installing from npm
+  --no-open               Do not open browser when launching standalone workspace
+  -h, --help              Show this help message
+EOF
+}
+
+require_value() {
+  if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+    fail "参数 $1 缺少有效取值。"
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --hub)
+      require_value "$@"
+      hub_origin=$2
+      shift 2
+      ;;
+    --hub=*)
+      hub_origin=${1#*=}
+      [[ -n "$hub_origin" ]] || fail '参数 --hub 缺少有效取值。'
+      shift
+      ;;
+    --pair)
+      require_value "$@"
+      pair_code=$2
+      shift 2
+      ;;
+    --pair=*)
+      pair_code=${1#*=}
+      [[ -n "$pair_code" ]] || fail '参数 --pair 缺少有效取值。'
+      shift
+      ;;
+    --invitation)
+      require_value "$@"
+      invitation_link=$2
+      shift 2
+      ;;
+    --invitation=*)
+      invitation_link=${1#*=}
+      [[ -n "$invitation_link" ]] || fail '参数 --invitation 缺少有效取值。'
+      shift
+      ;;
+    --token)
+      require_value "$@"
+      enroll_token=$2
+      shift 2
+      ;;
+    --token=*)
+      enroll_token=${1#*=}
+      [[ -n "$enroll_token" ]] || fail '参数 --token 缺少有效取值。'
+      shift
+      ;;
+    --name)
+      require_value "$@"
+      device_name=$2
+      shift 2
+      ;;
+    --name=*)
+      device_name=${1#*=}
+      [[ -n "$device_name" ]] || fail '参数 --name 缺少有效取值。'
+      shift
+      ;;
+    --pin)
+      require_value "$@"
+      cert_pin=$2
+      shift 2
+      ;;
+    --pin=*)
+      cert_pin=${1#*=}
+      [[ -n "$cert_pin" ]] || fail '参数 --pin 缺少有效取值。'
+      shift
+      ;;
+    --registry)
+      require_value "$@"
+      registry=$2
+      shift 2
+      ;;
+    --registry=*)
+      registry=${1#*=}
+      [[ -n "$registry" ]] || fail '参数 --registry 缺少有效取值。'
+      shift
+      ;;
+    --node-mirror)
+      require_value "$@"
+      runtime_mirror=$2
+      shift 2
+      ;;
+    --node-mirror=*)
+      runtime_mirror=${1#*=}
+      [[ -n "$runtime_mirror" ]] || fail '参数 --node-mirror 缺少有效取值。'
+      shift
+      ;;
+    --cli-version)
+      require_value "$@"
+      cli_version=$2
+      shift 2
+      ;;
+    --cli-version=*)
+      cli_version=${1#*=}
+      [[ -n "$cli_version" ]] || fail '参数 --cli-version 缺少有效取值。'
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        passthrough_args+=("$1")
+        shift
+      done
+      ;;
+    *)
+      passthrough_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "$pair_code" && -z "$hub_origin" ]]; then
+  fail '参数 --pair 必须与 --hub <origin> 同时提供。'
+fi
+if [[ -n "$enroll_token" && -z "$hub_origin" ]]; then
+  fail '参数 --token 必须与 --hub <origin> 同时提供。'
+fi
 
 checksum256() {
   local result
@@ -51,10 +202,26 @@ case "$(uname -s)/$(uname -m)" in
 esac
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-cli_package=${PIER_CLI_PACKAGE:-$script_dir/ai-pier-cli-0.1.0.tgz}
-[[ -f "$cli_package" ]] || fail '找不到 Pier CLI 安装包。请将安装包放在脚本旁边，或设置 PIER_CLI_PACKAGE。'
-cli_package=$(cd -- "$(dirname -- "$cli_package")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$cli_package")")
-cli_digest=$(checksum256 "$cli_package") || fail '无法读取 Pier CLI 安装包。'
+cli_package=''
+if [[ -n "${PIER_CLI_PACKAGE:-}" ]]; then
+  [[ -f "$PIER_CLI_PACKAGE" ]] || fail '找不到 PIER_CLI_PACKAGE 指定的 Pier CLI 安装包。'
+  cli_package=$(cd -- "$(dirname -- "$PIER_CLI_PACKAGE")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$PIER_CLI_PACKAGE")")
+  cli_digest=$(checksum256 "$cli_package") || fail '无法读取 Pier CLI 安装包。'
+else
+  for candidate in "$script_dir"/ai-pier-cli-*.tgz; do
+    if [[ -f "$candidate" ]]; then
+      cli_package=$(cd -- "$(dirname -- "$candidate")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$candidate")")
+      cli_digest=$(checksum256 "$cli_package") || fail '无法读取 Pier CLI 安装包。'
+      break
+    fi
+  done
+fi
+
+if [[ -z "$cli_package" ]]; then
+  cli_package="@ai-pier/cli@${cli_version}"
+  cli_digest=$(printf '%s|%s' "$cli_package" "$registry" | checksum256 -)
+fi
+
 module_dir=${PIER_RUNTIME_PACKAGE_DIR:-$script_dir}
 module_dir=$(cd -- "$module_dir" && pwd -P) || fail '找不到运行时安装包目录。'
 extra_scopes=()
@@ -193,5 +360,18 @@ export PIER_LOG_LEVEL=${PIER_LOG_LEVEL:-warn}
 if [[ -z "${PIER_RUNTIME_CONFIG:-}" && -f "$release/runtimes.json" ]]; then
   export PIER_RUNTIME_CONFIG="$release/runtimes.json"
 fi
+
+if [[ -n "$hub_origin" || -n "$invitation_link" ]]; then
+  connect_args=(connect)
+  if [[ -n "$hub_origin" ]]; then connect_args+=(--hub "$hub_origin"); fi
+  if [[ -n "$pair_code" ]]; then connect_args+=(--pair "$pair_code"); fi
+  if [[ -n "$invitation_link" ]]; then connect_args+=(--invitation "$invitation_link"); fi
+  if [[ -n "$enroll_token" ]]; then connect_args+=(--token "$enroll_token"); fi
+  if [[ -n "$device_name" ]]; then connect_args+=(--name "$device_name"); fi
+  if [[ -n "$cert_pin" ]]; then connect_args+=(--pin "$cert_pin"); fi
+  printf '%s\n' '正在连接 Pier 汇总中心…'
+  exec "$node_bin" "$release/$bin_path" "${connect_args[@]}" "${passthrough_args[@]+"${passthrough_args[@]}"}"
+fi
+
 printf '%s\n' '正在打开 Pier…'
-exec "$node_bin" "$release/$bin_path" start "$@"
+exec "$node_bin" "$release/$bin_path" start "${passthrough_args[@]+"${passthrough_args[@]}"}"

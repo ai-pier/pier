@@ -11,8 +11,10 @@ import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { MattersClient } from './client.ts';
 import {
+  matterDefaultPermissionModes,
   matterSessionRoles,
   matterSessionWorkStates,
+  type MatterDefaultPermissionMode,
   type MatterSessionRole,
   type MatterSessionWorkState,
 } from './model.ts';
@@ -45,10 +47,22 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--summary <text>', '事项背景与目标说明')
     .option('--max-auto-rounds <n>', '默认自动推进打回上限（0-10）')
     .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
+    .addOption(
+      new Option(
+        '--permission-mode <mode>',
+        '事项默认权限策略（可选，按目标运行时对称映射）',
+      ).choices([...matterDefaultPermissionModes]),
+    )
     .action(
       async (
         title: string,
-        opts: { parent?: string; summary?: string; maxAutoRounds?: string; autoWake?: boolean },
+        opts: {
+          parent?: string;
+          summary?: string;
+          maxAutoRounds?: string;
+          autoWake?: boolean;
+          permissionMode?: MatterDefaultPermissionMode;
+        },
       ) =>
         output(
           await client().createMatter({
@@ -60,6 +74,7 @@ export function registerCli(ctx: PierPluginCliContext) {
                 defaultMaxAutoRounds: Number(opts.maxAutoRounds),
               }),
               ...(opts.autoWake === false && { autoWakeSupervisors: false }),
+              ...(opts.permissionMode && { defaultPermissionMode: opts.permissionMode }),
             },
           }),
         ),

@@ -6,6 +6,7 @@ import { PierError } from '@ai-pier/core';
 import {
   delegationStatuses,
   matterContextModes,
+  matterDefaultPermissionModes,
   matterLimits,
   matterMemoryKeyPattern,
   defaultMatterContextMode,
@@ -21,6 +22,7 @@ import {
   type InheritedMemoryGroup,
   type Matter,
   type MatterContextMode,
+  type MatterDefaultPermissionMode,
   type MatterDelegation,
   type MatterEscalation,
   type MatterMemoryEntry,
@@ -61,6 +63,7 @@ interface MatterRow {
   status: string;
   default_max_auto_rounds: number;
   auto_wake_supervisors: number;
+  default_permission_mode: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -141,7 +144,26 @@ function cleanOptional(value: string | undefined, label: string, maxChars: numbe
   return trimmed;
 }
 
+function cleanDefaultPermissionMode(
+  value: MatterDefaultPermissionMode | null | undefined,
+  fallback?: MatterDefaultPermissionMode,
+): MatterDefaultPermissionMode | undefined {
+  if (value === undefined) return fallback;
+  if (value === null) return undefined;
+  if (!matterDefaultPermissionModes.includes(value)) {
+    throw new PierError('invalid_request', '事项默认权限模式无效。', 400);
+  }
+  return value;
+}
+
 function mapMatter(row: MatterRow): Matter {
+  const defaultPermissionMode =
+    row.default_permission_mode &&
+    matterDefaultPermissionModes.includes(
+      row.default_permission_mode as MatterDefaultPermissionMode,
+    )
+      ? (row.default_permission_mode as MatterDefaultPermissionMode)
+      : undefined;
   return {
     id: row.id,
     parentId: row.parent_id,
@@ -153,6 +175,7 @@ function mapMatter(row: MatterRow): Matter {
     policy: {
       defaultMaxAutoRounds: row.default_max_auto_rounds,
       autoWakeSupervisors: row.auto_wake_supervisors === 1,
+      ...(defaultPermissionMode && { defaultPermissionMode }),
     },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -314,6 +337,7 @@ export class MattersStore {
         status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
         default_max_auto_rounds INTEGER NOT NULL DEFAULT 3,
         auto_wake_supervisors INTEGER NOT NULL DEFAULT 1,
+        default_permission_mode TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -362,6 +386,14 @@ export class MattersStore {
       CREATE INDEX IF NOT EXISTS matter_delegations_supervisor ON matter_delegations(supervisor_session_id);
       CREATE INDEX IF NOT EXISTS matter_delegations_child ON matter_delegations(child_session_id);`);
     // Safe migration for pre-existing matters.sqlite databases.
+    const matterCols = new Set(
+      (this.db.prepare("PRAGMA table_info('matters')").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!matterCols.has('default_permission_mode')) {
+      this.db.exec('ALTER TABLE matters ADD COLUMN default_permission_mode TEXT');
+    }
     const bindingCols = new Set(
       (
         this.db.prepare("PRAGMA table_info('matter_sessions')").all() as Array<{ name: string }>
@@ -496,12 +528,16 @@ export class MattersStore {
       matterLimits.defaultMaxAutoRounds,
     );
     const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
+    const defaultPermissionMode = cleanDefaultPermissionMode(
+      input.policy?.defaultPermissionMode,
+      undefined,
+    );
     const id = randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO matters(id, parent_id, title, summary, status, default_max_auto_rounds, auto_wake_supervisors, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+        `INSERT INTO matters(id, parent_id, title, summary, status, default_max_auto_rounds, auto_wake_supervisors, default_permission_mode, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -510,6 +546,7 @@ export class MattersStore {
         summary,
         defaultMaxAutoRounds,
         autoWakeSupervisors ? 1 : 0,
+        defaultPermissionMode ?? null,
         now,
         now,
       );
@@ -535,18 +572,23 @@ export class MattersStore {
     if (!matterStatuses.includes(status)) {
       throw new PierError('invalid_request', '事项状态无效。', 400);
     }
+    const defaultPermissionMode = cleanDefaultPermissionMode(
+      input.policy?.defaultPermissionMode,
+      current.policy.defaultPermissionMode,
+    );
     const policy: MatterPolicy = {
       defaultMaxAutoRounds: clampRounds(
         input.policy?.defaultMaxAutoRounds,
         current.policy.defaultMaxAutoRounds,
       ),
       autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
+      ...(defaultPermissionMode && { defaultPermissionMode }),
     };
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE matters
-         SET parent_id = ?, title = ?, summary = ?, status = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, updated_at = ?
+         SET parent_id = ?, title = ?, summary = ?, status = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, default_permission_mode = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -556,6 +598,7 @@ export class MattersStore {
         status,
         policy.defaultMaxAutoRounds,
         policy.autoWakeSupervisors ? 1 : 0,
+        policy.defaultPermissionMode ?? null,
         now,
         id,
       );

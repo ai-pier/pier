@@ -314,7 +314,8 @@ test(
     }
     assert.equal(answered, 1);
     assert.equal((await center.client.operation(answerId)).sessionId, foreign.id);
-    assert.equal((await remote.client.operation(answerId)).kind, 'question');
+    const remoteAnswer = await remote.client.operation(answerId);
+    assert.equal(remoteAnswer.kind, 'question');
     await hubPage.getByTestId('session-row').filter({ hasText: 'Laptop' }).click();
     await hubPage.getByRole('main').getByText('Laptop', { exact: true }).first().waitFor();
     const remoteWork = hubPage.getByRole('main').getByTestId('work-group').first();
@@ -356,6 +357,9 @@ test(
       'remote event reaches center',
     );
     assert.equal((await center.client.read(foreign.id)).messages[0].text, 'Laptop updated');
+    // An explicit delivery targets an existing turn even when both devices remember its permissions.
+    center.journal.rememberSessionPermissionMode(foreign.id, 'review');
+    remote.journal.rememberSessionPermissionMode(remoteAnswer.sessionId, 'review');
     const queued = await center.client.send(foreign.id, 'next turn', randomUUID(), {
       delivery: { mode: 'queue', turnId: 'original' },
     });

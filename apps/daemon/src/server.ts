@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import Fastify from 'fastify';
+import Fastify, { type FastifyRequest } from 'fastify';
 import fastifySSE from '@fastify/sse';
 import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
@@ -99,6 +99,10 @@ export interface ServerDependencies {
   /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
   suggestOrigin?: () => Promise<string | undefined>;
   plugins?: readonly PierPlugin[];
+  /** Optional version reported by `GET /healthz` (falls back to package.json). */
+  version?: string;
+  /** Optional predicate returning true while the host process is draining for graceful shutdown. */
+  isShuttingDown?: () => boolean;
 }
 const params = {
   type: 'object',
@@ -524,6 +528,20 @@ const body = {
     requestId: { type: 'string', format: 'uuid' },
   },
 };
+function readDefaultServerVersion(): string {
+  for (const rel of ['../../../package.json', '../package.json']) {
+    try {
+      const pkg = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8')) as {
+        version?: unknown;
+      };
+      if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return '0.0.0-dev';
+}
+
 export function buildServer({
   service,
   journal,
@@ -538,7 +556,10 @@ export function buildServer({
   onEvent,
   suggestOrigin,
   plugins = [],
+  version,
+  isShuttingDown,
 }: ServerDependencies) {
+  const serverVersion = version?.trim() || readDefaultServerVersion();
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
   const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
   const providerStore = providers ?? new ProviderStore(journal.directory, process.env);
@@ -750,13 +771,32 @@ export function buildServer({
     );
   }
 
+  function applyRememberedPermissionMode(
+    sessionId: string,
+    replySelection?: ReplySettings,
+  ): ReplySettings | undefined {
+    if (replySelection?.permissionMode) return replySelection;
+    const remembered = journal.sessionPermissionMode(sessionId);
+    if (!remembered) return replySelection;
+    return { ...replySelection, permissionMode: remembered };
+  }
+
+  function withRememberedPermission(sessionId: string, detail: Detail): Detail {
+    const replySelection = applyRememberedPermissionMode(sessionId, detail.replySelection);
+    return replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
+  }
+
   async function sendSystemCallbackMessage(
     sessionId: string,
     text: string,
     requestId: string,
   ): Promise<Receipt> {
+    const effectiveSettings = applyRememberedPermissionMode(sessionId, undefined);
     if (service instanceof FederatedService && parseRemote(sessionId)) {
-      return (await service.dispatchRemote(sessionId, 'message', requestId, { text })) as Receipt;
+      return (await service.dispatchRemote(sessionId, 'message', requestId, {
+        text,
+        ...(effectiveSettings && { settings: effectiveSettings }),
+      })) as Receipt;
     }
     if (hub?.store.operationRoute(requestId)) {
       throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
@@ -765,7 +805,7 @@ export function buildServer({
       sessionId,
       text,
       undefined,
-      undefined,
+      effectiveSettings,
       requestId,
     );
     return journal.dispatch(
@@ -773,7 +813,7 @@ export function buildServer({
       text,
       requestId,
       () => deliver((update) => events.stream({ id: sessionId, cwd, agent }, requestId, update)),
-      { cwd, kind: 'message' },
+      { cwd, kind: 'message', ...(effectiveSettings && { settings: effectiveSettings }) },
     );
   }
 
@@ -814,10 +854,11 @@ export function buildServer({
     listSessions() {
       return directory.read();
     },
-    readSession(sessionId, recentTurns = 1) {
-      return events.read(sessionId, () =>
+    async readSession(sessionId, recentTurns = 1) {
+      const detail = await events.read(sessionId, () =>
         service.read(sessionId, { recentTurns, toolBodies: 'on-demand' }),
       );
+      return withRememberedPermission(sessionId, detail);
     },
     async readSessionConfiguration(sessionId) {
       const { session, provider, replySelection, canConfigureReply } = await service.read(
@@ -825,10 +866,22 @@ export function buildServer({
         { recentTurns: 1, toolBodies: 'on-demand' },
       );
       // Some runtimes expose the current selection only in the model catalog.
-      const current =
-        canConfigureReply && !replySelection
-          ? (await service.replyModels(sessionId)).current
-          : replySelection;
+      let catalogSelection: ReplySettings | undefined;
+      if (canConfigureReply && !replySelection?.model) {
+        try {
+          catalogSelection = (await service.replyModels(sessionId)).current;
+        } catch (error) {
+          if (
+            !(error instanceof PierError) ||
+            !['reply_settings_unavailable', 'read_only', 'session_read_only'].includes(error.code)
+          ) {
+            throw error;
+          }
+        }
+      }
+      const merged: ReplySettings | undefined =
+        catalogSelection || replySelection ? { ...catalogSelection, ...replySelection } : undefined;
+      const current = applyRememberedPermissionMode(sessionId, merged);
       return { session, provider, replySelection: current };
     },
     creationCapabilities(agent, deviceId) {
@@ -840,6 +893,17 @@ export function buildServer({
         };
       }
       return service.creationCapabilities(agent);
+    },
+    permissionModes(agent, deviceId) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(deviceId && deviceId !== localDeviceId);
+      if (isTargetRemote) {
+        if (!(service instanceof FederatedService)) {
+          throw new PierError('device_not_found', '设备不存在。', 404);
+        }
+        return service.remotePermissionModes(deviceId!, agent);
+      }
+      return service.permissionModes(agent);
     },
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
@@ -868,6 +932,9 @@ export function buildServer({
           })()
         : await createNativeSession(service, journal, events, creationPayload);
       if (receipt.sessionId) {
+        if (isTargetRemote && input.settings?.permissionMode) {
+          journal.rememberSessionPermissionMode(receipt.sessionId, input.settings.permissionMode);
+        }
         await notifySessionCreated({
           sessionId: receipt.sessionId,
           agent: input.agent,
@@ -973,6 +1040,23 @@ export function buildServer({
       },
       requestId: req.id,
     });
+  });
+  // Standard unauthenticated read-only liveness & readiness probes for containers / load balancers.
+  app.get('/healthz', async () => ({
+    ok: true,
+    status: 'alive',
+    version: serverVersion,
+  }));
+  app.get('/readyz', async (_req, reply) => {
+    const draining = shutdown.signal.aborted || Boolean(isShuttingDown?.());
+    if (draining) {
+      return reply.code(503).send({ ok: false, status: 'shutting_down' });
+    }
+    const ready = journal.ping() && events.ping() && (hub ? hub.store.ping() : true);
+    if (!ready) {
+      return reply.code(503).send({ ok: false, status: 'not_ready' });
+    }
+    return { ok: true, status: 'ready' };
   });
   if (hub) {
     app.post<{ Body: { code: string; deviceId: string; name: string; token: string } }>(
@@ -1184,6 +1268,7 @@ export function buildServer({
     principal: HubPrincipal,
     action: HubSessionAction,
     sessionId: string,
+    request?: FastifyRequest,
   ) {
     if (principal.role === 'admin') return;
     const { deviceId, ownerId } = resolveSessionOwner(hub, sessionId);
@@ -1192,6 +1277,7 @@ export function buildServer({
         sessionId,
         deviceId,
         ownerId,
+        ...(request && { request }),
       });
       if (!allowed) throw new PierError('session_access_denied', '无权访问此会话。', 403);
       return;
@@ -1282,7 +1368,7 @@ export function buildServer({
             req.query as Record<string, unknown> | undefined,
           );
           if (check) {
-            await authorizePrincipalSession(principal, check.action, check.sessionId);
+            await authorizePrincipalSession(principal, check.action, check.sessionId, req);
           }
         }
       });
@@ -1842,7 +1928,7 @@ export function buildServer({
               directory,
               authorizeMention:
                 principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId)
+                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId, req)
                   : undefined,
             })
           : undefined;
@@ -1865,6 +1951,12 @@ export function buildServer({
               return createNativeSession(service, journal, events, effectiveCreation);
             })();
         if (receipt.sessionId) {
+          if (isTargetRemote && effectiveCreation.settings?.permissionMode) {
+            journal.rememberSessionPermissionMode(
+              receipt.sessionId,
+              effectiveCreation.settings.permissionMode,
+            );
+          }
           await notifySessionCreated({
             sessionId: receipt.sessionId,
             agent: effectiveCreation.agent,
@@ -2008,7 +2100,7 @@ export function buildServer({
           for (const id of req.body.sessionIds) {
             if (principal?.role === 'user') {
               try {
-                await authorizePrincipalSession(principal, 'read', id);
+                await authorizePrincipalSession(principal, 'read', id, req);
               } catch {
                 statuses.push({ sessionId: id, found: false });
                 continue;
@@ -2131,8 +2223,9 @@ export function buildServer({
             recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
             toolBodies: req.query.toolBodies,
           };
-          const rawDetail = await events.read(req.params.id, () =>
-            service.read(req.params.id, options),
+          const rawDetail = withRememberedPermission(
+            req.params.id,
+            await events.read(req.params.id, () => service.read(req.params.id, options)),
           );
           const grant = shareGrants.get(req);
           const detail = grant ? sanitizeSharedDetail(rawDetail, grant) : rawDetail;
@@ -2281,7 +2374,7 @@ export function buildServer({
               directory,
               authorizeMention:
                 principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId)
+                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId, req)
                   : undefined,
             });
             text = resolved.text;
@@ -2324,6 +2417,9 @@ export function buildServer({
               }
             }
           };
+          const effectiveSettings = delivery
+            ? settings
+            : applyRememberedPermissionMode(req.params.id, settings);
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
             const remoteReceipt = await service.dispatchRemote(
               req.params.id,
@@ -2333,9 +2429,15 @@ export function buildServer({
                 text,
                 ...(delivery && { delivery }),
                 ...(images?.length && { images }),
-                ...(settings && { settings }),
+                ...(effectiveSettings && { settings: effectiveSettings }),
               },
             );
+            if (effectiveSettings?.permissionMode) {
+              journal.rememberSessionPermissionMode(
+                req.params.id,
+                effectiveSettings.permissionMode,
+              );
+            }
             await commitSendDelivered();
             return remoteReceipt;
           }
@@ -2346,7 +2448,7 @@ export function buildServer({
             req.params.id,
             text,
             images,
-            settings,
+            effectiveSettings,
             requestId,
             delivery,
           );
@@ -2364,7 +2466,7 @@ export function buildServer({
                 events.stream({ id: req.params.id, cwd, agent }, requestId, update),
               );
             },
-            { cwd, kind: 'message', images: fingerprints, settings, delivery },
+            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
           );
           await commitSendDelivered();
           req.log.info(
@@ -2413,19 +2515,27 @@ export function buildServer({
               directory,
               authorizeMention:
                 principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId)
+                  ? (targetId) => authorizePrincipalSession(principal, 'read', targetId, req)
                   : undefined,
             });
             text = resolved.text;
           }
-          if (service instanceof FederatedService && parseRemote(req.params.id))
-            return service.remoteFork(req.params.id, {
+          if (service instanceof FederatedService && parseRemote(req.params.id)) {
+            const remoteReceipt = await service.remoteFork(req.params.id, {
               text,
               images,
               settings,
               pierMcp,
               requestId,
             });
+            if (remoteReceipt.sessionId && settings?.permissionMode) {
+              journal.rememberSessionPermissionMode(
+                remoteReceipt.sessionId,
+                settings.permissionMode,
+              );
+            }
+            return remoteReceipt;
+          }
           if (hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           const prepared = await service.prepareFork(req.params.id, {
@@ -2757,7 +2867,7 @@ export function buildServer({
                   403,
                 );
               if (principal?.role === 'user') {
-                await authorizePrincipalSession(principal, 'read', remote.sessionId);
+                await authorizePrincipalSession(principal, 'read', remote.sessionId, req);
               }
               return remote;
             }
@@ -2768,7 +2878,7 @@ export function buildServer({
           if (grant && operation.sessionId !== grant.sessionId)
             throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
           if (principal?.role === 'user') {
-            await authorizePrincipalSession(principal, 'read', operation.sessionId);
+            await authorizePrincipalSession(principal, 'read', operation.sessionId, req);
           }
           return operation;
         },

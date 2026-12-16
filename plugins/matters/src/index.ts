@@ -8,7 +8,9 @@ import {
   PierError,
   agentIdPattern,
   pierMcpAccessModes,
+  resolveInheritedPermissionMode,
   type Agent,
+  type PermissionMode,
   type PierMcpAccess,
   type ReplySettings,
 } from '@ai-pier/core';
@@ -17,6 +19,7 @@ import {
   delegationStatuses,
   formatMatterEnvelope,
   matterContextModes,
+  matterDefaultPermissionModes,
   matterLimits,
   matterMemoryKeyPattern,
   matterSessionRoles,
@@ -26,6 +29,7 @@ import {
   defaultMatterContextMode,
   matchesMatterMember,
   matterSessionWorkStates,
+  type MatterDefaultPermissionMode,
   type MatterRosterSummary,
   type MatterContextFilter,
   type UpdateMatterSessionIndexInput,
@@ -124,9 +128,14 @@ type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
+// Permission mode maps symmetrically across runtimes & devices without silent escalation.
 export function dispatchTarget(
   input: { agent?: Agent; cwd?: string; deviceId?: string; settings?: ReplySettings },
   lead?: SupervisorConfiguration,
+  options?: {
+    targetPermissionModes?: readonly PermissionMode[];
+    policyDefaultPermissionMode?: MatterDefaultPermissionMode;
+  },
 ) {
   const agent = input.agent ?? lead?.session.agent;
   const cwd = input.cwd ?? lead?.session.cwd;
@@ -134,15 +143,30 @@ export function dispatchTarget(
   if (!agent) throw new PierError('invalid_request', '无法从主控继承运行时，请指定 agent。', 400);
   if (!cwd) throw new PierError('invalid_request', '无法从主控继承目录，请指定 cwd。', 400);
   const settings: ReplySettings = {};
-  if (lead && agent === lead.session.agent && deviceId === lead.session.device?.id) {
+  const sameDeviceAndRuntime = Boolean(
+    lead && agent === lead.session.agent && deviceId === lead.session.device?.id,
+  );
+  if (sameDeviceAndRuntime && lead) {
     const current = lead.replySelection;
     const provider = lead.provider ?? lead.session.provider ?? current?.provider;
     if (provider) settings.provider = provider;
-    if (current?.permissionMode) settings.permissionMode = current.permissionMode;
     if (!input.settings?.provider || input.settings.provider === (provider ?? 'native')) {
       if (current?.model) settings.model = current.model;
       if (current?.effort && (!input.settings?.model || input.settings.model === current.model))
         settings.effort = current.effort;
+    }
+  }
+  if (!input.settings?.permissionMode) {
+    const sourcePermissionMode =
+      lead?.replySelection?.permissionMode ?? options?.policyDefaultPermissionMode;
+    if (options?.targetPermissionModes !== undefined) {
+      const inherited = resolveInheritedPermissionMode(
+        sourcePermissionMode,
+        options.targetPermissionModes,
+      );
+      if (inherited) settings.permissionMode = inherited;
+    } else if (sameDeviceAndRuntime && lead?.replySelection?.permissionMode) {
+      settings.permissionMode = lead.replySelection.permissionMode;
     }
   }
   Object.assign(settings, input.settings);
@@ -463,6 +487,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                         maximum: matterLimits.maxAutoRounds,
                       },
                       autoWakeSupervisors: { type: 'boolean' },
+                      defaultPermissionMode: {
+                        anyOf: [
+                          { type: 'null' },
+                          { type: 'string', enum: [...matterDefaultPermissionModes] },
+                        ],
+                      },
                     },
                   },
                 },
@@ -519,6 +549,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                         maximum: matterLimits.maxAutoRounds,
                       },
                       autoWakeSupervisors: { type: 'boolean' },
+                      defaultPermissionMode: {
+                        anyOf: [
+                          { type: 'null' },
+                          { type: 'string', enum: [...matterDefaultPermissionModes] },
+                        ],
+                      },
                     },
                   },
                 },
@@ -864,7 +900,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               maxAutoRounds,
               requestId = randomUUID(),
             } = req.body;
-            store.requireMatter(matterId);
+            const matter = store.requireMatter(matterId);
             if (!goal.trim() || !text.trim())
               throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
             let lead: SupervisorConfiguration | undefined;
@@ -877,7 +913,31 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 throw error;
               }
             }
-            const target = dispatchTarget(req.body, lead);
+            const targetAgent = req.body.agent ?? lead?.session.agent;
+            const targetDeviceId = req.body.deviceId ?? lead?.session.device?.id;
+            let targetPermissionModes: readonly PermissionMode[] | undefined;
+            if (
+              targetAgent &&
+              !req.body.settings?.permissionMode &&
+              (lead?.replySelection?.permissionMode || matter.policy.defaultPermissionMode)
+            ) {
+              try {
+                targetPermissionModes = await host.permissionModes(targetAgent, targetDeviceId);
+              } catch (error) {
+                if (
+                  error instanceof PierError &&
+                  (error.code === 'permissions_unavailable' || error.code === 'source_unavailable')
+                ) {
+                  targetPermissionModes = [];
+                } else {
+                  throw error;
+                }
+              }
+            }
+            const target = dispatchTarget(req.body, lead, {
+              targetPermissionModes,
+              policyDefaultPermissionMode: matter.policy.defaultPermissionMode,
+            });
             const effectivePierMcp =
               pierMcp !== undefined
                 ? pierMcp

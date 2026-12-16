@@ -1,6 +1,7 @@
 import type {
   Agent,
   Detail,
+  PermissionMode,
   Session,
   RuntimeSource,
   PierEvent,
@@ -121,6 +122,11 @@ export interface PierPluginServerHost {
     agent: Agent,
     deviceId?: string,
   ): Promise<{ pierMcp: boolean }> | { pierMcp: boolean };
+  /** Inspect supported permission modes for a target runtime on local or remote device. */
+  permissionModes(
+    agent: Agent,
+    deviceId?: string,
+  ): Promise<readonly PermissionMode[]> | readonly PermissionMode[];
   /** Dispatch a system-originated callback message to a local or remote session without triggering human takeover. */
   sendSystemMessage(sessionId: string, text: string, requestId: string): Promise<Receipt>;
   /** Create a local or remote native session via Pier's standard creation pipeline. */

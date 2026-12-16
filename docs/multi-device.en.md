@@ -50,3 +50,18 @@ Once connected, verify the node shows **Online** in **Devices**. You can now:
 - **Offline Snapshots**: If a node disconnects, the hub preserves its last published catalog snapshot and already-opened transcripts, returning `device_offline` on write attempts until reconnection.
 - **Recovery & Replay**: Reconnecting nodes resume from their acknowledged event cursor or publish a fresh baseline if past the retention window. Operations in flight across a disconnect resolve idempotently via `requestId`.
 - **Revocation**: Revoke any node from the hub's **Devices** panel (or `pier revoke-device <deviceId>`). Each node holds an independent credential whose hash is stored on the hub.
+
+## Production Hosting & SQLite WAL Operations
+
+When deploying a managed Hub via `Dockerfile.hub` (see [`packages/hub/README.md`](../packages/hub/README.md) for full options):
+
+- **Health Probes**: `GET /healthz` (unauthenticated liveness + version) and `GET /readyz` (unauthenticated readiness checking SQLite stores; returns `503` while shutting down or when storage is unavailable). `Dockerfile.hub` ships with a built-in `/healthz` `HEALTHCHECK`.
+- **Configurable Plugins & Webhook Header Allowlist**: Zero plugins are loaded by default; pre-install optional `PierPlugin v1` packages with `--build-arg PIER_PLUGINS=...` and enable them at runtime via `PIER_PLUGINS`. Use `PIER_WEBHOOK_FORWARD_HEADERS` to allowlist safe tracing/canary headers on outbound auth/enroll/ACL webhooks (sensitive headers including `authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`, `connection`, `x-forwarded-*`, and `x-pier-*` are unconditionally blocked).
+- **Graceful Shutdown & WAL Checkpoint**: Mount `PIER_STATE_DIR` (`/data/state`) on a single-writer local/block volume (avoid NFS/SMB for SQLite WAL). `Dockerfile.hub` runs `pier serve` directly as PID 1 so `SIGTERM` / `SIGINT` flips `/readyz` to `503`, closes active streams, and runs `PRAGMA wal_checkpoint(TRUNCATE)` on `devices.sqlite`, `journal.sqlite`, and `events.sqlite` before exiting (set Kubernetes `terminationGracePeriodSeconds >= 30`).
+- **Online Hot Backups**: Never copy active `.sqlite` files directly with `cp`; use SQLite's online backup API while the Hub is running:
+
+```sh
+for db in devices.sqlite journal.sqlite events.sqlite; do
+  [ -f "/data/state/$db" ] && sqlite3 "/data/state/$db" ".timeout 5000" ".backup '/backups/$db'"
+done
+```

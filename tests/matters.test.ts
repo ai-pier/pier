@@ -16,6 +16,7 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
   type ReplySettings,
   type Detail,
+  type PermissionMode,
   formatMentionEnvelope,
   parseMentionEnvelope,
   type Activity,
@@ -27,6 +28,7 @@ import {
 import {
   computeMatterSessionIndexStatus,
   matterLimits,
+  resolveInheritedPermissionMode,
   type MatterContextSnapshot,
   formatMatterCallbackEnvelope,
   formatMatterEnvelope,
@@ -1105,7 +1107,7 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   });
   const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
   const port = new URL(base).port;
-  const env = { ...process.env, PIER_STATE_DIR: dir, PIER_PORT: port };
+  const env = { ...process.env, HOME: dir, PIER_STATE_DIR: dir, PIER_PORT: port };
 
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -1401,7 +1403,7 @@ test(
     });
     const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
     const port = new URL(base).port;
-    const env = { ...process.env, PIER_STATE_DIR: dir, PIER_PORT: port };
+    const env = { ...process.env, HOME: dir, PIER_STATE_DIR: dir, PIER_PORT: port };
     t.after(async () => {
       await daemon.close();
       await rm(dir, { recursive: true, force: true });
@@ -1594,6 +1596,14 @@ test(
     // 4. Click Matter badge in ThreadHeader -> opens MatterDrawer with inherited ancestor memory
     await page.locator('[data-testid="thread-matter-badge"]').click();
     await page.waitForSelector('[data-testid="matter-drawer"]');
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    await page.getByLabel('默认权限').selectOption('full-access');
+    await page.getByRole('button', { name: '保存修改' }).click();
+    await page.locator('.matter-meta-pills').getByText('默认权限：完全访问').waitFor();
+    assert.equal(
+      (await clientApi.getMatter(sub.id)).matter.policy.defaultPermissionMode,
+      'full-access',
+    );
     await page.getByRole('tab', { name: /共享记忆/ }).click();
     const drawerText = await page.locator('[data-testid="matter-drawer"]').textContent();
     assert.match(drawerText ?? '', /继承自 AI Pier Dev/);
@@ -1666,5 +1676,439 @@ test(
       () =>
         document.querySelector<HTMLSelectElement>('[aria-label="事项角色"]')?.value === 'member',
     );
+  },
+);
+
+test('Cross-runtime symmetric permission mode mapping never silently escalates', () => {
+  const codexModes: PermissionMode[] = [
+    { id: 'ask-user', label: '请求批准', description: 'ask' },
+    { id: 'auto-review', label: '帮我批准', description: 'auto' },
+    { id: 'full-access', label: '完全访问', description: 'full', requiresConfirmation: true },
+  ];
+  const claudeModes: PermissionMode[] = [
+    { id: 'dontAsk', label: '自动拒绝', description: 'deny' },
+    { id: 'acceptEdits', label: '自动接受编辑', description: 'auto' },
+    { id: 'plan', label: '计划模式', description: 'plan' },
+    { id: 'bypassPermissions', label: '完全访问', description: 'full', requiresConfirmation: true },
+  ];
+  const agyModes: PermissionMode[] = [
+    { id: 'default', label: '默认', description: 'ask', isDefault: true },
+    { id: 'accept-edits', label: '自动接受编辑', description: 'accept edits' },
+    { id: 'auto', label: '自动模式', description: 'auto' },
+    { id: 'plan', label: '计划模式', description: 'plan' },
+    { id: 'full-access', label: '完全访问', description: 'full', requiresConfirmation: true },
+  ];
+
+  // Symmetric cross-runtime mappings
+  assert.equal(resolveInheritedPermissionMode('full-access', claudeModes), 'bypassPermissions');
+  assert.equal(resolveInheritedPermissionMode('bypassPermissions', agyModes), 'full-access');
+  assert.equal(resolveInheritedPermissionMode('bypassPermissions', codexModes), 'full-access');
+  assert.equal(resolveInheritedPermissionMode('turbo', claudeModes), 'bypassPermissions');
+  assert.equal(resolveInheritedPermissionMode('auto', codexModes), 'auto-review');
+  assert.equal(resolveInheritedPermissionMode('auto-review', agyModes), 'auto');
+  assert.equal(resolveInheritedPermissionMode('acceptEdits', agyModes), 'accept-edits');
+  assert.equal(resolveInheritedPermissionMode('accept-edits', claudeModes), 'acceptEdits');
+  assert.equal(resolveInheritedPermissionMode('ask-user', agyModes), 'default');
+  assert.equal(resolveInheritedPermissionMode('default', codexModes), 'ask-user');
+  assert.equal(resolveInheritedPermissionMode('plan', agyModes), 'plan');
+
+  // Empty target modes (e.g. agy-app) returns undefined
+  assert.equal(resolveInheritedPermissionMode('full-access', []), undefined);
+
+  // Security red line: lower-privilege or unknown modes NEVER escalate to full-access / bypassPermissions
+  assert.equal(resolveInheritedPermissionMode('ask-user', claudeModes), undefined);
+  assert.equal(resolveInheritedPermissionMode('plan', codexModes), undefined);
+  assert.equal(resolveInheritedPermissionMode('dontAsk', codexModes), undefined);
+  assert.equal(resolveInheritedPermissionMode('unknown-custom-mode', codexModes), undefined);
+  assert.equal(
+    resolveInheritedPermissionMode('auto', [
+      { id: 'auto-review', label: 'Dangerous', description: 'full', requiresConfirmation: true },
+    ]),
+    undefined,
+  );
+});
+
+test(
+  'Matter dispatch symmetrically inherits permissions across runtimes, honors policy defaultPermissionMode, migrates legacy DB, and recalls SendJournal permissions',
+  { timeout: 45_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-perm-'));
+    const codexModes: PermissionMode[] = [
+      { id: 'ask-user', label: '请求批准', description: 'ask' },
+      { id: 'auto-review', label: '帮我批准', description: 'auto' },
+      { id: 'full-access', label: '完全访问', description: 'full', requiresConfirmation: true },
+    ];
+    const claudeModes: PermissionMode[] = [
+      { id: 'dontAsk', label: '自动拒绝', description: 'deny' },
+      { id: 'acceptEdits', label: '自动接受编辑', description: 'auto' },
+      { id: 'plan', label: '计划模式', description: 'plan' },
+      {
+        id: 'bypassPermissions',
+        label: '完全访问',
+        description: 'full',
+        requiresConfirmation: true,
+      },
+    ];
+    const agyModes: PermissionMode[] = [
+      { id: 'default', label: '默认', description: 'ask', isDefault: true },
+      { id: 'accept-edits', label: '自动接受编辑', description: 'accept edits' },
+      { id: 'auto', label: '自动模式', description: 'auto' },
+      { id: 'plan', label: '计划模式', description: 'plan' },
+      { id: 'full-access', label: '完全访问', description: 'full', requiresConfirmation: true },
+    ];
+
+    const codexMock = createReactiveMockAdapter(dir);
+    const claudeMock = createReactiveMockAdapter(dir);
+    const agyMock = createReactiveMockAdapter(dir);
+    const desktopMock = createReactiveMockAdapter(dir);
+
+    const codexAdapter: Adapter = {
+      ...codexMock.adapter,
+      agent: 'codex',
+      permissionModes: async () => codexModes,
+    };
+    const claudeAdapter: Adapter = {
+      ...claudeMock.adapter,
+      agent: 'claude',
+      permissionModes: async () => claudeModes,
+    };
+    const agyAdapter: Adapter = {
+      ...agyMock.adapter,
+      agent: 'agy',
+      permissionModes: async () => agyModes,
+    };
+    const desktopAdapter: Adapter = {
+      ...desktopMock.adapter,
+      agent: 'agy-app',
+      supportsPierMcp: false,
+      permissionModes: async () => [],
+    };
+
+    const codexFullRec = codexMock.addSession('Codex Full Lead');
+    codexMock.selections.set(codexFullRec.nativeId, {
+      model: 'gpt-5.4',
+      effort: 'high',
+      permissionMode: 'full-access',
+    });
+    const codexAskRec = codexMock.addSession('Codex Ask Lead');
+    codexMock.selections.set(codexAskRec.nativeId, { permissionMode: 'ask-user' });
+    const claudeFullRec = claudeMock.addSession('Claude Full Lead');
+    claudeMock.selections.set(claudeFullRec.nativeId, { permissionMode: 'bypassPermissions' });
+    const agyAutoRec = agyMock.addSession('Agy Auto Lead');
+    agyMock.selections.set(agyAutoRec.nativeId, { permissionMode: 'auto' });
+    const desktopLeadRec = desktopMock.addSession('Desktop App Lead');
+
+    // 1. Verify legacy matters.sqlite without default_permission_mode migrates idempotently
+    const legacyDb = new DatabaseSync(join(dir, 'matters.sqlite'));
+    legacyDb.exec(`
+      CREATE TABLE matters (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        default_max_auto_rounds INTEGER NOT NULL DEFAULT 3,
+        auto_wake_supervisors INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO matters(id, parent_id, title, summary, status, default_max_auto_rounds, auto_wake_supervisors, created_at, updated_at)
+      VALUES('legacy-matter', NULL, 'Legacy Matter', '', 'active', 3, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    `);
+    legacyDb.close();
+
+    const service = new PierService(
+      [
+        { adapter: codexAdapter, source: join(dir, 'codex'), label: 'Codex' },
+        { adapter: claudeAdapter, source: join(dir, 'claude'), label: 'Claude Code' },
+        { adapter: agyAdapter, source: join(dir, 'agy'), label: 'Agy CLI' },
+        { adapter: desktopAdapter, source: join(dir, 'agy-app'), label: 'Agy App' },
+      ],
+      () => true,
+    );
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({
+      service,
+      journal,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const port = new URL(base).port;
+    const env = { ...process.env, HOME: dir, PIER_STATE_DIR: dir, PIER_PORT: port };
+    t.after(async () => {
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+
+    // Migrated legacy matter loads cleanly with undefined defaultPermissionMode and can be updated & cleared
+    const migrated = await matters.getMatter('legacy-matter');
+    assert.equal(migrated.matter.policy.defaultPermissionMode, undefined);
+    const updatedPolicy = await matters.updateMatter('legacy-matter', {
+      policy: { defaultPermissionMode: 'full-access' },
+    });
+    assert.equal(updatedPolicy.policy.defaultPermissionMode, 'full-access');
+    const clearedPolicy = await matters.updateMatter('legacy-matter', {
+      policy: { defaultPermissionMode: null },
+    });
+    assert.equal(clearedPolicy.policy.defaultPermissionMode, undefined);
+
+    const sessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => sessions.find((s) => s.nativeId === nativeId)!.id;
+    const codexFullId = byNative(codexFullRec.nativeId);
+    const codexAskId = byNative(codexAskRec.nativeId);
+    const claudeFullId = byNative(claudeFullRec.nativeId);
+    const agyAutoId = byNative(agyAutoRec.nativeId);
+    const desktopLeadId = byNative(desktopLeadRec.nativeId);
+
+    const matter = await matters.createMatter({
+      title: 'Cross-Runtime Matter',
+      policy: { defaultPermissionMode: 'full-access' },
+    });
+    assert.equal(matter.policy.defaultPermissionMode, 'full-access');
+
+    // 2. codex(full-access) -> claude(bypassPermissions)
+    const d1 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: codexFullId,
+      agent: 'claude',
+      goal: 'Codex to Claude full-access',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.deepEqual(claudeMock.creations.get(d1.receipt.nativeId), {
+      permissionMode: 'bypassPermissions',
+    });
+
+    // 3. claude(bypassPermissions) -> agy(full-access)
+    const d2 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: claudeFullId,
+      agent: 'agy',
+      goal: 'Claude to Agy full-access',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.deepEqual(agyMock.creations.get(d2.receipt.nativeId), {
+      permissionMode: 'full-access',
+    });
+
+    // 4. agy(auto) -> codex(auto-review)
+    const d3 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: agyAutoId,
+      agent: 'codex',
+      goal: 'Agy auto to Codex auto-review',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.deepEqual(codexMock.creations.get(d3.receipt.nativeId), {
+      permissionMode: 'auto-review',
+    });
+
+    // 5. codex(ask-user) -> claude NEVER escalates to bypassPermissions even though matter policy is full-access!
+    const d4 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: codexAskId,
+      agent: 'claude',
+      goal: 'Codex ask-user must not escalate',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.equal(claudeMock.creations.get(d4.receipt.nativeId)?.permissionMode, undefined);
+
+    // 6. codex(full-access) -> agy-app (permissionModes: []) omits permissionMode and never 409s
+    const d5 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: codexFullId,
+      agent: 'agy-app',
+      goal: 'Codex full-access to agy-app',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.equal(desktopMock.creations.get(d5.receipt.nativeId)?.permissionMode, undefined);
+
+    // 7. agy-app lead (no replySelection.permissionMode) falls back to matter.policy.defaultPermissionMode -> mapped symmetrically!
+    const d6 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: desktopLeadId,
+      agent: 'claude',
+      goal: 'Desktop lead uses matter defaultPermissionMode',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.deepEqual(claudeMock.creations.get(d6.receipt.nativeId), {
+      permissionMode: 'bypassPermissions',
+    });
+
+    // 8. SendJournal fallback: create session with permissionMode when adapter omits replySelection.permissionMode
+    const journaled = await client.create('codex', dir, 'Start with full-access', randomUUID(), {
+      settings: { permissionMode: 'full-access' },
+    });
+    assert.ok(journaled.sessionId);
+    assert.equal(journal.sessionPermissionMode(journaled.sessionId), 'full-access');
+    // Adapter does not set selections for newly created session, so GET /api/sessions/:id falls back to SendJournal
+    const readBack = await client.read(journaled.sessionId);
+    assert.equal(readBack.replySelection?.permissionMode, 'full-access');
+    // Dispatching from that journal-remembered session inherits full-access -> claude bypassPermissions
+    const d7 = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: journaled.sessionId,
+      agent: 'claude',
+      goal: 'Inherit from SendJournal remembered permissionMode',
+      text: 'Do task',
+      requestId: randomUUID(),
+    });
+    assert.deepEqual(claudeMock.creations.get(d7.receipt.nativeId), {
+      permissionMode: 'bypassPermissions',
+    });
+    // Native adapter-reported replySelection.permissionMode takes precedence over SendJournal
+    codexMock.selections.set(journaled.nativeId, { permissionMode: 'auto-review' });
+    const overriddenRead = await client.read(journaled.sessionId);
+    assert.equal(overriddenRead.replySelection?.permissionMode, 'auto-review');
+
+    // 9. CLI `pier matter create --permission-mode auto` persists defaultPermissionMode
+    await execFileAsync(
+      process.execPath,
+      [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
+      { env },
+    );
+    const cliCreated = JSON.parse(
+      (
+        await execFileAsync(
+          process.execPath,
+          [cliEntry, 'matter', 'create', 'CLI Auto Matter', '--permission-mode', 'auto'],
+          { env },
+        )
+      ).stdout,
+    ) as { id: string; policy: { defaultPermissionMode?: string } };
+    assert.equal(cliCreated.policy.defaultPermissionMode, 'auto');
+  },
+);
+
+test(
+  'SendJournal preserves full-access across interrupted first turn and daemon restart when follow-up pier send --as-agent omits --permission-mode',
+  { timeout: 30_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-interrupted-perm-'));
+    const agyModes: PermissionMode[] = [
+      { id: 'default', label: '默认', description: 'ask', isDefault: true },
+      { id: 'auto', label: '自动模式', description: 'auto' },
+      { id: 'full-access', label: '完全访问', description: 'full', requiresConfirmation: true },
+    ];
+    const sessions = new Map<
+      string,
+      { nativeId: string; title: string; cwd: string; updatedAt: string; activity: Activity }
+    >();
+    const receivedSendPermissions: Array<string | undefined> = [];
+    const makeAdapter = (): Adapter => ({
+      agent: 'agy',
+      supportsPierMcp: true,
+      permissionModes: async () => agyModes,
+      list: async () => [...sessions.values()],
+      lookup: async (id) => {
+        const s = sessions.get(id);
+        if (!s) throw new Error('not_found');
+        return s;
+      },
+      read: async (id) => {
+        const s = sessions.get(id);
+        if (!s) throw new Error('not_found');
+        return {
+          session: s,
+          access: { mode: 'reply' },
+          messages: [{ id: 'm1', role: 'user', text: 'first turn' }],
+          turns: [{ id: 't1', status: 'interrupted' }],
+        };
+      },
+      create: async (cwd, text, _images, settings) => {
+        const nativeId = randomUUID();
+        sessions.set(nativeId, {
+          nativeId,
+          title: text.slice(0, 40),
+          cwd,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'interrupted' },
+        });
+        assert.equal(settings?.permissionMode, 'full-access');
+        return { nativeId, turnId: 't1' };
+      },
+      send: async (id, _text, _images, settings) => {
+        receivedSendPermissions.push(settings?.permissionMode);
+        return { nativeId: id, turnId: 't2' };
+      },
+    });
+
+    // Boot 1: dispatch with --agent agy --permission-mode full-access, first turn becomes interrupted
+    const service1 = new PierService(
+      [{ adapter: makeAdapter(), source: join(dir, 'agy'), label: 'Agy CLI' }],
+      () => true,
+    );
+    const journal1 = new SendJournal(dir);
+    const daemon1 = buildServer({
+      service: service1,
+      journal: journal1,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base1 = await daemon1.listen({ host: '127.0.0.1', port: 0 });
+    let closed1 = false;
+    t.after(async () => {
+      if (!closed1) await daemon1.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client1 = new PierClient({ baseUrl: base1, token: journal1.token });
+    const matters1 = new MattersClient(client1);
+    const matter = await matters1.createMatter({ title: 'Interrupted Turn Matter' });
+    const dispatched = await matters1.dispatchMatterSession({
+      matterId: matter.id,
+      agent: 'agy',
+      cwd: dir,
+      goal: 'Handle interrupted first turn cleanly',
+      text: 'Execute step 1',
+      settings: { permissionMode: 'full-access' },
+      requestId: randomUUID(),
+    });
+    const childId = dispatched.receipt.sessionId!;
+    assert.ok(childId);
+    assert.equal(journal1.sessionPermissionMode(childId), 'full-access');
+    await daemon1.close();
+    closed1 = true;
+
+    // Boot 2: fresh daemon & fresh adapter (in-memory adapter map is completely empty)
+    const service2 = new PierService(
+      [{ adapter: makeAdapter(), source: join(dir, 'agy'), label: 'Agy CLI' }],
+      () => true,
+    );
+    const journal2 = new SendJournal(dir);
+    const daemon2 = buildServer({
+      service: service2,
+      journal: journal2,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base2 = await daemon2.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      await daemon2.close();
+    });
+
+    const env2 = {
+      ...process.env,
+      HOME: dir,
+      PIER_STATE_DIR: dir,
+      PIER_PORT: new URL(base2).port,
+    };
+    // Follow-up `pier send --as-agent` WITHOUT repeating --permission-mode
+    await execFileAsync(
+      process.execPath,
+      [cliEntry, 'send', childId, '--as-agent', '--text', 'Continue after interruption'],
+      { env: env2 },
+    );
+    assert.deepEqual(receivedSendPermissions, ['full-access']);
+
+    const client2 = new PierClient({ baseUrl: base2, token: journal2.token });
+    const detailAfter = await client2.read(childId);
+    assert.equal(detailAfter.replySelection?.permissionMode, 'full-access');
   },
 );

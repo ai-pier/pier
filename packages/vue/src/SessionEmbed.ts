@@ -71,6 +71,8 @@ export const PierSessionEmbed = defineComponent({
     showHeader: { type: Boolean, default: true },
     /** Optional async callback returning a refreshed token when HTTP 401/403 occurs. */
     onTokenExpired: Function as PropType<PierSessionEmbedProps['onTokenExpired']>,
+    /** Invoked when the user clicks an inline or trailing @session mention chip. */
+    onOpenMention: Function as PropType<PierSessionEmbedProps['onOpenMention']>,
     className: String,
   },
   emits: {
@@ -92,6 +94,7 @@ export const PierSessionEmbed = defineComponent({
         showHeader: props.showHeader,
         className: props.className,
         onSent: (receipt: Receipt) => emit('sent', receipt),
+        onOpenMention: props.onOpenMention,
         onError: (error: Error) => emit('error', error),
         onTokenExpired: props.onTokenExpired
           ? () => props.onTokenExpired?.()

@@ -107,6 +107,8 @@ try {
     join(staging, 'build-html-runtime.d.mts'),
     'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
   );
+  await copyFile(join(root, '../react/vite.mjs'), join(staging, 'vite.mjs'));
+  await copyFile(join(root, '../react/vite.d.mts'), join(staging, 'vite.d.mts'));
   await cp(join(root, '../react/licenses'), join(staging, 'licenses'), { recursive: true });
   await includeNotices(Object.keys(metafile.inputs));
   await copyFile(join(root, 'README.md'), join(staging, 'README.md'));
@@ -135,6 +137,10 @@ try {
           './build-html-runtime': {
             types: './build-html-runtime.d.mts',
             import: './build-html-runtime.mjs',
+          },
+          './vite': {
+            types: './vite.d.mts',
+            import: './vite.mjs',
           },
           './assets/pier-html/*': './assets/pier-html/*',
         },

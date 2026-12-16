@@ -77,7 +77,31 @@ PIER_ENROLL_AUTH_URL=https://bff.example.com/internal/pier/enroll \
 PIER_SESSION_ACL_URL=https://bff.example.com/internal/pier/acl \
 PIER_EVENT_WEBHOOK_URL=https://bff.example.com/internal/pier/events \
 PIER_WEBHOOK_SECRET=$WEBHOOK_SECRET \
+PIER_WEBHOOK_FORWARD_HEADERS=x-lane,x-trace-id \
+PIER_PLUGINS=@ai-pier/plugin-matters \
 pier serve
+```
+
+### Health Probes & Safe Webhook Header Forwarding
+
+- **Liveness (`GET /healthz`)**: Unauthenticated read-only probe returning `200 { ok: true, status: "alive", version }`. Used by `Dockerfile.hub`'s built-in `HEALTHCHECK`.
+- **Readiness (`GET /readyz`)**: Unauthenticated read-only probe verifying SQLite stores and Hub readiness. Returns `200 { ok: true, status: "ready" }`, or `503` while shutting down (`shutting_down`) or when storage is unavailable (`not_ready`).
+- **Safe Header Forwarding (`PIER_WEBHOOK_FORWARD_HEADERS` / `webhookForwardHeaders`)**: Comma-separated allowlist (case-insensitive, empty by default) forwarded on outbound `authResolveUrl`, `enrollAuthUrl`, and `sessionAclUrl` HTTP calls for canary lane / distributed trace propagation. Sensitive headers (`authorization`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-type`, `transfer-encoding`, `connection`, `x-forwarded-*`, and `x-pier-*`) are unconditionally blocked even if misconfigured.
+- **Configurable Plugin Loading (`PIER_PLUGINS`)**: Default loads zero plugins. Pass `ARG PIER_PLUGINS=@ai-pier/plugin-matters` during `docker build -f Dockerfile.hub` to pre-install official/custom `PierPlugin v1` packages, and control runtime loading with `-e PIER_PLUGINS=...`.
+
+### SQLite WAL Graceful Shutdown & Online Hot Backups
+
+Managed Hub persists devices, send journal, and event cursors in SQLite WAL mode inside `PIER_STATE_DIR` (`/data/state`):
+
+1. **Single-writer persistent volume**: Mount `PIER_STATE_DIR` on a single-writer local/block volume (avoid NFS/SMB for SQLite WAL files) and run one Hub writer per state directory.
+2. **Graceful shutdown (`SIGTERM` / `SIGINT`)**: `Dockerfile.hub` executes `pier serve` directly as PID 1. Upon `SIGTERM`, `/readyz` flips to `503` immediately, active streams close, and each SQLite store runs `PRAGMA wal_checkpoint(TRUNCATE)` before closing so the volume stops in a clean, self-contained state. Give Kubernetes `terminationGracePeriodSeconds: 30` (or higher).
+3. **Online hot backups**: Never `cp` raw `.sqlite` files while the Hub is running (an uncheckpointed `.sqlite-wal` can produce a corrupt copy). Instead, take consistent online snapshots with SQLite's backup API:
+
+```bash
+# Safe online hot backup while pier serve is running:
+for db in devices.sqlite journal.sqlite events.sqlite; do
+  [ -f "/data/state/$db" ] && sqlite3 "/data/state/$db" ".timeout 5000" ".backup '/backups/$db'"
+done
 ```
 
 ## Embedding an In-Process Collector Node (`createPierNode`)

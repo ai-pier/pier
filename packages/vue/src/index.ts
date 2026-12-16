@@ -35,6 +35,7 @@ export type { PierCardData, JsonValue } from '@ai-pier/core';
 export { MessageBlock } from './MessageBlock.ts';
 export type {
   Message,
+  ParsedSessionMention,
   Presentation,
   PierObservation,
   EventKind,

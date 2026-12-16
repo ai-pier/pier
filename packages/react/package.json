@@ -8,7 +8,11 @@
   "exports": {
     ".": "./src/index.ts",
     "./styles.css": "./src/flow.css",
-    "./build-html-runtime": "./build-html-runtime.mjs"
+    "./build-html-runtime": "./build-html-runtime.mjs",
+    "./vite": {
+      "types": "./vite.d.mts",
+      "import": "./vite.mjs"
+    }
   },
   "peerDependencies": {
     "react": "^19.0.0",

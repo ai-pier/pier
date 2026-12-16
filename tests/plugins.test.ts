@@ -27,9 +27,12 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
   });
   const baseUrl = await hub.listen();
   const api = new PierClient({ baseUrl, token: hub.masterToken });
-  const env = { PIER_STATE_DIR: stateDir, PIER_PORT: new URL(baseUrl).port };
+  const homeDir = join(stateDir, 'home');
+  const env = { HOME: homeDir, PIER_STATE_DIR: stateDir, PIER_PORT: new URL(baseUrl).port };
   const command = async (...args: string[]) =>
     (await run(process.execPath, [cli, ...args], { env: { ...process.env, ...env } })).stdout;
+  const commandWithStderr = async (...args: string[]) =>
+    run(process.execPath, [cli, ...args], { env: { ...process.env, ...env } });
   async function discover(access: string) {
     const mcp = new Client({ name: 'plugin-test', version: '1' });
     await mcp.connect(
@@ -46,7 +49,7 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
       await mcp.close();
     }
   }
-  return { stateDir, baseUrl, api, hub, env, command, discover };
+  return { stateDir, homeDir, baseUrl, api, hub, env, command, commandWithStderr, discover };
 }
 test('empty Hub and real workspace have no plugin effects', async (t) => {
   const { stateDir, api, baseUrl, hub, command, discover } = await fixture(t);
@@ -241,6 +244,82 @@ test('plugin management persists module options, survives missing modules and in
   await command('plugin', 'remove', tarball);
   assert.deepEqual(JSON.parse(await command('plugin', 'list')).entries, []);
   assert.doesNotMatch(await command('skill', 'print'), /pier matter note/);
+});
+
+test('plugin add/remove auto-refreshes only already-installed local Skills and skill status detects drift', async (t) => {
+  const { stateDir, homeDir, command, commandWithStderr } = await fixture(t);
+  const agentsSkill = join(homeDir, '.agents/skills/ai-pier/SKILL.md');
+  const claudeSkill = join(homeDir, '.claude/skills/ai-pier/SKILL.md');
+  const codexSkill = join(homeDir, '.codex/skills/ai-pier/SKILL.md');
+
+  // 1. Before install, skill status reports not upToDate and none installed
+  const beforeStatus = JSON.parse(await command('skill', 'status')) as {
+    upToDate: boolean;
+    current: { cli: string; plugins: string[]; marker: string };
+    targets: Array<{ target: string; path: string; installed: boolean; upToDate: boolean }>;
+  };
+  assert.equal(beforeStatus.upToDate, false);
+  assert.deepEqual(beforeStatus.current.plugins, []);
+  assert.ok(beforeStatus.targets.every((entry) => !entry.installed));
+
+  // 2. Install ONLY --target agents (do NOT install claude or codex)
+  await command('skill', 'install', '--target', 'agents');
+  assert.equal(existsSync(agentsSkill), true);
+  assert.equal(existsSync(claudeSkill), false);
+  assert.equal(existsSync(codexSkill), false);
+  const baseBody = await readFile(agentsSkill, 'utf8');
+  assert.match(baseBody, /^---\nname: ai-pier/m);
+  assert.match(baseBody, /<!-- pier-skill: cli=\S+ plugins=none -->/);
+  assert.match(baseBody, /Keeping this Skill up to date/);
+  const installedStatus = JSON.parse(await command('skill', 'status')) as {
+    upToDate: boolean;
+    targets: Array<{ target: string; installed: boolean; upToDate: boolean }>;
+  };
+  assert.equal(installedStatus.upToDate, true);
+  assert.equal(installedStatus.targets.find((item) => item.target === 'agents')?.upToDate, true);
+
+  // 3. Adding a plugin with skill auto-refreshes ONLY agentsSkill and never creates claude/codex dirs
+  const pluginFile = join(stateDir, 'sync-sample.mjs');
+  await writeFile(
+    pluginFile,
+    `export default {protocolVersion:1,id:'sync-sample',name:'Sync Sample',version:'1.2.3',skill:'## Sync Sample Section\\nUse pier sync-sample.'};`,
+  );
+  const addRun = await commandWithStderr('plugin', 'add', pluginFile);
+  const addJson = JSON.parse(addRun.stdout) as { skillsRefreshed: string[] };
+  assert.deepEqual(addJson.skillsRefreshed, [agentsSkill]);
+  assert.match(addRun.stderr, /已自动同步本地 Skill/);
+  assert.equal(existsSync(claudeSkill), false);
+  assert.equal(existsSync(codexSkill), false);
+  const afterAddBody = await readFile(agentsSkill, 'utf8');
+  assert.match(afterAddBody, /## Sync Sample Section/);
+  assert.match(afterAddBody, /<!-- pier-skill: cli=\S+ plugins=sync-sample@1\.2\.3 -->/);
+  const afterAddStatus = JSON.parse(await command('skill', 'status')) as {
+    upToDate: boolean;
+    current: { plugins: string[] };
+  };
+  assert.equal(afterAddStatus.upToDate, true);
+  assert.deepEqual(afterAddStatus.current.plugins, ['sync-sample@1.2.3']);
+
+  // 4. Stale fingerprint is detected by `pier skill status`
+  await writeFile(
+    agentsSkill,
+    afterAddBody.replace(/<!-- pier-skill:[^>]+-->/, '<!-- pier-skill: cli=0.0.1 plugins=none -->'),
+  );
+  const staleStatus = JSON.parse(await command('skill', 'status')) as { upToDate: boolean };
+  assert.equal(staleStatus.upToDate, false);
+
+  // 5. Removing the plugin auto-refreshes agentsSkill (strips plugin section & updates fingerprint) without creating other dirs
+  const removeRun = await commandWithStderr('plugin', 'remove', 'sync-sample');
+  const removeJson = JSON.parse(removeRun.stdout) as { skillsRefreshed: string[] };
+  assert.deepEqual(removeJson.skillsRefreshed, [agentsSkill]);
+  assert.match(removeRun.stderr, /已自动同步本地 Skill/);
+  assert.equal(existsSync(claudeSkill), false);
+  assert.equal(existsSync(codexSkill), false);
+  const afterRemoveBody = await readFile(agentsSkill, 'utf8');
+  assert.doesNotMatch(afterRemoveBody, /## Sync Sample Section/);
+  assert.match(afterRemoveBody, /<!-- pier-skill: cli=\S+ plugins=none -->/);
+  const afterRemoveStatus = JSON.parse(await command('skill', 'status')) as { upToDate: boolean };
+  assert.equal(afterRemoveStatus.upToDate, true);
 });
 
 test('the base packages and workspace remain independent of the reference plugin', async () => {

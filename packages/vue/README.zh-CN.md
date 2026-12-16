@@ -94,7 +94,7 @@ const extensions = createPierCards([
 
 `MessageBlock`、`MessageFlow` 和独立的 `PierCard` 共用扩展注册表。通过 `:extensions` 提供会话级配置，或用 `app.use(extensions)` 注册应用默认值。卡片数据仅包含类型、版本、文案和 JSON 数据。业务动作通过宿主的权限和命令入口执行。
 
-部署 HTML 预览资产时，先用 `buildHtmlRuntime(publicRoot)` 复制打包产物。若应用从子路径或可信 CDN 提供静态资源，向 `MessageFlow`、`MessageBlock` 或 `HtmlPreview` 传入完整的 `htmlRuntimeAssets` 目录地址。跨域模式要求 CDN 支持 CORS，宿主 CSP 允许使用 Blob Worker。
+部署 HTML 预览资产时，Vite 项目推荐直接引入官方插件 `import { pierHtmlRuntimePlugin } from '@ai-pier/vue/vite'`（默认输出与 dev 挂载路径为 `pier-html`，支持 `{ outDir?: string; base?: string }`，dev/preview 自动附带严格 CSP 响应头，build 自动发射静态资产）；非 Vite 构建可用 `buildHtmlRuntime(publicRoot)` 复制打包产物。`MessageFlow`、`PierSessionEmbed` 与 `SubmissionPreview` 均支持 `:on-open-mention` 透传 `@session` 芯片点击事件。若应用从子路径或可信 CDN 提供静态资源，向 `MessageFlow`、`MessageBlock` 或 `HtmlPreview` 传入完整的 `htmlRuntimeAssets` 目录地址。跨域模式要求 CDN 支持 CORS，宿主 CSP 允许使用 Blob Worker。
 
 ## 附件和卡片
 

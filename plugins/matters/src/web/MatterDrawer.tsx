@@ -5,6 +5,7 @@ import {
   type DelegationStatus,
   matchesMatterMember,
   matterLimits,
+  type MatterDefaultPermissionMode,
   type MatterMemberSummary,
   type MatterSessionWorkState,
   type UpdateMatterSessionIndexInput,
@@ -29,6 +30,13 @@ const delegationLabels: Record<DelegationStatus, string> = {
   'paused-by-human': '人工接管',
   completed: '已完成',
   cancelled: '已取消',
+};
+
+const defaultPermissionLabels: Record<MatterDefaultPermissionMode | '', string> = {
+  '': '跟随主控/运行时默认',
+  'full-access': '完全访问',
+  auto: '自动模式',
+  ask: '请求批准',
 };
 
 function MemberNote({
@@ -150,6 +158,7 @@ export function MatterDrawer({
   const [newParentId, setNewParentId] = useState<string>(createParentId ?? '');
   const [newMaxRounds, setNewMaxRounds] = useState(3);
   const [newAutoWake, setNewAutoWake] = useState(true);
+  const [newPermissionMode, setNewPermissionMode] = useState<MatterDefaultPermissionMode | ''>('');
 
   // Edit overview state
   const [editingMeta, setEditingMeta] = useState(false);
@@ -158,6 +167,9 @@ export function MatterDrawer({
   const [editParentId, setEditParentId] = useState('');
   const [editMaxRounds, setEditMaxRounds] = useState(3);
   const [editAutoWake, setEditAutoWake] = useState(true);
+  const [editPermissionMode, setEditPermissionMode] = useState<MatterDefaultPermissionMode | ''>(
+    '',
+  );
 
   // Memory editor state
   const [memKey, setMemKey] = useState('');
@@ -205,6 +217,7 @@ export function MatterDrawer({
     setEditParentId(currentMatter.parentId ?? '');
     setEditMaxRounds(currentMatter.policy.defaultMaxAutoRounds);
     setEditAutoWake(currentMatter.policy.autoWakeSupervisors);
+    setEditPermissionMode(currentMatter.policy.defaultPermissionMode ?? '');
   }, [currentMatter?.id, currentMatter?.updatedAt]);
 
   useEffect(() => {
@@ -228,12 +241,17 @@ export function MatterDrawer({
         title: newTitle.trim(),
         parentId: newParentId || null,
         summary: newSummary.trim() || undefined,
-        policy: { defaultMaxAutoRounds: newMaxRounds, autoWakeSupervisors: newAutoWake },
+        policy: {
+          defaultMaxAutoRounds: newMaxRounds,
+          autoWakeSupervisors: newAutoWake,
+          ...(newPermissionMode && { defaultPermissionMode: newPermissionMode }),
+        },
       }),
     onSuccess: (created) => {
       setError('');
       setNewTitle('');
       setNewSummary('');
+      setNewPermissionMode('');
       invalidate();
       onSelectMatter(created.id);
     },
@@ -246,7 +264,11 @@ export function MatterDrawer({
         title: editTitle.trim(),
         summary: editSummary.trim(),
         parentId: editParentId || null,
-        policy: { defaultMaxAutoRounds: editMaxRounds, autoWakeSupervisors: editAutoWake },
+        policy: {
+          defaultMaxAutoRounds: editMaxRounds,
+          autoWakeSupervisors: editAutoWake,
+          defaultPermissionMode: editPermissionMode || null,
+        },
       }),
     onSuccess: () => {
       setError('');
@@ -479,6 +501,21 @@ export function MatterDrawer({
                   onChange={(e) => setNewSummary(e.target.value)}
                 />
               </label>
+              <label className="matter-field">
+                <span>默认权限</span>
+                <select
+                  aria-label="默认权限"
+                  value={newPermissionMode}
+                  onChange={(e) =>
+                    setNewPermissionMode(e.target.value as MatterDefaultPermissionMode | '')
+                  }
+                >
+                  <option value="">跟随主控/运行时默认</option>
+                  <option value="full-access">完全访问</option>
+                  <option value="auto">自动模式</option>
+                  <option value="ask">请求批准</option>
+                </select>
+              </label>
               <div className="matter-policy-row">
                 <label className="matter-field matter-field-inline">
                   <span>子任务自动推进上限（轮）</span>
@@ -670,6 +707,23 @@ export function MatterDrawer({
                             onChange={(e) => setEditSummary(e.target.value)}
                           />
                         </label>
+                        <label className="matter-field">
+                          <span>默认权限</span>
+                          <select
+                            aria-label="默认权限"
+                            value={editPermissionMode}
+                            onChange={(e) =>
+                              setEditPermissionMode(
+                                e.target.value as MatterDefaultPermissionMode | '',
+                              )
+                            }
+                          >
+                            <option value="">跟随主控/运行时默认</option>
+                            <option value="full-access">完全访问</option>
+                            <option value="auto">自动模式</option>
+                            <option value="ask">请求批准</option>
+                          </select>
+                        </label>
                         <div className="matter-policy-row">
                           <label className="matter-field matter-field-inline">
                             <span>自动推进轮次上限</span>
@@ -710,6 +764,14 @@ export function MatterDrawer({
                           <span>
                             自动回调唤醒：
                             {detailQuery.data.matter.policy.autoWakeSupervisors ? '开启' : '关闭'}
+                          </span>
+                          <span>
+                            默认权限：
+                            {
+                              defaultPermissionLabels[
+                                detailQuery.data.matter.policy.defaultPermissionMode ?? ''
+                              ]
+                            }
                           </span>
                         </div>
                       </div>

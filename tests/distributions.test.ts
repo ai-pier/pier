@@ -85,23 +85,27 @@ test(
       `
     import { text } from 'node:stream/consumers';
     import { openLocalPier } from '@ai-pier/sdk/local';
-    import type { PierClient } from '@ai-pier/sdk';
+    import { createSharedEventStream, type PierClient, type SharedEventStream } from '@ai-pier/sdk';
     import { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
     import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/runtime';
     import {
       createPierHub,
       createPierNode,
       createWebhookHubPolicy,
+      normalizeWebhookForwardHeaders,
       type HubAuthPolicy,
     } from '@ai-pier/hub';
     import type {
       PierSessionEmbedProps as ReactEmbedProps,
       PierSessionPickerProps as ReactPickerProps,
     } from '@ai-pier/react';
+    import { pierHtmlRuntimePlugin as reactVitePlugin } from '@ai-pier/react/vite';
     import type {
+      MessageFlowProps as VueMessageFlowProps,
       PierSessionEmbedProps as VueEmbedProps,
       PierSessionPickerProps as VuePickerProps,
     } from '@ai-pier/vue';
+    import { pierHtmlRuntimePlugin as vueVitePlugin } from '@ai-pier/vue/vite';
     import { type PierPlugin } from '@ai-pier/core/plugin';
     import { createMattersPlugin, MattersClient } from '@ai-pier/plugin-matters';
     import { QueryClient } from '@tanstack/query-core';
@@ -114,11 +118,19 @@ test(
     const pluginOptions:Parameters<typeof createPierHub>[0]={stateDir:'./state',plugins:[plugin]}
     void [pluginOptions,new MattersClient(client)]
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
-    const _reactEmbedCheck: ReactEmbedProps = { client, sessionId: 'test' };
+    const _reactEmbedCheck: ReactEmbedProps = { client, sessionId: 'test', onOpenMention: () => {} };
     const _reactPickerCheck: ReactPickerProps = { client };
-    const _vueEmbedCheck: VueEmbedProps = { client, sessionId: 'test' };
+    const _vueFlowCheck: VueMessageFlowProps = {
+      sessionId: 'test',
+      messages: [],
+      onOpenMention: () => {},
+    };
+    const _vueEmbedCheck: VueEmbedProps = { client, sessionId: 'test', onOpenMention: () => {} };
     const _vuePickerCheck: VuePickerProps = { client };
-    void [_hubFactory, _nodeFactory, _webhookPolicy, _policyCheck, _reactEmbedCheck, _reactPickerCheck, _vueEmbedCheck, _vuePickerCheck];
+    const _sharedStream: SharedEventStream = createSharedEventStream(client);
+    const _vitePlugins = [reactVitePlugin(), vueVitePlugin({ outDir: 'assets/pier-html' })];
+    const _forwardHeaders = normalizeWebhookForwardHeaders(['X-Lane']);
+    void [_hubFactory, _nodeFactory, _webhookPolicy, _policyCheck, _reactEmbedCheck, _reactPickerCheck, _vueFlowCheck, _vueEmbedCheck, _vuePickerCheck, _sharedStream, _vitePlugins, _forwardHeaders];
     createPierLifecycle(client, new QueryClient(), { scope: 'consumer' });
     const version: RuntimeExtension['protocolVersion'] = runtimeProtocolVersion;
     if (version !== 1) throw new Error('Unexpected contract version');

@@ -2,7 +2,7 @@ import {
   SubmissionPreview as ReactPreview,
   type SubmissionPreviewProps as ReactProps,
 } from '@ai-pier/react';
-import { defineComponent, h, type SlotsType, type VNodeChild } from 'vue';
+import { defineComponent, h, type PropType, type SlotsType, type VNodeChild } from 'vue';
 import { slotNode, wrapReactComponent } from './bridge.ts';
 
 export type SubmissionPreviewProps = Omit<ReactProps, 'attachments'>;
@@ -13,6 +13,9 @@ export const SubmissionPreview = defineComponent({
     requestId: { type: String, required: true },
     text: { type: String, required: true },
     at: String,
+    mentions: Array as PropType<SubmissionPreviewProps['mentions']>,
+    onOpenMention: Function as PropType<SubmissionPreviewProps['onOpenMention']>,
+    accepted: Boolean,
   },
   slots: Object as SlotsType<{ attachments?: () => VNodeChild }>,
   setup(props, { slots }) {
@@ -21,7 +24,10 @@ export const SubmissionPreview = defineComponent({
         requestId: props.requestId,
         text: props.text,
         at: props.at,
+        mentions: props.mentions,
+        onOpenMention: props.onOpenMention,
+        accepted: props.accepted,
         attachments: slots.attachments ? slotNode(() => slots.attachments!()) : undefined,
-      });
+      } satisfies ReactProps);
   },
 });

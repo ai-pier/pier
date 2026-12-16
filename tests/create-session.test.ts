@@ -312,3 +312,213 @@ test(
       .waitFor();
   },
 );
+
+test(
+  'NewSession inherits active session permission mode across runtimes without confirm and remembers last permission when idle',
+  { timeout: 45_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-perm-inherit-'));
+    const now = new Date().toISOString();
+    const createdPayloads: Array<{ agent: string; permissionMode?: string }> = [];
+    const codexSession: NativeSession = {
+      nativeId: 'codex-full-1',
+      title: 'Codex Full Session',
+      cwd: root,
+      updatedAt: now,
+      activity: { state: 'idle' },
+    };
+    const codexAdapter: Adapter = {
+      agent: 'codex',
+      async permissionModes() {
+        return [
+          { id: 'ask-user', label: '请求批准', description: 'ask' },
+          { id: 'auto-review', label: '帮我批准', description: 'auto' },
+          { id: 'full-access', label: '完全访问', description: 'full', requiresConfirmation: true },
+        ];
+      },
+      async list() {
+        return [codexSession];
+      },
+      async lookup(id) {
+        if (id !== codexSession.nativeId) throw new Error('not_found');
+        return codexSession;
+      },
+      async read(id) {
+        assert.equal(id, codexSession.nativeId);
+        return {
+          session: codexSession,
+          access: { mode: 'reply' },
+          replySelection: { permissionMode: 'full-access' },
+          messages: [{ id: 'm1', role: 'user', text: 'already full-access' }],
+        };
+      },
+      async create(_cwd, _text, _images, settings) {
+        createdPayloads.push({ agent: 'codex', permissionMode: settings?.permissionMode });
+        return { nativeId: 'codex-new-' + createdPayloads.length };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const claudeAdapter: Adapter = {
+      agent: 'claude',
+      async permissionModes() {
+        return [
+          { id: 'dontAsk', label: '自动拒绝', description: 'deny' },
+          { id: 'acceptEdits', label: '自动接受编辑', description: 'auto' },
+          { id: 'plan', label: '计划模式', description: 'plan' },
+          {
+            id: 'bypassPermissions',
+            label: '完全访问',
+            description: 'full',
+            requiresConfirmation: true,
+          },
+        ];
+      },
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new Error('not_found');
+      },
+      async read() {
+        throw new Error('not_found');
+      },
+      async create(_cwd, _text, _images, settings) {
+        createdPayloads.push({ agent: 'claude', permissionMode: settings?.permissionMode });
+        return { nativeId: 'claude-new-' + createdPayloads.length };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const desktopAdapter: Adapter = {
+      agent: 'agy-app',
+      async permissionModes() {
+        return [];
+      },
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new Error('not_found');
+      },
+      async read() {
+        throw new Error('not_found');
+      },
+      async create(_cwd, _text, _images, settings) {
+        createdPayloads.push({ agent: 'agy-app', permissionMode: settings?.permissionMode });
+        return { nativeId: 'desktop-new-' + createdPayloads.length };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+
+    const service = new PierService(
+      [
+        { adapter: codexAdapter, source: 'codex-src', label: 'Codex' },
+        { adapter: claudeAdapter, source: 'claude-src', label: 'Claude Code' },
+        { adapter: desktopAdapter, source: 'desktop-src', label: 'Agy App' },
+      ],
+      ({ cwd }) => cwd === root,
+    );
+    const journal = new SendJournal(join(root, 'state'));
+    const app = buildServer({
+      service,
+      journal,
+      webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
+    });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(async () => {
+      await browser.close();
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const page = await browser.newPage();
+    let unexpectedConfirm = false;
+    page.on('dialog', (d) => {
+      unexpectedConfirm = true;
+      void d.dismiss();
+    });
+    await page.addInitScript(
+      (token) => sessionStorage.setItem('ai-pier.token', token),
+      journal.token,
+    );
+    await page.goto(baseUrl);
+    await page.getByTestId('session-row').first().click();
+    await page.getByTestId('transcript').getByText('already full-access').waitFor();
+
+    // 1. Clicking "+ 新建" from a full-access Codex session defaults to full-access without confirm()
+    await page.getByRole('button', { name: '新建', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '新建会话' });
+    await dialog.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
+    assert.equal(unexpectedConfirm, false, 'inherited full-access must not trigger confirm()');
+
+    // 2. Switching to Claude symmetrically maps full-access -> bypassPermissions without confirm()
+    await dialog.getByTestId('new-session-exec-trigger').click();
+    const execPanel = page.getByTestId('execution-panel');
+    await execPanel.getByTestId('exec-runtime-claude').click();
+    await page.keyboard.press('Escape');
+    await dialog.getByTestId('new-session-exec-trigger').getByText('Claude Code').waitFor();
+    await dialog.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
+    assert.equal(
+      unexpectedConfirm,
+      false,
+      'cross-runtime mapped bypassPermissions must not confirm',
+    );
+
+    await dialog.getByLabel('首条消息').fill('Launch Claude with symmetric permission');
+    const claudeReq = page.waitForRequest(
+      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    );
+    await dialog.getByRole('button', { name: '创建并发送' }).click();
+    const submittedClaude = (await claudeReq).postDataJSON();
+    assert.equal(submittedClaude.agent, 'claude');
+    assert.equal(submittedClaude.settings?.permissionMode, 'bypassPermissions');
+    await dialog.waitFor({ state: 'hidden' });
+
+    // 3. Switching to agy-app (permissionModes: []) omits permissionMode and succeeds without 409
+    await page.getByRole('button', { name: '新建', exact: true }).click();
+    await dialog.getByTestId('new-session-exec-trigger').click();
+    await page.getByTestId('execution-panel').getByTestId('exec-runtime-agy-app').click();
+    await page.keyboard.press('Escape');
+    await dialog.getByLabel('首条消息').fill('Launch desktop without permissionMode');
+    const desktopReq = page.waitForRequest(
+      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    );
+    await dialog.getByRole('button', { name: '创建并发送' }).click();
+    const submittedDesktop = (await desktopReq).postDataJSON();
+    assert.equal(submittedDesktop.agent, 'agy-app');
+    assert.equal(submittedDesktop.settings?.permissionMode, undefined);
+    await dialog.waitFor({ state: 'hidden' });
+
+    // 4. With no active session detail (mobile viewport does not auto-select first session),
+    //    NewSession restores localStorage['ai-pier.last-permission.<agent>'] and submits it cleanly.
+    const freshPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await freshPage.addInitScript((token) => {
+      sessionStorage.setItem('ai-pier.token', token);
+      localStorage.setItem('ai-pier.last-agent', 'codex');
+      localStorage.setItem('ai-pier.last-permission.codex', 'auto-review');
+    }, journal.token);
+    await freshPage.goto(baseUrl);
+    await freshPage.getByRole('button', { name: '新建', exact: true }).click();
+    const freshDialog = freshPage.getByRole('dialog', { name: '新建会话' });
+    await freshPage.waitForFunction(() =>
+      document
+        .querySelector('[data-testid="new-session-exec-trigger"]')
+        ?.textContent?.includes('帮我批准'),
+    );
+    await freshDialog.getByLabel('首条消息').fill('Use remembered codex permission');
+    const rememberedReq = freshPage.waitForRequest(
+      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    );
+    await freshDialog.getByRole('button', { name: '创建并发送' }).click();
+    const submittedRemembered = (await rememberedReq).postDataJSON();
+    assert.equal(submittedRemembered.agent, 'codex');
+    assert.equal(submittedRemembered.settings?.permissionMode, 'auto-review');
+    await freshPage.close();
+  },
+);

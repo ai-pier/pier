@@ -30,6 +30,7 @@ export interface PendingPair extends JoinedHub {
 /** One database owns pairing, stable identity and the latest metadata snapshot. */
 export class DevicesStore {
   private readonly db: DatabaseSync;
+  private closed = false;
   readonly id: string;
   readonly name: string;
   constructor(directory: string, name = hostname()) {
@@ -364,7 +365,22 @@ export class DevicesStore {
   leave() {
     this.db.prepare('DELETE FROM settings WHERE key=?').run('joined_hub');
   }
+  ping(): boolean {
+    if (this.closed) return false;
+    try {
+      return Boolean(this.db.prepare('SELECT 1 AS ok').get());
+    } catch {
+      return false;
+    }
+  }
   close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best-effort WAL checkpoint during shutdown.
+    }
     this.db.close();
   }
 }
