@@ -1,20 +1,26 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { context as esbuildContext } from 'esbuild';
 import { chromium } from 'playwright';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
+import type { PierPluginDeviceInfo, PierPluginServerHost } from '../packages/core/src/plugin.ts';
 import { createPierHub, remoteSession, type HubAuthPolicy } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { connection } from '../apps/daemon/src/device-wire.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
 import {
   createUsagePlugin,
@@ -30,10 +36,21 @@ import {
   UsageClient,
   UsageStore,
   type UsageCallRecord,
+  type UsageNodeDeltaResponse,
+  type UsageNodeStatusResponse,
 } from '../plugins/usage/src/index.ts';
 
 const run = promisify(execFile);
 const cli = resolve('apps/daemon/src/cli.ts');
+const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
+const WsClient = daemonRequire('ws') as new (
+  address: string,
+  options?: { headers?: Record<string, string> },
+) => {
+  terminate(): void;
+  close(): void;
+  once(event: string, listener: (...args: any[]) => void): unknown;
+};
 
 function createStaticAdapter(
   agent: string,
@@ -1257,6 +1274,11 @@ test(
       aliceChannels.channels.map((c) => c.channelId),
       ['provider:alice-only-gw'],
     );
+    const aliceDevices = await aliceUsage.devices();
+    assert.deepEqual(
+      aliceDevices.devices.map((d) => d.deviceId),
+      [aliceDeviceId],
+    );
     // Alice can read her own session, CANNOT read Bob's or local admin's, CANNOT rescan, CANNOT spoof scope
     const aliceOwnSess = await aliceUsage.session(aliceRemoteSessionId);
     assert.equal(aliceOwnSess.totals.totalTokens, 4666);
@@ -1563,6 +1585,863 @@ test(
     await page.waitForSelector('[data-testid="usage-ranking-card"] tbody tr', { timeout: 15_000 });
     await page.locator('[data-testid="pier-usage-badge"]').click();
     assert.equal(await page.locator('#badge-clicked').textContent(), 'true');
+    // Single-device mode must stay crisp & uncluttered (no redundant device dropdown or strip)
+    assert.equal(await page.locator('[data-testid="usage-filter-device"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="usage-device-strip"]').count(), 0);
+    if (process.env.PIER_USAGE_SCREENSHOT_DIR) {
+      await mkdir(process.env.PIER_USAGE_SCREENSHOT_DIR, { recursive: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.screenshot({
+        path: join(process.env.PIER_USAGE_SCREENSHOT_DIR, 'single-device-1440-dark.png'),
+        fullPage: true,
+      });
+    }
     assert.deepEqual(errors, [], `Vue embed errors: ${errors.join('; ')}`);
+  },
+);
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolvePort(port)));
+    });
+  });
+}
+
+async function waitForCondition(
+  check: () => Promise<boolean> | boolean,
+  label: string,
+  timeoutMs = 20_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(50);
+  }
+  throw new Error('Timeout waiting for: ' + label);
+}
+
+async function stopChildProcess(child: ChildProcess | undefined) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill('SIGTERM');
+  const exited = await Promise.race([
+    new Promise<boolean>((resolveExit) => child.once('exit', () => resolveExit(true))),
+    delay(5_000).then(() => false),
+  ]);
+  if (!exited && child.exitCode === null) {
+    child.kill('SIGKILL');
+    await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+  }
+}
+
+async function spawnRemoteDeviceProcess(
+  t: TestContext,
+  options: {
+    stateDir: string;
+    homeDir: string;
+    port: number;
+  },
+): Promise<{ child: ChildProcess; baseUrl: string; token: string }> {
+  const stderrChunks: string[] = [];
+  const child = spawn(process.execPath, [cli, 'serve'], {
+    env: {
+      ...process.env,
+      HOME: options.homeDir,
+      PIER_STATE_DIR: options.stateDir,
+      PIER_PORT: String(options.port),
+      PIER_HOST: '127.0.0.1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk.toString('utf8')));
+  t.after(async () => {
+    await stopChildProcess(child);
+  });
+  const baseUrl = `http://127.0.0.1:${options.port}`;
+  await waitForCondition(
+    async () => {
+      if (child.exitCode !== null) {
+        throw new Error(
+          `Remote pier serve exited early (${child.exitCode}): ${stderrChunks.join('').slice(-1500)}`,
+        );
+      }
+      try {
+        const res = await fetch(baseUrl + '/readyz');
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    `remote pier serve ready on ${baseUrl}`,
+    20_000,
+  );
+  const journal = new SendJournal(options.stateDir);
+  const token = journal.token;
+  journal.close();
+  return { child, baseUrl, token };
+}
+
+async function connectSimulatedPeerNode(
+  t: TestContext,
+  opts: {
+    hubOriginUrl: string;
+    pairCode: string;
+    name: string;
+    mode: 'faulty-timeout' | 'legacy';
+  },
+): Promise<{ deviceId: string; close(): void }> {
+  const deviceId = randomUUID();
+  const deviceToken = randomBytes(32).toString('base64url');
+  const pairRes = await fetch(opts.hubOriginUrl + '/api/device-pair', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      code: opts.pairCode,
+      deviceId,
+      name: opts.name,
+      token: deviceToken,
+    }),
+  });
+  assert.equal(pairRes.status, 200);
+  const { hubId } = (await pairRes.json()) as { hubId: string };
+
+  const wsUrl = opts.hubOriginUrl.replace(/^http/, 'ws') + '/api/device-link';
+  let rpc: ReturnType<typeof connection> | undefined;
+  let readyResolve!: () => void;
+  let readyReject!: (err: Error) => void;
+  const readyPromise = new Promise<void>((resolveReady, rejectReady) => {
+    readyResolve = resolveReady;
+    readyReject = rejectReady;
+  });
+
+  const socket = new WsClient(wsUrl, {
+    headers: {
+      Authorization: 'Bearer ' + deviceToken,
+      'X-Pier-Device': deviceId,
+    },
+  });
+  socket.once('unexpected-response', (_req, res: { statusCode?: number; resume(): void }) => {
+    const code = res.statusCode ?? 0;
+    res.resume();
+    socket.terminate();
+    readyReject(new Error(`Simulated peer node unexpected HTTP ${code}`));
+  });
+  socket.once('error', (err: Error) => readyReject(err));
+  socket.once('open', () => {
+    rpc = connection(socket as never);
+    rpc.onRequest('identity', async () => ({
+      deviceId,
+      hubId,
+      version: 1,
+      platform: 'linux/x64',
+      nodeVersion: 'v24.0.0',
+      historyWindows: true,
+      ...(opts.mode === 'faulty-timeout'
+        ? {
+            plugins: [
+              {
+                id: 'usage',
+                version: '0.1.0',
+                methods: ['usage.delta', 'usage.status', 'usage.summary'],
+                streams: [],
+              },
+            ],
+            capabilities: { pluginCall: true },
+          }
+        : {}),
+    }));
+    rpc.onRequest('list', async () => ({ sessions: [], issues: [] }));
+    if (opts.mode === 'faulty-timeout') {
+      rpc.onRequest('plugin.call', async () => {
+        // Deliberately hang beyond Hub's per-device timeout to prove strict fault isolation
+        await delay(10_000);
+        return {};
+      });
+    }
+    rpc.onNotification('ready', () => readyResolve());
+    rpc.listen();
+  });
+
+  const close = () => {
+    rpc?.dispose();
+    socket.terminate();
+  };
+  t.after(close);
+  await Promise.race([
+    readyPromise,
+    delay(5_000).then(() => {
+      throw new Error(`Simulated peer node (${opts.name}) failed to become ready`);
+    }),
+  ]);
+  return { deviceId, close };
+}
+
+test(
+  'dual-process Hub + DeviceNode federated usage sync, cursor pagination, idempotency, offline cache, fault isolation, CLI & Playwright 1440px/390px light/dark visual verification',
+  { timeout: 120_000 },
+  async (t: TestContext) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-usage-xdev-'));
+    const hubStateDir = join(root, 'hub-state');
+    const hubHomeDir = join(root, 'hub-home');
+    const hubClaudeDir = join(root, 'hub-claude');
+    const nodeStateDir = join(root, 'node-state');
+    const nodeHomeDir = join(root, 'node-home');
+    const nodeClaudeDir = join(root, 'node-claude');
+    const nodeCodexDir = join(root, 'node-codex');
+    const repoDir = join(root, 'workspace/atlas-app');
+
+    await Promise.all([
+      mkdir(hubStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(hubHomeDir, { recursive: true }),
+      mkdir(join(hubClaudeDir, 'projects/atlas'), { recursive: true }),
+      mkdir(nodeStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(nodeHomeDir, { recursive: true }),
+      mkdir(join(nodeClaudeDir, 'projects/atlas'), { recursive: true }),
+      mkdir(join(nodeCodexDir, 'sessions/2026/12/16'), { recursive: true }),
+      mkdir(join(repoDir, '.git'), { recursive: true }),
+    ]);
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    await writeFile(
+      join(repoDir, '.git/config'),
+      '[remote "origin"]\n\turl = https://github.com/ai-pier/atlas-app.git\n',
+    );
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const yestIso = new Date(nowMs - 86_400_000).toISOString();
+    const twoDaysIso = new Date(nowMs - 2 * 86_400_000).toISOString();
+
+    const secretPromptText = 'TOP_SECRET_CONVERSATION_BODY_NEVER_TRANSMIT_OVER_USAGE_RPC';
+    const fakeSecretKey = 'sk-remote-never-leak-token-424242';
+
+    // 1. Seed Local Hub Claude telemetry (2 calls = 25,000 tokens)
+    const hubClaudeFile = join(hubClaudeDir, 'projects/atlas/hub-s1.jsonl');
+    await writeFile(
+      hubClaudeFile,
+      [
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'hub-s1',
+          cwd: repoDir,
+          timestamp: yestIso,
+          message: {
+            id: 'msg_hub_1',
+            model: 'claude-sonnet-4-5-20250929',
+            usage: {
+              input_tokens: 2000,
+              output_tokens: 1000,
+              cache_read_input_tokens: 10000,
+              cache_creation_input_tokens: 500,
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'hub-s1',
+          cwd: repoDir,
+          timestamp: nowIso,
+          message: {
+            id: 'msg_hub_2',
+            model: 'claude-sonnet-4-5-20250929',
+            usage: {
+              input_tokens: 1500,
+              output_tokens: 500,
+              cache_read_input_tokens: 9000,
+              cache_creation_input_tokens: 500,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    const hubExpectedTokens = 13500 + 11500; // 25,000
+
+    // 2. Seed Remote DeviceNode Claude + Codex telemetry (4 initial calls so limit=2 exercises multi-page cursor pagination!)
+    const nodeClaudeFile = join(nodeClaudeDir, 'projects/atlas/node-c1.jsonl');
+    const nodeCodexFile = join(nodeCodexDir, 'sessions/2026/12/16/rollout-node-x1.jsonl');
+    await writeFile(
+      nodeClaudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          sessionId: 'node-c1',
+          cwd: repoDir,
+          timestamp: twoDaysIso,
+          message: {
+            role: 'user',
+            content: `${secretPromptText} ${fakeSecretKey}`,
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'node-c1',
+          cwd: repoDir,
+          timestamp: twoDaysIso,
+          message: {
+            id: 'msg_node_c1',
+            model: 'claude-opus-4-5-20251101',
+            content: [{ type: 'text', text: secretPromptText }],
+            usage: {
+              input_tokens: 3000,
+              output_tokens: 1000,
+              cache_read_input_tokens: 16000,
+              cache_creation_input_tokens: 1000,
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'node-c1',
+          cwd: repoDir,
+          timestamp: yestIso,
+          message: {
+            id: 'msg_node_split',
+            model: 'claude-sonnet-4-5-20250929',
+            usage: {
+              input_tokens: 2000,
+              output_tokens: 400,
+              cache_read_input_tokens: 12000,
+              cache_creation_input_tokens: 600,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    await writeFile(
+      nodeCodexFile,
+      [
+        JSON.stringify({
+          timestamp: yestIso,
+          type: 'session_meta',
+          payload: { id: 'node-x1', cwd: repoDir, model_provider: 'acme-relay' },
+        }),
+        JSON.stringify({
+          timestamp: yestIso,
+          type: 'turn_context',
+          payload: { model: 'gpt-5.3-codex', cwd: repoDir },
+        }),
+        JSON.stringify({
+          timestamp: yestIso,
+          ordinal: 1,
+          type: 'token_usage_record',
+          payload: {
+            session_id: 'node-x1',
+            response_id: 'resp_node_x1',
+            usage: {
+              input_tokens: 10000,
+              cached_input_tokens: 8000,
+              cache_write_input_tokens: 0,
+              output_tokens: 1000,
+              reasoning_output_tokens: 300,
+              total_tokens: 11000,
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: nowIso,
+          ordinal: 2,
+          type: 'token_usage_record',
+          payload: {
+            session_id: 'node-x1',
+            response_id: 'resp_node_x2',
+            usage: {
+              input_tokens: 6000,
+              cached_input_tokens: 4000,
+              cache_write_input_tokens: 0,
+              output_tokens: 500,
+              reasoning_output_tokens: 150,
+              total_tokens: 6500,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    // Remote initial tokens: 21,000 + 15,000 + 11,000 + 6,500 = 53,500 (4 calls)
+    const remoteInitialTokens = 21000 + 15000 + 11000 + 6500;
+
+    // 3. Configure Hub with real `@ai-pier/plugin-usage` (small deltaPageLimit=2 to force multi-page sync, fast 700ms remote timeout)
+    let hubServerHost!: PierPluginServerHost;
+    const basePlugin = createUsagePlugin({
+      pollIntervalMs: 0,
+      remoteSyncIntervalMs: 0,
+      remoteSyncStaleMs: 60_000,
+      remoteSyncTimeoutMs: 700,
+      querySyncTimeoutMs: 1_500,
+      deltaPageLimit: 2,
+      disableStartupScan: true,
+      disableAutoDiscovery: true,
+    });
+    const instrumentedPlugin = {
+      ...basePlugin,
+      server(host: PierPluginServerHost) {
+        hubServerHost = host;
+        return basePlugin.server!(host);
+      },
+    };
+
+    const hubAdapter = createStaticAdapter('claude', [
+      { nativeId: 'hub-s1', title: 'Hub Local Architecture', cwd: repoDir, updatedAt: nowIso },
+    ]);
+    const hub = createPierHub({
+      stateDir: hubStateDir,
+      name: 'MacBook Hub',
+      webRoot: resolve('apps/web/dist'),
+      bindings: [{ adapter: hubAdapter, source: hubClaudeDir, label: 'Claude Code' }],
+      plugins: [instrumentedPlugin],
+    });
+    t.after(() => hub.close());
+    const hubUrl = await hub.listen();
+    const hubApi = new PierClient({ baseUrl: hubUrl, token: hub.masterToken });
+    const hubUsage = new UsageClient(hubApi);
+
+    // 4. Spawn REAL second OS process (`pier serve`) running real `@ai-pier/plugin-usage` as Remote DeviceNode A
+    const nodePort = await freePort();
+    await writeFile(
+      join(nodeStateDir, 'plugins.json'),
+      JSON.stringify([
+        {
+          id: 'usage',
+          module: resolve('plugins/usage/src/index.ts'),
+          options: {
+            pollIntervalMs: 0,
+            remoteSyncIntervalMs: 0,
+            disableStartupScan: true,
+            disableAutoDiscovery: true,
+            nodeScanCooldownMs: 0,
+            runtimeRoots: [
+              { agent: 'claude', label: 'Claude Code', rootDir: nodeClaudeDir },
+              { agent: 'codex', label: 'Codex', rootDir: nodeCodexDir },
+            ],
+          },
+        },
+      ]),
+    );
+    const remoteProc = await spawnRemoteDeviceProcess(t, {
+      stateDir: nodeStateDir,
+      homeDir: nodeHomeDir,
+      port: nodePort,
+    });
+    const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
+    const pairNodeA = hub.issuePairCode({ origin: hubUrl });
+    await nodeLocalApi.pairDeviceWithCode({
+      origin: hubUrl,
+      code: pairNodeA.code,
+      name: 'Linux GPU Node',
+    });
+    const remoteDeviceId = (await nodeLocalApi.devices()).id;
+    await waitForCondition(() => hub.hub.online(remoteDeviceId), 'Real DeviceNode A online');
+
+    // Connect Faulty DeviceNode B (hangs RPC -> must time out & isolate) and Legacy DeviceNode C (no usage plugin)
+    const pairFaulty = hub.issuePairCode({ origin: hubUrl });
+    const faultyNode = await connectSimulatedPeerNode(t, {
+      hubOriginUrl: hubUrl,
+      pairCode: pairFaulty.code,
+      name: 'Flaky Build Box',
+      mode: 'faulty-timeout',
+    });
+    await waitForCondition(() => hub.hub.online(faultyNode.deviceId), 'Faulty node online');
+
+    const pairLegacy = hub.issuePairCode({ origin: hubUrl });
+    const legacyNode = await connectSimulatedPeerNode(t, {
+      hubOriginUrl: hubUrl,
+      pairCode: pairLegacy.code,
+      name: 'Legacy Box v0.10',
+      mode: 'legacy',
+    });
+    await waitForCondition(() => hub.hub.online(legacyNode.deviceId), 'Legacy node online');
+
+    // 5. Verify isomorphic node() RPC contract on BOTH Hub and real remote DeviceNode A
+    const listedDevices: PierPluginDeviceInfo[] = await hubServerHost.listDevices();
+    const remoteDesc = listedDevices.find((d) => d.id === remoteDeviceId);
+    assert.ok(remoteDesc?.online);
+    const usagePluginDesc = remoteDesc.plugins.find((p) => p.id === 'usage');
+    assert.ok(usagePluginDesc, 'Remote DeviceNode must announce usage plugin');
+    assert.deepEqual(usagePluginDesc.methods, [
+      'usage.delta',
+      'usage.rescan',
+      'usage.status',
+      'usage.summary',
+    ]);
+
+    // Verify direct RPCs: status, delta pagination & byte cap, summary, zero secret/prompt/path leakage
+    const statusBefore = await hubServerHost.callDevicePlugin<UsageNodeStatusResponse>(
+      remoteDeviceId,
+      'usage',
+      'usage.status',
+      { scan: true },
+    );
+    assert.equal(statusBefore.deviceId, remoteDeviceId);
+    assert.equal(statusBefore.totalCalls, 4);
+    assert.equal(statusBefore.filesTracked, 2);
+
+    // Confirm Node stored its independent SQLite under `<nodeStateDir>/plugins/usage/usage.sqlite` (0600)
+    const nodeSqlitePath = join(nodeStateDir, 'plugins', 'usage', 'usage.sqlite');
+    assert.equal(existsSync(nodeSqlitePath), true);
+    assert.equal(statSync(nodeSqlitePath).mode & 0o777, 0o600);
+
+    const directPage1 = await hubServerHost.callDevicePlugin<UsageNodeDeltaResponse>(
+      remoteDeviceId,
+      'usage',
+      'usage.delta',
+      { sinceCursor: 0, limit: 2, maxBytes: 4096, scan: false },
+    );
+    assert.equal(directPage1.calls.length, 2);
+    assert.equal(directPage1.hasMore, true);
+    const directPage1Json = JSON.stringify(directPage1);
+    assert.doesNotMatch(directPage1Json, new RegExp(secretPromptText));
+    assert.doesNotMatch(directPage1Json, new RegExp(fakeSecretKey));
+    assert.doesNotMatch(directPage1Json, /sourceFile/);
+    assert.doesNotMatch(
+      directPage1Json,
+      new RegExp(nodeClaudeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+
+    const directNodeSummary = await hubServerHost.callDevicePlugin<{
+      totals: { totalTokens: number; callCount: number };
+    }>(remoteDeviceId, 'usage', 'usage.summary', { range: '30d', scan: false });
+    assert.equal(directNodeSummary.totals.totalTokens, remoteInitialTokens);
+    assert.equal(directNodeSummary.totals.callCount, 4);
+
+    // 6. Trigger Hub federated rescan (local + concurrent remote sync with fault isolation & pagination)
+    const tSyncStart = performance.now();
+    const rescan1 = await hubUsage.rescan({ full: false });
+    const initialSyncMs = Number((performance.now() - tSyncStart).toFixed(2));
+    assert.equal(rescan1.callsUpserted, 2); // Hub local 2 calls
+    assert.ok(rescan1.federated, 'Rescan must include federated sync report');
+    assert.equal(rescan1.federated.devicesSynced, 1);
+    assert.equal(rescan1.federated.devicesFailed, 1);
+    assert.equal(rescan1.federated.devicesUnsupported, 1);
+    assert.equal(rescan1.federated.remoteCallsUpserted, 4);
+
+    const nodeAResult = rescan1.federated.results.find((r) => r.deviceId === remoteDeviceId)!;
+    assert.equal(nodeAResult.status, 'synced');
+    assert.ok(
+      nodeAResult.pagesFetched >= 2,
+      `Expected multi-page delta pull, got ${nodeAResult.pagesFetched}`,
+    );
+
+    const faultyResult = rescan1.federated.results.find((r) => r.deviceId === faultyNode.deviceId)!;
+    assert.equal(faultyResult.status, 'error');
+    assert.ok(faultyResult.error);
+
+    const legacyResult = rescan1.federated.results.find((r) => r.deviceId === legacyNode.deviceId)!;
+    assert.equal(legacyResult.status, 'unsupported');
+
+    // Verify federated totals = Local Hub + Remote Node A EXACTLY
+    const sum1 = await hubUsage.summary({ range: '30d', groupBy: 'device' });
+    assert.equal(sum1.totals.totalTokens, hubExpectedTokens + remoteInitialTokens);
+    assert.equal(sum1.totals.callCount, 6);
+    assert.equal(sum1.groups.length, 2);
+    const remoteGroup = sum1.groups.find((g) => g.key === remoteDeviceId)!;
+    const localGroup = sum1.groups.find((g) => g.key === hub.hubId)!;
+    assert.equal(remoteGroup.label, 'Linux GPU Node');
+    assert.equal(remoteGroup.online, true);
+    assert.equal(remoteGroup.syncStatus, 'synced');
+    assert.ok(remoteGroup.lastSyncedAt);
+    assert.equal(remoteGroup.metrics.totalTokens, remoteInitialTokens);
+    assert.equal(localGroup.label, 'MacBook Hub');
+    assert.equal(localGroup.local, true);
+    assert.equal(localGroup.metrics.totalTokens, hubExpectedTokens);
+
+    // 7. Idempotency check: repeated refreshes + full rescan must NEVER double-count
+    await hubUsage.summary({ range: '30d', groupBy: 'device', refresh: true });
+    await hubUsage.rescan({ full: false, deviceId: remoteDeviceId });
+    await hubUsage.rescan({ full: true, deviceId: remoteDeviceId });
+    const sumAfterRepeat = await hubUsage.summary({ range: '30d', groupBy: 'device' });
+    assert.equal(sumAfterRepeat.totals.totalTokens, hubExpectedTokens + remoteInitialTokens);
+    assert.equal(sumAfterRepeat.totals.callCount, 6);
+
+    // 8. Incremental delta update on Remote Node A:
+    //    - Claude split-write update on existing `msg_node_split` (+500 output tokens, 0 extra calls)
+    //    - Brand new Codex call `resp_node_x3` (+4,500 tokens, +1 call)
+    await appendFile(
+      nodeClaudeFile,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'node-c1',
+        cwd: repoDir,
+        timestamp: yestIso,
+        message: {
+          id: 'msg_node_split',
+          model: 'claude-sonnet-4-5-20250929',
+          usage: {
+            input_tokens: 2000,
+            output_tokens: 900, // grew by +500
+            cache_read_input_tokens: 12000,
+            cache_creation_input_tokens: 600,
+          },
+        },
+      }) + '\n',
+    );
+    await appendFile(
+      nodeCodexFile,
+      JSON.stringify({
+        timestamp: nowIso,
+        ordinal: 3,
+        type: 'token_usage_record',
+        payload: {
+          session_id: 'node-x1',
+          response_id: 'resp_node_x3',
+          usage: {
+            input_tokens: 4000,
+            cached_input_tokens: 3000,
+            cache_write_input_tokens: 0,
+            output_tokens: 500,
+            reasoning_output_tokens: 100,
+            total_tokens: 4500,
+          },
+        },
+      }) + '\n',
+    );
+
+    const tIncStart = performance.now();
+    const sumAfterDelta = await hubUsage.summary({
+      range: '30d',
+      groupBy: 'device',
+      device: remoteDeviceId,
+      refresh: true,
+    });
+    const incrementalSyncMs = Number((performance.now() - tIncStart).toFixed(2));
+    const remoteUpdatedTokens = remoteInitialTokens + 500 + 4500; // 58,500
+    assert.equal(sumAfterDelta.totals.totalTokens, remoteUpdatedTokens);
+    assert.equal(sumAfterDelta.totals.callCount, 5); // 4 + 1 new (split write updated in-place!)
+
+    // Verify all query APIs with `--device` & `groupBy=device`: breakdown, timeseries, sessions, single session, devices
+    const breakdown = await hubUsage.breakdown({ range: '30d', groupBy: 'device' });
+    assert.equal(breakdown.totals.totalTokens, hubExpectedTokens + remoteUpdatedTokens);
+    assert.equal(breakdown.groups.length, 2);
+
+    const tsByDevice = await hubUsage.timeseries({ range: '7d', splitBy: 'device' });
+    assert.ok(
+      tsByDevice.seriesKeys.some((k) => k.key === remoteDeviceId && k.label === 'Linux GPU Node'),
+    );
+    assert.ok(tsByDevice.seriesKeys.some((k) => k.key === hub.hubId && k.label === 'MacBook Hub'));
+
+    const remoteSessions = await hubUsage.sessions({ range: '30d', device: remoteDeviceId });
+    assert.equal(remoteSessions.sessions.length, 2);
+    assert.ok(remoteSessions.sessions.every((s) => s.deviceId === remoteDeviceId));
+    assert.ok(
+      remoteSessions.sessions.every((s) => s.sessionId.startsWith(`device.${remoteDeviceId}.`)),
+    );
+
+    const remoteSessDetail = await hubUsage.session(remoteSessions.sessions[0].sessionId);
+    assert.equal(remoteSessDetail.deviceId, remoteDeviceId);
+    assert.equal(remoteSessDetail.deviceName, 'Linux GPU Node');
+    assert.ok(remoteSessDetail.totals.totalTokens > 0);
+
+    // Verify CLI commands (`--by device`, `--device <id>`, `--device local`, `devices`, `sessions`)
+    const cliEnv = {
+      ...process.env,
+      HOME: hubHomeDir,
+      PIER_STATE_DIR: hubStateDir,
+      PIER_PORT: new URL(hubUrl).port,
+      PIER_PLUGINS: resolve('plugins/usage'),
+    };
+    const cliByDevice = JSON.parse(
+      (await run(process.execPath, [cli, 'usage', '--by', 'device', '--json'], { env: cliEnv }))
+        .stdout,
+    );
+    assert.equal(cliByDevice.groupBy, 'device');
+    assert.equal(cliByDevice.totals.totalTokens, hubExpectedTokens + remoteUpdatedTokens);
+
+    const cliFilteredRemote = JSON.parse(
+      (
+        await run(process.execPath, [cli, 'usage', '--device', remoteDeviceId, '--json'], {
+          env: cliEnv,
+        })
+      ).stdout,
+    );
+    assert.equal(cliFilteredRemote.totals.totalTokens, remoteUpdatedTokens);
+
+    const cliFilteredLocal = JSON.parse(
+      (await run(process.execPath, [cli, 'usage', '--device', 'local', '--json'], { env: cliEnv }))
+        .stdout,
+    );
+    assert.equal(cliFilteredLocal.totals.totalTokens, hubExpectedTokens);
+
+    const cliDevices = JSON.parse(
+      (await run(process.execPath, [cli, 'usage', 'devices', '--json'], { env: cliEnv })).stdout,
+    );
+    assert.equal(cliDevices.devices.length, 4);
+
+    const cliSessions = JSON.parse(
+      (
+        await run(
+          process.execPath,
+          [cli, 'usage', 'sessions', '--device', remoteDeviceId, '--json'],
+          { env: cliEnv },
+        )
+      ).stdout,
+    );
+    assert.equal(cliSessions.sessions.length, 2);
+
+    // 9. Offline Cache Retention: stop Real DeviceNode A process cleanly and verify history & metadata persist!
+    await stopChildProcess(remoteProc.child);
+    await waitForCondition(() => !hub.hub.online(remoteDeviceId), 'Real DeviceNode A offline');
+
+    const cachedQueryTimes: number[] = [];
+    let offlineSummary!: Awaited<ReturnType<UsageClient['summary']>>;
+    for (let i = 0; i < 5; i++) {
+      const q0 = performance.now();
+      offlineSummary = await hubUsage.summary({ range: '30d', groupBy: 'device' });
+      cachedQueryTimes.push(performance.now() - q0);
+    }
+    const medianCachedQueryMs = [...cachedQueryTimes].sort((a, b) => a - b)[2];
+
+    assert.equal(offlineSummary.totals.totalTokens, hubExpectedTokens + remoteUpdatedTokens);
+    const offlineRemoteDev = offlineSummary.devices?.find((d) => d.deviceId === remoteDeviceId);
+    assert.ok(offlineRemoteDev);
+    assert.equal(offlineRemoteDev.online, false);
+    assert.equal(offlineRemoteDev.syncStatus, 'offline_cached');
+    assert.ok(offlineRemoteDev.lastSyncedAt, 'Offline cached device must preserve lastSyncedAt');
+    assert.equal(offlineRemoteDev.totalTokens30d, remoteUpdatedTokens);
+
+    const offlineGroup = offlineSummary.groups.find((g) => g.key === remoteDeviceId)!;
+    assert.equal(offlineGroup.online, false);
+    assert.equal(offlineGroup.syncStatus, 'offline_cached');
+    assert.equal(offlineGroup.metrics.totalTokens, remoteUpdatedTokens);
+
+    // 10. Playwright Visual & Responsive Verification: Desktop 1440px & Mobile 390px in Light & Dark themes
+    const screenshotDir = process.env.PIER_USAGE_SCREENSHOT_DIR;
+    if (screenshotDir) {
+      await mkdir(screenshotDir, { recursive: true });
+    }
+
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const checkViewportAndTheme = async (cfg: {
+      name: string;
+      width: number;
+      height: number;
+      theme: 'light' | 'dark';
+    }) => {
+      const page = await browser.newPage({ viewport: { width: cfg.width, height: cfg.height } });
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') pageErrors.push(msg.text());
+      });
+      await page.addInitScript((mode: string) => {
+        localStorage.setItem('ai-pier.theme', mode);
+      }, cfg.theme);
+
+      await page.goto(`${hubUrl}/#token=${encodeURIComponent(hub.masterToken)}`);
+      // Open Usage workspace view (works on both desktop rail and mobile view switcher)
+      const navTab = page.locator('[data-workspace-view-tab="dashboard"]').first();
+      await navTab.waitFor({ state: 'visible', timeout: 15_000 });
+      await navTab.click();
+      await page.waitForSelector('[data-testid="pier-usage-dashboard"]', { timeout: 15_000 });
+      await page.waitForSelector('[data-testid="usage-filter-device"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="usage-device-strip"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="usage-ranking-card"] tbody tr', {
+        timeout: 10_000,
+      });
+
+      // Switch to by-device split and by-device breakdown
+      await page.locator('[data-splitby="device"]').click();
+      await page.locator('[data-groupby="device"]').click();
+      await page.waitForSelector(`[data-group-row="${remoteDeviceId}"]`, { timeout: 10_000 });
+
+      // Assert zero horizontal overflow at viewport level
+      const metrics = await page.evaluate(() => ({
+        innerWidth: window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        dashRight:
+          document.querySelector('[data-testid="pier-usage-dashboard"]')?.getBoundingClientRect()
+            .right ?? 0,
+      }));
+      assert.ok(
+        metrics.docScrollWidth <= metrics.innerWidth + 1,
+        `${cfg.name} horizontal overflow: scrollWidth=${metrics.docScrollWidth} > innerWidth=${metrics.innerWidth}`,
+      );
+      assert.ok(
+        metrics.dashRight <= metrics.innerWidth + 1,
+        `${cfg.name} dashboard right edge ${metrics.dashRight} exceeds viewport ${metrics.innerWidth}`,
+      );
+
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, `${cfg.name}-breakdown.png`),
+          fullPage: true,
+        });
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="pier-usage-dashboard"]');
+          let cur: HTMLElement | null = el as HTMLElement | null;
+          while (cur) {
+            if (cur.scrollTop > 0) cur.scrollTop = 0;
+            cur = cur.parentElement;
+          }
+          window.scrollTo(0, 0);
+        });
+        await page.screenshot({
+          path: join(screenshotDir, `${cfg.name}-top.png`),
+          fullPage: true,
+        });
+      }
+
+      // Interactive filter check via device dropdown on desktop light
+      if (cfg.name === 'desktop-1440-light') {
+        await page.selectOption('[data-testid="usage-filter-device"]', remoteDeviceId);
+        await page.waitForFunction(
+          (expectedText: string) => {
+            const el = document.querySelector('[data-testid="kpi-total-tokens"]');
+            return Boolean(el && el.textContent?.includes(expectedText));
+          },
+          '58.5k',
+          { timeout: 10_000 },
+        );
+        // Reset filter back to all devices via chip
+        await page.locator('[data-device-chip="all"]').click();
+        await page.waitForFunction(
+          (expectedText: string) => {
+            const el = document.querySelector('[data-testid="kpi-total-tokens"]');
+            return Boolean(el && el.textContent?.includes(expectedText));
+          },
+          '83.5k',
+          { timeout: 10_000 },
+        );
+      }
+
+      assert.deepEqual(pageErrors, [], `${cfg.name} console/page errors: ${pageErrors.join('; ')}`);
+      await page.close();
+    };
+
+    await checkViewportAndTheme({
+      name: 'desktop-1440-light',
+      width: 1440,
+      height: 900,
+      theme: 'light',
+    });
+    await checkViewportAndTheme({
+      name: 'desktop-1440-dark',
+      width: 1440,
+      height: 900,
+      theme: 'dark',
+    });
+    await checkViewportAndTheme({
+      name: 'mobile-390-light',
+      width: 390,
+      height: 844,
+      theme: 'light',
+    });
+    await checkViewportAndTheme({
+      name: 'mobile-390-dark',
+      width: 390,
+      height: 844,
+      theme: 'dark',
+    });
+
+    t.diagnostic(
+      `Federated metrics: initialSyncMs=${initialSyncMs}ms (includes 700ms faulty-node timeout isolation), incrementalSyncMs=${incrementalSyncMs}ms, cachedQueryMedianMs=${medianCachedQueryMs.toFixed(2)}ms`,
+    );
   },
 );

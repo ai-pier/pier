@@ -86,6 +86,7 @@ const inputs = {
   }),
   usage_session: z.strictObject({
     sessionId: z.string().min(1).max(200).describe('Full Pier session ID.'),
+    device: z.string().max(128).optional().describe('Optional device ID filter.'),
     includeSubagents: z
       .boolean()
       .optional()
@@ -144,6 +145,7 @@ export const usageTools: PluginAgentToolDefinition[] = (Object.keys(inputs) as T
         } else {
           const data = parsed.data as z.infer<typeof inputs.usage_session>;
           url = buildUsageSessionPath(data.sessionId, {
+            device: data.device,
             includeSubagents: data.includeSubagents,
             limit: data.limit,
           });

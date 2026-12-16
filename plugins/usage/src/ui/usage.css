@@ -30,6 +30,12 @@
   --pu-good-ink: #047857;
   --pu-warn-bg: rgba(245, 158, 11, 0.14);
   --pu-warn-ink: #b45309;
+  --pu-err-bg: rgba(239, 68, 68, 0.12);
+  --pu-err-ink: #b91c1c;
+  --pu-dot-good: #10b981;
+  --pu-dot-warn: #f59e0b;
+  --pu-dot-err: #ef4444;
+  --pu-dot-muted: #9ca3af;
 
   font-family: var(--pu-font);
   color: var(--pu-ink);
@@ -68,6 +74,12 @@
   --pu-good-ink: #34d399;
   --pu-warn-bg: rgba(251, 191, 36, 0.14);
   --pu-warn-ink: #fbbf24;
+  --pu-err-bg: rgba(248, 113, 113, 0.16);
+  --pu-err-ink: #f87171;
+  --pu-dot-good: #34d399;
+  --pu-dot-warn: #fbbf24;
+  --pu-dot-err: #f87171;
+  --pu-dot-muted: #6b7280;
 }
 
 .pier-usage-dashboard {
@@ -291,6 +303,97 @@
 .pier-usage-pill.is-warn {
   background: var(--pu-warn-bg);
   color: var(--pu-warn-ink);
+}
+
+.pier-usage-pill.is-err {
+  background: var(--pu-err-bg);
+  color: var(--pu-err-ink);
+}
+
+.pier-usage-device-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pier-usage-device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--pu-border);
+  background: var(--pu-surface);
+  color: var(--pu-ink-2);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.pier-usage-device-chip:hover {
+  background: var(--pu-hover);
+  border-color: var(--pu-border-strong);
+  color: var(--pu-ink);
+}
+
+.pier-usage-device-chip.is-active {
+  background: var(--pu-accent);
+  border-color: var(--pu-accent);
+  color: var(--pu-accent-ink);
+}
+
+.pier-usage-device-chip.is-active .pier-usage-device-chip-meta {
+  color: var(--pu-accent-ink);
+  opacity: 0.82;
+}
+
+.pier-usage-device-chip-name {
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+
+.pier-usage-device-chip-meta {
+  font-size: 11px;
+  color: var(--pu-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-usage-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+  background: var(--pu-dot-muted);
+}
+
+.pier-usage-status-dot.is-good {
+  background: var(--pu-dot-good);
+}
+
+.pier-usage-status-dot.is-warn {
+  background: var(--pu-dot-warn);
+}
+
+.pier-usage-status-dot.is-err {
+  background: var(--pu-dot-err);
+}
+
+.pier-usage-status-dot.is-muted {
+  background: var(--pu-dot-muted);
 }
 
 .pier-usage-card {
@@ -568,6 +671,13 @@
   min-width: 0;
 }
 
+.pier-usage-name-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .pier-usage-name-main {
   font-weight: 550;
   overflow: hidden;
@@ -792,6 +902,29 @@
     padding: 12px 12px 24px;
     gap: 12px;
   }
+  .pier-usage-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .pier-usage-filters {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .pier-usage-select {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .pier-usage-checkbox {
+    grid-column: 1 / -1;
+    padding-top: 2px;
+  }
+  .pier-usage-device-chip-name {
+    max-width: 120px;
+  }
   .pier-usage-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
@@ -808,7 +941,7 @@
   .pier-usage-card {
     padding: 12px 12px;
   }
-  .pier-usage-select {
-    max-width: 140px;
+  .pier-usage-chart-svg {
+    min-width: 0;
   }
 }

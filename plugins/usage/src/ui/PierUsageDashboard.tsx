@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { formatSummaryCsv } from '../export-format.ts';
 import type {
   UsageChannelsResponse,
+  UsageDeviceStatus,
+  UsageDeviceSyncStatus,
   UsageGroupBy,
   UsageRangePreset,
   UsageSplitBy,
@@ -12,10 +14,12 @@ import { ActivityHeatmap } from './ActivityHeatmap.tsx';
 import {
   detectBrowserTimezone,
   formatChannelKindTag,
+  formatDeviceSyncStatus,
   formatExactNumber,
   formatGroupLabel,
   formatPercent,
   formatRangeLabel,
+  formatRelativeSyncTime,
   formatSplitLabel,
   formatTokens,
   resolveUsageClient,
@@ -37,21 +41,46 @@ export interface PierUsageDashboardProps {
   defaultRange?: UsageRangePreset;
   defaultGroupBy?: UsageGroupBy;
   defaultSplitBy?: UsageSplitBy;
+  defaultDevice?: string;
   tz?: string;
   className?: string;
   onSelectSession?: (sessionId: string) => void;
 }
 
 const DASHBOARD_RANGES: readonly UsageRangePreset[] = ['today', '7d', '30d', '90d', '365d'];
-const GROUP_TABS: readonly UsageGroupBy[] = [
+const SINGLE_DEVICE_GROUP_TABS: readonly UsageGroupBy[] = [
   'channel',
   'runtime',
   'model',
   'project',
-  'device',
   'session',
 ];
-const SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'runtime', 'model'];
+const MULTI_DEVICE_GROUP_TABS: readonly UsageGroupBy[] = [
+  'channel',
+  'device',
+  'runtime',
+  'model',
+  'project',
+  'session',
+];
+const SINGLE_DEVICE_SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'runtime', 'model'];
+const MULTI_DEVICE_SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'device', 'runtime', 'model'];
+
+function deviceStatusTone(status?: UsageDeviceSyncStatus): 'good' | 'warn' | 'err' | 'muted' {
+  switch (status) {
+    case 'local':
+    case 'synced':
+      return 'good';
+    case 'offline_cached':
+    case 'syncing':
+    case 'pending':
+      return 'warn';
+    case 'error':
+      return 'err';
+    default:
+      return 'muted';
+  }
+}
 
 export function PierUsageDashboard({
   client,
@@ -63,6 +92,7 @@ export function PierUsageDashboard({
   defaultRange = '30d',
   defaultGroupBy = 'channel',
   defaultSplitBy = 'channel',
+  defaultDevice = '',
   tz,
   className,
   onSelectSession,
@@ -77,6 +107,7 @@ export function PierUsageDashboard({
   const [range, setRange] = useState<UsageRangePreset>(defaultRange);
   const [groupBy, setGroupBy] = useState<UsageGroupBy>(defaultGroupBy);
   const [splitBy, setSplitBy] = useState<UsageSplitBy>(defaultSplitBy);
+  const [device, setDevice] = useState(defaultDevice);
   const [channel, setChannel] = useState('');
   const [runtime, setRuntime] = useState('');
   const [model, setModel] = useState('');
@@ -87,28 +118,40 @@ export function PierUsageDashboard({
   const [channelsRes, setChannelsRes] = useState<UsageChannelsResponse | null>(null);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [error, setError] = useState('');
 
   const loadData = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, opts: { refresh?: boolean } = {}) => {
+      if (opts.refresh) setRefreshing(true);
       setLoading(true);
       setError('');
       try {
         const filter = {
           range,
           tz: resolvedTz,
+          ...(device && { device }),
           ...(channel && { channel }),
           ...(runtime && { runtime }),
           ...(model && { model }),
           includeSubagents,
         };
         const [sum, ts, ch, modelsSummary] = await Promise.all([
-          api.summary({ ...filter, groupBy }, { signal }),
+          api.summary({ ...filter, groupBy, ...(opts.refresh && { refresh: true }) }, { signal }),
           api.timeseries({ ...filter, splitBy, includeHeatmap: true }, { signal }),
-          api.channels({ signal }).catch(() => null),
+          api.channels({ ...(device && { device }), signal }).catch(() => null),
           api
-            .summary({ range, tz: resolvedTz, groupBy: 'model', limit: 40 }, { signal })
+            .summary(
+              {
+                range,
+                tz: resolvedTz,
+                ...(device && { device }),
+                groupBy: 'model',
+                limit: 40,
+              },
+              { signal },
+            )
             .catch(() => null),
         ]);
         if (signal?.aborted) return;
@@ -122,10 +165,13 @@ export function PierUsageDashboard({
         if (signal?.aborted) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [api, range, resolvedTz, channel, runtime, model, includeSubagents, groupBy, splitBy],
+    [api, range, resolvedTz, device, channel, runtime, model, includeSubagents, groupBy, splitBy],
   );
 
   useEffect(() => {
@@ -138,7 +184,7 @@ export function PierUsageDashboard({
     setRescanning(true);
     setError('');
     try {
-      await api.rescan({ full: false });
+      await api.rescan({ full: false, ...(device && { deviceId: device }) });
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -154,6 +200,7 @@ export function PierUsageDashboard({
         range,
         tz: resolvedTz,
         groupBy,
+        ...(device && { device }),
         ...(channel && { channel }),
         ...(runtime && { runtime }),
         ...(model && { model }),
@@ -177,6 +224,27 @@ export function PierUsageDashboard({
       setError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const devices: readonly UsageDeviceStatus[] = useMemo(
+    () => summary?.devices ?? timeseries?.devices ?? [],
+    [summary?.devices, timeseries?.devices],
+  );
+
+  const isMultiDevice =
+    devices.length > 1 || Boolean(device) || groupBy === 'device' || splitBy === 'device';
+
+  const visibleGroupTabs = isMultiDevice ? MULTI_DEVICE_GROUP_TABS : SINGLE_DEVICE_GROUP_TABS;
+  const visibleSplitTabs = isMultiDevice ? MULTI_DEVICE_SPLIT_TABS : SINGLE_DEVICE_SPLIT_TABS;
+
+  const fleetCounts = useMemo(() => {
+    const total = devices.length;
+    const online = devices.filter((d) => d.online).length;
+    const cachedOffline = devices.filter(
+      (d) => !d.online && d.syncStatus === 'offline_cached',
+    ).length;
+    const errored = devices.filter((d) => d.syncStatus === 'error').length;
+    return { total, online, cachedOffline, errored };
+  }, [devices]);
 
   const runtimesList = useMemo(() => {
     const set = new Set<string>(summary?.coverage.runtimesScanned ?? []);
@@ -208,13 +276,27 @@ export function PierUsageDashboard({
             </h1>
             <p className="pier-usage-subtitle">
               <span>
-                {isEn
-                  ? 'Exact local telemetry across runtimes & channels · zero credential probes'
-                  : '跨运行时与多通道精确本地计量 · 零凭据探测'}
+                {isMultiDevice
+                  ? isEn
+                    ? 'Federated telemetry across paired devices & channels · zero credential probes'
+                    : '跨配对设备与多通道精确联邦计量 · 零凭据探测'
+                  : isEn
+                    ? 'Exact local telemetry across runtimes & channels · zero credential probes'
+                    : '跨运行时与多通道精确本地计量 · 零凭据探测'}
               </span>
               {coverage && (
                 <span className="pier-usage-pill is-good" data-testid="usage-exact-badge">
                   {formatPercent(coverage.exactRatio)} exact
+                </span>
+              )}
+              {isMultiDevice && fleetCounts.total > 1 && (
+                <span
+                  className={`pier-usage-pill ${fleetCounts.errored > 0 ? 'is-err' : fleetCounts.cachedOffline > 0 ? 'is-warn' : 'is-good'}`}
+                  data-testid="usage-devices-badge"
+                >
+                  {isEn
+                    ? `${fleetCounts.online}/${fleetCounts.total} devices online`
+                    : `${fleetCounts.online}/${fleetCounts.total} 设备在线`}
                 </span>
               )}
             </p>
@@ -223,11 +305,11 @@ export function PierUsageDashboard({
             <button
               type="button"
               className="pier-usage-btn"
-              onClick={() => void loadData()}
-              disabled={loading}
+              onClick={() => void loadData(undefined, { refresh: true })}
+              disabled={loading || refreshing}
               data-testid="usage-refresh-btn"
             >
-              {isEn ? 'Refresh' : '刷新'}
+              {refreshing ? (isEn ? 'Syncing…' : '同步中…') : isEn ? 'Refresh' : '刷新'}
             </button>
             <button
               type="button"
@@ -279,6 +361,25 @@ export function PierUsageDashboard({
           </div>
 
           <div className="pier-usage-filters">
+            {isMultiDevice && (
+              <select
+                className="pier-usage-select"
+                aria-label={isEn ? 'Filter by device' : '按设备筛选'}
+                value={device}
+                onChange={(e) => setDevice(e.target.value)}
+                data-testid="usage-filter-device"
+              >
+                <option value="">
+                  {isEn ? `All Devices (${devices.length})` : `全部设备 (${devices.length})`}
+                </option>
+                {devices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {`${d.name} · ${formatDeviceSyncStatus(d.syncStatus, locale)}`}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
               className="pier-usage-select"
               aria-label={isEn ? 'Filter by channel' : '按通道筛选'}
@@ -334,6 +435,66 @@ export function PierUsageDashboard({
             </label>
           </div>
         </section>
+
+        {isMultiDevice && devices.length > 1 && (
+          <section
+            className="pier-usage-device-strip"
+            aria-label={isEn ? 'Device sync status' : '设备同步状态'}
+            data-testid="usage-device-strip"
+          >
+            <button
+              type="button"
+              className={`pier-usage-device-chip${device === '' ? ' is-active' : ''}`}
+              onClick={() => setDevice('')}
+              data-device-chip="all"
+            >
+              <span className="pier-usage-device-chip-name">
+                {isEn ? 'All Devices' : '全部设备'}
+              </span>
+              <span className="pier-usage-device-chip-meta">{devices.length}</span>
+            </button>
+            {devices.map((d) => {
+              const tone = deviceStatusTone(d.syncStatus);
+              const active = device === d.deviceId;
+              const statusText = formatDeviceSyncStatus(d.syncStatus, locale);
+              const syncRel = d.lastSyncedAt ? formatRelativeSyncTime(d.lastSyncedAt, locale) : '';
+              const chipMeta = d.local
+                ? statusText
+                : d.syncStatus === 'error'
+                  ? statusText
+                  : syncRel
+                    ? `${statusText} · ${syncRel}`
+                    : statusText;
+              const tooltip = [
+                `${d.name} (${d.deviceId})`,
+                statusText,
+                d.lastSyncedAt
+                  ? `${isEn ? 'Last synced' : '最近同步'}: ${d.lastSyncedAt}`
+                  : isEn
+                    ? 'Not synced yet'
+                    : '尚未同步',
+                d.error ? `${isEn ? 'Error' : '错误'}: ${d.error}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n');
+              return (
+                <button
+                  key={d.deviceId}
+                  type="button"
+                  className={`pier-usage-device-chip${active ? ' is-active' : ''}`}
+                  title={tooltip}
+                  onClick={() => setDevice((cur) => (cur === d.deviceId ? '' : d.deviceId))}
+                  data-device-chip={d.deviceId}
+                  data-device-status={d.syncStatus}
+                >
+                  <i className={`pier-usage-status-dot is-${tone}`} aria-hidden="true" />
+                  <span className="pier-usage-device-chip-name">{d.name}</span>
+                  <span className="pier-usage-device-chip-meta">{chipMeta}</span>
+                </button>
+              );
+            })}
+          </section>
+        )}
 
         {error && (
           <div className="pier-usage-error" role="alert">
@@ -427,9 +588,13 @@ export function PierUsageDashboard({
             </span>
             <span className="pier-usage-kpi-sub">
               {coverage
-                ? isEn
-                  ? `${coverage.runtimesScanned.length} runtimes · ${coverage.filesTracked} files`
-                  : `${coverage.runtimesScanned.length} 个运行时 · ${coverage.filesTracked} 个文件`
+                ? isMultiDevice && fleetCounts.total > 1
+                  ? isEn
+                    ? `${fleetCounts.total} devices · ${coverage.runtimesScanned.length} runtimes · ${coverage.filesTracked} files`
+                    : `${fleetCounts.total} 台设备 · ${coverage.runtimesScanned.length} 运行时 · ${coverage.filesTracked} 文件`
+                  : isEn
+                    ? `${coverage.runtimesScanned.length} runtimes · ${coverage.filesTracked} files`
+                    : `${coverage.runtimesScanned.length} 个运行时 · ${coverage.filesTracked} 个文件`
                 : ' '}
             </span>
           </div>
@@ -445,12 +610,13 @@ export function PierUsageDashboard({
               role="group"
               aria-label={isEn ? 'Split by' : '堆叠维度'}
             >
-              {SPLIT_TABS.map((s) => (
+              {visibleSplitTabs.map((s) => (
                 <button
                   key={s}
                   type="button"
                   className={splitBy === s ? 'is-active' : undefined}
                   aria-pressed={splitBy === s}
+                  data-splitby={s}
                   onClick={() => setSplitBy(s)}
                 >
                   {formatSplitLabel(s, locale)}
@@ -486,7 +652,7 @@ export function PierUsageDashboard({
               role="group"
               aria-label={isEn ? 'Group by' : '分组维度'}
             >
-              {GROUP_TABS.map((g) => (
+              {visibleGroupTabs.map((g) => (
                 <button
                   key={g}
                   type="button"
@@ -534,25 +700,53 @@ export function PierUsageDashboard({
                         ? seriesIndexByKey.get(row.key)!
                         : idx;
                     const color = seriesColor(colorIdx, row.key, theme);
-                    const clickable = groupBy === 'session' && Boolean(onSelectSession);
-                    const metaBits = [
-                      row.kind ? formatChannelKindTag(row.kind, locale) : '',
-                      row.wireApi ?? '',
-                      row.endpointHost ?? '',
-                      row.runtime && groupBy !== 'runtime' ? row.runtime : '',
-                    ].filter(Boolean);
+                    const isSessionClickable = groupBy === 'session' && Boolean(onSelectSession);
+                    const isDeviceClickable = groupBy === 'device';
+                    const clickable = isSessionClickable || isDeviceClickable;
+                    const devTone =
+                      groupBy === 'device' ? deviceStatusTone(row.syncStatus) : undefined;
+                    const metaBits =
+                      groupBy === 'device'
+                        ? [
+                            row.lastSyncedAt
+                              ? `${isEn ? 'Synced' : '同步'} ${formatRelativeSyncTime(row.lastSyncedAt, locale)}`
+                              : '',
+                            row.syncError ? row.syncError : '',
+                          ].filter(Boolean)
+                        : [
+                            row.kind ? formatChannelKindTag(row.kind, locale) : '',
+                            row.wireApi ?? '',
+                            row.endpointHost ?? '',
+                            row.runtime && groupBy !== 'runtime' ? row.runtime : '',
+                          ].filter(Boolean);
                     return (
                       <tr
                         key={row.key}
                         className={clickable ? 'is-clickable' : undefined}
-                        onClick={clickable ? () => onSelectSession?.(row.key) : undefined}
+                        data-group-row={row.key}
+                        onClick={
+                          isSessionClickable
+                            ? () => onSelectSession?.(row.key)
+                            : isDeviceClickable
+                              ? () => setDevice((cur) => (cur === row.key ? '' : row.key))
+                              : undefined
+                        }
                       >
                         <td>
                           <span className="pier-usage-name-cell">
                             <i className="pier-usage-dot" style={{ background: color }} />
                             <span className="pier-usage-name-stack">
-                              <span className="pier-usage-name-main" title={row.key}>
-                                {row.label}
+                              <span className="pier-usage-name-row">
+                                <span className="pier-usage-name-main" title={row.key}>
+                                  {row.label}
+                                </span>
+                                {groupBy === 'device' && row.syncStatus && (
+                                  <span
+                                    className={`pier-usage-pill${devTone === 'good' ? ' is-good' : devTone === 'warn' ? ' is-warn' : devTone === 'err' ? ' is-err' : ''}`}
+                                  >
+                                    {formatDeviceSyncStatus(row.syncStatus, locale)}
+                                  </span>
+                                )}
                               </span>
                               {metaBits.length > 0 && (
                                 <span className="pier-usage-name-meta" title={metaBits.join(' · ')}>

@@ -3,6 +3,7 @@ import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { UsageCollector } from './collector.ts';
 import { formatCallsCsv, formatSummaryCsv } from './export-format.ts';
+import { UsageFederationSync } from './federation.ts';
 import {
   usageAccuracies,
   usageExportFormats,
@@ -12,12 +13,14 @@ import {
   usageRangePresets,
   usageSplitByValues,
   type UsageAccuracy,
+  type UsageBreakdownResponse,
   type UsageExportFormat,
   type UsageExportQuery,
   type UsageGranularity,
   type UsageGroupBy,
   type UsagePluginOptions,
   type UsageRangePreset,
+  type UsageSessionsQuery,
   type UsageSplitBy,
   type UsageSummaryQuery,
   type UsageTimeseriesQuery,
@@ -39,10 +42,15 @@ type RawFilterQuery = {
   includeSubagents?: string;
   accuracy?: string;
   scope?: string;
+  refresh?: string;
 };
 
 type RawSummaryQuery = RawFilterQuery & {
   groupBy?: string;
+  limit?: string;
+};
+
+type RawSessionsListQuery = RawFilterQuery & {
   limit?: string;
 };
 
@@ -60,6 +68,19 @@ type RawExportQuery = RawSummaryQuery & {
 type RawSessionQuery = {
   includeSubagents?: string;
   limit?: string;
+  device?: string;
+  refresh?: string;
+};
+
+type RawChannelsQuery = {
+  scope?: string;
+  device?: string;
+  refresh?: string;
+};
+
+type RawDevicesQuery = {
+  scope?: string;
+  refresh?: string;
 };
 
 const boolFlagSchema = { type: 'string', enum: ['0', '1', 'true', 'false'] };
@@ -78,6 +99,7 @@ const filterQueryProperties = {
   includeSubagents: boolFlagSchema,
   accuracy: { type: 'string', enum: ['all', ...usageAccuracies] },
   scope: { type: 'string', maxLength: 128 },
+  refresh: boolFlagSchema,
 };
 
 const summaryQuerySchema = {
@@ -86,6 +108,15 @@ const summaryQuerySchema = {
   properties: {
     ...filterQueryProperties,
     groupBy: { type: 'string', enum: [...usageGroupByValues] },
+    limit: { type: 'string', pattern: '^[1-9][0-9]{0,2}$' },
+  },
+};
+
+const sessionsListQuerySchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ...filterQueryProperties,
     limit: { type: 'string', pattern: '^[1-9][0-9]{0,2}$' },
   },
 };
@@ -127,6 +158,27 @@ const sessionQuerySchema = {
   properties: {
     includeSubagents: boolFlagSchema,
     limit: { type: 'string', pattern: '^[1-9][0-9]{0,3}$' },
+    device: { type: 'string', maxLength: 128 },
+    refresh: boolFlagSchema,
+  },
+};
+
+const channelsQuerySchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    scope: { type: 'string', maxLength: 128 },
+    device: { type: 'string', maxLength: 128 },
+    refresh: boolFlagSchema,
+  },
+};
+
+const devicesQuerySchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    scope: { type: 'string', maxLength: 128 },
+    refresh: boolFlagSchema,
   },
 };
 
@@ -135,6 +187,7 @@ const rescanBodySchema = {
   additionalProperties: false,
   properties: {
     full: { type: 'boolean' },
+    deviceId: { type: 'string', minLength: 1, maxLength: 128 },
   },
 };
 
@@ -158,7 +211,13 @@ function parseFilterQuery(raw: RawFilterQuery): UsageSummaryQuery {
     includeSubagents: parseBool(raw.includeSubagents, true),
     ...(raw.accuracy && { accuracy: raw.accuracy as 'all' | UsageAccuracy }),
     ...(raw.scope && { scope: raw.scope }),
+    ...(raw.refresh !== undefined && { refresh: parseBool(raw.refresh, false) }),
   };
+}
+
+function extractRemoteDeviceFromSessionId(sessionId: string): string | undefined {
+  const m = /^device\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\./i.exec(sessionId);
+  return m ? m[1] : undefined;
 }
 
 function resolvePluginOptions(
@@ -178,11 +237,13 @@ export function registerUsageServer(
 ): {
   store: UsageStore;
   collector: UsageCollector;
+  federation: UsageFederationSync;
   close(): Promise<void>;
 } {
   const options = resolvePluginOptions(host, directOptions);
   const store = new UsageStore(host.stateDir);
   const collector = new UsageCollector(host, store, options);
+  const federation = new UsageFederationSync(host, store, options);
 
   async function resolveRequestScope(
     req: FastifyRequest,
@@ -208,6 +269,43 @@ export function registerUsageServer(
     return { visibleSessionIds: listed.sessions.map((s) => s.id) };
   }
 
+  async function normalizeDeviceFilter(rawDevice?: string): Promise<string | undefined> {
+    if (!rawDevice) return undefined;
+    const trimmed = rawDevice.trim();
+    if (!trimmed) return undefined;
+    if (trimmed === 'local') {
+      const local = await collector.resolveLocalDevice();
+      return local.id;
+    }
+    return trimmed;
+  }
+
+  async function prepareFederatedQueryContext(
+    req: FastifyRequest,
+    scope: { visibleSessionIds?: string[] },
+    opts: { refresh?: boolean; device?: string },
+  ) {
+    const normalizedDevice = await normalizeDeviceFilter(opts.device);
+    await federation.ensureFreshForQuery({
+      refresh: opts.refresh,
+      device: normalizedDevice,
+      request: req,
+    });
+    const localDevice = await collector.resolveLocalDevice();
+    const deviceSnap = await federation.buildDeviceStatuses({
+      request: req,
+      visibleSessionIds: scope.visibleSessionIds,
+      localDeviceId: localDevice.id,
+    });
+    return {
+      normalizedDevice,
+      devices: deviceSnap.devices,
+      devicesById: deviceSnap.devicesById,
+      lastFederatedSyncAt: deviceSnap.lastFederatedSyncAt,
+      providersById: collector.getProvidersMap(),
+    };
+  }
+
   for (const tool of usageTools) {
     host.registerAgentTool(tool);
   }
@@ -221,15 +319,58 @@ export function registerUsageServer(
         { schema: { querystring: summaryQuerySchema } },
         async (req) => {
           const scope = await resolveRequestScope(req, req.query.scope);
+          const filter = parseFilterQuery(req.query);
+          const ctx = await prepareFederatedQueryContext(req, scope, {
+            refresh: filter.refresh,
+            device: filter.device,
+          });
           const query: UsageSummaryQuery = {
-            ...parseFilterQuery(req.query),
+            ...filter,
+            ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
             ...(req.query.groupBy && { groupBy: req.query.groupBy as UsageGroupBy }),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
           };
           return store.querySummary(query, {
             visibleSessionIds: scope.visibleSessionIds,
-            providersById: collector.getProvidersMap(),
+            providersById: ctx.providersById,
+            devicesById: ctx.devicesById,
+            devices: ctx.devices,
+            lastFederatedSyncAt: ctx.lastFederatedSyncAt,
           });
+        },
+      );
+
+      api.get<{ Querystring: RawSummaryQuery }>(
+        '/plugins/usage/breakdown',
+        { schema: { querystring: summaryQuerySchema } },
+        async (req): Promise<UsageBreakdownResponse> => {
+          const scope = await resolveRequestScope(req, req.query.scope);
+          const filter = parseFilterQuery(req.query);
+          const ctx = await prepareFederatedQueryContext(req, scope, {
+            refresh: filter.refresh,
+            device: filter.device,
+          });
+          const query: UsageSummaryQuery = {
+            ...filter,
+            ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
+            ...(req.query.groupBy && { groupBy: req.query.groupBy as UsageGroupBy }),
+            ...(req.query.limit && { limit: Number(req.query.limit) }),
+          };
+          const sum = store.querySummary(query, {
+            visibleSessionIds: scope.visibleSessionIds,
+            providersById: ctx.providersById,
+            devicesById: ctx.devicesById,
+            devices: ctx.devices,
+            lastFederatedSyncAt: ctx.lastFederatedSyncAt,
+          });
+          return {
+            range: sum.range,
+            totals: sum.totals,
+            groupBy: sum.groupBy,
+            groups: sum.groups,
+            coverage: sum.coverage,
+            ...(sum.devices && { devices: sum.devices }),
+          };
         },
       );
 
@@ -238,8 +379,14 @@ export function registerUsageServer(
         { schema: { querystring: timeseriesQuerySchema } },
         async (req) => {
           const scope = await resolveRequestScope(req, req.query.scope);
+          const filter = parseFilterQuery(req.query);
+          const ctx = await prepareFederatedQueryContext(req, scope, {
+            refresh: filter.refresh,
+            device: filter.device,
+          });
           const query: UsageTimeseriesQuery = {
-            ...parseFilterQuery(req.query),
+            ...filter,
+            ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
             ...(req.query.granularity && {
               granularity: req.query.granularity as UsageGranularity,
             }),
@@ -248,7 +395,35 @@ export function registerUsageServer(
           };
           return store.queryTimeseries(query, {
             visibleSessionIds: scope.visibleSessionIds,
-            providersById: collector.getProvidersMap(),
+            providersById: ctx.providersById,
+            devicesById: ctx.devicesById,
+            devices: ctx.devices,
+            lastFederatedSyncAt: ctx.lastFederatedSyncAt,
+          });
+        },
+      );
+
+      api.get<{ Querystring: RawSessionsListQuery }>(
+        '/plugins/usage/sessions',
+        { schema: { querystring: sessionsListQuerySchema } },
+        async (req) => {
+          const scope = await resolveRequestScope(req, req.query.scope);
+          const filter = parseFilterQuery(req.query);
+          const ctx = await prepareFederatedQueryContext(req, scope, {
+            refresh: filter.refresh,
+            device: filter.device,
+          });
+          const query: UsageSessionsQuery = {
+            ...filter,
+            ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
+            ...(req.query.limit && { limit: Number(req.query.limit) }),
+          };
+          return store.querySessions(query, {
+            visibleSessionIds: scope.visibleSessionIds,
+            providersById: ctx.providersById,
+            devicesById: ctx.devicesById,
+            devices: ctx.devices,
+            lastFederatedSyncAt: ctx.lastFederatedSyncAt,
           });
         },
       );
@@ -265,21 +440,65 @@ export function registerUsageServer(
           if (!allowed) {
             throw new PierError('forbidden', '无权访问此会话用量。', 403);
           }
+          const refresh = parseBool(req.query.refresh, false);
+          const normalizedDevice = await normalizeDeviceFilter(req.query.device);
+          const targetDevice =
+            normalizedDevice ?? extractRemoteDeviceFromSessionId(req.params.sessionId);
+          if (targetDevice || refresh) {
+            await federation.ensureFreshForQuery({
+              refresh,
+              device: targetDevice,
+              request: req,
+            });
+          }
+          const localDevice = await collector.resolveLocalDevice();
+          const deviceSnap = await federation.buildDeviceStatuses({
+            request: req,
+            visibleSessionIds: principal.role === 'admin' ? undefined : [req.params.sessionId],
+            localDeviceId: localDevice.id,
+          });
           return store.querySession(req.params.sessionId, {
             includeSubagents: parseBool(req.query.includeSubagents, true),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
+            ...(normalizedDevice && { device: normalizedDevice }),
             providersById: collector.getProvidersMap(),
+            devicesById: deviceSnap.devicesById,
+            devices: deviceSnap.devices,
           });
         },
       );
 
-      api.get<{ Querystring: { scope?: string } }>('/plugins/usage/channels', async (req) => {
-        const scope = await resolveRequestScope(req, req.query?.scope);
-        return store.queryChannels({
-          visibleSessionIds: scope.visibleSessionIds,
-          providersById: collector.getProvidersMap(),
-        });
-      });
+      api.get<{ Querystring: RawChannelsQuery }>(
+        '/plugins/usage/channels',
+        { schema: { querystring: channelsQuerySchema } },
+        async (req) => {
+          const scope = await resolveRequestScope(req, req.query?.scope);
+          const refresh = parseBool(req.query?.refresh, false);
+          const ctx = await prepareFederatedQueryContext(req, scope, {
+            refresh,
+            device: req.query?.device,
+          });
+          return store.queryChannels({
+            visibleSessionIds: scope.visibleSessionIds,
+            providersById: ctx.providersById,
+            ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
+          });
+        },
+      );
+
+      api.get<{ Querystring: RawDevicesQuery }>(
+        '/plugins/usage/devices',
+        { schema: { querystring: devicesQuerySchema } },
+        async (req) => {
+          const scope = await resolveRequestScope(req, req.query?.scope);
+          const refresh = parseBool(req.query?.refresh, false);
+          const ctx = await prepareFederatedQueryContext(req, scope, { refresh });
+          return {
+            devices: ctx.devices,
+            lastFederatedSyncAt: ctx.lastFederatedSyncAt,
+          };
+        },
+      );
 
       api.get<{ Querystring: RawExportQuery }>(
         '/plugins/usage/export',
@@ -288,19 +507,28 @@ export function registerUsageServer(
           const scope = await resolveRequestScope(req, req.query.scope);
           const format: UsageExportFormat = (req.query.format as UsageExportFormat) || 'json';
           const view = req.query.view === 'calls' ? 'calls' : 'summary';
+          const filter = parseFilterQuery(req.query);
+          const ctx = await prepareFederatedQueryContext(req, scope, {
+            refresh: filter.refresh,
+            device: filter.device,
+          });
           const query: UsageExportQuery = {
-            ...parseFilterQuery(req.query),
+            ...filter,
+            ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
             ...(req.query.groupBy && { groupBy: req.query.groupBy as UsageGroupBy }),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
             format,
             view,
           };
-          const providersById = collector.getProvidersMap();
 
           if (view === 'calls') {
             const calls = store.queryCallsForExport(
               query,
-              { visibleSessionIds: scope.visibleSessionIds, providersById },
+              {
+                visibleSessionIds: scope.visibleSessionIds,
+                providersById: ctx.providersById,
+                devicesById: ctx.devicesById,
+              },
               query.limit ?? usageLimits.maxExportRows,
             );
             if (format === 'csv') {
@@ -325,7 +553,10 @@ export function registerUsageServer(
 
           const summary = store.querySummary(query, {
             visibleSessionIds: scope.visibleSessionIds,
-            providersById,
+            providersById: ctx.providersById,
+            devicesById: ctx.devicesById,
+            devices: ctx.devices,
+            lastFederatedSyncAt: ctx.lastFederatedSyncAt,
           });
           if (format === 'csv') {
             const csv = formatSummaryCsv(summary);
@@ -344,7 +575,7 @@ export function registerUsageServer(
         },
       );
 
-      api.post<{ Body?: { full?: boolean } }>(
+      api.post<{ Body?: { full?: boolean; deviceId?: string } }>(
         '/plugins/usage/rescan',
         { schema: { body: rescanBodySchema } },
         async (req) => {
@@ -352,7 +583,38 @@ export function registerUsageServer(
           if (!principal || principal.role !== 'admin') {
             throw new PierError('forbidden', '仅工作区管理员可触发重扫。', 403);
           }
-          return collector.scan({ full: Boolean(req.body?.full) });
+          const full = Boolean(req.body?.full);
+          const targetDeviceId = await normalizeDeviceFilter(req.body?.deviceId);
+          const localDevice = await collector.resolveLocalDevice();
+          const shouldScanLocal = !targetDeviceId || targetDeviceId === localDevice.id;
+          const shouldSyncRemote = !targetDeviceId || targetDeviceId !== localDevice.id;
+
+          const [localRes, federatedRes] = await Promise.all([
+            shouldScanLocal
+              ? collector.scan({ full })
+              : Promise.resolve({
+                  scannedFiles: 0,
+                  updatedFiles: 0,
+                  callsUpserted: 0,
+                  durationMs: 0,
+                  lastScanAt: store.getMeta('last_scan_at') ?? new Date().toISOString(),
+                }),
+            shouldSyncRemote
+              ? federation.syncDevices({
+                  force: true,
+                  full,
+                  deviceId:
+                    targetDeviceId && targetDeviceId !== localDevice.id
+                      ? targetDeviceId
+                      : undefined,
+                })
+              : Promise.resolve(undefined),
+          ]);
+
+          return {
+            ...localRes,
+            ...(federatedRes && { federated: federatedRes }),
+          };
         },
       );
     },
@@ -360,11 +622,14 @@ export function registerUsageServer(
   );
 
   collector.start();
+  federation.start();
 
   return {
     store,
     collector,
+    federation,
     async close() {
+      await federation.close();
       await collector.close();
       store.close();
     },

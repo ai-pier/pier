@@ -1,79 +1,14 @@
-import { existsSync } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import type { ProviderProfile } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginRuntimeRoot } from '@ai-pier/core/plugin';
 import { ProjectKeyResolver } from './attribution.ts';
 import { usageLimits, type UsagePluginOptions, type UsageRescanResult } from './model.ts';
-import { parseAgyFileIncremental, readAgyConversationMetadata } from './parsers/agy.ts';
-import { parseClaudeFileIncremental, type ParsedFileResult } from './parsers/claude.ts';
-import { parseCodexFileIncremental } from './parsers/codex.ts';
+import {
+  normalizeRuntimeRoot,
+  registerLocalServerBridge,
+  scanRuntimeRootsIntoStore,
+} from './scanner.ts';
 import type { UsageStore } from './store.ts';
-
-type RuntimeFamily = 'claude' | 'codex' | 'agy';
-
-function classifyRuntimeFamily(root: PluginRuntimeRoot): RuntimeFamily | undefined {
-  const ns = (root.identityNamespace || root.agent).toLowerCase();
-  const agent = root.agent.toLowerCase();
-  if (ns === 'claude' || agent === 'claude' || agent.startsWith('claude-')) return 'claude';
-  if (ns === 'codex' || agent === 'codex' || agent.startsWith('codex-')) return 'codex';
-  if (ns === 'agy' || ns === 'agy-app' || agent === 'agy' || agent === 'agy-app') return 'agy';
-  // Structural auto-detection for compatible custom runtime IDs
-  if (existsSync(join(root.rootDir, 'projects'))) return 'claude';
-  if (
-    existsSync(join(root.rootDir, 'sessions')) ||
-    existsSync(join(root.rootDir, 'archived_sessions'))
-  )
-    return 'codex';
-  if (existsSync(join(root.rootDir, 'brain'))) return 'agy';
-  return undefined;
-}
-
-async function collectJsonlFiles(dir: string, maxDepth: number, out: string[], depth = 0) {
-  if (depth > maxDepth || !existsSync(dir)) return;
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await collectJsonlFiles(full, maxDepth, out, depth + 1);
-    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      out.push(full);
-    }
-  }
-}
-
-async function discoverAgyFiles(
-  rootDir: string,
-): Promise<Array<{ convId: string; filePath: string }>> {
-  const brainDir = join(rootDir, 'brain');
-  if (!existsSync(brainDir)) return [];
-  let entries;
-  try {
-    entries = await readdir(brainDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const files: Array<{ convId: string; filePath: string }> = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const logsDir = join(brainDir, entry.name, '.system_generated', 'logs');
-    const compact = join(logsDir, 'transcript.jsonl');
-    if (existsSync(compact)) {
-      files.push({ convId: entry.name, filePath: compact });
-      continue;
-    }
-    const full = join(logsDir, 'transcript_full.jsonl');
-    if (existsSync(full)) {
-      files.push({ convId: entry.name, filePath: full });
-    }
-  }
-  return files;
-}
 
 const TRIGGER_EVENTS = new Set([
   'turn.completed',
@@ -89,10 +24,12 @@ export class UsageCollector {
   private readonly store: UsageStore;
   private readonly options: UsagePluginOptions;
   private readonly projectResolver = new ProjectKeyResolver();
-  private readonly deviceId: string;
+  private resolvedDeviceId?: string;
+  private resolvedDeviceName?: string;
   private readonly debounceMs: number;
   private readonly pollIntervalMs: number;
   private unsubscribeEvent?: () => void;
+  private unregisterBridge?: () => void;
   private debounceTimer?: ReturnType<typeof setTimeout>;
   private pollTimer?: ReturnType<typeof setInterval>;
   private activeScan?: Promise<UsageRescanResult>;
@@ -103,13 +40,56 @@ export class UsageCollector {
     this.host = host;
     this.store = store;
     this.options = options;
-    this.deviceId = options.localDeviceId ?? 'local';
+    if (options.localDeviceId) {
+      this.resolvedDeviceId = options.localDeviceId;
+    }
     this.debounceMs = options.debounceMs ?? usageLimits.defaultDebounceMs;
     this.pollIntervalMs = options.pollIntervalMs ?? usageLimits.defaultPollIntervalMs;
   }
 
+  async resolveLocalDevice(): Promise<{ id: string; name: string }> {
+    if (this.resolvedDeviceId) {
+      return {
+        id: this.resolvedDeviceId,
+        name:
+          this.resolvedDeviceName ??
+          (this.resolvedDeviceId === 'local' ? 'Local' : this.resolvedDeviceId),
+      };
+    }
+    try {
+      const devices = await this.host.listDevices();
+      const local = devices.find((d) => d.local);
+      if (local) {
+        this.resolvedDeviceId = local.id;
+        this.resolvedDeviceName = local.name;
+        return { id: local.id, name: local.name };
+      }
+    } catch {
+      /* fallback when host has no device registry */
+    }
+    this.resolvedDeviceId = 'local';
+    this.resolvedDeviceName = 'Local';
+    return { id: 'local', name: 'Local' };
+  }
+
+  getLocalDeviceId(): string {
+    return this.resolvedDeviceId ?? this.options.localDeviceId ?? 'local';
+  }
+
   start() {
     if (this.closed) return;
+    this.unregisterBridge = registerLocalServerBridge(this.host.stateDir, {
+      listRuntimeRoots: () => this.resolveRoots(),
+      listProviders: () => {
+        try {
+          return this.host.listProviders();
+        } catch {
+          return [];
+        }
+      },
+      listSessionProviders: () => this.buildSessionProviderMap(),
+    });
+
     this.unsubscribeEvent = this.host.onEvent((event) => {
       if (this.closed) return;
       if (TRIGGER_EVENTS.has(event.type)) {
@@ -141,6 +121,8 @@ export class UsageCollector {
 
   async close() {
     this.closed = true;
+    this.unregisterBridge?.();
+    this.unregisterBridge = undefined;
     this.unsubscribeEvent?.();
     this.unsubscribeEvent = undefined;
     if (this.debounceTimer) {
@@ -180,8 +162,9 @@ export class UsageCollector {
       }
     }
     for (const root of this.options.runtimeRoots ?? []) {
-      if (root.rootDir && isAbsolute(root.rootDir)) {
-        byKey.set(`${root.agent}:${root.rootDir}`, root);
+      const normalized = normalizeRuntimeRoot(root);
+      if (normalized) {
+        byKey.set(`${normalized.agent}:${normalized.rootDir}`, normalized);
       }
     }
     return [...byKey.values()];
@@ -239,145 +222,46 @@ export class UsageCollector {
   }
 
   private async executeScan(opts: { full?: boolean }): Promise<UsageRescanResult> {
-    const started = performance.now();
-    if (opts.full) {
-      this.store.resetAllWatermarks();
-    }
-
+    const localDevice = await this.resolveLocalDevice();
     const roots = this.resolveRoots();
     const providersById = this.getProvidersMap();
     const sessionProviderById = await this.buildSessionProviderMap();
 
-    let scannedFiles = 0;
-    let updatedFiles = 0;
-    let callsUpserted = 0;
-
-    for (const root of roots) {
-      if (this.closed) break;
-      const family = classifyRuntimeFamily(root);
-      if (!family) continue;
-
-      if (family === 'claude') {
-        const files: string[] = [];
-        await collectJsonlFiles(join(root.rootDir, 'projects'), 4, files);
-        for (const filePath of files) {
-          if (this.closed) break;
-          scannedFiles++;
-          const changed = await this.processFile(filePath, root, (wm) =>
-            parseClaudeFileIncremental({
-              filePath,
-              runtime: root.agent,
-              sourcePrefix: root.sourcePrefix || undefined,
-              deviceId: this.deviceId,
-              watermark: wm,
-              providersById,
-              sessionProviderById,
-              projectResolver: this.projectResolver,
-            }),
-          );
-          if (changed.updated) updatedFiles++;
-          callsUpserted += changed.callsUpserted;
-        }
-      } else if (family === 'codex') {
-        const files: string[] = [];
-        await collectJsonlFiles(join(root.rootDir, 'sessions'), 6, files);
-        await collectJsonlFiles(join(root.rootDir, 'archived_sessions'), 6, files);
-        for (const filePath of files) {
-          if (this.closed) break;
-          scannedFiles++;
-          const changed = await this.processFile(filePath, root, (wm) =>
-            parseCodexFileIncremental({
-              filePath,
-              runtime: root.agent,
-              sourcePrefix: root.sourcePrefix || undefined,
-              deviceId: this.deviceId,
-              watermark: wm,
-              providersById,
-              sessionProviderById,
-              projectResolver: this.projectResolver,
-            }),
-          );
-          if (changed.updated) updatedFiles++;
-          callsUpserted += changed.callsUpserted;
-        }
-      } else if (family === 'agy') {
-        const metaByConv = readAgyConversationMetadata(root.rootDir);
-        const files = await discoverAgyFiles(root.rootDir);
-        for (const { convId, filePath } of files) {
-          if (this.closed) break;
-          scannedFiles++;
-          const changed = await this.processFile(filePath, root, (wm) =>
-            parseAgyFileIncremental({
-              filePath,
-              conversationId: convId,
-              runtime: root.agent,
-              sourcePrefix: root.sourcePrefix || undefined,
-              deviceId: this.deviceId,
-              watermark: wm,
-              meta: metaByConv.get(convId),
-              providersById,
-              sessionProviderById,
-              projectResolver: this.projectResolver,
-            }),
-          );
-          if (changed.updated) updatedFiles++;
-          callsUpserted += changed.callsUpserted;
-        }
-      }
-    }
-
-    const lastScanAt = new Date().toISOString();
-    this.store.setMeta('last_scan_at', lastScanAt);
-    const durationMs = Number((performance.now() - started).toFixed(2));
-    return { scannedFiles, updatedFiles, callsUpserted, durationMs, lastScanAt };
-  }
-
-  private async processFile(
-    filePath: string,
-    root: PluginRuntimeRoot,
-    parse: (watermark: ReturnType<UsageStore['getWatermark']>) => Promise<ParsedFileResult>,
-  ): Promise<{ updated: boolean; callsUpserted: number }> {
-    let st;
-    try {
-      st = await stat(filePath);
-    } catch {
-      return { updated: false, callsUpserted: 0 };
-    }
-    const wm = this.store.getWatermark(filePath);
-    if (
-      wm &&
-      wm.inode === String(st.ino) &&
-      wm.byteOffset === st.size &&
-      wm.mtimeMs === Math.floor(st.mtimeMs)
-    ) {
-      return { updated: false, callsUpserted: 0 };
-    }
-
-    let result: ParsedFileResult;
-    try {
-      result = await parse(wm);
-    } catch (err) {
-      this.host.log('warn', 'pier.usage.parse_file_failed', {
-        runtime: root.agent,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return { updated: false, callsUpserted: 0 };
-    }
-
-    if (result.truncated) {
-      this.store.deleteCallsBySourceFile(filePath);
-    } else if (result.purgeSourceKind) {
-      this.store.deleteCallsBySourceFile(filePath, result.purgeSourceKind);
-    }
-
-    const callsUpserted = this.store.upsertCalls(result.calls);
-    this.store.saveWatermark({
-      filePath,
-      runtime: root.agent,
-      rootDir: root.rootDir,
-      ...result.nextWatermark,
-      updatedAt: new Date().toISOString(),
+    const result = await scanRuntimeRootsIntoStore({
+      store: this.store,
+      roots,
+      deviceId: localDevice.id,
+      providersById,
+      sessionProviderById,
+      projectResolver: this.projectResolver,
+      full: opts.full,
+      isAborted: () => this.closed,
+      log: (level, msg, fields) => this.host.log(level, msg, fields),
     });
-    return { updated: true, callsUpserted };
+
+    const prev = this.store.getDeviceSyncState(localDevice.id);
+    const snap = this.store.getNodeStatusSnapshot();
+    this.store.upsertDeviceSyncState({
+      deviceId: localDevice.id,
+      deviceName: localDevice.name,
+      role: 'hub',
+      isLocal: true,
+      ownerId: null,
+      platform: `${process.platform}/${process.arch}`,
+      lastCursor: snap.latestCursor,
+      nodeEpoch: snap.epoch,
+      lastSyncAt: result.lastScanAt,
+      lastSuccessAt: result.lastScanAt,
+      lastSeenAt: result.lastScanAt,
+      lastSyncDurationMs: result.durationMs,
+      callsSyncedTotal: (prev?.callsSyncedTotal ?? 0) + result.callsUpserted,
+      filesTracked: result.scannedFiles,
+      runtimesScanned: [...new Set(roots.map((r) => r.agent))].sort(),
+      lastError: null,
+      lastErrorCode: null,
+      status: 'local',
+    });
+
+    return result;
   }
 }

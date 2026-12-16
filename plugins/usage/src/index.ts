@@ -3,14 +3,28 @@ import { fileURLToPath } from 'node:url';
 import { pluginProtocolVersion, type PierPlugin } from '@ai-pier/core/plugin';
 import { registerCli } from './cli.ts';
 import type { UsagePluginOptions } from './model.ts';
+import { registerUsageNode } from './node.ts';
 import { registerUsageServer } from './server.ts';
 
 export * from './model.ts';
 export * from './client.ts';
 export * from './attribution.ts';
 export * from './export-format.ts';
-export { UsageStore, resolveTimeRange, startOfLocalDayMs, type ScanWatermark } from './store.ts';
+export {
+  UsageStore,
+  resolveTimeRange,
+  startOfLocalDayMs,
+  type ScanWatermark,
+  type StoredDeviceSyncState,
+} from './store.ts';
 export { UsageCollector } from './collector.ts';
+export { UsageNodeCollector, registerUsageNode } from './node.ts';
+export {
+  UsageFederationSync,
+  deviceHasUsagePlugin,
+  qualifyRemoteCallKey,
+  qualifyRemoteSessionId,
+} from './federation.ts';
 export { parseClaudeFileIncremental } from './parsers/claude.ts';
 export { parseCodexFileIncremental } from './parsers/codex.ts';
 export { parseAgyFileIncremental, readAgyConversationMetadata } from './parsers/agy.ts';
@@ -30,13 +44,16 @@ export function createUsagePlugin(options: UsagePluginOptions = {}): PierPlugin 
     id: 'usage',
     name: 'Multi-Channel Token Usage',
     description:
-      'Exact incremental multi-channel token usage analytics across Claude Code, Codex, Agy CLI & Agy App with private SQLite rollups, multi-tenant ACL, CLI, MCP, and React/Vue dashboards.',
+      'Exact incremental multi-device & multi-channel token usage analytics across Claude Code, Codex, Agy CLI & Agy App with federated node RPC sync, private SQLite rollups, multi-tenant ACL, CLI, MCP, and React/Vue dashboards.',
     version: manifest.version,
     cli: registerCli,
     skill: () => readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8'),
     web: {
       entryFile: fileURLToPath(new URL('entry.js', webRoot)),
       cssFile: fileURLToPath(new URL('style.css', webRoot)),
+    },
+    node(host) {
+      return registerUsageNode(host, options);
     },
     server(host) {
       return registerUsageServer(host, options);

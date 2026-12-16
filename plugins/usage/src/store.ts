@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
@@ -13,14 +14,20 @@ import {
   type UsageChannelInfo,
   type UsageChannelKind,
   type UsageChannelsResponse,
+  type UsageDeltaCallItem,
+  type UsageDeviceStatus,
+  type UsageDeviceSyncStatus,
   type UsageFilterParams,
   type UsageGroupBy,
   type UsageHeatmapDay,
   type UsageRangePreset,
   type UsageSessionCallItem,
   type UsageSessionChannelRow,
+  type UsageSessionListItem,
   type UsageSessionModelRow,
   type UsageSessionResponse,
+  type UsageSessionsQuery,
+  type UsageSessionsResponse,
   type UsageSplitBy,
   type UsageSummaryGroup,
   type UsageSummaryQuery,
@@ -46,10 +53,34 @@ export interface ScanWatermark {
   updatedAt: string;
 }
 
+export interface StoredDeviceSyncState {
+  deviceId: string;
+  deviceName: string;
+  role: 'hub' | 'node';
+  isLocal: boolean;
+  ownerId: string | null;
+  platform: string | null;
+  lastCursor: number;
+  nodeEpoch: string | null;
+  lastSyncAt: string | null;
+  lastSuccessAt: string | null;
+  lastSeenAt: string | null;
+  lastSyncDurationMs: number | null;
+  callsSyncedTotal: number;
+  filesTracked: number;
+  runtimesScanned: string[];
+  lastError: string | null;
+  lastErrorCode: string | null;
+  status: UsageDeviceSyncStatus;
+}
+
 export interface QueryScopeOptions {
   /** Undefined for admin (unrestricted); array of permitted Pier session IDs for `role: 'user'`. */
   visibleSessionIds?: readonly string[];
   providersById?: ReadonlyMap<string, ProviderProfile>;
+  devicesById?: ReadonlyMap<string, UsageDeviceStatus>;
+  devices?: UsageDeviceStatus[];
+  lastFederatedSyncAt?: string | null;
   nowMs?: number;
 }
 
@@ -318,7 +349,8 @@ export class UsageStore {
         total_tokens INTEGER NOT NULL,
         accuracy TEXT NOT NULL CHECK (accuracy IN ('exact', 'estimated')),
         source_file TEXT,
-        source_kind TEXT NOT NULL
+        source_kind TEXT NOT NULL,
+        sync_seq INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_usage_calls_ts ON usage_calls(ts_ms);
@@ -328,6 +360,7 @@ export class UsageStore {
         WHERE parent_session_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_usage_calls_dims
         ON usage_calls(ts_ms, channel_id, runtime, canonical_model, device_id);
+      CREATE INDEX IF NOT EXISTS idx_usage_calls_device ON usage_calls(device_id, ts_ms);
       CREATE INDEX IF NOT EXISTS idx_usage_calls_file ON usage_calls(source_file)
         WHERE source_file IS NOT NULL;
 
@@ -365,7 +398,37 @@ export class UsageStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS device_sync_state (
+        device_id TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'node',
+        is_local INTEGER NOT NULL DEFAULT 0,
+        owner_id TEXT,
+        platform TEXT,
+        last_cursor INTEGER NOT NULL DEFAULT 0,
+        node_epoch TEXT,
+        last_sync_at TEXT,
+        last_success_at TEXT,
+        last_seen_at TEXT,
+        last_sync_duration_ms REAL,
+        calls_synced_total INTEGER NOT NULL DEFAULT 0,
+        files_tracked INTEGER NOT NULL DEFAULT 0,
+        runtimes_json TEXT NOT NULL DEFAULT '[]',
+        last_error TEXT,
+        last_error_code TEXT,
+        status TEXT NOT NULL DEFAULT 'pending'
+      );
     `);
+
+    const callCols = this.db.prepare('PRAGMA table_info(usage_calls)').all() as Array<{
+      name: string;
+    }>;
+    if (!callCols.some((c) => c.name === 'sync_seq')) {
+      this.db.exec('ALTER TABLE usage_calls ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0');
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_usage_calls_sync_seq ON usage_calls(sync_seq)');
+    this.ensureSyncMetadata();
     this.upsertRollupStmt = this.db.prepare(
       `INSERT INTO usage_rollups (
         granularity, bucket_ms, runtime, channel_id, channel_kind, canonical_model, device_id,
@@ -415,6 +478,413 @@ export class UsageStore {
       | { value: string }
       | undefined;
     return row?.value ?? null;
+  }
+
+  private ensureSyncMetadata() {
+    const existingEpoch = this.getMeta('node_epoch');
+    if (!existingEpoch) {
+      this.setMeta('node_epoch', randomUUID());
+    }
+    const unsequenced = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM usage_calls WHERE sync_seq <= 0')
+      .get() as { cnt: number };
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(sync_seq), 0) AS max_seq FROM usage_calls')
+      .get() as { max_seq: number };
+    const storedSeq = Number(this.getMeta('next_sync_seq') ?? '0');
+    let nextSeq = Math.max(Number.isFinite(storedSeq) ? storedSeq : 0, maxRow?.max_seq ?? 0);
+
+    if (unsequenced.cnt > 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const rows = this.db
+          .prepare(
+            'SELECT call_key FROM usage_calls WHERE sync_seq <= 0 ORDER BY ts_ms ASC, rowid ASC',
+          )
+          .all() as Array<{ call_key: string }>;
+        const assign = this.db.prepare('UPDATE usage_calls SET sync_seq = ? WHERE call_key = ?');
+        for (const r of rows) {
+          nextSeq += 1;
+          assign.run(nextSeq, r.call_key);
+        }
+        this.setMeta('next_sync_seq', String(nextSeq));
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } else if (
+      nextSeq > (Number.isFinite(storedSeq) ? storedSeq : 0) ||
+      !this.getMeta('next_sync_seq')
+    ) {
+      this.setMeta('next_sync_seq', String(nextSeq));
+    }
+  }
+
+  getEpoch(): string {
+    const existing = this.getMeta('node_epoch');
+    if (existing) return existing;
+    const fresh = randomUUID();
+    this.setMeta('node_epoch', fresh);
+    return fresh;
+  }
+
+  bumpEpoch(): string {
+    const fresh = randomUUID();
+    this.setMeta('node_epoch', fresh);
+    return fresh;
+  }
+
+  getLatestSyncSeq(): number {
+    const stored = Number(this.getMeta('next_sync_seq') ?? '0');
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(sync_seq), 0) AS max_seq FROM usage_calls')
+      .get() as { max_seq: number };
+    return Math.max(Number.isFinite(stored) ? stored : 0, row?.max_seq ?? 0);
+  }
+
+  getNodeStatusSnapshot(): {
+    epoch: string;
+    latestCursor: number;
+    totalCalls: number;
+    filesTracked: number;
+    runtimesScanned: string[];
+    lastScanAt: string | null;
+    oldestTsMs: number | null;
+    newestTsMs: number | null;
+  } {
+    const agg = this.db
+      .prepare(
+        'SELECT COUNT(*) AS cnt, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM usage_calls',
+      )
+      .get() as { cnt: number; min_ts: number | null; max_ts: number | null };
+    const wmRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM scan_watermarks').get() as {
+      cnt: number;
+    };
+    const rtRows = this.db
+      .prepare(
+        `SELECT DISTINCT runtime FROM scan_watermarks
+         UNION
+         SELECT DISTINCT runtime FROM usage_calls`,
+      )
+      .all() as Array<{ runtime: string }>;
+    return {
+      epoch: this.getEpoch(),
+      latestCursor: this.getLatestSyncSeq(),
+      totalCalls: nonNegativeInt(agg?.cnt),
+      filesTracked: nonNegativeInt(wmRow?.cnt),
+      runtimesScanned: rtRows.map((r) => r.runtime).sort(),
+      lastScanAt: this.getMeta('last_scan_at'),
+      oldestTsMs: agg?.min_ts ?? null,
+      newestTsMs: agg?.max_ts ?? null,
+    };
+  }
+
+  /**
+   * Read sanitized incremental call deltas ordered by monotonic `sync_seq`.
+   * Strictly omits `source_file` and enforces both item count and byte-size page caps.
+   */
+  queryDelta(
+    opts: {
+      sinceCursor?: number;
+      sinceTimestamp?: number;
+      limit?: number;
+      maxBytes?: number;
+    } = {},
+  ): {
+    epoch: string;
+    calls: UsageDeltaCallItem[];
+    nextCursor: number;
+    latestCursor: number;
+    hasMore: boolean;
+    truncatedPage: boolean;
+  } {
+    const sinceCursor = nonNegativeInt(opts.sinceCursor ?? 0);
+    const hasSinceTs =
+      typeof opts.sinceTimestamp === 'number' &&
+      Number.isFinite(opts.sinceTimestamp) &&
+      opts.sinceTimestamp > 0;
+    const sinceTs = hasSinceTs ? Math.floor(opts.sinceTimestamp!) : 0;
+    const limit = Math.max(
+      1,
+      Math.min(usageLimits.maxDeltaLimit, Math.floor(opts.limit ?? usageLimits.defaultDeltaLimit)),
+    );
+    const maxBytes = Math.max(
+      4096,
+      Math.min(
+        usageLimits.maxDeltaMaxBytes,
+        Math.floor(opts.maxBytes ?? usageLimits.defaultDeltaMaxBytes),
+      ),
+    );
+
+    const clauses = ['sync_seq > ?'];
+    const params: SQLInputValue[] = [sinceCursor];
+    if (hasSinceTs) {
+      clauses.push('ts_ms >= ?');
+      params.push(sinceTs);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT sync_seq, call_key, ts_ms, runtime, channel_id, channel_kind, wire_api, endpoint_host,
+                raw_model, canonical_model, session_id, parent_session_id, project_key,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy, source_kind
+         FROM usage_calls
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY sync_seq ASC
+         LIMIT ?`,
+      )
+      .all(...params, limit + 1) as Array<{
+      sync_seq: number;
+      call_key: string;
+      ts_ms: number;
+      runtime: string;
+      channel_id: string;
+      channel_kind: string;
+      wire_api: string | null;
+      endpoint_host: string | null;
+      raw_model: string;
+      canonical_model: string;
+      session_id: string;
+      parent_session_id: string | null;
+      project_key: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      cache_write_tokens: number;
+      cache_write_1h_tokens: number | null;
+      reasoning_tokens: number | null;
+      total_tokens: number;
+      accuracy: string;
+      source_kind: string;
+    }>;
+
+    const sqlHasMore = rows.length > limit;
+    const candidates = sqlHasMore ? rows.slice(0, limit) : rows;
+    const calls: UsageDeltaCallItem[] = [];
+    let accumulatedBytes = 256; // envelope overhead
+    let truncatedPage = false;
+
+    for (const r of candidates) {
+      const item: UsageDeltaCallItem = {
+        syncSeq: r.sync_seq,
+        callKey: r.call_key,
+        tsMs: r.ts_ms,
+        runtime: r.runtime,
+        channelId: r.channel_id,
+        channelKind: r.channel_kind as UsageChannelKind,
+        ...(r.wire_api && { wireApi: r.wire_api }),
+        ...(r.endpoint_host && { endpointHost: r.endpoint_host }),
+        rawModel: r.raw_model,
+        canonicalModel: r.canonical_model,
+        sessionId: r.session_id,
+        parentSessionId: r.parent_session_id,
+        projectKey: r.project_key,
+        inputTokens: r.input_tokens,
+        outputTokens: r.output_tokens,
+        cacheReadTokens: r.cache_read_tokens,
+        cacheWriteTokens: r.cache_write_tokens,
+        cacheWrite1hTokens: r.cache_write_1h_tokens,
+        reasoningTokens: r.reasoning_tokens,
+        totalTokens: r.total_tokens,
+        accuracy: r.accuracy as UsageAccuracy,
+        sourceKind: r.source_kind,
+      };
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2;
+      if (calls.length > 0 && accumulatedBytes + itemBytes > maxBytes) {
+        truncatedPage = true;
+        break;
+      }
+      calls.push(item);
+      accumulatedBytes += itemBytes;
+    }
+
+    const nextCursor = calls.length > 0 ? calls[calls.length - 1].syncSeq : sinceCursor;
+    return {
+      epoch: this.getEpoch(),
+      calls,
+      nextCursor,
+      latestCursor: this.getLatestSyncSeq(),
+      hasMore: sqlHasMore || truncatedPage,
+      truncatedPage,
+    };
+  }
+
+  upsertDeviceSyncState(state: StoredDeviceSyncState) {
+    this.db
+      .prepare(
+        `INSERT INTO device_sync_state (
+          device_id, device_name, role, is_local, owner_id, platform,
+          last_cursor, node_epoch, last_sync_at, last_success_at, last_seen_at,
+          last_sync_duration_ms, calls_synced_total, files_tracked, runtimes_json,
+          last_error, last_error_code, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+          device_name = excluded.device_name,
+          role = excluded.role,
+          is_local = excluded.is_local,
+          owner_id = excluded.owner_id,
+          platform = excluded.platform,
+          last_cursor = excluded.last_cursor,
+          node_epoch = excluded.node_epoch,
+          last_sync_at = excluded.last_sync_at,
+          last_success_at = COALESCE(excluded.last_success_at, device_sync_state.last_success_at),
+          last_seen_at = COALESCE(excluded.last_seen_at, device_sync_state.last_seen_at),
+          last_sync_duration_ms = excluded.last_sync_duration_ms,
+          calls_synced_total = excluded.calls_synced_total,
+          files_tracked = excluded.files_tracked,
+          runtimes_json = excluded.runtimes_json,
+          last_error = excluded.last_error,
+          last_error_code = excluded.last_error_code,
+          status = excluded.status`,
+      )
+      .run(
+        state.deviceId,
+        state.deviceName,
+        state.role,
+        state.isLocal ? 1 : 0,
+        state.ownerId,
+        state.platform,
+        nonNegativeInt(state.lastCursor),
+        state.nodeEpoch,
+        state.lastSyncAt,
+        state.lastSuccessAt,
+        state.lastSeenAt,
+        state.lastSyncDurationMs,
+        nonNegativeInt(state.callsSyncedTotal),
+        nonNegativeInt(state.filesTracked),
+        JSON.stringify([...new Set(state.runtimesScanned)].sort()),
+        state.lastError,
+        state.lastErrorCode,
+        state.status,
+      );
+  }
+
+  private mapDeviceSyncRow(row: {
+    device_id: string;
+    device_name: string;
+    role: string;
+    is_local: number;
+    owner_id: string | null;
+    platform: string | null;
+    last_cursor: number;
+    node_epoch: string | null;
+    last_sync_at: string | null;
+    last_success_at: string | null;
+    last_seen_at: string | null;
+    last_sync_duration_ms: number | null;
+    calls_synced_total: number;
+    files_tracked: number;
+    runtimes_json: string;
+    last_error: string | null;
+    last_error_code: string | null;
+    status: string;
+  }): StoredDeviceSyncState {
+    let runtimesScanned: string[] = [];
+    try {
+      const parsed = JSON.parse(row.runtimes_json);
+      if (Array.isArray(parsed)) {
+        runtimesScanned = parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      runtimesScanned = [];
+    }
+    return {
+      deviceId: row.device_id,
+      deviceName: row.device_name,
+      role: row.role === 'hub' ? 'hub' : 'node',
+      isLocal: row.is_local === 1,
+      ownerId: row.owner_id,
+      platform: row.platform,
+      lastCursor: nonNegativeInt(row.last_cursor),
+      nodeEpoch: row.node_epoch,
+      lastSyncAt: row.last_sync_at,
+      lastSuccessAt: row.last_success_at,
+      lastSeenAt: row.last_seen_at,
+      lastSyncDurationMs: row.last_sync_duration_ms,
+      callsSyncedTotal: nonNegativeInt(row.calls_synced_total),
+      filesTracked: nonNegativeInt(row.files_tracked),
+      runtimesScanned,
+      lastError: row.last_error,
+      lastErrorCode: row.last_error_code,
+      status: row.status as UsageDeviceSyncStatus,
+    };
+  }
+
+  getDeviceSyncState(deviceId: string): StoredDeviceSyncState | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM device_sync_state WHERE device_id = ?')
+      .get(deviceId) as Parameters<UsageStore['mapDeviceSyncRow']>[0] | undefined;
+    return row ? this.mapDeviceSyncRow(row) : undefined;
+  }
+
+  listDeviceSyncStates(): StoredDeviceSyncState[] {
+    const rows = this.db
+      .prepare('SELECT * FROM device_sync_state ORDER BY is_local DESC, device_name ASC')
+      .all() as Array<Parameters<UsageStore['mapDeviceSyncRow']>[0]>;
+    return rows.map((r) => this.mapDeviceSyncRow(r));
+  }
+
+  listHistoricalDeviceIds(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT device_id FROM usage_rollups WHERE granularity = 'day'
+         UNION
+         SELECT DISTINCT device_id FROM usage_calls
+         UNION
+         SELECT device_id FROM device_sync_state`,
+      )
+      .all() as Array<{ device_id: string }>;
+    return rows.map((r) => r.device_id).filter(Boolean);
+  }
+
+  queryDevice30dTotals(
+    opts: { visibleSessionIds?: readonly string[]; nowMs?: number } = {},
+  ): Map<string, { totalTokens: number; callCount: number }> {
+    const nowMs = opts.nowMs ?? Date.now();
+    const since30d = nowMs - 30 * DAY_MS;
+    const out = new Map<string, { totalTokens: number; callCount: number }>();
+
+    if (opts.visibleSessionIds !== undefined) {
+      if (opts.visibleSessionIds.length === 0) return out;
+      const where = this.buildCallsWhere({}, since30d, nowMs, opts.visibleSessionIds);
+      const rows = this.db
+        .prepare(
+          `SELECT device_id, COALESCE(SUM(total_tokens), 0) AS total_tokens, COUNT(*) AS calls
+           FROM usage_calls WHERE ${where.sql} GROUP BY device_id`,
+        )
+        .all(...where.params) as Array<{
+        device_id: string;
+        total_tokens: number;
+        calls: number;
+      }>;
+      for (const r of rows) {
+        out.set(r.device_id, {
+          totalTokens: nonNegativeInt(r.total_tokens),
+          callCount: nonNegativeInt(r.calls),
+        });
+      }
+      return out;
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT device_id, COALESCE(SUM(total_tokens), 0) AS total_tokens, COALESCE(SUM(call_count), 0) AS calls
+         FROM usage_rollups WHERE granularity = 'day' AND bucket_ms >= ? GROUP BY device_id`,
+      )
+      .all(floorDay(since30d)) as Array<{
+      device_id: string;
+      total_tokens: number;
+      calls: number;
+    }>;
+    for (const r of rows) {
+      out.set(r.device_id, {
+        totalTokens: nonNegativeInt(r.total_tokens),
+        callCount: nonNegativeInt(r.calls),
+      });
+    }
+    return out;
   }
 
   getWatermark(filePath: string): ScanWatermark | undefined {
@@ -635,12 +1105,100 @@ export class UsageStore {
         this.db.prepare('DELETE FROM usage_calls WHERE source_file = ?').run(sourceFile);
       }
       this.db.exec('DELETE FROM usage_rollups WHERE call_count <= 0 AND total_tokens <= 0');
+      if (rows.length > 0) {
+        this.db
+          .prepare('INSERT OR REPLACE INTO usage_meta(key, value) VALUES(?, ?)')
+          .run('node_epoch', randomUUID());
+      }
       this.db.exec('COMMIT');
       return rows.length;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /**
+   * Remove stale calls for a remote device that were not seen in a full-epoch re-sync,
+   * reversing their rollup contributions atomically inside a single transaction.
+   */
+  pruneDeviceCallsExcept(deviceId: string, keepCallKeys: ReadonlySet<string>): number {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT call_key, ts_ms, runtime, channel_id, channel_kind, canonical_model, device_id,
+                  project_key, parent_session_id, accuracy, input_tokens, output_tokens,
+                  cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                  reasoning_tokens, total_tokens
+           FROM usage_calls WHERE device_id = ?`,
+        )
+        .all(deviceId) as Array<{
+        call_key: string;
+        ts_ms: number;
+        runtime: string;
+        channel_id: string;
+        channel_kind: string;
+        canonical_model: string;
+        device_id: string;
+        project_key: string;
+        parent_session_id: string | null;
+        accuracy: string;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cache_write_tokens: number;
+        cache_write_1h_tokens: number | null;
+        reasoning_tokens: number | null;
+        total_tokens: number;
+      }>;
+
+      const delStmt = this.db.prepare('DELETE FROM usage_calls WHERE call_key = ?');
+      let removed = 0;
+      for (const row of rows) {
+        if (keepCallKeys.has(row.call_key)) continue;
+        this.applyCallToRollups(
+          row.ts_ms,
+          {
+            runtime: row.runtime,
+            channelId: row.channel_id,
+            channelKind: row.channel_kind,
+            canonicalModel: row.canonical_model,
+            deviceId: row.device_id,
+            projectKey: row.project_key,
+            isSubagent: row.parent_session_id ? 1 : 0,
+            accuracy: row.accuracy,
+          },
+          {
+            callCount: -1,
+            inputTokens: -row.input_tokens,
+            outputTokens: -row.output_tokens,
+            cacheReadTokens: -row.cache_read_tokens,
+            cacheWriteTokens: -row.cache_write_tokens,
+            cacheWrite1hTokens: -(row.cache_write_1h_tokens ?? 0),
+            reasoningTokens: -(row.reasoning_tokens ?? 0),
+            reasoningKnownCalls: row.reasoning_tokens !== null ? -1 : 0,
+            cacheWrite1hKnownCalls: row.cache_write_1h_tokens !== null ? -1 : 0,
+            totalTokens: -row.total_tokens,
+          },
+        );
+        delStmt.run(row.call_key);
+        removed++;
+      }
+
+      if (removed > 0) {
+        this.db.exec('DELETE FROM usage_rollups WHERE call_count <= 0 AND total_tokens <= 0');
+      }
+      this.db.exec('COMMIT');
+      return removed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  deleteCallsByDevice(deviceId: string): number {
+    return this.pruneDeviceCallsExcept(deviceId, new Set());
   }
 
   /**
@@ -656,21 +1214,28 @@ export class UsageStore {
         call_key, ts_ms, runtime, channel_id, channel_kind, wire_api, endpoint_host,
         raw_model, canonical_model, device_id, session_id, parent_session_id, project_key,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-        cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy, source_file, source_kind
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy, source_file, source_kind,
+        sync_seq
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const updateCall = this.db.prepare(
       `UPDATE usage_calls SET
         channel_id = ?, channel_kind = ?, wire_api = ?, endpoint_host = ?,
         raw_model = ?, canonical_model = ?, parent_session_id = ?, project_key = ?,
         input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
-        cache_write_1h_tokens = ?, reasoning_tokens = ?, total_tokens = ?
+        cache_write_1h_tokens = ?, reasoning_tokens = ?, total_tokens = ?, sync_seq = ?
       WHERE call_key = ?`,
     );
 
     let changed = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const storedSeqRow = this.db
+        .prepare("SELECT value FROM usage_meta WHERE key = 'next_sync_seq'")
+        .get() as { value: string } | undefined;
+      let nextSeq = Number(storedSeqRow?.value ?? '0');
+      if (!Number.isFinite(nextSeq) || nextSeq < 0) nextSeq = 0;
+
       for (const rec of records) {
         const input = nonNegativeInt(rec.inputTokens);
         const output = nonNegativeInt(rec.outputTokens);
@@ -690,6 +1255,7 @@ export class UsageStore {
 
         const existing = selectExisting.get(rec.callKey) as ExistingCallRow | undefined;
         if (!existing) {
+          nextSeq += 1;
           insertCall.run(
             rec.callKey,
             rec.tsMs,
@@ -714,6 +1280,7 @@ export class UsageStore {
             rec.accuracy,
             rec.sourceFile ?? null,
             rec.sourceKind,
+            nextSeq,
           );
           this.applyCallToRollups(
             rec.tsMs,
@@ -789,6 +1356,7 @@ export class UsageStore {
 
         if (!dimsChanged && !metricsChanged) continue;
 
+        nextSeq += 1;
         updateCall.run(
           nextChannelId,
           nextChannelKind,
@@ -805,6 +1373,7 @@ export class UsageStore {
           nextCacheWrite1h,
           nextReasoning,
           nextTotal,
+          nextSeq,
           rec.callKey,
         );
 
@@ -890,6 +1459,11 @@ export class UsageStore {
           );
         }
         changed++;
+      }
+      if (changed > 0) {
+        this.db
+          .prepare('INSERT OR REPLACE INTO usage_meta(key, value) VALUES(?, ?)')
+          .run('next_sync_seq', String(nextSeq));
       }
       this.db.exec('COMMIT');
       return changed;
@@ -1059,8 +1633,21 @@ export class UsageStore {
     }
   }
 
-  private queryCoverage(visibleSessionIds?: readonly string[]) {
+  private queryCoverage(opts: QueryScopeOptions = {}) {
+    const visibleSessionIds = opts.visibleSessionIds;
     const lastScanAt = this.getMeta('last_scan_at');
+    const devices = opts.devices;
+    const deviceSummaryMeta =
+      devices !== undefined
+        ? {
+            devicesTotal: devices.length,
+            devicesOnline: devices.filter((d) => d.online).length,
+            devicesCachedOffline: devices.filter((d) => !d.online && d.lastSyncedAt !== null)
+              .length,
+            lastFederatedSyncAt: opts.lastFederatedSyncAt ?? this.getMeta('last_federated_sync_at'),
+          }
+        : {};
+
     if (visibleSessionIds !== undefined) {
       if (visibleSessionIds.length === 0) {
         return {
@@ -1070,6 +1657,7 @@ export class UsageStore {
           exactCalls: 0,
           estimatedCalls: 0,
           exactRatio: 1,
+          ...deviceSummaryMeta,
         };
       }
       const placeholders = visibleSessionIds.map(() => '?').join(',');
@@ -1103,12 +1691,17 @@ export class UsageStore {
         exactCalls,
         estimatedCalls,
         exactRatio: total > 0 ? Number((exactCalls / total).toFixed(4)) : 1,
+        ...deviceSummaryMeta,
       };
     }
 
     const wmRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM scan_watermarks').get() as {
       cnt: number;
     };
+    const remoteFiles = (devices ?? []).reduce(
+      (acc, d) => acc + (!d.local ? nonNegativeInt(d.filesTracked) : 0),
+      0,
+    );
     const rtRows = this.db
       .prepare(
         `SELECT DISTINCT runtime FROM scan_watermarks
@@ -1116,6 +1709,10 @@ export class UsageStore {
          SELECT DISTINCT runtime FROM usage_rollups WHERE granularity = 'day'`,
       )
       .all() as Array<{ runtime: string }>;
+    const runtimeSet = new Set(rtRows.map((r) => r.runtime));
+    for (const d of devices ?? []) {
+      for (const rt of d.runtimesScanned) runtimeSet.add(rt);
+    }
     const accRow = this.db
       .prepare(
         `SELECT
@@ -1128,12 +1725,13 @@ export class UsageStore {
     const estimatedCalls = nonNegativeInt(accRow?.estimated_calls);
     const total = exactCalls + estimatedCalls;
     return {
-      runtimesScanned: rtRows.map((r) => r.runtime).sort(),
-      filesTracked: nonNegativeInt(wmRow?.cnt),
+      runtimesScanned: [...runtimeSet].sort(),
+      filesTracked: nonNegativeInt(wmRow?.cnt) + remoteFiles,
       lastScanAt,
       exactCalls,
       estimatedCalls,
       exactRatio: total > 0 ? Number((exactCalls / total).toFixed(4)) : 1,
+      ...deviceSummaryMeta,
     };
   }
 
@@ -1235,6 +1833,33 @@ export class UsageStore {
       }
     }
     return { label };
+  }
+
+  private deviceGroupMetadata(
+    deviceId: string,
+    devicesById?: ReadonlyMap<string, UsageDeviceStatus>,
+  ): {
+    label: string;
+    online?: boolean;
+    local?: boolean;
+    syncStatus?: UsageDeviceSyncStatus;
+    lastSyncedAt?: string | null;
+    lastSeenAt?: string | null;
+    syncError?: string;
+  } {
+    const info = devicesById?.get(deviceId);
+    if (info) {
+      return {
+        label: info.name,
+        online: info.online,
+        local: info.local,
+        syncStatus: info.syncStatus,
+        lastSyncedAt: info.lastSyncedAt,
+        lastSeenAt: info.lastSeenAt,
+        ...(info.error && { syncError: info.error }),
+      };
+    }
+    return { label: deviceId === 'local' ? 'Local' : deviceId };
   }
 
   querySummary(query: UsageSummaryQuery, opts: QueryScopeOptions = {}): UsageSummaryResponse {
@@ -1359,13 +1984,23 @@ export class UsageStore {
           groupBy === 'channel'
             ? this.channelMetadata(row.gkey, opts.providersById)
             : { label: row.gkey };
+        const devMeta =
+          groupBy === 'device' ? this.deviceGroupMetadata(row.gkey, opts.devicesById) : undefined;
         groups.push({
           key: row.gkey,
-          label: meta.label,
+          label: devMeta ? devMeta.label : meta.label,
           ...(groupBy === 'channel' && { kind: row.channel_kind }),
           ...(meta.wireApi && { wireApi: meta.wireApi }),
           ...(meta.endpointHost && { endpointHost: meta.endpointHost }),
           ...(groupBy === 'model' && { runtime: row.runtime }),
+          ...(devMeta && {
+            ...(devMeta.online !== undefined && { online: devMeta.online }),
+            ...(devMeta.local !== undefined && { local: devMeta.local }),
+            ...(devMeta.syncStatus && { syncStatus: devMeta.syncStatus }),
+            ...(devMeta.lastSyncedAt !== undefined && { lastSyncedAt: devMeta.lastSyncedAt }),
+            ...(devMeta.lastSeenAt !== undefined && { lastSeenAt: devMeta.lastSeenAt }),
+            ...(devMeta.syncError && { syncError: devMeta.syncError }),
+          }),
           metrics,
           share:
             totals.totalTokens > 0
@@ -1482,15 +2117,25 @@ export class UsageStore {
             groupBy === 'channel'
               ? this.channelMetadata(row.gkey, opts.providersById)
               : { label: row.gkey };
+          const devMeta =
+            groupBy === 'device' ? this.deviceGroupMetadata(row.gkey, opts.devicesById) : undefined;
           const wireApi = meta.wireApi ?? row.wire_api ?? undefined;
           const endpointHost = meta.endpointHost ?? row.endpoint_host ?? undefined;
           groups.push({
             key: row.gkey,
-            label: meta.label,
+            label: devMeta ? devMeta.label : meta.label,
             ...(groupBy === 'channel' && { kind: row.channel_kind }),
             ...(wireApi && { wireApi }),
             ...(endpointHost && { endpointHost }),
             ...((groupBy === 'model' || groupBy === 'session') && { runtime: row.runtime }),
+            ...(devMeta && {
+              ...(devMeta.online !== undefined && { online: devMeta.online }),
+              ...(devMeta.local !== undefined && { local: devMeta.local }),
+              ...(devMeta.syncStatus && { syncStatus: devMeta.syncStatus }),
+              ...(devMeta.lastSyncedAt !== undefined && { lastSyncedAt: devMeta.lastSyncedAt }),
+              ...(devMeta.lastSeenAt !== undefined && { lastSeenAt: devMeta.lastSeenAt }),
+              ...(devMeta.syncError && { syncError: devMeta.syncError }),
+            }),
             metrics,
             share:
               totals.totalTokens > 0
@@ -1502,7 +2147,7 @@ export class UsageStore {
     }
 
     const pace = this.queryPace(query, tz, nowMs, opts.visibleSessionIds);
-    const coverage = this.queryCoverage(opts.visibleSessionIds);
+    const coverage = this.queryCoverage(opts);
 
     return {
       range: {
@@ -1516,6 +2161,7 @@ export class UsageStore {
       groupBy,
       groups,
       coverage,
+      ...(opts.devices && { devices: opts.devices }),
     };
   }
 
@@ -1738,7 +2384,12 @@ export class UsageStore {
     const hasOther = sortedSeries.length > 6;
     const seriesKeys = sortedSeries.slice(0, 6).map(([key]) => ({
       key,
-      label: splitBy === 'channel' ? formatChannelLabel(key, opts.providersById) : key,
+      label:
+        splitBy === 'channel'
+          ? formatChannelLabel(key, opts.providersById)
+          : splitBy === 'device'
+            ? (opts.devicesById?.get(key)?.name ?? (key === 'local' ? 'Local' : key))
+            : key,
     }));
     if (hasOther) {
       seriesKeys.push({ key: '__other__', label: 'Other' });
@@ -1793,6 +2444,7 @@ export class UsageStore {
       seriesKeys,
       buckets,
       ...(heatmap && { heatmap }),
+      ...(opts.devices && { devices: opts.devices }),
     };
   }
 
@@ -1875,15 +2527,23 @@ export class UsageStore {
     opts: {
       includeSubagents?: boolean;
       limit?: number;
+      device?: string;
       providersById?: ReadonlyMap<string, ProviderProfile>;
+      devicesById?: ReadonlyMap<string, UsageDeviceStatus>;
+      devices?: UsageDeviceStatus[];
     } = {},
   ): UsageSessionResponse {
     const includeSubagents = opts.includeSubagents !== false;
     const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
-    const whereSql = includeSubagents
-      ? '(session_id = ? OR parent_session_id = ?)'
-      : 'session_id = ?';
+    const clauses: string[] = [
+      includeSubagents ? '(session_id = ? OR parent_session_id = ?)' : 'session_id = ?',
+    ];
     const params: SQLInputValue[] = includeSubagents ? [sessionId, sessionId] : [sessionId];
+    if (opts.device) {
+      clauses.push('device_id = ?');
+      params.push(opts.device);
+    }
+    const whereSql = clauses.join(' AND ');
 
     const rows = this.db
       .prepare(`SELECT * FROM usage_calls WHERE ${whereSql} ORDER BY ts_ms DESC, call_key ASC`)
@@ -1975,6 +2635,7 @@ export class UsageStore {
       callKey: r.call_key,
       ts: new Date(r.ts_ms).toISOString(),
       runtime: r.runtime,
+      deviceId: r.device_id,
       channelId: r.channel_id,
       channelKind: r.channel_kind as UsageChannelKind,
       rawModel: r.raw_model,
@@ -1991,18 +2652,168 @@ export class UsageStore {
       accuracy: r.accuracy as UsageAccuracy,
     }));
 
+    const primaryDeviceId = rows[0]?.device_id ?? opts.device;
+    const primaryDeviceName = primaryDeviceId
+      ? (opts.devicesById?.get(primaryDeviceId)?.name ??
+        (primaryDeviceId === 'local' ? 'Local' : undefined))
+      : undefined;
+
     return {
       sessionId,
+      ...(primaryDeviceId && { deviceId: primaryDeviceId }),
+      ...(primaryDeviceName && { deviceName: primaryDeviceName }),
       totals: sumRows(rows),
       subagentTotals: sumRows(subRows),
       subagentCount: subagentIds.size,
       byChannel,
       byModel,
       calls,
+      ...(opts.devices && { devices: opts.devices }),
     };
   }
 
-  queryChannels(opts: QueryScopeOptions = {}): UsageChannelsResponse {
+  querySessions(query: UsageSessionsQuery, opts: QueryScopeOptions = {}): UsageSessionsResponse {
+    const nowMs = opts.nowMs ?? Date.now();
+    const { sinceMs, untilMs, tz, preset } = resolveTimeRange(query, nowMs);
+    const limit = Math.max(1, Math.min(usageLimits.maxLimit, query.limit ?? 50));
+    const where = this.buildCallsWhere(query, sinceMs, untilMs, opts.visibleSessionIds);
+
+    let totals: UsageTokenMetrics = emptyMetrics();
+    const sessions: UsageSessionListItem[] = [];
+
+    if (!where.empty) {
+      const totalRow = this.db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(input_tokens), 0) AS input_tokens,
+             COALESCE(SUM(output_tokens), 0) AS output_tokens,
+             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+             COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+             COALESCE(SUM(cache_write_1h_tokens), 0) AS cache_write_1h_tokens,
+             COUNT(cache_write_1h_tokens) AS cache_write_1h_known,
+             COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+             COUNT(reasoning_tokens) AS reasoning_known,
+             COUNT(*) AS call_count,
+             COUNT(DISTINCT COALESCE(parent_session_id, session_id)) AS session_count,
+             COALESCE(SUM(CASE WHEN accuracy = 'exact' THEN total_tokens ELSE 0 END), 0) AS exact_tokens
+           FROM usage_calls WHERE ${where.sql}`,
+        )
+        .get(...where.params) as {
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cache_write_tokens: number;
+        cache_write_1h_tokens: number;
+        cache_write_1h_known: number;
+        reasoning_tokens: number;
+        reasoning_known: number;
+        call_count: number;
+        session_count: number;
+        exact_tokens: number;
+      };
+
+      totals = buildMetrics({
+        inputTokens: totalRow.input_tokens,
+        outputTokens: totalRow.output_tokens,
+        cacheReadTokens: totalRow.cache_read_tokens,
+        cacheWriteTokens: totalRow.cache_write_tokens,
+        cacheWrite1hTokens:
+          totalRow.cache_write_1h_known > 0 ? totalRow.cache_write_1h_tokens : null,
+        reasoningTokens: totalRow.reasoning_known > 0 ? totalRow.reasoning_tokens : null,
+        callCount: totalRow.call_count,
+        sessionCount: totalRow.session_count,
+        exactTokens: totalRow.exact_tokens,
+      });
+
+      const rows = this.db
+        .prepare(
+          `SELECT
+             COALESCE(parent_session_id, session_id) AS root_session_id,
+             MAX(runtime) AS runtime,
+             MAX(device_id) AS device_id,
+             MAX(project_key) AS project_key,
+             MAX(ts_ms) AS last_ts,
+             COALESCE(SUM(input_tokens), 0) AS input_tokens,
+             COALESCE(SUM(output_tokens), 0) AS output_tokens,
+             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+             COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+             COALESCE(SUM(cache_write_1h_tokens), 0) AS cache_write_1h_tokens,
+             COUNT(cache_write_1h_tokens) AS cache_write_1h_known,
+             COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+             COUNT(reasoning_tokens) AS reasoning_known,
+             COUNT(*) AS call_count,
+             COUNT(DISTINCT session_id) AS session_count,
+             COALESCE(SUM(total_tokens), 0) AS total_tokens,
+             COALESCE(SUM(CASE WHEN accuracy = 'exact' THEN total_tokens ELSE 0 END), 0) AS exact_tokens
+           FROM usage_calls
+           WHERE ${where.sql}
+           GROUP BY root_session_id
+           ORDER BY total_tokens DESC, last_ts DESC
+           LIMIT ?`,
+        )
+        .all(...where.params, limit) as Array<{
+        root_session_id: string;
+        runtime: string;
+        device_id: string;
+        project_key: string;
+        last_ts: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cache_write_tokens: number;
+        cache_write_1h_tokens: number;
+        cache_write_1h_known: number;
+        reasoning_tokens: number;
+        reasoning_known: number;
+        call_count: number;
+        session_count: number;
+        total_tokens: number;
+        exact_tokens: number;
+      }>;
+
+      for (const r of rows) {
+        const metrics = buildMetrics({
+          inputTokens: r.input_tokens,
+          outputTokens: r.output_tokens,
+          cacheReadTokens: r.cache_read_tokens,
+          cacheWriteTokens: r.cache_write_tokens,
+          cacheWrite1hTokens: r.cache_write_1h_known > 0 ? r.cache_write_1h_tokens : null,
+          reasoningTokens: r.reasoning_known > 0 ? r.reasoning_tokens : null,
+          callCount: r.call_count,
+          sessionCount: r.session_count,
+          exactTokens: r.exact_tokens,
+        });
+        const deviceName = opts.devicesById?.get(r.device_id)?.name;
+        sessions.push({
+          sessionId: r.root_session_id,
+          runtime: r.runtime,
+          deviceId: r.device_id,
+          ...(deviceName && { deviceName }),
+          projectKey: r.project_key,
+          lastActivityAt: new Date(r.last_ts).toISOString(),
+          metrics,
+          share:
+            totals.totalTokens > 0
+              ? Number((metrics.totalTokens / totals.totalTokens).toFixed(4))
+              : 0,
+        });
+      }
+    }
+
+    return {
+      range: {
+        since: new Date(sinceMs).toISOString(),
+        until: new Date(untilMs).toISOString(),
+        tz,
+        ...(preset && { preset }),
+      },
+      totals,
+      sessions,
+      ...(opts.devices && { devices: opts.devices }),
+    };
+  }
+
+  queryChannels(opts: QueryScopeOptions & { device?: string } = {}): UsageChannelsResponse {
     const nowMs = opts.nowMs ?? Date.now();
     const since30d = nowMs - 30 * DAY_MS;
     const providersById = opts.providersById ?? new Map<string, ProviderProfile>();
@@ -2010,7 +2821,12 @@ export class UsageStore {
 
     if (opts.visibleSessionIds !== undefined) {
       if (opts.visibleSessionIds.length === 0) return { channels: [] };
-      const where = this.buildCallsWhere({}, since30d, nowMs, opts.visibleSessionIds);
+      const where = this.buildCallsWhere(
+        opts.device ? { device: opts.device } : {},
+        since30d,
+        nowMs,
+        opts.visibleSessionIds,
+      );
       const rows = this.db
         .prepare(
           `SELECT channel_id, MAX(channel_kind) AS channel_kind, MAX(wire_api) AS wire_api,
@@ -2081,6 +2897,10 @@ export class UsageStore {
       });
     }
 
+    const deviceClause = opts.device ? ' AND device_id = ?' : '';
+    const deviceParams: SQLInputValue[] = opts.device
+      ? [floorDay(since30d), opts.device]
+      : [floorDay(since30d)];
     const rows = this.db
       .prepare(
         `SELECT channel_id, MAX(channel_kind) AS channel_kind,
@@ -2088,10 +2908,10 @@ export class UsageStore {
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
                 MAX(bucket_ms) AS last_bucket
          FROM usage_rollups
-         WHERE granularity = 'day' AND bucket_ms >= ?
+         WHERE granularity = 'day' AND bucket_ms >= ?${deviceClause}
          GROUP BY channel_id`,
       )
-      .all(floorDay(since30d)) as Array<{
+      .all(...deviceParams) as Array<{
       channel_id: string;
       channel_kind: string;
       calls: number;
@@ -2140,7 +2960,7 @@ export class UsageStore {
     const safeLimit = Math.max(1, Math.min(usageLimits.maxExportRows, limit));
     const rows = this.db
       .prepare(
-        `SELECT call_key, ts_ms, runtime, channel_id, channel_kind, raw_model, canonical_model,
+        `SELECT call_key, ts_ms, runtime, device_id, channel_id, channel_kind, raw_model, canonical_model,
                 session_id, parent_session_id, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, cache_write_1h_tokens, reasoning_tokens, total_tokens, accuracy
          FROM usage_calls
@@ -2152,6 +2972,7 @@ export class UsageStore {
       call_key: string;
       ts_ms: number;
       runtime: string;
+      device_id: string;
       channel_id: string;
       channel_kind: string;
       raw_model: string;
@@ -2172,6 +2993,7 @@ export class UsageStore {
       callKey: r.call_key,
       ts: new Date(r.ts_ms).toISOString(),
       runtime: r.runtime,
+      deviceId: r.device_id,
       channelId: r.channel_id,
       channelKind: r.channel_kind as UsageChannelKind,
       rawModel: r.raw_model,

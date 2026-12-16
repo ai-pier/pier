@@ -43,7 +43,159 @@ export const usageLimits = {
   defaultDayRollupDays: 371,
   maxExportRows: 50_000,
   maxLimit: 200,
+  defaultDeltaLimit: 500,
+  maxDeltaLimit: 1000,
+  defaultDeltaMaxBytes: 256 * 1024,
+  maxDeltaMaxBytes: 1024 * 1024,
+  maxSyncPagesPerRound: 50,
+  defaultRemoteSyncIntervalMs: 60_000,
+  defaultRemoteSyncStaleMs: 30_000,
+  defaultRemoteSyncTimeoutMs: 10_000,
+  defaultQuerySyncTimeoutMs: 3_000,
+  defaultNodeScanCooldownMs: 2_000,
+  maxConcurrentDeviceSync: 4,
 } as const;
+
+export const usageDeviceSyncStatuses = [
+  'local',
+  'synced',
+  'syncing',
+  'offline_cached',
+  'offline',
+  'unsupported',
+  'error',
+  'pending',
+] as const;
+export type UsageDeviceSyncStatus = (typeof usageDeviceSyncStatuses)[number];
+
+export interface UsageDeviceStatus {
+  deviceId: string;
+  name: string;
+  role: 'hub' | 'node';
+  local: boolean;
+  online: boolean;
+  hasUsagePlugin: boolean;
+  syncStatus: UsageDeviceSyncStatus;
+  lastSyncedAt: string | null;
+  lastSeenAt: string | null;
+  lastSyncDurationMs: number | null;
+  filesTracked: number;
+  runtimesScanned: string[];
+  callsSyncedTotal: number;
+  totalTokens30d?: number;
+  callCount30d?: number;
+  error?: string;
+  errorCode?: string;
+}
+
+export interface UsageDevicesResponse {
+  devices: UsageDeviceStatus[];
+  lastFederatedSyncAt: string | null;
+}
+
+export interface UsageDeltaCallItem {
+  syncSeq: number;
+  callKey: string;
+  tsMs: number;
+  runtime: string;
+  channelId: string;
+  channelKind: UsageChannelKind;
+  wireApi?: string;
+  endpointHost?: string;
+  rawModel: string;
+  canonicalModel: string;
+  sessionId: string;
+  parentSessionId: string | null;
+  projectKey: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  cacheWrite1hTokens: number | null;
+  reasoningTokens: number | null;
+  totalTokens: number;
+  accuracy: UsageAccuracy;
+  sourceKind: string;
+}
+
+export interface UsageNodeStatusParams {
+  scan?: boolean;
+}
+
+export interface UsageNodeStatusResponse {
+  protocolVersion: 1;
+  deviceId: string;
+  deviceName: string;
+  epoch: string;
+  latestCursor: number;
+  totalCalls: number;
+  filesTracked: number;
+  runtimesScanned: string[];
+  lastScanAt: string | null;
+  oldestTsMs: number | null;
+  newestTsMs: number | null;
+}
+
+export interface UsageNodeDeltaParams {
+  sinceCursor?: number;
+  sinceTimestamp?: number;
+  limit?: number;
+  maxBytes?: number;
+  scan?: boolean;
+  forceScan?: boolean;
+  fullRescan?: boolean;
+}
+
+export interface UsageNodeDeltaResponse {
+  protocolVersion: 1;
+  deviceId: string;
+  deviceName: string;
+  epoch: string;
+  calls: UsageDeltaCallItem[];
+  nextCursor: number;
+  latestCursor: number;
+  hasMore: boolean;
+  truncatedPage?: boolean;
+  coverage: {
+    runtimesScanned: string[];
+    filesTracked: number;
+    lastScanAt: string | null;
+  };
+  scanMs?: number;
+}
+
+export interface UsageNodeSummaryParams extends UsageSummaryQuery {
+  scan?: boolean;
+}
+
+export interface UsageNodeRescanParams {
+  full?: boolean;
+}
+
+export interface UsageDeviceSyncResult {
+  deviceId: string;
+  name: string;
+  online: boolean;
+  status: UsageDeviceSyncStatus;
+  callsUpserted: number;
+  pagesFetched: number;
+  durationMs: number;
+  lastSyncedAt: string | null;
+  error?: string;
+  errorCode?: string;
+}
+
+export interface UsageFederatedSyncReport {
+  syncedAt: string;
+  durationMs: number;
+  devicesChecked: number;
+  devicesSynced: number;
+  devicesOffline: number;
+  devicesFailed: number;
+  devicesUnsupported: number;
+  remoteCallsUpserted: number;
+  results: UsageDeviceSyncResult[];
+}
 
 export interface UsageCallRecord {
   callKey: string;
@@ -99,6 +251,7 @@ export interface UsageFilterParams {
   includeSubagents?: boolean;
   accuracy?: 'all' | UsageAccuracy;
   scope?: string;
+  refresh?: boolean;
 }
 
 export interface UsageSummaryQuery extends UsageFilterParams {
@@ -113,6 +266,12 @@ export interface UsageSummaryGroup {
   wireApi?: string;
   endpointHost?: string;
   runtime?: string;
+  online?: boolean;
+  local?: boolean;
+  syncStatus?: UsageDeviceSyncStatus;
+  lastSyncedAt?: string | null;
+  lastSeenAt?: string | null;
+  syncError?: string;
   metrics: UsageTokenMetrics;
   share: number;
 }
@@ -132,6 +291,10 @@ export interface UsageCoverageSnapshot {
   exactCalls: number;
   estimatedCalls: number;
   exactRatio: number;
+  devicesTotal?: number;
+  devicesOnline?: number;
+  devicesCachedOffline?: number;
+  lastFederatedSyncAt?: string | null;
 }
 
 export interface UsageSummaryResponse {
@@ -146,6 +309,48 @@ export interface UsageSummaryResponse {
   groupBy: UsageGroupBy;
   groups: UsageSummaryGroup[];
   coverage: UsageCoverageSnapshot;
+  devices?: UsageDeviceStatus[];
+}
+
+export interface UsageBreakdownResponse {
+  range: {
+    since: string;
+    until: string;
+    tz: string;
+    preset?: UsageRangePreset;
+  };
+  totals: UsageTokenMetrics;
+  groupBy: UsageGroupBy;
+  groups: UsageSummaryGroup[];
+  coverage: UsageCoverageSnapshot;
+  devices?: UsageDeviceStatus[];
+}
+
+export interface UsageSessionsQuery extends UsageFilterParams {
+  limit?: number;
+}
+
+export interface UsageSessionListItem {
+  sessionId: string;
+  runtime: string;
+  deviceId: string;
+  deviceName?: string;
+  projectKey: string;
+  lastActivityAt: string;
+  metrics: UsageTokenMetrics;
+  share: number;
+}
+
+export interface UsageSessionsResponse {
+  range: {
+    since: string;
+    until: string;
+    tz: string;
+    preset?: UsageRangePreset;
+  };
+  totals: UsageTokenMetrics;
+  sessions: UsageSessionListItem[];
+  devices?: UsageDeviceStatus[];
 }
 
 export interface UsageTimeseriesQuery extends UsageFilterParams {
@@ -186,6 +391,7 @@ export interface UsageTimeseriesResponse {
   seriesKeys: UsageTimeseriesSeriesKey[];
   buckets: UsageTimeseriesBucket[];
   heatmap?: UsageHeatmapDay[];
+  devices?: UsageDeviceStatus[];
 }
 
 export interface UsageSessionChannelRow {
@@ -207,6 +413,7 @@ export interface UsageSessionCallItem {
   callKey: string;
   ts: string;
   runtime: string;
+  deviceId?: string;
   channelId: string;
   channelKind: UsageChannelKind;
   rawModel: string;
@@ -225,12 +432,15 @@ export interface UsageSessionCallItem {
 
 export interface UsageSessionResponse {
   sessionId: string;
+  deviceId?: string;
+  deviceName?: string;
   totals: UsageTokenMetrics;
   subagentTotals: UsageTokenMetrics;
   subagentCount: number;
   byChannel: UsageSessionChannelRow[];
   byModel: UsageSessionModelRow[];
   calls: UsageSessionCallItem[];
+  devices?: UsageDeviceStatus[];
 }
 
 export interface UsageChannelInfo {
@@ -260,6 +470,7 @@ export interface UsageRescanResult {
   callsUpserted: number;
   durationMs: number;
   lastScanAt: string;
+  federated?: UsageFederatedSyncReport;
 }
 
 export interface UsagePluginOptions {
@@ -271,6 +482,24 @@ export interface UsagePluginOptions {
   dayRollupRetentionDays?: number;
   disableStartupScan?: boolean;
   localDeviceId?: string;
+  /** Optional Node-side SQLite directory relative to node stateDir (defaults to 'plugins/usage'). */
+  pluginDataDir?: string;
+  /** Disable default home runtime probing on standalone DeviceNodes (default false). */
+  disableAutoDiscovery?: boolean;
+  /** Minimum interval between automatic Node-side incremental scans during RPC calls (default 2000ms). */
+  nodeScanCooldownMs?: number;
+  /** Periodic Hub-to-Node federated sync interval in ms (defaults to pollIntervalMs; 0 disables). */
+  remoteSyncIntervalMs?: number;
+  /** Query-time staleness threshold in ms before triggering federated sync (default 30_000ms). */
+  remoteSyncStaleMs?: number;
+  /** Per-device RPC timeout in ms for periodic/explicit federated sync (default 10_000ms). */
+  remoteSyncTimeoutMs?: number;
+  /** Bounded wait timeout in ms when a read query triggers stale sync (default 3_000ms). */
+  querySyncTimeoutMs?: number;
+  /** Max items per `usage.delta` RPC page (default 500, capped at 1000). */
+  deltaPageLimit?: number;
+  /** Max approximate serialized byte budget per `usage.delta` RPC page (default 256 KiB, capped at 1 MiB). */
+  deltaMaxBytes?: number;
 }
 
 export function nonNegativeInt(value: unknown): number {

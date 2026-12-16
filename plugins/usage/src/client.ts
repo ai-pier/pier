@@ -1,8 +1,12 @@
 import type {
+  UsageBreakdownResponse,
   UsageChannelsResponse,
+  UsageDevicesResponse,
   UsageExportQuery,
   UsageRescanResult,
   UsageSessionResponse,
+  UsageSessionsQuery,
+  UsageSessionsResponse,
   UsageSummaryQuery,
   UsageSummaryResponse,
   UsageTimeseriesQuery,
@@ -15,7 +19,7 @@ export interface UsageJsonClient {
 
 function appendFilterParams(
   params: URLSearchParams,
-  query: UsageSummaryQuery | UsageTimeseriesQuery,
+  query: UsageSummaryQuery | UsageTimeseriesQuery | UsageSessionsQuery,
 ) {
   if (query.range) params.set('range', query.range);
   if (query.since) params.set('since', query.since);
@@ -30,6 +34,7 @@ function appendFilterParams(
   if (query.includeSubagents === false) params.set('includeSubagents', '0');
   if (query.accuracy && query.accuracy !== 'all') params.set('accuracy', query.accuracy);
   if (query.scope) params.set('scope', query.scope);
+  if (query.refresh === true) params.set('refresh', '1');
 }
 
 export function buildUsageSummaryPath(query: UsageSummaryQuery = {}): string {
@@ -38,6 +43,14 @@ export function buildUsageSummaryPath(query: UsageSummaryQuery = {}): string {
   if (query.groupBy) params.set('groupBy', query.groupBy);
   if (query.limit !== undefined) params.set('limit', String(query.limit));
   return '/api/plugins/usage/summary' + (params.size ? '?' + params : '');
+}
+
+export function buildUsageBreakdownPath(query: UsageSummaryQuery = {}): string {
+  const params = new URLSearchParams();
+  appendFilterParams(params, query);
+  if (query.groupBy) params.set('groupBy', query.groupBy);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  return '/api/plugins/usage/breakdown' + (params.size ? '?' + params : '');
 }
 
 export function buildUsageTimeseriesPath(query: UsageTimeseriesQuery = {}): string {
@@ -49,18 +62,44 @@ export function buildUsageTimeseriesPath(query: UsageTimeseriesQuery = {}): stri
   return '/api/plugins/usage/timeseries' + (params.size ? '?' + params : '');
 }
 
+export function buildUsageSessionsPath(query: UsageSessionsQuery = {}): string {
+  const params = new URLSearchParams();
+  appendFilterParams(params, query);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  return '/api/plugins/usage/sessions' + (params.size ? '?' + params : '');
+}
+
 export function buildUsageSessionPath(
   sessionId: string,
-  options: { includeSubagents?: boolean; limit?: number } = {},
+  options: { includeSubagents?: boolean; limit?: number; device?: string; refresh?: boolean } = {},
 ): string {
   const params = new URLSearchParams();
   if (options.includeSubagents === false) params.set('includeSubagents', '0');
   if (options.limit !== undefined) params.set('limit', String(options.limit));
+  if (options.device) params.set('device', options.device);
+  if (options.refresh === true) params.set('refresh', '1');
   return (
     '/api/plugins/usage/sessions/' +
     encodeURIComponent(sessionId) +
     (params.size ? '?' + params : '')
   );
+}
+
+export function buildUsageChannelsPath(
+  options: { device?: string; scope?: string; refresh?: boolean } = {},
+): string {
+  const params = new URLSearchParams();
+  if (options.device) params.set('device', options.device);
+  if (options.scope) params.set('scope', options.scope);
+  if (options.refresh === true) params.set('refresh', '1');
+  return '/api/plugins/usage/channels' + (params.size ? '?' + params : '');
+}
+
+export function buildUsageDevicesPath(options: { scope?: string; refresh?: boolean } = {}): string {
+  const params = new URLSearchParams();
+  if (options.scope) params.set('scope', options.scope);
+  if (options.refresh === true) params.set('refresh', '1');
+  return '/api/plugins/usage/devices' + (params.size ? '?' + params : '');
 }
 
 export function buildUsageExportPath(query: UsageExportQuery = {}): string {
@@ -89,6 +128,15 @@ export class UsageClient {
     });
   }
 
+  breakdown(
+    query: UsageSummaryQuery = {},
+    options: { signal?: AbortSignal } = {},
+  ): Promise<UsageBreakdownResponse> {
+    return this.api.requestJson<UsageBreakdownResponse>(buildUsageBreakdownPath(query), {
+      signal: options.signal,
+    });
+  }
+
   timeseries(
     query: UsageTimeseriesQuery = {},
     options: { signal?: AbortSignal } = {},
@@ -98,17 +146,42 @@ export class UsageClient {
     });
   }
 
+  sessions(
+    query: UsageSessionsQuery = {},
+    options: { signal?: AbortSignal } = {},
+  ): Promise<UsageSessionsResponse> {
+    return this.api.requestJson<UsageSessionsResponse>(buildUsageSessionsPath(query), {
+      signal: options.signal,
+    });
+  }
+
   session(
     sessionId: string,
-    options: { includeSubagents?: boolean; limit?: number; signal?: AbortSignal } = {},
+    options: {
+      includeSubagents?: boolean;
+      limit?: number;
+      device?: string;
+      refresh?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<UsageSessionResponse> {
     return this.api.requestJson<UsageSessionResponse>(buildUsageSessionPath(sessionId, options), {
       signal: options.signal,
     });
   }
 
-  channels(options: { signal?: AbortSignal } = {}): Promise<UsageChannelsResponse> {
-    return this.api.requestJson<UsageChannelsResponse>('/api/plugins/usage/channels', {
+  channels(
+    options: { device?: string; scope?: string; refresh?: boolean; signal?: AbortSignal } = {},
+  ): Promise<UsageChannelsResponse> {
+    return this.api.requestJson<UsageChannelsResponse>(buildUsageChannelsPath(options), {
+      signal: options.signal,
+    });
+  }
+
+  devices(
+    options: { scope?: string; refresh?: boolean; signal?: AbortSignal } = {},
+  ): Promise<UsageDevicesResponse> {
+    return this.api.requestJson<UsageDevicesResponse>(buildUsageDevicesPath(options), {
       signal: options.signal,
     });
   }
@@ -122,12 +195,17 @@ export class UsageClient {
     });
   }
 
-  rescan(opts: { full?: boolean; signal?: AbortSignal } = {}): Promise<UsageRescanResult> {
+  rescan(
+    opts: { full?: boolean; deviceId?: string; signal?: AbortSignal } = {},
+  ): Promise<UsageRescanResult> {
     return this.api.requestJson<UsageRescanResult>('/api/plugins/usage/rescan', {
       signal: opts.signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full: Boolean(opts.full) }),
+      body: JSON.stringify({
+        full: Boolean(opts.full),
+        ...(opts.deviceId && { deviceId: opts.deviceId }),
+      }),
     });
   }
 }

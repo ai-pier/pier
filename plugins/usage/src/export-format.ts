@@ -70,6 +70,7 @@ export function formatCallsCsv(calls: readonly UsageSessionCallItem[]): string {
   return formatCsvRows(
     [
       'ts',
+      'device_id',
       'runtime',
       'channel_id',
       'channel_kind',
@@ -88,6 +89,7 @@ export function formatCallsCsv(calls: readonly UsageSessionCallItem[]): string {
     ],
     calls.map((c) => [
       c.ts,
+      c.deviceId ?? '',
       c.runtime,
       c.channelId,
       c.channelKind,

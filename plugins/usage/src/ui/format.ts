@@ -1,6 +1,11 @@
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
 import { UsageClient, type UsageJsonClient } from '../client.ts';
-import type { UsageGroupBy, UsageRangePreset, UsageSplitBy } from '../model.ts';
+import type {
+  UsageDeviceSyncStatus,
+  UsageGroupBy,
+  UsageRangePreset,
+  UsageSplitBy,
+} from '../model.ts';
 
 export type UsageLocale = 'zh' | 'en';
 export type UsageTheme = 'light' | 'dark';
@@ -207,6 +212,52 @@ export function formatBucketTick(bucket: string, granularity: 'hour' | 'day'): s
     return idx >= 0 ? bucket.slice(idx + 1, idx + 6) : bucket;
   }
   return bucket.length >= 10 ? bucket.slice(5, 10) : bucket;
+}
+
+export function formatDeviceSyncStatus(
+  status: UsageDeviceSyncStatus | undefined,
+  locale: UsageLocale,
+): string {
+  const en: Record<UsageDeviceSyncStatus, string> = {
+    local: 'Local',
+    synced: 'Online',
+    syncing: 'Syncing',
+    offline_cached: 'Offline · Cached',
+    offline: 'Offline',
+    unsupported: 'No plugin',
+    error: 'Sync error',
+    pending: 'Pending',
+  };
+  const zh: Record<UsageDeviceSyncStatus, string> = {
+    local: '本机',
+    synced: '在线',
+    syncing: '同步中',
+    offline_cached: '离线缓存',
+    offline: '离线',
+    unsupported: '未启用',
+    error: '同步异常',
+    pending: '待同步',
+  };
+  if (!status) return locale === 'en' ? 'Unknown' : '未知';
+  return locale === 'en' ? en[status] : zh[status];
+}
+
+export function formatRelativeSyncTime(
+  iso: string | null | undefined,
+  locale: UsageLocale,
+  nowMs = Date.now(),
+): string {
+  if (!iso) return locale === 'en' ? 'never' : '未同步';
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return iso;
+  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSec < 60) return locale === 'en' ? 'just now' : '刚刚';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return locale === 'en' ? `${mins}m ago` : `${mins}分钟前`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return locale === 'en' ? `${hours}h ago` : `${hours}小时前`;
+  const days = Math.floor(hours / 24);
+  return locale === 'en' ? `${days}d ago` : `${days}天前`;
 }
 
 export function triggerFileDownload(filename: string, content: string, mimeType: string) {

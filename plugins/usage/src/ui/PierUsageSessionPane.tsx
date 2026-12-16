@@ -78,6 +78,11 @@ export function PierUsageSessionPane({
       <div className="pier-usage-sp-head">
         <h3 className="pier-usage-sp-title">
           {isEn ? 'Session Token Usage' : '当前会话 Token 用量'}
+          {sessionData?.deviceName && (
+            <span className="pier-usage-pill" style={{ marginLeft: 6 }}>
+              {sessionData.deviceName}
+            </span>
+          )}
         </h3>
         <div className="pier-usage-actions">
           <button

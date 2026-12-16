@@ -1,16 +1,18 @@
-## Multi-Channel Token Usage (`@ai-pier/plugin-usage`)
+## Multi-Channel & Cross-Device Token Usage (`@ai-pier/plugin-usage`)
 
-Read-only exact token usage analytics across runtimes (`claude`, `codex`, `agy`, `agy-app`) and channels (`native`, `provider:<id>`, `runtime_provider:<id>`, `external:inferred`). Stored in a private `<stateDir>/usage.sqlite` without reading credentials or probing private external quota APIs.
+Read-only exact token usage analytics across paired devices, runtimes (`claude`, `codex`, `agy`, `agy-app`), and channels (`native`, `provider:<id>`, `runtime_provider:<id>`, `external:inferred`). DeviceNodes run an isomorphic local incremental scanner under `<stateDir>/plugins/usage/usage.sqlite` and serve sanitized cursor-paginated deltas (`usage.delta`, `usage.summary`, `usage.status`) to the Hub without ever transferring conversation text or credentials. Offline devices retain cached history with online/sync metadata.
 
 ### CLI Commands
 
-- `pier usage [--by channel|runtime|model|device|project|session] [--since today|7d|30d|90d|365d|all] [--channel <id>] [--runtime <id>] [--model <name>] [--json]`
-- `pier usage session <sessionId> [--no-subagents] [--json]`
-- `pier usage export [--format csv|json] [--view summary|calls] [--by channel] [--since 30d]`
-- `pier usage rescan [--full]` (admin only)
+- `pier usage [--by channel|device|runtime|model|project|session] [--device <id|local>] [--since today|7d|30d|90d|365d|all] [--channel <id>] [--runtime <id>] [--model <name>] [--refresh] [--json]`
+- `pier usage devices [--refresh] [--json]`
+- `pier usage sessions [--device <id>] [--since 30d] [--limit 50] [--refresh] [--json]`
+- `pier usage session <sessionId> [--device <id>] [--no-subagents] [--refresh] [--json]`
+- `pier usage export [--format csv|json] [--view summary|calls] [--by channel|device] [--device <id>] [--since 30d]`
+- `pier usage rescan [--full] [--device <id>]` (admin only; scans local Hub and syncs online remote devices)
 
 ### Read-Only MCP Tools
 
-- `usage_summary`: Aggregated token totals (4+2 orthogonal model: `input + output + cacheRead + cacheWrite = total`, plus separate `cacheWrite1h` and `reasoning`), cache hit rate, Today's Pace, and ranked groups.
-- `usage_timeseries`: Hourly or daily stacked series (`splitBy=channel|runtime|model|device`) plus a 53-week daily heatmap.
+- `usage_summary`: Aggregated token totals (4+2 orthogonal model: `input + output + cacheRead + cacheWrite = total`, plus separate `cacheWrite1h` and `reasoning`), cache hit rate, Today's Pace, ranked groups (including `groupBy: 'device'`), and per-device sync metadata.
+- `usage_timeseries`: Hourly or daily stacked series (`splitBy=channel|device|runtime|model`) plus a 53-week daily heatmap, filterable by `device`.
 - `usage_session`: Single-session channel, model, subagent, and recent-call breakdown (authorized via session ACL).
