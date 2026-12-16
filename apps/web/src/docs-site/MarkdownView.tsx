@@ -1,9 +1,10 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { appBase } from '../environment.ts';
 import type { UiLocale } from '../i18n.tsx';
 import { Icon } from '../Icon.tsx';
 import type { ThemeMode } from '../orchestration.ts';
 import { mdFilenameToSlug, type DocSlug } from './catalog.ts';
+import { MediaLightbox, ZoomInIcon, type LightboxMedia } from './MediaLightbox.tsx';
 import { MermaidBlock } from './MermaidBlock.tsx';
 
 export interface TocHeading {
@@ -118,14 +119,54 @@ function resolveHref(
   };
 }
 
+function ZoomableDocImage({
+  src,
+  alt,
+  locale,
+  onZoom,
+}: {
+  src: string;
+  alt: string;
+  locale: UiLocale;
+  onZoom: (src: string, alt: string) => void;
+}) {
+  const isEn = locale === 'en';
+  const trimmedAlt = alt.trim();
+  const label = trimmedAlt
+    ? isEn
+      ? `Zoom image: ${trimmedAlt}`
+      : `放大查看图片：${trimmedAlt}`
+    : isEn
+      ? 'Zoom image'
+      : '放大查看图片';
+  return (
+    <button
+      type="button"
+      className="docs-img-zoom-trigger"
+      data-testid="docs-zoomable-img"
+      aria-label={label}
+      title={isEn ? 'Click to zoom' : '点击放大'}
+      onClick={() => onZoom(src, alt)}
+    >
+      <img src={src} alt={alt} className="docs-inline-img" />
+      <span className="docs-media-zoom-badge" aria-hidden="true">
+        <ZoomInIcon size={12} />
+        <span>{isEn ? 'Zoom' : '放大'}</span>
+      </span>
+    </button>
+  );
+}
+
 function renderInline(
   text: string,
   onNavigateDoc: (slug: DocSlug, hash?: string) => void,
+  locale: UiLocale,
+  onZoomImage: (src: string, alt: string) => void,
   keyPrefix = 'in',
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(`[^`]+`|!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*|(?<![\p{L}\p{N}_])_((?:[^_\n]|(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}]))+)_(?![\p{L}\p{N}_]))/gu;
+    /(`[^`]+`|<(https?:\/\/[^\s<>]+)>|!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*|(?<![\p{L}\p{N}_])_((?:[^_\n]|(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}]))+)_(?![\p{L}\p{N}_]))/gu;
   let last = 0;
   let idx = 0;
   let match: RegExpExecArray | null;
@@ -138,15 +179,24 @@ function renderInline(
     const key = `${keyPrefix}-${idx++}`;
     if (token.startsWith('`')) {
       nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith('<') && match[2]) {
+      const url = match[2];
+      nodes.push(
+        <a key={key} href={url} target="_blank" rel="noopener noreferrer">
+          {url}
+        </a>,
+      );
     } else if (token.startsWith('![')) {
-      const alt = match[2];
-      const rawSrc = match[3];
+      const alt = match[3];
+      const rawSrc = match[4];
       const imgFile = rawSrc.split('/').pop() ?? '';
       const src = /^https?:\/\//i.test(rawSrc) ? rawSrc : `${appBase()}images/${imgFile}`;
-      nodes.push(<img key={key} src={src} alt={alt} className="docs-inline-img" />);
+      nodes.push(
+        <ZoomableDocImage key={key} src={src} alt={alt} locale={locale} onZoom={onZoomImage} />,
+      );
     } else if (token.startsWith('[')) {
-      const label = match[4];
-      const target = resolveHref(match[5], onNavigateDoc);
+      const label = match[5];
+      const target = resolveHref(match[6], onNavigateDoc);
       nodes.push(
         <a
           key={key}
@@ -155,15 +205,23 @@ function renderInline(
           rel={target.external ? 'noopener noreferrer' : undefined}
           onClick={target.onClick}
         >
-          {renderInline(label, onNavigateDoc, `${key}-l`)}
+          {renderInline(label, onNavigateDoc, locale, onZoomImage, `${key}-l`)}
         </a>,
       );
     } else if (token.startsWith('**')) {
-      nodes.push(<strong key={key}>{renderInline(match[6], onNavigateDoc, `${key}-b`)}</strong>);
+      nodes.push(
+        <strong key={key}>
+          {renderInline(match[7], onNavigateDoc, locale, onZoomImage, `${key}-b`)}
+        </strong>,
+      );
     } else if (token.startsWith('*')) {
-      nodes.push(<em key={key}>{renderInline(match[7], onNavigateDoc, `${key}-i`)}</em>);
+      nodes.push(
+        <em key={key}>{renderInline(match[8], onNavigateDoc, locale, onZoomImage, `${key}-i`)}</em>,
+      );
     } else if (token.startsWith('_')) {
-      nodes.push(<em key={key}>{renderInline(match[8], onNavigateDoc, `${key}-u`)}</em>);
+      nodes.push(
+        <em key={key}>{renderInline(match[9], onNavigateDoc, locale, onZoomImage, `${key}-u`)}</em>,
+      );
     }
     last = pattern.lastIndex;
   }
@@ -207,6 +265,16 @@ export function MarkdownView({
   theme?: ThemeMode;
   onNavigateDoc(slug: DocSlug, hash?: string): void;
 }) {
+  const [lightboxMedia, setLightboxMedia] = useState<LightboxMedia | null>(null);
+
+  useEffect(() => {
+    setLightboxMedia(null);
+  }, [markdown]);
+
+  const openImageLightbox = (src: string, alt: string) => {
+    setLightboxMedia({ kind: 'image', src, alt });
+  };
+
   const lines = markdown.split(/\r?\n/);
   const blocks: ReactNode[] = [];
   const headingCounts = new Map<string, number>();
@@ -273,7 +341,7 @@ export function MarkdownView({
       const seen = headingCounts.get(base) ?? 0;
       headingCounts.set(base, seen + 1);
       const id = seen ? `${base}-${seen}` : base;
-      const children = renderInline(rawText, onNavigateDoc, `h-${i}`);
+      const children = renderInline(rawText, onNavigateDoc, locale, openImageLightbox, `h-${i}`);
       if (level === 1)
         blocks.push(
           <h1 key={`h-${i}`} id={id}>
@@ -317,7 +385,9 @@ export function MarkdownView({
             <thead>
               <tr>
                 {headers.map((cell, ci) => (
-                  <th key={ci}>{renderInline(cell, onNavigateDoc, `th-${i}-${ci}`)}</th>
+                  <th key={ci}>
+                    {renderInline(cell, onNavigateDoc, locale, openImageLightbox, `th-${i}-${ci}`)}
+                  </th>
                 ))}
               </tr>
             </thead>
@@ -326,7 +396,13 @@ export function MarkdownView({
                 <tr key={ri}>
                   {headers.map((_, ci) => (
                     <td key={ci}>
-                      {renderInline(row[ci] ?? '', onNavigateDoc, `td-${i}-${ri}-${ci}`)}
+                      {renderInline(
+                        row[ci] ?? '',
+                        onNavigateDoc,
+                        locale,
+                        openImageLightbox,
+                        `td-${i}-${ri}-${ci}`,
+                      )}
                     </td>
                   ))}
                 </tr>
@@ -349,7 +425,15 @@ export function MarkdownView({
       blocks.push(
         <blockquote key={`bq-${i}`}>
           {paragraphs.map((p, pi) => (
-            <p key={pi}>{renderInline(p.replace(/\n/g, ' '), onNavigateDoc, `bq-${i}-${pi}`)}</p>
+            <p key={pi}>
+              {renderInline(
+                p.replace(/\n/g, ' '),
+                onNavigateDoc,
+                locale,
+                openImageLightbox,
+                `bq-${i}-${pi}`,
+              )}
+            </p>
           ))}
         </blockquote>,
       );
@@ -379,7 +463,9 @@ export function MarkdownView({
       blocks.push(
         <ListTag key={`list-${i}`}>
           {items.map((item, li) => (
-            <li key={li}>{renderInline(item, onNavigateDoc, `li-${i}-${li}`)}</li>
+            <li key={li}>
+              {renderInline(item, onNavigateDoc, locale, openImageLightbox, `li-${i}-${li}`)}
+            </li>
           ))}
         </ListTag>,
       );
@@ -391,7 +477,15 @@ export function MarkdownView({
     if (htmlImg) {
       const imgFile = htmlImg[1].split('/').pop() ?? '';
       const src = /^https?:\/\//i.test(htmlImg[1]) ? htmlImg[1] : `${appBase()}images/${imgFile}`;
-      blocks.push(<img key={`img-${i}`} src={src} alt={htmlImg[2]} className="docs-inline-img" />);
+      blocks.push(
+        <ZoomableDocImage
+          key={`img-${i}`}
+          src={src}
+          alt={htmlImg[2]}
+          locale={locale}
+          onZoom={openImageLightbox}
+        />,
+      );
       i++;
       continue;
     }
@@ -408,8 +502,22 @@ export function MarkdownView({
       paraLines.push(lines[i]);
       i++;
     }
-    blocks.push(<p key={`p-${i}`}>{renderInline(paraLines.join(' '), onNavigateDoc, `p-${i}`)}</p>);
+    blocks.push(
+      <p key={`p-${i}`}>
+        {renderInline(paraLines.join(' '), onNavigateDoc, locale, openImageLightbox, `p-${i}`)}
+      </p>,
+    );
   }
 
-  return <article className="docs-prose">{blocks}</article>;
+  return (
+    <>
+      <article className="docs-prose">{blocks}</article>
+      <MediaLightbox
+        media={lightboxMedia}
+        locale={locale}
+        theme={theme}
+        onClose={() => setLightboxMedia(null)}
+      />
+    </>
+  );
 }

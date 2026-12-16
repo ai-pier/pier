@@ -1,0 +1,571 @@
+/* ==========================================================================
+   Docs Media Lightbox & Interactive Zoom Triggers
+   Imported at top of docs.css (before design-system.css and docs.css rules);
+   selectors intentionally carry explicit specificity where overriding base rules.
+   ========================================================================== */
+
+/* Markdown Prose & TOC Typography Refinements */
+article.docs-prose hr + h2 {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+
+article.docs-prose :not(pre) > code {
+  padding: 1px 5px;
+  font-size: 0.85em;
+  overflow-wrap: break-word;
+}
+
+article.docs-prose h1 code {
+  font-size: 0.72em;
+  vertical-align: 0.06em;
+  padding: 2px 7px;
+}
+
+.docs-toc ul a {
+  overflow-wrap: break-word;
+}
+
+/* Zoomable Markdown Images */
+button.docs-img-zoom-trigger {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 18px 0 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: zoom-in;
+  text-align: left;
+  line-height: 0;
+}
+
+button.docs-img-zoom-trigger .docs-inline-img {
+  margin: 0;
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+button.docs-img-zoom-trigger:hover .docs-inline-img,
+button.docs-img-zoom-trigger:focus-visible .docs-inline-img {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+}
+
+button.docs-img-zoom-trigger:focus-visible {
+  outline: 2px solid var(--link-color);
+  outline-offset: 3px;
+}
+
+/* Preserve centered figure caption styling when <img> is wrapped in zoom trigger */
+.docs-prose p:has(> .docs-img-zoom-trigger) + p > em:only-child {
+  display: block;
+  margin-top: -6px;
+  margin-bottom: 18px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-muted);
+  font-style: normal;
+  text-align: center;
+}
+
+/* Shared lightweight zoom hint badge (Markdown images & Mermaid cards) */
+.docs-media-zoom-badge {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 19, 28, 0.78);
+  color: #f9fafb;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.24);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+}
+
+button.docs-img-zoom-trigger:hover .docs-media-zoom-badge,
+button.docs-img-zoom-trigger:focus-visible .docs-media-zoom-badge {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Mermaid interactive canvas & compact mobile toolbar */
+.docs-mermaid-wrap .docs-mermaid-canvas.is-zoomable {
+  cursor: zoom-in;
+  transition: background-color 160ms ease;
+}
+
+.docs-mermaid-wrap .docs-mermaid-canvas.is-zoomable:focus-visible {
+  outline: 2px solid var(--link-color);
+  outline-offset: -2px;
+}
+
+.docs-mermaid-head .docs-mermaid-actions .docs-copy-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (hover: none) {
+  button.docs-img-zoom-trigger .docs-media-zoom-badge {
+    opacity: 0.88;
+    transform: translateY(0);
+  }
+}
+
+/* Fullscreen Media Lightbox Portal */
+.docs-lightbox-root {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  background: rgba(11, 14, 21, 0.86);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #f3f4f6;
+  outline: none;
+  user-select: none;
+  -webkit-user-select: none;
+  animation: docs-lightbox-fade-in 160ms ease-out;
+}
+
+[data-theme='dark'] .docs-lightbox-root,
+.docs-lightbox-root[data-theme='dark'] {
+  background: rgba(6, 8, 13, 0.91);
+}
+
+@keyframes docs-lightbox-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Top Floating Translucent Toolbar */
+.docs-lightbox-toolbar {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 54px;
+  padding: 10px 16px;
+  background: rgba(18, 22, 31, 0.82);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.docs-lightbox-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: rgba(243, 244, 246, 0.92);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.docs-lightbox-title svg {
+  flex-shrink: 0;
+  color: rgba(209, 213, 219, 0.82);
+}
+
+.docs-lightbox-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.docs-lightbox-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.docs-lightbox-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.docs-lightbox-root button.docs-lightbox-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #f3f4f6;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.docs-lightbox-root button.docs-lightbox-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.docs-lightbox-root button.docs-lightbox-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.docs-lightbox-root button.docs-lightbox-btn:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 1px;
+}
+
+.docs-lightbox-root button.docs-lightbox-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.docs-lightbox-root button.docs-lightbox-pct {
+  min-width: 54px;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  border-left: 1px solid rgba(255, 255, 255, 0.1);
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 0;
+}
+
+.docs-lightbox-root button.docs-lightbox-pct.is-default {
+  color: rgba(243, 244, 246, 0.85);
+}
+
+.docs-lightbox-root button.docs-lightbox-close {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.docs-lightbox-root button.docs-lightbox-close:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+/* Main Pan/Zoom Stage */
+.docs-lightbox-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 32px;
+  touch-action: none;
+  cursor: default;
+}
+
+.docs-lightbox-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.docs-lightbox-canvas {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+  cursor: grab;
+}
+
+.docs-lightbox-canvas.is-dragging {
+  cursor: grabbing;
+}
+
+.docs-lightbox-canvas.is-animating {
+  transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* High-Resolution Image Presentation */
+.docs-lightbox-img {
+  display: block;
+  max-width: calc(100vw - 64px);
+  max-height: calc(100vh - 150px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--bg-elevated);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  pointer-events: auto;
+}
+
+/* High-Contrast Vector SVG Plate (Mermaid) */
+.docs-lightbox-svg-plate {
+  padding: 24px 28px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid rgba(17, 24, 39, 0.12);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+  color: var(--ink-primary);
+}
+
+[data-theme='dark'] .docs-lightbox-svg-plate,
+.docs-lightbox-root[data-theme='dark'] .docs-lightbox-svg-plate {
+  background: #191d26;
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+}
+
+.docs-lightbox-svg-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.docs-lightbox-svg-frame svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+}
+
+.docs-lightbox-svg-frame p {
+  margin: 0;
+}
+
+.docs-lightbox-svg-frame foreignObject {
+  overflow: visible;
+}
+
+.docs-lightbox-svg-frame .edgeLabel,
+.docs-lightbox-svg-frame .label {
+  font-family: var(--font-sans);
+}
+
+.docs-lightbox-svg-frame .labelBkg {
+  border-radius: 4px;
+  background-color: var(--bg-elevated) !important;
+}
+
+.docs-lightbox-svg-frame .edgeLabel rect {
+  fill: var(--bg-elevated) !important;
+  opacity: 0.94 !important;
+}
+
+.docs-lightbox-svg-frame .cluster-label span {
+  font-weight: 600;
+}
+
+/* Bottom Caption & Shortcut Bar */
+.docs-lightbox-footer {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 10px 20px 12px;
+  background: rgba(18, 22, 31, 0.78);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  text-align: center;
+}
+
+.docs-lightbox-caption {
+  margin: 0;
+  max-width: 860px;
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1.48;
+  color: rgba(249, 250, 251, 0.95);
+}
+
+.docs-lightbox-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: rgba(229, 231, 235, 0.86);
+}
+
+.docs-lightbox-hint-touch {
+  display: none;
+}
+
+/* Mobile Responsive Adjustments */
+@media (max-width: 600px) {
+  .docs-mermaid-wrap .docs-mermaid-head {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .docs-mermaid-wrap .docs-mermaid-label {
+    min-width: 0;
+    overflow: hidden;
+    font-size: 10.5px;
+    gap: 4px;
+    color: var(--ink-secondary);
+  }
+
+  .docs-mermaid-wrap .docs-mermaid-label svg {
+    flex-shrink: 0;
+  }
+
+  .docs-mermaid-wrap .docs-mermaid-label-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .docs-mermaid-wrap .docs-mermaid-head[data-locale='en'] .docs-mermaid-label-suffix {
+    display: none;
+  }
+
+  .docs-mermaid-wrap .docs-mermaid-actions {
+    gap: 4px;
+  }
+
+  .docs-mermaid-wrap .docs-mermaid-actions .docs-copy-btn {
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 11px;
+  }
+
+  .docs-lightbox-toolbar {
+    padding: 8px 10px;
+    gap: 8px;
+    min-height: 50px;
+  }
+
+  .docs-lightbox-title {
+    font-size: 12px;
+    gap: 6px;
+  }
+
+  .docs-lightbox-controls {
+    gap: 6px;
+  }
+
+  .docs-lightbox-root button.docs-lightbox-btn {
+    min-width: 28px;
+    height: 30px;
+    padding: 0 6px;
+  }
+
+  .docs-lightbox-root button.docs-lightbox-pct {
+    min-width: 48px;
+    font-size: 11.5px;
+    padding: 0 6px;
+  }
+
+  .docs-lightbox-root button.docs-lightbox-close {
+    width: 32px;
+    height: 32px;
+  }
+
+  .docs-lightbox-stage {
+    padding: 12px;
+  }
+
+  .docs-lightbox-img {
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 156px);
+    border-radius: 8px;
+  }
+
+  .docs-lightbox-svg-plate {
+    padding: 14px;
+    border-radius: 10px;
+  }
+
+  .docs-lightbox-footer {
+    padding: 8px 14px 10px;
+  }
+
+  .docs-lightbox-caption {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .docs-lightbox-caption ~ .docs-lightbox-hint {
+    display: none;
+  }
+
+  .docs-lightbox-hint {
+    font-size: 11px;
+  }
+
+  .docs-lightbox-hint-desktop {
+    display: none;
+  }
+
+  .docs-lightbox-hint-touch {
+    display: block;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .docs-lightbox-hint-desktop {
+    display: none;
+  }
+
+  .docs-lightbox-hint-touch {
+    display: block;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .docs-lightbox-root {
+    animation: none;
+  }
+
+  .docs-lightbox-canvas.is-animating,
+  .docs-media-zoom-badge,
+  button.docs-img-zoom-trigger .docs-inline-img {
+    transition: none;
+  }
+}
