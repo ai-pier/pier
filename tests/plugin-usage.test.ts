@@ -1066,7 +1066,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       webRoot: resolve('apps/web/dist'),
       policy,
@@ -1159,7 +1159,7 @@ test(
 
     // 5. Multi-tenant isolation:
     // Share / SessionGrant MUST always get 403
-    const grant = hub.issueSessionGrant(claudeSessionId);
+    const grant = await hub.issueSessionGrant(claudeSessionId);
     const guestApi = new PierClient({ baseUrl, token: grant.token });
     for (const path of [
       '/api/plugins/usage/summary',
@@ -1176,8 +1176,8 @@ test(
     const bobDeviceId = randomUUID();
     const aliceLocalSessionId = 'claude.0123456789abcdef01234567.alice-1';
     const bobLocalSessionId = 'codex.fedcba9876543210fedcba98.bob-1';
-    hub.hub.store.enroll(aliceDeviceId, 'Alice MacBook', 'tok-alice-dev', 'alice');
-    hub.hub.store.snapshot(
+    await hub.hub.store.enroll(aliceDeviceId, 'Alice MacBook', 'tok-alice-dev', 'alice');
+    await hub.hub.store.snapshot(
       aliceDeviceId,
       [
         {
@@ -1192,8 +1192,8 @@ test(
       ],
       [],
     );
-    hub.hub.store.enroll(bobDeviceId, 'Bob Linux', 'tok-bob-dev', 'bob');
-    hub.hub.store.snapshot(
+    await hub.hub.store.enroll(bobDeviceId, 'Bob Linux', 'tok-bob-dev', 'bob');
+    await hub.hub.store.snapshot(
       bobDeviceId,
       [
         {
@@ -1492,7 +1492,7 @@ test(
       { nativeId: 'vue-s1', title: 'Vue Embed Session', cwd: root, updatedAt: nowIso },
     ]);
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       bindings: [{ adapter, source: claudeDir, label: 'Claude Code' }],
       plugins: [createUsagePlugin({ pollIntervalMs: 0, debounceMs: 50, disableStartupScan: true })],
@@ -1993,7 +1993,7 @@ test(
     const hubAdapter = createStaticAdapter('claude', [
       { nativeId: 'hub-s1', title: 'Hub Local Architecture', cwd: repoDir, updatedAt: nowIso },
     ]);
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'MacBook Hub',
       webRoot: resolve('apps/web/dist'),
@@ -2033,7 +2033,7 @@ test(
       port: nodePort,
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pairNodeA = hub.issuePairCode({ origin: hubUrl });
+    const pairNodeA = await hub.issuePairCode({ origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pairNodeA.code,
@@ -2043,7 +2043,7 @@ test(
     await waitForCondition(() => hub.hub.online(remoteDeviceId), 'Real DeviceNode A online');
 
     // Connect Faulty DeviceNode B (hangs RPC -> must time out & isolate) and Legacy DeviceNode C (no usage plugin)
-    const pairFaulty = hub.issuePairCode({ origin: hubUrl });
+    const pairFaulty = await hub.issuePairCode({ origin: hubUrl });
     const faultyNode = await connectSimulatedPeerNode(t, {
       hubOriginUrl: hubUrl,
       pairCode: pairFaulty.code,
@@ -2052,7 +2052,7 @@ test(
     });
     await waitForCondition(() => hub.hub.online(faultyNode.deviceId), 'Faulty node online');
 
-    const pairLegacy = hub.issuePairCode({ origin: hubUrl });
+    const pairLegacy = await hub.issuePairCode({ origin: hubUrl });
     const legacyNode = await connectSimulatedPeerNode(t, {
       hubOriginUrl: hubUrl,
       pairCode: pairLegacy.code,

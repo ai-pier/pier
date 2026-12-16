@@ -775,7 +775,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       webRoot: resolve('apps/web/dist'),
       policy,
@@ -858,8 +858,8 @@ test(
     // Enroll an offline remote device + session owned by alice
     const aliceDeviceId = randomUUID();
     const aliceLocalSessionId = 'claude.0123456789abcdef01234567.alice-1';
-    hub.hub.store.enroll(aliceDeviceId, 'Alice Offline Laptop', 'tok-alice-dev', 'alice');
-    hub.hub.store.snapshot(
+    await hub.hub.store.enroll(aliceDeviceId, 'Alice Offline Laptop', 'tok-alice-dev', 'alice');
+    await hub.hub.store.snapshot(
       aliceDeviceId,
       [
         {
@@ -909,7 +909,7 @@ test(
     assert.equal(mock.created[0]!.permissionMode, 'acceptEdits');
 
     // 5. Multi-tenant & Share Guest ACL isolation
-    const shareGrant = hub.issueSessionGrant(idleSessionId);
+    const shareGrant = await hub.issueSessionGrant(idleSessionId);
     const guestApi = new PierClient({ baseUrl, token: shareGrant.token });
     await assert.rejects(() => guestApi.requestJson('/api/plugins/cron/jobs'), { status: 403 });
 

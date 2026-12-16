@@ -433,7 +433,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'Test Hub',
       plugins: [hubRelayPlugin, observerPlugin],
@@ -464,7 +464,7 @@ test(
       port: nodePort,
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pairAlice = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    const pairAlice = await hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pairAlice.code,
@@ -474,7 +474,7 @@ test(
     await waitFor(() => hub.hub.online(remoteDeviceId), 'remote child DeviceNode online');
 
     // 2. Connect a simulated legacy DeviceNode (no `plugins`, no `capabilities`).
-    const legacyPair = hub.issuePairCode({ ownerId: 'bob', origin: hubUrl });
+    const legacyPair = await hub.issuePairCode({ ownerId: 'bob', origin: hubUrl });
     const legacyNode = await connectLegacySimulatedNode(t, hubUrl, legacyPair.code);
     await waitFor(() => hub.hub.online(legacyNode.deviceId), 'legacy node online');
 
@@ -620,7 +620,7 @@ test(
     assert.equal(aliceCallBob.status, 403);
 
     // External Share Token MUST be rejected with 403 on plugin routes & plugin WS.
-    const shareGrant = hub.issueSessionGrant('codex.000000000000000000000001.demo', {
+    const shareGrant = await hub.issueSessionGrant('codex.000000000000000000000001.demo', {
       mode: 'reply',
     });
     const shareHttpRes = await fetch(hubUrl + '/api/relay/echo', {

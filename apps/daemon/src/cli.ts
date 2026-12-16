@@ -56,7 +56,7 @@ import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { buildServer } from './server.ts';
 import { configuration, projectPolicy } from './config.ts';
-import { SendJournal } from './journal.ts';
+import { createHubStorage } from './storage/factory.ts';
 import { ProviderStore } from './provider-store.ts';
 import {
   addProviderExtensionEntries,
@@ -70,7 +70,6 @@ import {
   readCliExtensionEntries,
   removeCliExtensionEntry,
 } from './cli-extensions.ts';
-import { DevicesStore } from './devices-store.ts';
 import { DeviceHub } from './device-hub.ts';
 import { DeviceNode } from './device-node.ts';
 import { FederatedService } from './federated-service.ts';
@@ -130,109 +129,120 @@ program
   .command('serve')
   .description('启动本地 HTTP 与 Web 服务')
   .action(async () => {
-    const journal = new SendJournal(config.state);
-    const providers = new ProviderStore(config.state, process.env);
-    await loadProviderExtensions(config.state, process.env, providers);
-    const devices = new DevicesStore(config.state);
-    const hub = new DeviceHub(
-      devices,
-      config.publicCert ? certificatePin(readFileSync(config.publicCert)) : undefined,
-    );
-    const servers = (access: PierMcpAccess) =>
-      pierMcpServers({
-        access,
-        command: process.execPath,
-        args: [process.argv[1]],
-        env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
+    const storage = createHubStorage({ stateDir: config.state, env: process.env });
+    await storage.init();
+    try {
+      const journal = storage.journal;
+      const devices = storage.devices;
+      const providers = new ProviderStore(config.state, process.env);
+      await loadProviderExtensions(config.state, process.env, providers);
+      const hub = new DeviceHub(
+        devices,
+        config.publicCert ? certificatePin(readFileSync(config.publicCert)) : undefined,
+      );
+      const servers = (access: PierMcpAccess) =>
+        pierMcpServers({
+          access,
+          command: process.execPath,
+          args: [process.argv[1]],
+          env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
+        });
+      const runtimeBindings = await loadRuntimes(
+        config.state,
+        process.env,
+        (identity) => journal.sessionMcp(identity, servers),
+        (identity) => providers.forSource(journal.sessionProviders(identity)),
+      );
+      const service = new FederatedService(
+        runtimeBindings,
+        projectPolicy(config.roots),
+        hub,
+        journal,
+      );
+      const node = new DeviceNode(devices, service, journal, providers);
+      const hasPolicyConfig = Boolean(
+        config.allowedOrigins.length ||
+        config.serviceTokens.length ||
+        config.webhooks.authResolveUrl ||
+        config.webhooks.enrollAuthUrl ||
+        config.webhooks.sessionAclUrl ||
+        config.webhooks.resourceAclUrl,
+      );
+      const policy = hasPolicyConfig
+        ? createWebhookHubPolicy({
+            allowedOrigins: config.allowedOrigins,
+            serviceTokens: config.serviceTokens,
+            authResolveUrl: config.webhooks.authResolveUrl,
+            enrollAuthUrl: config.webhooks.enrollAuthUrl,
+            sessionAclUrl: config.webhooks.sessionAclUrl,
+            resourceAclUrl: config.webhooks.resourceAclUrl,
+            webhookSecret: config.webhooks.webhookSecret,
+            webhookForwardHeaders: config.webhooks.webhookForwardHeaders,
+          })
+        : undefined;
+      const onEvent = createWebhookEventListener({
+        eventWebhookUrl: config.webhooks.eventWebhookUrl,
+        webhookSecret: config.webhooks.webhookSecret,
       });
-    const runtimeBindings = await loadRuntimes(
-      config.state,
-      process.env,
-      (identity) => journal.sessionMcp(identity, servers),
-      (identity) => providers.forSource(journal.sessionProviders(identity)),
-    );
-    const service = new FederatedService(
-      runtimeBindings,
-      projectPolicy(config.roots),
-      hub,
-      journal,
-    );
-    const node = new DeviceNode(devices, service, journal, providers);
-    const hasPolicyConfig = Boolean(
-      config.allowedOrigins.length ||
-      config.serviceTokens.length ||
-      config.webhooks.authResolveUrl ||
-      config.webhooks.enrollAuthUrl ||
-      config.webhooks.sessionAclUrl ||
-      config.webhooks.resourceAclUrl,
-    );
-    const policy = hasPolicyConfig
-      ? createWebhookHubPolicy({
-          allowedOrigins: config.allowedOrigins,
-          serviceTokens: config.serviceTokens,
-          authResolveUrl: config.webhooks.authResolveUrl,
-          enrollAuthUrl: config.webhooks.enrollAuthUrl,
-          sessionAclUrl: config.webhooks.sessionAclUrl,
-          resourceAclUrl: config.webhooks.resourceAclUrl,
-          webhookSecret: config.webhooks.webhookSecret,
-          webhookForwardHeaders: config.webhooks.webhookForwardHeaders,
-        })
-      : undefined;
-    const onEvent = createWebhookEventListener({
-      eventWebhookUrl: config.webhooks.eventWebhookUrl,
-      webhookSecret: config.webhooks.webhookSecret,
-    });
-    let shuttingDown = false;
-    const app = buildServer({
-      plugins,
-      pluginFailures: pluginLoadFailures,
-      pluginManagement,
-      service,
-      journal,
-      providers,
-      logLevel: config.logLevel,
-      hub,
-      node,
-      version: cliVersion,
-      isShuttingDown: () => shuttingDown,
-      publicBasePath: config.publicBasePath,
-      trustForwardedPrefix: config.trustForwardedPrefix,
-      localBrowserApproval: platformBrowserApproval(),
-      suggestOrigin: createTailscaleOriginSuggester(config.port),
-      ...(policy && { policy }),
-      ...(onEvent && { onEvent }),
-      webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
-    });
-    const gracefulShutdown = (signal: NodeJS.Signals) => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      app.log.info({ signal }, 'pier.shutdown.start');
-      void app.close().then(
-        () => {
-          app.log.info({ signal }, 'pier.shutdown.complete');
-        },
-        (error) => {
-          app.log.error(
-            { signal, error: error instanceof Error ? error.message : String(error) },
-            'pier.shutdown.failed',
-          );
-          process.exitCode = 1;
-        },
-      );
-    };
-    for (const signal of ['SIGINT', 'SIGTERM'] as const)
-      process.once(signal, () => gracefulShutdown(signal));
-    await app.listen({ host: config.host, port: config.port });
-    await node.start();
-    process.send?.({
-      type: 'pier.ready',
-      canJoin: !devices.joined() && devices.list().length === 0,
-    });
-    app.log.info('用 open 命令打开会话列表，用 doctor 命令查看来源状态');
-    if (runtimeBindings.length === 0) {
+      let shuttingDown = false;
+      const app = buildServer({
+        plugins,
+        pluginFailures: pluginLoadFailures,
+        pluginManagement,
+        service,
+        journal,
+        storage,
+        providers,
+        logLevel: config.logLevel,
+        hub,
+        node,
+        version: cliVersion,
+        isShuttingDown: () => shuttingDown,
+        publicBasePath: config.publicBasePath,
+        trustForwardedPrefix: config.trustForwardedPrefix,
+        localBrowserApproval: platformBrowserApproval(),
+        suggestOrigin: createTailscaleOriginSuggester(config.port),
+        ...(policy && { policy }),
+        ...(onEvent && { onEvent }),
+        webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
+      });
+      const gracefulShutdown = (signal: NodeJS.Signals) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        app.log.info({ signal }, 'pier.shutdown.start');
+        void app.close().then(
+          () => {
+            app.log.info({ signal }, 'pier.shutdown.complete');
+          },
+          (error) => {
+            app.log.error(
+              { signal, error: error instanceof Error ? error.message : String(error) },
+              'pier.shutdown.failed',
+            );
+            process.exitCode = 1;
+          },
+        );
+      };
+      for (const signal of ['SIGINT', 'SIGTERM'] as const)
+        process.once(signal, () => gracefulShutdown(signal));
+      await app.listen({ host: config.host, port: config.port });
+      await node.start();
+      process.send?.({
+        type: 'pier.ready',
+        canJoin: !(await devices.joined()) && (await devices.list()).length === 0,
+      });
       app.log.info(
-        '尚未启用本机运行时扩展；如需接管本机会话，可执行: pier runtime add codex claude agy-app',
+        { storage: storage.driver },
+        '用 open 命令打开会话列表，用 doctor 命令查看来源状态',
       );
+      if (runtimeBindings.length === 0) {
+        app.log.info(
+          '尚未启用本机运行时扩展；如需接管本机会话，可执行: pier runtime add codex claude agy-app',
+        );
+      }
+    } catch (error) {
+      await storage.close().catch(() => {});
+      throw error;
     }
   });
 program
@@ -558,14 +568,15 @@ program
 program
   .command('password')
   .description('显示本机自动生成的工作区密码')
-  .action(() => {
-    const journal = new SendJournal(config.state);
+  .action(async () => {
+    const storage = createHubStorage({ stateDir: config.state, env: process.env });
+    await storage.init();
     try {
-      const password = journal.generatedPassword();
+      const password = await storage.journal.generatedPassword();
       if (!password) throw new Error('此工作区使用已有自定义密码。也可用 pier open 获取授权链接。');
       console.log(password);
     } finally {
-      journal.close();
+      await storage.close();
     }
   });
 program
@@ -589,13 +600,14 @@ async function openWorkspace(opts: { origin?: string; tailscale?: boolean; print
   if (url.href !== url.origin + '/' || (url.protocol !== 'https:' && url.origin !== base)) {
     throw new InvalidArgumentError('请使用工作区的 HTTPS 地址，或默认的本机环回地址。');
   }
-  const journal = new SendJournal(config.state);
+  const storage = createHubStorage({ stateDir: config.state, env: process.env });
+  await storage.init();
   try {
     // Force a page navigation even if the browser is showing the pre-authorization screen.
     url.searchParams.set('open', '1');
-    url.hash = new URLSearchParams({ invite: journal.issueAccessLink() }).toString();
+    url.hash = new URLSearchParams({ invite: await storage.journal.issueAccessLink() }).toString();
   } finally {
-    journal.close();
+    await storage.close();
   }
   if (opts.print) {
     console.log(url.href);

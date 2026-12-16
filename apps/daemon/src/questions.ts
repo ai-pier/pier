@@ -1,7 +1,7 @@
 import { PierError, type QuestionResponse } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
-import type { SendJournal } from './journal.ts';
+import type { JournalStoreInput } from './storage/types.ts';
 
 const id = z.string().min(1).max(4096);
 const fields = { key: id, requestId: z.uuid() };
@@ -22,7 +22,7 @@ export function parseQuestionSubmission(body: unknown) {
 
 export async function answerNativeQuestion(
   service: PierService,
-  journal: SendJournal,
+  journal: JournalStoreInput,
   session: string,
   requestId: string,
   response: QuestionResponse,

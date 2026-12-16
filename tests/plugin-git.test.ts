@@ -399,7 +399,7 @@ test(
       },
     ];
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'Git Test Hub',
       bindings: [{ source: localRepoRoot, adapter: createLocalFixtureAdapter(localSessions) }],
@@ -433,7 +433,7 @@ test(
       env: { PIER_RUNTIME_CONFIG: remoteRuntimeConfig },
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pair = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    const pair = await hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pair.code,
@@ -616,7 +616,7 @@ test(
     assert.match(commitDiff.diff, /notes\.md/);
 
     // 8. Verify External Share Token is ALWAYS rejected with 403 on ALL Git endpoints
-    const shareGrant = hub.issueSessionGrant(remoteSessionId, { mode: 'reply' });
+    const shareGrant = await hub.issueSessionGrant(remoteSessionId, { mode: 'reply' });
     for (const [method, url, body] of [
       ['GET', `/api/plugins/git/status?sessionId=${encodeURIComponent(remoteSessionId)}`],
       ['GET', `/api/plugins/git/diff?sessionId=${encodeURIComponent(remoteSessionId)}`],
@@ -702,7 +702,7 @@ test(
       activity: { state: 'idle' },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       bindings: [{ source: repoRoot, adapter: createLocalFixtureAdapter([session]) }],
       plugins: [createGitPlugin()],

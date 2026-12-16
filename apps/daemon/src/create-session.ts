@@ -2,7 +2,7 @@ import { agentIdPattern, pierMcpAccessModes, PierError } from '@ai-pier/core';
 import type { PierMcpAccess, ReplyImage, ReplySettings } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
-import type { SendJournal } from './journal.ts';
+import type { JournalStoreInput } from './storage/types.ts';
 import type { EventStore } from './event-store.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
@@ -29,7 +29,7 @@ type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
 
 export async function createNativeSession(
   service: PierService,
-  journal: SendJournal,
+  journal: JournalStoreInput,
   events: EventStore,
   request: CreateSession,
   expectedSession?: string,

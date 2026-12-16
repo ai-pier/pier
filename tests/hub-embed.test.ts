@@ -145,7 +145,7 @@ test(
     const sharedReads = new Set<string>();
     const observedEvents: Array<{ event: PierEvent; meta: HubEventMetadata }> = [];
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubDir,
       name: 'platform-hub',
       policy: {
@@ -390,7 +390,7 @@ test(
     );
 
     // Reply grant minted in-process via hub.issueSessionGrant can send to its single session only
-    const replyGrant = hub.issueSessionGrant(aliceSessionId, {
+    const replyGrant = await hub.issueSessionGrant(aliceSessionId, {
       mode: 'reply',
       ttlSeconds: 300,
       subject: 'orchestrator',
@@ -517,7 +517,7 @@ test(
 test('allowedOrigins rejects wildcard * at startup', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-hub-wildcard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  assert.throws(
+  await assert.rejects(
     () =>
       createPierHub({
         stateDir: dir,
@@ -538,7 +538,7 @@ test(
     const nodeDir = join(root, 'carol');
     await Promise.all([mkdir(hubDir, { mode: 0o700 }), mkdir(nodeDir, { mode: 0o700 })]);
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubDir,
       policy: {
         authenticateEnroll({ bearerToken }) {

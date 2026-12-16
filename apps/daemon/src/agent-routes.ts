@@ -21,6 +21,7 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type { EventStore } from './event-store.ts';
 import type { SessionDirectory } from './session-directory.ts';
+import type { MaybePromise } from './storage/types.ts';
 
 // Query strings stay strings because the API disables implicit coercion.
 function count(input: string | undefined, defaultValue: number, maximum: number) {
@@ -76,8 +77,8 @@ function stableDiscoveryRow(session: Session) {
 export interface AgentReadScope {
   key: string;
   includeCenter: boolean;
-  devices: () => Device[];
-  filterCatalog: (list: SessionList) => SessionList;
+  devices: () => MaybePromise<Device[]>;
+  filterCatalog: (list: SessionList) => MaybePromise<SessionList>;
 }
 
 export function agentReadRoutes(
@@ -86,13 +87,13 @@ export function agentReadRoutes(
   events: EventStore,
   directory: SessionDirectory,
   center: Device,
-  devices: () => Device[],
-  isPairedNode: () => boolean,
-  sanitizeDetail?: (req: FastifyRequest, detail: Detail) => Detail,
+  devices: () => MaybePromise<Device[]>,
+  isPairedNode: () => MaybePromise<boolean>,
+  sanitizeDetail?: (req: FastifyRequest, detail: Detail) => MaybePromise<Detail>,
   scopeForRequest?: (req: FastifyRequest) => AgentReadScope | undefined,
 ) {
   api.get('/workspace/devices', async (req, reply) => {
-    if (isPairedNode())
+    if (await isPairedNode())
       throw new PierError(
         'workspace_requires_center',
         '设备目录由汇总中心提供。请通过工作区工具读取。',
@@ -100,15 +101,15 @@ export function agentReadRoutes(
       );
     const reqScope = scopeForRequest?.(req);
     const rawList = await directory.read();
-    const list = reqScope ? reqScope.filterCatalog(rawList) : rawList;
+    const list = reqScope ? await reqScope.filterCatalog(rawList) : rawList;
     const counts = new Map<string, number>();
     for (const session of list.sessions) {
       const id = session.device?.id ?? center.id;
       counts.set(id, (counts.get(id) ?? 0) + 1);
     }
     const visibleDevices = reqScope
-      ? [...(reqScope.includeCenter ? [center] : []), ...reqScope.devices()]
-      : [center, ...devices()];
+      ? [...(reqScope.includeCenter ? [center] : []), ...(await reqScope.devices())]
+      : [center, ...(await devices())];
     return writeDiscovery(
       req,
       reply,
@@ -170,7 +171,7 @@ export function agentReadRoutes(
       );
       const after = cursor && decodeCursor(cursor, scope);
       const rawList = await directory.read();
-      const list = reqScope ? reqScope.filterCatalog(rawList) : rawList;
+      const list = reqScope ? await reqScope.filterCatalog(rawList) : rawList;
       const { matches, next } = selectSessionPage({ ...list, machineId: hostname() }, query, {
         agent,
         deviceId,
@@ -226,7 +227,7 @@ export function agentReadRoutes(
         service.read(req.params.id, { recentTurns: turns, toolBodies: 'on-demand' }),
       );
       const view = selectConversation(
-        sanitizeDetail ? sanitizeDetail(req, rawDetail) : rawDetail,
+        sanitizeDetail ? await sanitizeDetail(req, rawDetail) : rawDetail,
         turns,
       );
       const serialized = JSON.stringify(view);

@@ -158,7 +158,7 @@ test('webhook header forwarding is off by default and strictly filters allowlist
   // Case 1: Default (no webhookForwardHeaders) forwards NO custom headers.
   const stateDefault = await mkdtemp(join(tmpdir(), 'pier-wh-default-'));
   t.after(() => rm(stateDefault, { recursive: true, force: true }));
-  const hubDefault = createPierHub({
+  const hubDefault = await createPierHub({
     stateDir: stateDefault,
     policy: createWebhookHubPolicy({
       authResolveUrl: `${webhookBase}/auth`,
@@ -187,7 +187,7 @@ test('webhook header forwarding is off by default and strictly filters allowlist
   calls.length = 0;
   const stateAllow = await mkdtemp(join(tmpdir(), 'pier-wh-allow-'));
   t.after(() => rm(stateAllow, { recursive: true, force: true }));
-  const hubAllow = createPierHub({
+  const hubAllow = await createPierHub({
     stateDir: stateAllow,
     policy: createWebhookHubPolicy({
       authResolveUrl: `${webhookBase}/auth`,

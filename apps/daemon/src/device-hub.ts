@@ -19,7 +19,8 @@ import {
   type PierDeviceStream,
 } from '@ai-pier/core/plugin';
 import { z } from 'zod';
-import { DevicesStore } from './devices-store.ts';
+import { asDevicesStorage } from './storage/sqlite.ts';
+import type { DevicesStorage, DevicesStoreInput } from './storage/types.ts';
 import {
   catalogUpdateSchema,
   connection,
@@ -94,16 +95,16 @@ export class DeviceHub {
   private readonly disconnectListeners = new Set<(deviceId: string) => void>();
   private readonly pendingStreams = new Map<string, PendingDeviceStream>();
   private readonly activeStreams = new Map<string, Set<WebSocketDeviceStream>>();
-  readonly store: DevicesStore;
+  readonly store: DevicesStorage;
   readonly publicPin?: string;
   readonly maxStreamsPerDevice: number;
   private events?: EventStore;
   constructor(
-    store: DevicesStore,
+    store: DevicesStoreInput,
     publicPin?: string,
     maxStreamsPerDevice = DEFAULT_MAX_STREAMS_PER_DEVICE,
   ) {
-    this.store = store;
+    this.store = asDevicesStorage(store);
     this.publicPin = publicPin;
     this.maxStreamsPerDevice = maxStreamsPerDevice;
   }
@@ -254,8 +255,15 @@ export class DeviceHub {
       if (this.links.get(id) === link) {
         this.links.delete(id);
         this.notifyDeviceDisconnect(id);
-        const sessions = this.store.get(id)?.sessions ?? [];
-        this.events?.deviceCatalog(id, sessions, sessions, { force: true });
+        void this.store
+          .get(id)
+          .then((device) => {
+            const sessions = device?.sessions ?? [];
+            this.events?.deviceCatalog(id, sessions, sessions, { force: true });
+          })
+          .catch(() => {
+            /* Ignore storage errors while shutting down or closing links. */
+          });
       }
     });
     rpc.onRequest('catalog', async (params: unknown) => {
@@ -265,11 +273,11 @@ export class DeviceHub {
         !link.ready ||
         this.links.get(id) !== link ||
         !this.events ||
-        !this.store.get(id)
+        !(await this.store.get(id))
       ) {
         throw rpcError(new PierError('invalid_catalog', '设备目录无效。', 400));
       }
-      this.saveCatalog(id, p.data.sessions as Session[], p.data.issues, {
+      await this.saveCatalog(id, p.data.sessions as Session[], p.data.issues, {
         baseline: p.data.eventBaseline,
       });
       return { ok: true };
@@ -281,14 +289,14 @@ export class DeviceHub {
       const rows = parsed.data.rows;
       if (rows.some((row, i) => i > 0 && row.event.cursor <= rows[i - 1].event.cursor))
         throw rpcError(new PierError('invalid_event', '设备事件顺序无效。', 400));
-      const known = new Set((this.store.get(id)?.sessions ?? []).map((s) => s.id));
+      const known = new Set(((await this.store.get(id))?.sessions ?? []).map((s) => s.id));
       if (
         rows.some((row) => !known.has(row.event.sessionId) && row.event.type !== 'session.removed')
       ) {
         const latest = listSchema.parse(await rpc.sendRequest('list', {}));
-        if (this.links.get(id) !== link || !this.store.get(id))
+        if (this.links.get(id) !== link || !(await this.store.get(id)))
           throw rpcError(new PierError('device_offline', '设备已断开。', 503));
-        this.saveCatalog(id, latest.sessions as Session[], latest.issues);
+        await this.saveCatalog(id, latest.sessions as Session[], latest.issues);
       }
       const cursor = this.events.appendDeviceEvents(id, parsed.data.epoch, rows);
       return { cursor };
@@ -296,7 +304,7 @@ export class DeviceHub {
     if (executeAgentTool) {
       rpc.onRequest('agent.call', async (input: unknown) => {
         try {
-          const device = this.store.get(id);
+          const device = await this.store.get(id);
           if (!link.ready || this.links.get(id) !== link || !device)
             throw new PierError('device_offline', '设备未连接。', 503);
           return await executeAgentTool(
@@ -336,7 +344,7 @@ export class DeviceHub {
       if (hello.deviceId !== id || hello.hubId !== this.store.id)
         throw new Error('identity mismatch');
       if (hello.platform || hello.nodeVersion) {
-        this.store.updateMetadata(id, {
+        await this.store.updateMetadata(id, {
           platform: hello.platform,
           nodeVersion: hello.nodeVersion,
         });
@@ -373,7 +381,7 @@ export class DeviceHub {
         return { ...source, ...(label && { label }) };
       });
       link.ready = true;
-      this.saveCatalog(id, initial.sessions as Session[], initial.issues, { force: true });
+      await this.saveCatalog(id, initial.sessions as Session[], initial.issues, { force: true });
       stage = 'ready';
       await rpc.sendNotification('ready', {
         hubId: this.store.id,
@@ -394,28 +402,31 @@ export class DeviceHub {
       socket.close(1008, 'device handshake failed');
     }
   }
-  private saveCatalog(
+  private async saveCatalog(
     id: string,
     sessions: Session[],
     issues: SessionList['issues'],
     sync: DeviceCatalogSync = {},
   ) {
-    const before = this.store.get(id);
+    const before = await this.store.get(id);
     const old = before?.sessions ?? [];
-    this.store.snapshot(id, sessions, issues);
+    await this.store.snapshot(id, sessions, issues);
     const force = sync.force || JSON.stringify(before?.issues ?? []) !== JSON.stringify(issues);
-    this.events?.deviceCatalog(id, old, this.store.get(id)?.sessions ?? [], { ...sync, force });
+    this.events?.deviceCatalog(id, old, (await this.store.get(id))?.sessions ?? [], {
+      ...sync,
+      force,
+    });
   }
   async call<T>(
     id: string,
     method: string,
     params: object,
-    registerOperation?: () => void,
+    registerOperation?: () => void | Promise<void>,
   ): Promise<T> {
     const link = this.links.get(id);
     if (!link?.ready || link.socket.readyState !== link.socket.OPEN)
       throw new PierError('device_offline', '设备未连接，无法读取或操作原会话。', 503);
-    registerOperation?.();
+    await registerOperation?.();
     try {
       return await link.rpc.sendRequest<T>(method, params);
     } catch (error) {
@@ -440,7 +451,7 @@ export class DeviceHub {
     ) {
       throw new PierError('invalid_request', '插件调用参数格式无效。', 400);
     }
-    if (!this.store.get(deviceId)) {
+    if (!(await this.store.get(deviceId))) {
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     }
     const link = this.links.get(deviceId);
@@ -538,7 +549,7 @@ export class DeviceHub {
     ) {
       throw new PierError('invalid_request', '设备数据流参数格式无效。', 400);
     }
-    if (!this.store.get(deviceId)) {
+    if (!(await this.store.get(deviceId))) {
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     }
     const link = this.links.get(deviceId);
@@ -733,8 +744,8 @@ export class DeviceHub {
     set.add(stream);
     pending.resolve(stream);
   }
-  revoke(id: string) {
-    const removed = this.store.revoke(id);
+  async revoke(id: string): Promise<boolean> {
+    const removed = await this.store.revoke(id);
     this.links.get(id)?.socket.close(4003, 'device revoked');
     this.notifyDeviceDisconnect(id);
     return removed;

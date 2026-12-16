@@ -6,7 +6,8 @@ import {
   type DeviceEnrollResult,
   type DevicePairRedeemInput,
 } from '@ai-pier/core';
-import { DevicesStore } from './devices-store.ts';
+import { asDevicesStorage } from './storage/sqlite.ts';
+import type { DevicesStoreInput } from './storage/types.ts';
 import { hubOrigin } from './device-wire.ts';
 import { hubPost, pairRequest } from './device-tls.ts';
 
@@ -18,10 +19,11 @@ export function invitationLink(origin: string, hubId: string, code: string, pin?
   link.hash = new URLSearchParams({ code }).toString();
   return link.href;
 }
-export async function joinHub(store: DevicesStore, invitation: string) {
-  if (store.joined())
+export async function joinHub(storeInput: DevicesStoreInput, invitation: string) {
+  const store = asDevicesStorage(storeInput);
+  if (await store.joined())
     throw new PierError('already_joined', '此设备已加入工作区，请先解除连接。', 409);
-  if (store.list().length)
+  if ((await store.list()).length)
     throw new PierError(
       'hub_has_devices',
       '此设备已是其他设备的中心，不能直接加入另一个中心。',
@@ -46,7 +48,7 @@ export async function joinHub(store: DevicesStore, invitation: string) {
   const pin = link.searchParams.get('pin') ?? undefined;
   if (pin && (!/^[A-Za-z0-9_-]{43}$/.test(pin) || !origin.startsWith('https:')))
     throw new PierError('invalid_pin', '配对链接的证书指纹无效。', 400);
-  const pending = store.beginPair(origin, id.data, code.data, pin);
+  const pending = await store.beginPair(origin, id.data, code.data, pin);
   let res: Response;
   try {
     res = await pairRequest(
@@ -60,7 +62,7 @@ export async function joinHub(store: DevicesStore, invitation: string) {
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     if (['pair_expired', 'device_exists'].includes(data.error?.code))
-      store.clearRejectedPair(pending);
+      await store.clearRejectedPair(pending);
     throw new PierError(
       data.error?.code ?? 'pair_failed',
       data.error?.message ?? '工作区拒绝配对。',
@@ -70,7 +72,7 @@ export async function joinHub(store: DevicesStore, invitation: string) {
   const value = z.object({ hubId: z.string().uuid() }).safeParse(await res.json());
   if (!value.success || value.data.hubId !== id.data)
     throw new PierError('hub_identity', '工作区身份不匹配。', 502);
-  store.join({
+  await store.join({
     id: id.data,
     origin,
     token: pending.token,
@@ -81,10 +83,11 @@ export async function joinHub(store: DevicesStore, invitation: string) {
 
 /** Enroll this device directly into a managed/multi-user Hub using a host auth token (e.g. SSO/service token). */
 export async function enrollWithHub(
-  store: DevicesStore,
+  storeInput: DevicesStoreInput,
   input: DeviceEnrollInput,
 ): Promise<DeviceEnrollResult> {
-  if (store.list().length)
+  const store = asDevicesStorage(storeInput);
+  if ((await store.list()).length)
     throw new PierError(
       'hub_has_devices',
       '此设备已是其他设备的中心，不能直接加入另一个中心。',
@@ -96,7 +99,7 @@ export async function enrollWithHub(
   const pin = input.pin?.trim() || undefined;
   if (pin && (!/^[A-Za-z0-9_-]{43}$/.test(pin) || !origin.startsWith('https:')))
     throw new PierError('invalid_pin', '证书指纹无效。', 400);
-  const existing = store.joined();
+  const existing = await store.joined();
   if (existing && existing.origin !== origin)
     throw new PierError('already_joined', '此设备已加入其他工作区，请先解除连接。', 409);
   const deviceToken = randomBytes(32).toString('base64url');
@@ -128,7 +131,7 @@ export async function enrollWithHub(
     .safeParse(await res.json());
   if (!value.success || value.data.hubId === store.id)
     throw new PierError('hub_identity', '中心服务身份响应无效。', 502);
-  store.join({
+  await store.join({
     id: value.data.hubId,
     origin,
     token: deviceToken,
@@ -143,10 +146,11 @@ export async function enrollWithHub(
 
 /** Pair this device with a Hub using a short one-time pair code issued from the Hub Web/API (no browser SSO cookie needed). */
 export async function pairWithCode(
-  store: DevicesStore,
+  storeInput: DevicesStoreInput,
   input: DevicePairRedeemInput,
 ): Promise<{ hubId: string; origin: string }> {
-  if (store.list().length)
+  const store = asDevicesStorage(storeInput);
+  if ((await store.list()).length)
     throw new PierError(
       'hub_has_devices',
       '此设备已是其他设备的中心，不能直接加入另一个中心。',
@@ -159,7 +163,7 @@ export async function pairWithCode(
   const pin = input.pin?.trim() || undefined;
   if (pin && (!/^[A-Za-z0-9_-]{43}$/.test(pin) || !origin.startsWith('https:')))
     throw new PierError('invalid_pin', '证书指纹无效。', 400);
-  const existing = store.joined();
+  const existing = await store.joined();
   if (existing && existing.origin !== origin)
     throw new PierError('already_joined', '此设备已加入其他工作区，请先解除连接。', 409);
   const deviceToken = randomBytes(32).toString('base64url');
@@ -185,7 +189,7 @@ export async function pairWithCode(
   const value = z.object({ hubId: z.string().uuid() }).safeParse(await res.json());
   if (!value.success || value.data.hubId === store.id)
     throw new PierError('hub_identity', '中心服务身份响应无效。', 502);
-  store.join({
+  await store.join({
     id: value.data.hubId,
     origin,
     token: deviceToken,

@@ -40,12 +40,16 @@
     "format:check": "prettier --check ."
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@electric-sql/pglite-socket": "0.3.3",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "24.10.1",
+    "@types/pg": "8.23.1",
     "@types/react": "19.2.7",
     "@types/react-dom": "19.2.3",
     "dts-bundle-generator": "9.5.1",
     "esbuild": "0.27.2",
+    "pg": "8.23.1",
     "playwright": "1.58.2",
     "prettier": "3.7.4",
     "typescript": "5.9.3"

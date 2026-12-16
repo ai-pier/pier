@@ -528,7 +528,7 @@ test(
       allowedRoots: [workDir],
       shell: '/bin/sh',
     };
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       policy,
       bindings: [{ source: 'fixture', adapter }],
@@ -670,8 +670,8 @@ test(
     });
     assert.equal(shareLoginRes.status, 200);
     const shareToken = ((await shareLoginRes.json()) as { token: string }).token;
-    const roGrant = hub.issueSessionGrant(sessionId, { mode: 'read-only' });
-    const rwGrant = hub.issueSessionGrant(sessionId, { mode: 'reply' });
+    const roGrant = await hub.issueSessionGrant(sessionId, { mode: 'read-only' });
+    const rwGrant = await hub.issueSessionGrant(sessionId, { mode: 'reply' });
 
     const wsBase = baseUrl.replace(/^http/, 'ws') + '/api/plugins/terminal/ws';
     for (const guestToken of [shareToken, roGrant.token, rwGrant.token]) {
@@ -799,7 +799,7 @@ test(
     // 8. Verify idle timeout reclamation in an isolated Hub
     const idleState = join(root, 'idle-state');
     await mkdir(idleState, { recursive: true, mode: 0o700 });
-    const idleHub = createPierHub({
+    const idleHub = await createPierHub({
       stateDir: idleState,
       plugins: [createTerminalPlugin({ idleTimeoutMs: 300, shell: '/bin/sh' })],
     });
@@ -850,7 +850,7 @@ test(
       ]),
     );
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'Central Hub',
       plugins: [createTerminalPlugin({ shell: '/bin/sh' })],
@@ -876,7 +876,7 @@ test(
       port: nodePort,
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pairAlice = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    const pairAlice = await hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pairAlice.code,
@@ -886,7 +886,7 @@ test(
     await waitFor(() => hub.hub.online(remoteDeviceId), 15_000, 'remote DeviceNode online');
 
     // 2. Connect a simulated legacy DeviceNode without plugins/capabilities.
-    const legacyPair = hub.issuePairCode({ ownerId: 'bob', origin: hubUrl });
+    const legacyPair = await hub.issuePairCode({ ownerId: 'bob', origin: hubUrl });
     const legacyNode = await connectLegacySimulatedNode(t, hubUrl, legacyPair.code);
     await waitFor(() => hub.hub.online(legacyNode.deviceId), 10_000, 'legacy node online');
 
@@ -944,7 +944,7 @@ test(
     assert.ok(created.wsTicket && created.wsTicket.length > 20);
 
     const wsBase = hubUrl.replace(/^http/, 'ws') + '/api/plugins/terminal/ws';
-    const shareGrant = hub.issueSessionGrant('codex.000000000000000000000001.demo', {
+    const shareGrant = await hub.issueSessionGrant('codex.000000000000000000000001.demo', {
       mode: 'reply',
     });
 
@@ -1123,7 +1123,7 @@ test(
     assert.match(await pier(['skill', 'print']), /pier terminal list/);
     assert.match(await pier(['terminal', '--help']), /devices[\s\S]*shells[\s\S]*list[\s\S]*close/);
 
-    const hub = createPierHub({ stateDir, plugins });
+    const hub = await createPierHub({ stateDir, plugins });
     t.after(() => hub.close());
     const baseUrl = await hub.listen();
     const port = new URL(baseUrl).port;
@@ -1183,7 +1183,7 @@ test(
     const realWorkDir = await realpath(workDir);
 
     const fixture = createFixtureAdapter(workDir, workDir, htmlFile);
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       name: 'MacBook Pro Hub',
       bindings: [{ source: 'fixture', adapter: fixture.adapter }],

@@ -318,7 +318,7 @@ export function register(host) {
       web: { entryFile: pluginEntry },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       plugins: [testPlugin],
       bindings: [{ source: 'fixture', adapter }],

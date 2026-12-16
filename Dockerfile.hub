@@ -24,6 +24,9 @@
 #     -e PIER_EVENT_WEBHOOK_URL=https://bff.example.com/internal/pier/events \
 #     -e PIER_WEBHOOK_SECRET=your-hmac-secret \
 #     -e PIER_WEBHOOK_FORWARD_HEADERS=x-lane,x-trace-id \
+#     -e PIER_DATABASE_URL="postgres://pier:secret@pg.example.com:5432/pier" \
+#     -e PIER_DATABASE_SCHEMA=pier_hub \
+#     -e PIER_DATABASE_SSL=require \
 #     ai-pier-hub:0.10.0-matters
 
 FROM node:24-slim

@@ -4,14 +4,16 @@ import type { PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { EventStore } from './event-store.ts';
 
+import type { MaybePromise } from './storage/types.ts';
+
 export function eventRoutes(
   api: FastifyInstance,
   store: EventStore,
   service: PierService,
   shutdown: AbortSignal,
-  isAuthorized?: (req: FastifyRequest) => boolean,
-  canReceiveEvent?: (req: FastifyRequest, sessionId: string, cwd: string) => boolean,
-  canReceivePluginEvent?: (req: FastifyRequest, event: PierEvent) => boolean,
+  isAuthorized?: (req: FastifyRequest) => MaybePromise<boolean>,
+  canReceiveEvent?: (req: FastifyRequest, sessionId: string, cwd: string) => MaybePromise<boolean>,
+  canReceivePluginEvent?: (req: FastifyRequest, event: PierEvent) => MaybePromise<boolean>,
 ) {
   api.get<{ Querystring: { after?: string; session?: string } }>(
     '/events',
@@ -50,7 +52,7 @@ export function eventRoutes(
       });
       try {
         while (!signal.aborted && reply.sse.isConnected) {
-          if (isAuthorized && !isAuthorized(req)) break;
+          if (isAuthorized && !(await isAuthorized(req))) break;
           if (!req.query.session) {
             const revision = store.directoryRevision();
             if (revision !== directoryRevision) {
@@ -61,16 +63,22 @@ export function eventRoutes(
           for (const { cwd, event } of page.rows) {
             cursor = event.cursor;
             if (event.source === 'plugin') {
-              if (canReceivePluginEvent && !canReceivePluginEvent(req, event)) continue;
+              if (canReceivePluginEvent && !(await canReceivePluginEvent(req, event))) continue;
               await reply.sse.send({ id: String(cursor), event: 'plugin', data: event });
               continue;
             }
-            if (canReceiveEvent && !canReceiveEvent(req, event.sessionId, cwd)) continue;
-            if (
+            if (canReceiveEvent && !(await canReceiveEvent(req, event.sessionId, cwd))) continue;
+            const visible =
               (event.type === 'session.removed' && event.sessionId.startsWith('device.')) ||
-              service.visibleRecord(event.sessionId, cwd)
-            )
-              await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
+              ('visibleRecordAsync' in service &&
+              typeof (
+                service as { visibleRecordAsync?: (id: string, cwd: string) => Promise<boolean> }
+              ).visibleRecordAsync === 'function'
+                ? await (
+                    service as { visibleRecordAsync: (id: string, cwd: string) => Promise<boolean> }
+                  ).visibleRecordAsync(event.sessionId, cwd)
+                : service.visibleRecord(event.sessionId, cwd));
+            if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
           }
           // SQLite is shared across daemon processes, so poll the durable cursor;
           // a short interval also lets brief native token bursts reach readers.

@@ -192,11 +192,17 @@ test(
     import { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
     import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/runtime';
     import {
+      createHubStorage,
       createPierHub,
       createPierNode,
+      createPostgresHubStorage,
+      createSqliteHubStorage,
       createWebhookHubPolicy,
       normalizeWebhookForwardHeaders,
       type HubAuthPolicy,
+      type PierHubStorage,
+      type PostgresStorageOptions,
+      type SqlExecutor,
     } from '@ai-pier/hub';
     import type {
       PierAttentionList as ReactAttentionList,
@@ -244,6 +250,19 @@ test(
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
+    const _sqliteStorageFactory: typeof createSqliteHubStorage = createSqliteHubStorage;
+    const _pgStorageFactory: typeof createPostgresHubStorage = createPostgresHubStorage;
+    const _hubStorageFactory: typeof createHubStorage = createHubStorage;
+    const _pgOptsCheck: PostgresStorageOptions = {
+      stateDir: './state',
+      connectionString: 'postgres://user@localhost:5432/pier',
+      password: async () => 'ephemeral-iam-token',
+      schema: 'pier_hub',
+      ssl: 'require',
+    };
+    const _storageTypeCheck: PierHubStorage | undefined = undefined;
+    const _executorTypeCheck: SqlExecutor | undefined = undefined;
+    void [_sqliteStorageFactory, _pgStorageFactory, _hubStorageFactory, _pgOptsCheck, _storageTypeCheck, _executorTypeCheck];
     const _webhookPolicy: typeof createWebhookHubPolicy = createWebhookHubPolicy;
     const _policyCheck: HubAuthPolicy = { allowedOrigins: ['https://app.example.com'] };
     const client: PierClient = openLocalPier();

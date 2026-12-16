@@ -90,11 +90,12 @@ import {
 } from './plugins.ts';
 import {
   accessLinkPattern,
-  type SendJournal,
   type SessionIsolationMetadata,
   type SessionPermissionLock,
   type ShareGrant,
 } from './journal.ts';
+import { asJournalStorage } from './storage/sqlite.ts';
+import type { JournalStoreInput, PierHubStorage } from './storage/types.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
 import websocket from '@fastify/websocket';
@@ -124,7 +125,9 @@ import {
 
 export interface ServerDependencies {
   service: PierService;
-  journal: SendJournal;
+  journal: JournalStoreInput;
+  /** Optional Hub storage container owned by this server (checked by `/readyz` and closed on shutdown). */
+  storage?: PierHubStorage;
   providers?: ProviderStore;
   webRoot?: string;
   logLevel?: string;
@@ -611,7 +614,8 @@ function readDefaultServerVersion(): string {
 
 export function buildServer({
   service,
-  journal,
+  journal: journalInput,
+  storage,
   providers,
   webRoot,
   logLevel,
@@ -630,6 +634,7 @@ export function buildServer({
   publicBasePath,
   trustForwardedPrefix,
 }: ServerDependencies) {
+  const journal = asJournalStorage(journalInput);
   const normalizedPublicBasePath = normalizePublicBasePath(publicBasePath);
   const serverVersion = version?.trim() || readDefaultServerVersion();
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
@@ -971,7 +976,7 @@ export function buildServer({
       }
       return;
     }
-    const target = hub?.store.get(deviceId);
+    const target = await hub?.store.get(deviceId);
     if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
     if (target.ownerId === principal.id) return;
     const ok = await authorizePluginResource(pluginId, request, 'write', {
@@ -1112,18 +1117,18 @@ export function buildServer({
     );
   }
 
-  function applyRememberedPermissionMode(
+  async function applyRememberedPermissionMode(
     sessionId: string,
     replySelection?: ReplySettings,
-  ): ReplySettings | undefined {
-    const lock = journal.sessionPermissionLock(sessionId);
+  ): Promise<ReplySettings | undefined> {
+    const lock = await journal.sessionPermissionLock(sessionId);
     if (lock) {
       if (replySelection?.permissionMode) {
         return isPermissionModeWithinCeiling(replySelection.permissionMode, lock.maxPermissionMode)
           ? replySelection
           : { ...replySelection, permissionMode: lock.maxPermissionMode };
       }
-      const remembered = journal.sessionPermissionMode(sessionId);
+      const remembered = await journal.sessionPermissionMode(sessionId);
       const effective =
         remembered && isPermissionModeWithinCeiling(remembered, lock.maxPermissionMode)
           ? remembered
@@ -1131,17 +1136,17 @@ export function buildServer({
       return { ...replySelection, permissionMode: effective };
     }
     if (replySelection?.permissionMode) return replySelection;
-    const remembered = journal.sessionPermissionMode(sessionId);
+    const remembered = await journal.sessionPermissionMode(sessionId);
     if (!remembered) return replySelection;
     return { ...replySelection, permissionMode: remembered };
   }
 
-  function enforceMessagePermissionCeiling(
+  async function enforceMessagePermissionCeiling(
     sessionId: string,
     settings: ReplySettings | undefined,
     delivery?: TurnDelivery,
-  ): ReplySettings | undefined {
-    const lock = journal.sessionPermissionLock(sessionId);
+  ): Promise<ReplySettings | undefined> {
+    const lock = await journal.sessionPermissionLock(sessionId);
     if (!lock) {
       return delivery ? settings : applyRememberedPermissionMode(sessionId, settings);
     }
@@ -1156,7 +1161,7 @@ export function buildServer({
       return settings;
     }
     if (delivery) return settings;
-    const remembered = journal.sessionPermissionMode(sessionId);
+    const remembered = await journal.sessionPermissionMode(sessionId);
     const enforcedMode =
       remembered && isPermissionModeWithinCeiling(remembered, lock.maxPermissionMode)
         ? remembered
@@ -1180,9 +1185,11 @@ export function buildServer({
     };
   }
 
-  function annotateCatalog<T extends SessionList>(list: T): T {
-    const isolations = journal.allSessionIsolations();
-    const locks = journal.allSessionPermissionLocks();
+  async function annotateCatalog<T extends SessionList>(list: T): Promise<T> {
+    const [isolations, locks] = await Promise.all([
+      journal.allSessionIsolations(),
+      journal.allSessionPermissionLocks(),
+    ]);
     if (!isolations.size && !locks.size) return list;
     return {
       ...list,
@@ -1190,11 +1197,13 @@ export function buildServer({
     };
   }
 
-  function withRememberedPermission(sessionId: string, detail: Detail): Detail {
-    const replySelection = applyRememberedPermissionMode(sessionId, detail.replySelection);
+  async function withRememberedPermission(sessionId: string, detail: Detail): Promise<Detail> {
+    const replySelection = await applyRememberedPermissionMode(sessionId, detail.replySelection);
     let next = replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
-    const meta = journal.sessionIsolation(sessionId);
-    const lock = journal.sessionPermissionLock(sessionId);
+    const [meta, lock] = await Promise.all([
+      journal.sessionIsolation(sessionId),
+      journal.sessionPermissionLock(sessionId),
+    ]);
     if (meta || lock) {
       next = {
         ...next,
@@ -1214,14 +1223,14 @@ export function buildServer({
     text: string,
     requestId: string,
   ): Promise<Receipt> {
-    const effectiveSettings = applyRememberedPermissionMode(sessionId, undefined);
+    const effectiveSettings = await applyRememberedPermissionMode(sessionId, undefined);
     if (service instanceof FederatedService && parseRemote(sessionId)) {
       return (await service.dispatchRemote(sessionId, 'message', requestId, {
         text,
         ...(effectiveSettings && { settings: effectiveSettings }),
       })) as Receipt;
     }
-    if (hub?.store.operationRoute(requestId)) {
+    if (await hub?.store.operationRoute(requestId)) {
       throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
     }
     const { cwd, agent, deliver } = await service.prepareSend(
@@ -1325,7 +1334,7 @@ export function buildServer({
       }
       const merged: ReplySettings | undefined =
         catalogSelection || replySelection ? { ...catalogSelection, ...replySelection } : undefined;
-      const current = applyRememberedPermissionMode(sessionId, merged);
+      const current = await applyRememberedPermissionMode(sessionId, merged);
       return { session, provider, replySelection: current };
     },
     creationCapabilities(agent, deviceId) {
@@ -1361,7 +1370,7 @@ export function buildServer({
           if (!input.deviceId) {
             throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
           }
-          const target = hub?.store.get(input.deviceId);
+          const target = await hub?.store.get(input.deviceId);
           if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
           if (target.ownerId !== caller.id) {
             throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
@@ -1402,7 +1411,10 @@ export function buildServer({
           );
       if (receipt.sessionId) {
         if (isTargetRemote && input.settings?.permissionMode) {
-          journal.rememberSessionPermissionMode(receipt.sessionId, input.settings.permissionMode);
+          await journal.rememberSessionPermissionMode(
+            receipt.sessionId,
+            input.settings.permissionMode,
+          );
         }
         await notifySessionCreated({
           sessionId: receipt.sessionId,
@@ -1423,16 +1435,18 @@ export function buildServer({
   };
   const unsubscribeOnEvent = onEvent
     ? events.subscribe(({ cwd, event }) => {
-        const sessionOwner = event.sessionId ? resolveSessionOwner(hub, event.sessionId) : {};
-        const ownerId = event.ownerId ?? sessionOwner.ownerId;
-        void Promise.resolve(
-          onEvent(event, {
+        void (async () => {
+          const sessionOwner = event.sessionId
+            ? await resolveSessionOwner(hub, event.sessionId)
+            : {};
+          const ownerId = event.ownerId ?? sessionOwner.ownerId;
+          await onEvent(event, {
             cwd,
             ...(sessionOwner.deviceId && { deviceId: sessionOwner.deviceId }),
             ...(ownerId && { ownerId }),
             ...(event.pluginId && { pluginId: event.pluginId }),
-          }),
-        ).catch((err) => {
+          });
+        })().catch((err) => {
           app.log.warn(
             { error: err instanceof Error ? err.message : String(err) },
             'pier.hub.event_listener_failed',
@@ -1533,7 +1547,10 @@ export function buildServer({
     if (draining) {
       return reply.code(503).send({ ok: false, status: 'shutting_down' });
     }
-    const ready = journal.ping() && events.ping() && (hub ? hub.store.ping() : true);
+    const storageReady = storage
+      ? await storage.ping()
+      : (await journal.ping()) && (hub ? await hub.store.ping() : true);
+    const ready = storageReady && events.ping();
     if (!ready) {
       return reply.code(503).send({ ok: false, status: 'not_ready' });
     }
@@ -1559,7 +1576,7 @@ export function buildServer({
         },
       },
       async (req) => {
-        const result = hub.store.redeem(
+        const result = await hub.store.redeem(
           req.body.code,
           req.body.deviceId,
           req.body.name,
@@ -1600,7 +1617,12 @@ export function buildServer({
         } else {
           throw new PierError('unauthorized', '当前服务未启用直接登录入网或凭证无效。', 401);
         }
-        const result = hub.store.enroll(req.body.deviceId, deviceName, req.body.token, ownerId);
+        const result = await hub.store.enroll(
+          req.body.deviceId,
+          deviceName,
+          req.body.token,
+          ownerId,
+        );
         if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
         return {
           ...result,
@@ -1621,10 +1643,10 @@ export function buildServer({
             if (
               typeof id !== 'string' ||
               !auth?.startsWith('Bearer ') ||
-              !hub.store.authorized(id, auth.slice(7))
+              !(await hub.store.authorized(id, auth.slice(7)))
             )
               throw new PierError('unauthorized', '设备凭证无效。', 401);
-            if (hub.store.joined())
+            if (await hub.store.joined())
               throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
             if (hub.busy(id)) throw new PierError('device_connected', '此设备已有连接。', 409);
           },
@@ -1643,10 +1665,10 @@ export function buildServer({
             if (
               typeof id !== 'string' ||
               !auth?.startsWith('Bearer ') ||
-              !hub.store.authorized(id, auth.slice(7))
+              !(await hub.store.authorized(id, auth.slice(7)))
             )
               throw new PierError('unauthorized', '设备凭证无效。', 401);
-            if (hub.store.joined())
+            if (await hub.store.joined())
               throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
             if (!req.ws)
               throw new PierError('upgrade_required', '此接口仅支持 WebSocket 升级连接。', 426);
@@ -1674,7 +1696,9 @@ export function buildServer({
     });
   }
   if (localBrowserApproval) localBrowserApprovalRoutes(app, journal, localBrowserApproval);
-  app.get('/api/access/password/status', async () => ({ enabled: !!journal.passwordVerifier() }));
+  app.get('/api/access/password/status', async () => ({
+    enabled: !!(await journal.passwordVerifier()),
+  }));
   app.post<{ Body: { password: string } }>(
     '/api/access/password/login',
     {
@@ -1689,15 +1713,15 @@ export function buildServer({
         (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
       )
         throw new PierError('origin_denied', '请在工作区页面登录。', 403);
-      journal.takePasswordAttempt();
-      const verifier = journal.passwordVerifier();
+      await journal.takePasswordAttempt();
+      const verifier = await journal.passwordVerifier();
       if (!verifier) throw new PierError('password_unavailable', '尚未设置访问密码。', 401);
       const [salt, encoded] = verifier.split(':');
       const actual = await passwordHash(req.body.password, salt);
       const expectedHash = Buffer.from(encoded, 'base64url');
       if (actual.length !== expectedHash.length || !timingSafeEqual(actual, expectedHash))
         throw new PierError('invalid_password', '密码不正确，请重新输入。', 401);
-      const token = journal.issuePasswordSession(verifier);
+      const token = await journal.issuePasswordSession(verifier);
       if (!token) throw new PierError('password_changed', '密码已更改，请重新登录。', 401);
       return { token };
     },
@@ -1719,10 +1743,11 @@ export function buildServer({
       if (!req.headers.origin || !checkRequestOrigin(req, allowedOrigins).allowed) {
         throw new PierError('origin_denied', '请在工作区页面打开授权链接。', 403);
       }
-      const token = journal.redeemAccessLink(req.body.invite);
+      const token = await journal.redeemAccessLink(req.body.invite);
       return {
         token,
-        ...(localBrowserApproval && isLocalBrowser(req) && { grant: journal.issueBrowserGrant() }),
+        ...(localBrowserApproval &&
+          isLocalBrowser(req) && { grant: await journal.issueBrowserGrant() }),
       };
     },
   );
@@ -1739,7 +1764,7 @@ export function buildServer({
     '/api/shares/:shareId/status',
     { schema: { params: shareIdParams } },
     async (req) => {
-      const share = journal.getSessionShare(req.params.shareId);
+      const share = await journal.getSessionShare(req.params.shareId);
       if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);
       return { available: true, mode: share.mode, expiresAt: share.expiresAt };
     },
@@ -1757,12 +1782,12 @@ export function buildServer({
         (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
       )
         throw new PierError('origin_denied', '请在分享页面输入访问密码。', 403);
-      journal.takePasswordAttempt();
-      const share = journal.getSessionShare(req.params.shareId);
+      await journal.takePasswordAttempt();
+      const share = await journal.getSessionShare(req.params.shareId);
       if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);
       if (!(await verifyPasswordHash(req.body.password, share.verifier)))
         throw new PierError('invalid_password', '分享密码不正确，请重新输入。', 401);
-      const issued = journal.issueShareSession(share.id, share.verifier);
+      const issued = await journal.issueShareSession(share.id, share.verifier);
       if (!issued) throw new PierError('share_changed', '分享状态已变更，请重新输入密码。', 401);
       return issued;
     },
@@ -1774,25 +1799,37 @@ export function buildServer({
       throw new PierError('forbidden', '此操作仅限工作区管理员执行。', 403);
     }
   }
-  function isDelegatedReadOnlyOwner(
+  function isDelegatedReadOnlyOwnerFromMaps(
     principalId: string,
     sessionId: string,
-    isolations?: ReadonlyMap<string, SessionIsolationMetadata>,
-    locks?: ReadonlyMap<string, SessionPermissionLock>,
+    isolations: ReadonlyMap<string, SessionIsolationMetadata>,
+    locks: ReadonlyMap<string, SessionPermissionLock>,
   ): boolean {
-    const meta = isolations ? isolations.get(sessionId) : journal.sessionIsolation(sessionId);
+    const meta = isolations.get(sessionId);
     if (!meta || meta.delegatedOwnerId !== principalId) return false;
-    const lock = locks ? locks.get(sessionId) : journal.sessionPermissionLock(sessionId);
+    const lock = locks.get(sessionId);
     return Boolean(lock && isReadOnlyPermissionMode(lock.maxPermissionMode));
   }
 
-  function filterCatalogForPrincipal<T extends SessionList>(
+  async function isDelegatedReadOnlyOwner(
+    principalId: string,
+    sessionId: string,
+  ): Promise<boolean> {
+    const meta = await journal.sessionIsolation(sessionId);
+    if (!meta || meta.delegatedOwnerId !== principalId) return false;
+    const lock = await journal.sessionPermissionLock(sessionId);
+    return Boolean(lock && isReadOnlyPermissionMode(lock.maxPermissionMode));
+  }
+
+  async function filterCatalogForPrincipal<T extends SessionList>(
     list: T,
     principal?: HubPrincipal,
     options: { includeHidden?: boolean } = {},
-  ): T {
-    const isolations = journal.allSessionIsolations();
-    const locks = journal.allSessionPermissionLocks();
+  ): Promise<T> {
+    const [isolations, locks] = await Promise.all([
+      journal.allSessionIsolations(),
+      journal.allSessionPermissionLocks(),
+    ]);
     const includeHidden = options.includeHidden === true;
     const annotatedSessions =
       isolations.size || locks.size
@@ -1804,13 +1841,13 @@ export function buildServer({
         : annotatedSessions.filter((s) => s.visibility !== 'hidden');
       return visibleSessions === list.sessions ? list : { ...list, sessions: visibleSessions };
     }
-    const owned = new Set((hub?.store.list(principal.id) ?? []).map((d) => d.id));
+    const owned = new Set(((await hub?.store.list(principal.id)) ?? []).map((d) => d.id));
     return {
       ...list,
       sessions: annotatedSessions.filter((s) => {
         if (!includeHidden && s.visibility === 'hidden') return false;
         if (s.device && owned.has(s.device.id)) return true;
-        return isDelegatedReadOnlyOwner(principal.id, s.id, isolations, locks);
+        return isDelegatedReadOnlyOwnerFromMaps(principal.id, s.id, isolations, locks);
       }),
       issues: list.issues.filter((issue) => !!issue.deviceId && owned.has(issue.deviceId)),
     };
@@ -1824,11 +1861,11 @@ export function buildServer({
     if (principal.role === 'admin') return true;
     if (
       (action === 'read' || action === 'reply' || action === 'fork-readonly') &&
-      isDelegatedReadOnlyOwner(principal.id, sessionId)
+      (await isDelegatedReadOnlyOwner(principal.id, sessionId))
     ) {
       return true;
     }
-    const { deviceId, ownerId } = resolveSessionOwner(hub, sessionId);
+    const { deviceId, ownerId } = await resolveSessionOwner(hub, sessionId);
     if (policy?.authorizeSession) {
       try {
         return (
@@ -1984,7 +2021,7 @@ export function buildServer({
         });
       }
       if (hub) {
-        for (const d of hub.store.list(ownerScope)) {
+        for (const d of await hub.store.list(ownerScope)) {
           result.push({
             id: d.id,
             name: d.name,
@@ -2188,8 +2225,9 @@ export function buildServer({
     const remote = parseRemote(id);
     if (remote && service instanceof FederatedService) {
       const known =
-        service.hub.store.get(remote.device)?.sessions.some((s) => s.id === remote.session) ===
-        true;
+        (await service.hub.store.get(remote.device))?.sessions.some(
+          (s) => s.id === remote.session,
+        ) === true;
       if (known) return;
       const list = await directory.read();
       if (list.sessions.some((s) => s.id === id)) return;
@@ -2222,7 +2260,7 @@ export function buildServer({
         }
         const header = req.headers.authorization ?? '';
         const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
-        if (bearer && journal.resolveShareSession(bearer)) {
+        if (bearer && (await journal.resolveShareSession(bearer))) {
           throw new PierError('share_scope_denied', '外部分享凭证无权访问插件 WebSocket。', 403);
         }
         if (!req.ws) {
@@ -2251,7 +2289,11 @@ export function buildServer({
           const validMaster =
             authorization.length === expected.length && timingSafeEqual(authorization, expected);
           const validService = !validMaster && matchesServiceToken(header, serviceTokens);
-          if (validMaster || validService || (bearer && journal.hasPasswordSession(bearer))) {
+          if (
+            validMaster ||
+            validService ||
+            (bearer && (await journal.hasPasswordSession(bearer)))
+          ) {
             principals.set(req, { id: 'admin', role: 'admin' });
           } else {
             const resolved = policy?.resolvePrincipal
@@ -2346,13 +2388,13 @@ export function buildServer({
         } else if (
           assetScope === 'admin' ||
           validService ||
-          (bearer && journal.hasPasswordSession(bearer))
+          (bearer && (await journal.hasPasswordSession(bearer)))
         ) {
           principals.set(req, { id: 'admin', role: 'admin' });
         } else if (assetScope === 'user') {
           principals.set(req, { id: 'plugin-assets', role: 'user' });
         } else {
-          const grant = bearer ? journal.resolveShareSession(bearer) : undefined;
+          const grant = bearer ? await journal.resolveShareSession(bearer) : undefined;
           if (grant) {
             shareGrants.set(req, { ...grant, token: bearer });
             assertShareScope(
@@ -2421,10 +2463,10 @@ export function buildServer({
       }
       const isRemoteDevice = (deviceId?: string) =>
         !!deviceId && deviceId !== (hub?.store.id ?? hostname());
-      const assertDeviceOwner = (req: object, deviceId: string) => {
+      const assertDeviceOwner = async (req: object, deviceId: string) => {
         const principal = principals.get(req);
         if (principal?.role === 'user') {
-          const target = hub?.store.get(deviceId);
+          const target = await hub?.store.get(deviceId);
           if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
           if (target.ownerId !== principal.id)
             throw new PierError('device_access_denied', '无权访问该设备。', 403);
@@ -2445,7 +2487,7 @@ export function buildServer({
         },
         async (req) => {
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return service.remoteRuntimes(req.query.deviceId!);
@@ -2487,7 +2529,7 @@ export function buildServer({
         async (req): Promise<AttentionSnapshot> => {
           const principal = principals.get(req);
           const scope = principal?.id ?? 'admin';
-          const dismissals = journal.attentionDismissals(scope);
+          const dismissals = await journal.attentionDismissals(scope);
           const requestedIds =
             req.query.sessionIds !== undefined
               ? req.query.sessionIds
@@ -2497,7 +2539,7 @@ export function buildServer({
                   .slice(0, 500)
               : undefined;
           const rawCatalog = await directory.read();
-          let visibleSessions = filterCatalogForPrincipal(rawCatalog, principal).sessions;
+          let visibleSessions = (await filterCatalogForPrincipal(rawCatalog, principal)).sessions;
           if (principal?.role === 'user' && requestedIds?.length && policy?.authorizeSession) {
             const visibleSet = new Set(visibleSessions.map((s) => s.id));
             const byId = new Map(rawCatalog.sessions.map((s) => [s.id, s]));
@@ -2558,7 +2600,7 @@ export function buildServer({
       );
       api.get('/attention/dismissals', async (req) => {
         const scope = principals.get(req)?.id ?? 'admin';
-        return { dismissals: journal.attentionDismissals(scope) };
+        return { dismissals: await journal.attentionDismissals(scope) };
       });
       api.post<{ Body: { items: Array<{ sessionId: string; updatedAt: string }> } }>(
         '/attention/dismiss',
@@ -2590,7 +2632,7 @@ export function buildServer({
         },
         async (req) => {
           const scope = principals.get(req)?.id ?? 'admin';
-          return { dismissals: journal.dismissAttention(req.body.items, scope) };
+          return { dismissals: await journal.dismissAttention(req.body.items, scope) };
         },
       );
       api.post<{ Body: { sessionIds?: string[] } }>(
@@ -2613,7 +2655,7 @@ export function buildServer({
         },
         async (req) => {
           const scope = principals.get(req)?.id ?? 'admin';
-          return { dismissals: journal.restoreAttention(req.body.sessionIds, scope) };
+          return { dismissals: await journal.restoreAttention(req.body.sessionIds, scope) };
         },
       );
       api.get<{ Querystring: { agent?: Agent; wireApi?: ProviderWireApi; deviceId?: string } }>(
@@ -2633,7 +2675,7 @@ export function buildServer({
         },
         async (req) => {
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return service.remoteProviders(req.query.deviceId!, req.query.wireApi);
@@ -2659,7 +2701,7 @@ export function buildServer({
         },
         async (req) => {
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return { defaults: await service.remoteProviderDefaults(req.query.deviceId!) };
@@ -2690,7 +2732,7 @@ export function buildServer({
         async (req) => {
           requireAdmin(req);
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return {
@@ -2738,7 +2780,7 @@ export function buildServer({
         async (req) => {
           const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return service.remoteProviderModels(
@@ -2782,14 +2824,14 @@ export function buildServer({
       api.get('/access/password/generated', async (req, reply) => {
         requireAdmin(req);
         reply.header('Cache-Control', 'no-store');
-        return { password: journal.generatedPassword() ?? null };
+        return { password: (await journal.generatedPassword()) ?? null };
       });
       await api.register(fastifySSE.default);
       if (hub) {
         api.get('/devices', async (req) => {
           const principal = principals.get(req);
           const ownerScope = principal?.role === 'user' ? principal.id : undefined;
-          const joined = hub.store.joined();
+          const joined = await hub.store.joined();
           const suggestedOrigin =
             !joined && suggestOrigin ? await suggestOrigin().catch(() => undefined) : undefined;
           return {
@@ -2804,7 +2846,7 @@ export function buildServer({
                 connection: node?.status() ?? 'disconnected',
               },
             }),
-            devices: hub.store.list(ownerScope).map((d) => {
+            devices: (await hub.store.list(ownerScope)).map((d) => {
               const online = hub.online(d.id);
               const devicePlugins = online ? hub.devicePlugins(d.id) : [];
               return {
@@ -2840,7 +2882,7 @@ export function buildServer({
               link: invitationLink(
                 normalizedOrigin,
                 hub.store.id,
-                hub.store.issueInvitation(ownerId),
+                await hub.store.issueInvitation(ownerId),
                 normalizedOrigin.startsWith('https:') ? hub.publicPin : undefined,
               ),
               expiresIn: 600,
@@ -2861,7 +2903,7 @@ export function buildServer({
           async (req): Promise<DevicePairCodeResult> => {
             const principal = principals.get(req);
             const ownerId = principal?.role === 'user' ? principal.id : undefined;
-            const code = hub.store.issueInvitation(ownerId);
+            const code = await hub.store.issueInvitation(ownerId);
             const normalizedOrigin = req.body?.origin ? hubOrigin(req.body.origin) : undefined;
             const pinFlag =
               normalizedOrigin?.startsWith('https:') && hub.publicPin
@@ -2933,7 +2975,7 @@ export function buildServer({
               typeof req.body === 'object' &&
               req.body !== null &&
               (req.body as { force?: unknown }).force === true;
-            node.leaveRevoked(force);
+            await node.leaveRevoked(force);
             return { ok: true };
           });
         api.delete<{ Querystring: { maxAgeDays?: string } }>(
@@ -2952,7 +2994,7 @@ export function buildServer({
           async (req) => {
             requireAdmin(req);
             const days = req.query.maxAgeDays ? Math.min(365, Number(req.query.maxAgeDays)) : 7;
-            const removed = hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
+            const removed = await hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
             for (const item of removed) events.removeDevice(item.id, item.sessions);
             return { removed: removed.map((item) => item.id) };
           },
@@ -2976,14 +3018,14 @@ export function buildServer({
           },
           async (req) => {
             const { id } = req.params;
-            const previous = hub.store.get(id);
+            const previous = await hub.store.get(id);
             const principal = principals.get(req);
             if (principal?.role === 'user') {
               if (!previous) throw new PierError('device_not_found', '设备不存在。', 404);
               if (previous.ownerId !== principal.id)
                 throw new PierError('device_access_denied', '无权操作该设备。', 403);
             }
-            const name = hub.store.rename(id, req.body.name);
+            const name = await hub.store.rename(id, req.body.name);
             if (previous && previous.name !== name)
               events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
             return { id, name };
@@ -3001,7 +3043,7 @@ export function buildServer({
             },
           },
           async (req) => {
-            const existing = hub.store.get(req.params.id);
+            const existing = await hub.store.get(req.params.id);
             const principal = principals.get(req);
             if (principal?.role === 'user') {
               if (!existing) throw new PierError('device_not_found', '设备不存在。', 404);
@@ -3009,7 +3051,7 @@ export function buildServer({
                 throw new PierError('device_access_denied', '无权操作该设备。', 403);
             }
             const sessions = existing?.sessions ?? [];
-            if (!hub.revoke(req.params.id))
+            if (!(await hub.revoke(req.params.id)))
               throw new PierError('device_not_found', '设备不存在。', 404);
             events.removeDevice(req.params.id, sessions);
             return { ok: true };
@@ -3021,21 +3063,21 @@ export function buildServer({
         events,
         service,
         shutdown.signal,
-        (req) => {
+        async (req) => {
           const grant = shareGrants.get(req);
-          return !grant || !!journal.resolveShareSession(grant.token);
+          return !grant || !!(await journal.resolveShareSession(grant.token));
         },
-        (req, sessionId) => {
+        async (req, sessionId) => {
           const principal = principals.get(req);
           if (!principal || principal.role === 'admin') return true;
           const querySession = (req.query as { session?: string } | undefined)?.session;
           if (typeof querySession === 'string') return sessionId === querySession;
           return (
-            resolveSessionOwner(hub, sessionId).ownerId === principal.id ||
-            isDelegatedReadOnlyOwner(principal.id, sessionId)
+            (await resolveSessionOwner(hub, sessionId)).ownerId === principal.id ||
+            (await isDelegatedReadOnlyOwner(principal.id, sessionId))
           );
         },
-        (req, event) => {
+        async (req, event) => {
           if (shareGrants.has(req)) return false;
           const principal = principals.get(req);
           if (!principal) return false;
@@ -3045,8 +3087,8 @@ export function buildServer({
           if (event.ownerId) return event.ownerId === principal.id;
           if (event.sessionId)
             return (
-              resolveSessionOwner(hub, event.sessionId).ownerId === principal.id ||
-              isDelegatedReadOnlyOwner(principal.id, event.sessionId)
+              (await resolveSessionOwner(hub, event.sessionId)).ownerId === principal.id ||
+              (await isDelegatedReadOnlyOwner(principal.id, event.sessionId))
             );
           return false;
         },
@@ -3119,19 +3161,19 @@ export function buildServer({
           online: true,
           ...creationFields(service.pierCreationSources()),
         },
-        () =>
-          hub?.store.list().map((d) => {
-            return {
-              id: d.id,
-              name: d.name,
-              role: 'node',
-              online: hub.online(d.id),
-              ...creationFields(hub.pierCreationSources(d.id)),
-            };
-          }) ?? [],
-        () => !!hub?.store.joined(),
-        (req, detail) => {
-          const annotated = withRememberedPermission(detail.session.id, detail);
+        async () =>
+          hub
+            ? (await hub.store.list()).map((d) => ({
+                id: d.id,
+                name: d.name,
+                role: 'node' as const,
+                online: hub.online(d.id),
+                ...creationFields(hub.pierCreationSources(d.id)),
+              }))
+            : [],
+        async () => !!(await hub?.store.joined()),
+        async (req, detail) => {
+          const annotated = await withRememberedPermission(detail.session.id, detail);
           const grant = shareGrants.get(req);
           return grant ? sanitizeSharedDetail(annotated, grant) : annotated;
         },
@@ -3141,28 +3183,32 @@ export function buildServer({
             return {
               key: 'admin',
               includeCenter: true,
-              devices: () =>
-                hub?.store.list().map((d) => ({
-                  id: d.id,
-                  name: d.name,
-                  role: 'node' as const,
-                  online: hub.online(d.id),
-                  ...creationFields(hub.pierCreationSources(d.id)),
-                })) ?? [],
+              devices: async () =>
+                hub
+                  ? (await hub.store.list()).map((d) => ({
+                      id: d.id,
+                      name: d.name,
+                      role: 'node' as const,
+                      online: hub.online(d.id),
+                      ...creationFields(hub.pierCreationSources(d.id)),
+                    }))
+                  : [],
               filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
             };
           }
           return {
             key: 'user:' + principal.id,
             includeCenter: false,
-            devices: () =>
-              hub?.store.list(principal.id).map((d) => ({
-                id: d.id,
-                name: d.name,
-                role: 'node' as const,
-                online: hub.online(d.id),
-                ...creationFields(hub.pierCreationSources(d.id)),
-              })) ?? [],
+            devices: async () =>
+              hub
+                ? (await hub.store.list(principal.id)).map((d) => ({
+                    id: d.id,
+                    name: d.name,
+                    role: 'node' as const,
+                    online: hub.online(d.id),
+                    ...creationFields(hub.pierCreationSources(d.id)),
+                  }))
+                : [],
             filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
           };
         },
@@ -3170,12 +3216,12 @@ export function buildServer({
       api.post('/workspace/sessions', async (req) => {
         const parsed = agentToolInputs.workspace_session_create.safeParse(req.body);
         if (!parsed.success) throw new PierError('invalid_request', '新会话请求无效。', 400);
-        if (hub?.store.joined())
+        if (await hub?.store.joined())
           throw new PierError('workspace_requires_center', '请通过汇总中心新建会话。', 409);
         const { deviceId, mentions, pluginData, ...creation } = parsed.data;
         const principal = principals.get(req);
         if (principal?.role === 'user') {
-          const target = hub?.store.get(deviceId);
+          const target = await hub?.store.get(deviceId);
           if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
           if (target.ownerId !== principal.id)
             throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
@@ -3211,7 +3257,7 @@ export function buildServer({
               return service.createRemoteSession(deviceId, effectiveCreation);
             })()
           : await (async () => {
-              if (hub?.store.operationRoute(effectiveCreation.requestId))
+              if (await hub?.store.operationRoute(effectiveCreation.requestId))
                 throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
               return createNativeSession(
                 service,
@@ -3224,7 +3270,7 @@ export function buildServer({
             })();
         if (receipt.sessionId) {
           if (isTargetRemote && effectiveCreation.settings?.permissionMode) {
-            journal.rememberSessionPermissionMode(
+            await journal.rememberSessionPermissionMode(
               receipt.sessionId,
               effectiveCreation.settings.permissionMode,
             );
@@ -3243,7 +3289,7 @@ export function buildServer({
       });
       async function dispatchCore(body: unknown, req: object) {
         const call = parseAgentToolCall(body);
-        if (hub?.store.joined()) {
+        if (await hub?.store.joined()) {
           if (!node) throw new PierError('hub_unreachable', '此采集节点未启动设备连接。', 503);
           return node.callAgentTool(call);
         }
@@ -3296,7 +3342,7 @@ export function buildServer({
         },
         async (req) => {
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return service.remoteCreateModels(
@@ -3331,7 +3377,7 @@ export function buildServer({
         },
         async (req) => {
           if (isRemoteDevice(req.query.deviceId)) {
-            assertDeviceOwner(req, req.query.deviceId!);
+            await assertDeviceOwner(req, req.query.deviceId!);
             if (!(service instanceof FederatedService))
               throw new PierError('device_not_found', '设备不存在。', 404);
             return service.remotePermissionModes(req.query.deviceId!, req.params.agent);
@@ -3357,7 +3403,7 @@ export function buildServer({
           const includeHidden =
             req.query.includeHidden === 'true' || req.query.includeHidden === '1';
           const rawResult = await directory.read();
-          const result = filterCatalogForPrincipal(rawResult, principal, { includeHidden });
+          const result = await filterCatalogForPrincipal(rawResult, principal, { includeHidden });
           req.log.debug(
             { sessions: result.sessions.length, revision: result.catalog.revision, includeHidden },
             'pier.catalog.read',
@@ -3390,7 +3436,7 @@ export function buildServer({
           observer.wake();
           const refreshed = await directory.read(request);
           return {
-            ...filterCatalogForPrincipal(refreshed, principals.get(req), { includeHidden }),
+            ...(await filterCatalogForPrincipal(refreshed, principals.get(req), { includeHidden })),
             machineId: hostname(),
           };
         },
@@ -3420,9 +3466,9 @@ export function buildServer({
               statuses.push({ sessionId: id, found: false });
               continue;
             }
-            const storedDevice = found.device ? hub?.store.get(found.device.id) : undefined;
-            const meta = journal.sessionIsolation(id);
-            const lock = journal.sessionPermissionLock(id);
+            const storedDevice = found.device ? await hub?.store.get(found.device.id) : undefined;
+            const meta = await journal.sessionIsolation(id);
+            const lock = await journal.sessionPermissionLock(id);
             statuses.push({
               sessionId: id,
               found: true,
@@ -3491,7 +3537,7 @@ export function buildServer({
         },
         async (req) => {
           requireAdmin(req);
-          if (hub?.store.operationRoute(req.body.requestId))
+          if (await hub?.store.operationRoute(req.body.requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           const {
             mentions,
@@ -3563,14 +3609,14 @@ export function buildServer({
           );
           if (receipt.sessionId) {
             if (effectiveMaxMode) {
-              journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
+              await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
             }
             if (
               visibility !== undefined ||
               ephemeral !== undefined ||
               delegatedOwnerId !== undefined
             ) {
-              journal.setSessionIsolation(receipt.sessionId, {
+              await journal.setSessionIsolation(receipt.sessionId, {
                 ...(visibility !== undefined && { visibility }),
                 ...(ephemeral !== undefined && { ephemeral }),
                 ...(delegatedOwnerId !== undefined && {
@@ -3606,7 +3652,7 @@ export function buildServer({
             recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
             toolBodies: req.query.toolBodies,
           };
-          const rawDetail = withRememberedPermission(
+          const rawDetail = await withRememberedPermission(
             req.params.id,
             await events.read(req.params.id, () => service.read(req.params.id, options)),
           );
@@ -3706,7 +3752,7 @@ export function buildServer({
         { schema: { params } },
         async (req) => {
           const modes = await service.sessionPermissionModes(req.params.id);
-          const lock = journal.sessionPermissionLock(req.params.id);
+          const lock = await journal.sessionPermissionLock(req.params.id);
           if (!lock) return modes;
           return modes.filter((mode) =>
             isPermissionModeWithinCeiling(mode.id, lock.maxPermissionMode),
@@ -3807,7 +3853,7 @@ export function buildServer({
               }
             }
           };
-          const effectiveSettings = enforceMessagePermissionCeiling(
+          const effectiveSettings = await enforceMessagePermissionCeiling(
             req.params.id,
             settings,
             delivery,
@@ -3825,7 +3871,7 @@ export function buildServer({
               },
             );
             if (effectiveSettings?.permissionMode) {
-              journal.rememberSessionPermissionMode(
+              await journal.rememberSessionPermissionMode(
                 req.params.id,
                 effectiveSettings.permissionMode,
               );
@@ -3833,7 +3879,7 @@ export function buildServer({
             await commitSendDelivered();
             return remoteReceipt;
           }
-          if (hub?.store.operationRoute(requestId))
+          if (await hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           // Authorize before serving a retained receipt, including after a change of project scope.
           const { cwd, agent, deliver } = await service.prepareSend(
@@ -3909,7 +3955,7 @@ export function buildServer({
           assertMentionsAllowed(shareGrants.has(req), mentions);
           const principal = principals.get(req);
           const sourceId = req.params.id;
-          const parentLock = journal.sessionPermissionLock(sourceId);
+          const parentLock = await journal.sessionPermissionLock(sourceId);
           if (maxPermissionMode === null) {
             if (parentLock) {
               throw new PierError(
@@ -4066,7 +4112,7 @@ export function buildServer({
               );
             }
           }
-          const sourceOwnerId = resolveSessionOwner(hub, sourceId).ownerId;
+          const sourceOwnerId = (await resolveSessionOwner(hub, sourceId)).ownerId;
           const effectiveDelegatedOwnerId =
             trimmedDelegated ??
             (principal?.role === 'user' && isLockedReadOnly && sourceOwnerId !== principal.id
@@ -4093,13 +4139,13 @@ export function buildServer({
             text = resolved.text;
           }
 
-          const persistForkSecurity = (forkedSessionId: string | undefined) => {
+          const persistForkSecurity = async (forkedSessionId: string | undefined) => {
             if (!forkedSessionId) return;
             if (effectiveMaxPermissionMode) {
-              journal.lockSessionPermissionMode(forkedSessionId, effectiveMaxPermissionMode);
+              await journal.lockSessionPermissionMode(forkedSessionId, effectiveMaxPermissionMode);
             }
             if (effectiveSettings?.permissionMode) {
-              journal.rememberSessionPermissionMode(
+              await journal.rememberSessionPermissionMode(
                 forkedSessionId,
                 effectiveSettings.permissionMode,
               );
@@ -4109,7 +4155,7 @@ export function buildServer({
               ephemeral !== undefined ||
               effectiveDelegatedOwnerId !== undefined
             ) {
-              journal.setSessionIsolation(forkedSessionId, {
+              await journal.setSessionIsolation(forkedSessionId, {
                 ...(visibility !== undefined && { visibility }),
                 ...(ephemeral !== undefined && { ephemeral }),
                 ...(effectiveDelegatedOwnerId !== undefined && {
@@ -4127,10 +4173,10 @@ export function buildServer({
               pierMcp,
               requestId,
             });
-            persistForkSecurity(remoteReceipt.sessionId);
+            await persistForkSecurity(remoteReceipt.sessionId);
             return remoteReceipt;
           }
-          if (hub?.store.operationRoute(requestId))
+          if (await hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           const prepared = await service.prepareFork(sourceId, {
             text,
@@ -4167,7 +4213,7 @@ export function buildServer({
               pierMcp,
             },
           );
-          persistForkSecurity(receipt.sessionId);
+          await persistForkSecurity(receipt.sessionId);
           observer.wake();
           req.log.info(
             {
@@ -4201,7 +4247,7 @@ export function buildServer({
           const { turnId, requestId } = req.body;
           if (service instanceof FederatedService && parseRemote(req.params.id))
             return service.dispatchRemote(req.params.id, 'interrupt', requestId, { turnId });
-          if (hub?.store.operationRoute(requestId))
+          if (await hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           const { cwd, deliver } = await service.prepareInterrupt(req.params.id, turnId);
           const receipt = await journal.dispatch(req.params.id, turnId, requestId, deliver, {
@@ -4223,7 +4269,7 @@ export function buildServer({
           const { id } = req.params;
           if (service instanceof FederatedService && parseRemote(id))
             return service.dispatchRemote(id, 'question', requestId, response);
-          if (hub?.store.operationRoute(requestId))
+          if (await hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           return answerNativeQuestion(service, journal, id, requestId, response);
         },
@@ -4256,7 +4302,7 @@ export function buildServer({
         },
         async (req) => {
           const { key, decision, requestId } = req.body;
-          const lock = journal.sessionPermissionLock(req.params.id);
+          const lock = await journal.sessionPermissionLock(req.params.id);
           if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && decision === 'accept') {
             throw new PierError(
               'permission_locked',
@@ -4268,7 +4314,7 @@ export function buildServer({
             await service.dispatchRemote(req.params.id, 'approval', requestId, { key, decision });
             return { ok: true };
           }
-          if (hub?.store.operationRoute(requestId))
+          if (await hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           const { cwd, deliver } = await service.prepareDecision(req.params.id, key, decision);
           await journal.dispatch(
@@ -4417,20 +4463,29 @@ export function buildServer({
 
             shutdown.signal.addEventListener('abort', onAbort, { once: true });
             reply.raw.once('close', onClose);
+            let checking = false;
             poll = setInterval(() => {
-              if (grant && !journal.resolveShareSession(grant.token)) {
-                finish({
-                  sessionId,
-                  matched: false,
-                  timedOut: true,
-                  reason: 'revoked',
-                  activity,
-                  cursor: seenCursor,
-                });
-                return;
-              }
-              const hit = scanReplay();
-              if (hit) finish(hit);
+              if (checking) return;
+              checking = true;
+              void (async () => {
+                try {
+                  if (grant && !(await journal.resolveShareSession(grant.token))) {
+                    finish({
+                      sessionId,
+                      matched: false,
+                      timedOut: true,
+                      reason: 'revoked',
+                      activity,
+                      cursor: seenCursor,
+                    });
+                    return;
+                  }
+                  const hit = scanReplay();
+                  if (hit) finish(hit);
+                } finally {
+                  checking = false;
+                }
+              })();
             }, 500);
             poll.unref();
             timer = setTimeout(() => {
@@ -4476,8 +4531,10 @@ export function buildServer({
               return remote;
             }
           }
-          const operation = journal.operation(req.params.requestId, (id, cwd) =>
-            service.authorizeRecord(id, cwd),
+          const operation = await journal.operation(req.params.requestId, (id, cwd) =>
+            service instanceof FederatedService
+              ? service.authorizeRecordAsync(id, cwd)
+              : service.authorizeRecord(id, cwd),
           );
           if (grant && operation.sessionId !== grant.sessionId)
             throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
@@ -4517,7 +4574,7 @@ export function buildServer({
         '/sessions/:id/grants/:grantId',
         { schema: { params: sessionGrantParams } },
         async (req) => {
-          if (!journal.revokeSessionGrant(req.params.id, req.params.grantId))
+          if (!(await journal.revokeSessionGrant(req.params.id, req.params.grantId)))
             throw new PierError('grant_not_found', '该会话授权凭证不存在。', 404);
           return { ok: true };
         },
@@ -4559,7 +4616,9 @@ export function buildServer({
         async (req) => {
           await verifyShareableSession(req.params.id);
           const verifier = await hashNewPassword(req.body.password);
-          if (!journal.updateSessionSharePassword(req.params.id, req.params.shareId, verifier))
+          if (
+            !(await journal.updateSessionSharePassword(req.params.id, req.params.shareId, verifier))
+          )
             throw new PierError('share_not_found', '该分享链接不存在或已过期。', 404);
           return { ok: true };
         },
@@ -4568,7 +4627,7 @@ export function buildServer({
         '/sessions/:id/shares/:shareId',
         { schema: { params: sessionShareParams } },
         async (req) => {
-          if (!journal.revokeSessionShare(req.params.id, req.params.shareId))
+          if (!(await journal.revokeSessionShare(req.params.id, req.params.shareId)))
             throw new PierError('share_not_found', '该分享链接不存在。', 404);
           return { ok: true };
         },
@@ -4788,8 +4847,12 @@ export function buildServer({
       unsubscribeOnEvent?.();
       for (const unsubscribe of nativeDiagnostics) unsubscribe();
       events.close();
-      journal.close();
-      hub?.store.close();
+      if (storage) {
+        await storage.close();
+      } else {
+        await journal.close();
+        await hub?.store.close();
+      }
     }
   });
   return app;

@@ -42,7 +42,8 @@ import {
   sessionSchema,
   toolBodySchema,
 } from './device-wire.ts';
-import type { SendJournal } from './journal.ts';
+import { asJournalStorage } from './storage/sqlite.ts';
+import type { JournalStorage, JournalStoreInput } from './storage/types.ts';
 import type { CollaborativeCreation } from './create-session.ts';
 
 const sessionArtifactSchema = z
@@ -81,21 +82,21 @@ const detailSchema = z
 /** Local adapters and remote devices share one public API; the remote source remains authoritative. */
 export class FederatedService extends PierService {
   readonly hub: DeviceHub;
-  readonly journal: SendJournal;
+  readonly journal: JournalStorage;
   constructor(
     bindings: Binding[],
     visible: (session: { cwd: string }) => boolean,
     hub: DeviceHub,
-    journal: SendJournal,
+    journal: JournalStoreInput,
   ) {
     super(bindings, visible);
     this.hub = hub;
-    this.journal = journal;
+    this.journal = asJournalStorage(journal);
   }
-  private device(id: string) {
+  private async device(id: string) {
     const ref = parseRemote(id);
     if (!ref) throw new PierError('session_not_found', '会话不存在。', 404);
-    const device = this.hub.store.get(ref.device);
+    const device = await this.hub.store.get(ref.device);
     if (!device) throw new PierError('session_not_found', '设备不存在或已解除配对。', 404);
     return { ...ref, info: device };
   }
@@ -119,10 +120,10 @@ export class FederatedService extends PierService {
     };
   }
   override async list(): Promise<SessionList> {
-    return this.mergeCatalog(await this.localList());
+    return this.mergeCatalogAsync(await this.localList());
   }
-  override mergeCatalog(local: SessionList): SessionList {
-    const devices = this.hub.store.list();
+  async mergeCatalogAsync(local: SessionList): Promise<SessionList> {
+    const devices = await this.hub.store.list();
     const remote = devices.flatMap((device) =>
       device.sessions.map((s) => this.decorate(device, s)),
     );
@@ -138,18 +139,31 @@ export class FederatedService extends PierService {
     );
     return { ...local, sessions, issues: [...local.issues, ...issues] };
   }
-  override visibleRecord(id: string, cwd: string) {
+  override mergeCatalog(_local: SessionList): SessionList {
+    throw new Error('Use mergeCatalogAsync() on FederatedService with async storage');
+  }
+  async visibleRecordAsync(id: string, cwd: string): Promise<boolean> {
     const ref = parseRemote(id);
     if (!ref) return super.visibleRecord(id, cwd);
     return (
-      this.hub.store
-        .get(ref.device)
-        ?.sessions.some((s) => s.id === ref.session && s.cwd === cwd) === true
+      (await this.hub.store.get(ref.device))?.sessions.some(
+        (s) => s.id === ref.session && s.cwd === cwd,
+      ) === true
     );
+  }
+  override visibleRecord(id: string, cwd: string) {
+    const ref = parseRemote(id);
+    if (!ref) return super.visibleRecord(id, cwd);
+    throw new Error('Use visibleRecordAsync() on FederatedService for remote sessions');
+  }
+  async authorizeRecordAsync(id: string, cwd: string): Promise<void> {
+    if (!parseRemote(id)) return super.authorizeRecord(id, cwd);
+    if (!(await this.visibleRecordAsync(id, cwd)))
+      throw new PierError('session_not_found', '会话不存在。', 404);
   }
   override authorizeRecord(id: string, cwd: string) {
     if (!parseRemote(id)) return super.authorizeRecord(id, cwd);
-    if (!this.visibleRecord(id, cwd)) throw new PierError('session_not_found', '会话不存在。', 404);
+    throw new Error('Use authorizeRecordAsync() on FederatedService for remote sessions');
   }
   override async observe(
     onChange: (id: string, change: NativeChange) => void,
@@ -159,7 +173,7 @@ export class FederatedService extends PierService {
   }
   override async read(id: string, options?: DetailReadOptions): Promise<Detail> {
     if (!parseRemote(id)) return super.read(id, options);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     const data = detailSchema.parse(
       await this.hub.call(ref.device, 'read', {
         id: ref.session,
@@ -175,7 +189,7 @@ export class FederatedService extends PierService {
   }
   override async readHistory(id: string, options: HistoryRequest): Promise<HistoryPage> {
     if (!parseRemote(id)) return super.readHistory(id, options);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     const page = historyPageSchema.parse(
       await this.hub.call(ref.device, 'history', {
         id: ref.session,
@@ -191,11 +205,11 @@ export class FederatedService extends PierService {
   }
   override async readToolBody(id: string, ref: ToolBodyRef) {
     if (!parseRemote(id)) return super.readToolBody(id, ref);
-    const { device, session } = this.device(id);
+    const { device, session } = await this.device(id);
     return toolBodySchema.parse(await this.hub.call(device, 'toolBody', { id: session, ref }));
   }
   async remoteLive(id: string): Promise<LiveConversation> {
-    const ref = this.device(id);
+    const ref = await this.device(id);
     const data = liveSchema.parse(await this.hub.call(ref.device, 'live', { id: ref.session }));
     if (data.sessionId !== ref.session)
       throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
@@ -203,22 +217,22 @@ export class FederatedService extends PierService {
   }
   override async replyModels(id: string) {
     if (!parseRemote(id)) return super.replyModels(id);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     return this.hub.call<Awaited<ReturnType<PierService['replyModels']>>>(ref.device, 'models', {
       id: ref.session,
     });
   }
   override async sessionPermissionModes(id: string) {
     if (!parseRemote(id)) return super.sessionPermissionModes(id);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     return this.hub.call<Awaited<ReturnType<PierService['sessionPermissionModes']>>>(
       ref.device,
       'permissions',
       { id: ref.session },
     );
   }
-  remoteRuntimes(deviceId: string): RuntimeSource[] {
-    if (!this.hub.store.get(deviceId))
+  async remoteRuntimes(deviceId: string): Promise<RuntimeSource[]> {
+    if (!(await this.hub.store.get(deviceId)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     const sources = this.hub.pierCreationSources(deviceId);
     const reportedWires = this.hub.runtimeWireApis(deviceId);
@@ -246,7 +260,7 @@ export class FederatedService extends PierService {
     cwd: string,
     provider?: string,
   ): Promise<ReplyModels> {
-    const info = this.hub.store.get(deviceId);
+    const info = await this.hub.store.get(deviceId);
     if (!info) throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(deviceId))
       throw new PierError('device_offline', '设备未连接，无法读取可用模型。', 503);
@@ -274,7 +288,7 @@ export class FederatedService extends PierService {
     }
   }
   async remotePermissionModes(deviceId: string, agent: Agent): Promise<PermissionMode[]> {
-    const info = this.hub.store.get(deviceId);
+    const info = await this.hub.store.get(deviceId);
     if (!info) throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(deviceId))
       throw new PierError('device_offline', '设备未连接，无法读取权限模式。', 503);
@@ -290,7 +304,7 @@ export class FederatedService extends PierService {
     }
   }
   async remoteProviders(deviceId: string, wireApi?: ProviderWireApi): Promise<ProviderProfile[]> {
-    if (!this.hub.store.get(deviceId))
+    if (!(await this.hub.store.get(deviceId)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(deviceId) || !this.hub.supportsCreationControls(deviceId)) {
       return [
@@ -305,7 +319,7 @@ export class FederatedService extends PierService {
     return this.hub.call<ProviderProfile[]>(deviceId, 'providers', wireApi ? { wireApi } : {});
   }
   async remoteProviderDefaults(deviceId: string): Promise<ProviderDefaults> {
-    if (!this.hub.store.get(deviceId))
+    if (!(await this.hub.store.get(deviceId)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(deviceId) || !this.hub.supportsCreationControls(deviceId)) {
       return {};
@@ -322,7 +336,7 @@ export class FederatedService extends PierService {
     wireApi: ProviderWireApi,
     providerId: string | null,
   ): Promise<ProviderDefaults> {
-    if (!this.hub.store.get(deviceId))
+    if (!(await this.hub.store.get(deviceId)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(deviceId))
       throw new PierError('device_offline', '设备未连接，无法设置默认模型通道。', 503);
@@ -340,7 +354,7 @@ export class FederatedService extends PierService {
     providerId: string,
     refresh = false,
   ): Promise<ReplyModels> {
-    if (!this.hub.store.get(deviceId))
+    if (!(await this.hub.store.get(deviceId)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(deviceId))
       throw new PierError('device_offline', '设备未连接，无法读取模型列表。', 503);
@@ -366,7 +380,7 @@ export class FederatedService extends PierService {
       requestId: string;
     },
   ): Promise<Receipt> {
-    const ref = this.device(id);
+    const ref = await this.device(id);
     if (!this.hub.online(ref.device))
       throw new PierError('device_offline', '设备未连接，无法 Fork 远程会话。', 503);
     if (!this.hub.supportsCreationControls(ref.device)) {
@@ -376,15 +390,14 @@ export class FederatedService extends PierService {
         409,
       );
     }
-    if (this.journal.hasOperation(input.requestId))
+    if (await this.journal.hasOperation(input.requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
     const receipt = await this.hub.call<Receipt>(
       ref.device,
       'fork',
       { id: ref.session, ...input },
-      () => {
-        this.hub.store.registerOperation(input.requestId, ref.device, ref.session, 'fork', input);
-      },
+      () =>
+        this.hub.store.registerOperation(input.requestId, ref.device, ref.session, 'fork', input),
     );
     return {
       ...receipt,
@@ -393,13 +406,13 @@ export class FederatedService extends PierService {
   }
   override async readHtml(id: string, key: string) {
     if (!parseRemote(id)) return super.readHtml(id, key);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     return (await this.hub.call<{ html: string }>(ref.device, 'html', { id: ref.session, key }))
       .html;
   }
   override async readImage(id: string, key: string) {
     if (!parseRemote(id)) return super.readImage(id, key);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     const result = await this.hub.call<{ data: string }>(ref.device, 'image', {
       id: ref.session,
       key,
@@ -410,7 +423,7 @@ export class FederatedService extends PierService {
   }
   override async readArtifact(id: string, filePath: string): Promise<SessionArtifact> {
     if (!parseRemote(id)) return super.readArtifact(id, filePath);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     if (!this.hub.online(ref.device))
       throw new PierError('device_offline', '设备未连接，无法预览远程产物。', 503);
     if (!this.hub.supportsArtifacts(ref.device)) {
@@ -429,7 +442,7 @@ export class FederatedService extends PierService {
   }
   override async inspectApprovals(id: string) {
     if (!parseRemote(id)) return super.inspectApprovals(id);
-    const ref = this.device(id);
+    const ref = await this.device(id);
     return this.hub.call<Awaited<ReturnType<PierService['inspectApprovals']>>>(
       ref.device,
       'inspect',
@@ -437,7 +450,7 @@ export class FederatedService extends PierService {
     );
   }
   async remoteOperation(requestId: string): Promise<Operation | undefined> {
-    const route = this.hub.store.operationRoute(requestId);
+    const route = await this.hub.store.operationRoute(requestId);
     if (!route) return;
     let op: Operation;
     try {
@@ -458,7 +471,7 @@ export class FederatedService extends PierService {
     };
   }
   async createRemoteSession(device: string, input: CollaborativeCreation): Promise<Receipt> {
-    if (!this.hub.store.get(device))
+    if (!(await this.hub.store.get(device)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(device))
       throw new PierError('device_offline', '设备未连接，无法新建会话。', 503);
@@ -481,12 +494,12 @@ export class FederatedService extends PierService {
     const binding = this.hub.pierCreationSources(device).find((item) => item.agent === agent);
     if (!binding)
       throw new PierError('create_unavailable', '此设备的所选来源暂不支持新建 MCP 会话。', 409);
-    if (this.journal.hasOperation(requestId))
+    if (await this.journal.hasOperation(requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
     const session = binding.source + '.' + requestId;
-    const receipt = await this.hub.call<Receipt>(device, 'create', { ...payload, session }, () => {
-      this.hub.store.registerOperation(requestId, device, session, 'create', payload);
-    });
+    const receipt = await this.hub.call<Receipt>(device, 'create', { ...payload, session }, () =>
+      this.hub.store.registerOperation(requestId, device, session, 'create', payload),
+    );
     const id = receipt.sessionId;
     if (id !== binding.source + '.' + receipt.nativeId || !localSessionId.safeParse(id).success)
       throw new PierError('source_identity_mismatch', '设备未返回有效的新会话身份。', 502);
@@ -498,14 +511,14 @@ export class FederatedService extends PierService {
     requestId: string,
     payload: object,
   ) {
-    const ref = this.device(id);
-    if (this.journal.hasOperation(requestId))
+    const ref = await this.device(id);
+    if (await this.journal.hasOperation(requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
     const method = kind === 'message' ? 'send' : kind === 'approval' ? 'decision' : kind;
     // The origin authorizes the native session before executing or returning a recorded receipt.
-    return this.hub.call(ref.device, method, { id: ref.session, requestId, ...payload }, () => {
-      this.hub.store.registerOperation(requestId, ref.device, ref.session, kind, payload);
-    });
+    return this.hub.call(ref.device, method, { id: ref.session, requestId, ...payload }, () =>
+      this.hub.store.registerOperation(requestId, ref.device, ref.session, kind, payload),
+    );
   }
   remoteDevicePlugins(deviceId: string): readonly PierDevicePluginDescriptor[] {
     return this.hub.devicePlugins(deviceId);

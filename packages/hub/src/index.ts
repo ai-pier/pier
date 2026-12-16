@@ -58,15 +58,42 @@ import { NativeObserver } from '../../../apps/daemon/src/observer.ts';
 import { ProviderStore } from '../../../apps/daemon/src/provider-store.ts';
 import { buildServer, type ServerDependencies } from '../../../apps/daemon/src/server.ts';
 import { SessionDirectory } from '../../../apps/daemon/src/session-directory.ts';
+import {
+  createHubStorage,
+  createPostgresHubStorage,
+  createSqliteHubStorage,
+  validatePostgresSchema,
+  type DevicesStorage,
+  type HubDatabaseOptions,
+  type JournalStorage,
+  type PgPoolClientLike,
+  type PgPoolLike,
+  type PgSslMode,
+  type PgSslOption,
+  type PgTlsOptions,
+  type PierHubStorage,
+  type PostgresStorageOptions,
+  type RemoteOperationRoute,
+  type SessionIsolationMetadata,
+  type SessionPermissionLock,
+  type SqlExecutor,
+  type SqliteStorageOptions,
+  type SqlQueryResult,
+  type StorageDriver,
+} from '../../../apps/daemon/src/storage/index.ts';
 
 export {
   buildServer,
   certificatePin,
+  createHubStorage,
+  createPostgresHubStorage,
+  createSqliteHubStorage,
   createWebhookEventListener,
   createWebhookHubPolicy,
   isForbiddenWebhookForwardHeader,
   normalizePublicBasePath,
   normalizeWebhookForwardHeaders,
+  validatePostgresSchema,
   DeviceHub,
   DeviceNode,
   DevicesStore,
@@ -89,8 +116,10 @@ export type {
   DeviceEnrollResult,
   DevicePairCodeResult,
   DevicePairRedeemInput,
+  DevicesStorage,
   PierEvent,
   HubAuthPolicy,
+  HubDatabaseOptions,
   HubEnrollAuthInput,
   HubEnrollAuthResult,
   HubEventListener,
@@ -103,22 +132,43 @@ export type {
   IssuedSessionGrant,
   IssueSessionGrantInput,
   JoinedHub,
+  JournalStorage,
   PairedDevice,
+  PgPoolClientLike,
+  PgPoolLike,
+  PgSslMode,
+  PgSslOption,
+  PgTlsOptions,
+  PierHubStorage,
+  PostgresStorageOptions,
+  RemoteOperationRoute,
   ServerDependencies,
   SessionGrantSummary,
+  SessionIsolationMetadata,
+  SessionPermissionLock,
   SessionStatusSummary,
   SessionWaitResult,
   SessionWaitUntil,
   ShareMode,
+  SqlExecutor,
+  SqliteStorageOptions,
+  SqlQueryResult,
+  StorageDriver,
   WebhookHubPolicyOptions,
 };
 
 export interface CreatePierHubOptions {
   plugins?: readonly PierPlugin[];
-  /** Directory storing SQLite hub state (created automatically if it does not exist). */
+  /** Directory storing local hub state (created automatically if it does not exist). */
   stateDir: string;
   /** Optional display name of this Hub (defaults to machine hostname). */
   name?: string;
+  /** Optional pluggable Hub storage adapter (defaults to local SQLite unless `databaseUrl` / `database` / `PIER_DATABASE_URL` is configured). */
+  storage?: PierHubStorage;
+  /** Optional PostgreSQL connection string (`postgres://...`); fails fast on connection/migration error without falling back to SQLite. */
+  databaseUrl?: string;
+  /** Optional structured PostgreSQL options (SSL, schema, dynamic `password: () => Promise<string>`, or externally managed `pool` / `executor`). */
+  database?: HubDatabaseOptions;
   /** Optional local runtime adapters exposed directly by the Hub host (defaults to none). */
   bindings?: Binding[];
   /** Optional project visibility predicate for local bindings (defaults to allow all). */
@@ -135,7 +185,7 @@ export interface CreatePierHubOptions {
   policy?: HubAuthPolicy;
   /** Real-time in-process listener fired for every committed session/turn/tool/message event. */
   onEvent?: HubEventListener;
-  /** Environment variables used for resolving provider credentials (defaults to process.env). */
+  /** Environment variables used for resolving provider credentials and `PIER_DATABASE_*` (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
   /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
   publicBasePath?: string;
@@ -158,68 +208,92 @@ export interface PierHubInstance {
   readonly app: FastifyInstance;
   readonly hub: DeviceHub;
   readonly service: FederatedService;
-  readonly journal: SendJournal;
+  readonly journal: JournalStorage;
+  readonly storage: PierHubStorage;
   readonly providers: ProviderStore;
-  /** Hub admin master Bearer token stored in `stateDir`. */
+  /** Hub admin master Bearer token persisted in configured storage. */
   readonly masterToken: string;
-  /** Stable Hub UUID. */
+  /** Stable Hub UUID persisted in configured storage. */
   readonly hubId: string;
   /** Register an additional real-time in-process event listener; returns an unsubscribe callback. */
   onEvent(listener: HubEventListener): () => void;
   /** Issue a short one-time pair code (optionally bound to `ownerId`) for headless device onboarding. */
-  issuePairCode(options?: { ownerId?: string; origin?: string }): DevicePairCodeResult;
+  issuePairCode(options?: { ownerId?: string; origin?: string }): Promise<DevicePairCodeResult>;
   /** Issue a passwordless, short-lived, single-session capability grant directly in-process. */
-  issueSessionGrant(sessionId: string, options?: IssueSessionGrantInput): IssuedSessionGrant;
+  issueSessionGrant(
+    sessionId: string,
+    options?: IssueSessionGrantInput,
+  ): Promise<IssuedSessionGrant>;
   /** List active capability grants for a session. */
-  listSessionGrants(sessionId: string): SessionGrantSummary[];
+  listSessionGrants(sessionId: string): Promise<SessionGrantSummary[]>;
   /** Revoke a capability grant immediately. */
-  revokeSessionGrant(sessionId: string, grantId: string): boolean;
+  revokeSessionGrant(sessionId: string, grantId: string): Promise<boolean>;
   /** List enrolled devices (optionally filtered by ownerId) with live online status. */
-  listDevices(ownerId?: string): HubDeviceSummary[];
+  listDevices(ownerId?: string): Promise<HubDeviceSummary[]>;
   /** Remove offline devices whose `lastSeen` is older than `maxAgeMs`; returns removed device IDs. */
-  pruneOfflineDevices(maxAgeMs: number): string[];
+  pruneOfflineDevices(maxAgeMs: number): Promise<string[]>;
   /** Start listening and return the bound origin URL. */
   listen(options?: { host?: string; port?: number }): Promise<string>;
-  /** Gracefully shut down the Hub server, WebSocket links, and SQLite handles. */
+  /** Gracefully shut down the Hub server, WebSocket links, and storage handles. */
   close(): Promise<void>;
 }
 
-/** Create a self-contained, embeddable Pier Hub ready for standalone or multi-user BFF integration. */
-export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
+/** Create and initialize a self-contained, embeddable Pier Hub ready for standalone or multi-user BFF integration. */
+export async function createPierHub(options: CreatePierHubOptions): Promise<PierHubInstance> {
   const publicBasePath = normalizePublicBasePath(options.publicBasePath);
   mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
-  const journal = new SendJournal(options.stateDir);
-  const providers = new ProviderStore(options.stateDir, options.env ?? process.env);
-  const devices = new DevicesStore(options.stateDir, options.name);
+  const storage = createHubStorage({
+    stateDir: options.stateDir,
+    name: options.name,
+    storage: options.storage,
+    databaseUrl: options.databaseUrl,
+    database: options.database,
+    env: options.env ?? process.env,
+  });
+  await storage.init();
+
+  let app: FastifyInstance;
+  let hub: DeviceHub;
+  let service: FederatedService;
+  let providers: ProviderStore;
+  const journal = storage.journal;
+  const devices = storage.devices;
   const publicPin = options.publicCertPem ? certificatePin(options.publicCertPem) : undefined;
-  const hub = new DeviceHub(devices, publicPin);
-  const service = new FederatedService(
-    options.bindings ?? [],
-    options.visible ?? (() => true),
-    hub,
-    journal,
-  );
   const listeners = new Set<HubEventListener>();
   if (options.onEvent) listeners.add(options.onEvent);
 
-  const app = buildServer({
-    plugins: options.plugins ?? [],
-    service,
-    journal,
-    providers,
-    hub,
-    tls: options.tls,
-    logLevel: options.logLevel,
-    webRoot: options.webRoot,
-    policy: options.policy,
-    publicBasePath,
-    trustForwardedPrefix: options.trustForwardedPrefix,
-    onEvent: async (event, metadata) => {
-      for (const listener of [...listeners]) {
-        await listener(event, metadata);
-      }
-    },
-  });
+  try {
+    providers = new ProviderStore(options.stateDir, options.env ?? process.env);
+    hub = new DeviceHub(devices, publicPin);
+    service = new FederatedService(
+      options.bindings ?? [],
+      options.visible ?? (() => true),
+      hub,
+      journal,
+    );
+    app = buildServer({
+      plugins: options.plugins ?? [],
+      service,
+      journal,
+      storage,
+      providers,
+      hub,
+      tls: options.tls,
+      logLevel: options.logLevel,
+      webRoot: options.webRoot,
+      policy: options.policy,
+      publicBasePath,
+      trustForwardedPrefix: options.trustForwardedPrefix,
+      onEvent: async (event, metadata) => {
+        for (const listener of [...listeners]) {
+          await listener(event, metadata);
+        }
+      },
+    });
+  } catch (error) {
+    await storage.close().catch(() => {});
+    throw error;
+  }
 
   let closing: Promise<void> | undefined;
 
@@ -228,6 +302,7 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
     hub,
     service,
     journal,
+    storage,
     providers,
     masterToken: journal.token,
     hubId: devices.id,
@@ -237,8 +312,8 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
         listeners.delete(listener);
       };
     },
-    issuePairCode(pairOptions = {}) {
-      const code = devices.issueInvitation(pairOptions.ownerId);
+    async issuePairCode(pairOptions = {}) {
+      const code = await devices.issueInvitation(pairOptions.ownerId);
       const origin = pairOptions.origin?.trim().replace(/\/+$/, '');
       const pinFlag = origin?.startsWith('https:') && publicPin ? ` --pin ${publicPin}` : '';
       return {
@@ -262,8 +337,8 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
     revokeSessionGrant(sessionId, grantId) {
       return journal.revokeSessionGrant(sessionId, grantId);
     },
-    listDevices(ownerId) {
-      return devices.list(ownerId).map((device) => ({
+    async listDevices(ownerId) {
+      return (await devices.list(ownerId)).map((device) => ({
         id: device.id,
         name: device.name,
         ...(device.ownerId && { ownerId: device.ownerId }),
@@ -273,8 +348,8 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
         online: hub.online(device.id),
       }));
     },
-    pruneOfflineDevices(maxAgeMs) {
-      return devices.pruneOffline(maxAgeMs, (id) => hub.online(id)).map((item) => item.id);
+    async pruneOfflineDevices(maxAgeMs) {
+      return (await devices.pruneOffline(maxAgeMs, (id) => hub.online(id))).map((item) => item.id);
     },
     listen(listenOptions = {}) {
       return app.listen({
@@ -285,7 +360,11 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
     close() {
       return (closing ??= (async () => {
         listeners.clear();
-        await app.close();
+        try {
+          await app.close();
+        } finally {
+          await storage.close();
+        }
       })());
     },
   };
@@ -414,7 +493,7 @@ export function createPierNode(options: CreatePierNodeOptions): PierNodeInstance
       return joined;
     },
     disconnect() {
-      node.leaveRevoked(true);
+      void node.leaveRevoked(true);
     },
     close() {
       return (closing ??= (async () => {

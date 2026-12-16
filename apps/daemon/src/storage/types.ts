@@ -1,0 +1,463 @@
+import type {
+  IssuedSessionGrant,
+  Operation,
+  PierMcpAccess,
+  Receipt,
+  ReplySettings,
+  Session,
+  SessionGrantSummary,
+  SessionList,
+  SessionMcpProvider,
+  SessionShare,
+  SessionVisibility,
+  ShareMode,
+  TurnDelivery,
+} from '@ai-pier/core';
+
+export type StorageDriver = 'sqlite' | 'postgres' | (string & {});
+
+export type MaybePromise<T> = T | Promise<T>;
+
+export interface PairedDevice {
+  id: string;
+  name: string;
+  ownerId?: string;
+  platform?: string;
+  nodeVersion?: string;
+  lastSeen?: string;
+  sessions: Session[];
+  issues: SessionList['issues'];
+}
+
+export interface JoinedHub {
+  id: string;
+  origin: string;
+  token: string;
+  pin?: string;
+}
+
+export interface PendingPair extends JoinedHub {
+  code: string;
+}
+
+export interface RemoteOperationRoute {
+  device: string;
+  session: string;
+  digest: string;
+  recordedAt: string;
+}
+
+export interface ShareGrant {
+  shareId: string;
+  sessionId: string;
+  mode: ShareMode;
+  grantId?: string;
+  subject?: string;
+}
+
+export interface StoredSessionShare extends SessionShare {
+  verifier: string;
+}
+
+export interface IssuedShareSession {
+  token: string;
+  sessionId: string;
+  mode: ShareMode;
+  expiresAt: string | null;
+}
+
+export interface SessionPermissionLock {
+  sessionId: string;
+  maxPermissionMode: string;
+  lockedAt: string;
+}
+
+export interface SessionIsolationMetadata {
+  sessionId: string;
+  visibility: SessionVisibility;
+  ephemeral: boolean;
+  delegatedOwnerId?: string;
+  updatedAt: string;
+}
+
+export interface SetSessionIsolationInput {
+  visibility?: SessionVisibility;
+  ephemeral?: boolean;
+  delegatedOwnerId?: string;
+}
+
+export interface JournalDispatchScope {
+  cwd: string;
+  kind: Operation['kind'];
+  delivery?: TurnDelivery;
+  images?: { mediaType: string; sha256: string }[];
+  settings?: ReplySettings;
+  creation?: boolean;
+  sourceSession?: string;
+  pierMcp?: PierMcpAccess;
+}
+
+export interface SessionProvidersHandle {
+  assigned(nativeId: string): string | undefined;
+  remember(nativeId: string, providerId: string): void;
+}
+
+/**
+ * Narrow async storage contract for Hub device identity, pairing invitations,
+ * enrolled devices, snapshots, and remote operation routing.
+ */
+export interface DevicesStorage {
+  readonly id: string;
+  readonly name: string;
+  issueInvitation(ownerId?: string): Promise<string>;
+  redeem(code: string, id: string, name: string, token: string): Promise<{ hubId: string }>;
+  enroll(
+    id: string,
+    name: string,
+    token: string,
+    ownerId?: string,
+  ): Promise<{ hubId: string; ownerId?: string }>;
+  authorized(id: string, token: string): Promise<boolean>;
+  snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void>;
+  updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
+  pruneOffline(
+    maxAgeMs: number,
+    isOnline: (id: string) => boolean,
+  ): Promise<Array<{ id: string; sessions: Session[] }>>;
+  list(ownerId?: string): Promise<PairedDevice[]>;
+  get(id: string): Promise<PairedDevice | undefined>;
+  rename(id: string, label: string): Promise<string>;
+  revoke(id: string): Promise<boolean>;
+  operationRoute(id: string): Promise<RemoteOperationRoute | undefined>;
+  registerOperation(
+    id: string,
+    device: string,
+    session: string,
+    kind: string,
+    payload: unknown,
+  ): Promise<void>;
+  joined(): Promise<JoinedHub | undefined>;
+  beginPair(origin: string, id: string, code: string, pin?: string): Promise<PendingPair>;
+  clearRejectedPair(pending: PendingPair): Promise<void>;
+  join(hub: JoinedHub): Promise<void>;
+  eventCursor(hubId: string, epoch: string, initial: number): Promise<number>;
+  saveEventCursor(hubId: string, epoch: string, cursor: number): Promise<void>;
+  leave(): Promise<void>;
+  ping(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+/**
+ * Narrow async storage contract for Hub send idempotency journal, master access token,
+ * password/share auth, SessionGrant capability tokens, permission locks, and session isolation.
+ */
+export interface JournalStorage {
+  readonly token: string;
+  readonly directory: string;
+  generatedPassword(): Promise<string | undefined>;
+  sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
+  sessionProviders(source: string): SessionProvidersHandle;
+  rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void>;
+  sessionPermissionMode(sessionId: string): Promise<string | undefined>;
+  lockSessionPermissionMode(
+    sessionId: string,
+    maxPermissionMode: string,
+  ): Promise<SessionPermissionLock>;
+  sessionPermissionLock(sessionId: string): Promise<SessionPermissionLock | undefined>;
+  allSessionPermissionLocks(): Promise<Map<string, SessionPermissionLock>>;
+  setSessionIsolation(
+    sessionId: string,
+    input: SetSessionIsolationInput,
+  ): Promise<SessionIsolationMetadata>;
+  sessionIsolation(sessionId: string): Promise<SessionIsolationMetadata | undefined>;
+  allSessionIsolations(): Promise<Map<string, SessionIsolationMetadata>>;
+  issueAccessLink(): Promise<string>;
+  redeemAccessLink(invite: string): Promise<string>;
+  issueBrowserGrant(): Promise<string>;
+  hasBrowserGrant(grant: string): Promise<boolean>;
+  passwordVerifier(): Promise<string | undefined>;
+  takePasswordAttempt(): Promise<void>;
+  issuePasswordSession(verifier: string): Promise<string | undefined>;
+  hasPasswordSession(token: string): Promise<boolean>;
+  createSessionShare(
+    sessionId: string,
+    mode: ShareMode,
+    verifier: string,
+    expiresAtMs: number | null,
+  ): Promise<SessionShare>;
+  listSessionShares(sessionId: string): Promise<SessionShare[]>;
+  getSessionShare(shareId: string): Promise<StoredSessionShare | undefined>;
+  updateSessionSharePassword(
+    sessionId: string,
+    shareId: string,
+    verifier: string,
+  ): Promise<boolean>;
+  revokeSessionShare(sessionId: string, shareId: string): Promise<boolean>;
+  issueShareSession(
+    shareId: string,
+    expectedVerifier: string,
+  ): Promise<IssuedShareSession | undefined>;
+  resolveShareSession(token: string): Promise<ShareGrant | undefined>;
+  issueSessionGrant(
+    sessionId: string,
+    mode?: ShareMode,
+    options?: { ttlSeconds?: number; subject?: string },
+  ): Promise<IssuedSessionGrant>;
+  resolveSessionGrant(token: string): Promise<ShareGrant | undefined>;
+  listSessionGrants(sessionId: string): Promise<SessionGrantSummary[]>;
+  revokeSessionGrant(sessionId: string, grantId: string): Promise<boolean>;
+  dispatch(
+    session: string,
+    text: string,
+    id: string,
+    send: () => Promise<Receipt>,
+    scope: JournalDispatchScope,
+  ): Promise<Receipt>;
+  hasOperation(requestId: string): Promise<boolean>;
+  operation(
+    requestId: string,
+    authorize?: (session: string, cwd: string) => MaybePromise<void>,
+  ): Promise<Operation>;
+  attentionDismissals(scope?: string): Promise<Record<string, string>>;
+  dismissAttention(
+    items: readonly { sessionId: string; updatedAt: string }[],
+    scope?: string,
+  ): Promise<Record<string, string>>;
+  restoreAttention(sessionIds?: readonly string[], scope?: string): Promise<Record<string, string>>;
+  ping(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+/**
+ * Pluggable Hub persistence container (RFC-5 Phase 1: `devices` + `journal`).
+ * Phase 2 can extend this interface with optional `events` and plugin storage adapters.
+ */
+export interface PierHubStorage {
+  readonly driver: StorageDriver;
+  readonly devices: DevicesStorage;
+  readonly journal: JournalStorage;
+  /** Initialize connections, run schema migrations, and load durable Hub identity/tokens. */
+  init(): Promise<void>;
+  /** Verify backing storage connectivity (used by `GET /readyz`). */
+  ping(): Promise<boolean>;
+  /** Gracefully close owned connections/handles without terminating externally managed pools. */
+  close(): Promise<void>;
+}
+
+/** Minimal SQL query result shape compatible with `pg` (`QueryResult`) and embedded PG drivers. */
+export interface SqlQueryResult<TRow extends Record<string, unknown> = Record<string, unknown>> {
+  readonly rows: readonly TRow[];
+  readonly rowCount?: number | null;
+}
+
+/** Parameterized SQL executor (`$1, $2, ...`) compatible with `pg.Pool`, `pg.PoolClient`, and custom queryables. */
+export interface SqlExecutor {
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    text: string,
+    values?: readonly unknown[],
+  ): Promise<SqlQueryResult<TRow>>;
+}
+
+/** Checked-out pooled client compatible with `pg.PoolClient`. */
+export interface PgPoolClientLike extends SqlExecutor {
+  release(err?: Error | boolean): void;
+}
+
+/** Connection pool interface structurally compatible with `pg.Pool`. */
+export interface PgPoolLike extends SqlExecutor {
+  connect(): Promise<PgPoolClientLike>;
+  end(): Promise<void>;
+}
+
+export type PgSslMode = 'disable' | 'require' | 'verify-ca' | 'verify-full' | 'no-verify';
+
+export interface PgTlsOptions {
+  rejectUnauthorized?: boolean;
+  ca?: string | Buffer | readonly (string | Buffer)[];
+  cert?: string | Buffer;
+  key?: string | Buffer;
+  servername?: string;
+}
+
+export type PgSslOption = boolean | PgSslMode | PgTlsOptions;
+
+export interface SqliteStorageOptions {
+  /** Local state directory for `devices.sqlite`, `journal.sqlite`, and session lock files. */
+  stateDir: string;
+  /** Optional Hub display name (defaults to machine hostname). */
+  name?: string;
+}
+
+/**
+ * Vendor-neutral PostgreSQL connection & pool options for `createPostgresHubStorage`.
+ * Supports standard `connectionString`, TLS/SSL, custom `schema`, dynamic short-lived token
+ * callbacks (`password: () => Promise<string>`), and externally managed `pool` / `executor`.
+ */
+export interface PostgresStorageOptions {
+  /** Local state directory for Phase 1 local files (`events.sqlite`, `providers.sqlite`). */
+  stateDir: string;
+  /** Optional Hub display name (defaults to machine hostname). */
+  name?: string;
+  /** Standard PostgreSQL connection URI (`postgres://...` or `postgresql://...`). */
+  connectionString?: string;
+  /** Discrete connection fields (override corresponding parts of `connectionString`). */
+  host?: string;
+  port?: number;
+  database?: string;
+  user?: string;
+  /** Static password or async callback for cloud IAM short-lived tokens (`pg.PoolConfig.password`). */
+  password?: string | (() => string | Promise<string>);
+  /** TLS/SSL mode or Node TLS options (overrides `sslmode` in `connectionString` when set). */
+  ssl?: PgSslOption;
+  /** Target PostgreSQL schema name (default `'public'`; validated SQL identifier). */
+  schema?: string;
+  /** Externally managed `pg.Pool` (or compatible pool) provided by the host application. */
+  pool?: PgPoolLike;
+  /** Externally managed single `SqlExecutor` (e.g., custom queryable or embedded Postgres). */
+  executor?: SqlExecutor;
+  /** Whether `storage.close()` should call `pool.end()` for an externally provided `pool` (default `false`). */
+  closePoolOnClose?: boolean;
+  /** Pool size / timeout tuning when Hub creates its own internal `pg.Pool`. */
+  max?: number;
+  idleTimeoutMillis?: number;
+  connectionTimeoutMillis?: number;
+  applicationName?: string;
+}
+
+/** Database options passed via `createPierHub({ database })` without duplicating `stateDir` / `name`. */
+export type HubDatabaseOptions = Omit<PostgresStorageOptions, 'stateDir' | 'name'>;
+
+/** Any synchronous or asynchronous device store accepted at daemon constructor boundaries. */
+export type DevicesStoreInput =
+  | DevicesStorage
+  | {
+      readonly id: string;
+      readonly name: string;
+      issueInvitation(ownerId?: string): MaybePromise<string>;
+      redeem(
+        code: string,
+        id: string,
+        name: string,
+        token: string,
+      ): MaybePromise<{ hubId: string }>;
+      enroll(
+        id: string,
+        name: string,
+        token: string,
+        ownerId?: string,
+      ): MaybePromise<{ hubId: string; ownerId?: string }>;
+      authorized(id: string, token: string): MaybePromise<boolean>;
+      snapshot(id: string, sessions: Session[], issues: SessionList['issues']): MaybePromise<void>;
+      updateMetadata(
+        id: string,
+        meta: { platform?: string; nodeVersion?: string },
+      ): MaybePromise<void>;
+      pruneOffline(
+        maxAgeMs: number,
+        isOnline: (id: string) => boolean,
+      ): MaybePromise<Array<{ id: string; sessions: Session[] }>>;
+      list(ownerId?: string): MaybePromise<PairedDevice[]>;
+      get(id: string): MaybePromise<PairedDevice | undefined>;
+      rename(id: string, label: string): MaybePromise<string>;
+      revoke(id: string): MaybePromise<boolean>;
+      operationRoute(id: string): MaybePromise<RemoteOperationRoute | undefined>;
+      registerOperation(
+        id: string,
+        device: string,
+        session: string,
+        kind: string,
+        payload: unknown,
+      ): MaybePromise<void>;
+      joined(): MaybePromise<JoinedHub | undefined>;
+      beginPair(origin: string, id: string, code: string, pin?: string): MaybePromise<PendingPair>;
+      clearRejectedPair(pending: PendingPair): MaybePromise<void>;
+      join(hub: JoinedHub): MaybePromise<void>;
+      eventCursor(hubId: string, epoch: string, initial: number): MaybePromise<number>;
+      saveEventCursor(hubId: string, epoch: string, cursor: number): MaybePromise<void>;
+      leave(): MaybePromise<void>;
+      ping(): MaybePromise<boolean>;
+      close(): MaybePromise<void>;
+    };
+
+/** Any synchronous or asynchronous send journal accepted at daemon constructor boundaries. */
+export type JournalStoreInput =
+  | JournalStorage
+  | {
+      readonly token: string;
+      readonly directory: string;
+      generatedPassword(): MaybePromise<string | undefined>;
+      sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
+      sessionProviders(source: string): SessionProvidersHandle;
+      rememberSessionPermissionMode(sessionId: string, mode: string): MaybePromise<void>;
+      sessionPermissionMode(sessionId: string): MaybePromise<string | undefined>;
+      lockSessionPermissionMode(
+        sessionId: string,
+        maxPermissionMode: string,
+      ): MaybePromise<SessionPermissionLock>;
+      sessionPermissionLock(sessionId: string): MaybePromise<SessionPermissionLock | undefined>;
+      allSessionPermissionLocks(): MaybePromise<Map<string, SessionPermissionLock>>;
+      setSessionIsolation(
+        sessionId: string,
+        input: SetSessionIsolationInput,
+      ): MaybePromise<SessionIsolationMetadata>;
+      sessionIsolation(sessionId: string): MaybePromise<SessionIsolationMetadata | undefined>;
+      allSessionIsolations(): MaybePromise<Map<string, SessionIsolationMetadata>>;
+      issueAccessLink(): MaybePromise<string>;
+      redeemAccessLink(invite: string): MaybePromise<string>;
+      issueBrowserGrant(): MaybePromise<string>;
+      hasBrowserGrant(grant: string): MaybePromise<boolean>;
+      passwordVerifier(): MaybePromise<string | undefined>;
+      takePasswordAttempt(): MaybePromise<void>;
+      issuePasswordSession(verifier: string): MaybePromise<string | undefined>;
+      hasPasswordSession(token: string): MaybePromise<boolean>;
+      createSessionShare(
+        sessionId: string,
+        mode: ShareMode,
+        verifier: string,
+        expiresAtMs: number | null,
+      ): MaybePromise<SessionShare>;
+      listSessionShares(sessionId: string): MaybePromise<SessionShare[]>;
+      getSessionShare(shareId: string): MaybePromise<StoredSessionShare | undefined>;
+      updateSessionSharePassword(
+        sessionId: string,
+        shareId: string,
+        verifier: string,
+      ): MaybePromise<boolean>;
+      revokeSessionShare(sessionId: string, shareId: string): MaybePromise<boolean>;
+      issueShareSession(
+        shareId: string,
+        expectedVerifier: string,
+      ): MaybePromise<IssuedShareSession | undefined>;
+      resolveShareSession(token: string): MaybePromise<ShareGrant | undefined>;
+      issueSessionGrant(
+        sessionId: string,
+        mode?: ShareMode,
+        options?: { ttlSeconds?: number; subject?: string },
+      ): MaybePromise<IssuedSessionGrant>;
+      resolveSessionGrant(token: string): MaybePromise<ShareGrant | undefined>;
+      listSessionGrants(sessionId: string): MaybePromise<SessionGrantSummary[]>;
+      revokeSessionGrant(sessionId: string, grantId: string): MaybePromise<boolean>;
+      dispatch(
+        session: string,
+        text: string,
+        id: string,
+        send: () => Promise<Receipt>,
+        scope: JournalDispatchScope,
+      ): Promise<Receipt>;
+      hasOperation(requestId: string): MaybePromise<boolean>;
+      operation(
+        requestId: string,
+        authorize?: (session: string, cwd: string) => MaybePromise<void>,
+      ): MaybePromise<Operation>;
+      attentionDismissals(scope?: string): MaybePromise<Record<string, string>>;
+      dismissAttention(
+        items: readonly { sessionId: string; updatedAt: string }[],
+        scope?: string,
+      ): MaybePromise<Record<string, string>>;
+      restoreAttention(
+        sessionIds?: readonly string[],
+        scope?: string,
+      ): MaybePromise<Record<string, string>>;
+      ping(): MaybePromise<boolean>;
+      close(): MaybePromise<void>;
+    };

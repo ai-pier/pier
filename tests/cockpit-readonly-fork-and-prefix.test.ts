@@ -548,7 +548,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubDir,
       name: 'PrefixHub',
       publicCertPem: proxyCert,
@@ -864,7 +864,7 @@ test(
       webhookSecret,
     });
 
-    let hub = createPierHub({
+    let hub = await createPierHub({
       stateDir: hubDir,
       name: 'MultiTenantHub',
       bindings: [{ adapter: localCodex.adapter, source: hubDir }],
@@ -1263,7 +1263,7 @@ test(
     // 4n. Hub restart persistence: lock & isolation metadata survive intact in pier.sqlite!
     const oldPort = Number(new URL(hubUrlStr).port);
     await hub.close();
-    hub = createPierHub({
+    hub = await createPierHub({
       stateDir: hubDir,
       name: 'MultiTenantHub',
       bindings: [{ adapter: localCodex.adapter, source: hubDir }],

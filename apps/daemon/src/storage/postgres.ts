@@ -1,0 +1,402 @@
+import { mkdirSync } from 'node:fs';
+import type { PoolConfig } from 'pg';
+import { requirePrivateStateDirectory } from '@ai-pier/core/local';
+import { PostgresDevicesStorage } from './postgres-devices.ts';
+import { PostgresJournalStorage } from './postgres-journal.ts';
+import {
+  postgresTables,
+  runPostgresMigrations,
+  validatePostgresSchema,
+} from './postgres-schema.ts';
+import type {
+  PgPoolClientLike,
+  PgPoolLike,
+  PgSslOption,
+  PierHubStorage,
+  PostgresStorageOptions,
+  SqlExecutor,
+  SqlQueryResult,
+} from './types.ts';
+
+export interface PgRunner {
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<SqlQueryResult<TRow>>;
+  transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  ping(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+const VALID_PG_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
+const VALID_SSL_MODES = new Set(['disable', 'require', 'verify-ca', 'verify-full', 'no-verify']);
+
+export function validatePostgresConnectionString(connectionString: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error('Invalid PostgreSQL connection string: malformed URL');
+  }
+  if (!VALID_PG_PROTOCOLS.has(parsed.protocol)) {
+    throw new Error(
+      `Invalid PostgreSQL connection string: unsupported protocol "${parsed.protocol}" (expected postgres: or postgresql:)`,
+    );
+  }
+  return parsed;
+}
+
+export function redactPostgresUrl(connectionString?: string): string {
+  if (!connectionString) return 'postgres://<configured>';
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname || 'localhost';
+    const port = parsed.port ? `:${parsed.port}` : '';
+    const db = parsed.pathname || '';
+    return `${parsed.protocol}//${host}${port}${db}`;
+  } catch {
+    return 'postgres://<invalid>';
+  }
+}
+
+export function normalizePgSslOption(ssl: PgSslOption | undefined): PoolConfig['ssl'] | undefined {
+  if (ssl === undefined) return undefined;
+  if (typeof ssl === 'boolean') return ssl;
+  if (typeof ssl === 'string') {
+    const mode = ssl.trim().toLowerCase();
+    if (!VALID_SSL_MODES.has(mode)) {
+      throw new Error(
+        `Invalid PostgreSQL SSL mode "${ssl}": expected disable, require, verify-ca, verify-full, or no-verify`,
+      );
+    }
+    if (mode === 'disable') return false;
+    if (mode === 'no-verify') return { rejectUnauthorized: false };
+    return { rejectUnauthorized: true };
+  }
+  return {
+    ...(ssl.rejectUnauthorized !== undefined && { rejectUnauthorized: ssl.rejectUnauthorized }),
+    ...(ssl.ca !== undefined && {
+      ca: Array.isArray(ssl.ca) ? Array.from(ssl.ca) : (ssl.ca as string | Buffer),
+    }),
+    ...(ssl.cert !== undefined && { cert: ssl.cert }),
+    ...(ssl.key !== undefined && { key: ssl.key }),
+    ...(ssl.servername !== undefined && { servername: ssl.servername }),
+  };
+}
+
+function buildPoolConfig(options: PostgresStorageOptions): PoolConfig {
+  const ssl = normalizePgSslOption(options.ssl);
+  const base: PoolConfig = {
+    max: options.max ?? 10,
+    idleTimeoutMillis: options.idleTimeoutMillis ?? 30_000,
+    connectionTimeoutMillis: options.connectionTimeoutMillis ?? 10_000,
+    application_name: options.applicationName ?? 'ai-pier-hub',
+  };
+
+  const hasExplicitOverrides =
+    options.host !== undefined ||
+    options.port !== undefined ||
+    options.database !== undefined ||
+    options.user !== undefined ||
+    options.password !== undefined ||
+    ssl !== undefined;
+
+  if (options.connectionString && !hasExplicitOverrides) {
+    return {
+      ...base,
+      connectionString: options.connectionString,
+    };
+  }
+
+  // Note: pg's ConnectionParameters does `Object.assign({}, config, parse(connectionString))`,
+  // which overwrites an explicit async `password()` callback or `ssl` option with the URL's
+  // empty `password: ''` or `sslmode`. Expand the URL into discrete fields before applying
+  // explicit overrides so dynamic IAM token callbacks and SSL overrides always take precedence.
+  const config: PoolConfig = { ...base };
+  if (options.connectionString) {
+    const url = validatePostgresConnectionString(options.connectionString);
+    const queryHost = url.searchParams.get('host');
+    if (url.hostname) config.host = decodeURIComponent(url.hostname);
+    else if (queryHost) config.host = queryHost;
+    if (url.port) config.port = Number(url.port);
+    const rawPath = url.pathname.replace(/^\/+/, '');
+    if (rawPath) config.database = decodeURIComponent(rawPath);
+    if (url.username) config.user = decodeURIComponent(url.username);
+    if (url.password) config.password = decodeURIComponent(url.password);
+    const urlSslMode = url.searchParams.get('sslmode');
+    if (urlSslMode && ssl === undefined) {
+      config.ssl = normalizePgSslOption(
+        (urlSslMode.toLowerCase() === 'prefer' ? 'require' : urlSslMode) as PgSslOption,
+      );
+    }
+    const urlAppName = url.searchParams.get('application_name');
+    if (urlAppName && !options.applicationName) {
+      config.application_name = urlAppName;
+    }
+  }
+
+  if (options.host !== undefined) config.host = options.host;
+  if (options.port !== undefined) config.port = options.port;
+  if (options.database !== undefined) config.database = options.database;
+  if (options.user !== undefined) config.user = options.user;
+  if (options.password !== undefined) config.password = options.password;
+  if (ssl !== undefined) config.ssl = ssl;
+
+  return config;
+}
+
+class PoolPgRunner implements PgRunner {
+  private readonly pool: PgPoolLike;
+  private readonly closeOwnedPool: boolean;
+  private closed = false;
+
+  constructor(pool: PgPoolLike, closeOwnedPool: boolean) {
+    this.pool = pool;
+    this.closeOwnedPool = closeOwnedPool;
+  }
+
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<SqlQueryResult<TRow>> {
+    return this.pool.query<TRow>(sql, params);
+  }
+
+  async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    const client: PgPoolClientLike = await this.pool.connect();
+    let failed = false;
+    try {
+      await client.query('BEGIN');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      failed = true;
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Prefer propagating the original transaction error.
+      }
+      throw error;
+    } finally {
+      client.release(failed);
+    }
+  }
+
+  async ping(): Promise<boolean> {
+    if (this.closed) return false;
+    try {
+      const res = await this.pool.query<{ ok: number }>('SELECT 1 AS ok');
+      return res.rows.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.closeOwnedPool) {
+      await this.pool.end();
+    }
+  }
+}
+
+class SingleExecutorPgRunner implements PgRunner {
+  private readonly executor: SqlExecutor;
+  private txTail: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  constructor(executor: SqlExecutor) {
+    this.executor = executor;
+  }
+
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<SqlQueryResult<TRow>> {
+    return this.executor.query<TRow>(sql, params);
+  }
+
+  async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    const previous = this.txTail;
+    let releaseQueue!: () => void;
+    this.txTail = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    await previous;
+    try {
+      await this.executor.query('BEGIN');
+      try {
+        const result = await fn(this.executor);
+        await this.executor.query('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          await this.executor.query('ROLLBACK');
+        } catch {
+          // Prefer propagating the original transaction error.
+        }
+        throw error;
+      }
+    } finally {
+      releaseQueue();
+    }
+  }
+
+  async ping(): Promise<boolean> {
+    if (this.closed) return false;
+    try {
+      const res = await this.executor.query<{ ok: number }>('SELECT 1 AS ok');
+      return res.rows.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+}
+
+export function createPostgresHubStorage(options: PostgresStorageOptions): PierHubStorage {
+  const schema = validatePostgresSchema(options.schema);
+  if (options.connectionString) {
+    validatePostgresConnectionString(options.connectionString);
+  }
+  if (options.ssl !== undefined) {
+    normalizePgSslOption(options.ssl);
+  }
+  if (!options.pool && !options.executor && !options.connectionString && !options.host) {
+    throw new Error(
+      'Invalid PostgreSQL storage configuration: provide connectionString, host, pool, or executor',
+    );
+  }
+  if (options.pool && options.executor) {
+    throw new Error(
+      'Invalid PostgreSQL storage configuration: cannot specify both pool and executor',
+    );
+  }
+
+  const tables = postgresTables(schema);
+  let runner: PgRunner | undefined;
+  let devicesImpl: PostgresDevicesStorage | undefined;
+  let journalImpl: PostgresJournalStorage | undefined;
+  let initPromise: Promise<void> | undefined;
+  let closed = false;
+
+  const requireDevices = (): PostgresDevicesStorage => {
+    if (!devicesImpl) {
+      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
+    }
+    return devicesImpl;
+  };
+  const requireJournal = (): PostgresJournalStorage => {
+    if (!journalImpl) {
+      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
+    }
+    return journalImpl;
+  };
+
+  // Stable proxy delegates so `storage.devices` / `storage.journal` references remain valid before/after init.
+  const devicesProxy = new Proxy({} as PostgresDevicesStorage, {
+    get(_target, prop) {
+      const target = requireDevices();
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const journalProxy = new Proxy({} as PostgresJournalStorage, {
+    get(_target, prop) {
+      const target = requireJournal();
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  return {
+    driver: 'postgres',
+    devices: devicesProxy,
+    journal: journalProxy,
+    async init() {
+      if (closed) {
+        throw new Error('Cannot initialize PostgresHubStorage after close()');
+      }
+      if (!initPromise) {
+        initPromise = (async () => {
+          mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+          requirePrivateStateDirectory(options.stateDir);
+
+          let createdRunner: PgRunner;
+          let createdInternalPool = false;
+          if (options.pool) {
+            createdRunner = new PoolPgRunner(options.pool, options.closePoolOnClose === true);
+          } else if (options.executor) {
+            createdRunner = new SingleExecutorPgRunner(options.executor);
+          } else {
+            const pgMod = await import('pg');
+            const PoolCtor = pgMod.Pool ?? pgMod.default?.Pool;
+            if (!PoolCtor) {
+              throw new Error('Failed to load pg.Pool from the installed "pg" package');
+            }
+            const poolConfig = buildPoolConfig(options);
+            const pool = new PoolCtor(poolConfig);
+            pool.on('error', () => {
+              // Prevent unhandled error events on idle pooled clients; active queries surface errors directly.
+            });
+            createdRunner = new PoolPgRunner(pool as unknown as PgPoolLike, true);
+            createdInternalPool = true;
+          }
+
+          try {
+            // Fail-fast connectivity & authentication probe before running migrations.
+            await createdRunner.query('SELECT 1 AS ok');
+            await runPostgresMigrations((fn) => createdRunner.transaction(fn), schema);
+            const devices = new PostgresDevicesStorage(createdRunner, tables, options.name);
+            const journal = new PostgresJournalStorage(createdRunner, tables, options.stateDir);
+            await devices.init();
+            await journal.init();
+            runner = createdRunner;
+            devicesImpl = devices;
+            journalImpl = journal;
+          } catch (error) {
+            if (createdInternalPool) {
+              await createdRunner.close().catch(() => {});
+            }
+            initPromise = undefined;
+            const target = options.pool
+              ? 'injected pool'
+              : options.executor
+                ? 'injected executor'
+                : redactPostgresUrl(
+                    options.connectionString ??
+                      (options.host
+                        ? `postgres://${options.host}:${options.port ?? 5432}/${options.database ?? ''}`
+                        : undefined),
+                  );
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error(`Failed to initialize PostgreSQL storage (${target}): ${detail}`, {
+              cause: error,
+            });
+          }
+        })();
+      }
+      await initPromise;
+    },
+    async ping() {
+      if (closed || !runner) return false;
+      return runner.ping();
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      try {
+        await journalImpl?.close();
+        await devicesImpl?.close();
+      } finally {
+        await runner?.close();
+      }
+    },
+  };
+}

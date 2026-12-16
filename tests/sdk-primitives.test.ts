@@ -511,7 +511,7 @@ test(
     assert.ok(addr && typeof addr === 'object');
     const hostOrigin = `http://127.0.0.1:${addr.port}`;
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubDir,
       name: 'primitives-test-hub',
       bindings: [{ adapter: mock.adapter, source: projectDir }],
@@ -1610,7 +1610,7 @@ test(
     assert.ok(hostAddr && typeof hostAddr === 'object');
     const hostOrigin = `http://127.0.0.1:${hostAddr.port}`;
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubDir,
       name: 'dq-test-hub',
       bindings: [{ adapter, source: projectDir }],

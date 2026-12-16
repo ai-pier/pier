@@ -1,0 +1,1139 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createConnection, createServer, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { PGlite } from '@electric-sql/pglite';
+import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
+import { Pool } from 'pg';
+import {
+  PierError,
+  type Adapter,
+  type NativeSession,
+  type Session,
+} from '../packages/core/src/index.ts';
+import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
+import {
+  createHubStorage,
+  createPierHub,
+  createPostgresHubStorage,
+  createSqliteHubStorage,
+  type PierHubStorage,
+} from '../packages/hub/src/index.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { pairWithCode } from '../apps/daemon/src/device-pairing.ts';
+
+const execFileAsync = promisify(execFile);
+
+interface PgFixture {
+  db: PGlite;
+  server: PGLiteSocketServer;
+  host: string;
+  port: number;
+  connectionString: string;
+  close(): Promise<void>;
+}
+
+async function startEmbeddedPostgres(): Promise<PgFixture> {
+  const db = new PGlite();
+  await db.waitReady;
+  const server = new PGLiteSocketServer({ db, host: '127.0.0.1', port: 0, maxConnections: 16 });
+  await server.start();
+  const [host, portRaw] = server.getServerConn().split(':');
+  const port = Number(portRaw);
+  return {
+    db,
+    server,
+    host,
+    port,
+    connectionString: `postgres://postgres@${host}:${port}/postgres`,
+    async close() {
+      await server.stop();
+      await db.close();
+    },
+  };
+}
+
+/**
+ * Minimal PG v3 CleartextPassword auth proxy in front of PGLiteSocketServer so real `pg.Pool`
+ * clients execute the full authentication handshake and invoke `password: async () => token`.
+ */
+async function startCleartextAuthProxy(
+  upstreamHost: string,
+  upstreamPort: number,
+  expectedToken: () => string,
+): Promise<{ port: number; receivedPasswords: string[]; close(): Promise<void> }> {
+  const receivedPasswords: string[] = [];
+  const sockets = new Set<Socket>();
+
+  const encodePgError = (code: string, message: string): Buffer => {
+    const payload = Buffer.concat([
+      Buffer.from('SERROR\0', 'utf8'),
+      Buffer.from(`C${code}\0`, 'utf8'),
+      Buffer.from(`M${message}\0`, 'utf8'),
+      Buffer.from([0]),
+    ]);
+    const out = Buffer.alloc(1 + 4 + payload.length);
+    out[0] = 0x45; // 'E' ErrorResponse
+    out.writeInt32BE(4 + payload.length, 1);
+    payload.copy(out, 5);
+    return out;
+  };
+
+  const server = createServer((client) => {
+    sockets.add(client);
+    let phase: 'startup' | 'password' | 'proxy' = 'startup';
+    let buffer = Buffer.alloc(0);
+    let savedStartup = Buffer.alloc(0);
+    let upstream: Socket | undefined;
+
+    client.on('close', () => {
+      sockets.delete(client);
+      upstream?.destroy();
+    });
+
+    const cleanup = () => {
+      upstream?.destroy();
+      client.destroy();
+    };
+    client.on('error', cleanup);
+
+    const onData = (chunk: Buffer) => {
+      if (phase === 'proxy') {
+        upstream?.write(chunk);
+        return;
+      }
+      buffer = Buffer.concat([buffer, chunk]);
+
+      while (true) {
+        if (phase === 'startup') {
+          if (buffer.length < 8) return;
+          const length = buffer.readInt32BE(0);
+          if (buffer.length < length) return;
+          const code = buffer.readInt32BE(4);
+          // Reject SSLRequest (80877103) with 'N' so client proceeds in cleartext on loopback.
+          if (length === 8 && code === 80877103) {
+            buffer = buffer.subarray(8);
+            client.write(Buffer.from('N', 'ascii'));
+            continue;
+          }
+          savedStartup = Buffer.from(buffer.subarray(0, length));
+          buffer = buffer.subarray(length);
+          phase = 'password';
+          // Send AuthenticationCleartextPassword ('R', len=8, authType=3).
+          const authReq = Buffer.alloc(9);
+          authReq[0] = 0x52; // 'R'
+          authReq.writeInt32BE(8, 1);
+          authReq.writeInt32BE(3, 5);
+          client.write(authReq);
+          continue;
+        }
+
+        if (phase === 'password') {
+          if (buffer.length < 5) return;
+          const msgType = buffer[0];
+          const msgLen = buffer.readInt32BE(1);
+          if (buffer.length < 1 + msgLen) return;
+          const body = buffer.subarray(5, 1 + msgLen);
+          buffer = buffer.subarray(1 + msgLen);
+          if (msgType !== 0x70) {
+            client.end(encodePgError('08P01', 'expected PasswordMessage'));
+            return;
+          }
+          const nul = body.indexOf(0);
+          const password = (nul >= 0 ? body.subarray(0, nul) : body).toString('utf8');
+          receivedPasswords.push(password);
+          if (password !== expectedToken()) {
+            client.end(encodePgError('28P01', 'password authentication failed for user'));
+            return;
+          }
+          phase = 'proxy';
+          upstream = createConnection({ host: upstreamHost, port: upstreamPort }, () => {
+            upstream!.write(savedStartup);
+            if (buffer.length > 0) {
+              upstream!.write(buffer);
+              buffer = Buffer.alloc(0);
+            }
+          });
+          upstream.on('data', (uChunk) => client.write(uChunk));
+          upstream.on('close', () => client.end());
+          upstream.on('error', cleanup);
+          return;
+        }
+      }
+    };
+
+    client.on('data', onData);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  return {
+    port: addr.port,
+    receivedPasswords,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function getClosedLoopbackPort(): Promise<number> {
+  const srv = createServer();
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const port = addr.port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+function makeSampleSession(id: string, agent: 'codex' | 'claude' = 'codex'): Session {
+  return {
+    id,
+    nativeId: id.split('.').pop()!,
+    agent,
+    cwd: '/workspace/demo',
+    title: 'Sample ' + id,
+    updatedAt: '2026-12-16T00:00:00.000Z',
+    activity: { state: 'idle' },
+  };
+}
+
+/**
+ * Symmetric contract suite executed identically against SQLite and PostgreSQL storage backends.
+ */
+async function runSymmetricStorageContract(
+  createBackend: () => Promise<{ storage: PierHubStorage; reopen: () => Promise<PierHubStorage> }>,
+) {
+  const { storage, reopen } = await createBackend();
+  try {
+    await storage.init();
+    // Idempotent second init() must succeed cleanly.
+    await storage.init();
+
+    assert.equal(await storage.ping(), true);
+    assert.equal(await storage.devices.ping(), true);
+    assert.equal(await storage.journal.ping(), true);
+    assert.ok(storage.devices.id.length > 0);
+    assert.ok(storage.journal.token.length >= 32);
+
+    const hubId = storage.devices.id;
+    const masterToken = storage.journal.token;
+
+    // -----------------------------------------------------------------------
+    // 1. DevicesStorage: invitations, concurrent one-time anti-replay, CRUD
+    // -----------------------------------------------------------------------
+    const raceCode = await storage.devices.issueInvitation('alice');
+    const raceDeviceIds = Array.from({ length: 5 }, () => randomUUID());
+    const raceTokens = raceDeviceIds.map(() => randomBytes(32).toString('base64url'));
+    const raceResults = await Promise.allSettled(
+      raceDeviceIds.map((devId, idx) =>
+        storage.devices.redeem(raceCode, devId, `Node-${idx}`, raceTokens[idx]),
+      ),
+    );
+    const winners = raceResults.filter((r) => r.status === 'fulfilled');
+    const losers = raceResults.filter((r) => r.status === 'rejected');
+    assert.equal(winners.length, 1, 'exactly one concurrent racer may redeem a one-time pair code');
+    assert.equal(losers.length, 4);
+    for (const loser of losers) {
+      assert.equal(loser.status, 'rejected');
+      assert.ok(loser.reason instanceof PierError);
+      assert.equal(loser.reason.code, 'pair_expired');
+      assert.equal(loser.reason.status, 410);
+    }
+
+    const winnerIdx = raceResults.findIndex((r) => r.status === 'fulfilled');
+    const aliceDeviceId = raceDeviceIds[winnerIdx];
+    const aliceDeviceToken = raceTokens[winnerIdx];
+    // Idempotent retry with identical (code, deviceId, token) succeeds.
+    assert.deepEqual(
+      await storage.devices.redeem(raceCode, aliceDeviceId, `Node-${winnerIdx}`, aliceDeviceToken),
+      { hubId },
+    );
+    assert.equal(await storage.devices.authorized(aliceDeviceId, aliceDeviceToken), true);
+    assert.equal(await storage.devices.authorized(aliceDeviceId, 'wrong-token'), false);
+
+    // Owner conflict protection on redeem & enroll.
+    const bobInvite = await storage.devices.issueInvitation('bob');
+    await assert.rejects(
+      () =>
+        storage.devices.redeem(
+          bobInvite,
+          aliceDeviceId,
+          'Hijack',
+          randomBytes(32).toString('base64url'),
+        ),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'device_owner_conflict' && err.status === 409,
+    );
+    // Because hijack rolled back, bobInvite must still be usable by Bob's own device!
+    const bobDeviceId = randomUUID();
+    const bobDeviceToken = randomBytes(32).toString('base64url');
+    assert.deepEqual(
+      await storage.devices.redeem(bobInvite, bobDeviceId, 'Bob Linux', bobDeviceToken),
+      { hubId },
+    );
+
+    // Enroll refresh + owner conflict.
+    const bobRefreshedToken = randomBytes(32).toString('base64url');
+    const enrolled = await storage.devices.enroll(
+      bobDeviceId,
+      'Bob Devbox',
+      bobRefreshedToken,
+      'bob',
+    );
+    assert.deepEqual(enrolled, { hubId, ownerId: 'bob' });
+    assert.equal(await storage.devices.authorized(bobDeviceId, bobDeviceToken), false);
+    assert.equal(await storage.devices.authorized(bobDeviceId, bobRefreshedToken), true);
+    await assert.rejects(
+      () => storage.devices.enroll(bobDeviceId, 'Steal', bobRefreshedToken, 'charlie'),
+      (err: unknown) => err instanceof PierError && err.code === 'device_owner_conflict',
+    );
+
+    // Metadata, snapshots (preserving failed-agent sessions), list filtering, rename.
+    await storage.devices.updateMetadata(aliceDeviceId, {
+      platform: 'linux/x64',
+      nodeVersion: 'v24.17.0',
+    });
+    const sCodex = makeSampleSession('codex.111111111111111111111111.s1', 'codex');
+    const sClaude = makeSampleSession('claude.222222222222222222222222.s2', 'claude');
+    await storage.devices.snapshot(aliceDeviceId, [sCodex, sClaude], []);
+    // When claude reports an issue, its previous session snapshot must be preserved!
+    await storage.devices.snapshot(
+      aliceDeviceId,
+      [sCodex],
+      [{ agent: 'claude', code: 'source_unavailable', message: 'offline' }],
+    );
+    const aliceFetched = await storage.devices.get(aliceDeviceId);
+    assert.ok(aliceFetched);
+    assert.equal(aliceFetched.platform, 'linux/x64');
+    assert.equal(aliceFetched.nodeVersion, 'v24.17.0');
+    assert.equal(aliceFetched.sessions.length, 2);
+    assert.equal(aliceFetched.issues.length, 1);
+
+    assert.equal((await storage.devices.list()).length, 2);
+    assert.deepEqual(
+      (await storage.devices.list('alice')).map((d) => d.id),
+      [aliceDeviceId],
+    );
+    assert.equal(
+      await storage.devices.rename(aliceDeviceId, 'Alice Workstation'),
+      'Alice Workstation',
+    );
+    await assert.rejects(
+      () => storage.devices.rename(randomUUID(), 'Nope'),
+      (err: unknown) => err instanceof PierError && err.code === 'device_not_found',
+    );
+
+    // Remote operation routing idempotency + conflict detection.
+    const opId = randomUUID();
+    await storage.devices.registerOperation(opId, aliceDeviceId, sCodex.id, 'message', {
+      text: 'hi',
+    });
+    await storage.devices.registerOperation(opId, aliceDeviceId, sCodex.id, 'message', {
+      text: 'hi',
+    });
+    assert.equal((await storage.devices.operationRoute(opId))?.device, aliceDeviceId);
+    await assert.rejects(
+      () =>
+        storage.devices.registerOperation(opId, aliceDeviceId, sCodex.id, 'message', {
+          text: 'different',
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'request_conflict',
+    );
+
+    // Prune offline skips online devices and removes stale offline ones.
+    const pruned = await storage.devices.pruneOffline(0, (id) => id === aliceDeviceId);
+    assert.deepEqual(
+      pruned.map((item) => item.id),
+      [bobDeviceId],
+    );
+    assert.equal(await storage.devices.get(bobDeviceId), undefined);
+
+    // -----------------------------------------------------------------------
+    // 2. JournalStorage: permission locks, isolation, shares, grants, sends
+    // -----------------------------------------------------------------------
+    const lockedSessionId = 'codex.111111111111111111111111.locked-sess';
+    const initialLock = await storage.journal.lockSessionPermissionMode(lockedSessionId, 'auto');
+    assert.equal(initialLock.maxPermissionMode, 'auto');
+    // Idempotent repeat returns same lockedAt.
+    assert.deepEqual(
+      await storage.journal.lockSessionPermissionMode(lockedSessionId, 'auto'),
+      initialLock,
+    );
+    // Raising ceiling above lock is rejected with 403 permission_locked.
+    await assert.rejects(
+      () => storage.journal.lockSessionPermissionMode(lockedSessionId, 'full-access'),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'permission_locked' && err.status === 403,
+    );
+    // Tightening ceiling to read-only succeeds and updates remembered permission mode.
+    const tightened = await storage.journal.lockSessionPermissionMode(lockedSessionId, 'read-only');
+    assert.equal(tightened.maxPermissionMode, 'read-only');
+    assert.equal(await storage.journal.sessionPermissionMode(lockedSessionId), 'read-only');
+    // Remembering a mode above the lock is ignored.
+    await storage.journal.rememberSessionPermissionMode(lockedSessionId, 'full-access');
+    assert.equal(await storage.journal.sessionPermissionMode(lockedSessionId), 'read-only');
+    // Raising back to 'auto' is still forbidden.
+    await assert.rejects(
+      () => storage.journal.lockSessionPermissionMode(lockedSessionId, 'auto'),
+      (err: unknown) => err instanceof PierError && err.code === 'permission_locked',
+    );
+    assert.equal(
+      (await storage.journal.allSessionPermissionLocks()).get(lockedSessionId)?.maxPermissionMode,
+      'read-only',
+    );
+
+    // Hidden / ephemeral session isolation + delegatedOwnerId.
+    const iso = await storage.journal.setSessionIsolation(lockedSessionId, {
+      visibility: 'hidden',
+      ephemeral: true,
+      delegatedOwnerId: 'bob',
+    });
+    assert.equal(iso.visibility, 'hidden');
+    assert.equal(iso.ephemeral, true);
+    assert.equal(iso.delegatedOwnerId, 'bob');
+    assert.deepEqual(await storage.journal.sessionIsolation(lockedSessionId), iso);
+    assert.equal(
+      (await storage.journal.allSessionIsolations()).get(lockedSessionId)?.delegatedOwnerId,
+      'bob',
+    );
+
+    // SessionGrant lifecycle: validation, issue, resolve, list, revoke.
+    await assert.rejects(
+      () => storage.journal.issueSessionGrant(lockedSessionId, 'read-only', { ttlSeconds: 30 }),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_request',
+    );
+    const grant = await storage.journal.issueSessionGrant(lockedSessionId, 'read-only', {
+      ttlSeconds: 3600,
+      subject: 'reviewer@example.com',
+    });
+    const resolvedGrant = await storage.journal.resolveSessionGrant(grant.token);
+    assert.deepEqual(resolvedGrant, {
+      shareId: 'grant:' + grant.grantId,
+      grantId: grant.grantId,
+      sessionId: lockedSessionId,
+      mode: 'read-only',
+      subject: 'reviewer@example.com',
+    });
+    // resolveShareSession also resolves capability grants seamlessly.
+    assert.deepEqual(await storage.journal.resolveShareSession(grant.token), resolvedGrant);
+    assert.equal((await storage.journal.listSessionGrants(lockedSessionId)).length, 1);
+
+    // Password-protected SessionShare lifecycle.
+    const share = await storage.journal.createSessionShare(
+      lockedSessionId,
+      'reply',
+      'salt:hash-v1',
+      Date.now() + 3600_000,
+    );
+    assert.equal((await storage.journal.listSessionShares(lockedSessionId)).length, 1);
+    const shareSess = await storage.journal.issueShareSession(share.id, 'salt:hash-v1');
+    assert.ok(shareSess);
+    assert.equal((await storage.journal.resolveShareSession(shareSess.token))?.shareId, share.id);
+    // Rotating share password invalidates prior share sessions.
+    assert.equal(
+      await storage.journal.updateSessionSharePassword(lockedSessionId, share.id, 'salt:hash-v2'),
+      true,
+    );
+    assert.equal(await storage.journal.resolveShareSession(shareSess.token), undefined);
+    assert.equal(await storage.journal.revokeSessionShare(lockedSessionId, share.id), true);
+
+    // One-time access links & browser grants.
+    const inviteLink = await storage.journal.issueAccessLink();
+    assert.equal(await storage.journal.redeemAccessLink(inviteLink), masterToken);
+    await assert.rejects(
+      () => storage.journal.redeemAccessLink(inviteLink),
+      (err: unknown) => err instanceof PierError && err.code === 'access_link_expired',
+    );
+    const bGrant = await storage.journal.issueBrowserGrant();
+    assert.equal(await storage.journal.hasBrowserGrant(bGrant), true);
+
+    // Password auth + session + rate limit (20 allowed, 21st rejected with 429).
+    const genPw = await storage.journal.generatedPassword();
+    assert.ok(genPw && genPw.length === 20);
+    const verifier = await storage.journal.passwordVerifier();
+    assert.ok(verifier);
+    const pwSession = await storage.journal.issuePasswordSession(verifier);
+    assert.ok(pwSession);
+    assert.equal(await storage.journal.hasPasswordSession(pwSession), true);
+    for (let i = 0; i < 20; i++) {
+      await storage.journal.takePasswordAttempt();
+    }
+    await assert.rejects(
+      () => storage.journal.takePasswordAttempt(),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'login_rate_limited' && err.status === 429,
+    );
+
+    // SendJournal dispatch: idempotency, conflict, concurrent lock, failure persistence, operation lookup.
+    const req1 = randomUUID();
+    let sendCalls = 0;
+    const receipt1 = await storage.journal.dispatch(
+      lockedSessionId,
+      'hello world',
+      req1,
+      async () => {
+        sendCalls++;
+        return { nativeId: 'locked-sess', turnId: 'turn-1' };
+      },
+      { cwd: '/workspace/demo', kind: 'message', settings: { permissionMode: 'read-only' } },
+    );
+    assert.equal(sendCalls, 1);
+    assert.equal(receipt1.turnId, 'turn-1');
+    // Replaying identical requestId + payload returns persisted receipt without calling send().
+    const replay1 = await storage.journal.dispatch(
+      lockedSessionId,
+      'hello world',
+      req1,
+      async () => {
+        sendCalls++;
+        return { nativeId: 'locked-sess', turnId: 'turn-2' };
+      },
+      { cwd: '/workspace/demo', kind: 'message', settings: { permissionMode: 'read-only' } },
+    );
+    assert.equal(sendCalls, 1);
+    assert.deepEqual(replay1, receipt1);
+    // Reusing requestId with modified payload throws 409 request_conflict.
+    await assert.rejects(
+      () =>
+        storage.journal.dispatch(
+          lockedSessionId,
+          'tampered text',
+          req1,
+          async () => ({ nativeId: 'locked-sess', turnId: 'turn-3' }),
+          { cwd: '/workspace/demo', kind: 'message' },
+        ),
+      (err: unknown) => err instanceof PierError && err.code === 'request_conflict',
+    );
+    assert.equal(await storage.journal.hasOperation(req1), true);
+    const opRecord = await storage.journal.operation(req1);
+    assert.equal(opRecord.state, 'completed');
+    assert.equal(opRecord.receipt?.turnId, 'turn-1');
+
+    // Concurrent dispatch on the SAME session is rejected with 409 send_in_progress.
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const reqBusy1 = randomUUID();
+    const reqBusy2 = randomUUID();
+    const inFlight = storage.journal.dispatch(
+      lockedSessionId,
+      'slow message',
+      reqBusy1,
+      async () => {
+        await firstBlocked;
+        return { nativeId: 'locked-sess', turnId: 'turn-busy' };
+      },
+      { cwd: '/workspace/demo', kind: 'message' },
+    );
+    // Give the first dispatch a microtask to acquire the session lock.
+    await delay(30);
+    await assert.rejects(
+      () =>
+        storage.journal.dispatch(
+          lockedSessionId,
+          'concurrent message',
+          reqBusy2,
+          async () => ({ nativeId: 'locked-sess', turnId: 'turn-should-not-run' }),
+          { cwd: '/workspace/demo', kind: 'message' },
+        ),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'send_in_progress' && err.status === 409,
+    );
+    releaseFirst();
+    assert.equal((await inFlight).turnId, 'turn-busy');
+
+    // Attention dismissals + restore.
+    const dismissed = await storage.journal.dismissAttention(
+      [{ sessionId: lockedSessionId, updatedAt: '2026-12-16T01:00:00.000Z' }],
+      'alice',
+    );
+    assert.equal(dismissed[lockedSessionId], '2026-12-16T01:00:00.000Z');
+    const restored = await storage.journal.restoreAttention([lockedSessionId], 'alice');
+    assert.deepEqual(restored, {});
+
+    // Runtime sync caches (sessionMcp & sessionProviders).
+    const mcp = storage.journal.sessionMcp('codex:default', () => ({}));
+    mcp.remember('native-1', 'read-write');
+    assert.equal(mcp.access('native-1'), 'read-write');
+    const prov = storage.journal.sessionProviders('codex:default');
+    prov.remember('native-1', 'proxy-a');
+    assert.equal(prov.assigned('native-1'), 'proxy-a');
+
+    // Close and reopen a brand-new storage instance against the same durable store!
+    await storage.close();
+    assert.equal(await storage.ping(), false);
+
+    const reopened = await reopen();
+    try {
+      await reopened.init();
+      assert.equal(reopened.devices.id, hubId);
+      assert.equal(reopened.journal.token, masterToken);
+      assert.equal(await reopened.devices.authorized(aliceDeviceId, aliceDeviceToken), true);
+      assert.equal((await reopened.devices.get(aliceDeviceId))?.name, 'Alice Workstation');
+      assert.equal(
+        (await reopened.journal.sessionPermissionLock(lockedSessionId))?.maxPermissionMode,
+        'read-only',
+      );
+      assert.equal(
+        (await reopened.journal.sessionIsolation(lockedSessionId))?.delegatedOwnerId,
+        'bob',
+      );
+      assert.equal(
+        (await reopened.journal.resolveSessionGrant(grant.token))?.grantId,
+        grant.grantId,
+      );
+      assert.equal(await reopened.journal.revokeSessionGrant(lockedSessionId, grant.grantId), true);
+      assert.equal(await reopened.journal.resolveSessionGrant(grant.token), undefined);
+      assert.equal(
+        reopened.journal.sessionMcp('codex:default', () => ({})).access('native-1'),
+        'read-write',
+      );
+      assert.equal(
+        reopened.journal.sessionProviders('codex:default').assigned('native-1'),
+        'proxy-a',
+      );
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await storage.close();
+  }
+}
+
+test(
+  '1. Symmetric contract suite passes identically on SQLite, PostgreSQL (TCP pg.Pool), and PostgreSQL (SqlExecutor)',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-storage-contract-'));
+    const pg = await startEmbeddedPostgres();
+    t.after(async () => {
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // (a) SQLite backend
+    const sqliteDir = join(root, 'sqlite');
+    await mkdir(sqliteDir, { mode: 0o700 });
+    await runSymmetricStorageContract(async () => ({
+      storage: createSqliteHubStorage({ stateDir: sqliteDir, name: 'contract-hub' }),
+      reopen: async () => createSqliteHubStorage({ stateDir: sqliteDir, name: 'contract-hub' }),
+    }));
+
+    // (b) Real PostgreSQL over TCP wire protocol using real `pg.Pool` + custom schema.
+    // Note: PGlite is a single-session WASM backend, so max: 1 prevents PGLiteSocketServer
+    // from interleaving unnamed prepared statements across multiplexed connections.
+    const pgDir1 = join(root, 'pg-tcp-1');
+    const pgDir2 = join(root, 'pg-tcp-2');
+    await Promise.all([mkdir(pgDir1, { mode: 0o700 }), mkdir(pgDir2, { mode: 0o700 })]);
+    await runSymmetricStorageContract(async () => ({
+      storage: createPostgresHubStorage({
+        stateDir: pgDir1,
+        name: 'contract-hub',
+        connectionString: pg.connectionString,
+        schema: 'pier_contract_tcp',
+        max: 1,
+      }),
+      reopen: async () =>
+        createPostgresHubStorage({
+          stateDir: pgDir2,
+          name: 'contract-hub',
+          connectionString: pg.connectionString,
+          schema: 'pier_contract_tcp',
+          max: 1,
+        }),
+    }));
+
+    // Verify migration ledger recorded exactly version 1 in the custom schema.
+    const migRes = await pg.db.query<{ version: number; name: string }>(
+      'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations"',
+    );
+    assert.equal(migRes.rows.length, 1);
+    assert.equal(Number(migRes.rows[0].version), 1);
+    assert.equal(migRes.rows[0].name, '001_phase1_devices_and_journal');
+
+    // (c) Direct SqlExecutor injection (e.g. embedded PGlite / custom host queryable)
+    const execDir1 = join(root, 'pg-exec-1');
+    const execDir2 = join(root, 'pg-exec-2');
+    await Promise.all([mkdir(execDir1, { mode: 0o700 }), mkdir(execDir2, { mode: 0o700 })]);
+    await runSymmetricStorageContract(async () => ({
+      storage: createPostgresHubStorage({
+        stateDir: execDir1,
+        name: 'contract-hub',
+        executor: pg.db,
+        schema: 'pier_contract_exec',
+      }),
+      reopen: async () =>
+        createPostgresHubStorage({
+          stateDir: execDir2,
+          name: 'contract-hub',
+          executor: pg.db,
+          schema: 'pier_contract_exec',
+        }),
+    }));
+  },
+);
+
+test(
+  '2. Full Hub cross-restart persistence with PostgreSQL and brand-new empty stateDir',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-pg-restart-'));
+    const hubDir1 = join(root, 'hub-pod-1');
+    const hubDir2 = join(root, 'hub-pod-2');
+    const nodeDir = join(root, 'remote-node');
+    const workspaceDir = join(root, 'repo');
+    await Promise.all([
+      mkdir(hubDir1, { mode: 0o700 }),
+      mkdir(hubDir2, { mode: 0o700 }),
+      mkdir(nodeDir, { mode: 0o700 }),
+      mkdir(workspaceDir, { mode: 0o700 }),
+    ]);
+
+    const pg = await startEmbeddedPostgres();
+    t.after(async () => {
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // Shared in-memory native adapter simulating persistent native runtime transcripts across Hub pod restarts.
+    const nativeSessions = new Map<string, NativeSession>();
+    const sentModes: string[] = [];
+    const makeAdapter = (): Adapter => ({
+      agent: 'codex',
+      list: async () => [...nativeSessions.values()],
+      lookup: async (id) => {
+        const s = nativeSessions.get(id);
+        if (!s) throw new PierError('session_not_found', '会话不存在。', 404);
+        return s;
+      },
+      read: async (id) => {
+        const s = nativeSessions.get(id);
+        if (!s) throw new PierError('session_not_found', '会话不存在。', 404);
+        return {
+          session: s,
+          access: { mode: 'reply' },
+          messages: [{ id: 'm1', role: 'user', text: s.title }],
+        };
+      },
+      permissionModes: async () => [
+        { id: 'read-only', label: 'Read Only', description: 'Read only' },
+        { id: 'full-access', label: 'Full Access', description: 'Full access' },
+      ],
+      create: async (cwd, text, _images, settings) => {
+        const nativeId = randomUUID();
+        if (settings?.permissionMode) sentModes.push(settings.permissionMode);
+        nativeSessions.set(nativeId, {
+          nativeId,
+          cwd,
+          title: text,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'idle' },
+        });
+        return { nativeId, turnId: 'turn-create' };
+      },
+      send: async (nativeId, _text, _images, settings) => {
+        if (!nativeSessions.has(nativeId)) {
+          throw new PierError('session_not_found', '会话不存在。', 404);
+        }
+        if (settings?.permissionMode) sentModes.push(settings.permissionMode);
+        return { nativeId, turnId: 'turn-send' };
+      },
+    });
+
+    const policy = {
+      resolvePrincipal(req: { headers: Record<string, unknown> }) {
+        const auth = String(req.headers.authorization ?? '');
+        if (auth === 'Bearer user-bob') return { id: 'bob', role: 'user' as const };
+        if (auth === 'Bearer user-charlie') return { id: 'charlie', role: 'user' as const };
+        return undefined;
+      },
+    };
+
+    const pgEnv = {
+      ...process.env,
+      PIER_DATABASE_URL: pg.connectionString,
+      PIER_DATABASE_SCHEMA: 'pier_pod_restart',
+    };
+
+    // --- Hub Instance #1 ---
+    const hub1 = await createPierHub({
+      stateDir: hubDir1,
+      name: 'cloud-hub',
+      env: pgEnv,
+      bindings: [{ adapter: makeAdapter(), source: workspaceDir }],
+      policy,
+    });
+    assert.equal(hub1.storage.driver, 'postgres');
+    assert.equal(existsSync(join(hubDir1, 'devices.sqlite')), false);
+    assert.equal(existsSync(join(hubDir1, 'pier.sqlite')), false);
+
+    const hubUrl1 = await hub1.listen({ host: '127.0.0.1', port: 0 });
+    const readyz1 = await fetch(hubUrl1 + '/readyz');
+    assert.equal(readyz1.status, 200);
+
+    // 1. Pair a remote device on Hub #1 via pair code.
+    const nodeStore = new DevicesStore(nodeDir, 'Developer Laptop');
+    t.after(() => nodeStore.close());
+    const pairCode = await hub1.issuePairCode({ ownerId: 'alice', origin: hubUrl1 });
+    const paired = await pairWithCode(nodeStore, { origin: hubUrl1, code: pairCode.code });
+    assert.equal(paired.hubId, hub1.hubId);
+    const pairedCred = nodeStore.joined()!;
+    assert.ok(pairedCred.token);
+
+    // 2. Create a hidden ephemeral session with an unbreakable `read-only` lock & delegated owner Bob.
+    const admin1 = new PierClient({ baseUrl: hubUrl1, token: hub1.masterToken });
+    const created = await admin1.create(
+      'codex',
+      workspaceDir,
+      'Secret audit session',
+      randomUUID(),
+      {
+        maxPermissionMode: 'read-only',
+        visibility: 'hidden',
+        ephemeral: true,
+        delegatedOwnerId: 'bob',
+      },
+    );
+    assert.ok(created.sessionId);
+    const sessionId = created.sessionId!;
+
+    // 3. Issue a SessionGrant on Hub #1.
+    const grant = await hub1.issueSessionGrant(sessionId, {
+      mode: 'read-only',
+      ttlSeconds: 3600,
+      subject: 'external-auditor',
+    });
+
+    const originalHubId = hub1.hubId;
+    const originalMasterToken = hub1.masterToken;
+
+    // Shut down Hub #1 completely.
+    await hub1.close();
+
+    // --- Hub Instance #2: BRAND-NEW EMPTY stateDir, SAME PostgreSQL ---
+    const hub2 = await createPierHub({
+      stateDir: hubDir2,
+      name: 'cloud-hub',
+      env: pgEnv,
+      bindings: [{ adapter: makeAdapter(), source: workspaceDir }],
+      policy,
+    });
+    t.after(() => hub2.close());
+
+    assert.equal(hub2.storage.driver, 'postgres');
+    assert.equal(hub2.hubId, originalHubId, 'Hub UUID survives stateless pod replacement');
+    assert.equal(
+      hub2.masterToken,
+      originalMasterToken,
+      'Hub master token survives stateless pod replacement',
+    );
+    assert.equal(existsSync(join(hubDir2, 'devices.sqlite')), false);
+    assert.equal(existsSync(join(hubDir2, 'pier.sqlite')), false);
+
+    const hubUrl2 = await hub2.listen({ host: '127.0.0.1', port: 0 });
+    assert.equal((await fetch(hubUrl2 + '/readyz')).status, 200);
+
+    // 4. Original device credential authenticates against Hub #2 without re-pairing!
+    assert.equal(await hub2.hub.store.authorized(nodeStore.id, pairedCred.token), true);
+    const listedDevices = await hub2.listDevices('alice');
+    assert.deepEqual(
+      listedDevices.map((d) => ({ id: d.id, ownerId: d.ownerId })),
+      [{ id: nodeStore.id, ownerId: 'alice' }],
+    );
+
+    // 5. Permission ceiling lock survives restart: escalating to full-access returns 403 permission_locked!
+    const admin2 = new PierClient({ baseUrl: hubUrl2, token: originalMasterToken });
+    await assert.rejects(
+      () =>
+        admin2.send(sessionId, 'try escalate', randomUUID(), {
+          settings: { permissionMode: 'full-access' },
+        }),
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 403 && err.code === 'permission_locked',
+    );
+    // Sending within ceiling succeeds.
+    await admin2.send(sessionId, 'safe read-only query', randomUUID(), {
+      settings: { permissionMode: 'read-only' },
+    });
+
+    // 6. Hidden/ephemeral session isolation + delegatedOwnerId survives restart!
+    const defaultList = await admin2.list();
+    assert.equal(
+      defaultList.sessions.some((s) => s.id === sessionId),
+      false,
+      'hidden session stays filtered out of default catalog after restart',
+    );
+    const withHidden = await admin2.list({ includeHidden: true });
+    const foundHidden = withHidden.sessions.find((s) => s.id === sessionId);
+    assert.ok(foundHidden);
+    assert.equal(foundHidden.visibility, 'hidden');
+    assert.equal(foundHidden.ephemeral, true);
+    assert.equal(foundHidden.maxPermissionMode, 'read-only');
+
+    // Bob (delegatedOwnerId) can still read the hidden session; Charlie is denied 403!
+    const bobClient = new PierClient({ baseUrl: hubUrl2, token: 'user-bob' });
+    const bobDetail = await bobClient.read(sessionId);
+    assert.equal(bobDetail.session.id, sessionId);
+    assert.equal(bobDetail.session.visibility, 'hidden');
+    assert.equal(bobDetail.session.maxPermissionMode, 'read-only');
+
+    const charlieClient = new PierClient({ baseUrl: hubUrl2, token: 'user-charlie' });
+    await assert.rejects(
+      () => charlieClient.read(sessionId),
+      (err: unknown) => err instanceof PierClientError && err.status === 403,
+    );
+
+    // 7. Original SessionGrant token still works on Hub #2 and stops working immediately after revocation!
+    const grantClient = new PierClient({ baseUrl: hubUrl2, token: grant.token });
+    const grantRead = await grantClient.read(sessionId);
+    assert.equal(grantRead.session.id, sessionId);
+    assert.equal(await hub2.revokeSessionGrant(sessionId, grant.grantId), true);
+    await assert.rejects(
+      () => grantClient.read(sessionId),
+      (err: unknown) => err instanceof PierClientError && err.status === 401,
+    );
+  },
+);
+
+test(
+  '3. Fail-Fast validation rejects bad/unreachable PostgreSQL config without falling back to SQLite',
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-pg-failfast-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    // 3a. Invalid protocol
+    const badProtoDir = join(root, 'bad-proto');
+    await assert.rejects(
+      () =>
+        createPierHub({
+          stateDir: badProtoDir,
+          databaseUrl: 'mysql://127.0.0.1:3306/pier',
+        }),
+      /unsupported protocol/i,
+    );
+    assert.equal(existsSync(join(badProtoDir, 'devices.sqlite')), false);
+    assert.equal(existsSync(join(badProtoDir, 'pier.sqlite')), false);
+
+    // 3b. SQL injection / invalid schema identifier
+    const badSchemaDir = join(root, 'bad-schema');
+    await assert.rejects(
+      () =>
+        createPierHub({
+          stateDir: badSchemaDir,
+          databaseUrl: 'postgres://postgres@127.0.0.1:5432/pier',
+          database: { schema: 'public; DROP TABLE users;--' },
+        }),
+      /Invalid PostgreSQL schema/,
+    );
+
+    // 3c. Invalid SSL env value
+    const badSslDir = join(root, 'bad-ssl');
+    await assert.rejects(
+      () =>
+        createPierHub({
+          stateDir: badSslDir,
+          env: {
+            ...process.env,
+            PIER_DATABASE_URL: 'postgres://postgres@127.0.0.1:5432/pier',
+            PIER_DATABASE_SSL: 'invalid-mode',
+          },
+        }),
+      /Invalid PIER_DATABASE_SSL/,
+    );
+
+    // 3d. Conflicting storage + databaseUrl
+    const conflictDir = join(root, 'conflict');
+    await assert.rejects(
+      () =>
+        createPierHub({
+          stateDir: conflictDir,
+          storage: createSqliteHubStorage({ stateDir: conflictDir }),
+          databaseUrl: 'postgres://postgres@127.0.0.1:5432/pier',
+        }),
+      /cannot combine options\.storage/i,
+    );
+
+    // 3e. Unreachable PostgreSQL port fails fast on startup and never silently falls back to SQLite
+    const closedPort = await getClosedLoopbackPort();
+    const unreachableDir = join(root, 'unreachable');
+    await assert.rejects(
+      () =>
+        createPierHub({
+          stateDir: unreachableDir,
+          database: {
+            connectionString: `postgres://postgres:secret@127.0.0.1:${closedPort}/pier`,
+            connectionTimeoutMillis: 2_000,
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Failed to initialize PostgreSQL storage/);
+        // Ensure raw password is NEVER leaked into error message!
+        assert.equal(err.message.includes('secret'), false);
+        return true;
+      },
+    );
+    assert.equal(existsSync(join(unreachableDir, 'devices.sqlite')), false);
+    assert.equal(existsSync(join(unreachableDir, 'pier.sqlite')), false);
+
+    // 3f. `pier serve` CLI subprocess fails fast with non-zero exit when PIER_DATABASE_URL is unreachable
+    const cliPath = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+    const cliDir = join(root, 'cli-failfast');
+    await mkdir(cliDir, { mode: 0o700 });
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [cliPath, 'serve'], {
+          env: {
+            ...process.env,
+            PIER_STATE_DIR: cliDir,
+            PIER_PORT: '0',
+            PIER_DATABASE_URL: `postgres://postgres:topsecret@127.0.0.1:${closedPort}/pier`,
+          },
+          timeout: 15_000,
+        }),
+      (err: unknown) => {
+        const execErr = err as { code?: number; stderr?: string };
+        assert.ok(typeof execErr.code === 'number' && execErr.code !== 0);
+        assert.equal(String(execErr.stderr ?? '').includes('topsecret'), false);
+        return true;
+      },
+    );
+    assert.equal(existsSync(join(cliDir, 'devices.sqlite')), false);
+    assert.equal(existsSync(join(cliDir, 'pier.sqlite')), false);
+
+    // 3g. Unset PIER_DATABASE_URL defaults cleanly to zero-config local SQLite.
+    const defaultSqliteDir = join(root, 'default-sqlite');
+    const sqliteStorage = createHubStorage({
+      stateDir: defaultSqliteDir,
+      env: {},
+    });
+    assert.equal(sqliteStorage.driver, 'sqlite');
+    await sqliteStorage.init();
+    assert.equal(existsSync(join(defaultSqliteDir, 'devices.sqlite')), true);
+    assert.equal(existsSync(join(defaultSqliteDir, 'pier.sqlite')), true);
+    await sqliteStorage.close();
+  },
+);
+
+test(
+  '4. Dynamic async password callback (short-lived IAM token) and external pg.Pool reuse',
+  { timeout: 45_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-pg-hooks-'));
+    const pg = await startEmbeddedPostgres();
+    let activeToken = 'iam-short-token-v1';
+    const proxy = await startCleartextAuthProxy(pg.host, pg.port, () => activeToken);
+    t.after(async () => {
+      await proxy.close();
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // 4a. Async password() hook invoked on real pg.Pool connection even when connectionString is also set!
+    let tokenFetchCount = 0;
+    const hubDir = join(root, 'iam-hub');
+    const hub = await createPierHub({
+      stateDir: hubDir,
+      database: {
+        connectionString: `postgres://iam_user@127.0.0.1:${proxy.port}/postgres`,
+        schema: 'pier_iam_auth',
+        max: 1,
+        password: async () => {
+          tokenFetchCount++;
+          return activeToken;
+        },
+      },
+    });
+    assert.ok(tokenFetchCount >= 1, 'async password callback must be called by pg.Pool');
+    assert.ok(proxy.receivedPasswords.includes('iam-short-token-v1'));
+    const code = await hub.issuePairCode({ ownerId: 'alice' });
+    assert.equal(code.hubId, hub.hubId);
+    await hub.close();
+
+    // Rotate active short-lived token and verify a new Hub / connection fetches the fresh token.
+    activeToken = 'iam-short-token-v2';
+    const hubDirRotated = join(root, 'iam-hub-rotated');
+    const hubRotated = await createPierHub({
+      stateDir: hubDirRotated,
+      database: {
+        connectionString: `postgres://iam_user@127.0.0.1:${proxy.port}/postgres`,
+        schema: 'pier_iam_auth',
+        max: 1,
+        password: async () => {
+          tokenFetchCount++;
+          return activeToken;
+        },
+      },
+    });
+    assert.equal(hubRotated.hubId, hub.hubId);
+    assert.ok(proxy.receivedPasswords.includes('iam-short-token-v2'));
+    await hubRotated.close();
+
+    // 4b. Auth rejection via wrong dynamic token fails fast!
+    const badAuthDir = join(root, 'bad-iam-hub');
+    await assert.rejects(
+      () =>
+        createPierHub({
+          stateDir: badAuthDir,
+          database: {
+            connectionString: `postgres://iam_user@127.0.0.1:${proxy.port}/postgres`,
+            schema: 'pier_iam_auth',
+            max: 1,
+            password: async () => 'expired-or-invalid-token',
+          },
+        }),
+      /password authentication failed/i,
+    );
+
+    // 4c. External pg.Pool injection: Hub uses host pool and does NOT end it on hub.close()!
+    const extDir = join(root, 'ext-pool-hub');
+    const externalPool = new Pool({
+      connectionString: pg.connectionString,
+      max: 1,
+    });
+    externalPool.on('error', () => {});
+    try {
+      const hubWithExtPool = await createPierHub({
+        stateDir: extDir,
+        storage: createPostgresHubStorage({
+          stateDir: extDir,
+          pool: externalPool,
+          schema: 'pier_external_pool',
+        }),
+      });
+      const extGrant = await hubWithExtPool.issueSessionGrant(
+        'codex.111111111111111111111111.ext',
+        {
+          mode: 'read-only',
+          subject: 'pool-check',
+        },
+      );
+      assert.ok(extGrant.grantId);
+      await hubWithExtPool.close();
+
+      // External pool MUST remain usable after Hub shutdown!
+      const stillAlive = await externalPool.query<{ count: string }>(
+        'SELECT count(*) AS count FROM "pier_external_pool"."pier_session_grants"',
+      );
+      assert.equal(Number(stillAlive.rows[0].count), 1);
+    } finally {
+      await externalPool.end();
+    }
+  },
+);

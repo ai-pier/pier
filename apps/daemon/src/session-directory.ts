@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { PierError } from '@ai-pier/core';
+import type { SessionList } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { EventStore } from './event-store.ts';
 
@@ -52,6 +53,14 @@ export class SessionDirectory {
       observedAt,
       reconciledAt,
     } = await this.local(minimumRequest);
-    return { ...this.service.mergeCatalog(list), catalog: { revision, observedAt, reconciledAt } };
+    const merged =
+      'mergeCatalogAsync' in this.service &&
+      typeof (this.service as { mergeCatalogAsync?: (l: SessionList) => Promise<SessionList> })
+        .mergeCatalogAsync === 'function'
+        ? await (
+            this.service as { mergeCatalogAsync: (l: SessionList) => Promise<SessionList> }
+          ).mergeCatalogAsync(list)
+        : this.service.mergeCatalog(list);
+    return { ...merged, catalog: { revision, observedAt, reconciledAt } };
   }
 }

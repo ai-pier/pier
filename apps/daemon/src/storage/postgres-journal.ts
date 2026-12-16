@@ -1,0 +1,524 @@
+import type { Operation, PierMcpAccess, Receipt, SessionMcpProvider } from '@ai-pier/core';
+import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
+import { accessTokenKey } from '@ai-pier/core/local';
+import {
+  assertRecallMatches,
+  attentionDismissalsKey,
+  computeDispatchDigest,
+  evaluatePermissionLockTransition,
+  formatJournalOperation,
+  generateOpaqueToken,
+  journalOperationChannel,
+  mapSessionIsolationRow,
+  mergeAttentionDismissals,
+  normalizeSendFailure,
+  normalizeSessionIsolationInput,
+  parseAttentionDismissals,
+  removeAttentionDismissals,
+  resolveRecalledEntry,
+  UNCONFIRMED_DELIVERY_ERROR,
+  validatePermissionLockInput,
+  type JournalSendEntry,
+} from './journal-logic.ts';
+import { PostgresJournalAccess } from './postgres-journal-access.ts';
+import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
+import type { PgRunner } from './postgres.ts';
+import type {
+  JournalDispatchScope,
+  JournalStorage,
+  MaybePromise,
+  SessionIsolationMetadata,
+  SessionPermissionLock,
+  SessionProvidersHandle,
+  SetSessionIsolationInput,
+  SqlExecutor,
+} from './types.ts';
+
+export class PostgresJournalStorage extends PostgresJournalAccess implements JournalStorage {
+  readonly directory: string;
+  private _token?: string;
+  private readonly activeSessionLocks = new Set<string>();
+  private readonly mcpCache = new Map<string, PierMcpAccess>();
+  private readonly providerCache = new Map<string, string>();
+  private readonly pendingWriteThrough = new Set<Promise<void>>();
+
+  constructor(runner: PgRunner, tables: PostgresTableNames, directory: string) {
+    super(runner, tables);
+    this.directory = directory;
+  }
+
+  get token(): string {
+    if (!this._token) {
+      throw new Error('PostgresJournalStorage has not been initialized; call await storage.init()');
+    }
+    return this._token;
+  }
+
+  async init(): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
+      [accessTokenKey, generateOpaqueToken()],
+    );
+    const tokenRes = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
+      [accessTokenKey],
+    );
+    const token = tokenRes.rows[0]?.value;
+    if (!token) throw new Error('Failed to load stored master access token from PostgreSQL');
+    this._token = token;
+
+    await this.initializePassword();
+    await this.preloadRuntimeMaps();
+  }
+
+  private async preloadRuntimeMaps(): Promise<void> {
+    const mcpRes = await this.runner.query<{
+      source: string;
+      native_id: string;
+      access: PierMcpAccess;
+    }>(`SELECT source, native_id, access FROM ${this.tables.sessionMcp}`);
+    const providerRes = await this.runner.query<{
+      source: string;
+      native_id: string;
+      provider_id: string;
+    }>(`SELECT source, native_id, provider_id FROM ${this.tables.sessionProviders}`);
+    this.mcpCache.clear();
+    for (const row of mcpRes.rows) {
+      this.mcpCache.set(`${row.source}\0${row.native_id}`, row.access);
+    }
+    this.providerCache.clear();
+    for (const row of providerRes.rows) {
+      this.providerCache.set(`${row.source}\0${row.native_id}`, row.provider_id);
+    }
+  }
+
+  private trackWriteThrough(work: Promise<unknown>): void {
+    const tracked = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pendingWriteThrough.add(tracked);
+    void tracked.finally(() => {
+      this.pendingWriteThrough.delete(tracked);
+    });
+  }
+
+  async flushPendingWrites(): Promise<void> {
+    if (this.pendingWriteThrough.size === 0) return;
+    await Promise.allSettled([...this.pendingWriteThrough]);
+  }
+
+  sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
+    return {
+      servers,
+      access: (nativeId) => this.mcpCache.get(`${source}\0${nativeId}`),
+      remember: (nativeId, access) => {
+        this.mcpCache.set(`${source}\0${nativeId}`, access);
+        this.trackWriteThrough(
+          this.runner.query(
+            `INSERT INTO ${this.tables.sessionMcp} (source, native_id, access)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (source, native_id) DO UPDATE SET access = EXCLUDED.access`,
+            [source, nativeId, access],
+          ),
+        );
+      },
+    };
+  }
+
+  sessionProviders(source: string): SessionProvidersHandle {
+    return {
+      assigned: (nativeId) => this.providerCache.get(`${source}\0${nativeId}`),
+      remember: (nativeId, providerId) => {
+        const key = `${source}\0${nativeId}`;
+        if (!providerId || providerId === 'native') {
+          this.providerCache.delete(key);
+          this.trackWriteThrough(
+            this.runner.query(
+              `DELETE FROM ${this.tables.sessionProviders} WHERE source = $1 AND native_id = $2`,
+              [source, nativeId],
+            ),
+          );
+        } else {
+          this.providerCache.set(key, providerId);
+          this.trackWriteThrough(
+            this.runner.query(
+              `INSERT INTO ${this.tables.sessionProviders} (source, native_id, provider_id)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (source, native_id) DO UPDATE SET provider_id = EXCLUDED.provider_id`,
+              [source, nativeId, providerId],
+            ),
+          );
+        }
+      },
+    };
+  }
+
+  async rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
+    const id = sessionId.trim();
+    const permissionMode = mode.trim();
+    if (!id || !permissionMode) return;
+    await this.runner.transaction(async (tx) => {
+      const lockRes = await tx.query<{ max_permission_mode: string }>(
+        `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
+        [id],
+      );
+      const lock = lockRes.rows[0];
+      if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.max_permission_mode)) {
+        return;
+      }
+      await tx.query(
+        `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (session_id) DO UPDATE
+           SET permission_mode = EXCLUDED.permission_mode,
+               updated_at = EXCLUDED.updated_at`,
+        [id, permissionMode, new Date().toISOString()],
+      );
+    });
+  }
+
+  async sessionPermissionMode(sessionId: string): Promise<string | undefined> {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const res = await this.runner.query<{ permission_mode: string }>(
+      `SELECT permission_mode FROM ${this.tables.sessionPermissions} WHERE session_id = $1`,
+      [id],
+    );
+    return res.rows[0]?.permission_mode;
+  }
+
+  async lockSessionPermissionMode(
+    sessionId: string,
+    maxPermissionMode: string,
+  ): Promise<SessionPermissionLock> {
+    const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
+    return this.runner.transaction(async (tx) => {
+      const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
+        `SELECT max_permission_mode, locked_at
+           FROM ${this.tables.sessionPermissionLocks}
+          WHERE session_id = $1
+          FOR UPDATE`,
+        [id],
+      );
+      const existingRow = existingRes.rows[0];
+      const existing = existingRow
+        ? { maxPermissionMode: existingRow.max_permission_mode, lockedAt: existingRow.locked_at }
+        : undefined;
+      const now = new Date().toISOString();
+      const transition = evaluatePermissionLockTransition(id, existing, mode, now);
+      if (transition.action === 'unchanged') return transition.lock;
+      if (transition.action === 'insert') {
+        await tx.query(
+          `INSERT INTO ${this.tables.sessionPermissionLocks} (session_id, max_permission_mode, locked_at)
+           VALUES ($1, $2, $3)`,
+          [id, mode, now],
+        );
+        return transition.lock;
+      }
+      await tx.query(
+        `UPDATE ${this.tables.sessionPermissionLocks}
+            SET max_permission_mode = $1, locked_at = $2
+          WHERE session_id = $3`,
+        [mode, now, id],
+      );
+      await tx.query(
+        `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (session_id) DO UPDATE
+           SET permission_mode = EXCLUDED.permission_mode,
+               updated_at = EXCLUDED.updated_at`,
+        [id, mode, now],
+      );
+      return transition.lock;
+    });
+  }
+
+  async sessionPermissionLock(sessionId: string): Promise<SessionPermissionLock | undefined> {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const res = await this.runner.query<{
+      session_id: string;
+      max_permission_mode: string;
+      locked_at: string;
+    }>(
+      `SELECT session_id, max_permission_mode, locked_at
+         FROM ${this.tables.sessionPermissionLocks}
+        WHERE session_id = $1`,
+      [id],
+    );
+    const row = res.rows[0];
+    return row
+      ? {
+          sessionId: row.session_id,
+          maxPermissionMode: row.max_permission_mode,
+          lockedAt: row.locked_at,
+        }
+      : undefined;
+  }
+
+  async allSessionPermissionLocks(): Promise<Map<string, SessionPermissionLock>> {
+    const res = await this.runner.query<{
+      session_id: string;
+      max_permission_mode: string;
+      locked_at: string;
+    }>(
+      `SELECT session_id, max_permission_mode, locked_at FROM ${this.tables.sessionPermissionLocks}`,
+    );
+    const out = new Map<string, SessionPermissionLock>();
+    for (const row of res.rows) {
+      out.set(row.session_id, {
+        sessionId: row.session_id,
+        maxPermissionMode: row.max_permission_mode,
+        lockedAt: row.locked_at,
+      });
+    }
+    return out;
+  }
+
+  async setSessionIsolation(
+    sessionId: string,
+    input: SetSessionIsolationInput,
+  ): Promise<SessionIsolationMetadata> {
+    const meta = normalizeSessionIsolationInput(sessionId, input, new Date().toISOString());
+    await this.runner.query(
+      `INSERT INTO ${this.tables.sessionIsolation}
+         (session_id, visibility, ephemeral, delegated_owner_id, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (session_id) DO UPDATE
+         SET visibility = EXCLUDED.visibility,
+             ephemeral = EXCLUDED.ephemeral,
+             delegated_owner_id = EXCLUDED.delegated_owner_id,
+             updated_at = EXCLUDED.updated_at`,
+      [
+        meta.sessionId,
+        meta.visibility,
+        meta.ephemeral,
+        meta.delegatedOwnerId ?? null,
+        meta.updatedAt,
+      ],
+    );
+    return meta;
+  }
+
+  async sessionIsolation(sessionId: string): Promise<SessionIsolationMetadata | undefined> {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const res = await this.runner.query<{
+      session_id: string;
+      visibility: string;
+      ephemeral: boolean;
+      delegated_owner_id: string | null;
+      updated_at: string;
+    }>(
+      `SELECT session_id, visibility, ephemeral, delegated_owner_id, updated_at
+         FROM ${this.tables.sessionIsolation}
+        WHERE session_id = $1`,
+      [id],
+    );
+    return res.rows[0] ? mapSessionIsolationRow(res.rows[0]) : undefined;
+  }
+
+  async allSessionIsolations(): Promise<Map<string, SessionIsolationMetadata>> {
+    const res = await this.runner.query<{
+      session_id: string;
+      visibility: string;
+      ephemeral: boolean;
+      delegated_owner_id: string | null;
+      updated_at: string;
+    }>(
+      `SELECT session_id, visibility, ephemeral, delegated_owner_id, updated_at
+         FROM ${this.tables.sessionIsolation}`,
+    );
+    const out = new Map<string, SessionIsolationMetadata>();
+    for (const row of res.rows) {
+      out.set(row.session_id, mapSessionIsolationRow(row));
+    }
+    return out;
+  }
+
+  private async findSend(id: string): Promise<JournalSendEntry | undefined> {
+    const res = await this.runner.query<JournalSendEntry & Record<string, unknown>>(
+      `SELECT session, digest, state, result, cwd, kind, created FROM ${this.tables.sends} WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0];
+  }
+
+  private async lockSendSessionInTx(session: string, tx: SqlExecutor): Promise<void> {
+    const lockKey = advisoryLockKey(`ai-pier:send-lock:${this.tables.schema}`, session);
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+  }
+
+  private async settleUnowned(session: string, executor: SqlExecutor = this.runner): Promise<void> {
+    const res = await executor.query<{ id: string }>(
+      `UPDATE ${this.tables.sends}
+          SET state = 'unknown', result = $1
+        WHERE session = $2 AND state = 'submitted'
+       RETURNING id`,
+      [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), session],
+    );
+    for (const { id } of res.rows) {
+      journalOperationChannel.publish({
+        session,
+        operationId: id,
+        state: 'unknown',
+        reason: 'released_without_receipt',
+      });
+    }
+  }
+
+  private async observed(id: string, row: JournalSendEntry): Promise<JournalSendEntry> {
+    if (row.state !== 'submitted' || this.activeSessionLocks.has(row.session)) return row;
+    await this.runner.transaction(async (tx) => {
+      await this.lockSendSessionInTx(row.session, tx);
+      await this.settleUnowned(row.session, tx);
+    });
+    return (await this.findSend(id))!;
+  }
+
+  private async recall(id: string, session: string, digest: string): Promise<Receipt | undefined> {
+    const saved = await this.findSend(id);
+    if (!saved) return undefined;
+    assertRecallMatches(saved, session, digest);
+    const row = await this.observed(id, saved);
+    return resolveRecalledEntry(row);
+  }
+
+  async dispatch(
+    session: string,
+    text: string,
+    id: string,
+    send: () => Promise<Receipt>,
+    scope: JournalDispatchScope,
+  ): Promise<Receipt> {
+    const digest = computeDispatchDigest(text, scope);
+    const saved = await this.recall(id, session, digest);
+    if (saved) return saved;
+    if (this.activeSessionLocks.has(session)) {
+      throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+    }
+
+    this.activeSessionLocks.add(session);
+    let receipt: Receipt;
+    try {
+      const claimed = await this.runner.transaction(async (tx) => {
+        await this.lockSendSessionInTx(session, tx);
+        await this.settleUnowned(session, tx);
+        const claim = await tx.query<{ id: string }>(
+          `INSERT INTO ${this.tables.sends} (id, session, cwd, kind, digest, state, created)
+           VALUES ($1, $2, $3, $4, $5, 'submitted', $6)
+           ON CONFLICT (id) DO NOTHING
+           RETURNING id`,
+          [id, session, scope.cwd, scope.kind, digest, new Date().toISOString()],
+        );
+        return claim.rows.length > 0;
+      });
+      if (!claimed) {
+        return (await this.recall(id, session, digest))!;
+      }
+
+      // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
+      // never starve the PostgreSQL connection pool.
+      try {
+        receipt = await send();
+      } catch (cause) {
+        const error = normalizeSendFailure(cause);
+        await this.runner.query(
+          `UPDATE ${this.tables.sends} SET state = $1, result = $2 WHERE id = $3`,
+          [
+            error.code === 'delivery_unknown' ? 'unknown' : 'failed',
+            JSON.stringify({ code: error.code, message: error.message, status: error.status }),
+            id,
+          ],
+        );
+        throw error;
+      }
+      await this.runner.query(
+        `UPDATE ${this.tables.sends} SET state = 'completed', result = $1 WHERE id = $2`,
+        [JSON.stringify(receipt), id],
+      );
+    } finally {
+      this.activeSessionLocks.delete(session);
+    }
+
+    const targetSessionId = scope.creation ? receipt.sessionId : (receipt.sessionId ?? session);
+    if (targetSessionId && scope.settings?.permissionMode) {
+      await this.rememberSessionPermissionMode(targetSessionId, scope.settings.permissionMode);
+    }
+    return receipt;
+  }
+
+  async hasOperation(requestId: string): Promise<boolean> {
+    const res = await this.runner.query<{ ok: number }>(
+      `SELECT 1 AS ok FROM ${this.tables.sends} WHERE id = $1`,
+      [requestId],
+    );
+    return res.rows.length > 0;
+  }
+
+  async operation(
+    requestId: string,
+    authorize?: (session: string, cwd: string) => MaybePromise<void>,
+  ): Promise<Operation> {
+    const saved = await this.findSend(requestId);
+    if (!saved) throw new PierError('operation_not_found', '没有找到这次操作记录', 404);
+    await authorize?.(saved.session, saved.cwd);
+    const row = await this.observed(requestId, saved);
+    return formatJournalOperation(requestId, row);
+  }
+
+  async attentionDismissals(scope = 'admin'): Promise<Record<string, string>> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
+      [attentionDismissalsKey(scope)],
+    );
+    return parseAttentionDismissals(res.rows[0]?.value);
+  }
+
+  private async updateAttentionDismissals(
+    scope: string,
+    mutate: (current: Record<string, string>) => Record<string, string>,
+  ): Promise<Record<string, string>> {
+    const key = attentionDismissalsKey(scope);
+    return this.runner.transaction(async (tx) => {
+      const res = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
+        [key],
+      );
+      const next = mutate(parseAttentionDismissals(res.rows[0]?.value));
+      await tx.query(
+        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [key, JSON.stringify(next)],
+      );
+      return next;
+    });
+  }
+
+  dismissAttention(
+    items: readonly { sessionId: string; updatedAt: string }[],
+    scope = 'admin',
+  ): Promise<Record<string, string>> {
+    return this.updateAttentionDismissals(scope, (current) =>
+      mergeAttentionDismissals(current, items),
+    );
+  }
+
+  restoreAttention(
+    sessionIds?: readonly string[],
+    scope = 'admin',
+  ): Promise<Record<string, string>> {
+    return this.updateAttentionDismissals(scope, (current) =>
+      removeAttentionDismissals(current, sessionIds),
+    );
+  }
+
+  async ping(): Promise<boolean> {
+    return this.runner.ping();
+  }
+
+  async close(): Promise<void> {
+    await this.flushPendingWrites();
+  }
+}

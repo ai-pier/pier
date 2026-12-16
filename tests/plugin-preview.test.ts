@@ -458,7 +458,7 @@ test('SSRF security validator blocks external, private, metadata, scheme, encode
 test('HTTP routes enforce SSRF 403, self-port block, Share guest 403, user policy 403, and sandbox fallback', async (t) => {
   const sample = await startSampleDevServer(t);
   const stateDir = await mkdtemp(join(tmpdir(), 'pier-preview-sec-'));
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir,
     plugins: [createPreviewPlugin({ disableHeadless: true })],
     policy: {
@@ -488,7 +488,10 @@ test('HTTP routes enforce SSRF 403, self-port block, Share guest 403, user polic
   assert.equal((await fetch(baseUrl + '/api/plugins/preview/targets')).status, 401);
 
   // 2. External Share guest -> 403 on all preview endpoints
-  const guest = new PierClient({ baseUrl, token: hub.issueSessionGrant('fixture').token });
+  const guest = new PierClient({
+    baseUrl,
+    token: (await hub.issueSessionGrant('fixture')).token,
+  });
   const guestPreview = new PreviewClient(guest);
   await assert.rejects(() => guestPreview.targets(), { status: 403 });
   await assert.rejects(() => guestPreview.createSession({ port: sample.port }), { status: 403 });
@@ -672,7 +675,7 @@ test(
     assert.match(await runCli({}, 'skill', 'print'), /pier preview targets/);
 
     // Launch live Hub with installed tarball plugin
-    const hub = createPierHub({ stateDir, plugins: loaded });
+    const hub = await createPierHub({ stateDir, plugins: loaded });
     t.after(() => hub.close());
     const baseUrl = await hub.listen();
     const portEnv = { PIER_PORT: new URL(baseUrl).port };
@@ -765,7 +768,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       bindings: [{ source: 'preview-e2e', adapter: stubAdapter }],
       plugins: [createPreviewPlugin()],
@@ -894,7 +897,7 @@ test(
     await mkdir(nodeStateDir, { recursive: true, mode: 0o700 });
     t.after(() => rm(workDir, { recursive: true, force: true }));
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'Preview Hub',
       plugins: [createPreviewPlugin()],
@@ -927,7 +930,7 @@ test(
       port: nodePort,
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pairAlice = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    const pairAlice = await hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pairAlice.code,
@@ -1030,7 +1033,7 @@ test(
     });
     assert.equal(bobProxy.status, 403);
 
-    const shareGrant = hub.issueSessionGrant('fixture');
+    const shareGrant = await hub.issueSessionGrant('fixture');
     const shareProxy = await fetch(hubUrl + '/api/plugins/preview/proxy', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shareGrant.token },
@@ -1214,7 +1217,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       name: 'Local DevBox',
       bindings: [{ source: 'preview-composer', adapter: stubAdapter }],

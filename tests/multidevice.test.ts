@@ -987,9 +987,9 @@ test(
     await node.node.start();
     await until(() => hub.hub.online(node.store.id), 'pinned WSS connection');
     assert.equal(node.node.status(), 'connected');
-    hub.hub.revoke(node.store.id);
+    await hub.hub.revoke(node.store.id);
     await until(() => node.node.status() === 'revoked', 'revoked node acknowledges status');
-    node.node.leaveRevoked();
+    await node.node.leaveRevoked();
     assert.equal(node.store.joined(), undefined);
   },
 );

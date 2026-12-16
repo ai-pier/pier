@@ -1,6 +1,9 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { localPierConfig, sourcePath } from '@ai-pier/core/local';
+import { parsePostgresSslEnv } from './storage/factory.ts';
+import { validatePostgresConnectionString } from './storage/postgres.ts';
+import { validatePostgresSchema } from './storage/postgres-schema.ts';
 
 export { sourcePath };
 
@@ -91,6 +94,15 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
   const serviceTokens = splitCsv(env.PIER_SERVICE_TOKENS);
   const plugins = splitCsv(env.PIER_PLUGINS);
   const webhookForwardHeaders = splitCsv(env.PIER_WEBHOOK_FORWARD_HEADERS);
+  const databaseUrl = env.PIER_DATABASE_URL?.trim() || undefined;
+  if (databaseUrl) {
+    validatePostgresConnectionString(databaseUrl);
+  }
+  const databaseSchema = env.PIER_DATABASE_SCHEMA?.trim() || undefined;
+  if (databaseSchema) {
+    validatePostgresSchema(databaseSchema);
+  }
+  const databaseSsl = parsePostgresSslEnv(env.PIER_DATABASE_SSL);
   return {
     ...localPierConfig(env),
     host: env.PIER_HOST?.trim() || '127.0.0.1',
@@ -101,6 +113,11 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
     allowedOrigins,
     serviceTokens,
     plugins,
+    database: {
+      url: databaseUrl,
+      schema: databaseSchema,
+      ssl: databaseSsl,
+    },
     webhooks: {
       authResolveUrl: env.PIER_AUTH_RESOLVE_URL?.trim() || undefined,
       enrollAuthUrl: env.PIER_ENROLL_AUTH_URL?.trim() || undefined,

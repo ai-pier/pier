@@ -424,7 +424,7 @@ test(
       title: 'Inspect remote box workspace files',
     });
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'Files Test Hub',
       bindings: [{ source: 'fixture', adapter: createFixtureAdapter(localRepoDir) }],
@@ -464,7 +464,7 @@ test(
       },
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pairCode = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    const pairCode = await hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pairCode.code,
@@ -594,7 +594,7 @@ test(
     );
 
     // 4. Auth & multi-tenant ACL redlines: Share Token 403, read-only viewer 403 on write, mallory 403 on all
-    const shareGrant = hub.issueSessionGrant(localSessionId);
+    const shareGrant = await hub.issueSessionGrant(localSessionId);
     const guestApi = new PierClient({ baseUrl: hubUrl, token: shareGrant.token });
     const guestFiles = new FilesClient(guestApi);
     await assert.rejects(() => guestFiles.context({ sessionId: localSessionId }), { status: 403 });

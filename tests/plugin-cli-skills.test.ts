@@ -468,7 +468,7 @@ test('private registry persistence, redacted stderr classification, install-* cl
 
   // Also launch a real local Pier Hub so we can prove CLI-only plugin suppresses daemon restart prompt
   // while server-bearing plugin DOES emit it!
-  const hub = createPierHub({ stateDir });
+  const hub = await createPierHub({ stateDir });
   const hubBaseUrl = await hub.listen();
   const hubPort = new URL(hubBaseUrl).port;
 

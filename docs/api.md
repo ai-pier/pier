@@ -262,10 +262,11 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 
 每次写入都使用完整会话 ID。HTTP 错误里的 `error.code` 用于客户端判断错误类型，响应的 `requestId` 用于定位网络请求。提交消息时由调用方提供的 `requestId` 标识一次业务操作，可跨网络请求核对。Claude 项目目录中出现同一个原生 UUID 对应多个有效记录时，目录会报告 `source_identity_conflict`，冲突会话的读取和发送会被拒绝。
 
-### 多租户权限锁、隐藏会话与同域子路径反代（RFC-1 / 3 / 6）
+### 多租户权限锁、隐藏会话、云原生存储与同域子路径反代（RFC-1 / 3 / 5 / 6）
 
 - **只读 Fork 与不可突破权限锁（RFC-1）**：`HubSessionAction`（及 `PluginSessionAction`）新增 `'fork-readonly'` 动作。多租户调用方即使没有原会话的 `reply` 权限，只要策略允许 `'fork-readonly'`，即可调用 `POST /api/sessions/:id/fork` 派生只读分叉并由服务端持久化不可突破的 **`maxPermissionMode`** 权限上限锁；在 `POST /api/sessions` / `POST /api/sessions/:id/fork` 显式传入 `maxPermissionMode` 同样写入持久上限锁。后续发送、再 Fork 或原生审批一旦尝试突破该上限（或尝试传入 `maxPermissionMode: null` 解锁），服务端统一拒绝并返回 **`403 permission_locked`**；发送时省略 `permissionMode` 则自动按锁定上限补齐。
 - **临时 / 隐藏会话与委托访问（RFC-3）**：`POST /api/sessions` 与 `POST /api/sessions/:id/fork` 支持 `visibility: 'hidden'`、`ephemeral: true` 与 `delegatedOwnerId`（受租户权限约束：普通用户不可伪造他人 ID，仅可在只读 Fork 场景下使用）。`visibility: 'hidden'` 会话默认从 `GET /api/sessions`（与 `POST /api/sessions/refresh`）目录中过滤，仅当传入 `?includeHidden=true` 时按当前租户权限可见（SDK 对应 `client.list({ includeHidden: true })` / `client.refreshCatalog({ includeHidden: true })`）。
+- **可插拔异步存储与可选 PostgreSQL 后端（RFC-5 Phase 1）**：未配置外部数据库时默认零配置使用本地 `node:sqlite`。设置 **`PIER_DATABASE_URL`**（可选 **`PIER_DATABASE_SCHEMA`** 默认 `public`，可选 **`PIER_DATABASE_SSL`** 支持 `disable` / `require` / `verify-ca` / `verify-full` / `no-verify`）或在嵌入式 `await createPierHub({ databaseUrl | database | storage })` 中传入 `createPostgresHubStorage(...)`（支持 `password: async () => token` 动态短期凭证回调与外部 `pg.Pool` 复用）后，Hub 在启动阶段执行幂等 `pier_schema_migrations` 迁移并将 **`DevicesStore`** 与 **`SendJournal`** 持久化至 PostgreSQL（配置非法、建连或迁移失败时 Fail-Fast 显式报错，严禁静默降级回 SQLite；`/readyz` 同步探测所配存储连通性）。Phase 1 使单副本容器重建后完整保留设备配对凭证、权限上限锁、隐藏会话隔离与 `SessionGrant`；Phase 2 规划扩展覆盖 `EventStore` 与插件存储。
 - **同域子路径反代与 `hubOrigin` 路径前缀（RFC-6）**：设备入网 `hubOrigin` 支持路径前缀（例如 `https://host.example/pier-hub`），采集节点自动在前缀下连接 `/api/device-link` 与 `/api/device-stream`。当反代剥离路径前缀转发至 `/api/*` 时，通过环境变量 **`PIER_PUBLIC_BASE_PATH`**（或 `createPierHub` / `buildServer` 选项 **`publicBasePath`**）配置外部路径前缀，使 `pier_assets` Cookie 的 `Path` 自动设为 `<basePath>/api/plugins/`；如需动态信任反代注入的 `X-Forwarded-Prefix` 与 `X-Forwarded-Proto`（在 TLS 终止反代后自动附加 `; Secure`），需显式开启 **`PIER_TRUST_FORWARDED_PREFIX=true`**（或 **`trustForwardedPrefix: true`**，默认 `false`），非法或危险前缀值会被自动忽略并安全回退至静态配置。
 
 ## 订阅事件

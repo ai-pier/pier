@@ -149,7 +149,7 @@ test('short pair code, createPierNode, device metadata, force disconnect, and of
     mkdir(nodeBDir, { mode: 0o700 }),
   ]);
 
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     policy: {
       resolvePrincipal(req) {
@@ -388,7 +388,7 @@ test('webhook-delegated Managed Hub policy, HMAC event push, Chrome PNA prefligh
     webhookSecret,
   });
 
-  const hub = createPierHub({ stateDir: hubDir, policy, onEvent });
+  const hub = await createPierHub({ stateDir: hubDir, policy, onEvent });
   const hubOrigin = await hub.listen();
   t.after(async () => {
     await hub.close();
@@ -502,7 +502,7 @@ test(
       mkdir(codexHome, { mode: 0o700 }),
     ]);
 
-    const hub = createPierHub({ stateDir: hubDir });
+    const hub = await createPierHub({ stateDir: hubDir });
     const hubOrigin = await hub.listen();
     const nodePort = await freePort();
     const env: NodeJS.ProcessEnv = {
@@ -529,7 +529,7 @@ test(
       await rm(root, { recursive: true, force: true });
     });
 
-    const pair = hub.issuePairCode({ origin: hubOrigin });
+    const pair = await hub.issuePairCode({ origin: hubOrigin });
     const { stdout: connectOut } = await execFileAsync(
       process.execPath,
       [cliEntry, 'connect', '--hub', hubOrigin, '--pair', pair.code, '--name', 'cli-devbox'],
@@ -572,7 +572,7 @@ test(
     assert.equal(typeof status.sessionCount, 'number');
 
     // Re-running pier connect with a fresh pair code on an already-paired node rotates credentials smoothly.
-    const repair = hub.issuePairCode({ origin: hubOrigin });
+    const repair = await hub.issuePairCode({ origin: hubOrigin });
     const { stdout: repairedOut } = await execFileAsync(
       process.execPath,
       [cliEntry, 'connect', '--hub', hubOrigin, '--pair', repair.code, '--name', 'cli-devbox-v2'],
@@ -792,7 +792,7 @@ test(
     assert.ok(hostAddr && typeof hostAddr !== 'string');
     const hostOrigin = `http://127.0.0.1:${hostAddr.port}`;
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubDir,
       policy: {
         allowedOrigins: [hostOrigin],

@@ -3,7 +3,9 @@ import { statSync } from 'node:fs';
 import { promisify } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
-import { accessLinkPattern, type SendJournal } from './journal.ts';
+import { accessLinkPattern } from './journal.ts';
+import { asJournalStorage } from './storage/sqlite.ts';
+import type { JournalStoreInput } from './storage/types.ts';
 
 export interface LocalBrowserApproval {
   available(): boolean;
@@ -63,9 +65,10 @@ function requireLocalBrowser(req: FastifyRequest) {
 
 export function localBrowserApprovalRoutes(
   app: FastifyInstance,
-  journal: SendJournal,
+  journalInput: JournalStoreInput,
   approval: LocalBrowserApproval,
 ) {
+  const journal = asJournalStorage(journalInput);
   // A logged-in desktop can only present one workspace authorization prompt at a time.
   let prompting = false;
   app.get('/api/access/local', async (req) => ({
@@ -86,7 +89,7 @@ export function localBrowserApprovalRoutes(
     },
     async (req) => {
       requireLocalBrowser(req);
-      if (!journal.hasBrowserGrant(req.body.grant))
+      if (!(await journal.hasBrowserGrant(req.body.grant)))
         throw new PierError('local_grant_expired', '浏览器的本机授权已过期，请重新确认。', 401);
       return { token: journal.token };
     },
@@ -131,7 +134,7 @@ export function localBrowserApprovalRoutes(
       }
       if (controller.signal.aborted) return;
       if (!approved) throw new PierError('local_approval_declined', '本次确认已取消或超时。', 403);
-      return { token: journal.token, grant: journal.issueBrowserGrant() };
+      return { token: journal.token, grant: await journal.issueBrowserGrant() };
     },
   );
 }

@@ -292,7 +292,7 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
       'x-pier-spoof',
     ],
   });
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     policy,
     plugins: [createMattersPlugin()],
@@ -550,7 +550,7 @@ test('Task 2: Needs Attention Core rules, GET /api/attention aggregation, plugin
   assert.ok(hookAddr && typeof hookAddr !== 'string');
   const eventWebhookUrl = `http://127.0.0.1:${hookAddr.port}/events`;
 
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     plugins: [createMattersPlugin()],
     policy: {
@@ -730,7 +730,7 @@ test('Task 3: cross-session @session mention multi-tenant ACL hook (HubSessionAc
   let allowAliceReadBob = false;
   let allowAliceMentionBob = false;
 
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     policy: {
       resolvePrincipal(req) {
@@ -894,7 +894,7 @@ test('Task 3: cross-session @session mention multi-tenant ACL hook (HubSessionAc
   assert.equal(preview.session.id, bobSessionId);
 
   // 5. Restricted SessionGrant guest cannot mention other sessions
-  const grant = hub.issueSessionGrant(alicePrimaryId, { mode: 'reply' });
+  const grant = await hub.issueSessionGrant(alicePrimaryId, { mode: 'reply' });
   const guest = new PierClient({ baseUrl, token: grant.token });
   await assert.rejects(
     () =>
@@ -912,7 +912,7 @@ test('Task 4: Matters unassign cascade cleanup & symmetric CLI delegations/deleg
   await Promise.all([mkdir(hubDir, { mode: 0o700 }), mkdir(homeDir, { mode: 0o700 })]);
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     plugins: [createMattersPlugin()],
   });
@@ -1129,7 +1129,7 @@ test('Task 5: secure file:// artifact preview (local + federated RPC, whitelist,
     initialMessages: sessionMessages,
   });
 
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     policy: {
       resolvePrincipal(req) {
@@ -1252,7 +1252,7 @@ test('Task 5: secure file:// artifact preview (local + federated RPC, whitelist,
   });
 
   // 7. External SessionGrant guest -> 403 share_scope_denied
-  const guestGrant = hub.issueSessionGrant(sessionId, { mode: 'read-only' });
+  const guestGrant = await hub.issueSessionGrant(sessionId, { mode: 'read-only' });
   const guestClient = new PierClient({ baseUrl, token: guestGrant.token });
   await assert.rejects(() => guestClient.readArtifact(sessionId, htmlFile), {
     status: 403,
@@ -1336,7 +1336,7 @@ test('Task 6: role-scoped plugin discovery & signed pier_assets cookie isolation
     },
   };
 
-  const hub = createPierHub({
+  const hub = await createPierHub({
     stateDir: hubDir,
     policy,
     plugins: [createMattersPlugin(), adminOnlyPlugin],
@@ -1503,7 +1503,7 @@ test('Task 6: role-scoped plugin discovery & signed pier_assets cookie isolation
   });
   const anonClient = new PierClient({ baseUrl });
   const shareAuth = await anonClient.loginShare(share.id, 'share-pass-123');
-  const sessionGrant = hub.issueSessionGrant(sessionId, { mode: 'read-only' });
+  const sessionGrant = await hub.issueSessionGrant(sessionId, { mode: 'read-only' });
 
   for (const guestToken of [shareAuth.token, sessionGrant.token]) {
     const pluginsRes = await fetch(`${baseUrl}/api/plugins`, {
@@ -1534,7 +1534,7 @@ test('Task 6: role-scoped plugin discovery & signed pier_assets cookie isolation
   assert.equal((await fetch(`${baseUrl}/api/plugins/matters/web/entry.js`)).status, 401);
 
   // 6. When visible user plugins have no web assets, GET /api/plugins MUST NOT issue pier_assets cookie
-  const hubNoUserAssets = createPierHub({
+  const hubNoUserAssets = await createPierHub({
     stateDir: hubNoUserAssetsDir,
     policy,
     plugins: [adminOnlyPlugin, userNoWebPlugin],

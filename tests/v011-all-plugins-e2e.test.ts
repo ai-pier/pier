@@ -1233,7 +1233,7 @@ test(
     t.after(() => rm(stateDir, { recursive: true, force: true }));
 
     const beforeResources = process.getActiveResourcesInfo();
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir,
       plugins: [
         createMattersPlugin(),

@@ -16,10 +16,15 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { z } from 'zod';
-import type { SendJournal } from './journal.ts';
+import { asDevicesStorage, asJournalStorage } from './storage/sqlite.ts';
+import type {
+  DevicesStorage,
+  DevicesStoreInput,
+  JournalStorage,
+  JournalStoreInput,
+} from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
-import { DevicesStore } from './devices-store.ts';
 import type { EventStore } from './event-store.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import { pinnedAgent } from './device-tls.ts';
@@ -65,9 +70,9 @@ export interface DeviceNodeOptions {
 
 /** A node connects outward; all source operations still run in its own local service and journal. */
 export class DeviceNode {
-  private readonly store: DevicesStore;
+  private readonly store: DevicesStorage;
   private readonly service: PierService;
-  private readonly journal: SendJournal;
+  private readonly journal: JournalStorage;
   private readonly providers?: ProviderStore;
   private readonly maxStreams: number;
   private readonly logFn?: DeviceNodeOptions['log'];
@@ -107,15 +112,15 @@ export class DeviceNode {
     }
   }
   constructor(
-    store: DevicesStore,
+    store: DevicesStoreInput,
     service: PierService,
-    journal: SendJournal,
+    journal: JournalStoreInput,
     providers?: ProviderStore,
     options?: DeviceNodeOptions,
   ) {
-    this.store = store;
+    this.store = asDevicesStorage(store);
     this.service = service;
-    this.journal = journal;
+    this.journal = asJournalStorage(journal);
     this.providers = providers;
     this.maxStreams = options?.maxStreams ?? DEFAULT_MAX_STREAMS_PER_DEVICE * 2;
     this.logFn = options?.log;
@@ -202,7 +207,7 @@ export class DeviceNode {
       );
     }
   }
-  leaveRevoked(force = false) {
+  async leaveRevoked(force = false) {
     if (!force && this.connectionState !== 'revoked')
       throw new PierError('device_still_paired', '请先在汇总中心移除此设备，等待状态更新。', 409);
     clearTimeout(this.timer);
@@ -216,19 +221,23 @@ export class DeviceNode {
     this.ready = false;
     this.teardownActiveStreams(4001, 'device leaving hub');
     old?.close(1000, 'device leaving hub');
-    this.store.leave();
     this.started = false;
     this.setConnectionState('disconnected');
+    await this.store.leave();
   }
   async start() {
     await this.ensureNodePlugins();
-    const hub = this.store.joined();
+    const hub = await this.store.joined();
     if (!hub || this.started) return;
     if (!this.events || !this.directory)
       throw new Error('The node event store and session directory are required');
     this.started = true;
-    this.cursor = this.store.eventCursor(hub.id, this.events.epoch, this.events.bounds().last);
-    this.connect();
+    this.cursor = await this.store.eventCursor(
+      hub.id,
+      this.events.epoch,
+      this.events.bounds().last,
+    );
+    await this.connect();
   }
   /** Re-establish connection using updated credentials (e.g. after direct re-enrollment). */
   async reconnect() {
@@ -238,7 +247,7 @@ export class DeviceNode {
       await this.start();
       return;
     }
-    const hub = this.store.joined();
+    const hub = await this.store.joined();
     if (!hub) return;
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -252,12 +261,12 @@ export class DeviceNode {
     this.teardownActiveStreams(4001, 'device reconnecting');
     old?.terminate();
     this.attempts = 0;
-    this.connect();
+    await this.connect();
   }
-  private connect() {
+  private async connect() {
     if (this.closed) return;
-    const hub = this.store.joined();
-    if (!hub) return;
+    const hub = await this.store.joined();
+    if (!hub || this.closed) return;
     this.setConnectionState('connecting');
     const url = hubWsUrl(hub.origin, '/api/device-link');
     const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
@@ -298,7 +307,9 @@ export class DeviceNode {
       if (!this.closed && this.connectionState !== 'revoked') {
         this.setConnectionState('disconnected');
         const wait = Math.min(30000, 500 * 2 ** Math.min(this.attempts++, 6));
-        this.timer = setTimeout(() => this.connect(), wait);
+        this.timer = setTimeout(() => {
+          void this.connect();
+        }, wait);
         this.timer.unref();
       }
     });
@@ -314,7 +325,7 @@ export class DeviceNode {
   private async pump() {
     const rpc = this.rpc,
       socket = this.socket,
-      hub = this.store.joined(),
+      hub = await this.store.joined(),
       events = this.events,
       directory = this.directory;
     if (
@@ -341,7 +352,7 @@ export class DeviceNode {
         if (this.rpc !== rpc) return;
         this.catalogRevision = catalog.revision;
         this.cursor = reset;
-        this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
+        await this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
       } else {
         const rows = page.filter(
           (row) =>
@@ -358,7 +369,7 @@ export class DeviceNode {
         if (this.rpc !== rpc) return;
         if (page.length) {
           this.cursor = page.at(-1)!.event.cursor;
-          this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
+          await this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
         }
       }
     } catch {
@@ -471,7 +482,7 @@ export class DeviceNode {
       if (this.activeStreams.size >= this.maxStreams) {
         throw new PierError('device_stream_limit', '该设备并发数据流隧道数已达上限。', 429);
       }
-      const hub = this.store.joined();
+      const hub = await this.store.joined();
       if (!hub || this.closed || !this.ready) {
         throw new PierError('device_offline', '设备未连接到汇总中心。', 503);
       }
@@ -619,7 +630,7 @@ export class DeviceNode {
         const options = { recentTurns: p.recentTurns, toolBodies: p.toolBodies };
         const detail = await this.events.read(p.id, () => this.service.read(p.id, options));
         if (!detail.replySelection?.permissionMode) {
-          const remembered = this.journal.sessionPermissionMode(p.id);
+          const remembered = await this.journal.sessionPermissionMode(p.id);
           if (remembered) {
             return {
               ...detail,
@@ -736,7 +747,7 @@ export class DeviceNode {
         pierMcp: z.enum(pierMcpAccessModes).optional(),
       }),
       async (p) => {
-        const parentLock = this.journal.sessionPermissionLock(p.id);
+        const parentLock = await this.journal.sessionPermissionLock(p.id);
         let effectiveSettings = p.settings;
         if (parentLock) {
           if (
@@ -784,7 +795,10 @@ export class DeviceNode {
           },
         );
         if (parentLock && receipt.sessionId) {
-          this.journal.lockSessionPermissionMode(receipt.sessionId, parentLock.maxPermissionMode);
+          await this.journal.lockSessionPermissionMode(
+            receipt.sessionId,
+            parentLock.maxPermissionMode,
+          );
         }
         return receipt;
       },
@@ -822,7 +836,7 @@ export class DeviceNode {
       }) => {
         if (!p.text.trim() && !p.images?.length)
           throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
-        const lock = this.journal.sessionPermissionLock(p.id);
+        const lock = await this.journal.sessionPermissionLock(p.id);
         if (
           lock &&
           p.settings?.permissionMode &&
@@ -837,7 +851,7 @@ export class DeviceNode {
         const rememberedPermission =
           p.delivery || p.settings?.permissionMode
             ? undefined
-            : this.journal.sessionPermissionMode(p.id);
+            : await this.journal.sessionPermissionMode(p.id);
         const effectivePermission =
           p.settings?.permissionMode ??
           (lock
@@ -907,7 +921,7 @@ export class DeviceNode {
         requestId,
       }),
       async (p) => {
-        const lock = this.journal.sessionPermissionLock(p.id);
+        const lock = await this.journal.sessionPermissionLock(p.id);
         if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && p.decision === 'accept') {
           throw new PierError(
             'permission_locked',

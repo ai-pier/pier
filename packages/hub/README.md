@@ -9,7 +9,7 @@ Use `@ai-pier/cli` when you want a ready-to-run standalone self-hosted Hub (`pie
 ```ts
 import { createPierHub } from '@ai-pier/hub';
 
-const hub = createPierHub({
+const hub = await createPierHub({
   stateDir: '/var/lib/my-platform/pier-hub',
   policy: {
     allowedOrigins: ['https://app.example.com'],
@@ -38,7 +38,7 @@ const url = await hub.listen({ host: '127.0.0.1', port: 4318 });
 console.log('Pier Hub listening at', url);
 
 // Mint a passwordless single-session capability token for a web viewer or sub-agent:
-const grant = hub.issueSessionGrant(sessionId, {
+const grant = await hub.issueSessionGrant(sessionId, {
   mode: 'read-only',
   ttlSeconds: 3600,
   subject: 'reviewer@example.com',
@@ -85,9 +85,60 @@ pier serve
 ### Health Probes & Safe Webhook Header Forwarding
 
 - **Liveness (`GET /healthz`)**: Unauthenticated read-only probe returning `200 { ok: true, status: "alive", version }`. Used by `Dockerfile.hub`'s built-in `HEALTHCHECK`.
-- **Readiness (`GET /readyz`)**: Unauthenticated read-only probe verifying SQLite stores and Hub readiness. Returns `200 { ok: true, status: "ready" }`, or `503` while shutting down (`shutting_down`) or when storage is unavailable (`not_ready`).
+- **Readiness (`GET /readyz`)**: Unauthenticated read-only probe verifying configured Hub storage (`SQLite` or `PostgreSQL`) and `EventStore` readiness. Returns `200 { ok: true, status: "ready" }`, or `503` while shutting down (`shutting_down`) or when storage is unavailable (`not_ready`).
 - **Safe Header Forwarding (`PIER_WEBHOOK_FORWARD_HEADERS` / `webhookForwardHeaders`)**: Comma-separated allowlist (case-insensitive, empty by default) forwarded on outbound `authResolveUrl`, `enrollAuthUrl`, and `sessionAclUrl` HTTP calls for canary lane / distributed trace propagation. Sensitive headers (`authorization`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-type`, `transfer-encoding`, `connection`, `x-forwarded-*`, and `x-pier-*`) are unconditionally blocked even if misconfigured.
 - **Configurable Plugin Loading (`PIER_PLUGINS`)**: Default loads zero plugins. Pass `ARG PIER_PLUGINS=@ai-pier/plugin-matters` during `docker build -f Dockerfile.hub` to pre-install official/custom `PierPlugin v1` packages, and control runtime loading with `-e PIER_PLUGINS=...`.
+
+### Pluggable Async Storage & Optional PostgreSQL Backend (RFC-5 Phase 1)
+
+By default (when `PIER_DATABASE_URL`, `databaseUrl`, `database`, and `storage` are omitted), the Hub uses zero-config local `node:sqlite` (`devices.sqlite` + `pier.sqlite`) with zero external dependencies.
+
+For container / Kubernetes / PaaS deployments where pod disks are ephemeral, enable the optional PostgreSQL backend (**Phase 1** persists **`DevicesStore`** and **`SendJournal`** — device credentials, pairing invitations, remote operation routes, send idempotency journal, immutable `maxPermissionMode` locks, hidden/ephemeral session isolation, password/share auth, and `SessionGrant` capability tokens — so single-replica container restarts or node reschedules preserve all paired devices, permission locks, and grants; **Phase 2** plans to extend `PierHubStorage` to `EventStore` and plugin storage adapters).
+
+- **Fail-Fast Guarantee**: When `PIER_DATABASE_URL`, `databaseUrl`, `database`, or `storage` is explicitly configured, startup connects, verifies credentials, and executes idempotent `pier_schema_migrations` before listening. Unreachable databases, invalid URLs/schemas, or authentication/migration errors **immediately throw and fail startup** — the Hub never silently falls back to local SQLite.
+- **Standalone CLI / Container (`pier serve`)**:
+
+```bash
+PIER_DATABASE_URL="postgres://pier:secret@pg.example.com:5432/pier" \
+PIER_DATABASE_SCHEMA="pier_hub" \
+PIER_DATABASE_SSL="require" \
+pier serve
+```
+
+- **Embedded Hub with Dynamic Cloud IAM Token Callback or External `pg.Pool`**:
+
+```ts
+import { Pool } from 'pg';
+import { createPierHub, createPostgresHubStorage } from '@ai-pier/hub';
+
+// Option A: Standard connection string + dynamic short-lived token callback (zero vendor SDK coupling)
+const hub = await createPierHub({
+  stateDir: '/tmp/pier-hub-local',
+  database: {
+    connectionString: 'postgres://iam_user@pg.example.com:5432/pier',
+    schema: 'pier_hub',
+    ssl: 'require',
+    password: async () => fetchShortLivedDbToken(),
+  },
+});
+
+// Option B: Reuse an externally managed pg.Pool (Hub will NOT call pool.end() on close by default)
+const sharedPool = new Pool({ connectionString: process.env.DATABASE_URL });
+const hubWithPool = await createPierHub({
+  stateDir: '/tmp/pier-hub-local',
+  storage: createPostgresHubStorage({
+    stateDir: '/tmp/pier-hub-local',
+    pool: sharedPool,
+    schema: 'pier_hub',
+  }),
+});
+```
+
+Supported environment variables:
+
+- `PIER_DATABASE_URL`: PostgreSQL URI (`postgres://...` or `postgresql://...`). Leave unset for local SQLite.
+- `PIER_DATABASE_SCHEMA`: Optional target schema name (default `public`; strictly validated against `/^[a-z_][a-z0-9_]{0,62}$/i`).
+- `PIER_DATABASE_SSL`: Optional TLS mode (`disable`, `require`, `verify-ca`, `verify-full`, `no-verify`, `true`, `false`).
 
 ### SQLite WAL Graceful Shutdown & Online Hot Backups
 
@@ -126,8 +177,8 @@ await node.enroll({ origin: 'https://hub.example.com', authToken: ssoToken });
 
 ## 全栈插件
 
-嵌入式 Hub 由宿主显式注册插件，如 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心 MCP 只读 7 个工具、读写 16 个，启用 Matters 后分别为 9 个和 26 个。详见 [PierPlugin v1](../../docs/plugins.md)。
+嵌入式 Hub 由宿主显式注册插件，如 `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心 MCP 只读 7 个工具、读写 16 个，启用 Matters 后分别为 9 个和 26 个。详见 [PierPlugin v1](../../docs/plugins.md)。
 
 ## Full-stack plugins
 
-Register plugins explicitly in the embedding application, e.g. `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. Web settings and plugin installation/removal are available only in CLI workspaces. Core MCP exposes 7 read or 16 read-write tools. With Matters these counts become 9 and 26. See [PierPlugin v1](../../docs/plugins.en.md).
+Register plugins explicitly in the embedding application, e.g. `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. Web settings and plugin installation/removal are available only in CLI workspaces. Core MCP exposes 7 read or 16 read-write tools. With Matters these counts become 9 and 26. See [PierPlugin v1](../../docs/plugins.en.md).

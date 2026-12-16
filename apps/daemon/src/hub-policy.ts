@@ -177,14 +177,14 @@ export function matchesServiceToken(
   return matched;
 }
 
-export function resolveSessionOwner(
+export async function resolveSessionOwner(
   hub: DeviceHub | undefined,
   sessionId: string,
-): { deviceId?: string; ownerId?: string } {
+): Promise<{ deviceId?: string; ownerId?: string }> {
   const remote = parseRemote(sessionId);
   if (!remote) return {};
   return {
     deviceId: remote.device,
-    ownerId: hub?.store.get(remote.device)?.ownerId,
+    ownerId: (await hub?.store.get(remote.device))?.ownerId,
   };
 }

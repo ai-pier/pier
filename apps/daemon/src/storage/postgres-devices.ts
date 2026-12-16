@@ -1,0 +1,423 @@
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
+import { PierError, type Session, type SessionList } from '@ai-pier/core';
+import {
+  assertCanJoinHub,
+  assertDeviceOwnerCompatible,
+  assertHubNotJoined,
+  assertRemoteOperationMatches,
+  assertValidDeviceId,
+  computeRemoteOperationDigest,
+  createPendingPair,
+  digestSecret,
+  generateCredential,
+  INVITATION_TTL_MS,
+  mapDeviceRow,
+  mergeDeviceSnapshot,
+  normalizeDeviceMetadata,
+  parseEventCursorValue,
+  selectOfflineDevicesToPrune,
+  validateDeviceIdentity,
+  validateDeviceName,
+  validateEnrollInput,
+  validateExistingPendingPair,
+  type RawDeviceRow,
+} from './devices-logic.ts';
+import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
+import type { PgRunner } from './postgres.ts';
+import type {
+  DevicesStorage,
+  JoinedHub,
+  PairedDevice,
+  PendingPair,
+  RemoteOperationRoute,
+} from './types.ts';
+
+export class PostgresDevicesStorage implements DevicesStorage {
+  private readonly runner: PgRunner;
+  private readonly tables: PostgresTableNames;
+  readonly name: string;
+  private _id?: string;
+
+  constructor(runner: PgRunner, tables: PostgresTableNames, name = hostname()) {
+    this.runner = runner;
+    this.tables = tables;
+    this.name = name;
+  }
+
+  get id(): string {
+    if (!this._id) {
+      throw new Error('PostgresDevicesStorage has not been initialized; call await storage.init()');
+    }
+    return this._id;
+  }
+
+  async init(): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO ${this.tables.deviceSettings} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
+      ['device_id', randomUUID()],
+    );
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1`,
+      ['device_id'],
+    );
+    const id = res.rows[0]?.value;
+    if (!id) throw new Error('Failed to load stored device identity from PostgreSQL');
+    assertValidDeviceId(id);
+    this._id = id;
+  }
+
+  async issueInvitation(ownerId?: string): Promise<string> {
+    assertHubNotJoined(await this.joined(), 'issue');
+    const code = generateCredential();
+    const owner = ownerId?.trim() || null;
+    const now = Date.now();
+    await this.runner.query(
+      `DELETE FROM ${this.tables.deviceInvitations} WHERE expires <= $1 OR redeemed_at IS NOT NULL`,
+      [now],
+    );
+    await this.runner.query(
+      `INSERT INTO ${this.tables.deviceInvitations} (hash, expires, owner_id, redeemed_at) VALUES ($1, $2, $3, NULL)`,
+      [digestSecret(code), now + INVITATION_TTL_MS, owner],
+    );
+    return code;
+  }
+
+  async redeem(code: string, id: string, name: string, token: string): Promise<{ hubId: string }> {
+    assertHubNotJoined(await this.joined(), 'redeem');
+    const hubId = this.id;
+    const trimmedName = validateDeviceIdentity(id, hubId, name);
+    const codeHash = digestSecret(code);
+    const tokenHash = digestSecret(token);
+    const now = Date.now();
+
+    return this.runner.transaction(async (tx) => {
+      const existingRes = await tx.query<{
+        token_hash: string;
+        pair_hash: string | null;
+        owner_id: string | null;
+      }>(
+        `SELECT token_hash, pair_hash, owner_id FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const existing = existingRes.rows[0];
+      if (existing && existing.token_hash === tokenHash && existing.pair_hash === codeHash) {
+        return { hubId };
+      }
+
+      const claimed = await tx.query<{ owner_id: string | null }>(
+        `UPDATE ${this.tables.deviceInvitations}
+            SET redeemed_at = $2
+          WHERE hash = $1 AND redeemed_at IS NULL AND expires > $2
+         RETURNING owner_id`,
+        [codeHash, now],
+      );
+      if (claimed.rows.length === 0) {
+        const recheck = await tx.query<{ token_hash: string; pair_hash: string | null }>(
+          `SELECT token_hash, pair_hash FROM ${this.tables.devices} WHERE id = $1`,
+          [id],
+        );
+        const latest = recheck.rows[0];
+        if (latest && latest.token_hash === tokenHash && latest.pair_hash === codeHash) {
+          return { hubId };
+        }
+        if (existing || latest) {
+          throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
+        }
+        throw new PierError('pair_expired', '配对码无效、已使用或已过期。', 410);
+      }
+
+      const inviteOwner = claimed.rows[0].owner_id ?? null;
+      if (existing) {
+        assertDeviceOwnerCompatible(existing.owner_id, inviteOwner);
+        await tx.query(
+          `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = $3 WHERE id = $4`,
+          [trimmedName, tokenHash, codeHash, id],
+        );
+        return { hubId };
+      }
+
+      const inserted = await tx.query<{ id: string }>(
+        `INSERT INTO ${this.tables.devices} (id, name, token_hash, pair_hash, owner_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [id, trimmedName, tokenHash, codeHash, inviteOwner],
+      );
+      if (inserted.rows.length === 0) {
+        throw new PierError('device_exists', '该设备已经配对，请先解除原配对。', 409);
+      }
+      return { hubId };
+    });
+  }
+
+  async enroll(
+    id: string,
+    name: string,
+    token: string,
+    ownerId?: string,
+  ): Promise<{ hubId: string; ownerId?: string }> {
+    assertHubNotJoined(await this.joined(), 'enroll');
+    const hubId = this.id;
+    const { trimmedName, owner } = validateEnrollInput(id, hubId, name, ownerId);
+    const tokenHash = digestSecret(token);
+
+    return this.runner.transaction(async (tx) => {
+      const existingRes = await tx.query<{ owner_id: string | null }>(
+        `SELECT owner_id FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const existing = existingRes.rows[0];
+      if (existing) {
+        assertDeviceOwnerCompatible(existing.owner_id, owner);
+        await tx.query(
+          `UPDATE ${this.tables.devices} SET name = $1, token_hash = $2, pair_hash = NULL WHERE id = $3`,
+          [trimmedName, tokenHash, id],
+        );
+      } else {
+        await tx.query(
+          `INSERT INTO ${this.tables.devices} (id, name, token_hash, pair_hash, owner_id)
+           VALUES ($1, $2, $3, NULL, $4)`,
+          [id, trimmedName, tokenHash, owner],
+        );
+      }
+      return { hubId, ...(owner && { ownerId: owner }) };
+    });
+  }
+
+  async authorized(id: string, token: string): Promise<boolean> {
+    const res = await this.runner.query<{ id: string }>(
+      `SELECT id FROM ${this.tables.devices} WHERE id = $1 AND token_hash = $2`,
+      [id, digestSecret(token)],
+    );
+    return res.rows.length > 0;
+  }
+
+  async snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void> {
+    await this.runner.transaction(async (tx) => {
+      const existing = await tx.query<{ sessions: string }>(
+        `SELECT sessions FROM ${this.tables.devices} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const previous = existing.rows[0] ? (JSON.parse(existing.rows[0].sessions) as Session[]) : [];
+      const complete = mergeDeviceSnapshot(previous, sessions, issues);
+      await tx.query(
+        `UPDATE ${this.tables.devices} SET sessions = $1, issues = $2, last_seen = $3 WHERE id = $4`,
+        [JSON.stringify(complete), JSON.stringify(issues), new Date().toISOString(), id],
+      );
+    });
+  }
+
+  async updateMetadata(
+    id: string,
+    meta: { platform?: string; nodeVersion?: string },
+  ): Promise<void> {
+    const normalized = normalizeDeviceMetadata(meta);
+    if (!normalized) return;
+    await this.runner.query(
+      `UPDATE ${this.tables.devices}
+          SET platform = COALESCE($1, platform),
+              node_version = COALESCE($2, node_version)
+        WHERE id = $3`,
+      [normalized.platform, normalized.nodeVersion, id],
+    );
+  }
+
+  async pruneOffline(
+    maxAgeMs: number,
+    isOnline: (id: string) => boolean,
+  ): Promise<Array<{ id: string; sessions: Session[] }>> {
+    const candidates = selectOfflineDevicesToPrune(await this.list(), maxAgeMs, isOnline);
+    const removed: Array<{ id: string; sessions: Session[] }> = [];
+    for (const device of candidates) {
+      if (await this.revoke(device.id)) {
+        removed.push({ id: device.id, sessions: device.sessions });
+      }
+    }
+    return removed;
+  }
+
+  async list(ownerId?: string): Promise<PairedDevice[]> {
+    const res =
+      ownerId !== undefined
+        ? await this.runner.query<RawDeviceRow & Record<string, unknown>>(
+            `SELECT id, name, owner_id, platform, node_version, last_seen, sessions, issues
+               FROM ${this.tables.devices}
+              WHERE owner_id = $1
+              ORDER BY name, id`,
+            [ownerId],
+          )
+        : await this.runner.query<RawDeviceRow & Record<string, unknown>>(
+            `SELECT id, name, owner_id, platform, node_version, last_seen, sessions, issues
+               FROM ${this.tables.devices}
+              ORDER BY name, id`,
+          );
+    return res.rows.map((row) => mapDeviceRow(row));
+  }
+
+  async get(id: string): Promise<PairedDevice | undefined> {
+    const res = await this.runner.query<RawDeviceRow & Record<string, unknown>>(
+      `SELECT id, name, owner_id, platform, node_version, last_seen, sessions, issues
+         FROM ${this.tables.devices}
+        WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0] ? mapDeviceRow(res.rows[0]) : undefined;
+  }
+
+  async rename(id: string, label: string): Promise<string> {
+    const name = validateDeviceName(label);
+    const res = await this.runner.query<{ name: string }>(
+      `UPDATE ${this.tables.devices} SET name = $1 WHERE id = $2 RETURNING name`,
+      [name, id],
+    );
+    if (res.rows.length === 0) throw new PierError('device_not_found', '设备不存在。', 404);
+    return name;
+  }
+
+  async revoke(id: string): Promise<boolean> {
+    const res = await this.runner.query<{ id: string }>(
+      `DELETE FROM ${this.tables.devices} WHERE id = $1 RETURNING id`,
+      [id],
+    );
+    return res.rows.length > 0;
+  }
+
+  async operationRoute(id: string): Promise<RemoteOperationRoute | undefined> {
+    const res = await this.runner.query<{
+      device: string;
+      session: string;
+      digest: string;
+      recorded_at: string;
+    }>(
+      `SELECT device, session, digest, recorded_at FROM ${this.tables.remoteOperations} WHERE id = $1`,
+      [id],
+    );
+    const row = res.rows[0];
+    return row
+      ? {
+          device: row.device,
+          session: row.session,
+          digest: row.digest,
+          recordedAt: row.recorded_at,
+        }
+      : undefined;
+  }
+
+  async registerOperation(
+    id: string,
+    device: string,
+    session: string,
+    kind: string,
+    payload: unknown,
+  ): Promise<void> {
+    const value = computeRemoteOperationDigest(device, session, kind, payload);
+    await this.runner.query(
+      `INSERT INTO ${this.tables.remoteOperations} (id, device, session, digest, recorded_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (id) DO NOTHING`,
+      [id, device, session, value, new Date().toISOString()],
+    );
+    const saved = await this.operationRoute(id);
+    if (!saved) {
+      throw new PierError('request_conflict', '这个请求标识已用于另一次操作。', 409);
+    }
+    assertRemoteOperationMatches(saved, device, session, value);
+  }
+
+  async joined(): Promise<JoinedHub | undefined> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1`,
+      ['joined_hub'],
+    );
+    return res.rows[0] ? (JSON.parse(res.rows[0].value) as JoinedHub) : undefined;
+  }
+
+  async beginPair(origin: string, id: string, code: string, pin?: string): Promise<PendingPair> {
+    return this.runner.transaction(async (tx) => {
+      const res = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1 FOR UPDATE`,
+        ['pending_pair'],
+      );
+      if (res.rows[0]) {
+        return validateExistingPendingPair(
+          JSON.parse(res.rows[0].value) as PendingPair,
+          origin,
+          id,
+          code,
+          pin,
+        );
+      }
+      const pending = createPendingPair(origin, id, code, pin);
+      await tx.query(`INSERT INTO ${this.tables.deviceSettings} (key, value) VALUES ($1, $2)`, [
+        'pending_pair',
+        JSON.stringify(pending),
+      ]);
+      return pending;
+    });
+  }
+
+  async clearRejectedPair(pending: PendingPair): Promise<void> {
+    await this.runner.query(
+      `DELETE FROM ${this.tables.deviceSettings} WHERE key = $1 AND value = $2`,
+      ['pending_pair', JSON.stringify(pending)],
+    );
+  }
+
+  async join(hub: JoinedHub): Promise<void> {
+    const lockKey = advisoryLockKey('ai-pier:device-join', this.tables.schema);
+    await this.runner.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+      const joinedRes = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1`,
+        ['joined_hub'],
+      );
+      const existing = joinedRes.rows[0]
+        ? (JSON.parse(joinedRes.rows[0].value) as JoinedHub)
+        : undefined;
+      const countRes = await tx.query<{ count: string | number }>(
+        `SELECT count(*) AS count FROM ${this.tables.devices}`,
+      );
+      assertCanJoinHub(existing, hub, Number(countRes.rows[0]?.count ?? 0));
+      await tx.query(
+        `INSERT INTO ${this.tables.deviceSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        ['joined_hub', JSON.stringify(hub)],
+      );
+      await tx.query(`DELETE FROM ${this.tables.deviceSettings} WHERE key = $1`, ['pending_pair']);
+    });
+  }
+
+  async eventCursor(hubId: string, epoch: string, initial: number): Promise<number> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.deviceSettings} WHERE key = $1`,
+      ['hub_event_cursor:' + hubId],
+    );
+    const parsed = parseEventCursorValue(res.rows[0]?.value, epoch);
+    if (parsed !== undefined) return parsed;
+    await this.saveEventCursor(hubId, epoch, initial);
+    return initial;
+  }
+
+  async saveEventCursor(hubId: string, epoch: string, cursor: number): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO ${this.tables.deviceSettings} (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      ['hub_event_cursor:' + hubId, JSON.stringify({ epoch, cursor })],
+    );
+  }
+
+  async leave(): Promise<void> {
+    await this.runner.query(`DELETE FROM ${this.tables.deviceSettings} WHERE key = $1`, [
+      'joined_hub',
+    ]);
+  }
+
+  async ping(): Promise<boolean> {
+    return this.runner.ping();
+  }
+
+  async close(): Promise<void> {
+    // Pool lifecycle is owned by the parent PierHubStorage (`PostgresHubStorage.close()`).
+  }
+}

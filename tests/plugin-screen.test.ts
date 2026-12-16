@@ -1145,7 +1145,7 @@ test(
     });
 
     const detectPorts = [p33None, p33Auth, p33Locked, p37None];
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'RFB33 Compat Hub',
       plugins: [
@@ -1365,7 +1365,7 @@ test(
       },
     };
 
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: hubStateDir,
       name: 'Screen E2E Hub',
       plugins: [hubScreenPlugin],
@@ -1403,7 +1403,7 @@ test(
       port: nodePort,
     });
     const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
-    const pairAlice = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    const pairAlice = await hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
     await nodeLocalApi.pairDeviceWithCode({
       origin: hubUrl,
       code: pairAlice.code,
@@ -1539,7 +1539,7 @@ test(
     );
 
     // 5. Verify Share Token is ALWAYS rejected with 403, and multi-tenant read vs reply permissions are enforced!
-    const shareGrant = hub.issueSessionGrant(localSessionId, { mode: 'reply' });
+    const shareGrant = await hub.issueSessionGrant(localSessionId, { mode: 'reply' });
     const shareTargetsRes = await fetch(
       hubUrl + '/api/plugins/screen/targets?sessionId=' + encodeURIComponent(localSessionId),
       { headers: { authorization: 'Bearer ' + shareGrant.token } },

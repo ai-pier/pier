@@ -31,7 +31,7 @@ const run = promisify(execFile);
 const cli = resolve('apps/daemon/src/cli.ts');
 async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
   const stateDir = await mkdtemp(join(tmpdir(), 'pier-plugin-'));
-  const hub = createPierHub({ stateDir, plugins, webRoot: resolve('apps/web/dist') });
+  const hub = await createPierHub({ stateDir, plugins, webRoot: resolve('apps/web/dist') });
   t.after(async () => {
     await hub.close();
     await rm(stateDir, { recursive: true, force: true });
@@ -191,7 +191,10 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
     assert.equal(cookieRes.headers.get('content-type'), type + '; charset=utf-8');
     await cookieRes.arrayBuffer();
   }
-  const guest = new PierClient({ baseUrl, token: hub.issueSessionGrant('fixture').token });
+  const guest = new PierClient({
+    baseUrl,
+    token: (await hub.issueSessionGrant('fixture')).token,
+  });
   for (const path of [
     '/api/plugins',
     '/api/agent/tools',
@@ -951,7 +954,7 @@ test('pier_assets Set-Cookie respects publicBasePath, trustForwardedPrefix, Secu
   const demoPlugin = await createSampleWebPlugin(workDir);
 
   // Fail-fast on invalid static publicBasePath in createPierHub.
-  assert.throws(
+  await assert.rejects(
     () =>
       createPierHub({
         stateDir: join(workDir, 'invalid-hub'),
@@ -960,7 +963,7 @@ test('pier_assets Set-Cookie respects publicBasePath, trustForwardedPrefix, Secu
       }),
     /Invalid publicBasePath/,
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       createPierHub({
         stateDir: join(workDir, 'invalid-traversal'),
@@ -971,7 +974,7 @@ test('pier_assets Set-Cookie respects publicBasePath, trustForwardedPrefix, Secu
   );
 
   // (a) Default configuration keeps Path=/api/plugins/ and ignores forged X-Forwarded-Prefix / X-Forwarded-Proto.
-  const defaultHub = createPierHub({
+  const defaultHub = await createPierHub({
     stateDir: join(workDir, 'default-hub'),
     plugins: [demoPlugin],
   });
@@ -1010,7 +1013,7 @@ test('pier_assets Set-Cookie respects publicBasePath, trustForwardedPrefix, Secu
     ['no-trailing-slash', '/pier-hub'],
     ['with-trailing-slash', '/pier-hub/'],
   ] as const) {
-    const hub = createPierHub({
+    const hub = await createPierHub({
       stateDir: join(workDir, `static-${label}`),
       plugins: [demoPlugin],
       publicBasePath: configuredBase,
@@ -1034,7 +1037,7 @@ test('pier_assets Set-Cookie respects publicBasePath, trustForwardedPrefix, Secu
   }
 
   // (d) trustForwardedPrefix: true honors valid X-Forwarded-Prefix & X-Forwarded-Proto and safely falls back on malicious headers.
-  const trustedHub = createPierHub({
+  const trustedHub = await createPierHub({
     stateDir: join(workDir, 'trusted-hub'),
     plugins: [demoPlugin],
     publicBasePath: '/fallback/',
@@ -1137,7 +1140,7 @@ test('real subpath reverse proxy + Chromium browser end-to-end loads plugin JS/C
   };
 
   // 1. Control group: Hub WITHOUT publicBasePath behind /pier-hub proxy fails browser asset fetch with 401.
-  const unconfiguredHub = createPierHub({
+  const unconfiguredHub = await createPierHub({
     stateDir: join(workDir, 'hub-no-base'),
     plugins: [demoPlugin],
     policy: userPolicy,
@@ -1149,7 +1152,7 @@ test('real subpath reverse proxy + Chromium browser end-to-end loads plugin JS/C
   const unconfiguredProxy = await startSubpathProxy(t, '/pier-hub', unconfiguredOrigin);
 
   // 2. Fixed group: Hub WITH publicBasePath '/pier-hub/' behind /pier-hub proxy succeeds end-to-end in Chromium.
-  const configuredHub = createPierHub({
+  const configuredHub = await createPierHub({
     stateDir: join(workDir, 'hub-with-base'),
     plugins: [demoPlugin],
     policy: userPolicy,

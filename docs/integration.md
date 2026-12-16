@@ -71,12 +71,13 @@ flowchart LR
 - **原生提问答题卡（`enableQuestions` 与独立 `<PierQuestionCard />`）**：开启 `enableQuestions` 后自动渲染 `detail.pendingQuestions`（单选、多选与自定义填写，通过 `client.answerQuestion` 提交）；宿主也可直接从 `@ai-pier/react` 或 `@ai-pier/vue` 独立导入 **`<PierQuestionCard />`**（支持 `request` / `requests`、`sessionId`、`client` / `onSubmit`、`collapsible`、`locale`、`embedded`）嵌入自定义页面。
 - **向上滚动无感加载历史与多段正式回复直显**：向上滚至顶部自动分页加载更早历史并保持零跳动锚定；底层 `@ai-pier/core/timeline`（`selectExchanges`）会自动把同一 `turnId` 下的多段 `phase: 'final_answer'` 正式回复切分为独立顶层对话分段，而 `enableReplyControls` 同步展示标准 `read-only` 权限模式标签。
 
-### 多租户 Hub、权限锁与子路径反代集成（RFC-1 / 3 / 6）
+### 多租户 Hub、权限锁、子路径反代与云原生持久化（RFC-1 / 3 / 5 / 6）
 
-在自有 Node 24 BFF 中通过 `@ai-pier/hub`（`createPierHub`）集成多租户托管中心时：
+在自有 Node 24 BFF 中通过 `@ai-pier/hub`（`await createPierHub(...)`）集成多租户托管中心时：
 
 - **只读 Fork 与不可突破权限锁（RFC-1）**：`HubSessionAction` 新增 `'fork-readonly'`；创建或 Fork 会话传入 `maxPermissionMode` 写入服务端持久上限锁，后续任何越权发送、Fork 或审批均返回 `403 permission_locked`。
 - **临时 / 隐藏会话与委托归属（RFC-3）**：`client.create` / `client.fork` 支持 `visibility: 'hidden'`、`ephemeral: true` 与 `delegatedOwnerId`；默认目录自动过滤隐藏会话，按租户权限传入 `client.list({ includeHidden: true })` / `client.refreshCatalog({ includeHidden: true })` 查询。
+- **可插拔异步存储与可选 PostgreSQL 后端（RFC-5 Phase 1）**：未配置外部数据库时保持 100% 零配置本地 `node:sqlite`；在容器 / Kubernetes / PaaS 等无持久本地盘场景下，可通过 `PIER_DATABASE_URL`（搭配可选 `PIER_DATABASE_SCHEMA`、`PIER_DATABASE_SSL`）或 `createPierHub({ database: { connectionString, password: async () => token } })` / `createPostgresHubStorage({ pool })` 启用 PostgreSQL 持久化（零云厂商 SDK 耦合，原生支持动态短期 Token 回调与宿主已有 `pg.Pool` 复用，配置错误或连接失败时启动阶段 Fail-Fast 显式报错，绝不静默降级回 SQLite）。**Phase 1** 覆盖 `DevicesStore` 与 `SendJournal`（设备配对凭证、配对码防重放、发送幂等流水、不可突破权限锁、隐藏/临时会话隔离与 `SessionGrant`），使单副本容器重建或跨宿主机调度零掉线、零丢锁；**Phase 2** 规划扩展覆盖 `EventStore` 与插件侧持久化存储。
 - **同域子路径反代（RFC-6）**：为 `createPierHub({ publicBasePath: '/pier-hub', trustForwardedPrefix: true })`（或环境变量 `PIER_PUBLIC_BASE_PATH` / `PIER_TRUST_FORWARDED_PREFIX`）配置路径前缀后，插件资源 Cookie `pier_assets` 自动适配 `Path=/pier-hub/api/plugins/` 与 `; Secure`；采集节点 `hubOrigin` 同样原生支持 `https://host.example/pier-hub` 路径前缀。
 
 跨仓接入时可从源码构建 `@ai-pier/vue` 安装包，并导入其 `styles.css`。Vue 依赖最低为 3.3.8，富内容渲染使用 React 19 运行时。开发者可单独使用 `@ai-pier/sdk` 连接会话与设备服务。[Vue 接入示例](../packages/vue/README.md) · [React 接入示例](../packages/react/README.md) · [SDK 使用说明](../packages/sdk/README.md)

@@ -1,0 +1,276 @@
+import { createHash } from 'node:crypto';
+import type { SqlExecutor } from './types.ts';
+
+export const VALID_POSTGRES_SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
+
+export interface PostgresMigration {
+  readonly version: number;
+  readonly name: string;
+  statements(schema: string): readonly string[];
+}
+
+export interface PostgresTableNames {
+  readonly schema: string;
+  readonly migrations: string;
+  readonly deviceSettings: string;
+  readonly deviceInvitations: string;
+  readonly devices: string;
+  readonly remoteOperations: string;
+  readonly journalSettings: string;
+  readonly accessLinks: string;
+  readonly browserGrants: string;
+  readonly passwordAuth: string;
+  readonly passwordSessions: string;
+  readonly passwordAttempts: string;
+  readonly sessionShares: string;
+  readonly shareSessions: string;
+  readonly sessionGrants: string;
+  readonly sends: string;
+  readonly sessionMcp: string;
+  readonly sessionProviders: string;
+  readonly sessionPermissions: string;
+  readonly sessionPermissionLocks: string;
+  readonly sessionIsolation: string;
+}
+
+/**
+ * Validate a PostgreSQL schema identifier strictly to prevent SQL injection.
+ * Defaults to `'public'` when omitted or empty.
+ */
+export function validatePostgresSchema(schema?: string): string {
+  if (schema === undefined) return 'public';
+  const trimmed = schema.trim();
+  if (!trimmed) {
+    throw new Error('Invalid PostgreSQL schema: schema name must not be empty');
+  }
+  if (!VALID_POSTGRES_SCHEMA_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Invalid PostgreSQL schema "${trimmed}": must match /^[a-z_][a-z0-9_]{0,62}$/i`,
+    );
+  }
+  return trimmed;
+}
+
+export function quoteIdent(identifier: string): string {
+  if (!VALID_POSTGRES_SCHEMA_PATTERN.test(identifier)) {
+    throw new Error(`Invalid PostgreSQL identifier "${identifier}"`);
+  }
+  return `"${identifier}"`;
+}
+
+export function qualifiedTable(schema: string, table: string): string {
+  return `${quoteIdent(schema)}.${quoteIdent(table)}`;
+}
+
+export function postgresTables(rawSchema?: string): PostgresTableNames {
+  const schema = validatePostgresSchema(rawSchema);
+  return {
+    schema,
+    migrations: qualifiedTable(schema, 'pier_schema_migrations'),
+    deviceSettings: qualifiedTable(schema, 'pier_device_settings'),
+    deviceInvitations: qualifiedTable(schema, 'pier_device_invitations'),
+    devices: qualifiedTable(schema, 'pier_devices'),
+    remoteOperations: qualifiedTable(schema, 'pier_remote_operations'),
+    journalSettings: qualifiedTable(schema, 'pier_journal_settings'),
+    accessLinks: qualifiedTable(schema, 'pier_access_links'),
+    browserGrants: qualifiedTable(schema, 'pier_browser_grants'),
+    passwordAuth: qualifiedTable(schema, 'pier_password_auth'),
+    passwordSessions: qualifiedTable(schema, 'pier_password_sessions'),
+    passwordAttempts: qualifiedTable(schema, 'pier_password_attempts'),
+    sessionShares: qualifiedTable(schema, 'pier_session_shares'),
+    shareSessions: qualifiedTable(schema, 'pier_share_sessions'),
+    sessionGrants: qualifiedTable(schema, 'pier_session_grants'),
+    sends: qualifiedTable(schema, 'pier_sends'),
+    sessionMcp: qualifiedTable(schema, 'pier_session_mcp'),
+    sessionProviders: qualifiedTable(schema, 'pier_session_providers'),
+    sessionPermissions: qualifiedTable(schema, 'pier_session_permissions'),
+    sessionPermissionLocks: qualifiedTable(schema, 'pier_session_permission_locks'),
+    sessionIsolation: qualifiedTable(schema, 'pier_session_isolation'),
+  };
+}
+
+/** Deterministic signed 64-bit advisory lock key derived from a namespace + name. */
+export function advisoryLockKey(namespace: string, key: string): string {
+  const hash = createHash('sha256').update(namespace).update('\0').update(key).digest();
+  return hash.readBigInt64BE(0).toString();
+}
+
+export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
+  {
+    version: 1,
+    name: '001_phase1_devices_and_journal',
+    statements(rawSchema: string): readonly string[] {
+      const t = postgresTables(rawSchema);
+      return [
+        `CREATE TABLE IF NOT EXISTS ${t.deviceSettings} (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.deviceInvitations} (
+          hash TEXT PRIMARY KEY,
+          expires BIGINT NOT NULL,
+          owner_id TEXT,
+          redeemed_at BIGINT
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_device_invitations_expires_idx ON ${t.deviceInvitations}(expires)`,
+        `CREATE TABLE IF NOT EXISTS ${t.devices} (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          token_hash TEXT NOT NULL,
+          pair_hash TEXT,
+          owner_id TEXT,
+          platform TEXT,
+          node_version TEXT,
+          last_seen TEXT,
+          sessions TEXT NOT NULL DEFAULT '[]',
+          issues TEXT NOT NULL DEFAULT '[]'
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_devices_owner_idx ON ${t.devices}(owner_id)`,
+        `CREATE TABLE IF NOT EXISTS ${t.remoteOperations} (
+          id TEXT PRIMARY KEY,
+          device TEXT NOT NULL,
+          session TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          recorded_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.journalSettings} (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.accessLinks} (
+          digest TEXT PRIMARY KEY,
+          expires BIGINT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.browserGrants} (
+          digest TEXT PRIMARY KEY,
+          expires BIGINT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.passwordAuth} (
+          id SMALLINT PRIMARY KEY CHECK (id = 1),
+          verifier TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.passwordSessions} (
+          digest TEXT PRIMARY KEY,
+          expires BIGINT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.passwordAttempts} (
+          id BIGSERIAL PRIMARY KEY,
+          at BIGINT NOT NULL
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_password_attempts_at_idx ON ${t.passwordAttempts}(at)`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionShares} (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('read-only', 'reply')),
+          verifier TEXT NOT NULL,
+          expires BIGINT,
+          created_at TEXT NOT NULL
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_session_shares_session_idx ON ${t.sessionShares}(session_id)`,
+        `CREATE TABLE IF NOT EXISTS ${t.shareSessions} (
+          digest TEXT PRIMARY KEY,
+          share_id TEXT NOT NULL REFERENCES ${t.sessionShares}(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('read-only', 'reply')),
+          expires BIGINT NOT NULL
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_share_sessions_share_idx ON ${t.shareSessions}(share_id)`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionGrants} (
+          id TEXT PRIMARY KEY,
+          digest TEXT UNIQUE NOT NULL,
+          session_id TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('read-only', 'reply')),
+          subject TEXT,
+          expires BIGINT NOT NULL,
+          created_at TEXT NOT NULL
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_session_grants_session_idx ON ${t.sessionGrants}(session_id)`,
+        `CREATE TABLE IF NOT EXISTS ${t.sends} (
+          id TEXT PRIMARY KEY,
+          session TEXT NOT NULL,
+          cwd TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          state TEXT NOT NULL,
+          result TEXT,
+          created TEXT NOT NULL
+        )`,
+        `CREATE INDEX IF NOT EXISTS pier_sends_submitted_idx ON ${t.sends}(session) WHERE state = 'submitted'`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionMcp} (
+          source TEXT NOT NULL,
+          native_id TEXT NOT NULL,
+          access TEXT NOT NULL CHECK (access IN ('read', 'read-write')),
+          PRIMARY KEY (source, native_id)
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionProviders} (
+          source TEXT NOT NULL,
+          native_id TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          PRIMARY KEY (source, native_id)
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionPermissions} (
+          session_id TEXT PRIMARY KEY,
+          permission_mode TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionPermissionLocks} (
+          session_id TEXT PRIMARY KEY,
+          max_permission_mode TEXT NOT NULL,
+          locked_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS ${t.sessionIsolation} (
+          session_id TEXT PRIMARY KEY,
+          visibility TEXT NOT NULL DEFAULT 'normal' CHECK (visibility IN ('normal', 'hidden')),
+          ephemeral BOOLEAN NOT NULL DEFAULT FALSE,
+          delegated_owner_id TEXT,
+          updated_at TEXT NOT NULL
+        )`,
+      ];
+    },
+  },
+];
+
+/**
+ * Execute all pending schema migrations atomically and idempotently.
+ * Uses a schema-scoped PostgreSQL transactional advisory lock to serialize concurrent boots.
+ */
+export async function runPostgresMigrations(
+  runInTransaction: <T>(fn: (tx: SqlExecutor) => Promise<T>) => Promise<T>,
+  rawSchema?: string,
+): Promise<number[]> {
+  const schema = validatePostgresSchema(rawSchema);
+  const t = postgresTables(schema);
+  const lockKey = advisoryLockKey('ai-pier:migrations', schema);
+
+  return runInTransaction(async (tx) => {
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+    if (schema !== 'public') {
+      await tx.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema)}`);
+    }
+    await tx.query(
+      `CREATE TABLE IF NOT EXISTS ${t.migrations} (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+    );
+    const appliedResult = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${t.migrations} ORDER BY version ASC`,
+    );
+    const applied = new Set(appliedResult.rows.map((row) => Number(row.version)));
+    const newlyApplied: number[] = [];
+
+    for (const migration of POSTGRES_MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      for (const statement of migration.statements(schema)) {
+        await tx.query(statement);
+      }
+      await tx.query(
+        `INSERT INTO ${t.migrations} (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+        [migration.version, migration.name],
+      );
+      newlyApplied.push(migration.version);
+    }
+    return newlyApplied;
+  });
+}
