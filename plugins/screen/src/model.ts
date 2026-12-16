@@ -10,6 +10,8 @@ export const screenLimits = {
   defaultDetectPorts: [5900, 5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909] as const,
   defaultDetectTimeoutMs: 250,
   maxDetectTimeoutMs: 300,
+  defaultDetectCacheTtlMs: 10_000,
+  maxDetectCacheTtlMs: 60_000,
   defaultConnectTimeoutMs: 5_000,
   defaultRpcTimeoutMs: 10_000,
   defaultMaxBufferedBytes: 512 * 1024,
@@ -27,6 +29,8 @@ export interface ScreenPluginOptions {
   detectPorts?: readonly number[];
   /** Per-port TCP probe timeout in ms (capped at 300ms). */
   detectTimeoutMs?: number;
+  /** Short in-memory TTL cache for detect results in ms (default 10s, 0 disables). */
+  detectCacheTtlMs?: number;
   /** TCP connect timeout to loopback VNC server in ms. */
   connectTimeoutMs?: number;
   /** Hub -> DeviceNode RPC timeout in ms. */
@@ -50,6 +54,8 @@ export interface ScreenTarget {
 export interface ScreenDetectParams {
   ports?: readonly number[];
   timeoutMs?: number;
+  /** Bypass the short TTL detect cache and perform a fresh loopback probe. */
+  refresh?: boolean;
 }
 
 export interface ScreenDetectResult {

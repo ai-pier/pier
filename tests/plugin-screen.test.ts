@@ -27,6 +27,11 @@ import {
 } from '../plugins/screen/src/index.ts';
 import { desEncryptBlock, vncEncryptChallenge } from '../plugins/screen/src/web/des.ts';
 import { keyboardEventToKeysym } from '../plugins/screen/src/web/keysym.ts';
+import { negotiateRfbMinor, parseRfbVersionBanner } from '../plugins/screen/src/web/rfb-client.ts';
+import {
+  describeScreenError,
+  isNoAutoRetryScreenError,
+} from '../plugins/screen/src/web/screen-errors.ts';
 
 const run = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -267,23 +272,29 @@ interface MockRfbServerOptions {
   height?: number;
   name?: string;
   password?: string;
+  protocolVersion?: '3.3' | '3.7' | '3.8';
+  rejectReason?: string;
 }
 
 /**
- * Full-featured Mock RFB 3.8 TCP server supporting None (1) & VNC Auth (2),
- * 32bpp Raw (0) + CopyRect (1) color pattern rendering, interactive pointer/key visual echo,
- * and strict connection accounting for zero-leak verification.
+ * Full-featured Mock RFB 3.3 / 3.7 / 3.8 TCP server supporting None (1), VNC Auth (2),
+ * security rejection (0 + reason), 32bpp Raw (0) + CopyRect (1) color pattern rendering,
+ * interactive pointer/key visual echo, and strict connection accounting for zero-leak verification.
  */
 class MockRfbServer {
   readonly width: number;
   readonly height: number;
   readonly desktopName: string;
   readonly password?: string;
+  readonly protocolVersion: '3.3' | '3.7' | '3.8';
+  rejectReason?: string;
   readonly activeConnections = new Set<Socket>();
   readonly receivedKeys: RecordedKeyEvent[] = [];
   readonly receivedPointers: RecordedPointerEvent[] = [];
   readonly receivedCutTexts: string[] = [];
   fbuRequestCount = 0;
+  totalConnections = 0;
+  lastClientVersion = '';
 
   private readonly server: Server;
   private boundPort = 0;
@@ -293,8 +304,10 @@ class MockRfbServer {
   constructor(options: MockRfbServerOptions = {}) {
     this.width = options.width ?? 320;
     this.height = options.height ?? 200;
-    this.desktopName = options.name ?? 'Mock RFB 3.8 Desktop';
+    this.protocolVersion = options.protocolVersion ?? '3.8';
+    this.desktopName = options.name ?? `Mock RFB ${this.protocolVersion} Desktop`;
     this.password = options.password;
+    this.rejectReason = options.rejectReason;
     this.fb = Buffer.alloc(this.width * this.height * 4);
     this.paintTestPattern();
     this.server = createServer((socket) => this.handleClient(socket));
@@ -447,6 +460,7 @@ class MockRfbServer {
   }
 
   private handleClient(socket: Socket) {
+    this.totalConnections += 1;
     this.activeConnections.add(socket);
     socket.setNoDelay(true);
     socket.once('close', () => {
@@ -486,8 +500,9 @@ class MockRfbServer {
       socket.write(init);
     };
 
-    // RFB 3.8 server banner
-    socket.write(Buffer.from('RFB 003.008\n', 'ascii'));
+    const serverMinor = this.protocolVersion === '3.3' ? 3 : this.protocolVersion === '3.7' ? 7 : 8;
+    let negotiatedMinor = serverMinor;
+    socket.write(Buffer.from(`RFB 003.00${serverMinor}\n`, 'ascii'));
 
     socket.on('data', (chunk: Buffer) => {
       buf = buf.byteLength === 0 ? chunk : Buffer.concat([buf, chunk]);
@@ -495,8 +510,54 @@ class MockRfbServer {
       while (buf.byteLength > 0 && !socket.destroyed) {
         if (stage === 'version') {
           if (buf.byteLength < 12) return;
+          const clientVerText = buf.subarray(0, 12).toString('ascii');
           buf = buf.subarray(12);
-          // Advertise security type 2 (VNC Auth) when password is set, else 1 (None).
+          this.lastClientVersion = clientVerText.trim();
+          const parsed = /^RFB (\d{3})\.(\d{3})\n$/.exec(clientVerText);
+          if (!parsed) {
+            socket.destroy();
+            return;
+          }
+          const clientMinor = Number.parseInt(parsed[2], 10);
+          negotiatedMinor = Math.min(serverMinor, clientMinor >= 8 ? 8 : clientMinor >= 7 ? 7 : 3);
+
+          if (this.rejectReason) {
+            const reasonBuf = Buffer.from(this.rejectReason, 'utf8');
+            if (negotiatedMinor < 7) {
+              const packet = Buffer.alloc(8 + reasonBuf.byteLength);
+              packet.writeUInt32BE(0, 0); // RFB 3.3 securityType = 0 (Invalid)
+              packet.writeUInt32BE(reasonBuf.byteLength, 4);
+              reasonBuf.copy(packet, 8);
+              socket.write(packet);
+            } else {
+              const packet = Buffer.alloc(5 + reasonBuf.byteLength);
+              packet[0] = 0; // RFB 3.7/3.8 security types count = 0
+              packet.writeUInt32BE(reasonBuf.byteLength, 1);
+              reasonBuf.copy(packet, 5);
+              socket.write(packet);
+            }
+            socket.end();
+            return;
+          }
+
+          if (negotiatedMinor < 7) {
+            // RFB 3.3: server picks security type as 4-byte big-endian uint32.
+            const secHdr = Buffer.alloc(4);
+            if (this.password) {
+              secHdr.writeUInt32BE(2, 0); // VNC Authentication
+              const challenge = randomBytes(16);
+              expectedAuthResponse = vncEncryptChallenge(challenge, this.password);
+              socket.write(Buffer.concat([secHdr, challenge]));
+              stage = 'vnc-auth';
+            } else {
+              secHdr.writeUInt32BE(1, 0); // None (no SecurityResult in RFB 3.3!)
+              socket.write(secHdr);
+              stage = 'client-init';
+            }
+            continue;
+          }
+
+          // RFB 3.7 / 3.8: advertise security type 2 (VNC Auth) when password is set, else 1 (None).
           const secType = this.password ? 2 : 1;
           socket.write(Buffer.from([1, secType]));
           stage = 'sec-type';
@@ -520,7 +581,10 @@ class MockRfbServer {
               socket.destroy();
               return;
             }
-            socket.write(Buffer.from([0, 0, 0, 0])); // SecurityResult = OK
+            // RFB 3.8 sends 4-byte SecurityResult=OK for None; RFB 3.7 skips SecurityResult!
+            if (negotiatedMinor >= 8) {
+              socket.write(Buffer.from([0, 0, 0, 0]));
+            }
             stage = 'client-init';
           }
           continue;
@@ -537,12 +601,19 @@ class MockRfbServer {
             socket.write(Buffer.from([0, 0, 0, 0]));
             stage = 'client-init';
           } else {
-            const reason = Buffer.from('Invalid VNC password', 'utf8');
-            const fail = Buffer.alloc(8 + reason.byteLength);
-            fail.writeUInt32BE(1, 0);
-            fail.writeUInt32BE(reason.byteLength, 4);
-            reason.copy(fail, 8);
-            socket.write(fail);
+            if (negotiatedMinor >= 8) {
+              const reason = Buffer.from('Invalid VNC password', 'utf8');
+              const fail = Buffer.alloc(8 + reason.byteLength);
+              fail.writeUInt32BE(1, 0);
+              fail.writeUInt32BE(reason.byteLength, 4);
+              reason.copy(fail, 8);
+              socket.write(fail);
+            } else {
+              // RFB 3.3 & 3.7: 4-byte failed SecurityResult only (NO reason string), then close!
+              const fail = Buffer.alloc(4);
+              fail.writeUInt32BE(1, 0);
+              socket.write(fail);
+            }
             socket.end();
             return;
           }
@@ -784,7 +855,360 @@ test('unit: DES VNC Auth vectors, KeySym mapping, loopback/port policy, and stat
   // Unknown message type in read-only mode fails closed
   const badRes = filter.processClientBytes(Buffer.from([255, 0, 0, 0]));
   assert.ok(badRes.error);
+
+  // 5. RFB 3.3 / 3.7 / 3.8 version negotiation & bilingual error mapper unit checks
+  assert.deepEqual(parseRfbVersionBanner('RFB 003.003\n'), { major: 3, minor: 3 });
+  assert.deepEqual(parseRfbVersionBanner('RFB 003.007\n'), { major: 3, minor: 7 });
+  assert.deepEqual(parseRfbVersionBanner('RFB 003.008\n'), { major: 3, minor: 8 });
+  assert.equal(parseRfbVersionBanner('HTTP/1.1 200'), undefined);
+  assert.equal(negotiateRfbMinor(2, 9), undefined);
+  assert.equal(negotiateRfbMinor(3, 3), 3);
+  assert.equal(negotiateRfbMinor(3, 5), 3);
+  assert.equal(negotiateRfbMinor(3, 7), 7);
+  assert.equal(negotiateRfbMinor(3, 8), 8);
+  assert.equal(negotiateRfbMinor(3, 889), 8);
+  assert.equal(negotiateRfbMinor(4, 0), 8);
+
+  const lockoutZh = describeScreenError('Too many security failures', false);
+  assert.equal(lockoutZh.kind, 'too_many_security_failures');
+  assert.equal(lockoutZh.noAutoRetry, true);
+  assert.equal(isNoAutoRetryScreenError('Too many security failures'), true);
+  assert.match(lockoutZh.title, /锁定/);
+  assert.equal(lockoutZh.rawDetail, 'Too many security failures');
+  const lockoutEn = describeScreenError('Too many security failures', true);
+  assert.match(lockoutEn.title, /locked/i);
+
+  const authZh = describeScreenError('VNC authentication failed', false);
+  assert.equal(authZh.kind, 'auth_failed');
+  assert.equal(authZh.noAutoRetry, true);
+
+  const refusedEn = describeScreenError('vnc_connect_failed: ECONNREFUSED', true);
+  assert.equal(refusedEn.kind, 'connection_refused');
+  assert.equal(refusedEn.noAutoRetry, false);
+
+  // 6. RfbReadOnlyFilter across RFB 3.3 (None + VNC Auth + pipelined drain + Invalid 0) and RFB 3.7
+  {
+    // RFB 3.3 None with 1-byte server & client fragmentation
+    const f33None = new RfbReadOnlyFilter();
+    const server33None = Buffer.concat([
+      Buffer.from('RFB 003.003\n', 'ascii'),
+      Buffer.from([0, 0, 0, 1]), // securityType = 1 (None)
+    ]);
+    for (let i = 0; i < server33None.byteLength; i++) {
+      f33None.observeServerBytes(server33None.subarray(i, i + 1));
+    }
+    const client33None = Buffer.concat([
+      Buffer.from('RFB 003.003\n', 'ascii'),
+      Buffer.from([1]), // ClientInit directly (NO client securityType byte in 3.3!)
+      setEnc,
+      keyEv,
+      ptrEv,
+      fbuReq,
+      cutEv,
+    ]);
+    const outParts: Buffer[] = [];
+    for (let i = 0; i < client33None.byteLength; i++) {
+      const res = f33None.processClientBytes(client33None.subarray(i, i + 1));
+      assert.equal(res.error, undefined);
+      outParts.push(...res.forward);
+    }
+    assert.equal(f33None.getNegotiatedMinor(), 3);
+    assert.deepEqual(
+      Buffer.concat(outParts),
+      Buffer.concat([Buffer.from('RFB 003.003\n', 'ascii'), Buffer.from([1]), setEnc, fbuReq]),
+    );
+    assert.equal(f33None.getStats().droppedTotal, 3);
+    assert.equal(f33None.getStats().forwardedMessages, 2);
+  }
+
+  {
+    // RFB 3.3 VNC Auth: 16B DES response + 1B ClientInit allowed, key/pointer stripped
+    const f33Auth = new RfbReadOnlyFilter();
+    f33Auth.observeServerBytes(
+      Buffer.concat([Buffer.from('RFB 003.003\n', 'ascii'), Buffer.from([0, 0, 0, 2])]),
+    );
+    const desResp = Buffer.alloc(16, 0xab);
+    const client33Auth = Buffer.concat([
+      Buffer.from('RFB 003.003\n', 'ascii'),
+      desResp,
+      Buffer.from([1]),
+      keyEv,
+      fbuReq,
+      ptrEv,
+    ]);
+    const outParts: Buffer[] = [];
+    for (let i = 0; i < client33Auth.byteLength; i++) {
+      const res = f33Auth.processClientBytes(client33Auth.subarray(i, i + 1));
+      assert.equal(res.error, undefined);
+      outParts.push(...res.forward);
+    }
+    assert.deepEqual(
+      Buffer.concat(outParts),
+      Buffer.concat([Buffer.from('RFB 003.003\n', 'ascii'), desResp, Buffer.from([1]), fbuReq]),
+    );
+    assert.equal(f33Auth.getStats().droppedKeyEvents, 1);
+    assert.equal(f33Auth.getStats().droppedPointerEvents, 1);
+  }
+
+  {
+    // RFB 3.3 pipelined ClientInit before server 4B securityType arrives -> drained cleanly without deadlock
+    const f33Pipe = new RfbReadOnlyFilter();
+    f33Pipe.observeServerBytes(Buffer.from('RFB 003.003\n', 'ascii'));
+    const early = f33Pipe.processClientBytes(
+      Buffer.concat([Buffer.from('RFB 003.003\n', 'ascii'), Buffer.from([1]), keyEv, fbuReq]),
+    );
+    assert.equal(early.error, undefined);
+    assert.deepEqual(Buffer.concat(early.forward), Buffer.from('RFB 003.003\n', 'ascii'));
+    assert.equal(f33Pipe.hasPendingClientBytes(), true);
+    f33Pipe.observeServerBytes(Buffer.from([0, 0, 0, 1]));
+    const drained = f33Pipe.drainPendingClientBytes();
+    assert.equal(drained.error, undefined);
+    assert.deepEqual(Buffer.concat(drained.forward), Buffer.concat([Buffer.from([1]), fbuReq]));
+    assert.equal(f33Pipe.getStats().droppedKeyEvents, 1);
+  }
+
+  {
+    // RFB 3.3 server Invalid (0) rejects unexpected post-rejection client bytes cleanly
+    const f33Invalid = new RfbReadOnlyFilter();
+    f33Invalid.observeServerBytes(
+      Buffer.concat([Buffer.from('RFB 003.003\n', 'ascii'), Buffer.from([0, 0, 0, 0])]),
+    );
+    const vRes = f33Invalid.processClientBytes(Buffer.from('RFB 003.003\n', 'ascii'));
+    assert.equal(vRes.error, undefined);
+    const postRes = f33Invalid.processClientBytes(Buffer.from([1]));
+    assert.match(postRes.error ?? '', /rejected by server/);
+  }
+
+  {
+    // RFB 3.7 None & VNC Auth
+    const f37 = new RfbReadOnlyFilter();
+    f37.observeServerBytes(Buffer.from('RFB 003.007\n', 'ascii'));
+    const res37 = f37.processClientBytes(
+      Buffer.concat([
+        Buffer.from('RFB 003.007\n', 'ascii'),
+        Buffer.from([1]), // chosen None
+        Buffer.from([1]), // ClientInit
+        ptrEv,
+        fbuReq,
+      ]),
+    );
+    assert.equal(res37.error, undefined);
+    assert.equal(f37.getNegotiatedMinor(), 7);
+    assert.deepEqual(
+      Buffer.concat(res37.forward),
+      Buffer.concat([
+        Buffer.from('RFB 003.007\n', 'ascii'),
+        Buffer.from([1]),
+        Buffer.from([1]),
+        fbuReq,
+      ]),
+    );
+    assert.equal(f37.getStats().droppedPointerEvents, 1);
+  }
 });
+
+test(
+  'RFB 003.003 (None & VNC Auth & Lockout) and RFB 003.007 tunnel E2E + 10s detect TTL cache',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-screen-rfb33-'));
+    const hubStateDir = join(workDir, 'hub-state');
+    await mkdir(hubStateDir, { recursive: true, mode: 0o700 });
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    const rfb33None = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'RFB 3.3 None Desktop',
+      protocolVersion: '3.3',
+    });
+    const rfb33Auth = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'RFB 3.3 Auth Desktop',
+      protocolVersion: '3.3',
+      password: 'rfb33-secret',
+    });
+    const rfb33Locked = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'RFB 3.3 Locked Desktop',
+      protocolVersion: '3.3',
+      rejectReason: 'Too many security failures',
+    });
+    const rfb37None = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'RFB 3.7 None Desktop',
+      protocolVersion: '3.7',
+    });
+
+    const [p33None, p33Auth, p33Locked, p37None] = await Promise.all([
+      rfb33None.listen(),
+      rfb33Auth.listen(),
+      rfb33Locked.listen(),
+      rfb37None.listen(),
+    ]);
+    t.after(async () => {
+      await Promise.all([
+        rfb33None.close(),
+        rfb33Auth.close(),
+        rfb33Locked.close(),
+        rfb37None.close(),
+      ]);
+    });
+
+    const detectPorts = [p33None, p33Auth, p33Locked, p37None];
+    const hub = createPierHub({
+      stateDir: hubStateDir,
+      name: 'RFB33 Compat Hub',
+      plugins: [
+        createScreenPlugin({
+          allowedPorts: detectPorts,
+          detectPorts,
+          detectTimeoutMs: 250,
+          detectCacheTtlMs: 10_000,
+        }),
+      ],
+      bindings: [
+        {
+          source: '000000000000000000000002',
+          adapter: createFixtureAdapter([
+            {
+              nativeId: 'rfb33-session',
+              title: 'RFB 3.3 Compat Session',
+              cwd: workDir,
+              updatedAt: new Date().toISOString(),
+              activity: { state: 'idle' },
+            },
+          ]),
+        },
+      ],
+    });
+    t.after(() => hub.close());
+    const hubUrl = await hub.listen();
+    const hubApi = new PierClient({ baseUrl: hubUrl, token: hub.masterToken });
+    const screenApi = new ScreenClient(hubApi);
+    const sessionId = (await hubApi.list()).sessions[0]!.id;
+
+    // 1. Detect finds all four endpoints with accurate RFB version banners
+    const firstDetect = await screenApi.targets({ sessionId });
+    assert.equal(firstDetect.targets.length, 4);
+    assert.equal(
+      firstDetect.targets.find((item) => item.port === p33None)?.rfbVersion,
+      'RFB 003.003',
+    );
+    assert.equal(
+      firstDetect.targets.find((item) => item.port === p33Auth)?.rfbVersion,
+      'RFB 003.003',
+    );
+    assert.equal(
+      firstDetect.targets.find((item) => item.port === p33Locked)?.rfbVersion,
+      'RFB 003.003',
+    );
+    assert.equal(
+      firstDetect.targets.find((item) => item.port === p37None)?.rfbVersion,
+      'RFB 003.007',
+    );
+
+    // 2. Short 10s detect TTL cache: repeated calls within TTL MUST NOT re-open TCP sockets!
+    const countAfterFirst = rfb33None.totalConnections;
+    assert.equal(countAfterFirst, 1);
+    const cachedDetect1 = await screenApi.targets({ sessionId });
+    const cachedDetect2 = await screenApi.targets({ sessionId });
+    assert.equal(cachedDetect1.detectedAt, firstDetect.detectedAt);
+    assert.equal(cachedDetect2.detectedAt, firstDetect.detectedAt);
+    assert.equal(rfb33None.totalConnections, 1, 'Cached detect must not probe VNC TCP port again');
+    assert.equal(rfb33Locked.totalConnections, 1, 'Cached detect must not poke locked VNC server');
+
+    // Explicit refresh=true bypasses cache and performs a fresh probe
+    const refreshedDetect = await screenApi.targets({ sessionId, refresh: true });
+    assert.equal(refreshedDetect.targets.length, 4);
+    assert.equal(rfb33None.totalConnections, 2, 'Explicit refresh=true must force a fresh probe');
+
+    const wsBase = hubUrl.replace(/^http/, 'ws') + '/api/plugins/screen/ws';
+    const fbuReq = Buffer.from([3, 0, 0, 0, 0, 0, 0x00, 0xa0, 0x00, 0x78]); // 160x120
+    const smuggledKey = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x41]);
+    const smuggledPtr = Buffer.from([5, 1, 0, 20, 0, 30]);
+    const smuggledCut = Buffer.concat([
+      Buffer.from([6, 0, 0, 0, 0, 0, 0, 4]),
+      Buffer.from('test', 'latin1'),
+    ]);
+    const expectedFrameBytes = 4 + 12 + 160 * 120 * 4 + 12 + 4;
+
+    // 3. RFB 003.003 None over read-only tunnel: 4B secType=1, NO SecurityResult, direct ClientInit, input stripped
+    {
+      const ticket = await screenApi.issueTicket({ sessionId, port: p33None, readOnly: true });
+      const ws = await connectWsOpen(`${wsBase}?ticket=${ticket.ticket}`, { Origin: hubUrl });
+      const reader = new WsBinaryReader(ws);
+      assert.equal((await reader.readExact(12)).toString('ascii'), 'RFB 003.003\n');
+      ws.send(Buffer.from('RFB 003.003\n', 'ascii'));
+      assert.equal((await reader.readExact(4)).readUInt32BE(0), 1);
+      // RFB 3.3 None skips SecurityResult -> send ClientInit directly!
+      ws.send(Buffer.from([1]));
+      const initHdr = await reader.readExact(24);
+      assert.equal(initHdr.readUInt16BE(0), 160);
+      assert.equal(initHdr.readUInt16BE(2), 120);
+      const desktopName = (await reader.readExact(initHdr.readUInt32BE(20))).toString('utf8');
+      assert.equal(desktopName, 'RFB 3.3 None Desktop');
+      ws.send(Buffer.concat([fbuReq, smuggledKey, smuggledPtr, smuggledCut, fbuReq]));
+      assert.equal((await reader.readExact(expectedFrameBytes))[0], 0);
+      assert.equal((await reader.readExact(expectedFrameBytes))[0], 0);
+      assert.equal(rfb33None.fbuRequestCount, 2);
+      assert.equal(rfb33None.receivedKeys.length, 0);
+      assert.equal(rfb33None.receivedPointers.length, 0);
+      assert.equal(rfb33None.receivedCutTexts.length, 0);
+      ws.close(1000, 'done 3.3 none');
+      await waitFor(() => rfb33None.activeConnections.size === 0, 'rfb33None closed');
+    }
+
+    // 4. RFB 003.003 VNC Auth over read-only tunnel: 4B secType=2 + 16B challenge -> 16B DES -> 4B OK -> ClientInit
+    {
+      const ticket = await screenApi.issueTicket({ sessionId, port: p33Auth, readOnly: true });
+      const ws = await connectWsOpen(`${wsBase}?ticket=${ticket.ticket}`, { Origin: hubUrl });
+      const reader = new WsBinaryReader(ws);
+      assert.equal((await reader.readExact(12)).toString('ascii'), 'RFB 003.003\n');
+      ws.send(Buffer.from('RFB 003.003\n', 'ascii'));
+      assert.equal((await reader.readExact(4)).readUInt32BE(0), 2);
+      const challenge = await reader.readExact(16);
+      ws.send(Buffer.from(vncEncryptChallenge(challenge, 'rfb33-secret')));
+      assert.equal((await reader.readExact(4)).readUInt32BE(0), 0); // SecurityResult OK
+      ws.send(Buffer.from([1])); // ClientInit
+      const initHdr = await reader.readExact(24);
+      const desktopName = (await reader.readExact(initHdr.readUInt32BE(20))).toString('utf8');
+      assert.equal(desktopName, 'RFB 3.3 Auth Desktop');
+      ws.send(Buffer.concat([smuggledKey, fbuReq, smuggledPtr]));
+      assert.equal((await reader.readExact(expectedFrameBytes))[0], 0);
+      assert.equal(rfb33Auth.fbuRequestCount, 1);
+      assert.equal(rfb33Auth.receivedKeys.length, 0);
+      assert.equal(rfb33Auth.receivedPointers.length, 0);
+      ws.close(1000, 'done 3.3 auth');
+      await waitFor(() => rfb33Auth.activeConnections.size === 0, 'rfb33Auth closed');
+    }
+
+    // 5. RFB 003.007 None over read-only tunnel: 1B count + list -> 1B [1] -> NO SecurityResult -> direct ClientInit
+    {
+      const ticket = await screenApi.issueTicket({ sessionId, port: p37None, readOnly: true });
+      const ws = await connectWsOpen(`${wsBase}?ticket=${ticket.ticket}`, { Origin: hubUrl });
+      const reader = new WsBinaryReader(ws);
+      assert.equal((await reader.readExact(12)).toString('ascii'), 'RFB 003.007\n');
+      ws.send(Buffer.from('RFB 003.007\n', 'ascii'));
+      const secList = await reader.readExact(2);
+      assert.deepEqual([...secList], [1, 1]);
+      ws.send(Buffer.from([1, 1])); // choose None + immediate ClientInit (no SecurityResult in 3.7!)
+      const initHdr = await reader.readExact(24);
+      const desktopName = (await reader.readExact(initHdr.readUInt32BE(20))).toString('utf8');
+      assert.equal(desktopName, 'RFB 3.7 None Desktop');
+      ws.send(Buffer.concat([smuggledKey, fbuReq, smuggledPtr]));
+      assert.equal((await reader.readExact(expectedFrameBytes))[0], 0);
+      assert.equal(rfb37None.fbuRequestCount, 1);
+      assert.equal(rfb37None.receivedKeys.length, 0);
+      assert.equal(rfb37None.receivedPointers.length, 0);
+      ws.close(1000, 'done 3.7 none');
+      await waitFor(() => rfb37None.activeConnections.size === 0, 'rfb37None closed');
+    }
+  },
+);
 
 test(
   'dual-process Hub + remote DeviceNode cross-device VNC tunnel E2E: detect, SSRF block, ticket replay, Share Token 403, server-enforced read-only, CLI, throughput & SIGKILL 0-leak teardown',
@@ -1262,28 +1686,70 @@ test(
     await writeFile(sendLogFile, '0');
     t.after(() => rm(workDir, { recursive: true, force: true }));
 
-    // Primary Mock RFB 3.8 server (None auth) + secondary VNC Auth server
+    // Primary Mock RFB 3.8 server (None auth) + RFB 3.8 VNC Auth + RFB 3.3 (None, VNC Auth, Lockout) + RFB 3.7 None
     const primaryRfb = new MockRfbServer({
       width: 320,
       height: 200,
       name: 'Devbox Desktop :0',
+      protocolVersion: '3.8',
     });
     const authRfb = new MockRfbServer({
       width: 240,
       height: 160,
       name: 'Protected Desktop :1',
+      protocolVersion: '3.8',
       password: 'pier-vnc',
     });
-    // Allocate two distinct ephemeral ports in sorted order so primaryRfb (None auth) is deterministically targets[0]
-    const p1 = await freePort();
-    let p2 = await freePort();
-    while (p2 === p1) p2 = await freePort();
-    const [lowPort, highPort] = [p1, p2].sort((a, b) => a - b);
-    const primaryPort = await primaryRfb.listen(lowPort);
-    const authPort = await authRfb.listen(highPort);
+    const rfb33None = new MockRfbServer({
+      width: 280,
+      height: 180,
+      name: 'Legacy RFB 3.3 None :2',
+      protocolVersion: '3.3',
+    });
+    const rfb33Auth = new MockRfbServer({
+      width: 260,
+      height: 170,
+      name: 'Legacy RFB 3.3 Auth :3',
+      protocolVersion: '3.3',
+      password: 'rfb33-pw',
+    });
+    const rfb33Locked = new MockRfbServer({
+      width: 240,
+      height: 160,
+      name: 'Locked RFB 3.3 :4',
+      protocolVersion: '3.3',
+      rejectReason: 'Too many security failures',
+    });
+    const rfb37None = new MockRfbServer({
+      width: 300,
+      height: 180,
+      name: 'RFB 3.7 None :5',
+      protocolVersion: '3.7',
+    });
+
+    // Allocate 6 distinct ephemeral ports in sorted order so primaryRfb (3.8 None) is deterministically targets[0]
+    const portSet = new Set<number>();
+    while (portSet.size < 6) {
+      portSet.add(await freePort());
+    }
+    const [pPrimary, pAuth, p33None, p33Auth, p33Locked, p37None] = [...portSet].sort(
+      (a, b) => a - b,
+    );
+    const primaryPort = await primaryRfb.listen(pPrimary);
+    const authPort = await authRfb.listen(pAuth);
+    const rfb33NonePort = await rfb33None.listen(p33None);
+    const rfb33AuthPort = await rfb33Auth.listen(p33Auth);
+    const rfb33LockedPort = await rfb33Locked.listen(p33Locked);
+    const rfb37NonePort = await rfb37None.listen(p37None);
     t.after(async () => {
-      await primaryRfb.close();
-      await authRfb.close();
+      await Promise.all([
+        primaryRfb.close(),
+        authRfb.close(),
+        rfb33None.close(),
+        rfb33Auth.close(),
+        rfb33Locked.close(),
+        rfb37None.close(),
+      ]);
     });
 
     await writeFile(
@@ -1353,8 +1819,23 @@ export default {
           id: 'screen',
           module: screenPluginEntry,
           options: {
-            allowedPorts: [[5900, 5999], primaryPort, authPort],
-            detectPorts: [primaryPort, authPort],
+            allowedPorts: [
+              [5900, 5999],
+              primaryPort,
+              authPort,
+              rfb33NonePort,
+              rfb33AuthPort,
+              rfb33LockedPort,
+              rfb37NonePort,
+            ],
+            detectPorts: [
+              primaryPort,
+              authPort,
+              rfb33NonePort,
+              rfb33AuthPort,
+              rfb33LockedPort,
+              rfb37NonePort,
+            ],
             detectTimeoutMs: 250,
           },
         },
@@ -1577,6 +2058,177 @@ export default {
     });
     assert.equal(leakedPassword, false, 'VNC password MUST NEVER be persisted in browser storage');
 
+    // 6b. Test RFB 003.003 None in real browser -> negotiates RFB 003.003, skips SecurityResult, renders exact pixels!
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33NonePort}`);
+    await waitFor(
+      async () =>
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
+          'connected' &&
+        (await page.locator('[data-testid="screen-dims"]').textContent()) === '280×180' &&
+        Number(await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-frames')) >=
+          1,
+      'RFB 003.003 None desktop connected and rendered',
+    );
+    assert.equal(rfb33None.lastClientVersion, 'RFB 003.003');
+    assert.deepEqual(
+      await readCanvasRgb(60, 40),
+      [220, 38, 38, 255],
+      'RFB 3.3 None top-left quadrant must be Red',
+    );
+
+    // 6c. Test RFB 003.003 VNC Auth: wrong password -> bilingual error banner (no auto-retry!) -> Reconnect + valid password!
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33AuthPort}`);
+    await page.waitForSelector('[data-testid="screen-auth-form"]');
+    await page.fill('[data-testid="screen-auth-input"]', 'wrong-pw');
+    await page.click('[data-testid="screen-auth-submit"]');
+    await page.waitForSelector('[data-testid="screen-error"][data-error-kind="auth_failed"]');
+    const authFailConns = rfb33Auth.totalConnections;
+    await delay(350);
+    assert.equal(
+      rfb33Auth.totalConnections,
+      authFailConns,
+      'Must NOT auto-retry after RFB 3.3 auth failure',
+    );
+    await page.click('[data-testid="screen-card-reconnect-btn"]');
+    await page.waitForSelector('[data-testid="screen-auth-form"]');
+    await page.fill('[data-testid="screen-auth-input"]', 'rfb33-pw');
+    await page.click('[data-testid="screen-auth-submit"]');
+    await waitFor(
+      async () =>
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
+          'connected' &&
+        (await page.locator('[data-testid="screen-dims"]').textContent()) === '260×170' &&
+        Number(await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-frames')) >=
+          1,
+      'RFB 003.003 VNC Auth desktop connected and rendered',
+    );
+    assert.equal(rfb33Auth.lastClientVersion, 'RFB 003.003');
+
+    // 6d. Test RFB 003.007 None in real browser -> negotiates RFB 003.007, skips SecurityResult, renders exact pixels!
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb37NonePort}`);
+    await waitFor(
+      async () =>
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
+          'connected' &&
+        (await page.locator('[data-testid="screen-dims"]').textContent()) === '300×180' &&
+        Number(await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-frames')) >=
+          1,
+      'RFB 003.007 None desktop connected and rendered',
+    );
+    assert.equal(rfb37None.lastClientVersion, 'RFB 003.007');
+    assert.deepEqual(
+      await readCanvasRgb(200, 40),
+      [22, 163, 74, 255],
+      'RFB 3.7 None top-right quadrant must be Green',
+    );
+
+    // Helper asserting state card is centered vertically & horizontally inside screen stage
+    const assertCardCentered = async (label: string) => {
+      const boxInfo = await page.evaluate(() => {
+        const stage = document.querySelector<HTMLElement>('[data-testid="screen-stage"]');
+        const card = document.querySelector<HTMLElement>('[data-testid="screen-empty-state"]');
+        if (!stage || !card) return null;
+        const sr = stage.getBoundingClientRect();
+        const cr = card.getBoundingClientRect();
+        return {
+          stageW: sr.width,
+          stageH: sr.height,
+          cardW: cr.width,
+          cardH: cr.height,
+          dy: Math.abs(cr.top + cr.height / 2 - (sr.top + sr.height / 2)),
+          dx: Math.abs(cr.left + cr.width / 2 - (sr.left + sr.width / 2)),
+          insideStage: cr.top >= sr.top - 1 && cr.bottom <= sr.bottom + 1,
+        };
+      });
+      assert.ok(boxInfo, `Missing stage or card at ${label}`);
+      assert.ok(
+        boxInfo.dx <= 4 && boxInfo.dy <= 4,
+        `Card not centered at ${label}: dx=${boxInfo.dx.toFixed(1)}px dy=${boxInfo.dy.toFixed(1)}px (stage=${boxInfo.stageW}x${boxInfo.stageH}, card=${boxInfo.cardW}x${boxInfo.cardH})`,
+      );
+      assert.equal(boxInfo.insideStage, true, `Card clipped outside stage at ${label}`);
+    };
+
+    // 6e. Test RFB 003.003 "Too many security failures" -> centered bilingual Alert Banner, zero bare red text, zero auto-retry!
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33LockedPort}`);
+    await page.waitForSelector(
+      '[data-testid="screen-error"][data-error-kind="too_many_security_failures"]',
+    );
+    const errorText = (await page.locator('[data-testid="screen-error"]').textContent()) || '';
+    assert.match(errorText, /锁定/, 'Expected friendly Chinese lockout explanation');
+    assert.match(errorText, /Too many security failures/, 'Expected raw protocol detail preserved');
+    const errorInsideCard = await page.evaluate(() => {
+      const card = document.querySelector('[data-testid="screen-empty-state"]');
+      const alert = document.querySelector('[data-testid="screen-error"]');
+      return Boolean(card && alert && card.contains(alert));
+    });
+    assert.equal(
+      errorInsideCard,
+      true,
+      'Alert banner must live cleanly inside the centered state card (no bare red strip)',
+    );
+    const lockedConnsAfterErr = rfb33Locked.totalConnections;
+    await delay(400);
+    assert.equal(
+      rfb33Locked.totalConnections,
+      lockedConnsAfterErr,
+      'Must NEVER auto-retry after Too many security failures',
+    );
+
+    // Desktop 1440px Dark Error Card centering + screenshot
+    await assertZeroOverflow('desktop-1440-dark-error');
+    await assertCardCentered('desktop-1440-dark-error');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-dark-error.png') });
+    }
+
+    // Desktop 1440px Light Error Card centering + screenshot (toggling theme keeps desktop docked pane mounted)
+    const lightToggleForErr = page.locator(
+      'button.rail-btn[aria-label*="浅色"], button.rail-btn[aria-label*="light" i]',
+    );
+    await lightToggleForErr.first().click();
+    await delay(150);
+    await assertZeroOverflow('desktop-1440-light-error');
+    await assertCardCentered('desktop-1440-light-error');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-light-error.png') });
+    }
+
+    // Mobile 390px Light Error Card centering + screenshot (docked -> drawer remounts tab, so re-select locked endpoint)
+    await page.setViewportSize({ width: 390, height: 844 });
+    await delay(200);
+    await page.waitForSelector('[data-testid="screen-target-select"]');
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33LockedPort}`);
+    await page.waitForSelector(
+      '[data-testid="screen-error"][data-error-kind="too_many_security_failures"]',
+    );
+    await assertZeroOverflow('mobile-390-light-error');
+    await assertCardCentered('mobile-390-light-error');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-mobile-light-error.png') });
+    }
+
+    // Switch back to Desktop Dark -> Mobile 390px Dark Error Card centering + screenshot
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await delay(150);
+    await darkToggle.click();
+    await delay(150);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await delay(200);
+    await page.waitForSelector('[data-testid="screen-target-select"]');
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33LockedPort}`);
+    await page.waitForSelector(
+      '[data-testid="screen-error"][data-error-kind="too_many_security_failures"]',
+    );
+    await assertZeroOverflow('mobile-390-dark-error');
+    await assertCardCentered('mobile-390-dark-error');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-mobile-dark-error.png') });
+    }
+
+    // Return to Desktop Dark for the remaining existing flow checks
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await delay(150);
+
     // Switch back to primary colorful 320x200 desktop for Mobile 390px visual checks
     await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${primaryPort}`);
     await waitFor(
@@ -1610,16 +2262,58 @@ export default {
       await page.screenshot({ path: join(screenshotDir, 'screen-mobile-light.png') });
     }
 
-    // Disconnect cleanly and verify zero TCP leaks on both Mock RFB servers!
+    // Disconnect cleanly -> verify centered Disconnected card & zero TCP leaks on all Mock RFB servers!
     await page.click('[data-testid="screen-disconnect-btn"]');
+    await page.waitForSelector('[data-testid="screen-empty-state"]');
     await waitFor(
-      () => primaryRfb.activeConnections.size === 0 && authRfb.activeConnections.size === 0,
+      () =>
+        primaryRfb.activeConnections.size === 0 &&
+        authRfb.activeConnections.size === 0 &&
+        rfb33None.activeConnections.size === 0 &&
+        rfb33Auth.activeConnections.size === 0 &&
+        rfb33Locked.activeConnections.size === 0 &&
+        rfb37None.activeConnections.size === 0,
       'Zero active Mock RFB TCP connections after browser disconnect',
     );
+    await assertZeroOverflow('mobile-390-light-disconnected');
+    await assertCardCentered('mobile-390-light-disconnected');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-mobile-light-disconnected.png') });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await delay(180);
+      // Docked remount reconnects targets[0], so disconnect cleanly on desktop to capture desktop disconnected cards
+      const desktopDisconnect = page.locator('[data-testid="screen-disconnect-btn"]');
+      if (await desktopDisconnect.isVisible()) {
+        await desktopDisconnect.click();
+        await page.waitForSelector('[data-testid="screen-empty-state"]');
+      }
+      await assertZeroOverflow('desktop-1440-light-disconnected');
+      await assertCardCentered('desktop-1440-light-disconnected');
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-light-disconnected.png') });
+      await darkToggle.click();
+      await delay(150);
+      await assertZeroOverflow('desktop-1440-dark-disconnected');
+      await assertCardCentered('desktop-1440-dark-disconnected');
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-dark-disconnected.png') });
+      await lightToggle.first().click();
+      await delay(120);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await delay(180);
+      const mobileDisconnect = page.locator('[data-testid="screen-disconnect-btn"]');
+      if (await mobileDisconnect.isVisible()) {
+        await mobileDisconnect.click();
+      }
+    }
 
-    // 8. Stop Mock RFB servers and click Rescan -> verify friendly VNC startup Empty State (x11vnc / tigervnc)!
-    await primaryRfb.close();
-    await authRfb.close();
+    // 8. Stop all Mock RFB servers and click Rescan (forces refresh=true, bypassing 10s cache!) -> verify friendly VNC startup Empty State!
+    await Promise.all([
+      primaryRfb.close(),
+      authRfb.close(),
+      rfb33None.close(),
+      rfb33Auth.close(),
+      rfb33Locked.close(),
+      rfb37None.close(),
+    ]);
     await page.click('[data-testid="screen-rescan-btn"]');
     await page.waitForSelector('[data-testid="screen-empty-state"]');
     await waitFor(async () => {

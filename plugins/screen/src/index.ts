@@ -23,7 +23,7 @@ const screenSkillSummary = [
   '## Cross-Device Remote Screen (`@ai-pier/plugin-screen`)',
   '',
   '- Check loopback VNC endpoints across local Hub and paired devices with `pier screen status [sessionId]` or `pier screen status --device <deviceId>`.',
-  '- Open the **Screen** side-pane tab to view or interact with RFB 3.8 desktops over zero-inbound-port outbound WSS tunnels and capture screenshots into the Composer draft.',
+  '- Open the **Screen** side-pane tab to view or interact with RFB 3.3 / 3.7 / 3.8 desktops over zero-inbound-port outbound WSS tunnels and capture screenshots into the Composer draft.',
 ].join('\n');
 
 export function createScreenPlugin(options: ScreenPluginOptions = {}): PierPlugin {
@@ -32,7 +32,7 @@ export function createScreenPlugin(options: ScreenPluginOptions = {}): PierPlugi
     id: 'screen',
     name: 'Cross-Device Remote Screen (VNC)',
     description:
-      'Cross-device loopback-only VNC/RFB 3.8 desktop viewer and controller with outbound WSS tunneling, server-enforced read-only filtering, and one-click Composer screenshot capture.',
+      'Cross-device loopback-only VNC/RFB (3.3 / 3.7 / 3.8) desktop viewer and controller with outbound WSS tunneling, server-enforced read-only filtering, and one-click Composer screenshot capture.',
     version: manifest.version,
     cli: registerCli,
     skill: readSkillBody,

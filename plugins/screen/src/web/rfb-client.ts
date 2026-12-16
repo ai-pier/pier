@@ -25,6 +25,7 @@ export interface RfbDesktopInfo {
   height: number;
   name: string;
   serverVersion: string;
+  negotiatedVersion: string;
 }
 
 export interface RfbMetrics {
@@ -188,8 +189,26 @@ function parsePixelFormat(buf: Uint8Array, offset: number): RfbPixelFormat {
   };
 }
 
+export function parseRfbVersionBanner(
+  banner: string,
+): { major: number; minor: number } | undefined {
+  const match = /^RFB (\d{3})\.(\d{3})\n$/.exec(banner);
+  if (!match) return undefined;
+  return {
+    major: Number.parseInt(match[1], 10),
+    minor: Number.parseInt(match[2], 10),
+  };
+}
+
+export function negotiateRfbMinor(major: number, minor: number): 3 | 7 | 8 | undefined {
+  if (major < 3) return undefined;
+  if (major > 3 || minor >= 8) return 8;
+  if (minor >= 7) return 7;
+  return 3;
+}
+
 /**
- * Self-contained RFB 3.8 binary client rendering directly onto an HTMLCanvasElement.
+ * Self-contained RFB 3.3 / 3.7 / 3.8 binary client rendering directly onto an HTMLCanvasElement.
  * Supports None (1) and VNC Auth (2), Raw (0), CopyRect (1), and DesktopSize (-223).
  */
 export class RfbCanvasClient {
@@ -205,7 +224,7 @@ export class RfbCanvasClient {
   private normalStage: NormalStage = 'msg-type';
 
   private serverVersion = '';
-  private negotiatedMinor = 8;
+  private negotiatedMinor: 3 | 7 | 8 = 8;
   private securityCount = 0;
   private pendingReasonLen = 0;
   private pendingChallenge?: Uint8Array;
@@ -278,6 +297,20 @@ export class RfbCanvasClient {
     this.queue.clear();
     this.handshakeStage = 'server-version';
     this.normalStage = 'msg-type';
+    this.serverVersion = '';
+    this.negotiatedMinor = 8;
+    this.securityCount = 0;
+    this.pendingReasonLen = 0;
+    this.pendingChallenge = undefined;
+    this.pendingNameLen = 0;
+    this.fbWidth = 0;
+    this.fbHeight = 0;
+    this.desktopName = '';
+    this.pixelFormat = { ...PREFERRED_CLIENT_PIXEL_FORMAT };
+    this.colorMap.clear();
+    this.fbuRectsRemaining = 0;
+    this.fbuHadDrawableRect = false;
+    this.fbuSawResize = false;
     this.firstFrameMs = null;
     this.framesRendered = 0;
     this.bytesReceived = 0;
@@ -318,7 +351,30 @@ export class RfbCanvasClient {
       this.pendingChallenge = undefined;
       const reason = ev.reason || (ev.code === 1000 ? 'closed' : `code ${ev.code}`);
       if (!this.closedByCaller && this.state !== 'error') {
-        this.setState(ev.code === 1000 ? 'disconnected' : 'error', reason);
+        if (this.handshakeStage !== 'normal') {
+          const partial =
+            (this.handshakeStage === 'security-reason-str' ||
+              this.handshakeStage === 'security-fail-str') &&
+            this.queue.length > 0
+              ? this.textDecoder.decode(this.queue.read(this.queue.length) ?? new Uint8Array(0))
+              : '';
+          const handshakeError =
+            partial.trim() ||
+            (this.handshakeStage === 'security-result' ||
+            this.handshakeStage === 'security-fail-len' ||
+            this.handshakeStage === 'security-fail-str'
+              ? 'VNC authentication failed'
+              : this.handshakeStage === 'security-reason-len' ||
+                  this.handshakeStage === 'security-reason-str'
+                ? 'RFB security handshake rejected'
+                : ev.reason ||
+                  (ev.code === 1000
+                    ? 'VNC server closed connection during handshake'
+                    : `code ${ev.code}`));
+          this.setState('error', handshakeError);
+        } else {
+          this.setState(ev.code === 1000 ? 'disconnected' : 'error', reason);
+        }
       } else if (this.closedByCaller) {
         this.setState('disconnected');
       }
@@ -487,19 +543,18 @@ export class RfbCanvasClient {
         const bytes = this.queue.read(12);
         if (!bytes) return false;
         const text = this.textDecoder.decode(bytes);
-        const match = /^RFB (\d{3})\.(\d{3})\n$/.exec(text);
-        if (!match) {
+        const parsed = parseRfbVersionBanner(text);
+        if (!parsed) {
           this.fail('Invalid RFB server banner');
           return false;
         }
-        const major = Number.parseInt(match[1], 10);
-        const minor = Number.parseInt(match[2], 10);
-        if (major < 3) {
+        const negotiated = negotiateRfbMinor(parsed.major, parsed.minor);
+        if (negotiated === undefined) {
           this.fail(`Unsupported RFB protocol version: ${text.trim()}`);
           return false;
         }
         this.serverVersion = text.trim();
-        this.negotiatedMinor = major > 3 || minor >= 8 ? 8 : minor >= 7 ? 7 : 3;
+        this.negotiatedMinor = negotiated;
         const replyVersion = `RFB 003.00${this.negotiatedMinor}\n`;
         this.sendAscii(replyVersion);
         this.handshakeStage =
@@ -571,6 +626,10 @@ export class RfbCanvasClient {
         const bytes = this.queue.read(4);
         if (!bytes) return false;
         this.pendingReasonLen = Math.min(readU32BE(bytes, 0), 4096);
+        if (this.pendingReasonLen === 0) {
+          this.fail('RFB security handshake rejected');
+          return false;
+        }
         this.handshakeStage = 'security-reason-str';
         return true;
       }
@@ -578,7 +637,7 @@ export class RfbCanvasClient {
       case 'security-reason-str': {
         const bytes = this.queue.read(this.pendingReasonLen);
         if (!bytes) return false;
-        this.fail(this.textDecoder.decode(bytes) || 'RFB security handshake rejected');
+        this.fail(this.textDecoder.decode(bytes).trim() || 'RFB security handshake rejected');
         return false;
       }
 
@@ -607,7 +666,8 @@ export class RfbCanvasClient {
           this.handshakeStage = 'security-fail-len';
           return true;
         }
-        this.fail('VNC authentication failed');
+        // In RFB 3.3 / 3.7, failed SecurityResult carries no reason string; status 2 is legacy TooMany.
+        this.fail(status === 2 ? 'Too many security failures' : 'VNC authentication failed');
         return false;
       }
 
@@ -615,6 +675,10 @@ export class RfbCanvasClient {
         const bytes = this.queue.read(4);
         if (!bytes) return false;
         this.pendingReasonLen = Math.min(readU32BE(bytes, 0), 4096);
+        if (this.pendingReasonLen === 0) {
+          this.fail('VNC authentication failed');
+          return false;
+        }
         this.handshakeStage = 'security-fail-str';
         return true;
       }
@@ -622,7 +686,7 @@ export class RfbCanvasClient {
       case 'security-fail-str': {
         const bytes = this.queue.read(this.pendingReasonLen);
         if (!bytes) return false;
-        this.fail(this.textDecoder.decode(bytes) || 'VNC authentication failed');
+        this.fail(this.textDecoder.decode(bytes).trim() || 'VNC authentication failed');
         return false;
       }
 
@@ -632,7 +696,12 @@ export class RfbCanvasClient {
         this.fbWidth = readU16BE(bytes, 0);
         this.fbHeight = readU16BE(bytes, 2);
         this.pixelFormat = parsePixelFormat(bytes, 4);
-        this.pendingNameLen = Math.min(readU32BE(bytes, 20), 4096);
+        const rawNameLen = readU32BE(bytes, 20);
+        if (rawNameLen > 65536) {
+          this.fail(`Excessive RFB desktop name length: ${rawNameLen}`);
+          return false;
+        }
+        this.pendingNameLen = rawNameLen;
         this.handshakeStage = 'server-init-name';
         return true;
       }
@@ -657,6 +726,7 @@ export class RfbCanvasClient {
           height: this.fbHeight,
           name: this.desktopName,
           serverVersion: this.serverVersion,
+          negotiatedVersion: `RFB 003.00${this.negotiatedMinor}`,
         });
         if (this.fbWidth > 0 && this.fbHeight > 0) {
           this.sendFramebufferUpdateRequest(false, 0, 0, this.fbWidth, this.fbHeight);

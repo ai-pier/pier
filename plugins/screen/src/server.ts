@@ -42,6 +42,11 @@ interface WsSocketLike {
 const WS_OPEN = 1;
 const sessionIdSchema = { type: 'string', minLength: 1, maxLength: 200 };
 const deviceIdSchema = { type: 'string', minLength: 1, maxLength: 200 };
+const refreshQuerySchema = { type: 'string', enum: ['1', 'true', '0', 'false'] };
+
+function isTruthyQueryFlag(value: unknown): boolean {
+  return value === true || value === 'true' || value === '1';
+}
 
 function setSecurityHeaders(reply: FastifyReply) {
   reply.header('Cache-Control', 'no-store');
@@ -157,7 +162,7 @@ export function registerScreenServer(
 
   async function probeDeviceTargets(
     device: PierPluginDeviceInfo,
-    options?: { request?: FastifyRequest },
+    options?: { request?: FastifyRequest; refresh?: boolean },
   ): Promise<{
     pluginAvailable: boolean;
     targets: ScreenDetectResult['targets'];
@@ -189,7 +194,7 @@ export function registerScreenServer(
         device.id,
         'screen',
         'detect',
-        {},
+        options?.refresh ? { refresh: true } : {},
         {
           ...(options?.request && { request: options.request }),
           timeoutMs: rpcTimeoutMs,
@@ -386,6 +391,20 @@ export function registerScreenServer(
 
         if (filter) {
           filter.observeServerBytes(buf);
+          if (filter.hasPendingClientBytes()) {
+            const drained = filter.drainPendingClientBytes();
+            for (const chunk of drained.forward) {
+              sendToStream(stream, chunk);
+            }
+            if (drained.error) {
+              host.log('warn', 'pier.screen.readonly_protocol_violation', {
+                deviceId: targetDeviceId,
+                reason: drained.error,
+              });
+              cleanupAll(4008, 'readonly_protocol_violation');
+              return;
+            }
+          }
         }
 
         const shouldPause = socket.bufferedAmount + buf.byteLength >= maxBufferedBytes;
@@ -443,7 +462,7 @@ export function registerScreenServer(
         activeStreams.clear();
       });
 
-      api.get<{ Querystring: { sessionId?: string; deviceId?: string } }>(
+      api.get<{ Querystring: { sessionId?: string; deviceId?: string; refresh?: string } }>(
         '/plugins/screen/targets',
         {
           schema: {
@@ -453,6 +472,7 @@ export function registerScreenServer(
               properties: {
                 sessionId: sessionIdSchema,
                 deviceId: deviceIdSchema,
+                refresh: refreshQuerySchema,
               },
             },
           },
@@ -465,6 +485,7 @@ export function registerScreenServer(
 
           const rawSessionId = req.query.sessionId?.trim();
           const rawDeviceId = req.query.deviceId?.trim();
+          const forceRefresh = isTruthyQueryFlag(req.query.refresh);
 
           if (rawSessionId) {
             // Authorize BEFORE looking up session to eliminate existence oracles.
@@ -489,7 +510,7 @@ export function registerScreenServer(
             if (!device) {
               throw new PierError('device_not_found', `未找到目标设备：${targetDeviceId}`, 404);
             }
-            const probe = await probeDeviceTargets(device);
+            const probe = await probeDeviceTargets(device, { refresh: forceRefresh });
             setSecurityHeaders(reply);
             return {
               deviceId: device.id,
@@ -534,7 +555,10 @@ export function registerScreenServer(
               ...(device.ownerId && { ownerId: device.ownerId }),
             }));
 
-          const probe = await probeDeviceTargets(device, { request: req });
+          const probe = await probeDeviceTargets(device, {
+            request: req,
+            refresh: forceRefresh,
+          });
           setSecurityHeaders(reply);
           return {
             deviceId: device.id,
@@ -550,32 +574,50 @@ export function registerScreenServer(
         },
       );
 
-      api.get('/plugins/screen/status', async (req, reply): Promise<ScreenStatusResponse> => {
-        const principal = host.getRequestPrincipal(req);
-        if (!principal) {
-          throw new PierError('screen_access_denied', '远程屏幕能力仅限已认证用户访问。', 403);
-        }
-        const visibleDevices = await host.listDevices({ request: req });
-        const entries = await Promise.all(
-          visibleDevices.map(async (device): Promise<ScreenDeviceStatusEntry> => {
-            const probe = await probeDeviceTargets(device, { request: req });
-            return {
-              deviceId: device.id,
-              deviceName: device.name,
-              local: device.local,
-              online: device.online,
-              pluginAvailable: probe.pluginAvailable,
-              targets: probe.targets,
-              ...(probe.error && { error: probe.error }),
-            };
-          }),
-        );
-        setSecurityHeaders(reply);
-        return {
-          devices: entries,
-          checkedAt: new Date().toISOString(),
-        };
-      });
+      api.get<{ Querystring: { refresh?: string } }>(
+        '/plugins/screen/status',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                refresh: refreshQuerySchema,
+              },
+            },
+          },
+        },
+        async (req, reply): Promise<ScreenStatusResponse> => {
+          const principal = host.getRequestPrincipal(req);
+          if (!principal) {
+            throw new PierError('screen_access_denied', '远程屏幕能力仅限已认证用户访问。', 403);
+          }
+          const forceRefresh = isTruthyQueryFlag(req.query.refresh);
+          const visibleDevices = await host.listDevices({ request: req });
+          const entries = await Promise.all(
+            visibleDevices.map(async (device): Promise<ScreenDeviceStatusEntry> => {
+              const probe = await probeDeviceTargets(device, {
+                request: req,
+                refresh: forceRefresh,
+              });
+              return {
+                deviceId: device.id,
+                deviceName: device.name,
+                local: device.local,
+                online: device.online,
+                pluginAvailable: probe.pluginAvailable,
+                targets: probe.targets,
+                ...(probe.error && { error: probe.error }),
+              };
+            }),
+          );
+          setSecurityHeaders(reply);
+          return {
+            devices: entries,
+            checkedAt: new Date().toISOString(),
+          };
+        },
+      );
 
       api.post<{ Body: ScreenTicketRequestBody }>(
         '/plugins/screen/ticket',

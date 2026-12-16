@@ -23,6 +23,7 @@ import {
   type RfbDesktopInfo,
   type RfbMetrics,
 } from './rfb-client.ts';
+import { describeScreenError, isNoAutoRetryScreenError } from './screen-errors.ts';
 
 interface ScreenPaneProps {
   ctx: PierSidePaneContext;
@@ -30,6 +31,87 @@ interface ScreenPaneProps {
 }
 
 const CUSTOM_TARGET_KEY = '__custom__';
+
+/**
+ * Module-scoped memory of endpoints that failed with auth/lockout errors so closing/reopening
+ * the tab or toggling responsive layouts never auto-retries a locked VNC server.
+ */
+const noAutoRetryEndpoints = new Set<string>();
+
+function endpointKey(endpoint: { host: LoopbackHost; port: number }): string {
+  return endpoint.host === '::1' ? `[::1]:${endpoint.port}` : `${endpoint.host}:${endpoint.port}`;
+}
+
+function scopedEndpointKey(scope: string | undefined, endpointId: string): string {
+  return `${scope || 'local'}::${endpointId}`;
+}
+
+function AlertIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="8" cy="8" r="6.75" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M8 4.6v4.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <circle cx="8" cy="11.2" r="0.85" fill="currentColor" />
+    </svg>
+  );
+}
+
+function MonitorIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect
+        x="2.25"
+        y="3.25"
+        width="15.5"
+        height="10.5"
+        rx="2"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+      <path
+        d="M7 16.75h6M10 13.75v3"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="3" y="7" width="10" height="6.8" rx="1.6" stroke="currentColor" strokeWidth="1.4" />
+      <path
+        d="M5.2 7V5.3a2.8 2.8 0 0 1 5.6 0V7"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
 
 function domButtonsToRfbMask(buttons: number, fallbackButton?: number): number {
   let mask = 0;
@@ -70,9 +152,19 @@ function getCopy(isEn: boolean) {
       ? 'Export current frame as PNG and insert into Composer draft (never auto-sends)'
       : '将当前画面导出 PNG 填入输入框草稿（绝不自动发送）',
     connect: isEn ? 'Connect' : '连接',
+    reconnect: isEn ? 'Reconnect' : '重新连接',
     disconnect: isEn ? 'Disconnect' : '断开',
     rescan: isEn ? 'Rescan' : '重扫',
     refreshFrame: isEn ? 'Refresh' : '刷新',
+    dismiss: isEn ? 'Dismiss' : '关闭',
+    rawDetailLabel: isEn ? 'Protocol detail' : '原始详情',
+    disconnectedTitle: isEn ? 'Remote screen disconnected' : '已断开远程屏幕连接',
+    disconnectedHint: isEn
+      ? 'Select an endpoint above and click Connect to resume observation or control.'
+      : '选择端点后点击「连接」即可恢复远程画面观摩或控制。',
+    connectingDesc: isEn
+      ? 'Negotiating RFB handshake over the encrypted Pier tunnel…'
+      : '正在通过加密隧道协商 RFB 协议握手…',
     endpointLabel: isEn ? 'Endpoint' : '端点',
     customEndpoint: isEn ? 'Custom loopback port…' : '自定义环回端口…',
     portPlaceholder: isEn ? 'Port (5900-5999)' : '端口 (5900-5999)',
@@ -99,9 +191,6 @@ function getCopy(isEn: boolean) {
     emptyUnavailableDesc: isEn
       ? 'Install and enable @ai-pier/plugin-screen on the target DeviceNode to tunnel loopback VNC displays.'
       : '请在目标 DeviceNode 上启用 @ai-pier/plugin-screen 以开启跨设备远程屏幕隧道。',
-    disconnectedHint: isEn
-      ? 'Disconnected from VNC endpoint. Select a target and click Connect to resume.'
-      : '已断开远程屏幕连接，选择端点后点击「连接」即可恢复。',
     copy: isEn ? 'Copy' : '复制',
     copied: isEn ? 'Copied' : '已复制',
     captureToast: (w: number, h: number) =>
@@ -178,11 +267,14 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rfbRef = useRef<RfbCanvasClient | null>(null);
   const connectSeqRef = useRef(0);
+  const probeSeqRef = useRef(0);
+  const probedSessionIdRef = useRef<string | undefined>(undefined);
   const userDisconnectedRef = useRef(false);
   const toastTimerRef = useRef<number | undefined>(undefined);
   const activeEndpointRef = useRef<{ host: LoopbackHost; port: number } | null>(null);
   const pendingMoveRef = useRef<{ buttons: number; x: number; y: number } | null>(null);
   const moveRafRef = useRef<number | null>(null);
+  const isActive = ctx.isActive !== false;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -198,6 +290,7 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
     connectSeqRef.current += 1;
     if (markManual) {
       userDisconnectedRef.current = true;
+      setConnError(null);
     }
     if (moveRafRef.current !== null) {
       window.cancelAnimationFrame(moveRafRef.current);
@@ -275,6 +368,7 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
         );
         if (connectSeqRef.current !== seq) return;
 
+        const currentKey = scopedEndpointKey(ctx.deviceId ?? ctx.sessionId, endpointKey(endpoint));
         const rfb = new RfbCanvasClient(canvas, {
           readOnly: ticketRes.readOnly,
           callbacks: {
@@ -282,8 +376,14 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
               if (connectSeqRef.current !== seq) return;
               setConnState(nextState);
               if (nextState === 'error' && detail) {
+                if (isNoAutoRetryScreenError(detail)) {
+                  noAutoRetryEndpoints.add(currentKey);
+                }
                 setConnError(detail);
-              } else if (nextState === 'connected' || nextState === 'connecting') {
+              } else if (nextState === 'connected') {
+                noAutoRetryEndpoints.delete(currentKey);
+                setConnError(null);
+              } else if (nextState === 'connecting') {
                 setConnError(null);
               }
             },
@@ -298,7 +398,9 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
             onResize(width, height) {
               if (connectSeqRef.current !== seq) return;
               setDesktopInfo((prev) =>
-                prev ? { ...prev, width, height } : { width, height, name: '', serverVersion: '' },
+                prev
+                  ? { ...prev, width, height }
+                  : { width, height, name: '', serverVersion: '', negotiatedVersion: '' },
               );
             },
             onFrame(nextMetrics) {
@@ -308,7 +410,10 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
             onClose(code, reason) {
               if (connectSeqRef.current !== seq) return;
               if (code !== 1000 && reason) {
-                setConnError(reason);
+                if (isNoAutoRetryScreenError(reason)) {
+                  noAutoRetryEndpoints.add(currentKey);
+                }
+                setConnError((prev) => prev ?? reason);
               }
             },
           },
@@ -317,26 +422,37 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
         rfb.connect(wsUrlFor(ticketRes.ticket));
       } catch (err) {
         if (connectSeqRef.current !== seq) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isNoAutoRetryScreenError(msg)) {
+          noAutoRetryEndpoints.add(
+            scopedEndpointKey(ctx.deviceId ?? ctx.sessionId, endpointKey(endpoint)),
+          );
+        }
         setConnState('error');
-        setConnError(err instanceof Error ? err.message : String(err));
+        setConnError(msg);
       }
     },
     [ctx.client, ctx.sessionId, disconnectCurrent, wsUrlFor],
   );
 
   const fetchTargets = useCallback(
-    async (autoConnectFirst: boolean) => {
+    async (autoConnectFirst: boolean, forceRefresh = false) => {
       if (!ctx.sessionId) {
         setTargetsData(null);
         return;
       }
+      const seq = ++probeSeqRef.current;
       setLoadingTargets(true);
       setTargetsError(null);
       try {
         const qs = new URLSearchParams({ sessionId: ctx.sessionId });
+        if (forceRefresh) {
+          qs.set('refresh', 'true');
+        }
         const data = await ctx.client.request<ScreenTargetsResponse>(
           `/api/plugins/screen/targets?${qs.toString()}`,
         );
+        if (probeSeqRef.current !== seq) return;
         setTargetsData(data);
         if (data.targets.length > 0) {
           const nextKey =
@@ -348,32 +464,55 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
           setSelectedTargetKey(nextKey);
           if (autoConnectFirst && !userDisconnectedRef.current && nextKey !== CUSTOM_TARGET_KEY) {
             const first = data.targets.find((t) => t.id === nextKey) ?? data.targets[0];
-            void connectToEndpoint({ host: first.host, port: first.port }, true);
+            if (
+              !noAutoRetryEndpoints.has(scopedEndpointKey(ctx.deviceId ?? ctx.sessionId, first.id))
+            ) {
+              void connectToEndpoint({ host: first.host, port: first.port }, true);
+            }
           }
         } else {
           setSelectedTargetKey(CUSTOM_TARGET_KEY);
+          if (forceRefresh) {
+            setConnError(null);
+          }
         }
       } catch (err) {
+        if (probeSeqRef.current !== seq) return;
         setTargetsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoadingTargets(false);
+        if (probeSeqRef.current === seq) {
+          setLoadingTargets(false);
+        }
       }
     },
     [connectToEndpoint, ctx.client, ctx.sessionId, selectedTargetKey],
   );
 
-  // Re-probe when switching sessions; always reset to safe View-Only mode.
+  // Reset tunnel state on session change; never probe or connect while tab is hidden (keepMounted).
   useEffect(() => {
+    probeSeqRef.current += 1;
+    probedSessionIdRef.current = undefined;
     disconnectCurrent(false);
     userDisconnectedRef.current = false;
     setReadOnly(true);
     setSelectedTargetKey('');
     setDesktopInfo(null);
     setConnError(null);
+    setTargetsError(null);
+    setLoadingTargets(false);
     if (!ctx.sessionId) {
       setTargetsData(null);
-      return;
     }
+    // Intentionally keyed on sessionId so re-renders do not reset active tunnels.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ctx.sessionId]);
+
+  // Probe targets once when the Screen tab is active for the current session.
+  useEffect(() => {
+    if (!ctx.sessionId || !isActive) return;
+    if (probedSessionIdRef.current === ctx.sessionId) return;
+    probedSessionIdRef.current = ctx.sessionId;
+    const seq = ++probeSeqRef.current;
     let cancelled = false;
     setLoadingTargets(true);
     setTargetsError(null);
@@ -381,29 +520,36 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
     ctx.client
       .request<ScreenTargetsResponse>(`/api/plugins/screen/targets?${qs.toString()}`)
       .then((data) => {
-        if (cancelled) return;
+        if (cancelled || probeSeqRef.current !== seq) return;
         setTargetsData(data);
         if (data.targets.length > 0) {
           const first = data.targets[0];
           setSelectedTargetKey(first.id);
-          void connectToEndpoint({ host: first.host, port: first.port }, true);
+          if (
+            !userDisconnectedRef.current &&
+            !noAutoRetryEndpoints.has(scopedEndpointKey(ctx.deviceId ?? ctx.sessionId, first.id))
+          ) {
+            void connectToEndpoint({ host: first.host, port: first.port }, true);
+          }
         } else {
           setSelectedTargetKey(CUSTOM_TARGET_KEY);
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || probeSeqRef.current !== seq) return;
         setTargetsError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled) setLoadingTargets(false);
+        if (!cancelled && probeSeqRef.current === seq) {
+          setLoadingTargets(false);
+        }
       });
     return () => {
       cancelled = true;
     };
-    // Intentionally keyed on sessionId so re-renders do not reset active tunnels.
+    // Intentionally keyed on sessionId + isActive so toggling back to the same session preserves state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx.sessionId]);
+  }, [ctx.sessionId, isActive]);
 
   // Measure viewport container for crisp aspect-locked Fit scaling.
   useEffect(() => {
@@ -667,6 +813,27 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
   const canSwitchInteractive = targetsData?.canControl !== false;
   const targets = targetsData?.targets ?? [];
   const showCanvas = connState === 'connected' && Boolean(desktopInfo);
+  const rawError = connError || targetsError;
+  const errorInfo = useMemo(
+    () => (rawError ? describeScreenError(rawError, isEn) : null),
+    [isEn, rawError],
+  );
+  const selectedTarget = useMemo(
+    () => targets.find((item) => item.id === selectedTargetKey),
+    [selectedTargetKey, targets],
+  );
+  const selectedTargetSummary = useMemo(() => {
+    if (selectedTarget) {
+      return `${selectedTarget.label}${selectedTarget.rfbVersion ? ` · ${selectedTarget.rfbVersion}` : ''}`;
+    }
+    if (selectedTargetKey === CUSTOM_TARGET_KEY && customPort.trim()) {
+      return `${customHost === '::1' ? '[::1]' : customHost}:${customPort.trim()}`;
+    }
+    if (activeEndpointRef.current) {
+      return endpointKey(activeEndpointRef.current);
+    }
+    return null;
+  }, [customHost, customPort, selectedTarget, selectedTargetKey]);
 
   return (
     <div
@@ -823,36 +990,63 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
             className="pier-screen-btn"
             data-testid="screen-rescan-btn"
             disabled={!ctx.sessionId || loadingTargets}
-            onClick={() => void fetchTargets(false)}
+            onClick={() => void fetchTargets(false, true)}
           >
             {copy.rescan}
           </button>
         </div>
       </div>
 
-      {/* Transient toast or error notices */}
+      {/* Transient toast or inline error banner when live canvas is visible */}
       {toast && (
         <div className="pier-screen-toast" role="status" data-testid="screen-toast">
           {toast}
         </div>
       )}
 
-      {(connError || targetsError) && (
-        <div className="pier-screen-error" role="alert" data-testid="screen-error">
-          <span>{connError || targetsError}</span>
+      {showCanvas && errorInfo && (
+        <div
+          className="pier-screen-alert is-inline"
+          role="alert"
+          data-testid="screen-error"
+          data-error-kind={errorInfo.kind}
+        >
+          <span className="pier-screen-alert-icon" aria-hidden="true">
+            <AlertIcon />
+          </span>
+          <div className="pier-screen-alert-body">
+            <div className="pier-screen-alert-title">{errorInfo.title}</div>
+            <p className="pier-screen-alert-summary">{errorInfo.summary}</p>
+            <div className="pier-screen-alert-raw">
+              <span className="pier-screen-alert-raw-label">{copy.rawDetailLabel}:</span>
+              <code>{errorInfo.rawDetail}</code>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="pier-screen-alert-dismiss"
+            aria-label={copy.dismiss}
+            onClick={() => {
+              setConnError(null);
+              setTargetsError(null);
+            }}
+          >
+            ×
+          </button>
         </div>
       )}
 
       {/* Viewport stage */}
       <div
         ref={stageRef}
-        className={`pier-screen-stage ${scaleMode === 'actual' ? 'is-actual' : 'is-fit'}`}
+        className={`pier-screen-stage ${showCanvas && scaleMode === 'actual' ? 'is-actual' : 'is-fit'}`}
         data-testid="screen-stage"
       >
         {/* Canvas stays mounted so RfbCanvasClient can bind directly on connect */}
         <canvas
           ref={canvasRef}
           tabIndex={0}
+          hidden={!showCanvas}
           data-testid="screen-canvas"
           className={`pier-screen-canvas ${showCanvas ? 'is-visible' : 'is-hidden'} ${readOnly ? 'is-readonly' : 'is-interactive'}`}
           style={canvasStyle}
@@ -874,7 +1068,17 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
             data-testid="screen-auth-form"
             onSubmit={handleAuthSubmit}
           >
-            <h4>{copy.authTitle}</h4>
+            <div className="pier-screen-card-head">
+              <span className="pier-screen-card-icon is-warn" aria-hidden="true">
+                <LockIcon />
+              </span>
+              <div className="pier-screen-card-head-text">
+                <h4>{copy.authTitle}</h4>
+                {selectedTargetSummary && (
+                  <span className="pier-screen-target-pill">{selectedTargetSummary}</span>
+                )}
+              </div>
+            </div>
             <p>{copy.authHint}</p>
             <input
               type="password"
@@ -907,42 +1111,159 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
 
         {/* Loading / Connecting state */}
         {!showCanvas && connState === 'connecting' && (
-          <div className="pier-screen-empty">
-            <p className="pier-screen-empty-title">{copy.statusConnecting}…</p>
+          <div className="pier-screen-empty is-loading" data-testid="screen-empty-state">
+            <div className="pier-screen-card-head">
+              <span className="pier-screen-spinner" aria-hidden="true" />
+              <div className="pier-screen-card-head-text">
+                <h4 className="pier-screen-empty-title">{copy.statusConnecting}…</h4>
+                {selectedTargetSummary && (
+                  <span className="pier-screen-target-pill">{selectedTargetSummary}</span>
+                )}
+              </div>
+            </div>
+            <p className="pier-screen-empty-desc">{copy.connectingDesc}</p>
+            <div className="pier-screen-card-actions">
+              <button
+                type="button"
+                className="pier-screen-btn"
+                onClick={() => disconnectCurrent(true)}
+              >
+                {copy.cancel}
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Empty / Offline / Disconnected states */}
+        {/* Empty / Offline / Error / Disconnected states */}
         {!showCanvas && connState !== 'connecting' && connState !== 'authenticating' && (
-          <div className="pier-screen-empty" data-testid="screen-empty-state">
+          <div
+            className={`pier-screen-empty ${
+              errorInfo
+                ? 'is-error'
+                : targets.length > 0 && ctx.sessionId && !loadingTargets
+                  ? 'is-disconnected'
+                  : 'is-onboarding'
+            }`}
+            data-testid="screen-empty-state"
+          >
             {!ctx.sessionId ? (
-              <p className="pier-screen-empty-desc">{copy.noSession}</p>
+              <div className="pier-screen-card-head">
+                <span className="pier-screen-card-icon" aria-hidden="true">
+                  <MonitorIcon />
+                </span>
+                <p className="pier-screen-empty-desc">{copy.noSession}</p>
+              </div>
             ) : loadingTargets ? (
-              <p className="pier-screen-empty-desc">{copy.loadingTargets}</p>
+              <div className="pier-screen-card-head">
+                <span className="pier-screen-spinner" aria-hidden="true" />
+                <p className="pier-screen-empty-desc">{copy.loadingTargets}</p>
+              </div>
             ) : targetsData && !targetsData.online ? (
               <>
-                <h4 className="pier-screen-empty-title">{copy.emptyOfflineTitle}</h4>
+                <div className="pier-screen-card-head">
+                  <span className="pier-screen-card-icon" aria-hidden="true">
+                    <MonitorIcon />
+                  </span>
+                  <h4 className="pier-screen-empty-title">{copy.emptyOfflineTitle}</h4>
+                </div>
                 <p className="pier-screen-empty-desc">{copy.emptyOfflineDesc}</p>
               </>
             ) : targetsData && !targetsData.pluginAvailable ? (
               <>
-                <h4 className="pier-screen-empty-title">{copy.emptyUnavailableTitle}</h4>
+                <div className="pier-screen-card-head">
+                  <span className="pier-screen-card-icon" aria-hidden="true">
+                    <MonitorIcon />
+                  </span>
+                  <h4 className="pier-screen-empty-title">{copy.emptyUnavailableTitle}</h4>
+                </div>
                 <p className="pier-screen-empty-desc">{copy.emptyUnavailableDesc}</p>
+              </>
+            ) : errorInfo ? (
+              <>
+                <div
+                  className="pier-screen-alert"
+                  role="alert"
+                  data-testid="screen-error"
+                  data-error-kind={errorInfo.kind}
+                >
+                  <span className="pier-screen-alert-icon" aria-hidden="true">
+                    <AlertIcon />
+                  </span>
+                  <div className="pier-screen-alert-body">
+                    <div className="pier-screen-alert-title">{errorInfo.title}</div>
+                    <p className="pier-screen-alert-summary">{errorInfo.summary}</p>
+                    <p className="pier-screen-alert-recovery">{errorInfo.recovery}</p>
+                    <div className="pier-screen-alert-raw">
+                      <span className="pier-screen-alert-raw-label">{copy.rawDetailLabel}:</span>
+                      <code>{errorInfo.rawDetail}</code>
+                    </div>
+                  </div>
+                </div>
+                {selectedTargetSummary && (
+                  <div className="pier-screen-target-row">
+                    <span className="pier-screen-target-pill">{selectedTargetSummary}</span>
+                  </div>
+                )}
+                <div className="pier-screen-card-actions">
+                  <button
+                    type="button"
+                    className="pier-screen-btn is-primary"
+                    data-testid="screen-card-reconnect-btn"
+                    onClick={handleConnectClick}
+                  >
+                    {copy.reconnect}
+                  </button>
+                  <button
+                    type="button"
+                    className="pier-screen-btn"
+                    disabled={loadingTargets}
+                    onClick={() => void fetchTargets(false, true)}
+                  >
+                    {copy.rescan}
+                  </button>
+                </div>
               </>
             ) : targets.length > 0 ? (
               <>
+                <div className="pier-screen-card-head">
+                  <span className="pier-screen-card-icon" aria-hidden="true">
+                    <MonitorIcon />
+                  </span>
+                  <div className="pier-screen-card-head-text">
+                    <h4 className="pier-screen-empty-title">{copy.disconnectedTitle}</h4>
+                    {selectedTargetSummary && (
+                      <span className="pier-screen-target-pill">{selectedTargetSummary}</span>
+                    )}
+                  </div>
+                </div>
                 <p className="pier-screen-empty-desc">{copy.disconnectedHint}</p>
-                <button
-                  type="button"
-                  className="pier-screen-btn is-primary"
-                  onClick={handleConnectClick}
-                >
-                  {copy.connect}
-                </button>
+                <div className="pier-screen-card-actions">
+                  <button
+                    type="button"
+                    className="pier-screen-btn is-primary"
+                    data-testid="screen-card-connect-btn"
+                    onClick={handleConnectClick}
+                  >
+                    {copy.connect}
+                  </button>
+                  <button
+                    type="button"
+                    className="pier-screen-btn"
+                    disabled={loadingTargets}
+                    onClick={() => void fetchTargets(false, true)}
+                  >
+                    {copy.rescan}
+                  </button>
+                </div>
               </>
             ) : (
               <>
-                <h4 className="pier-screen-empty-title">{copy.emptyTitle}</h4>
+                <div className="pier-screen-card-head">
+                  <span className="pier-screen-card-icon" aria-hidden="true">
+                    <MonitorIcon />
+                  </span>
+                  <h4 className="pier-screen-empty-title">{copy.emptyTitle}</h4>
+                </div>
                 <p className="pier-screen-empty-desc">{copy.emptySubtitle}</p>
                 <div className="pier-screen-snippets">
                   {STARTUP_SNIPPETS.map((item) => (

@@ -32,7 +32,7 @@ const RFB_MSG_CLIENT_CUT_TEXT = 6;
 const MAX_ENCODINGS_PER_MESSAGE = 4096;
 
 /**
- * Stateful RFB 3.8 (and 3.7/3.3) Client-to-Server packet filter that strictly enforces
+ * Stateful RFB 3.3 / 3.7 / 3.8 Client-to-Server packet filter that strictly enforces
  * server-side read-only observation by stripping KeyEvent (4), PointerEvent (5), and
  * ClientCutText (6) across arbitrary WebSocket/TCP framing boundaries.
  */
@@ -42,12 +42,23 @@ export class RfbReadOnlyFilter {
   private skipRemaining = 0;
 
   private serverHeaderBuf: Buffer = Buffer.alloc(0);
+  private serverVersionMajor: number | undefined;
+  private serverVersionMinor: number | undefined;
+  private negotiatedMinor: 3 | 7 | 8 | undefined;
   private serverSecType33: number | undefined;
 
   private droppedKeyEvents = 0;
   private droppedPointerEvents = 0;
   private droppedCutTexts = 0;
   private forwardedMessages = 0;
+
+  getNegotiatedMinor(): 3 | 7 | 8 | undefined {
+    return this.negotiatedMinor;
+  }
+
+  hasPendingClientBytes(): boolean {
+    return this.pending.byteLength > 0;
+  }
 
   getStats(): RfbFilterStats {
     return {
@@ -60,8 +71,9 @@ export class RfbReadOnlyFilter {
   }
 
   /**
-   * Optionally observe the first 16 server-to-client bytes so RFB 3.3 servers
-   * (where the server picks the security type without a client byte) remain in sync.
+   * Observe the first 16 server-to-client bytes so RFB 3.3 / 3.7 / 3.8 negotiation stays in sync:
+   * - bytes 0..11: server ProtocolVersion banner (`RFB XXX.YYY\n`)
+   * - bytes 12..15: RFB 3.3 4-byte big-endian uint32 securityType (0=Invalid, 1=None, 2=VNC Auth)
    */
   observeServerBytes(chunk: Uint8Array): void {
     if (this.serverSecType33 !== undefined || this.serverHeaderBuf.byteLength >= 16) return;
@@ -71,35 +83,53 @@ export class RfbReadOnlyFilter {
       this.serverHeaderBuf.byteLength === 0
         ? Buffer.from(slice)
         : Buffer.concat([this.serverHeaderBuf, slice]);
+    if (this.serverVersionMinor === undefined && this.serverHeaderBuf.byteLength >= 12) {
+      const serverBanner = this.serverHeaderBuf.subarray(0, 12).toString('ascii');
+      const match = /^RFB (\d{3})\.(\d{3})\n$/.exec(serverBanner);
+      if (match) {
+        this.serverVersionMajor = Number.parseInt(match[1], 10);
+        this.serverVersionMinor = Number.parseInt(match[2], 10);
+      }
+    }
     if (this.serverHeaderBuf.byteLength >= 16) {
       this.serverSecType33 = this.serverHeaderBuf.readUInt32BE(12);
     }
+  }
+
+  /**
+   * Drain any previously buffered client bytes (e.g. pipelined RFB 3.3 ClientInit or VNC auth
+   * response) once server-to-client handshake bytes unblock the state machine.
+   */
+  drainPendingClientBytes(): RfbFilterResult {
+    return this.processClientBytes(Buffer.alloc(0));
   }
 
   processClientBytes(chunk: Uint8Array): RfbFilterResult {
     const forward: Buffer[] = [];
     let dropped = 0;
 
-    if (chunk.byteLength === 0) {
+    if (chunk.byteLength === 0 && this.pending.byteLength === 0) {
       return { forward, dropped };
     }
 
-    let incoming = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (chunk.byteLength > 0) {
+      let incoming = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 
-    // Discard remaining payload bytes of an already-dropped ClientCutText message.
-    if (this.skipRemaining > 0) {
-      if (incoming.byteLength <= this.skipRemaining) {
-        this.skipRemaining -= incoming.byteLength;
-        return { forward, dropped };
+      // Discard remaining payload bytes of an already-dropped ClientCutText message.
+      if (this.skipRemaining > 0) {
+        if (incoming.byteLength <= this.skipRemaining) {
+          this.skipRemaining -= incoming.byteLength;
+          return { forward, dropped };
+        }
+        incoming = incoming.subarray(this.skipRemaining);
+        this.skipRemaining = 0;
       }
-      incoming = incoming.subarray(this.skipRemaining);
-      this.skipRemaining = 0;
-    }
 
-    if (this.pending.byteLength > 0) {
-      this.pending = Buffer.concat([this.pending, incoming]);
-    } else {
-      this.pending = Buffer.from(incoming);
+      if (this.pending.byteLength > 0) {
+        this.pending = Buffer.concat([this.pending, incoming]);
+      } else {
+        this.pending = Buffer.from(incoming);
+      }
     }
 
     let offset = 0;
@@ -125,7 +155,12 @@ export class RfbReadOnlyFilter {
         }
         forward.push(Buffer.from(versionBytes));
         offset += 12;
-        if (minor >= 7) {
+        const effectiveMinor =
+          this.serverVersionMajor === 3 && this.serverVersionMinor !== undefined
+            ? Math.min(this.serverVersionMinor, minor)
+            : minor;
+        this.negotiatedMinor = effectiveMinor >= 8 ? 8 : effectiveMinor >= 7 ? 7 : 3;
+        if (this.negotiatedMinor >= 7) {
           this.phase = 'security-type';
         } else {
           this.phase = 'security-33-wait';
@@ -144,6 +179,14 @@ export class RfbReadOnlyFilter {
             };
           }
           break;
+        }
+        if (this.serverSecType33 === 0) {
+          this.pending = Buffer.alloc(0);
+          return {
+            forward,
+            dropped,
+            error: 'RFB 3.3 security handshake rejected by server',
+          };
         }
         if (this.serverSecType33 === 1) {
           this.phase = 'client-init';

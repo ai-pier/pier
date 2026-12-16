@@ -16,15 +16,17 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .command('status [sessionId]')
     .description('探测指定会话、指定设备或全部可见设备的环回 VNC 端点状态')
     .option('-d, --device <deviceId>', '按设备 ID 探测指定设备的环回 VNC 端点')
-    .action(async (sessionId: string | undefined, opts: { device?: string }) => {
+    .option('-r, --refresh', '忽略短时探测缓存，强制重新扫描环回端口')
+    .action(async (sessionId: string | undefined, opts: { device?: string; refresh?: boolean }) => {
+      const refresh = opts.refresh === true;
       if (sessionId) {
-        output(await client().targets({ sessionId }));
+        output(await client().targets({ sessionId, refresh }));
         return;
       }
       if (opts.device) {
-        output(await client().targets({ deviceId: opts.device }));
+        output(await client().targets({ deviceId: opts.device, refresh }));
         return;
       }
-      output(await client().status());
+      output(await client().status({ refresh }));
     });
 }

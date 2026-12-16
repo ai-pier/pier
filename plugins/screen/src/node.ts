@@ -34,13 +34,16 @@ function asOptionalObject(params: unknown): Record<string, unknown> {
 
 /**
  * Safely probe a single loopback TCP port within <= 300ms and peek an RFB banner if emitted.
- * Always destroys the TCP socket immediately on completion, error, abort, or timeout.
+ * Uses a graceful TCP FIN (`socket.end()`) once a valid RFB banner is read so VNC servers
+ * (such as TigerVNC / Xvnc) do not treat abrupt resets as failed security handshakes, while
+ * guaranteeing deterministic socket cleanup via a short unref'd destroy fallback.
  */
 async function probeLoopbackPort(
   host: LoopbackHost,
   port: number,
   timeoutMs: number,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  activeProbeSockets: Set<Socket>,
 ): Promise<ScreenTarget | undefined> {
   if (signal?.aborted) return undefined;
   return await new Promise<ScreenTarget | undefined>((resolve) => {
@@ -52,18 +55,43 @@ async function probeLoopbackPort(
       port,
       family: host === '::1' ? 6 : 4,
     });
+    activeProbeSockets.add(socket);
 
-    const cleanup = () => {
+    const removeTracked = () => {
+      activeProbeSockets.delete(socket);
+    };
+    socket.once('close', removeTracked);
+
+    const cleanup = (graceful: boolean) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      if (graceful && !socket.destroyed) {
+        socket.removeAllListeners('data');
+        socket.removeAllListeners('connect');
+        socket.removeAllListeners('error');
+        socket.on('error', () => {
+          /* ignore late peer resets during graceful probe teardown */
+        });
+        const forceDestroyTimer = setTimeout(() => {
+          if (!socket.destroyed) socket.destroy();
+        }, 120);
+        forceDestroyTimer.unref();
+        socket.once('close', () => {
+          clearTimeout(forceDestroyTimer);
+        });
+        socket.end();
+        socket.unref();
+        return;
+      }
       socket.removeAllListeners();
+      activeProbeSockets.delete(socket);
       if (!socket.destroyed) socket.destroy();
     };
 
-    const finish = (result: ScreenTarget | undefined) => {
+    const finish = (result: ScreenTarget | undefined, graceful = false) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanup(graceful);
       resolve(result);
     };
 
@@ -86,7 +114,7 @@ async function probeLoopbackPort(
     const timer = setTimeout(() => {
       if (connected) {
         // Port accepted TCP loopback connection, even if banner arrived slower than timeout.
-        finish(buildTarget(undefined));
+        finish(buildTarget(undefined), true);
       } else {
         finish(undefined);
       }
@@ -108,7 +136,7 @@ async function probeLoopbackPort(
       if (banner.byteLength >= 12) {
         const line = text.replace(/[\r\n]+$/, '');
         if (/^RFB \d{3}\.\d{3}$/.test(line)) {
-          finish(buildTarget(line));
+          finish(buildTarget(line), true);
         } else {
           finish(undefined);
         }
@@ -127,12 +155,23 @@ async function probeLoopbackPort(
 async function detectPortAcrossLoopback(
   port: number,
   timeoutMs: number,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  activeProbeSockets: Set<Socket>,
 ): Promise<ScreenTarget | undefined> {
-  const ipv4 = await probeLoopbackPort('127.0.0.1', port, timeoutMs, signal);
+  const ipv4 = await probeLoopbackPort('127.0.0.1', port, timeoutMs, signal, activeProbeSockets);
   if (ipv4) return ipv4;
   if (signal?.aborted) return undefined;
-  return await probeLoopbackPort('::1', port, Math.min(timeoutMs, 150), signal);
+  return await probeLoopbackPort('::1', port, Math.min(timeoutMs, 150), signal, activeProbeSockets);
+}
+
+interface DetectScanPayload {
+  targets: ScreenTarget[];
+  scannedPorts: number[];
+  detectedAt: string;
+}
+
+interface CachedDetectEntry extends DetectScanPayload {
+  expiresAt: number;
 }
 
 export function registerScreenNode(
@@ -153,6 +192,14 @@ export function registerScreenNode(
     screenLimits.maxDetectTimeoutMs,
     'detectTimeoutMs',
   );
+  const detectCacheTtlMs = resolveBoundedIntOption(
+    options.detectCacheTtlMs,
+    host.config.detectCacheTtlMs,
+    screenLimits.defaultDetectCacheTtlMs,
+    0,
+    screenLimits.maxDetectCacheTtlMs,
+    'detectCacheTtlMs',
+  );
   const connectTimeoutMs = resolveBoundedIntOption(
     options.connectTimeoutMs,
     host.config.connectTimeoutMs,
@@ -163,9 +210,29 @@ export function registerScreenNode(
   );
 
   const activeSockets = new Set<Socket>();
+  const activeProbeSockets = new Set<Socket>();
+  const detectCache = new Map<string, CachedDetectEntry>();
+  const inFlightDetects = new Map<string, Promise<DetectScanPayload>>();
+  let closed = false;
+
+  const cloneDetectResult = (deviceId: string, payload: DetectScanPayload): ScreenDetectResult => ({
+    deviceId,
+    deviceName: host.deviceName,
+    targets: payload.targets.map((target) => ({ ...target })),
+    scannedPorts: [...payload.scannedPorts],
+    detectedAt: payload.detectedAt,
+  });
 
   host.registerMethod<ScreenDetectParams, ScreenDetectResult>('detect', async (params, ctx) => {
     const obj = asOptionalObject(params);
+    if (obj.refresh !== undefined && typeof obj.refresh !== 'boolean') {
+      throw new PierError('invalid_request', 'refresh 参数必须为布尔值。', 400);
+    }
+    if (obj.force !== undefined && typeof obj.force !== 'boolean') {
+      throw new PierError('invalid_request', 'force 参数必须为布尔值。', 400);
+    }
+    const forceRefresh = obj.refresh === true || obj.force === true;
+
     let candidatePorts = defaultDetectPorts;
     if (obj.ports !== undefined) {
       if (!Array.isArray(obj.ports) || obj.ports.length > screenLimits.maxDetectPortsPerCall) {
@@ -199,20 +266,59 @@ export function registerScreenNode(
       timeoutMs = Math.min(Math.floor(obj.timeoutMs), screenLimits.maxDetectTimeoutMs);
     }
 
-    const results = await Promise.all(
-      candidatePorts.map((port) => detectPortAcrossLoopback(port, timeoutMs, ctx.signal)),
-    );
-    const targets = results
-      .filter((item): item is ScreenTarget => item !== undefined)
-      .sort((a, b) => a.port - b.port);
+    const cacheKey = [...candidatePorts].sort((a, b) => a - b).join(',');
+    const now = Date.now();
+    if (!forceRefresh && detectCacheTtlMs > 0) {
+      const cached = detectCache.get(cacheKey);
+      if (cached && now < cached.expiresAt) {
+        return cloneDetectResult(ctx.deviceId, cached);
+      }
+      const pending = inFlightDetects.get(cacheKey);
+      if (pending) {
+        const shared = await pending;
+        return cloneDetectResult(ctx.deviceId, shared);
+      }
+    }
 
-    return {
-      deviceId: ctx.deviceId,
-      deviceName: host.deviceName,
-      targets,
-      scannedPorts: candidatePorts,
-      detectedAt: new Date().toISOString(),
+    const runProbe = async (): Promise<DetectScanPayload> => {
+      const scanSignal = forceRefresh ? ctx.signal : undefined;
+      const results = await Promise.all(
+        candidatePorts.map((port) =>
+          detectPortAcrossLoopback(port, timeoutMs, scanSignal, activeProbeSockets),
+        ),
+      );
+      const targets = results
+        .filter((item): item is ScreenTarget => item !== undefined)
+        .sort((a, b) => a.port - b.port);
+      const payload: DetectScanPayload = {
+        targets,
+        scannedPorts: [...candidatePorts],
+        detectedAt: new Date().toISOString(),
+      };
+      if (detectCacheTtlMs > 0 && !closed && !scanSignal?.aborted) {
+        detectCache.set(cacheKey, {
+          ...payload,
+          expiresAt: Date.now() + detectCacheTtlMs,
+        });
+      }
+      return payload;
     };
+
+    if (forceRefresh) {
+      const fresh = await runProbe();
+      return cloneDetectResult(ctx.deviceId, fresh);
+    }
+
+    const promise = runProbe();
+    inFlightDetects.set(cacheKey, promise);
+    try {
+      const fresh = await promise;
+      return cloneDetectResult(ctx.deviceId, fresh);
+    } finally {
+      if (inFlightDetects.get(cacheKey) === promise) {
+        inFlightDetects.delete(cacheKey);
+      }
+    }
   });
 
   // Synchronous validation guarantees SSRF/port violations reject `openDeviceStream()` immediately
@@ -376,10 +482,17 @@ export function registerScreenNode(
 
   return {
     close() {
+      closed = true;
+      detectCache.clear();
+      inFlightDetects.clear();
       for (const socket of [...activeSockets]) {
         if (!socket.destroyed) socket.destroy();
       }
       activeSockets.clear();
+      for (const socket of [...activeProbeSockets]) {
+        if (!socket.destroyed) socket.destroy();
+      }
+      activeProbeSockets.clear();
     },
   };
 }

@@ -1,7 +1,7 @@
 {
   "name": "@ai-pier/plugin-screen",
   "version": "0.1.0",
-  "description": "Official PierPlugin v1 cross-device remote desktop / VNC screen observer and interactive controller for AI Pier (loopback-only outbound WSS tunnel, 512 KiB backpressure, server-enforced read-only RFB 3.8 filter, zero-dependency Canvas client, Composer screenshot capture, CLI, and standalone skill)",
+  "description": "Official PierPlugin v1 cross-device remote desktop / VNC screen observer and interactive controller for AI Pier (loopback-only outbound WSS tunnel, 512 KiB backpressure, server-enforced read-only RFB 3.3/3.7/3.8 filter, zero-dependency Canvas client, Composer screenshot capture, CLI, and standalone skill)",
   "type": "module",
   "license": "MIT",
   "repository": {

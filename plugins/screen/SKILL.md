@@ -1,6 +1,6 @@
 # Cross-Device Remote Screen (`@ai-pier/plugin-screen`)
 
-`@ai-pier/plugin-screen` lets you observe and interact with local or remote loopback VNC (RFB 3.8) desktops across paired AI Pier devices without opening any inbound VNC firewall ports.
+`@ai-pier/plugin-screen` lets you observe and interact with local or remote loopback VNC (RFB 3.3 / 3.7 / 3.8) desktops across paired AI Pier devices without opening any inbound VNC firewall ports.
 
 ## CLI Commands (JSON stdout)
 
