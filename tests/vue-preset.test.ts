@@ -165,3 +165,183 @@ test(
     assert.deepEqual(errors, []);
   },
 );
+
+test(
+  'Vue PierSessionEmbed auto-loads earlier history on upward scroll with zero-jump anchor, circuit-breaker retry, and session switch reset',
+  { timeout: 60_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'pier-vue-embed-history-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await writeFile(
+      join(directory, 'index.html'),
+      '<!doctype html><html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/host.css"><main id="app"></main><script type="module" src="/host.js"></script></html>',
+    );
+    const entrySource = `
+import { createApp, defineComponent, h, ref } from 'vue';
+import { PierSessionEmbed } from '@ai-pier/vue';
+import '@ai-pier/vue/styles.css';
+
+function makePage(prefix, from, to) {
+  const messages = [];
+  const turns = [];
+  for (let i = from; i <= to; i++) {
+    const turnId = prefix + '-t' + i;
+    turns.push({ id: turnId, status: 'completed' });
+    messages.push(
+      { id: prefix + '-u' + i, turnId, role: 'user', text: prefix + ' 问题 #' + i + '：验证 Vue SessionEmbed 向上滚动自动加载更早历史消息。' },
+      { id: prefix + '-a' + i, turnId, role: 'assistant', phase: 'final_answer', text: prefix + ' 回复 #' + i + '\\n\\n第一行内容用于撑开高度。\\n第二行内容用于验证零跳动锚定。' }
+    );
+  }
+  return { messages, turns };
+}
+
+const pages = {
+  'vue-a': {
+    head: { ...makePage('VA', 17, 24), history: { before: 'va-p2' } },
+    'va-p2': { ...makePage('VA', 9, 16), history: { before: 'va-p1' } },
+    'va-p1': { ...makePage('VA', 1, 8), history: {} },
+  },
+  'vue-b': {
+    head: { ...makePage('VB', 9, 16), history: { before: 'vb-p1' } },
+    'vb-p1': { ...makePage('VB', 1, 8), history: {} },
+  },
+};
+
+window.__vueHistoryCalls = [];
+window.__vueFailOnceBefore = 'va-p1';
+
+const client = {
+  async read(id) {
+    const entry = pages[id].head;
+    return {
+      session: { id, nativeId: id, agent: 'codex', cwd: '/repo', title: 'Vue ' + id, updatedAt: '2026-12-16T00:00:00Z', activity: { state: 'idle' } },
+      access: { mode: 'read-only', reason: 'vue fixture' },
+      acceptsImages: false,
+      messages: entry.messages,
+      turns: entry.turns,
+      history: entry.history,
+    };
+  },
+  async readHistory(id, opts) {
+    window.__vueHistoryCalls.push({ id, before: opts.before });
+    await new Promise((r) => setTimeout(r, 40));
+    if (window.__vueFailOnceBefore === opts.before) {
+      window.__vueFailOnceBefore = '';
+      throw new Error('Vue 历史加载失败');
+    }
+    const entry = pages[id][opts.before];
+    return { sessionId: id, messages: entry.messages, turns: entry.turns, history: entry.history };
+  },
+  async readLive() { return { sessionId: '', version: { epoch: 'e', sequence: 0 }, messages: [] }; },
+  async readToolBody() { throw new Error('unused'); },
+  async approvals() { return []; },
+  async decide() {},
+  async interrupt() {},
+  async send() { return { nativeId: 'x' }; },
+  subscribe() { return () => {}; },
+  async image() { throw new Error('unused'); },
+  async html() { throw new Error('unused'); },
+};
+
+const App = defineComponent({
+  setup() {
+    const sid = ref('vue-a');
+    return () => h('div', { style: { maxWidth: '720px', margin: '16px auto' } }, [
+      h('div', { style: { display: 'flex', gap: '8px', marginBottom: '8px' } }, [
+        h('button', { type: 'button', onClick: () => { sid.value = 'vue-a'; } }, '切到 A'),
+        h('button', { type: 'button', onClick: () => { sid.value = 'vue-b'; } }, '切到 B'),
+      ]),
+      h(PierSessionEmbed, { client, sessionId: sid.value, mode: 'read-only', locale: 'zh' }),
+    ]);
+  },
+});
+createApp(App).mount('#app');
+`;
+    const vueDir = fileURLToPath(new URL('../packages/vue', import.meta.url));
+    const server = await context({
+      stdin: { contents: entrySource, resolveDir: vueDir, loader: 'ts' },
+      outfile: join(directory, 'host.js'),
+      bundle: true,
+      format: 'esm',
+      jsx: 'automatic',
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        __VUE_OPTIONS_API__: 'true',
+        __VUE_PROD_DEVTOOLS__: 'false',
+        __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+      },
+    });
+    t.after(() => server.dispose());
+    const { port } = await server.serve({ host: '127.0.0.1', port: 0, servedir: directory });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 900, height: 820 } });
+    page.setDefaultTimeout(8000);
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto('http://127.0.0.1:' + port);
+
+    const body = page.getByTestId('pier-embed-body');
+    await body.getByText('VA 回复 #24', { exact: false }).waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => Reflect.get(window, '__vueHistoryCalls').length), 0);
+    const initDist = await body.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+    assert.ok(initDist < 32, `expected Vue SessionEmbed at bottom, got dist=${initDist}`);
+
+    // Scroll up <= 240px -> auto-loads page 2 with zero jump.
+    const anchorBefore = await body.evaluate((el) => {
+      el.scrollTop = 160;
+      const edge = el.getBoundingClientRect().top;
+      for (const node of el.querySelectorAll<HTMLElement>('[data-message-id]')) {
+        const rect = node.getBoundingClientRect();
+        if (rect.height && rect.bottom > edge && rect.top >= edge) {
+          return { id: node.dataset.messageId!, offset: rect.top - edge };
+        }
+      }
+      return null;
+    });
+    assert.ok(anchorBefore);
+    await body.getByText('VA 问题 #9', { exact: false }).waitFor();
+    await page.waitForTimeout(180);
+    assert.deepEqual(await page.evaluate(() => Reflect.get(window, '__vueHistoryCalls')), [
+      { id: 'vue-a', before: 'va-p2' },
+    ]);
+    const anchorAfter = await body.evaluate((el, id) => {
+      const edge = el.getBoundingClientRect().top;
+      const node = el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+      return node ? node.getBoundingClientRect().top - edge : null;
+    }, anchorBefore.id);
+    assert.ok(anchorAfter !== null);
+    assert.ok(
+      Math.abs(anchorAfter - anchorBefore.offset) <= 2,
+      `expected zero-jump anchor in Vue SessionEmbed, before=${anchorBefore.offset}, after=${anchorAfter}`,
+    );
+
+    // Next upward scroll hits failure -> pauses and shows Retry button -> click Retry recovers.
+    await body.evaluate((el) => {
+      el.scrollTop = 120;
+    });
+    await page.getByTestId('pier-embed-history-retry').waitFor();
+    await page.getByRole('alert').filter({ hasText: 'Vue 历史加载失败' }).waitFor();
+    assert.equal(await page.evaluate(() => Reflect.get(window, '__vueHistoryCalls').length), 2);
+    await page.getByTestId('pier-embed-history-retry').click();
+    await body.getByText('VA 问题 #1：', { exact: false }).waitFor();
+    await page.getByTestId('pier-embed-history').waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => Reflect.get(window, '__vueHistoryCalls').length), 3);
+
+    // Switch to session B from scrollTop=0 -> B opens at bottom with 0 false readHistory calls.
+    await body.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await page.getByRole('button', { name: '切到 B' }).click();
+    await body.getByText('VB 回复 #16', { exact: false }).waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => Reflect.get(window, '__vueHistoryCalls').length), 3);
+    const bDist = await body.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+    assert.ok(bDist < 32, 'Vue SessionEmbed session B must start at bottom');
+
+    assert.deepEqual(errors, []);
+  },
+);
