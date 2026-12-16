@@ -13,6 +13,7 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 <p>
   <a href="https://ai-pier.github.io/pier/?lang=en"><strong>Docs Portal</strong></a> &nbsp;·&nbsp;
   <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>Live Demo</strong></a> &nbsp;·&nbsp;
+  <a href="./docs/matters.en.md"><strong>Matters &amp; Coordinator Playbook</strong></a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#core-scenarios--showcase">Core Scenarios</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
@@ -159,9 +160,11 @@ flowchart LR
 
 ---
 
-### Coordinating a Matter
+### Coordinating a Matter (Best-Practice Playbook)
 
-Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` to install `@ai-pier/plugin-matters`. Restart a running background daemon with `pier connect --restart` and start a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](./docs/plugins.en.md).
+> **Recommended Playbook**: Read the complete **[Matters, Shared Memory & Coordinator Playbook](./docs/matters.en.md)** for copy-ready shared memory templates, zero-conflict parallel `git worktree` dispatch, sidebar shortcuts (`⌘J` / `Ctrl+J`, 1-click archive & `Clean N`), `PierSidePane` terminal/browser inspection, and delegation lifecycle governance.
+
+Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` (or `@ai-pier/plugin-matters`, optionally alongside `terminal` and `preview`) and restart a running background daemon with `pier connect --restart` and a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](./docs/plugins.en.md).
 
 1. Start with `matter_context` or `pier matter show`. Narrow a large roster with `onlyActive`, `query` and `includeDescendants`. Skip unrelated `fresh`, `done` and `archived` rows. Read only relevant `stale`, `unindexed` or matching sessions via `session_read` or `pier read`. After review or a milestone, share a short summary, tags and work state with other coordinators via `matter_session_note` or `pier matter note`.
 2. **Every independent deliverable must use a formal Pier child via `matter_dispatch` or `pier matter dispatch`.** This includes development, investigation, multi-file edits, long tests and work needing visibility, intervention or acceptance. Never substitute a private runtime subagent (`invoke_subagent`, `Agent`, `spawn_agent`). Users and peers cannot see or take over those runs in the Matter. Reserve them for one-off, read-only lookups within one turn with no deliverable.
@@ -277,19 +280,19 @@ See [examples/README.md](./examples/README.md) for how to run each script agains
 
 Full bilingual documentation is indexed in [docs/README.md](./docs/README.md):
 
-| Topic                                          | English                                                                | 简体中文                                                         |
-| ---------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Using the Workspace & Sharing**              | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
-| **Recursive Matters, Memory & Delegation**     | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
-| **Multi-Device Hub & Pairing**                 | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
-| **Zero-Server Personal Hub (Tailscale)**       | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
-| **CLI, MCP & HTTP API Reference**              | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
-| **Agent CLI Skill (`ai-pier`)**                | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
-| **Architecture, Lifecycle & Embedding**        | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
-| **Runtime Extensions (Protocol v1)**           | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
-| **Provider & CLI Extensions (Plugins)**        | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
-| **Development, Testing, Packaging & Releases** | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
-| **Package Naming & Scope Boundaries**          | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
+| Topic                                             | English                                                                | 简体中文                                                         |
+| ------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Using the Workspace & Sharing**                 | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
+| **Matters, Shared Memory & Coordinator Playbook** | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
+| **Multi-Device Hub & Pairing**                    | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
+| **Zero-Server Personal Hub (Tailscale)**          | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
+| **CLI, MCP & HTTP API Reference**                 | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
+| **Agent CLI Skill (`ai-pier`)**                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
+| **Architecture, Lifecycle & Embedding**           | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
+| **Runtime Extensions (Protocol v1)**              | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
+| **Provider & CLI Extensions (Plugins)**           | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
+| **Development, Testing, Packaging & Releases**    | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
+| **Package Naming & Scope Boundaries**             | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
 
 ---
 

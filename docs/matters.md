@@ -1,137 +1,486 @@
-# 多级事项分组、共享记忆与多主会话递归托管
+# 事项（Matters）、共享记忆与主控协调器最佳实践
 
 [English](./matters.en.md) · **简体中文** · [文档中心](./README.md) · [CLI、MCP 与 HTTP 参考](./api.md)
 
-Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./plugins.md)。
+Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 9 个、读写 25 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
 
-当你在多个项目、多台设备上同时推进几十上百个 Agent 会话时，单一长会话会严重阻塞，而完全扁平的几十个独立会话又会导致上下文难以管理。
-
-**Matters（多级事项分组）** 是按需安装的 **PierPlugin v1 插件**：在保持 Pier Core 纯净、原生会话零污染的前提下，提供无限级事项树、可插拔继承共享记忆、同事项 `@` 优先共享，以及支持「多主会话」与「主会话托管主会话」的非阻塞递归编排。
+当你在多仓库、多分支、多设备之间高并发推进研发任务时，把所有活塞进一条长会话会严重阻塞对话，而散落几十上百条扁平会话又会迅速丢失上下文。本文沉淀了一套经过高强度实战验证的 **「只跟主控说需求 → 主控按共享记忆与花名册自动拆解并派发多路并行子会话 → 子会话在独立 worktree 端到端实测后自动回调 → 主控验收集成与发布」** 完整最佳实践，帮助你 5 分钟直接复用。
 
 ---
 
-## 核心设计原则
+## 1. 为什么这套模式「只跟主控说就够了」
 
-1. **事项与独立会话平级并存**
-   用户不被强制把所有对话放进事项。在左侧工作台，根级事项树与未归组的「独立会话」并排存在；尚未创建任何事项时，界面不增加任何多余元素。
-2. **可插拔扩展架构，零污染原生会话**
-   - 事项分组、记忆和托管引擎全部通过 [`PierPlugin`](../packages/core/src/plugin.ts) 宿主钩子接入，所有状态独立存储在 `<stateDir>/matters.sqlite`，绝不修改 `pier.sqlite` 或原生 Agent 文件。
-   - 运行 `pier plugin remove matters` 并重启（或在嵌入式 Hub 中传 `plugins: []`）即可彻底卸载该扩展，原生能力完全不受影响。
-   - **严格隔离注入边界**：
-     - 独立会话（未归入事项）：**零注入**；
-     - 归入事项但模式为 `organize`（普通成员默认）：**零注入**；
-     - 开启 `collaborate`（参与协作）的会话，才会在创建首轮或切换为协作后的**下一条续聊**中附加**一次性**精简 `<pier-matter>` 指针（前端气泡自动剥离，不污染展示），具体背景与进展全部通过 MCP 按需拉取（Pull-first）。
-3. **任意层级无限递归**
-   - 事项树支持无限级父子嵌套（内置防环校验 `409 matter_cycle`），删除中间节点时自动将子事项上移、成员会话平滑恢复为独立会话。
-   - 同一事项允许存在**多个主控会话（`coordinator`）**，且主控会话既可以托管执行子会话，也可以被更上层的主控会话托管（强制 DAG 无环校验 `409 delegation_cycle`），具体组织形态完全由用户决定。
+传统多 Agent 协作最大的摩擦，是人类不得不充当「人肉路由器」：反复给每个新会话贴项目背景、手工盯进度、防止改重文件、切窗口验收。**Matters + 继承共享记忆 + 主控协调器（Coordinator）** 把这套协调成本收拢到一个清晰的非阻塞闭环里：
+
+```mermaid
+flowchart TB
+  H["人类 / 需求方：目标、优先级与拍板"]
+  C["主控会话 (Coordinator)：拆解 · 查重 · 验收"]
+
+  subgraph CTX["事项上下文层（matters.sqlite · 按需拉取）"]
+    MEM["继承共享记忆：repos / principles / e2e / release"]
+    ROS["会话花名册：active / fresh / stale / done"]
+  end
+
+  W1["子会话 A：独立 worktree 1 · 后端 API"]
+  W2["子会话 B：独立 worktree 2 · 前端 UI"]
+  W3["子会话 C：跨运行时评审 / 远程设备"]
+  ESC["工作台「待介入」与会话顶部拍板卡"]
+
+  H <-->|"非阻塞对话"| C
+  C <-->|"context / memory / note"| CTX
+  C -->|"matter_dispatch"| W1 & W2 & W3
+  W1 & W2 & W3 -.->|"按 memory_keys 按需读取"| MEM
+  W1 & W2 & W3 -->|"自测 + 本地 commit → 合并回调"| C
+  W1 -.->|"审批 / 熔断 / escalate"| ESC
+  ESC -->|"一键拍板 / 发消息消警"| H
+```
+
+### 主控协调器 vs 执行子会话的职责边界
+
+| 维度                 | 主控会话（`coordinator`）                                                             | 执行子会话（`member`）                                                                |
+| -------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| **核心定位**         | 需求理解、任务拆解、查重排程、冲突周知、验收集成与记忆沉淀                            | 聚焦单一明确交付目标，独立实现、自测并产出可验收提交                                  |
+| **对话节奏**         | **始终保持非阻塞**：轻量查询顺手答复，耗时研发立即派发子会话                          | 沉浸式长链路执行，完成后自动回调唤醒主控                                              |
+| **工作目录与写边界** | 统筹分支与合入，不在主对话里硬扛大段多文件改造                                        | 独占独立 `git worktree` 与约定目录边界，只做本地 commit，绝不 `git push`              |
+| **共享记忆与花名册** | 持续用 `matter_memory_upsert` 沉淀决策，用 `matter_session_note` 维护花名册摘要与状态 | 通过 `matter_context` / `pier matter show` 按需读取继承记忆；遇阻塞清晰列出卡点与选项 |
+| **多层递归支持**     | 同一事项允许多个主控；复杂子方向可派发 `childRole: "coordinator"` 递归托管            | 最后一个未结托管验收完成后，普通成员自动转为 `done`                                   |
+
+### 正式事项子会话 vs 运行时原生 Subagent 的明确边界
+
+这是整套工作流最关键的一条纪律：
+
+| 对比项             | 正式事项子会话（`matter_dispatch` / `pier matter dispatch`）                                           | 运行时原生私有 Subagent（`invoke_subagent` / `Agent` / `spawn_agent`）     |
+| ------------------ | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| **适用范围**       | **所有独立交付任务**：功能开发、缺陷排障、多文件改动、长单测、文档撰写、需要可见性/人工介入/验收的工作 | **仅限单回合内无独立交付物的一次性只读检索**（例如临时读几个文件汇总答案） |
+| **事项可见性**     | 完整出现在 Web 侧栏、会话花名册与托管板中，支持实时流观测                                              | 用户与同组其他主控完全看不到，也不会进入事项花名册                         |
+| **介入与接管**     | 用户随时可点开查看、发消息接管、处理原生审批或通过行动卡拍板                                           | 无法被用户或同组主控接管、打回或跨会话 `@` 引用                            |
+| **自动回调与集成** | 完成后自动合并回调 `<pier-matter-events>`，带状态机与轮次熔断                                          | 无托管生命周期，失败或中断难以追踪复用                                     |
+
+> **铁律**：凡是能独立成项的开发、排障、多文件改动或长验证，**必须**用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话，严禁用运行时私有 subagent 替代。
+
+### 零污染与可插拔架构底线
+
+- **状态彻底隔离**：事项树、继承记忆、会话花名册与托管单全部存储在独立的 `<stateDir>/matters.sqlite`，绝不修改 `pier.sqlite` 或任何原生 Agent 文件；运行 `pier plugin remove matters` 并重启即可无痕停用。
+- **独立会话与事项平级并存**：不强制把所有对话装进事项；尚未创建任何事项时，侧栏不增加额外视觉负担。
+- **严格隔离的注入边界**：未归属事项的独立会话**零注入**；归入事项但模式为 `organize`（普通成员默认）的会话**零注入**；仅开启 `collaborate`（主控默认、派发子会话默认）的会话，才会在首轮或切换协作后的**下一条续聊**附加**一次性**精简 `<pier-matter>` 指针（前端气泡自动折叠为胶囊标签），详细背景全部按需拉取（Pull-first）。
+- **任意深度与防环保护**：事项树支持无限级 `parentId` 嵌套（内置 `409 matter_cycle` 校验，删除中间节点时自动提升子事项并恢复成员为独立会话）；托管关系支持多层主控托管主控（内置严格 DAG `409 delegation_cycle` 校验）。
 
 ---
 
-## 继承共享记忆（可插拔存储）
+## 2. 5 分钟零门槛上手路径
 
-每个事项都可以按主题 `key`（如 `repos`、`architecture`、`decisions`、`progress`）维护精炼的 Markdown 共享记忆：
+### 第 1 步：安装并启用官方插件组合
 
-- **父级向下自动继承**：读取任意子事项上下文（Web 抽屉、`pier matter show` 或 MCP `matter_context`）时，系统自动按「根事项 → 父事项 → 当前事项」顺序聚合祖先记忆（只读继承）与本事项自有记忆。
-- **按需拉取（Pull-first）**：`<pier-matter>` 中仅暴露 `memory_keys` 索引列表，绝不把长篇文档硬塞进每轮 prompt；Agent 按需调用 `matter_context` 拉取，并在吸收新背景或决策后通过 `matter_memory_upsert` 持续沉淀。
-- **可插拔记忆存储**：记忆读写抽象为 `MatterMemoryStore` 接口（默认内置 SQLite 实现 `SqliteMatterMemoryStore`），外部平台可在 `createMattersPlugin({ memoryStore })` 中无缝替换为外部知识库、向量检索或企业记忆服务。
+推荐把事项插件 `@ai-pier/plugin-matters` 与右侧工作台插件 `@ai-pier/plugin-terminal`、`@ai-pier/plugin-preview` 一起安装，边统筹边在同屏看文件产物、敲命令、看浏览器预览：
+
+```sh
+# 1. 安装三款官方 PierPlugin v1 插件
+#    （也可用简称：pier plugin add matters terminal preview）
+pier plugin add \
+  @ai-pier/plugin-matters \
+  @ai-pier/plugin-terminal \
+  @ai-pier/plugin-preview
+pier plugin list
+
+# 2. 若后台服务已在运行，无损重启使新路由、MCP 工具与 Web 插槽生效
+pier connect --restart
+
+# 3. 刷新合并后的 Agent Skill（核心 + 插件），再重连 MCP 并刷新浏览器
+pier skill install --target all
+```
+
+### 第 2 步：建事项、定主控、写入首批核心共享记忆
+
+以下示例使用通用开源项目 `Web Platform`（仓库 `acme/app`），你可以直接替换成自己的项目名和目录：
+
+```sh
+# 1. 创建根事项（记录返回 JSON 中的 id 作为 ROOT_ID）
+pier matter create "Web Platform" \
+  --summary "Web Platform 核心研发与版本统筹" \
+  --max-auto-rounds 3
+
+# 2. 嵌套子事项（自动继承根事项全部共享记忆，记录返回 id 作为 RELEASE_ID）
+pier matter create "Release v1.0" \
+  --parent "$ROOT_ID" \
+  --summary "v1.0 功能并行线、端到端验收与发布准备"
+
+# 3. 指定主控会话（也可在 Web 侧栏事项头部点「+ 会话」直接新建）
+pier matter assign "$ROOT_ID" "$LEAD_SESSION_ID" --role coordinator
+
+# 4. 写入首批共享记忆（完整 5 套实战模板见第 3 节）
+pier matter memory "$ROOT_ID" \
+  --set repos \
+  --title "仓库路径与 Worktree 隔离规范" \
+  --content "主仓库 ~/workspace/acme-app；独立 worktree，仅本地 commit。"
+```
+
+### 第 3 步：只跟主控说需求，放手让主控拆解派发
+
+把共享记忆写好之后，你日常只需要在主控会话里直接说目标：
+
+> 「为 Release v1.0 并行推进三条线：1）接口缓存层优化；2）侧栏快捷键体验打磨；3）中英文用户指南升级。各自用独立 worktree 开发并做完端到端实测后回来汇报，我来定发布节奏。」
+
+主控会话会自动完成以下闭环：
+
+1. 先查 `matter_context`（带 `onlyActive: true`）或 `pier matter show --only-active`，确认继承记忆与组内正在跑的会话，避免重复派发；
+2. 连续调用 3 次 `matter_dispatch` / `pier matter dispatch --supervisor "$LEAD_ID"`，把三条线派给 3 个独立 worktree 子会话，**立刻**向你同步派发清单并回到空闲状态；
+3. 子会话各自读取共享记忆、编码、在独立环境完成真机端到端验证并本地 commit，完成后系统自动把进展合并为一条 `<pier-matter-events>` 唤醒主控；
+4. 主控用 `session_read` / `pier read` 验收、用 `matter_session_note` / `pier matter note` 回写简短摘要与标签、按顺序 rebase / fast-forward 合入集成分支，并向你汇报最终结果。
+
+### 第 4 步：Web 侧栏高频操作与右侧工作台（`PierSidePane`）
+
+日常管理几十上百个并行会话，善用 Web 工作台内置的快捷交互可以让视线始终聚焦在真正需要关注的活上：
+
+- **固定 `[独立]` + 自适应事项下拉速切器（`⌘J` / `Ctrl+J`）**：侧栏顶部固定「独立」按钮（未选中且有独立会话运行或待介入时亮起状态点）与当前事项下拉框（带其他事项待介入/运行中徽标）。在非输入框状态下随时按 **`⌘J` / `Ctrl+J`** 打开可搜索速切面板（桌面浮层 / 移动端底部抽屉），用 `↑` / `↓` / `Enter` / `Escape` 零滚动直达任意根事项、子事项或独立会话。
+- **悬停 1 键归档 / 恢复**：鼠标悬停在已完成、闲置或待验收会话行上即可一键 **`归档`**（对于 `reviewing` 待验收会话，一键 **`验收通过并归档`** 会同步将托管单收口为 `completed`）；正在运行的阻塞托管会话自动隐藏快捷归档防误点。点开底部折叠的 **`已完成与历史`**，悬停即可一键 **`恢复活跃`**。
+- **`⋯` 按钮与右键快捷菜单**：每条会话行均支持点 `⋯` 或直接右键呼出菜单，快速完成「验收通过并归档」「验收通过并标为已完成」「取消托管并归档」「设为主控 / 取消主控」「移动到其他事项」「移出事项（回到独立）」，独立会话也可右键一键「归入事项…」。
+- **头部一键 `清理 N` 归档闲置旧会话（带撤销）**：当当前事项存在超过 24 小时未更新的闲置普通成员会话时（自动排除主控、运行中、待介入与活跃托管单），事项头部自动出现 **`清理 N`** 按钮。点击一键归档至「已完成与历史」，同时弹出状态条支持一键 **`撤销`**。
+- **同事项 `@` 优先共享**：在事项内会话输入 `@` 时，联想列表自动按 **同事项 → 同事项树（父子/兄弟）→ 独立会话** 优先排序。
+
+#### 配合右侧统一工作台（`PierSidePane`）同屏检视
+
+- **一键预览 `file://` 文件产物**：点击消息里的 `file://` 内联文件芯片，直接在右侧 `PierSidePane` 预览 Markdown、源码（带行号定位）、图片或沙箱隔离 HTML（支持本地与已配对远程设备，含预览/源码切换、刷新与复制路径）。
+- **并排穿透查看 `@session`**：点击 `@会话标题` 芯片，在右侧并排查看子会话实时输出，无需切离主控对话。
+- **常驻终端与浏览器预览**：启用 `@ai-pier/plugin-terminal` 与 `@ai-pier/plugin-preview` 后，右侧工作台挂载常驻（`keepMounted: true`）的 **`终端`**（自动绑定当前会话 `cwd`，切标签不掉壳）与 **`浏览器`**（基于 Playwright 无头远端视口，支持桌面 `1280×800` / 移动 `390×844` 切换、实时点击滚动与一键 PNG 截图，严格仅限本机回环端口防 SSRF，无 Chromium 时优雅降级沙箱预览）。
 
 ---
 
-## 多主会话与非阻塞递归托管
+## 3. 共享记忆（Shared Memory）实战模板
 
-### 会话花名册与派发
+### 多级继承、子级覆写与按需拉取机制
 
-1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
-2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
-3. 用 `supervisorSessionId` 或 `--supervisor` 指定自身会话以接收回调，子会话默认继承主控的运行时、目录、设备及兼容配置。仅当用户指定或任务确需特长时切换，例如用 Codex/Claude 严谨评审、用支持生图或多模态交互的模型、指定远程 `deviceId`。先用 `workspace_devices` 或 `pier doctor` 探测能力。周知子会话用 `session_send` 或 `pier send --as-agent`，避免暂停回调。
-4. 主控默认 `collaborate`，普通成员归类默认 `organize`，零注入。显式模式优先。派发的子会话参与协作。
+每个事项可以按小写主题键（正则 `^[a-z0-9][a-z0-9._-]{0,63}$`，单条上限 16,000 字）沉淀精炼的 Markdown 共享记忆：
 
-索引只写 `<stateDir>/matters.sqlite` 的 `matter_sessions`，不改原生会话，不调用后台 LLM。派发取目标前 500 字初始化摘要。备注记录目录的 `updatedAt` 水位，新进展会让摘要变为 stale。回调只更新摘要预览，不推进水位。最后一个未结托管验收完成时，普通成员转为 done，主控保持原状态。成员页可搜索、只看活跃、内联编辑备注。
+- **祖先向下自动继承**：查询任意子事项（Web `MatterDrawer`「共享记忆」标签页、`pier matter show`、`pier matter memory` 或 MCP `matter_context`）时，系统自动按 **根事项 → 父事项 → 当前事项** 顺序返回只读的祖先记忆分组（`ancestors`）和当前事项自有记忆（`own`）。
+- **子级同名 Key 覆写特化**：当某个子事项需要针对特定版本或子仓库微调规则时（例如在 `Release v1.0` 子事项写入同名 `release-branches` 或 `repos`），子事项自有条目会在该分支内细化覆盖上级默认约定，而根事项原文保持不变，不影响其他兄弟子事项。
+- **Pull-first 省 Token 纪律**：`<pier-matter>` 一次性指针只暴露去重后的 `memory_keys`（最多展示 12 个键名），绝不把长文档硬塞进每轮 prompt；子会话按需拉取相关条目即可首轮对齐全部团队约定。
+- **可插拔记忆存储**：存储层抽象为 `MatterMemoryStore`（默认内置 `SqliteMatterMemoryStore`），嵌入式 Hub 可通过 `createMattersPlugin({ memoryStore })` 接入企业知识库或向量记忆服务。
 
-### 主控会话职责规范
+### 5 类最高杠杆的共享记忆 Key 模板（可直接复制）
 
-开启 `collaborate` 模式的主控会话（无论是新建还是既有会话升级后在下次续聊收到一次性告知）会遵循四项协作约定：
+把以下 5 个 Key 写入根事项共享记忆后，每一个新派发的子会话首轮就能自动拿到仓库边界、架构红线、协作规范、端到端实测标准与分支纪律，彻底告别每次复制粘贴上千字 Prompt。
 
-1. **只协调不阻塞 + 先查后派**：理解用户场景诉求后，先用 `matter_context` / `session_read` 检查继承记忆与组内正在跑的会话——已有会话在做相关工作时先告知用户当前进展，避免重复开新会话；尚无承接时用 `matter_dispatch` 非阻塞派发新子会话（复杂独立子方向可将 `childRole` 设为 `coordinator` 递归托管）。
-2. **冲突感知与跨会话周知**：当用户的新想法或方向变更与正在执行的子会话存在目标冲突、接口/文件依赖或需要互相感知时，主动调用 `session_send` 周知受影响的会话，并向用户同步已通知对象。
-3. **主动沉淀背景记忆**：吸收用户补充的场景背景、架构约束与阶段决策后，及时调用 `matter_memory_upsert` 写入共享记忆，供自身后续轮次及所有子会话/下级事项复用。
-4. **验收与升级边界**：收到子会话完成回调后用 `session_read` 验收，有明确缺漏直接 `session_send` 打回继续迭代，达标则 `matter_delegate(status="completed")` 收口；涉及需求拍板或超出自治范围时调用 `matter_escalate` 升级给用户。
+#### 1. `repos` — 仓库路径、分支与隔离规范
 
-### 事件驱动的非阻塞状态机与安全护栏
+```markdown
+## 仓库与工作树规范
+
+- 主仓库路径：`~/workspace/acme-app`（GitHub：`acme/app`）
+- 默认集成分支：`next`；稳定发布分支：`main`
+- 并行隔离目录：`~/.pier-worktrees/acme-app/<track>`
+- 硬性边界：
+  1. 并行研发必须在独立 `git worktree` 中切新分支
+     （如 `feat/<track>`、`fix/<track>`、`docs/<track>`），
+     严禁多个子会话共享同一工作目录；
+  2. 子会话验证后只做本地 `git commit`，
+     严禁执行 `git push` 或修改主工作树；
+  3. 临时服务使用随机端口，交付前必须清理进程与临时文件，
+     严禁占用本机常驻端口。
+```
+
+#### 2. `principles` — 架构原则与不可妥协红线
+
+```markdown
+## 架构与开源红线
+
+1. **核心零耦合**：扩展能力通过标准插件契约接入，
+   禁止在核心包硬编码特定插件或私有业务逻辑。
+2. **原生数据零污染**：绝不修改原生工具配置或历史库，
+   插件状态独立存放在专属目录。
+3. **跨端自适应体验**：Web UI 改动同时兼顾桌面与移动窄屏，
+   完整支持浅色与深色主题。
+4. **开源纯洁与零密钥**：代码、文档、测试与共享记忆中严禁出现
+   明文密钥、私有 Token、内部域名或个人隐私信息。
+```
+
+#### 3. `coordination` — 主控协作、花名册检索与 `note` 回写规范
+
+```markdown
+## 主控协调与花名册纪律
+
+1. **先查花名册再行动**：收到需求先查 `matter_context(onlyActive=true)`
+   或 `pier matter show --only-active`；跳过无关的 `fresh`/`done`/`archived`，
+   只深读相关的 `stale`/`unindexed` 或命中会话。
+2. **正式派发铁律**：独立交付（开发、排障、多文件改动、长单测、文档），
+   必须用 `matter_dispatch` / `pier matter dispatch --supervisor <自身ID>`
+   派发正式事项子会话，禁止用运行时私有 subagent 替代。
+3. **读后即回写 `note`**：深读或验收后及时调用 `matter_session_note`
+   或 `pier matter note` 回写摘要、标签与 `workState`，避免重复深读。
+4. **内部周知不触发人工接管**：主控补充上下文或打回修复，
+   统一用 MCP `session_send` 或 CLI `pier send <id> --as-agent`。
+```
+
+#### 4. `real-e2e-verification` — 交付前强制端到端、视觉与性能实测标准
+
+```markdown
+## 交付前真实端到端实测门禁
+
+仅通过静态单测不等于完成交付。功能、页面、插件或文档站改动前须满足：
+
+1. **静态与自动化门禁全绿**：格式化、TypeScript 类型检查、
+   构建与相关测试串行跑绿。
+2. **真实环境端到端验证**：启动独立临时实例，用 Playwright 跑通
+   核心交互链路，确认 `console.error` 与 `pageerror` 为 0。
+3. **四象限视觉目视检查**：覆盖桌面（1440×900）+ 移动（390×844）
+   × 浅色 + 深色主题，核对无横向溢出、无截断、无重叠遮挡，
+   目视检查截图后清理临时截图与服务进程。
+4. **基础性能守卫**：核对首屏加载耗时、大列表流畅度与接口响应，
+   不引入明显卡顿或内存泄漏。
+```
+
+#### 5. `release-branches` — 双分支集成与发布工作流
+
+```markdown
+## 双分支发布工作流（`main` + `next`）
+
+- `main`：稳定发布分支，只接收完整验证后的版本提升或紧急热修复。
+- `next`：下版本集成分支，所有并行子会话默认基于 `next` 切分支。
+- 合入顺序：
+  1. 子会话在 `feat/<track>` 本地验证通过并提交干净 commit；
+  2. 主控核查边界与验证证据后，统一 rebase / fast-forward 合入 `next`
+     并运行全量回归；
+  3. 达到发版窗口时，将 `next` 推进至 `main` 并打 Tag 触发发布。
+```
+
+#### 一行命令写入共享记忆
+
+```sh
+# 也可在 Web 的 MatterDrawer「共享记忆」标签页直接编辑
+pier matter memory "$ROOT_ID" \
+  --set real-e2e-verification \
+  --title "交付前真实端到端实测门禁" \
+  --content "$(cat ./templates/real-e2e-verification.md)"
+
+# 查看当前事项最终生效的继承记忆 + 自有记忆
+pier matter memory "$ROOT_ID"
+```
+
+---
+
+## 4. 多路并行开发与「零冲突」工作流
+
+### 独立 `git worktree` + 显式文件写边界
+
+要在同一仓库里稳定同时跑 3～5 个研发子会话而**几乎零合并冲突**，核心不是事后辛苦解冲突，而是事前把「物理目录」和「逻辑写边界」同时切干净：
+
+```sh
+# 1. 主控在仓库根目录为每条并行线准备独立 worktree（基于最新 next）
+cd ~/workspace/acme-app
+WT_BASE=~/.pier-worktrees/acme-app
+git worktree add -b feat/api-cache "$WT_BASE/api-cache" next
+git worktree add -b feat/sidebar-ux "$WT_BASE/sidebar-ux" next
+git worktree add -b docs/playbook "$WT_BASE/docs-playbook" next
+
+# 2. 主控非阻塞派发 3 个正式子会话，绑定各自 --cwd 与显式写边界
+pier matter dispatch "$RELEASE_ID" \
+  --supervisor "$LEAD_SESSION_ID" \
+  --cwd "$WT_BASE/api-cache" \
+  --goal "实现服务端列表响应缓存与 ETag 校验" \
+  --acceptance "仅改 packages/api/**；单测全绿；本地 commit，不 push"
+
+pier matter dispatch "$RELEASE_ID" \
+  --supervisor "$LEAD_SESSION_ID" \
+  --cwd "$WT_BASE/sidebar-ux" \
+  --goal "优化侧栏键盘导航与移动端抽屉交互" \
+  --acceptance "仅改 apps/web/src/sidebar/**；Playwright 四象限实测通过"
+
+pier matter dispatch "$RELEASE_ID" \
+  --supervisor "$LEAD_SESSION_ID" \
+  --cwd "$WT_BASE/docs-playbook" \
+  --goal "升级中英文使用指南并验证文档站构建" \
+  --acceptance "仅改 docs/** 与 README*.md；format:check 与 pages 全绿"
+```
+
+等各路子会话回调验收完毕后，主控统一把各分支干净合入 `next` 并清理 worktree：
+
+```sh
+cd ~/workspace/acme-app && git checkout next
+for br in feat/api-cache feat/sidebar-ux docs/playbook; do
+  git rebase next "$br" && git checkout next && git merge --ff-only "$br"
+done
+
+# 清理已合入的临时 worktree 与分支
+git worktree remove "$WT_BASE/api-cache"
+git branch -d feat/api-cache
+```
+
+### 跨运行时配置继承与按特长路由
+
+调用 `pier matter dispatch` 或 MCP `matter_dispatch` 且传入 `--supervisor` / `supervisorSessionId` 时，Pier 会按以下确定性规则自动继承主控配置：
+
+- **默认继承基础环境**：省略 `--agent`、`--cwd`、`--device` 时自动继承主控的运行时、工作目录与设备。
+- **同设备同运行时完整继承**：当目标运行时与设备均与主控一致时，同步继承主控的 `provider`、当前 `model` 与 `effort`（若未显式覆写）。
+- **跨运行时 / 跨设备对称权限映射（绝不静默提权）**：跨运行时或跨设备派发时，系统不会盲目拷贝不兼容的 `provider`/`model`/`effort`，而是按权限语义分层（`full` / `auto` / `plan` / `ask` / `deny`）把主控当前 `permissionMode`（或事项可选默认策略 `pier matter create --permission-mode full-access|auto|ask`）对称映射为目标运行时支持的同级模式，且**严禁把低权限静默提升为高危/需二次确认的完全访问模式**。
+- **MCP 能力自动协商**：CLI 派发时默认省略 `--mcp`，Pier 会自动探测目标运行时的 `creationCapabilities.pierMcp`——支持动态会话 MCP 的运行时自动挂载 `read-write` MCP，而不支持动态会话 MCP 的桌面运行时也会平滑派发（通过 CLI 读写事项），不会报错中断。
+
+日常默认沿用主控同款运行时即可；仅在用户明确指定或任务明显需要特定特长时按需切换（切换前先用 `pier workspace-devices` / `workspace_devices` 与 `pier doctor` 确认目标设备与能力）：
+
+| 任务特征                                               | 建议派发策略                             | 示例参数                                             |
+| ------------------------------------------------------ | ---------------------------------------- | ---------------------------------------------------- |
+| **常规功能开发 / 文档 / 单测**                         | 直接继承主控配置，减少上下文风格割裂     | 省略 `--agent`、`--device`、`--model`                |
+| **跨模型严谨安全/架构评审**                            | 切换到另一家模型运行时做交叉盲审         | `--agent codex` 或 `--agent claude`                  |
+| **多模态 / 视觉稿 / 生图相关任务**                     | 路由到具备多模态或生图能力的运行时与模型 | `--agent agy-app --model <multimodal-model>`         |
+| **仅限特定系统构建（如 macOS 桌面包 / Linux 构建机）** | 显式路由到已配对的远端设备与远端目录     | `--device <mac-device-id> --cwd /Users/dev/acme-app` |
+
+### 高速迭代哲学：强自动门禁 + 真机 E2E + 快速 Fix-Forward
+
+在多路并行 Agent 时代，单日吞吐量往往是传统手工编码的数倍。如果仍沿用低效阻塞式的「每改几十行就停下来等人工逐行审完再开下一条线」，不仅会拖垮迭代节奏，而且肉眼走读往往漏掉真实的运行时与布局回归。实战中更高效的工程纪律是：
+
+1. **把底线做成强自动门禁**：格式化检查、严格 TypeScript 类型检查、插件与核心零耦合扫描、全量串行测试，全部由子会话在提交前跑绿，主控在合入 `next` 时再跑一次全量回归。
+2. **用真机端到端 + 视觉 + 性能自验取代「口头声称已修好」**：子会话必须真实启动服务、跑通浏览器/CLI 关键路径并目视检查桌面/移动浅深色截图，验收报告里直接附上可核验命令与结果。
+3. **面向 `next` 的快速 Fix-Forward**：在严格守护稳定分支 `main` 的前提下，若 `next` 集成后发现边界问题，优先立刻派发一个带回归用例的短小修复子会话向前修复（Fix-Forward），保持并行流水线高吞吐而不大面积回滚停摆。
+
+---
+
+## 5. 托管生命周期、待介入与待验收治理
+
+### 完整状态机与自动流转机制
 
 ```mermaid
 flowchart LR
-  TOP["上级主控 M"] -->|"matter_dispatch (childRole=coordinator)"| MID["中层主控 A"]
-  MID -->|"matter_dispatch"| W1["子会话 B1"]
-  MID -->|"matter_dispatch"| W2["子会话 B2"]
-  W1 & W2 -->|"空闲后合并为 1 条回调"| MID
-  MID -->|"全部子托管 completed 后向上冒泡"| TOP
-  W1 -.->|"waiting-approval / 熔断 / matter_escalate"| HUMAN["工作台「待介入」"]
+  ACT["active（托管执行中）"]
+  REV["reviewing（待主控验收）"]
+  DONE["completed（验收通过收口）"]
+  APPR["waiting-approval（待原生审批）"]
+  HUM["needs-human（待人工拍板）"]
+  PAUSE["paused-by-human（人工接管暂停）"]
+  CAN["cancelled（已取消）"]
+
+  ACT -->|"子会话完成轮次"| REV
+  REV -->|"session_send / --as-agent 打回"| ACT
+  REV -->|"主控阅毕回 idle / completed / 归档"| DONE
+
+  ACT & REV -->|"触发原生审批"| APPR
+  APPR -->|"用户批准继续"| ACT
+
+  ACT & REV -->|"熔断或 matter_escalate"| HUM
+  ACT & REV & APPR & HUM -->|"用户直发消息"| PAUSE
+
+  HUM -->|"点建议选项 / 恢复"| ACT
+  PAUSE -->|"抽屉恢复 / --status active"| ACT
+  HUM & PAUSE & ACT & REV -->|"取消 / 移出事项"| CAN
 ```
 
-- **不打断正在对话的主控**：主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会暂存排队，等主控空闲后合并为**一条** `<pier-matter-events>` 唤醒验收。
-- **中层防提前冒泡**：中层主控自身还有未收口的下级托管任务时，其阶段性空闲**不会**提前惊动上级主控；待所有下级托管标记 `completed` 并完成本轮总结后，才自动向上汇报。
-- **原生审批透传**：子会话触发原生 `waiting-approval` 时，托管状态同步切为 `waiting-approval` 并直接浮出等待用户审批。启用自动唤醒时同时通知主控，不消耗验收轮次，仍由用户决定。
-- **人工接管保护（`paused-by-human`）**：当用户直接向某个被托管子会话发消息时，系统自动暂停该子会话的自动回调（避免主控抢话），而主控通过 MCP `session_send` 推进不受影响；用户随时可在抽屉一键「恢复自动回调」。
-- **自动推进熔断（`maxAutoRounds`）**：每条托管单默认上限 `3` 轮（可配 `0..10`），超限自动转入 `needs-human` 并附结构化升级原因，防止无限打回死循环。
+核心治理机制说明：
+
+- **不打断正在对话的主控（合并回调）**：主控处于 `running` 或 `waiting-approval` 时，多个子会话陆续完成会静默排队；等主控回到 `idle` 后，引擎在去抖窗口（默认 `800 ms`，可通过插件选项 `coalesceMs` 配置）内合并为**一条** `<pier-matter-events>` 唤醒主控，绝不抢断你正在和主控的对话。
+- **中层防提前冒泡**：递归派发的中层主控（`childRole: "coordinator"`）在自身还有未完结的下级托管单时，其阶段性空闲**不会**提前惊动上级主控；待所有下级托管完结并完成总结后，才向上汇报。
+- **原生审批透传（`waiting-approval`）**：子会话触发原生审批时，托管状态同步变为 `waiting-approval` 并浮出到工作台等待人工审批；开启自动唤醒时会同步知会主控（不消耗自动验收轮次），审批决定权始终归用户。
+- **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 3`，可配 `0..10`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。此外，用户直接向该子会话发任意消息会自动解除 `needs-human` 告警并切入 `paused-by-human`，也可在侧栏行尾点 `×` 一键解除待拍板告警。
+- **人工接管保护（`paused-by-human`）**：用户亲自向被托管子会话发消息时，自动暂停该托管单的自动回调，避免主控「抢话」；而主控通过 MCP `session_send` 或 CLI `pier send --as-agent` 发送指令不会触发暂停。人工处理完后随时可在 `MatterDrawer` 点「恢复自动回调」或运行 `pier matter delegation <id> --status active` 恢复。
+
+#### 待验收（`reviewing`）的三条平滑收口路径
+
+1. **主控阅毕自动收口**：当主控收到 `reviewing` 回调、完成本轮核查并回到 `idle`，且未打回子会话重新运行也未升级时，引擎自动将该 `reviewing` 托管单收口为 `completed`（若为普通成员最后一条未结托管，同时把成员状态转为 `done`；若主控本轮失败或被中断则保持 `reviewing` 防误收口）。
+2. **显式 CLI / MCP 收口**：主控或用户随时可执行 `pier matter delegation <id> --status completed --summary "验证通过"` 或调用 `matter_delegate(delegationId, status="completed")`。
+3. **侧栏一键验收归档**：在 Web 侧栏对 `reviewing` 会话点悬停「验收通过并归档」或通过 `pier matter note <childId> --state done|archived`，服务端同步把对应的 `reviewing` 托管单置为 `completed`。
+
+### 常见排障与反模式避坑清单
+
+| 反模式 / 常见现象                                       | 根因与风险                                                                     | 正确做法                                                                                                                     |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| **让主控亲自写大段代码或跑长测试**                      | 主控长时间处于 `running`，既阻塞人类继续提想法，也延迟接收其他子会话回调       | 保持主控轻量统筹；把独立编码、排障、长测试一律通过 `matter_dispatch` 下放给子会话                                            |
+| **多路子会话挤在同一个工作目录**                        | 产生 `.git/index.lock` 争用、互相覆盖修改、diff 混杂无法独立验收               | 每条并行线提前 `git worktree add -b feat/<track>` 分配独立目录，并在派发指令写明文件写边界                                   |
+| **用运行时原生 subagent 替代正式派发**                  | 事项侧栏与花名册完全不可见，无法回调、无法中断接管、无法统一验收               | 独立交付一律走 `matter_dispatch` / `pier matter dispatch`；原生 subagent 仅做单回合只读检索                                  |
+| **把 API Key 或私钥写进共享记忆或 `plugins.json`**      | 共享记忆会对事项内所有协作会话暴露，配置明文也易随备份泄露                     | 密钥留在本地环境变量或权限 `0600` 的 `providers.json`；共享记忆只存规范、路径与架构决策                                      |
+| **主控用普通 `pier send` 通知子会话，导致回调莫名暂停** | 未带 `--as-agent` 时服务端识别为「人类手动发消息」，自动进入 `paused-by-human` | 主控推进子会话务必使用 MCP `session_send` 或 CLI `pier send <id> --as-agent --text "..."`                                    |
+| **几十条会话全部堆在活跃列表，每次排查盲目全量深读**    | 侧栏噪声大、上下文窗口被无关旧会话迅速耗尽                                     | 检索先加 `--only-active` / `--query`；读后用 `pier matter note` 回写摘要与状态；常用侧栏悬停归档与头部 `清理 N` 保持列表清爽 |
+| **跨运行时派发时硬传 `--mcp read-write` 导致创建失败**  | 部分桌面运行时（如无动态会话 MCP 能力时）不支持强挂 session MCP                | CLI 派发时省略 `--mcp` 由 Pier 自动按运行时能力协商；无 MCP 的子会话仍可通过 `pier matter show` 读取记忆                     |
+| **触发 `needs-human` 但只写了一句「卡住了」**           | 人工还得翻半天日志才能知道需要拍什么板                                         | 升级时务必用 `--reason` 写清卡点并用多个 `--option` 给出可直接点击拍板的候选方案                                             |
 
 ---
 
-## Web 工作台、CLI、MCP 与 HTTP 用法
+## 6. 完整命令、MCP 工具与 API 速查
 
-### 1. Web 工作台
-
-- **新建/嵌套事项**：点击左侧栏刷新按钮旁的文件夹图标新建根级事项；点击任意事项标题打开 `MatterDrawer` 抽屉，可继续「新建子事项」、管理继承/自有记忆、查看托管任务板和切换成员角色。
-- **归类与协作切换**：在任意会话顶栏点击文件夹图标可一键「归入事项」（默认 `organize` 零注入）或「移出恢复独立」；在抽屉「成员会话」里可一键「设为主控」/「开启协作」，并明确标注 `参与协作 · 下次续聊告知` 或 `参与协作 · 已告知`。
-- **同事项 `@` 优先共享**：在事项内会话输入 `@` 时，候选列表自动按 **同事项 → 同事项树（父子/兄弟分支）→ 独立会话** 优先排序。
-
-### 2. CLI 命令
+### CLI 命令速查
 
 ```sh
-# 查看完整工作区事项快照 / 仅看根级事项
+# 1. 查看事项工作区快照 / 仅看根级事项 / 包含已归档事项
 pier matter list
 pier matter list --parent root
+pier matter list --all
 
-# 创建多级事项（支持配置默认自动推进轮次上限或关闭自动唤醒）
-pier matter create "AI Pier" --summary "跨设备 Agent 底座"
-pier matter create "运行时扩展" --parent "$ROOT_ID" --max-auto-rounds 3
+# 2. 创建根事项与子事项（支持轮次上限、--no-auto-wake 与默认权限）
+pier matter create "Web Platform" \
+  --summary "核心平台研发统筹" --max-auto-rounds 3
+pier matter create "Release v1.0" \
+  --parent "$ROOT_ID" --permission-mode auto
 
-# 查看事项详情、祖先继承记忆、成员会话与托管进度
-pier matter show "$MATTER_ID" --only-active --query layout --descendants
-pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --goal "Review layout" --acceptance "Check narrow screens"
-pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done
-pier send "$CHILD_ID" --as-agent --text "Include the compact view"
+# 3. 检索事项上下文、祖先继承记忆、会话花名册与托管进度
+pier matter show "$MATTER_ID" --only-active --query sidebar --descendants
 
-# 归类既有会话（成员默认 --mode organize 零注入；传 --mode collaborate 下次续聊自动告知角色）
+# 4. 非阻塞派发正式子会话（默认继承主控运行时、设备、目录与对称权限）
+pier matter dispatch "$MATTER_ID" \
+  --supervisor "$LEAD_ID" \
+  --cwd ~/.pier-worktrees/acme-app/sidebar-ux \
+  --goal "优化侧栏速切器与键盘导航" \
+  --acceptance "桌面与移动浅深色实测通过，仅本地 commit"
+
+# 5. 回写花名册短摘要、标签与工作状态（仅写 matters.sqlite）
+pier matter note "$CHILD_ID" \
+  --summary "完成侧栏速切器与 Playwright 四象限验证" \
+  --tags web,sidebar --state done
+
+# 6. 主控向子会话发补充指令（--as-agent 不触发人工接管暂停）
+pier send "$CHILD_ID" --as-agent --text "请补充验证移动端 390px 无溢出"
+
+# 7. 归类或移出既有会话（主控默认 collaborate；成员默认 organize 零注入）
 pier matter assign "$MATTER_ID" "$SESSION_ID" --role member
-pier matter assign "$MATTER_ID" "$SESSION_ID" --role coordinator
-pier matter unassign "$SESSION_ID"
+pier matter assign "$MATTER_ID" "$LEAD_ID" --role coordinator
+pier matter unassign "$SESSION_ID"   # 加 --keep-delegations 保留托管单
 
-# 管理共享记忆（自动展示父级继承记忆）
+# 8. 管理共享记忆（自动返回祖先继承记忆 + 本事项自有记忆）
 pier matter memory "$MATTER_ID"
-pier matter memory "$MATTER_ID" --set architecture --title "核心原则" --content "原生会话零污染"
-pier matter memory "$MATTER_ID" --delete architecture
+pier matter memory "$MATTER_ID" \
+  --set principles --title "核心原则" --content "核心零耦合、原生会话零污染"
+pier matter memory "$MATTER_ID" --delete principles
 
-# 手动建立递归托管关系或升级至「待介入」
-pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "完成单测与文档" --acceptance "全量测试通过"
-pier matter escalate "$DELEGATION_ID" --reason "需确认是否保留旧接口兼容" --option "保留兼容层" --option "直接移除"
+# 9. 手动建立托管、筛选托管单、收口/恢复托管、升级至「待介入」
+pier matter delegate "$MATTER_ID" "$LEAD_ID" "$CHILD_ID" \
+  --goal "完成单测与文档" --acceptance "全量测试通过"
+pier matter delegations "$MATTER_ID" --open
+pier matter delegations --status reviewing,needs-human
+pier matter delegation "$DELEGATION_ID" \
+  --status completed --summary "已验收集成至 next"
+pier matter delegation "$DELEGATION_ID" \
+  --status active --reset-auto-rounds --clear-escalation
+pier matter escalate "$DELEGATION_ID" \
+  --reason "需拍板旧版接口是否保留兼容层" \
+  --option "保留一版兼容层" --option "直接移除"
 ```
 
-### 3. MCP 工具与 HTTP 端点
+### MCP 工具（9 个）与 HTTP 端点
 
-事项扩展向 MCP 暴露 9 个标准工具（详见 [api.md](./api.md)）：
+安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 9 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
 
-- 只读（`read` / `read-write`）：`matters_list`、`matter_context`
-- 读写编排（`read-write`）：`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
+- **只读（`read` / `read-write`）**：`matters_list`、`matter_context`
+- **读写编排（`read-write`）**：`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
 
-所有 HTTP 路由挂载在管理员鉴权的 `/api/matters/*` 命名空间下（单会话分享访客默认拒绝 `403`）；在 `POST /api/sessions` 或 `POST /api/workspace/sessions` 中可选传入 `pluginData.matters` 直接在事项内创建会话。
+所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
 
-### 4. 禁用与自定义记忆存储
+### 卸载插件与自定义记忆后端（嵌入式 Hub）
 
 ```sh
-# 移除插件并重启服务（/api/matters/* 返回 404，核心能力不受影响）
+# 停用并卸载事项插件（/api/matters/* 返回 404，核心与原生会话不受影响）
 pier plugin remove matters
 pier connect --restart
 ```
 
-在嵌入式 Hub（`@ai-pier/hub` / `buildServer`）中，可通过 `plugins: []` 关闭，或通过 `createMattersPlugin({ memoryStore: customStore })` 注入自定义记忆后端。
+在嵌入式多租户 Hub（`@ai-pier/hub` / `createPierHub`）中，可通过 `plugins: []` 关闭插件，或通过 `createMattersPlugin({ memoryStore: customStore })` 替换默认 SQLite 记忆后端：
+
+```ts
+import { createPierHub } from '@ai-pier/hub';
+import { createMattersPlugin } from '@ai-pier/plugin-matters';
+import { createTerminalPlugin } from '@ai-pier/plugin-terminal';
+import { createPreviewPlugin } from '@ai-pier/plugin-preview';
+
+const hub = createPierHub({
+  stateDir: './pier-state',
+  plugins: [
+    createMattersPlugin({ memoryStore: customStore }),
+    createTerminalPlugin(),
+    createPreviewPlugin(),
+  ],
+});
+```

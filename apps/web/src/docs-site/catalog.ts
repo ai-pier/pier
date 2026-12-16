@@ -67,12 +67,12 @@ export const docCatalog: readonly DocNavItem[] = [
     slug: 'matters',
     group: 'start',
     title: {
-      zh: '多级事项分组、共享记忆与多主控托管',
-      en: 'Recursive Matters, Memory & Delegation',
+      zh: '事项、共享记忆与主控最佳实践',
+      en: 'Matters, Memory & Coordinator Playbook',
     },
     summary: {
-      zh: '先筛选会话花名册，再按需深读并回写备注。主控可派发继承配置的子会话并接收验收回调。',
-      en: 'Filter the roster, review progress, share notes and dispatch children with inherited settings and callbacks.',
+      zh: '只跟主控说需求：继承共享记忆模板、多 worktree 零冲突并行派发、侧栏速切与自动回调验收。',
+      en: 'Just tell the Coordinator: inherited memory templates, zero-conflict parallel worktrees, quick switcher & auto-callback review.',
     },
     githubPath: { zh: 'docs/matters.md', en: 'docs/matters.en.md' },
   },
