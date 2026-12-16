@@ -9,6 +9,7 @@ import {
   providerWireApis,
   type ReplyImage,
   type ReplySettings,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
@@ -21,6 +22,7 @@ import type { SessionDirectory } from './session-directory.ts';
 import { pinnedAgent } from './device-tls.ts';
 import type { AgentToolCall } from './agent-tools.ts';
 import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
+import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
 import {
   connection,
   fromRpc,
@@ -512,6 +514,12 @@ export class DeviceNode {
     serve(
       'send',
       session.extend({
+        delivery: z
+          .strictObject({
+            mode: z.enum(['steer', 'queue']),
+            turnId: z.string().min(1).max(256),
+          })
+          .optional(),
         text: z.string().max(64000),
         requestId,
         images: imagesSchema,
@@ -523,6 +531,7 @@ export class DeviceNode {
         requestId: string;
         images?: ReplyImage[];
         settings?: ReplySettings;
+        delivery?: TurnDelivery;
       }) => {
         if (!p.text.trim() && !p.images?.length)
           throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
@@ -532,6 +541,7 @@ export class DeviceNode {
           p.images,
           p.settings,
           p.requestId,
+          p.delivery,
         );
         const images = p.images?.length ? await validateReplyImages(p.images) : undefined;
         if (!this.events) throw new Error('The node event store is required');
@@ -553,6 +563,7 @@ export class DeviceNode {
             kind: 'message',
             images,
             settings: p.settings,
+            delivery: p.delivery,
           },
         );
       },
@@ -568,6 +579,10 @@ export class DeviceNode {
         });
       },
     );
+    serve('question', z.looseObject({ id: localSessionId }), async ({ id, ...body }) => {
+      const { requestId, ...response } = parseQuestionSubmission(body);
+      return answerNativeQuestion(this.service, this.journal, id, requestId, response);
+    });
     serve('inspect', session, async (p) => this.service.inspectApprovals(p.id));
     serve(
       'decision',

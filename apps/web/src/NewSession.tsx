@@ -12,6 +12,7 @@ import {
 import type { PierClient } from '@ai-pier/sdk';
 import { agentName, navigate, problem, saveDraft } from './environment.ts';
 import { Icon } from './Icon.tsx';
+import { useDictation } from './useDictation.tsx';
 import { ExecutionPanel, type RuntimeChoice } from './ExecutionPanel.tsx';
 import { DirectoryPicker, type RecentDirectory } from './DirectoryPicker.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
@@ -221,6 +222,16 @@ export function NewSession({
   const pendingFiles = useRef(false);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const composerBoxRef = useRef<HTMLDivElement>(null);
+  const voice = useDictation(
+    promptRef,
+    text,
+    (value) => {
+      setText(value);
+      setMentionRange(null);
+      changed();
+    },
+    busy || !!text.trim() || photos.length > 0 || mentions.length > 0,
+  );
 
   const sessionsById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
   const selectedMentionIds = useMemo(() => new Set(mentions.map((m) => m.sessionId)), [mentions]);
@@ -306,6 +317,7 @@ export function NewSession({
 
   async function submit() {
     if (
+      voice.active ||
       busy ||
       !canCreate ||
       pendingFiles.current ||
@@ -513,12 +525,15 @@ export function NewSession({
               id="new-session-prompt"
               aria-label="首条消息"
               rows={4}
-              value={text}
+              value={voice.text}
+              readOnly={voice.active}
               disabled={busy}
               placeholder={
-                deviceId
-                  ? '输入消息… 输入 @ 可提及关联会话'
-                  : '输入任务或指令，输入 @ 可提及会话，也可粘贴图片…'
+                voice.active
+                  ? ''
+                  : deviceId
+                    ? '输入消息… 输入 @ 可提及关联会话'
+                    : '输入任务或指令，输入 @ 可提及会话，也可粘贴图片…'
               }
               onChange={(event) => {
                 const nextText = event.target.value;
@@ -624,6 +639,7 @@ export function NewSession({
               </ul>
             )}
 
+            {voice.notice}
             <div className="launch-control-strip">
               <div className="compose-controls">
                 {!deviceId && (
@@ -737,24 +753,26 @@ export function NewSession({
                 />
               </div>
 
-              <button
-                type="submit"
-                className="launch-submit-btn"
-                aria-label={busy ? '正在创建…' : '创建并发送'}
-                title={busy ? '正在创建…' : '创建并发送'}
-                disabled={
-                  busy ||
-                  !canCreate ||
-                  !cwd.trim() ||
-                  (!text.trim() && !photos.length) ||
-                  (deviceId
-                    ? !remoteAgents?.includes(agent)
-                    : pierMcp && !capabilities.data?.pierMcp)
-                }
-              >
-                <span className="launch-submit-label">{busy ? '正在创建…' : '创建并发送'}</span>
-                <Icon name="up" size={15} />
-              </button>
+              {voice.button ?? (
+                <button
+                  type="submit"
+                  className="send-icon"
+                  aria-label={busy ? '正在创建…' : '创建并发送'}
+                  title={busy ? '正在创建…' : '创建并发送'}
+                  disabled={
+                    voice.active ||
+                    busy ||
+                    !canCreate ||
+                    !cwd.trim() ||
+                    (!text.trim() && !photos.length) ||
+                    (deviceId
+                      ? !remoteAgents?.includes(agent)
+                      : pierMcp && !capabilities.data?.pierMcp)
+                  }
+                >
+                  <Icon name="up" size={15} />
+                </button>
+              )}
             </div>
           </div>
 

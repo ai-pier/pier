@@ -82,6 +82,18 @@ function createFixtureSessions() {
             session: { ...found, pierMcp: 'read-write' as const },
             access: { mode: 'reply' as const },
             canReview: true,
+            steerableTurnId: 'turn',
+            queueableTurnId: 'turn',
+            queuedMessages: [{ id: 'q', text: 'private draft', clientMessageId: 'm' }],
+            pendingQuestions: [
+              {
+                key: 'private',
+                turnId: 'turn',
+                blocking: true,
+                skip: 'decline' as const,
+                questions: [{ id: 'name', title: 'Name?', allowCustom: true }],
+              },
+            ],
             canConfigureReply: true,
             acceptsImages: false,
             messages: messagesById.get(nativeId) ?? [],
@@ -194,6 +206,7 @@ test(
       assert.equal(alphaDetail.session.cwd, 'alpha-project');
       assert.equal(alphaDetail.session.pierMcp, undefined);
       assert.equal(alphaDetail.canReview, false);
+      assert.equal(alphaDetail.pendingQuestions, undefined);
       assert.equal(alphaDetail.access.mode, 'read-only');
       assert.equal(alphaDetail.canConfigureReply, false);
       assert.equal(alphaDetail.acceptsImages, false);
@@ -279,6 +292,23 @@ test(
       );
       await expectClientError(replyGuest.operation(betaOpId), 403, 'share_scope_denied');
       await expectClientError(replyGuest.approvals(alphaId), 403, 'share_scope_denied');
+      const guestDetail = await replyGuest.read(alphaId);
+      assert.equal(guestDetail.pendingQuestions, undefined);
+      assert.equal(guestDetail.queuedMessages, undefined);
+      assert.equal(guestDetail.steerableTurnId, undefined);
+      assert.equal(guestDetail.queueableTurnId, undefined);
+      await expectClientError(
+        replyGuest.send(alphaId, 'later', randomUUID(), {
+          delivery: { mode: 'queue', turnId: 'turn' },
+        }),
+        403,
+        'share_scope_denied',
+      );
+      await expectClientError(
+        replyGuest.answerQuestion(alphaId, { key: 'private', action: 'skip' }, randomUUID()),
+        403,
+        'share_scope_denied',
+      );
       await expectClientError(replyGuest.listSessionShares(alphaId), 403, 'share_scope_denied');
 
       // Changing password immediately invalidates existing guest tokens.

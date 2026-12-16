@@ -25,6 +25,7 @@ import {
   type SessionList,
   type SessionMention,
   type ToolBodyRef,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { createPierLifecycle, isPierAccessDenied, visiblePierData } from '@ai-pier/sdk/lifecycle';
@@ -57,6 +58,7 @@ import {
   loadMeshEdges,
   saveAttentionDismissals,
   saveMeshEdges,
+  useSendMode,
   useTheme,
   type MeshEdge,
   type WorkspaceView,
@@ -91,6 +93,7 @@ type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, SessionL
 
 function SessionThreadPane({
   api,
+  sendMode,
   lifecycle,
   toolBodyLoader,
   selected,
@@ -110,6 +113,7 @@ function SessionThreadPane({
   onMentionSent,
 }: {
   api: PierClient;
+  sendMode: TurnDelivery['mode'];
   lifecycle: WorkspaceLifecycle;
   toolBodyLoader: { readToolBody(id: string, ref: ToolBodyRef): Promise<any> };
   selected: string;
@@ -246,6 +250,7 @@ function SessionThreadPane({
               {current.canReview && !stale && <Approvals session={current.session} client={api} />}
               <Composer
                 id={selected}
+                sendMode={sendMode}
                 detail={transcript}
                 sessions={catalogSessions}
                 photosInThread={submissionView.photosInThread}
@@ -300,6 +305,7 @@ function Workspace({
 }) {
   const cache = useQueryClient();
   const { theme, toggle: toggleTheme } = useTheme();
+  const sendMode = useSendMode();
   const lifecycle = useMemo(
     () => createPierLifecycle(api, cache, { scope: pierCacheScope }),
     [api, cache],
@@ -598,6 +604,7 @@ function Workspace({
         dismissals={dismissals}
         demo={!!demo}
         theme={theme}
+        sendMode={sendMode}
         onToggleTheme={toggleTheme}
         onOpenDevices={() => setShowDevices(true)}
         onOpenProviders={() => setShowProviders(true)}
@@ -646,6 +653,7 @@ function Workspace({
             />
             <SessionThreadPane
               api={api}
+              sendMode={sendMode.mode}
               lifecycle={lifecycle}
               toolBodyLoader={toolBodyLoader}
               selected={selected}
@@ -734,6 +742,7 @@ function Workspace({
             </div>
             <SessionThreadPane
               api={api}
+              sendMode={sendMode.mode}
               lifecycle={lifecycle}
               toolBodyLoader={toolBodyLoader}
               selected={drawerSessionId}

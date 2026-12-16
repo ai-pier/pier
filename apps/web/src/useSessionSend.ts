@@ -7,12 +7,14 @@ import {
   type Receipt,
   type ReplyImage,
   type SessionMention,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import type { LocalImagePreview } from '@ai-pier/react';
 
 import { pierKeys } from './pier-cache.ts';
 import { draftImageOptions, draftImageUrl, type DraftImage } from './draft-images.ts';
 export interface Outgoing {
+  delivery?: TurnDelivery;
   images?: DraftImage[];
   mentions?: SessionMention[];
   requestId: string;
@@ -72,6 +74,11 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
   for (const send of sends) {
     const { status, outgoing, result, context } = send;
     if (status !== 'pending' && status !== 'success') continue;
+    // Queued input belongs to the native queue, not the current transcript.
+    if (outgoing.delivery?.mode === 'queue') {
+      if (status === 'success') settled.push(send);
+      continue;
+    }
     const receipt = result?.receipt;
     const turnId = receipt?.turnId;
     const legacyTurn =
@@ -154,11 +161,13 @@ export function useSessionSend(
       images,
       mentions,
       settings,
+      delivery,
     }: Outgoing): Promise<AcceptedSend> => {
       const inputImages = images?.length
         ? await Promise.all(images.map((photo) => cache.fetchQuery(draftImageOptions(photo))))
         : undefined;
       const receipt = await client.send(id, text, requestId, {
+        delivery,
         images: inputImages,
         mentions,
         settings,

@@ -1,12 +1,33 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Session } from '@ai-pier/core';
+import type { Session, TurnDelivery } from '@ai-pier/core';
 
 export type WorkspaceView = 'console' | 'mesh';
 export type ThemeMode = 'light' | 'dark';
 
 const THEME_KEY = 'ai-pier.theme';
+const SEND_MODE_KEY = 'ai-pier.send-mode';
 const MESH_KEY = 'ai-pier.mesh-edges.v1';
 const ATTENTION_DISMISSALS_KEY = 'ai-pier.attention-dismissals.v1';
+
+export function useSendMode() {
+  const [mode, setMode] = useState<TurnDelivery['mode']>(() => {
+    try {
+      if (localStorage.getItem(SEND_MODE_KEY) === 'queue') return 'queue';
+    } catch {
+      /* Browser storage may be restricted. */
+    }
+    return 'steer';
+  });
+  function change(next: TurnDelivery['mode']) {
+    setMode(next);
+    try {
+      localStorage.setItem(SEND_MODE_KEY, next);
+    } catch {
+      /* Keep the preference for this page. */
+    }
+  }
+  return { mode, change };
+}
 
 export function useTheme() {
   const [theme, setTheme] = useState<ThemeMode>(() => {

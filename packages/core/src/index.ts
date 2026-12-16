@@ -219,6 +219,64 @@ export interface Approval {
   description: string;
   choices: Decision[];
 }
+export interface Question {
+  id: string;
+  title: string;
+  options?: { label: string; value: string; description?: string }[];
+  allowCustom: boolean;
+  /** Native field for a write-in when it differs from the choice field. */
+  customId?: string;
+  multiple?: boolean;
+  /** Questions are required unless the source explicitly marks them optional. */
+  required?: boolean;
+}
+export interface PendingQuestion {
+  /** Opaque identity of the live request, including its source turn and questions. */
+  key: string;
+  turnId: string;
+  blocking: boolean;
+  skip: 'local' | 'decline' | 'none';
+  questions: Question[];
+}
+export type QuestionResponse =
+  | { key: string; action: 'submit'; answers: Record<string, string[]> }
+  | { key: string; action: 'skip' };
+
+/** Validate against the originating adapter's current request immediately before delivery. */
+export function validateQuestionResponse(
+  pending: PendingQuestion | undefined,
+  response: QuestionResponse,
+): PendingQuestion {
+  if (!pending || pending.key !== response.key)
+    throw new PierError('question_stale', '问题已失效或已在其他客户端回答。', 409);
+  if (response.action === 'skip') {
+    if (pending.skip !== 'decline')
+      throw new PierError('invalid_request', '此问题不支持向原会话提交跳过操作。', 400);
+    return pending;
+  }
+  const answers = new Map(Object.entries(response.answers));
+  if (!answers.size || [...answers.values()].some((values) => !values.length))
+    throw new PierError('invalid_request', '请填写回答。', 400);
+  for (const q of pending.questions) {
+    const values = answers.get(q.id) ?? [];
+    const custom = q.customId ? (answers.get(q.customId) ?? []) : [];
+    const count = values.length + custom.length;
+    const freeText = q.allowCustom && !q.customId;
+    if (
+      (!count && q.required !== false) ||
+      (!q.multiple && count > 1) ||
+      custom.length > 1 ||
+      custom.some((v) => !q.allowCustom || !v.trim()) ||
+      new Set(values).size !== values.length ||
+      values.some((v) => !v.trim() || (!freeText && !q.options?.some((o) => o.value === v)))
+    )
+      throw new PierError('invalid_request', '请按问题要求填写回答。', 400);
+    answers.delete(q.id);
+    if (q.customId) answers.delete(q.customId);
+  }
+  if (answers.size) throw new PierError('invalid_request', '回答包含未知的问题。', 400);
+  return pending;
+}
 export interface ReplyImage {
   mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
   data: string;
@@ -310,7 +368,17 @@ export interface HistoryPage extends TranscriptPage {
 export interface NativeHistoryPage extends TranscriptPage {
   source: Pick<NativeSession, 'nativeId' | 'cwd'>;
 }
+export interface TurnDelivery {
+  mode: 'steer' | 'queue';
+  turnId: string;
+}
 export interface NativeDetail extends TranscriptPage {
+  /** Only the origin may offer delivery to an active turn or its native queue. */
+  steerableTurnId?: string;
+  queueableTurnId?: string;
+  queuedMessages?: { id: string; text: string; clientMessageId: string }[];
+  /** Only requests this source can currently answer, independent of ordinary message access. */
+  pendingQuestions?: PendingQuestion[];
   interruptibleTurnId?: string;
   canReview?: boolean;
   canConfigureReply?: boolean;
@@ -350,6 +418,7 @@ export interface NativeObservation {
 }
 export interface Receipt {
   nativeId: string;
+  queuedId?: string;
   turnId?: string;
   sessionId?: string;
   /** Client message identity supplied to the source for correlation with history. */
@@ -471,6 +540,7 @@ export interface ForkAdapterOptions {
   onStream?: (nativeId: string, update: NativeStreamUpdate) => void;
 }
 export interface Adapter {
+  readonly supportsTurnDelivery?: boolean;
   readonly supportsPierMcp?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];
   readonly forkRequiresPrompt?: boolean;
@@ -511,10 +581,15 @@ export interface Adapter {
     text: string,
     images?: readonly ReplyImage[],
     settings?: ReplySettings,
-    context?: { requestId: string; onStream?: (update: NativeStreamUpdate) => void },
+    context?: {
+      requestId: string;
+      delivery?: TurnDelivery;
+      onStream?: (update: NativeStreamUpdate) => void;
+    },
   ): Promise<Receipt>;
   inspectApprovals?(nativeId: string): Promise<Approval[]>;
   decideApproval?(nativeId: string, key: string, decision: Decision): Promise<void>;
+  answerQuestion?(nativeId: string, response: QuestionResponse, requestId: string): Promise<void>;
   close?(): Promise<void>;
 }
 const pierError = Symbol.for('ai-pier.error.v1');
@@ -571,7 +646,7 @@ export interface Operation {
   requestId: string;
   sessionId: string;
   cwd: string;
-  kind: 'message' | 'approval' | 'interrupt' | 'fork';
+  kind: 'message' | 'approval' | 'question' | 'interrupt' | 'fork';
   recordedAt: string;
   state: 'submitted' | 'completed' | 'failed' | 'unknown';
   receipt?: Receipt;

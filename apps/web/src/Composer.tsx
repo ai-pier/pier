@@ -10,12 +10,15 @@ import {
   type ProviderProfile,
   type Session,
   type SessionMention,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 import { agentName, loadDraft, navigate, problem, readToken, saveDraft } from './environment.ts';
 
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
+import { useQuestionCard } from './QuestionCard.tsx';
+import { useDictation } from './useDictation.tsx';
 import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
 
@@ -57,6 +60,7 @@ function settleDraft(id: string, requestId: string) {
 }
 export function Composer({
   id,
+  sendMode = 'steer',
   detail,
   sessions,
   client,
@@ -72,6 +76,7 @@ export function Composer({
   onMentionSent,
 }: {
   id: string;
+  sendMode?: TurnDelivery['mode'];
   detail: Detail;
   sessions?: readonly Session[];
   client: PierClient;
@@ -87,6 +92,13 @@ export function Composer({
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
 }) {
   const { access } = detail;
+  const { steerableTurnId, queueableTurnId, queuedMessages } = detail;
+  const questions = useQuestionCard(detail.pendingQuestions, {
+    id,
+    client,
+    stale,
+    operationOptions,
+  });
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
   const cache = useQueryClient();
   const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
@@ -403,15 +415,34 @@ export function Composer({
     });
   }
 
+  const canSteer = !!steerableTurnId && !pendingFork;
+  const canQueue = !!queueableTurnId && !pendingFork;
+  const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue;
+  function updateText(text: string) {
+    write(id, { ...loadDraft(id), text, requestId: undefined, requestSettings: undefined });
+    setMentionRange(null);
+  }
+  const voice = useDictation(
+    textareaRef,
+    awaitingDelivery || delivered ? '' : draft.text,
+    updateText,
+    readOnly || locked || busy || choosing || hasPayload || questions.expanded,
+  );
+  const queue = canQueue && (!canSteer || sendMode === 'queue');
+  const sendDisabled =
+    voice.active ||
+    !hasPayload ||
+    stale ||
+    busy ||
+    locked ||
+    occupied ||
+    choosing ||
+    (!!draft.images?.length && !detail.acceptsImages);
   function submit() {
     if (
-      access.mode !== 'reply' ||
-      stale ||
-      locked ||
-      !hasPayload ||
+      (!canSteer && !canQueue && access.mode !== 'reply') ||
+      sendDisabled ||
       attaching.current ||
-      forkSendMutation.isPending ||
-      (draft.images?.length && !detail.acceptsImages) ||
       cache.isMutating({ mutationKey: key, exact: true })
     )
       return;
@@ -432,28 +463,46 @@ export function Composer({
       return;
     }
     // A manual repeat of an unchanged draft uses the same operation ID after an uncertain transport outcome.
-    const settings =
-      draft.requestId && draft.requestSettings !== undefined
-        ? (draft.requestSettings ?? undefined)
-        : detail.canConfigureReply
-          ? draft.settings
-          : undefined;
-    const outgoing = {
+    const retryId = errorCode === 'turn_changed' ? undefined : draft.requestId;
+    const turnId = queue ? queueableTurnId : steerableTurnId;
+    const delivery: TurnDelivery | undefined = retryId
+      ? draft.requestDelivery
+      : turnId
+        ? { mode: queue ? 'queue' : 'steer', turnId }
+        : undefined;
+    const outgoing: Outgoing = {
       text: draft.text,
       images: draft.images,
       mentions: draft.mentions,
-      settings,
-      requestId: draft.requestId || crypto.randomUUID(),
+      settings: retryId
+        ? (draft.requestSettings ?? undefined)
+        : !delivery && detail.canConfigureReply
+          ? draft.settings
+          : undefined,
+      delivery,
+      requestId: retryId ?? crypto.randomUUID(),
     };
-    write(id, { ...draft, requestId: outgoing.requestId, requestSettings: settings ?? null });
+    write(id, {
+      ...draft,
+      requestId: outgoing.requestId,
+      requestSettings: outgoing.settings ?? null,
+      requestDelivery: outgoing.delivery,
+    });
     mutation.mutate(outgoing);
   }
   return (
     <>
       <div className="composer">
         <div className="reading">
-          <RunningBar detail={detail} client={client} stale={stale} awaitingReply={awaitingReply} />
+          <RunningBar
+            detail={detail}
+            client={client}
+            stale={stale}
+            awaitingReply={awaitingReply}
+            questionOpen={questions.expanded}
+          />
           {example &&
+            !questions.expanded &&
             access.mode === 'reply' &&
             !draft.text &&
             !draft.images?.length &&
@@ -510,16 +559,31 @@ export function Composer({
               )}
             </div>
           )}
-          {access.mode === 'read-only' && !occupied ? (
-            <div className="readonly" data-testid="read-only">
-              <strong>{canReview ? '暂不可续聊' : '仅可查看'}</strong>
-              <span>{access.reason}</span>
-              {detail.lastReplyModel && (
-                <span className="readonly-model" title={detail.lastReplyModel}>
-                  上次使用 · {detail.lastReplyModel}
-                </span>
-              )}
-            </div>
+          {!!queuedMessages?.length && (
+            <details className="reply-queue" data-testid="reply-queue">
+              <summary>
+                已排队 {queuedMessages.length} 条<span>{queuedMessages[0].text || '图片'}</span>
+              </summary>
+              <ol>
+                {queuedMessages.map((m) => (
+                  <li key={m.id}>{m.text || '图片'}</li>
+                ))}
+              </ol>
+            </details>
+          )}
+          {questions.panel}
+          {readOnly ? (
+            !questions.expanded && (
+              <div className="readonly" data-testid="read-only">
+                <strong>{canReview ? '暂不可续聊' : '仅可查看'}</strong>
+                <span>{access.reason}</span>
+                {detail.lastReplyModel && (
+                  <span className="readonly-model" title={detail.lastReplyModel}>
+                    上次使用 · {detail.lastReplyModel}
+                  </span>
+                )}
+              </div>
+            )
           ) : (
             <form
               ref={formRef}
@@ -603,30 +667,28 @@ export function Composer({
                 id="reply"
                 rows={2}
                 placeholder={
-                  awaitingDelivery
+                  voice.active || awaitingDelivery
                     ? ''
                     : busy
                       ? '可以先写下一条消息…'
                       : occupied
                         ? '会话正在使用中，可以先输入草稿…'
-                        : detail.session.activity.state === 'running'
-                          ? '给当前轮补充说明…'
-                          : hasMentionSupport
-                            ? '今天我们来做些什么？输入 @ 可提及关联会话'
-                            : '今天我们来做些什么？'
+                        : queue
+                          ? '给下一轮发送消息…'
+                          : canSteer || detail.session.activity.state === 'running'
+                            ? '给当前轮补充说明…'
+                            : hasMentionSupport
+                              ? '今天我们来做些什么？输入 @ 可提及关联会话'
+                              : '今天我们来做些什么？'
                 }
                 data-testid="reply-input"
-                value={awaitingDelivery || delivered ? '' : draft.text}
+                value={voice.text}
+                readOnly={voice.active}
                 disabled={locked}
                 onChange={(e) => {
                   const nextText = e.target.value;
                   const caret = e.currentTarget.selectionStart ?? nextText.length;
-                  write(id, {
-                    ...draft,
-                    text: nextText,
-                    requestId: undefined,
-                    requestSettings: undefined,
-                  });
+                  updateText(nextText);
                   if (hasMentionSupport) {
                     const active = findActiveMentionQuery(nextText, caret);
                     setMentionRange(active);
@@ -705,6 +767,7 @@ export function Composer({
                   }}
                 />
               )}
+              {voice.notice}
               <div className="compose-actions">
                 <div className="compose-controls">
                   {detail.acceptsImages && (
@@ -867,24 +930,18 @@ export function Composer({
                                 ? '设置将在下一轮生效'
                                 : ''}
                   </span>
-                  <button
-                    type="submit"
-                    data-testid="send"
-                    aria-label={pendingFork ? 'Fork 并发送' : '发送'}
-                    title={pendingFork ? '确认 Fork 新会话并发送' : '发送'}
-                    className={pendingFork ? 'is-fork' : undefined}
-                    disabled={
-                      !hasPayload ||
-                      stale ||
-                      busy ||
-                      locked ||
-                      occupied ||
-                      choosing ||
-                      (!!draft.images?.length && !detail.acceptsImages)
-                    }
-                  >
-                    <Icon name={pendingFork ? 'gitBranch' : 'up'} size={15} />
-                  </button>
+                  {voice.button ?? (
+                    <button
+                      type="submit"
+                      data-testid="send"
+                      aria-label={pendingFork ? 'Fork 并发送' : '发送'}
+                      title={pendingFork ? '确认 Fork 新会话并发送' : '发送'}
+                      className={pendingFork ? 'send-icon is-fork' : 'send-icon'}
+                      disabled={sendDisabled}
+                    >
+                      <Icon name={pendingFork ? 'gitBranch' : 'up'} size={15} />
+                    </button>
+                  )}
                 </div>
               </div>
             </form>
