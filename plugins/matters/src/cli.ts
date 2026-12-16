@@ -13,10 +13,12 @@ import { MattersClient } from './client.ts';
 import {
   delegationStatuses,
   matterDefaultPermissionModes,
+  matterMemoryKeyPattern,
   matterSessionRoles,
   matterSessionWorkStates,
   type DelegationStatus,
   type MatterDefaultPermissionMode,
+  type MatterPolicyInput,
   type MatterSessionRole,
   type MatterSessionWorkState,
 } from './model.ts';
@@ -41,6 +43,132 @@ export function registerCli(ctx: PierPluginCliContext) {
             })
           : await client().mattersWorkspace(),
       ),
+    );
+  matterCommand
+    .command('start <title>')
+    .description('一步自举新建事项：可选原地升格已有会话为主控或直启新主控，并同步写入初始共享记忆')
+    .option('--summary <text>', '事项背景与目标说明')
+    .option('--parent <matterId>', '上级事项 ID（支持多级嵌套）')
+    .addOption(
+      new Option('--session <sessionId>', '原地升格已有会话为新事项主控（collaborate）').conflicts(
+        'prompt',
+      ),
+    )
+    .addOption(
+      new Option('--prompt <text>', '一步启动全新主控会话的首条目标/指令').conflicts('session'),
+    )
+    .option('--agent <agent>', '配合 --prompt 指定目标运行时（省略自动推断）')
+    .option('--cwd <dir>', '配合 --prompt 指定工作目录（默认当前目录）')
+    .option('--device <deviceId>', '配合 --prompt 指定目标设备')
+    .option(
+      '--permission-mode <mode>',
+      '权限模式（配合 --prompt 传给新主控，否则设为事项默认策略）',
+    )
+    .option('--provider <id>', '配合 --prompt 指定模型通道')
+    .option('--model <model>', '配合 --prompt 指定模型')
+    .option('--effort <effort>', '配合 --prompt 指定思考深度')
+    .addOption(
+      new Option(
+        '--mcp <mode>',
+        '配合 --prompt 指定 Pier MCP 模式（省略时按能力自动启用）',
+      ).choices([...pierMcpAccessModes]),
+    )
+    .option('--memory <text>', '一步写入新事项初始共享记忆正文')
+    .option('--memory-key <slug>', '初始共享记忆主题键（默认 context，配合 --memory）')
+    .option('--memory-title <title>', '初始共享记忆标题（配合 --memory）')
+    .option('--max-auto-rounds <n>', '默认自动推进打回上限（0-10）', (value) => {
+      const rounds = Number(value);
+      if (!Number.isInteger(rounds)) throw new InvalidArgumentError('自动推进轮次必须为整数');
+      return rounds;
+    })
+    .option('--no-auto-wake', '关闭子会话完成自动唤醒主控会话')
+    .option('--request-id <uuid>', '幂等操作标识（配合 --prompt）')
+    .action(
+      async (
+        title: string,
+        opts: {
+          summary?: string;
+          parent?: string;
+          session?: string;
+          prompt?: string;
+          agent?: string;
+          cwd?: string;
+          device?: string;
+          permissionMode?: string;
+          provider?: string;
+          model?: string;
+          effort?: string;
+          mcp?: PierMcpAccess;
+          memory?: string;
+          memoryKey?: string;
+          memoryTitle?: string;
+          maxAutoRounds?: number;
+          autoWake?: boolean;
+          requestId?: string;
+        },
+      ) => {
+        if (opts.provider && !providerIdPattern.test(opts.provider)) {
+          throw new InvalidArgumentError('无效的通道 ID');
+        }
+        if ((opts.memoryKey || opts.memoryTitle) && opts.memory === undefined) {
+          throw new InvalidArgumentError('--memory-key / --memory-title 需要配合 --memory 使用');
+        }
+        const memoryKey = opts.memoryKey?.trim().toLowerCase();
+        if (memoryKey && !matterMemoryKeyPattern.test(memoryKey)) {
+          throw new InvalidArgumentError(
+            '记忆键仅支持小写字母、数字、点、横线或下划线（1-64 字符）',
+          );
+        }
+        const policy: MatterPolicyInput = {
+          ...(opts.maxAutoRounds !== undefined && { defaultMaxAutoRounds: opts.maxAutoRounds }),
+          ...(opts.autoWake === false && { autoWakeSupervisors: false }),
+        };
+        if (!opts.prompt && opts.permissionMode) {
+          if (
+            !matterDefaultPermissionModes.includes(
+              opts.permissionMode as MatterDefaultPermissionMode,
+            )
+          ) {
+            throw new InvalidArgumentError(
+              `未传 --prompt 时 --permission-mode 仅支持：${matterDefaultPermissionModes.join(', ')}`,
+            );
+          }
+          policy.defaultPermissionMode = opts.permissionMode as MatterDefaultPermissionMode;
+        }
+        const requestId = opts.prompt ? (opts.requestId ?? randomUUID()) : opts.requestId;
+        if (opts.prompt && requestId) {
+          console.error('operationId=' + requestId);
+        }
+        output(
+          await client().bootstrapMatter({
+            title,
+            ...(opts.summary && { summary: opts.summary }),
+            ...(opts.parent && { parentId: opts.parent }),
+            ...(Object.keys(policy).length > 0 && { policy }),
+            ...(opts.session && { coordinatorSessionId: opts.session }),
+            ...(opts.prompt !== undefined && {
+              prompt: opts.prompt,
+              cwd: opts.cwd ?? process.cwd(),
+              ...(opts.agent && { agent: opts.agent }),
+              ...(opts.device && { deviceId: opts.device }),
+              ...(opts.permissionMode && { permissionMode: opts.permissionMode }),
+              ...(opts.provider && { provider: opts.provider }),
+              ...(opts.model && { model: opts.model }),
+              ...(opts.effort && { effort: opts.effort }),
+              ...(opts.mcp && { pierMcp: opts.mcp }),
+              ...(requestId && { requestId }),
+            }),
+            ...(opts.memory !== undefined && {
+              initialMemory: {
+                key: memoryKey ?? 'context',
+                ...(opts.memoryTitle && { title: opts.memoryTitle }),
+                content: opts.memory,
+                updatedBy: opts.session || 'cli',
+              },
+            }),
+          }),
+        );
+      },
     );
   matterCommand
     .command('create <title>')

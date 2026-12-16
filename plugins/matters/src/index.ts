@@ -8,6 +8,7 @@ import {
   PierError,
   agentIdPattern,
   pierMcpAccessModes,
+  providerIdPattern,
   resolveInheritedPermissionMode,
   type Agent,
   type AttentionItem,
@@ -31,11 +32,14 @@ import {
   defaultMatterContextMode,
   matchesMatterMember,
   matterSessionWorkStates,
+  type BootstrapMatterInput,
+  type BootstrapMatterResult,
   type DelegationStatus,
   type IssueMatterGrantInput,
   type Matter,
   type MatterDefaultPermissionMode,
   type MatterGrantSummary,
+  type MatterMemoryEntry,
   type MatterRosterSummary,
   type MatterContextFilter,
   type UpdateMatterSessionIndexInput,
@@ -731,6 +735,379 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               const matter = store.createMatter({ ...req.body, ownerId });
               host.notifyWorkspaceChange();
               return matter;
+            },
+          );
+
+          api.post<{ Body: BootstrapMatterInput }>(
+            '/matters/bootstrap',
+            {
+              schema: {
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['title'],
+                  properties: {
+                    title: { type: 'string', minLength: 1, maxLength: matterLimits.titleChars },
+                    parentId: { anyOf: [{ type: 'null' }, uuidParam] },
+                    summary: { type: 'string', maxLength: matterLimits.summaryChars },
+                    ownerId: { type: 'string', minLength: 1, maxLength: 256 },
+                    scopeKey: { type: 'string', minLength: 1, maxLength: 128 },
+                    policy: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        defaultMaxAutoRounds: {
+                          type: 'integer',
+                          minimum: 0,
+                          maximum: matterLimits.maxAutoRounds,
+                        },
+                        autoWakeSupervisors: { type: 'boolean' },
+                        defaultPermissionMode: {
+                          anyOf: [
+                            { type: 'null' },
+                            { type: 'string', enum: [...matterDefaultPermissionModes] },
+                          ],
+                        },
+                      },
+                    },
+                    coordinatorSessionId: sessionIdParam,
+                    prompt: { type: 'string', minLength: 1, maxLength: 64_000 },
+                    agent: { type: 'string', pattern: agentIdPattern.source },
+                    cwd: { type: 'string', minLength: 1, maxLength: 4096 },
+                    deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+                    permissionMode: { type: 'string', minLength: 1, maxLength: 64 },
+                    provider: { type: 'string', pattern: providerIdPattern.source },
+                    model: { type: 'string', minLength: 1, maxLength: 128 },
+                    effort: { type: 'string', minLength: 1, maxLength: 32 },
+                    settings: {
+                      type: 'object',
+                      additionalProperties: false,
+                      properties: {
+                        model: { type: 'string', minLength: 1, maxLength: 128 },
+                        effort: { type: 'string', minLength: 1, maxLength: 32 },
+                        permissionMode: { type: 'string', minLength: 1, maxLength: 64 },
+                        provider: { type: 'string', pattern: providerIdPattern.source },
+                      },
+                    },
+                    pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+                    requestId: { type: 'string', format: 'uuid' },
+                    initialMemory: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['content'],
+                      properties: {
+                        key: { type: 'string', pattern: matterMemoryKeyPattern.source },
+                        title: {
+                          type: 'string',
+                          minLength: 1,
+                          maxLength: matterLimits.memoryTitleChars,
+                        },
+                        content: {
+                          type: 'string',
+                          minLength: 1,
+                          maxLength: matterLimits.memoryContentChars,
+                        },
+                        updatedBy: { type: 'string', maxLength: 200 },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            async (req): Promise<BootstrapMatterResult> => {
+              assertNoMatterGrant(req);
+              const {
+                title,
+                parentId,
+                summary,
+                scopeKey,
+                policy,
+                coordinatorSessionId: rawCoordinatorSessionId,
+                prompt: rawPrompt,
+                agent: rawAgent,
+                cwd: rawCwd,
+                deviceId,
+                permissionMode,
+                provider,
+                model,
+                effort,
+                settings: rawSettings,
+                pierMcp,
+                requestId = randomUUID(),
+                initialMemory,
+              } = req.body;
+              if (!title.trim()) {
+                throw new PierError('invalid_request', '事项标题不能为空。', 400);
+              }
+              const hasCoordinatorSession = rawCoordinatorSessionId !== undefined;
+              const hasPrompt = rawPrompt !== undefined;
+              if (hasCoordinatorSession && hasPrompt) {
+                throw new PierError(
+                  'invalid_request',
+                  '不能同时指定 coordinatorSessionId 与 prompt；请二选一：原地升格已有会话或启动新主控会话。',
+                  400,
+                );
+              }
+              const coordinatorId = rawCoordinatorSessionId?.trim();
+              if (hasCoordinatorSession && !coordinatorId) {
+                throw new PierError('invalid_request', '主控会话 ID 不能为空。', 400);
+              }
+              const prompt = rawPrompt?.trim();
+              if (hasPrompt && !prompt) {
+                throw new PierError('invalid_request', '首条目标（prompt）不能为空。', 400);
+              }
+              const hasLaunchOptions = Boolean(
+                rawAgent !== undefined ||
+                rawCwd !== undefined ||
+                deviceId !== undefined ||
+                permissionMode !== undefined ||
+                provider !== undefined ||
+                model !== undefined ||
+                effort !== undefined ||
+                rawSettings !== undefined ||
+                pierMcp !== undefined,
+              );
+              if (!hasPrompt && hasLaunchOptions) {
+                throw new PierError(
+                  'invalid_request',
+                  '仅在提供 prompt 启动新主控会话时可指定 agent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
+                  400,
+                );
+              }
+
+              const principal = host.getRequestPrincipal(req);
+              if (parentId) {
+                const parent = store.requireMatter(parentId);
+                await assertMatterAccess(req, 'write', parent);
+              }
+              let ownerId = req.body.ownerId;
+              if (principal?.role === 'user') {
+                if (ownerId && ownerId.trim() !== principal.id) {
+                  throw new PierError('matter_access_denied', '不能代其他用户创建事项。', 403);
+                }
+                ownerId = principal.id;
+              }
+
+              let normalizedMemory: UpsertMatterMemoryInput | undefined;
+              if (initialMemory !== undefined) {
+                const key = (initialMemory.key ?? 'context').trim().toLowerCase();
+                if (!matterMemoryKeyPattern.test(key)) {
+                  throw new PierError(
+                    'invalid_request',
+                    '记忆键仅支持小写字母、数字、点、横线或下划线（1-64 字符）。',
+                    400,
+                  );
+                }
+                const content = initialMemory.content.trim();
+                if (!content) {
+                  throw new PierError('invalid_request', '初始共享记忆内容不能为空。', 400);
+                }
+                if (content.length > matterLimits.memoryContentChars) {
+                  throw new PierError(
+                    'invalid_request',
+                    `记忆内容长度不能超过 ${matterLimits.memoryContentChars} 字。`,
+                    400,
+                  );
+                }
+                const memTitle = (
+                  initialMemory.title ?? (key === 'context' ? '事项背景与目标' : key)
+                ).trim();
+                if (!memTitle) {
+                  throw new PierError('invalid_request', '记忆标题不能为空。', 400);
+                }
+                if (memTitle.length > matterLimits.memoryTitleChars) {
+                  throw new PierError(
+                    'invalid_request',
+                    `记忆标题长度不能超过 ${matterLimits.memoryTitleChars} 字。`,
+                    400,
+                  );
+                }
+                normalizedMemory = {
+                  key,
+                  title: memTitle,
+                  content,
+                  updatedBy:
+                    initialMemory.updatedBy?.trim() ||
+                    coordinatorId ||
+                    principal?.id ||
+                    'bootstrap',
+                };
+              }
+
+              if (coordinatorId) {
+                if (principal?.role === 'user') {
+                  const allowed = await host.authorizeSession(req, 'reply', coordinatorId);
+                  if (!allowed) {
+                    throw new PierError('session_access_denied', '无权操作该主控会话。', 403);
+                  }
+                }
+                const liveSessions = (await host.listSessions()).sessions;
+                if (!liveSessions.some((s) => s.id === coordinatorId)) {
+                  throw new PierError(
+                    'session_not_found',
+                    '未找到指定的主控会话，请确认会话 ID 是否正确。',
+                    404,
+                  );
+                }
+                const existingBinding = store.getBinding(coordinatorId);
+                if (existingBinding) {
+                  const previousMatter = store.getMatter(existingBinding.matterId);
+                  if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
+                }
+              }
+
+              let launchTarget:
+                | {
+                    agent: Agent;
+                    cwd: string;
+                    deviceId?: string;
+                    settings?: ReplySettings;
+                    pierMcp?: PierMcpAccess;
+                  }
+                | undefined;
+              if (prompt) {
+                const cwd = rawCwd?.trim();
+                if (!cwd) {
+                  throw new PierError(
+                    'invalid_request',
+                    '启动新主控会话时请指定工作目录 cwd。',
+                    400,
+                  );
+                }
+                let targetAgent = rawAgent;
+                if (!targetAgent && !deviceId) {
+                  const uniqueAgents = [...new Set(host.listRuntimeRoots().map((r) => r.agent))];
+                  targetAgent = uniqueAgents[0];
+                  if (!targetAgent) {
+                    const visible =
+                      principal?.role === 'user'
+                        ? (await host.listSessionsForRequest(req)).sessions
+                        : (await host.listSessions()).sessions;
+                    targetAgent = visible[0]?.agent;
+                  }
+                }
+                if (!targetAgent) {
+                  throw new PierError(
+                    'invalid_request',
+                    '无法自动推断默认运行时，请指定 agent。',
+                    400,
+                  );
+                }
+                const mergedSettings: ReplySettings = {
+                  ...(rawSettings ?? {}),
+                  ...(provider !== undefined && { provider }),
+                  ...(model !== undefined && { model }),
+                  ...(effort !== undefined && { effort }),
+                  ...(permissionMode !== undefined && { permissionMode }),
+                };
+                if (!mergedSettings.permissionMode && policy?.defaultPermissionMode) {
+                  let targetPermissionModes: readonly PermissionMode[] | undefined;
+                  try {
+                    targetPermissionModes = await host.permissionModes(targetAgent, deviceId);
+                  } catch (error) {
+                    if (
+                      error instanceof PierError &&
+                      (error.code === 'permissions_unavailable' ||
+                        error.code === 'source_unavailable')
+                    ) {
+                      targetPermissionModes = [];
+                    } else {
+                      throw error;
+                    }
+                  }
+                  const inherited = resolveInheritedPermissionMode(
+                    policy.defaultPermissionMode,
+                    targetPermissionModes,
+                  );
+                  if (inherited) mergedSettings.permissionMode = inherited;
+                }
+                const effectivePierMcp =
+                  pierMcp !== undefined
+                    ? pierMcp
+                    : (await host.creationCapabilities(targetAgent, deviceId)).pierMcp
+                      ? 'read-write'
+                      : undefined;
+                launchTarget = {
+                  agent: targetAgent,
+                  cwd,
+                  ...(deviceId && { deviceId }),
+                  ...(Object.keys(mergedSettings).length && { settings: mergedSettings }),
+                  ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
+                };
+              }
+
+              const matter = store.createMatter({
+                title,
+                parentId,
+                summary,
+                ownerId,
+                scopeKey,
+                policy,
+              });
+              let memory: MatterMemoryEntry | undefined;
+              try {
+                if (normalizedMemory) {
+                  memory = store.upsertMemory(matter.id, normalizedMemory);
+                }
+                if (coordinatorId) {
+                  const binding = store.assignSession(matter.id, {
+                    sessionId: coordinatorId,
+                    role: 'coordinator',
+                    contextMode: 'collaborate',
+                  });
+                  host.notifyWorkspaceChange();
+                  return {
+                    matter: store.requireMatter(matter.id),
+                    coordinatorSessionId: binding.sessionId,
+                    binding,
+                    ...(memory && { memory }),
+                  };
+                }
+                if (prompt && launchTarget) {
+                  const receipt = await host.createSession({
+                    agent: launchTarget.agent,
+                    cwd: launchTarget.cwd,
+                    ...(launchTarget.deviceId && { deviceId: launchTarget.deviceId }),
+                    text: prompt,
+                    requestId,
+                    request: req,
+                    ...(launchTarget.pierMcp && { pierMcp: launchTarget.pierMcp }),
+                    ...(launchTarget.settings && { settings: launchTarget.settings }),
+                    pluginData: {
+                      matters: {
+                        matterId: matter.id,
+                        role: 'coordinator',
+                        contextMode: 'collaborate',
+                      },
+                    },
+                  });
+                  const createdSessionId = receipt.sessionId;
+                  const binding = createdSessionId
+                    ? (store.getBinding(createdSessionId) ??
+                      store.assignSession(matter.id, {
+                        sessionId: createdSessionId,
+                        role: 'coordinator',
+                        contextMode: 'collaborate',
+                      }))
+                    : undefined;
+                  host.notifyWorkspaceChange();
+                  return {
+                    matter: store.requireMatter(matter.id),
+                    ...(createdSessionId && { coordinatorSessionId: createdSessionId }),
+                    ...(binding && { binding }),
+                    ...(memory && { memory }),
+                    receipt,
+                  };
+                }
+                host.notifyWorkspaceChange();
+                return {
+                  matter,
+                  ...(memory && { memory }),
+                };
+              } catch (error) {
+                store.deleteMatter(matter.id);
+                throw error;
+              }
             },
           );
 

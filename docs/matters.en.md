@@ -2,7 +2,35 @@
 
 **English** · [简体中文](./matters.md) · [Docs Home](./README.md) · [CLI, MCP & HTTP Reference](./api.en.md)
 
-Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (9 read or 25 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
+Pier loads **zero plugins by default** (7 read or 16 read-write core MCP tools). Installing the official `@ai-pier/plugin-matters` package (`pier plugin add @ai-pier/plugin-matters` or shorthand `pier plugin add matters`) and restarting the daemon unlocks recursive Matters, ancestor-inherited shared memory, a searchable session roster, and non-blocking multi-coordinator delegation (9 read or 26 read-write MCP tools) — while keeping Pier Core minimal and native sessions completely unpolluted. See [PierPlugin v1](./plugins.en.md).
+
+### Zero-Friction Start (No Manual Matter or Coordinator Setup)
+
+Skip the old three-step ceremony of manually creating a Matter, launching a Coordinator, and wiring roles. Pick any of the three one-step paths below and start shipping immediately:
+
+- **Option 1 (Recommended): Send one sentence to any ongoing Agent session to self-bootstrap in place**
+
+  Whether you are already chatting in Codex, Claude Code, or Agy, simply paste this prompt into that standalone thread:
+
+  ```text
+  Spin up a new AI Pier Matter for "<Project or Topic>", promote this current session in-place as its Coordinator, and save the background and goals we just discussed into shared memory ("context"). Then break the work down, dispatch parallel child sessions, and coordinate verification from here.
+  ```
+
+  The Agent locates its own `sessionId` and runs a single `matter_bootstrap` (MCP) or `pier matter start "<Title>" --session "$SELF_ID" --memory "..."` (CLI) call — creating the Matter, seeding shared memory, promoting itself to Coordinator, and immediately moving into delegation.
+
+- **Option 2: Web UI "New Matter" one-step Coordinator launch**
+
+  Click **`+`** (**New Matter**) in the Sidebar, enter a title, and type your opening goal inside **"Launch Coordinator Session (Optional)"**, then press **Enter**. It automatically inherits the current session's runtime (Agent) and working directory (`cwd`), creates the Matter, launches the Coordinator, and focuses straight onto it.
+
+- **Option 3: Web Sidebar 1-click promotion from any Standalone session**
+
+  Already deep in a standalone chat that deserves its own Matter? Click **`⋯`** or **right-click** the session row and pick **"Start Matter as Coordinator"**. The dialog pre-fills the session title as the Matter name — press **Enter** to promote it in place in 1 second and jump straight into the new Matter view.
+
+```sh
+# One CLI command does the exact same thing (promote in-place OR launch a fresh Coordinator)
+pier matter start "Web Platform" --session "$SELF_ID" --memory "Main repo ~/workspace/acme-app; isolated worktrees"
+pier matter start "Web Platform" --prompt "Map v1.0 parallel tracks and dispatch children" --cwd ~/workspace/acme-app
+```
 
 When you run high-concurrency engineering work across multiple repositories, branches, and devices, stuffing everything into one thread stalls your conversation, while spawning dozens of flat sessions makes context impossible to track. This playbook distills the battle-tested workflow — **"Just tell the Coordinator → Coordinator splits and dispatches parallel children using shared memory and the roster → Children deliver & run real E2E verification in isolated git worktrees and auto-callback → Coordinator verifies, integrates, and ships"** — so you can adopt it in five minutes.
 
@@ -135,7 +163,7 @@ High-frequency UI ergonomics keep a workspace with dozens of parallel threads ef
 
 - **Fixed `[Standalone]` + Adaptive Matter Dropdown (`⌘J` / `Ctrl+J`)**: A sticky bar at the top of the Sidebar pairs a fixed **`Standalone`** button (showing a live indicator dot when unassigned threads are running or need attention) with an adaptive Matter dropdown (showing alerts/running badges across other Matters). Press **`⌘J` / `Ctrl+J`** outside text inputs to open the searchable quick switcher (desktop popover / mobile bottom sheet) and jump via `↑` / `↓` / `Enter` / `Escape` across root Matters, nested sub-Matters, and Standalone.
 - **Hover 1-Click Archive / Restore**: Hover any idle, completed, or `reviewing` row for 1-click **`Archive`** (on `reviewing` rows, **`Accept & Archive`** closes the delegation as `completed` at the same time; active blocking delegations hide quick-archive to prevent accidents). Expand **`Completed & History`** at the bottom of the Matter and hover any archived row for 1-click **`Restore to Active`**.
-- **`⋯` Button & Right-Click Context Menus**: Every session row supports clicking `⋯` or right-clicking for instant actions: Accept & Archive, Accept & Mark Done, Cancel Delegation & Archive, Set/Demote Lead, Move to Matter, Assign to Matter (from Standalone), or Remove from Matter.
+- **`⋯` Button & Right-Click Context Menus**: Every session row supports clicking `⋯` or right-clicking for instant actions: Accept & Archive, Accept & Mark Done, Cancel Delegation & Archive, Set/Demote Lead, Move to Matter, or Remove from Matter — and standalone sessions offer 1-click **"Start Matter as Coordinator"** (press Enter to promote in place) or "Assign to Matter…".
 - **Header 1-Click `Clean N` Idle Cleanup (with Undo)**: When a focused Matter accumulates ordinary member sessions idle for `> 24h` (automatically excluding Leads, live running, needs-attention, and open delegations), a **`Clean N`** button appears in the Matter header. Clicking it archives them in bulk to `Completed & History` with a toast offering 1-click **`Undo`**.
 - **Same-Matter `@mention` Priority**: Typing `@` inside a Matter automatically ranks same-Matter sessions first, then same-Matter-tree sessions, above unrelated standalone threads.
 
@@ -417,6 +445,16 @@ _Figure 4: Three-pane collaboration workbench — the Coordinator thread pins a 
 ### CLI Reference
 
 ```sh
+# 0. One-command zero-friction bootstrap (create Matter + promote/launch Lead + seed memory)
+pier matter start "Web Platform" \
+  --summary "Core platform coordination" \
+  --session "$SELF_ID" \
+  --memory "Main repo ~/workspace/acme-app; isolated worktrees"
+pier matter start "Release v1.0" \
+  --parent "$ROOT_ID" \
+  --prompt "Split v1.0 parallel tracks and start dispatching" \
+  --cwd ~/workspace/acme-app --memory-key goals --memory "v1.0 deliverables"
+
 # 1. Inspect workspace snapshot, root Matters, or include archived Matters
 pier matter list
 pier matter list --parent root
@@ -472,14 +510,14 @@ pier matter escalate "$DELEGATION_ID" \
   --option "Keep for one minor release" --option "Remove now"
 ```
 
-### MCP Tools (9) & HTTP Endpoints
+### MCP Tools (10) & HTTP Endpoints
 
-With `@ai-pier/plugin-matters` installed, the MCP server registers 9 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
+With `@ai-pier/plugin-matters` installed, the MCP server registers 10 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
 
 - **Read (`read` / `read-write`)**: `matters_list`, `matter_context`
-- **Write / Orchestrate (`read-write`)**: `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`
+- **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`
 
-All REST routes mount under authenticated `/api/matters/*` (enforcing admin / multi-tenant resource ACLs; single-session share guests receive `403`), and `needs-human` delegations surface automatically in `GET /api/attention`. `POST /api/sessions` and `POST /api/workspace/sessions` also accept an optional `pluginData.matters` payload to bind new sessions on creation.
+All REST routes mount under authenticated `/api/matters/*` (including the unified bootstrap endpoint `POST /api/matters/bootstrap`, enforcing admin / multi-tenant resource ACLs; single-session share guests receive `403`), and `needs-human` delegations surface automatically in `GET /api/attention`. `POST /api/sessions` and `POST /api/workspace/sessions` also accept an optional `pluginData.matters` payload to bind new sessions on creation.
 
 ### Disabling the Plugin & Custom Memory Store (Embedded Hub)
 

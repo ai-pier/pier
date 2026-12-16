@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type Session } from '@ai-pier/core';
+import { agentName, type RuntimeSource, type Session } from '@ai-pier/core';
 import {
+  type BootstrapMatterResult,
   type DelegationStatus,
   matchesMatterMember,
   matterLimits,
@@ -130,27 +131,85 @@ export function MatterDrawer({
   client,
   workspace,
   sessions,
+  selectedSessionId,
+  runtimes = [],
+  isEn = false,
   matterId,
   createParentId,
   onClose,
   onSelectMatter,
   onPickSession,
   onCreateSessionInMatter,
+  onBootstrapped,
 }: {
   client: MattersClient;
   workspace: MatterWorkspaceSnapshot;
   sessions: readonly Session[];
+  selectedSessionId?: string;
+  runtimes?: readonly RuntimeSource[];
+  isEn?: boolean;
   matterId: string;
   createParentId?: string | null;
   onClose(): void;
   onSelectMatter(matterId: string): void;
   onPickSession(sessionId: string): void;
   onCreateSessionInMatter(matterId: string, role: MatterSessionRole): void;
+  onBootstrapped?(result: BootstrapMatterResult): void | Promise<void>;
 }) {
   const cache = useQueryClient();
   const isCreateMode = matterId === '__create__';
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [error, setError] = useState('');
+
+  const currentSession = useMemo(
+    () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0],
+    [sessions, selectedSessionId],
+  );
+  const creatableRuntimes = useMemo(() => runtimes.filter((r) => r.canCreate), [runtimes]);
+  const agentOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rt of creatableRuntimes) {
+      map.set(rt.id, rt.label || agentName(rt.id));
+    }
+    if (currentSession?.agent && !map.has(currentSession.agent)) {
+      map.set(currentSession.agent, agentName(currentSession.agent, currentSession.agentLabel));
+    }
+    if (map.size === 0) {
+      for (const s of sessions) {
+        if (s.agent && !map.has(s.agent)) {
+          map.set(s.agent, agentName(s.agent, s.agentLabel));
+        }
+      }
+    }
+    return [...map.entries()].map(([id, label]) => ({ id, label }));
+  }, [creatableRuntimes, currentSession, sessions]);
+  const defaultAgent = useMemo(() => {
+    if (
+      currentSession?.agent &&
+      (creatableRuntimes.length === 0 ||
+        creatableRuntimes.some((rt) => rt.id === currentSession.agent))
+    ) {
+      return currentSession.agent;
+    }
+    return agentOptions[0]?.id ?? '';
+  }, [currentSession, creatableRuntimes, agentOptions]);
+  const defaultCwd = useMemo(
+    () => currentSession?.cwd || sessions.find((s) => s.cwd)?.cwd || '',
+    [currentSession, sessions],
+  );
+  const recentCwds = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of sessions) {
+      const dir = s.cwd?.trim();
+      if (dir && !seen.has(dir)) {
+        seen.add(dir);
+        out.push(dir);
+        if (out.length >= 8) break;
+      }
+    }
+    return out;
+  }, [sessions]);
 
   // Create form state
   const [newTitle, setNewTitle] = useState('');
@@ -159,6 +218,9 @@ export function MatterDrawer({
   const [newMaxRounds, setNewMaxRounds] = useState(3);
   const [newAutoWake, setNewAutoWake] = useState(true);
   const [newPermissionMode, setNewPermissionMode] = useState<MatterDefaultPermissionMode | ''>('');
+  const [launchPrompt, setLaunchPrompt] = useState('');
+  const [launchAgent, setLaunchAgent] = useState(defaultAgent);
+  const [launchCwd, setLaunchCwd] = useState(defaultCwd);
 
   // Edit overview state
   const [editingMeta, setEditingMeta] = useState(false);
@@ -203,6 +265,14 @@ export function MatterDrawer({
   }, [createParentId]);
 
   useEffect(() => {
+    if (!launchAgent && defaultAgent) setLaunchAgent(defaultAgent);
+  }, [defaultAgent, launchAgent]);
+
+  useEffect(() => {
+    if (!launchCwd && defaultCwd) setLaunchCwd(defaultCwd);
+  }, [defaultCwd, launchCwd]);
+
+  useEffect(() => {
     setEditingMeta(false);
     setOnlyActive(false);
     setQuery('');
@@ -236,8 +306,17 @@ export function MatterDrawer({
   };
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      client.createMatter({
+    mutationFn: () => {
+      const trimmedPrompt = launchPrompt.trim();
+      const trimmedCwd = launchCwd.trim();
+      const inheritedDeviceId =
+        trimmedPrompt &&
+        currentSession?.device?.id &&
+        launchAgent === currentSession.agent &&
+        trimmedCwd === (currentSession.cwd ?? '')
+          ? currentSession.device.id
+          : undefined;
+      return client.bootstrapMatter({
         title: newTitle.trim(),
         parentId: newParentId || null,
         summary: newSummary.trim() || undefined,
@@ -246,14 +325,26 @@ export function MatterDrawer({
           autoWakeSupervisors: newAutoWake,
           ...(newPermissionMode && { defaultPermissionMode: newPermissionMode }),
         },
-      }),
-    onSuccess: (created) => {
+        ...(trimmedPrompt && {
+          prompt: trimmedPrompt,
+          ...(launchAgent && { agent: launchAgent }),
+          cwd: trimmedCwd,
+          ...(inheritedDeviceId && { deviceId: inheritedDeviceId }),
+        }),
+      });
+    },
+    onSuccess: async (result) => {
       setError('');
       setNewTitle('');
       setNewSummary('');
       setNewPermissionMode('');
+      setLaunchPrompt('');
       invalidate();
-      onSelectMatter(created.id);
+      if (result.coordinatorSessionId && onBootstrapped) {
+        await onBootstrapped(result);
+      } else {
+        onSelectMatter(result.matter.id);
+      }
     },
     onError: (err) => setError(problem(err)),
   });
@@ -439,15 +530,34 @@ export function MatterDrawer({
         className="slide-drawer matter-drawer"
         role="dialog"
         aria-modal="true"
-        aria-label={isCreateMode ? '新建事项分组' : '事项工作台'}
+        aria-label={
+          isCreateMode
+            ? isEn
+              ? 'New Matter'
+              : '新建事项分组'
+            : isEn
+              ? 'Matter Workbench'
+              : '事项工作台'
+        }
         data-testid="matter-drawer"
       >
         <div className="slide-drawer-bar">
           <span className="matter-drawer-heading">
             <Icon name="layers" size={15} />
-            <strong>{isCreateMode ? '新建事项分组' : currentMatter?.title || '事项详情'}</strong>
+            <strong>
+              {isCreateMode
+                ? isEn
+                  ? 'New Matter'
+                  : '新建事项分组'
+                : currentMatter?.title || (isEn ? 'Matter Details' : '事项详情')}
+            </strong>
           </span>
-          <button type="button" className="icon-button" aria-label="关闭事项面板" onClick={onClose}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={isEn ? 'Close matter drawer' : '关闭事项面板'}
+            onClick={onClose}
+          >
             <Icon name="close" size={16} />
           </button>
         </div>
@@ -464,26 +574,41 @@ export function MatterDrawer({
               className="matter-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!newTitle.trim() || createMutation.isPending) return;
+                if (
+                  !newTitle.trim() ||
+                  (launchPrompt.trim() && !launchCwd.trim()) ||
+                  createMutation.isPending
+                ) {
+                  return;
+                }
                 createMutation.mutate();
               }}
             >
               <label className="matter-field">
-                <span>事项标题</span>
+                <span>{isEn ? 'Matter Title' : '事项标题'}</span>
                 <input
                   type="text"
                   required
                   maxLength={120}
-                  placeholder="例如：AI Pier / 运行时扩展"
+                  data-testid="matter-create-title"
+                  placeholder={
+                    isEn ? 'e.g. Web Platform / Release v1.0' : '例如：AI Pier / 运行时扩展'
+                  }
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   autoFocus
                 />
               </label>
               <label className="matter-field">
-                <span>上级事项（可选，支持多级嵌套）</span>
+                <span>
+                  {isEn ? 'Parent Matter (Optional, Nested)' : '上级事项（可选，支持多级嵌套）'}
+                </span>
                 <select value={newParentId} onChange={(e) => setNewParentId(e.target.value)}>
-                  <option value="">根级事项（与独立会话平级）</option>
+                  <option value="">
+                    {isEn
+                      ? 'Root Matter (side-by-side with standalone)'
+                      : '根级事项（与独立会话平级）'}
+                  </option>
                   {activeMatters.map((m) => (
                     <option key={m.id} value={m.id}>
                       {matterTitlePath(m)}
@@ -492,33 +617,138 @@ export function MatterDrawer({
                 </select>
               </label>
               <label className="matter-field">
-                <span>事项目标与说明（可选）</span>
+                <span>{isEn ? 'Scope & Summary (Optional)' : '事项目标与说明（可选）'}</span>
                 <textarea
-                  rows={3}
+                  rows={2}
                   maxLength={2000}
-                  placeholder="描述事项范围、仓库或核心目标…"
+                  data-testid="matter-create-summary"
+                  placeholder={
+                    isEn
+                      ? 'Describe scope, repository, or key objectives…'
+                      : '描述事项范围、仓库或核心目标…'
+                  }
                   value={newSummary}
                   onChange={(e) => setNewSummary(e.target.value)}
                 />
               </label>
+
+              <div
+                className={'matter-bootstrap-card' + (launchPrompt.trim() ? ' is-armed' : '')}
+                data-testid="matter-bootstrap-section"
+              >
+                <div className="matter-bootstrap-head">
+                  <label className="matter-bootstrap-title" htmlFor="matter-bootstrap-prompt">
+                    {isEn ? 'Launch Coordinator Session (Optional)' : '顺手启动主控会话（可选）'}
+                  </label>
+                  {launchPrompt.trim() && (
+                    <span className="matter-bootstrap-badge">
+                      {isEn ? 'Lead · Collaborate' : '主控 · 协作'}
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  id="matter-bootstrap-prompt"
+                  data-testid="matter-bootstrap-prompt"
+                  rows={2}
+                  maxLength={64_000}
+                  placeholder={
+                    isEn
+                      ? 'Enter first goal and press Enter to create Matter + launch Coordinator; leave blank for empty Matter'
+                      : '输入目标后回车即可自动建事项 + 拉起主控开工；留空则仅建空事项'
+                  }
+                  value={launchPrompt}
+                  onChange={(e) => setLaunchPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === 'Enter' &&
+                      !e.shiftKey &&
+                      !e.nativeEvent.isComposing &&
+                      newTitle.trim() &&
+                      launchPrompt.trim() &&
+                      launchCwd.trim() &&
+                      !createMutation.isPending
+                    ) {
+                      e.preventDefault();
+                      createMutation.mutate();
+                    }
+                  }}
+                />
+                {launchPrompt.trim() && (
+                  <div className="matter-bootstrap-env" data-testid="matter-bootstrap-env">
+                    <div className="matter-bootstrap-env-grid">
+                      <label className="matter-field">
+                        <span>{isEn ? 'Runtime (Agent)' : '运行时（Agent）'}</span>
+                        <select
+                          aria-label={isEn ? 'Coordinator runtime' : '主控运行时'}
+                          data-testid="matter-bootstrap-agent"
+                          value={launchAgent}
+                          onChange={(e) => setLaunchAgent(e.target.value)}
+                        >
+                          {agentOptions.length === 0 ? (
+                            <option value="">{isEn ? 'Default runtime' : '默认运行时'}</option>
+                          ) : (
+                            agentOptions.map((rt) => (
+                              <option key={rt.id} value={rt.id}>
+                                {rt.label}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+                      <label className="matter-field">
+                        <span>{isEn ? 'Working Directory' : '工作目录'}</span>
+                        <input
+                          type="text"
+                          required
+                          aria-label={isEn ? 'Coordinator working directory' : '主控工作目录'}
+                          data-testid="matter-bootstrap-cwd"
+                          list="matter-bootstrap-cwds"
+                          placeholder={isEn ? '/path/to/repo' : '输入或选择工作目录路径'}
+                          value={launchCwd}
+                          onChange={(e) => setLaunchCwd(e.target.value)}
+                        />
+                        {recentCwds.length > 0 && (
+                          <datalist id="matter-bootstrap-cwds">
+                            {recentCwds.map((dir) => (
+                              <option key={dir} value={dir} />
+                            ))}
+                          </datalist>
+                        )}
+                      </label>
+                    </div>
+                    <p className="matter-bootstrap-hint">
+                      {currentSession
+                        ? isEn
+                          ? 'Inherits current session runtime & directory by default; collaboration context enabled.'
+                          : '默认继承当前会话的运行时与工作目录，自动绑定为主控并开启协作模式。'
+                        : isEn
+                          ? 'Launches a fresh coordinator session with collaboration mode enabled.'
+                          : '创建后立即启动全新主控会话并开启协作模式。'}
+                    </p>
+                  </div>
+                )}
+              </div>
+
               <label className="matter-field">
-                <span>默认权限</span>
+                <span>{isEn ? 'Default Permission' : '默认权限'}</span>
                 <select
-                  aria-label="默认权限"
+                  aria-label={isEn ? 'Default Permission' : '默认权限'}
                   value={newPermissionMode}
                   onChange={(e) =>
                     setNewPermissionMode(e.target.value as MatterDefaultPermissionMode | '')
                   }
                 >
-                  <option value="">跟随主控/运行时默认</option>
-                  <option value="full-access">完全访问</option>
-                  <option value="auto">自动模式</option>
-                  <option value="ask">请求批准</option>
+                  <option value="">
+                    {isEn ? 'Follow coordinator / runtime default' : '跟随主控/运行时默认'}
+                  </option>
+                  <option value="full-access">{isEn ? 'Full access' : '完全访问'}</option>
+                  <option value="auto">{isEn ? 'Auto' : '自动模式'}</option>
+                  <option value="ask">{isEn ? 'Ask approval' : '请求批准'}</option>
                 </select>
               </label>
               <div className="matter-policy-row">
                 <label className="matter-field matter-field-inline">
-                  <span>子任务自动推进上限（轮）</span>
+                  <span>{isEn ? 'Auto-review rounds' : '子任务自动推进上限（轮）'}</span>
                   <input
                     type="number"
                     min={0}
@@ -533,19 +763,42 @@ export function MatterDrawer({
                     checked={newAutoWake}
                     onChange={(e) => setNewAutoWake(e.target.checked)}
                   />
-                  <span>子会话完成后自动唤醒主控验收</span>
+                  <span>
+                    {isEn
+                      ? 'Auto-wake coordinator when children finish'
+                      : '子会话完成后自动唤醒主控验收'}
+                  </span>
                 </label>
               </div>
               <div className="matter-form-actions">
                 <button type="button" className="btn" onClick={onClose}>
-                  取消
+                  {isEn ? 'Cancel' : '取消'}
                 </button>
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={!newTitle.trim() || createMutation.isPending}
+                  data-testid="matter-create-submit"
+                  disabled={
+                    !newTitle.trim() ||
+                    (Boolean(launchPrompt.trim()) && !launchCwd.trim()) ||
+                    createMutation.isPending
+                  }
                 >
-                  {createMutation.isPending ? '创建中…' : '创建事项'}
+                  {createMutation.isPending
+                    ? launchPrompt.trim()
+                      ? isEn
+                        ? 'Launching…'
+                        : '创建并启动中…'
+                      : isEn
+                        ? 'Creating…'
+                        : '创建中…'
+                    : launchPrompt.trim()
+                      ? isEn
+                        ? 'Create & Launch Lead'
+                        : '创建并启动主控'
+                      : isEn
+                        ? 'Create Matter'
+                        : '创建事项'}
                 </button>
               </div>
             </form>

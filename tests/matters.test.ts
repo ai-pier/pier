@@ -1136,7 +1136,7 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     await rm(dir, { recursive: true, force: true });
   });
   await mcp.connect(transport);
-  assert.equal((await mcp.listTools()).tools.length, 25);
+  assert.equal((await mcp.listTools()).tools.length, 26);
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
@@ -4835,6 +4835,648 @@ test(
     assert.equal(
       await page.getByTestId('matter-scope-coordinators').getAttribute('aria-pressed'),
       'true',
+    );
+
+    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);
+
+test(
+  'Zero-friction Matters bootstrap: POST /api/matters/bootstrap, pier matter start CLI, MCP matter_bootstrap, rollback & validation',
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-bootstrap-'));
+    const mock = createReactiveMockAdapter(dir);
+    const desktopMock = createReactiveMockAdapter(dir);
+    const desktopAdapter: Adapter = {
+      ...desktopMock.adapter,
+      agent: 'desktop-cli',
+      supportsPierMcp: false,
+    };
+    const origCreate = mock.adapter.create!;
+    let failNextCreate = false;
+    const codexAdapter: Adapter = {
+      ...mock.adapter,
+      create: async (cwd, text, images, settings) => {
+        if (failNextCreate) {
+          failNextCreate = false;
+          throw new PierError('create_failed', 'Simulated launch failure', 500);
+        }
+        return origCreate(cwd, text, images, settings);
+      },
+    };
+
+    const existingA = mock.addSession('Standalone Discussion A', { activity: 'idle' });
+    const existingB = mock.addSession('Standalone Discussion B', { activity: 'idle' });
+    const existingC = mock.addSession('Standalone Discussion C', { activity: 'idle' });
+
+    const service = new PierService(
+      [
+        { adapter: codexAdapter, source: dir, label: 'Codex' },
+        { adapter: desktopAdapter, source: join(dir, 'desktop'), label: 'Desktop CLI' },
+      ],
+      () => true,
+    );
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({
+      service,
+      journal,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const port = new URL(base).port;
+    const env = { ...process.env, HOME: dir, PIER_STATE_DIR: dir, PIER_PORT: port };
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [cliEntry, 'mcp'],
+      env: { PIER_STATE_DIR: dir, PIER_PORT: port },
+      stderr: 'pipe',
+    });
+    const mcp = new Client({ name: 'matters-bootstrap-mcp', version: '1' });
+    t.after(async () => {
+      await mcp.close();
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    await mcp.connect(transport);
+    await execFileAsync(
+      process.execPath,
+      [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
+      { env },
+    );
+
+    const listed = (await client.list()).sessions;
+    const byNative = (nativeId: string) => listed.find((s) => s.nativeId === nativeId)!.id;
+    const sessionAId = byNative(existingA.nativeId);
+    const sessionBId = byNative(existingB.nativeId);
+    const sessionCId = byNative(existingC.nativeId);
+
+    // 1. Mode A via HTTP: promote existing session in-place + seed default 'context' shared memory
+    const modeA = await matters.bootstrapMatter({
+      title: 'HTTP Mode A Matter',
+      summary: 'Promoted in place',
+      coordinatorSessionId: sessionAId,
+      initialMemory: { content: 'Main repo path and design boundaries.' },
+    });
+    assert.equal(modeA.matter.title, 'HTTP Mode A Matter');
+    assert.equal(modeA.coordinatorSessionId, sessionAId);
+    assert.equal(modeA.binding?.role, 'coordinator');
+    assert.equal(modeA.binding?.contextMode, 'collaborate');
+    assert.equal(modeA.memory?.key, 'context');
+    assert.equal(modeA.memory?.content, 'Main repo path and design boundaries.');
+
+    // Next reply to promoted session gets one-time <pier-matter> with role=coordinator and memory_keys=context
+    await client.send(sessionAId, '请帮我拆分首批子任务', randomUUID());
+    const introMsg = existingA.received.at(-1)!;
+    assert.match(introMsg, /<pier-matter>/);
+    assert.match(introMsg, /role=coordinator/);
+    assert.match(introMsg, /memory_keys=context/);
+    await client.send(sessionAId, '第二轮正常跟进', randomUUID());
+    assert.equal(existingA.received.at(-1), '第二轮正常跟进');
+
+    // 2. Mode B via HTTP: create child Matter + seed memory + launch fresh coordinator with auto pierMcp & settings
+    const modeB = await matters.bootstrapMatter({
+      title: 'HTTP Mode B Launch',
+      parentId: modeA.matter.id,
+      prompt: 'Audit API latency and dispatch optimization tracks',
+      agent: 'codex',
+      cwd: dir,
+      permissionMode: 'review',
+      provider: 'gateway',
+      initialMemory: { key: 'goals', title: 'Performance Goals', content: 'p95 < 120ms' },
+      requestId: randomUUID(),
+    });
+    assert.equal(modeB.matter.parentId, modeA.matter.id);
+    assert.ok(modeB.coordinatorSessionId);
+    assert.equal(modeB.binding?.role, 'coordinator');
+    assert.equal(modeB.binding?.contextMode, 'collaborate');
+    assert.equal(modeB.memory?.key, 'goals');
+    const modeBNative = modeB.receipt!.nativeId;
+    assert.deepEqual(mock.creations.get(modeBNative), {
+      provider: 'gateway',
+      permissionMode: 'review',
+    });
+    const modeBTurn1 = mock.sessions.get(modeBNative)!.received[0];
+    assert.match(modeBTurn1, /<pier-matter>/);
+    assert.match(modeBTurn1, /role=coordinator/);
+    assert.match(modeBTurn1, /memory_keys=context, goals/);
+
+    // 3. Mode B on desktop runtime with supportsPierMcp=false succeeds cleanly without forcing pierMcp
+    const modeBDesktop = await matters.bootstrapMatter({
+      title: 'Desktop Runtime Matter',
+      prompt: 'Coordinate desktop workflow',
+      agent: 'desktop-cli',
+      cwd: dir,
+      requestId: randomUUID(),
+    });
+    assert.ok(modeBDesktop.coordinatorSessionId);
+    assert.equal(modeBDesktop.binding?.role, 'coordinator');
+
+    // 4. Empty mode (neither coordinatorSessionId nor prompt) creates matter + optional memory only
+    const emptyRes = await matters.bootstrapMatter({
+      title: 'Empty Shell Matter',
+      initialMemory: { content: 'Initial notes only.' },
+    });
+    assert.equal(emptyRes.coordinatorSessionId, undefined);
+    assert.equal(emptyRes.binding, undefined);
+    assert.equal(emptyRes.memory?.key, 'context');
+
+    // 5. Rollback safety: if createSession fails, the newly created Matter must be cleaned up (0 orphans)
+    const countBeforeFail = (await matters.listMatters()).length;
+    failNextCreate = true;
+    await assert.rejects(
+      () =>
+        matters.bootstrapMatter({
+          title: 'Should Roll Back',
+          prompt: 'Trigger create failure',
+          agent: 'codex',
+          cwd: dir,
+        }),
+      (err: unknown) => err instanceof PierClientError && err.status === 500,
+    );
+    assert.equal((await matters.listMatters()).length, countBeforeFail);
+
+    // 6. Invalid input validation (zero orphan matters created)
+    const invalidBodies: Array<{ body: Record<string, unknown>; status: number }> = [
+      { body: { title: '   ' }, status: 400 },
+      {
+        body: {
+          title: 'Mutual Exclusion',
+          coordinatorSessionId: sessionBId,
+          prompt: 'Both provided',
+          cwd: dir,
+        },
+        status: 400,
+      },
+      { body: { title: 'Blank Prompt', prompt: '   ', cwd: dir }, status: 400 },
+      { body: { title: 'Missing Cwd', prompt: 'Need cwd', agent: 'codex' }, status: 400 },
+      {
+        body: { title: 'Launch Opts Without Prompt', agent: 'codex', cwd: dir },
+        status: 400,
+      },
+      {
+        body: {
+          title: 'Missing Session',
+          coordinatorSessionId: 'codex.000000000000000000000000.nope',
+        },
+        status: 404,
+      },
+      {
+        body: {
+          title: 'Bad Memory Key',
+          initialMemory: { key: 'INVALID KEY!', content: 'bad' },
+        },
+        status: 400,
+      },
+    ];
+    for (const { body, status } of invalidBodies) {
+      await assert.rejects(
+        () => matters.bootstrapMatter(body as never),
+        (err: unknown) => err instanceof PierClientError && err.status === status,
+        `Expected status ${status} for invalid body ${JSON.stringify(body)}`,
+      );
+    }
+    assert.equal(
+      (await matters.listMatters()).length,
+      countBeforeFail,
+      'Invalid bootstrap requests must never leave orphan matters',
+    );
+
+    // 7. MCP matter_bootstrap: Mode A (in-place promote) + Mode B (fresh coordinator)
+    const callMcp = async (name: string, args: Record<string, unknown>) =>
+      CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
+    const mcpPromote = await callMcp('matter_bootstrap', {
+      title: 'MCP Bootstrapped Matter',
+      coordinatorSessionId: sessionBId,
+      initialMemory: { content: 'Seeded via MCP matter_bootstrap.' },
+    });
+    assert.equal(mcpPromote.isError, undefined);
+    assert.equal(mcpPromote.structuredContent?.coordinatorSessionId, sessionBId);
+    assert.equal(
+      (mcpPromote.structuredContent?.binding as { role?: string } | undefined)?.role,
+      'coordinator',
+    );
+    assert.equal(
+      (mcpPromote.structuredContent?.memory as { key?: string } | undefined)?.key,
+      'context',
+    );
+
+    const mcpLaunch = await callMcp('matter_bootstrap', {
+      title: 'MCP Fresh Lead Matter',
+      prompt: 'Launch fresh coordinator from MCP',
+      cwd: dir,
+      initialMemory: { key: 'scope', content: 'MCP launch scope' },
+    });
+    assert.equal(mcpLaunch.isError, undefined);
+    assert.ok(mcpLaunch.structuredContent?.coordinatorSessionId);
+    assert.equal(
+      (mcpLaunch.structuredContent?.memory as { key?: string } | undefined)?.key,
+      'scope',
+    );
+
+    // 8. CLI pier matter start: Mode A (--session + --memory), Mode B (--prompt + --memory-key), & conflict guard
+    const cliPromote = await execFileAsync(
+      process.execPath,
+      [
+        cliEntry,
+        'matter',
+        'start',
+        'CLI Promoted Matter',
+        '--summary',
+        'Bootstrapped from CLI',
+        '--session',
+        sessionCId,
+        '--memory',
+        'Repo boundaries from CLI',
+      ],
+      { env },
+    );
+    const cliPromoteJson = JSON.parse(cliPromote.stdout) as {
+      matter: { id: string; title: string };
+      coordinatorSessionId: string;
+      binding: { role: string; contextMode: string };
+      memory: { key: string; content: string };
+    };
+    assert.equal(cliPromoteJson.matter.title, 'CLI Promoted Matter');
+    assert.equal(cliPromoteJson.coordinatorSessionId, sessionCId);
+    assert.equal(cliPromoteJson.binding.role, 'coordinator');
+    assert.equal(cliPromoteJson.binding.contextMode, 'collaborate');
+    assert.equal(cliPromoteJson.memory.key, 'context');
+
+    const cliLaunch = await execFileAsync(
+      process.execPath,
+      [
+        cliEntry,
+        'matter',
+        'start',
+        'CLI Launched Matter',
+        '--parent',
+        cliPromoteJson.matter.id,
+        '--prompt',
+        'Plan and split CLI workstreams',
+        '--agent',
+        'codex',
+        '--cwd',
+        dir,
+        '--permission-mode',
+        'review',
+        '--memory-key',
+        'plan',
+        '--memory',
+        'Track 1 + Track 2',
+      ],
+      { env },
+    );
+    const cliLaunchJson = JSON.parse(cliLaunch.stdout) as {
+      matter: { parentId: string };
+      coordinatorSessionId: string;
+      binding: { role: string; contextMode: string };
+      memory: { key: string };
+    };
+    assert.equal(cliLaunchJson.matter.parentId, cliPromoteJson.matter.id);
+    assert.ok(cliLaunchJson.coordinatorSessionId);
+    assert.equal(cliLaunchJson.binding.role, 'coordinator');
+    assert.equal(cliLaunchJson.memory.key, 'plan');
+
+    // CLI invalid combinations rejected cleanly
+    await assert.rejects(() =>
+      execFileAsync(
+        process.execPath,
+        [
+          cliEntry,
+          'matter',
+          'start',
+          'Conflict',
+          '--session',
+          sessionCId,
+          '--prompt',
+          'Cannot combine both',
+        ],
+        { env },
+      ),
+    );
+    await assert.rejects(() =>
+      execFileAsync(
+        process.execPath,
+        [cliEntry, 'matter', 'start', 'Missing Memory', '--memory-key', 'context'],
+        { env },
+      ),
+    );
+  },
+);
+
+test(
+  'Web UI zero-friction bootstrap & upgraded ThreadTopEscalations decision cards (1440px desktop + 390px mobile, light & dark)',
+  { timeout: 120_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-bootstrap-ui-'));
+    const mock = createReactiveMockAdapter(dir);
+    const standalone1 = mock.addSession('Standalone Kickoff Chat', {
+      updatedAt: '2026-12-16T09:10:00.000Z',
+    });
+    const standalone2 = mock.addSession('Ad-hoc Context Menu Chat', {
+      updatedAt: '2026-12-16T09:05:00.000Z',
+    });
+    const escChild = mock.addSession('Release Gate Child Worker', {
+      updatedAt: '2026-12-16T09:00:00.000Z',
+    });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const standalone1Id = byNative(standalone1.nativeId);
+    const standalone2Id = byNative(standalone2.nativeId);
+    const escChildId = byNative(escChild.nativeId);
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.route('**/api/devices', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'test-hub', name: 'Test', role: 'hub', devices: [] }),
+      }),
+    );
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const assertNoHorizontalOverflow = async (label: string, selector = 'body') => {
+      const metrics = await page.evaluate((sel) => {
+        const doc = document.documentElement;
+        const target = document.querySelector<HTMLElement>(sel);
+        return {
+          docOverflow: doc.scrollWidth - doc.clientWidth,
+          elOverflow: target ? target.scrollWidth - target.clientWidth : 0,
+        };
+      }, selector);
+      assert.ok(
+        metrics.docOverflow <= 1,
+        `${label}: document horizontal overflow (${metrics.docOverflow}px)`,
+      );
+      assert.ok(
+        metrics.elOverflow <= 1,
+        `${label}: ${selector} horizontal overflow (${metrics.elOverflow}px)`,
+      );
+    };
+
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector(`[data-session-id="${standalone1Id}"]`);
+
+    // 1. Action B with ZERO existing matters: standalone ⋯ menu offers「以此会话为主控新建事项」
+    const row1 = page.locator('.session-item', { hasText: 'Standalone Kickoff Chat' });
+    await row1.hover();
+    await row1.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-start-matter-coordinator').click();
+
+    const promoteModal = page.getByTestId('matter-promote-modal');
+    await promoteModal.waitFor();
+    const promoteInput = promoteModal.getByTestId('matter-promote-title');
+    assert.equal(await promoteInput.inputValue(), 'Standalone Kickoff Chat');
+    await assertNoHorizontalOverflow(
+      'promote-modal-desktop-light',
+      '[data-testid="matter-promote-modal"]',
+    );
+
+    // Press Enter to complete 1-second in-place promotion & switch into the new Matter view!
+    await promoteInput.press('Enter');
+    await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await page
+      .locator('[data-testid="matter-focus-head"]', { hasText: 'Standalone Kickoff Chat' })
+      .waitFor();
+    await page
+      .locator('[data-testid="matter-tree"] .sidebar-plugin-pill', { hasText: '主控' })
+      .waitFor();
+    await page
+      .locator('[data-testid="thread-matter-badge"]', { hasText: 'Standalone Kickoff Chat' })
+      .waitFor();
+
+    const wsAfterPromote1 = await matters.mattersWorkspace();
+    const promotedBinding1 = wsAfterPromote1.bindings.find((b) => b.sessionId === standalone1Id);
+    assert.equal(promotedBinding1?.role, 'coordinator');
+    assert.equal(promotedBinding1?.contextMode, 'collaborate');
+
+    // 2. Action B via right-click context menu on second standalone session (with custom renamed title)
+    await page.getByTestId('matter-scope-standalone').click();
+    const row2Btn = page.locator(`[data-session-id="${standalone2Id}"]`);
+    await row2Btn.waitFor();
+    await row2Btn.click({ button: 'right' });
+    await page.getByTestId('session-menu-item-start-matter-coordinator').click();
+    await promoteModal.waitFor();
+    await promoteInput.fill('Context Menu Matter');
+    await promoteModal.getByTestId('matter-promote-submit').click();
+    await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
+    await page
+      .locator('[data-testid="matter-focus-head"]', { hasText: 'Context Menu Matter' })
+      .waitFor();
+
+    // 3. Action A: New Matter drawer one-step Coordinator launch (auto-inherits current agent & cwd)
+    await page.getByTestId('create-matter-btn').click();
+    const drawer = page.getByTestId('matter-drawer');
+    await drawer.waitFor();
+    await drawer.getByTestId('matter-create-title').fill('One-Step Launch Matter');
+    await drawer.getByTestId('matter-create-summary').fill('Launched directly from modal');
+    assert.equal(await drawer.getByTestId('matter-bootstrap-env').count(), 0);
+    assert.match(
+      (await drawer.getByTestId('matter-create-submit').textContent()) ?? '',
+      /创建事项/,
+    );
+
+    const promptBox = drawer.getByTestId('matter-bootstrap-prompt');
+    await promptBox.fill('拆解三条并行线并立即开始推进验收');
+    await drawer.getByTestId('matter-bootstrap-env').waitFor();
+    assert.equal(await drawer.getByTestId('matter-bootstrap-agent').inputValue(), 'codex');
+    assert.equal(await drawer.getByTestId('matter-bootstrap-cwd').inputValue(), dir);
+    assert.match(
+      (await drawer.getByTestId('matter-create-submit').textContent()) ?? '',
+      /创建并启动主控/,
+    );
+    await assertNoHorizontalOverflow(
+      'create-drawer-desktop-light',
+      '[data-testid="matter-drawer"]',
+    );
+
+    // Press Enter in prompt box to bootstrap + focus new Matter & new Coordinator session!
+    await promptBox.press('Enter');
+    await waitFor(async () => (await page.getByTestId('matter-drawer').count()) === 0);
+    await page
+      .locator('[data-testid="matter-focus-head"]', { hasText: 'One-Step Launch Matter' })
+      .waitFor();
+    await page
+      .locator('[data-testid="thread-matter-badge"]', { hasText: 'One-Step Launch Matter' })
+      .waitFor();
+
+    const wsAfterLaunch = await matters.mattersWorkspace();
+    const launchedMatter = wsAfterLaunch.matters.find((m) => m.title === 'One-Step Launch Matter')!;
+    const launchedBinding = wsAfterLaunch.bindings.find(
+      (b) => b.matterId === launchedMatter.id && b.role === 'coordinator',
+    )!;
+    assert.ok(launchedBinding, 'Launched coordinator binding must exist');
+    assert.equal(launchedBinding.contextMode, 'collaborate');
+    const launchedSession = (await client.list()).sessions.find(
+      (s) => s.id === launchedBinding.sessionId,
+    )!;
+    assert.match(mock.sessions.get(launchedSession.nativeId)!.received[0], /<pier-matter>/);
+
+    // 4. Upgraded ThreadTopEscalations: long multi-line reason with long URL + 3 Chinese decision options
+    const longReason = [
+      '本次发布前联调发现两个网关兼容差异，需要确认上线策略：',
+      '1）旧版客户端仍在请求 /v1/legacy/sync 接口，完整回放日志见 https://example.com/releases/v0.11/verification/long-report-path/gateway-compatibility-diff-summary-20261216.html',
+      '2）移动端 390px 弱网环境下如果直接移除旧接口，存量客户端会出现 404 重试风暴；',
+      '3）保留兼容路由 1 个小版本仅增加约 40 行适配代码，零核心耦合且可在下个窗口平滑下线；',
+      '4）请从下方三个方案中选择拍板，确认后子会话将立即按选定方案完成收尾并补齐回归测试。',
+    ].join('\n');
+    const chineseOptions = [
+      '方案一：保留旧版兼容路由一个版本，并补充灰度告警与迁移日志',
+      '方案二：直接切换新协议接口，并在发布说明中标注强制升级要求',
+      '方案三：暂缓本次切流，先补全压测基线与移动端弱网回放再拍板',
+    ];
+    await matters.assignSessionMatter(launchedMatter.id, {
+      sessionId: escChildId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const escDel = await matters.createDelegation({
+      matterId: launchedMatter.id,
+      supervisorSessionId: launchedBinding.sessionId,
+      childSessionId: escChildId,
+      goal: '确认网关兼容层切换策略并完成最终回归',
+    });
+    await matters.escalateDelegation(escDel.id, {
+      reason: longReason,
+      options: chineseOptions,
+      toHuman: true,
+    });
+
+    const escCard = page.locator(
+      `[data-testid="thread-escalation-card"][data-delegation-id="${escDel.id}"]`,
+    );
+    await escCard.waitFor();
+
+    // Decision box heading & full-width cards with accessible names matching option text exactly
+    await escCard.getByText('请选择处理方案', { exact: true }).waitFor();
+    await escCard.getByText('点击选项直接拍板并恢复托管', { exact: true }).waitFor();
+    for (const opt of chineseOptions) {
+      await escCard.getByRole('button', { name: opt, exact: true }).waitFor();
+    }
+
+    // Visual hierarchy: with options present, 标为已完成 is demoted from .is-primary and「其他操作」is shown
+    await escCard.getByText('其他操作', { exact: true }).waitFor();
+    const completeBtnClass =
+      (await escCard.getByTestId('escalation-complete-btn').getAttribute('class')) ?? '';
+    assert.ok(
+      !completeBtnClass.includes('is-primary'),
+      'Mark Completed must not use .is-primary when decision options are present',
+    );
+
+    // Long reason is clamped by default & zero bottom clipping on desktop 1440px (light + dark)
+    const reasonEl = escCard.getByTestId('escalation-reason');
+    assert.match((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+    const assertEscalationNotClipped = async (label: string) => {
+      const strip = page.getByTestId('thread-escalation-strip');
+      const stripBox = await strip.boundingBox();
+      const cancelBox = await escCard.getByTestId('escalation-cancel-btn').boundingBox();
+      const lastOptBox = await escCard.getByTestId('escalation-option-btn').last().boundingBox();
+      assert.ok(stripBox && cancelBox && lastOptBox, `${label}: missing bounding boxes`);
+      const stripBottom = stripBox.y + stripBox.height;
+      const lastOptBottom = lastOptBox.y + lastOptBox.height;
+      const cancelBottom = cancelBox.y + cancelBox.height;
+      assert.ok(
+        lastOptBottom <= stripBottom + 1,
+        `${label}: last option clipped (${lastOptBottom} > ${stripBottom})`,
+      );
+      assert.ok(
+        cancelBottom <= stripBottom + 1,
+        `${label}: footer actions clipped (${cancelBottom} > ${stripBottom})`,
+      );
+      await assertNoHorizontalOverflow(label, '[data-testid="thread-escalation-strip"]');
+    };
+    await assertEscalationNotClipped('escalation-desktop-1440-light');
+
+    // Expand & collapse full reason toggle works
+    const reasonToggle = escCard.getByTestId('escalation-reason-toggle');
+    await reasonToggle.click();
+    assert.doesNotMatch((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+    await reasonToggle.click();
+    assert.match((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+
+    // Collapse & expand entire escalation card to 1-line compact bar works
+    await escCard.getByTestId('escalation-collapse-btn').click();
+    assert.equal(await escCard.getAttribute('data-collapsed'), 'true');
+    const collapsedBox = await escCard.boundingBox();
+    assert.ok(collapsedBox && collapsedBox.height <= 46, 'Collapsed bar must stay single-line');
+    await escCard.getByText('3 个方案待选').waitFor();
+    await escCard.getByTestId('escalation-collapse-btn').click();
+    assert.equal(await escCard.getAttribute('data-collapsed'), 'false');
+
+    // Dark theme desktop check + Mobile 390px light & dark checks (escalation + drawer + promote modal)
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertEscalationNotClipped('escalation-desktop-1440-dark');
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await assertEscalationNotClipped('escalation-mobile-390-light');
+
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertEscalationNotClipped('escalation-mobile-390-dark');
+
+    // Back to desktop and click Option B via accessible button name -> sends decision & resumes delegation
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await escCard.getByRole('button', { name: chineseOptions[1], exact: true }).click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === escDel.id)?.status === 'active';
+    });
+    await waitFor(async () => (await page.getByTestId('thread-escalation-strip').count()) === 0);
+
+    // Mobile 390px zero-overflow check on New Matter Drawer (expanded bootstrap env) in light & dark
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="create-matter-btn"]');
+    await page.getByTestId('create-matter-btn').click();
+    await drawer.waitFor();
+    await drawer.getByTestId('matter-bootstrap-prompt').fill('Mobile launch check');
+    await drawer.getByTestId('matter-bootstrap-env').waitFor();
+    await assertNoHorizontalOverflow(
+      'create-drawer-mobile-390-light',
+      '[data-testid="matter-drawer"]',
+    );
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertNoHorizontalOverflow(
+      'create-drawer-mobile-390-dark',
+      '[data-testid="matter-drawer"]',
     );
 
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);

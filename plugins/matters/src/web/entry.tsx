@@ -15,8 +15,10 @@ import type {
 } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
+  matterLimits,
   parseMatterEnvelope,
   parseMatterCallbackEnvelope,
+  type BootstrapMatterResult,
   type CreateMatterContext,
   type DelegationStatus,
   type Matter,
@@ -643,6 +645,7 @@ export function register(host: PierWebPluginHost) {
   let workspace: MatterWorkspaceSnapshot | undefined;
   let active = '';
   let parent: string | null = null;
+  let promoteTarget: Session | null = null;
   let error: MatterErrorState | null = null;
   let errorClosing = false;
   let errorSeq = 0;
@@ -971,11 +974,47 @@ export function register(host: PierWebPluginHost) {
 
   function open(id: string) {
     active = id;
+    if (id) promoteTarget = null;
     host.invalidate();
   }
   function create(parentId: string | null = null) {
     parent = parentId;
     open('__create__');
+  }
+  function openPromoteModal(session: Session) {
+    active = '';
+    promoteTarget = session;
+    host.invalidate();
+  }
+  function closePromoteModal() {
+    if (!promoteTarget) return;
+    promoteTarget = null;
+    host.invalidate();
+  }
+  async function focusBootstrappedMatter(result: BootstrapMatterResult) {
+    active = '';
+    promoteTarget = null;
+    await refreshWorkspaceNow();
+    const latestWorkspace = workspace;
+    let rootId = result.matter.id;
+    let drill = '';
+    if (latestWorkspace) {
+      const m = model(latestWorkspace);
+      const resolvedRoot = findRootMatterId(m, result.matter.id);
+      if (resolvedRoot) {
+        rootId = resolvedRoot;
+        drill = result.matter.id === resolvedRoot ? '' : result.matter.id;
+      }
+    }
+    setScope(rootId, drill);
+    if (result.coordinatorSessionId) {
+      selectionInitialized = true;
+      lastSyncedSessionId = result.coordinatorSessionId;
+      recordSessionForScope(result.coordinatorSessionId);
+      syncCoordReadCursors(result.coordinatorSessionId);
+      host.selectSession(result.coordinatorSessionId);
+    }
+    host.invalidate();
   }
   function createSession(matterId: string, role: MatterSessionRole) {
     open('');
@@ -1169,19 +1208,29 @@ export function register(host: PierWebPluginHost) {
     const { isEn, isMuted = false } = opts;
     const binding = m.bindingBySession.get(s.id);
     if (!binding) {
-      if (m.activeMatters.length === 0) return [];
-      const targets = buildMatterTargetMenuItems(m, undefined, (targetId) => {
-        void assign(s.id, targetId);
-      });
-      if (!targets.length) return [];
-      return [
+      const items: SidebarSessionMenuItem[] = [
         {
-          id: 'assign-matter',
-          label: isEn ? 'Assign to Matter…' : '归入事项…',
-          icon: 'folder',
-          children: targets,
+          id: 'start-matter-coordinator',
+          label: isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项',
+          icon: 'star',
+          onSelect: () => openPromoteModal(s),
         },
       ];
+      if (m.activeMatters.length > 0) {
+        const targets = buildMatterTargetMenuItems(m, undefined, (targetId) => {
+          void assign(s.id, targetId);
+        });
+        if (targets.length > 0) {
+          items.push({
+            id: 'assign-matter',
+            label: isEn ? 'Assign to Matter…' : '归入事项…',
+            icon: 'folder',
+            dividerBefore: true,
+            children: targets,
+          });
+        }
+      }
+      return items;
     }
 
     const del = m.delegationByChild.get(s.id);
@@ -1562,6 +1611,9 @@ export function register(host: PierWebPluginHost) {
             client={client}
             workspace={workspace}
             sessions={host.getState().sessions}
+            selectedSessionId={host.getState().selectedSessionId}
+            runtimes={host.getState().runtimes}
+            isEn={isEn}
             matterId={active}
             createParentId={parent}
             onClose={() => open('')}
@@ -1571,6 +1623,17 @@ export function register(host: PierWebPluginHost) {
               host.selectSession(id);
             }}
             onCreateSessionInMatter={createSession}
+            onBootstrapped={focusBootstrappedMatter}
+          />
+        )}
+        {promoteTarget && workspace && (
+          <PromoteSessionModal
+            key={promoteTarget.id}
+            session={promoteTarget}
+            workspace={workspace}
+            isEn={isEn}
+            onClose={closePromoteModal}
+            onBootstrapped={focusBootstrappedMatter}
           />
         )}
       </>
@@ -3053,6 +3116,19 @@ export function register(host: PierWebPluginHost) {
               <Icon name="folder" size={15} />
             </summary>
             <nav aria-label={isEn ? 'Matter actions' : '事项归属'}>
+              {!sessionMatter && (
+                <button
+                  type="button"
+                  data-testid="thread-start-matter-coordinator"
+                  onClick={() => {
+                    matterMenu.current!.open = false;
+                    openPromoteModal(session);
+                  }}
+                >
+                  <small>{isEn ? 'Lead' : '升格'}</small>
+                  <span>{isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项'}</span>
+                </button>
+              )}
               {sessionMatter && onOpenMatter && (
                 <button
                   type="button"
@@ -3180,7 +3256,10 @@ export function register(host: PierWebPluginHost) {
     const allSessions = host.getState().sessions;
     const sessionsById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
     const [busyId, setBusyId] = useState('');
+    const [busyOptionKey, setBusyOptionKey] = useState('');
     const [actionError, setActionError] = useState('');
+    const [expandedReasons, setExpandedReasons] = useState<Record<string, boolean>>({});
+    const [collapsedCards, setCollapsedCards] = useState<Record<string, boolean>>({});
 
     useEffect(() => {
       setActionError('');
@@ -3201,6 +3280,10 @@ export function register(host: PierWebPluginHost) {
     }, [matterModel, session.id]);
 
     if (entries.length === 0) return null;
+
+    const optionLetters = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const isLongReason = (text: string) =>
+      text.length > 140 || (text.match(/\r?\n/g)?.length ?? 0) >= 2;
 
     async function handleStatusAction(
       d: MatterDelegation,
@@ -3253,9 +3336,11 @@ export function register(host: PierWebPluginHost) {
       viewRole: 'child' | 'supervisor',
       option: string,
       childTitle: string,
+      optionKey: string,
     ) {
       if (busyId || !canReply) return;
       setBusyId(d.id);
+      setBusyOptionKey(optionKey);
       setActionError('');
       const messageText =
         viewRole === 'child'
@@ -3291,6 +3376,7 @@ export function register(host: PierWebPluginHost) {
         );
       } finally {
         setBusyId('');
+        setBusyOptionKey('');
       }
     }
 
@@ -3326,6 +3412,70 @@ export function register(host: PierWebPluginHost) {
                 ? 'This delegated task needs your decision to continue.'
                 : '该托管子任务已触发人工升级，请拍板决定下一步。');
             const options = d.escalation?.options ?? [];
+            const hasOptions = options.length > 0;
+            const longReason = isLongReason(reason);
+            const reasonExpanded = !!expandedReasons[d.id];
+            const isCollapsed = !!collapsedCards[d.id];
+
+            if (isCollapsed) {
+              return (
+                <article
+                  key={d.id}
+                  className="matter-escalation-card is-collapsed"
+                  data-testid="thread-escalation-card"
+                  data-delegation-id={d.id}
+                  data-view-role={viewRole}
+                  data-collapsed="true"
+                >
+                  <div className="matter-esc-collapsed-row">
+                    <span className="matter-esc-badge">
+                      <Icon name="alert" size={12} />
+                      <span>
+                        {viewRole === 'supervisor'
+                          ? isEn
+                            ? 'Child Needs Decision'
+                            : '子任务待拍板'
+                          : isEn
+                            ? 'Needs Decision'
+                            : '待人工拍板'}
+                      </span>
+                    </span>
+                    <span className="matter-esc-collapsed-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span
+                      className="matter-esc-collapsed-summary"
+                      title={viewRole === 'supervisor' ? childTitle : d.goal}
+                    >
+                      {viewRole === 'supervisor' ? childTitle : d.goal}
+                    </span>
+                    {hasOptions && (
+                      <>
+                        <span className="matter-esc-collapsed-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="matter-esc-collapsed-count">
+                          {isEn
+                            ? `${options.length} option${options.length > 1 ? 's' : ''} to choose`
+                            : `${options.length} 个方案待选`}
+                        </span>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="matter-esc-collapse-btn"
+                      data-testid="escalation-collapse-btn"
+                      aria-expanded="false"
+                      onClick={() => setCollapsedCards((prev) => ({ ...prev, [d.id]: false }))}
+                    >
+                      <span>{isEn ? 'Expand' : '展开'}</span>
+                      <Icon name="chevronDown" size={12} />
+                    </button>
+                  </div>
+                </article>
+              );
+            }
+
             return (
               <article
                 key={d.id}
@@ -3333,6 +3483,7 @@ export function register(host: PierWebPluginHost) {
                 data-testid="thread-escalation-card"
                 data-delegation-id={d.id}
                 data-view-role={viewRole}
+                data-collapsed="false"
               >
                 <div className="matter-esc-head">
                   <span className="matter-esc-badge">
@@ -3372,10 +3523,26 @@ export function register(host: PierWebPluginHost) {
                       <span>{matter.title}</span>
                     </button>
                   )}
-                  <span className="matter-esc-rounds">
-                    {isEn
-                      ? `${d.autoRounds}/${d.maxAutoRounds} rounds`
-                      : `自动 ${d.autoRounds}/${d.maxAutoRounds} 轮`}
+                  <span className="matter-esc-head-tail">
+                    <span className="matter-esc-rounds">
+                      {isEn
+                        ? `${d.autoRounds}/${d.maxAutoRounds} rounds`
+                        : `自动 ${d.autoRounds}/${d.maxAutoRounds} 轮`}
+                    </span>
+                    <button
+                      type="button"
+                      className="matter-esc-collapse-btn"
+                      data-testid="escalation-collapse-btn"
+                      aria-expanded="true"
+                      title={
+                        isEn
+                          ? 'Collapse to 1-line bar to inspect messages below'
+                          : '收起为单行提醒条，方便查看下方对话'
+                      }
+                      onClick={() => setCollapsedCards((prev) => ({ ...prev, [d.id]: true }))}
+                    >
+                      <span>{isEn ? 'Collapse' : '收起'}</span>
+                    </button>
                   </span>
                 </div>
 
@@ -3383,49 +3550,114 @@ export function register(host: PierWebPluginHost) {
                   <strong>{isEn ? 'Goal' : '任务目标'}</strong>
                   <span>{d.goal}</span>
                 </p>
-                <p className="matter-esc-reason" data-testid="escalation-reason">
-                  {reason}
-                </p>
 
-                {options.length > 0 && (
-                  <div
-                    className="matter-esc-options"
-                    role="group"
-                    aria-label={isEn ? 'Suggested options' : '建议选项'}
+                <div className="matter-esc-reason-wrap">
+                  <p
+                    className={
+                      'matter-esc-reason' + (longReason && !reasonExpanded ? ' is-clamped' : '')
+                    }
+                    data-testid="escalation-reason"
                   >
-                    <span className="matter-esc-options-label">
-                      {isEn ? 'Options' : '建议选项'}
-                    </span>
+                    {reason}
+                  </p>
+                  {longReason && (
+                    <button
+                      type="button"
+                      className="matter-esc-reason-toggle"
+                      data-testid="escalation-reason-toggle"
+                      aria-expanded={reasonExpanded}
+                      onClick={() =>
+                        setExpandedReasons((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
+                      }
+                    >
+                      {reasonExpanded
+                        ? isEn
+                          ? 'Show less'
+                          : '收起'
+                        : isEn
+                          ? 'Expand full details'
+                          : '展开完整说明'}
+                    </button>
+                  )}
+                </div>
+
+                {hasOptions && (
+                  <div
+                    className="matter-esc-decision-box"
+                    data-testid="escalation-decision-box"
+                    role="group"
+                    aria-label={isEn ? 'Choose a decision' : '请选择处理方案'}
+                  >
+                    <div className="matter-esc-decision-head">
+                      <strong className="matter-esc-decision-title">
+                        {isEn ? 'Choose a decision' : '请选择处理方案'}
+                      </strong>
+                      <span className="matter-esc-decision-sub">
+                        {canReply
+                          ? isEn
+                            ? 'Click an option to reply & resume'
+                            : '点击选项直接拍板并恢复托管'
+                          : isEn
+                            ? 'Session cannot accept replies right now; use actions below'
+                            : '当前会话暂不可回复，请使用下方操作'}
+                      </span>
+                    </div>
                     <div className="matter-esc-options-list">
-                      {options.map((opt, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          className="matter-esc-option-btn"
-                          data-testid="escalation-option-btn"
-                          disabled={isBusy || !canReply}
-                          title={
-                            canReply
-                              ? isEn
-                                ? `Send "${opt}" and resume delegation`
-                                : `发送拍板意见「${opt}」并恢复托管`
-                              : isEn
-                                ? 'Session cannot accept replies right now; use status actions below'
-                                : '当前会话暂不可回复，可直接通过下方按钮更新托管状态'
-                          }
-                          onClick={() => void handleOptionDecision(d, viewRole, opt, childTitle)}
-                        >
-                          {opt}
-                        </button>
-                      ))}
+                      {options.map((opt, idx) => {
+                        const optKey = `${d.id}:${idx}`;
+                        const isSendingThis = busyOptionKey === optKey;
+                        const badge = optionLetters[idx] ?? String(idx + 1);
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            className={
+                              'matter-esc-option-btn' + (isSendingThis ? ' is-sending' : '')
+                            }
+                            data-testid="escalation-option-btn"
+                            disabled={isBusy || !canReply}
+                            title={
+                              canReply
+                                ? isEn
+                                  ? `Send "${opt}" and resume delegation`
+                                  : `发送拍板意见「${opt}」并恢复托管`
+                                : isEn
+                                  ? 'Session cannot accept replies right now; use status actions below'
+                                  : '当前会话暂不可回复，可直接通过下方按钮更新托管状态'
+                            }
+                            onClick={() =>
+                              void handleOptionDecision(d, viewRole, opt, childTitle, optKey)
+                            }
+                          >
+                            <span className="matter-esc-option-key" aria-hidden="true">
+                              {badge}
+                            </span>
+                            <span className="matter-esc-option-text">{opt}</span>
+                            <span className="matter-esc-option-cta" aria-hidden="true">
+                              {isSendingThis
+                                ? isEn
+                                  ? 'Sending…'
+                                  : '发送中…'
+                                : isEn
+                                  ? 'Choose →'
+                                  : '选择 →'}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
-                <div className="matter-esc-actions">
+                <div className={'matter-esc-actions' + (hasOptions ? ' is-secondary-bar' : '')}>
+                  {hasOptions && (
+                    <span className="matter-esc-actions-label">
+                      {isEn ? 'Other actions' : '其他操作'}
+                    </span>
+                  )}
                   <button
                     type="button"
-                    className="matter-esc-btn is-primary"
+                    className={'matter-esc-btn' + (hasOptions ? ' is-secondary' : ' is-primary')}
                     data-testid="escalation-complete-btn"
                     disabled={isBusy}
                     onClick={() => void handleStatusAction(d, 'completed')}
@@ -3435,7 +3667,7 @@ export function register(host: PierWebPluginHost) {
                   </button>
                   <button
                     type="button"
-                    className="matter-esc-btn"
+                    className={'matter-esc-btn' + (hasOptions ? ' is-secondary' : '')}
                     data-testid="escalation-resume-btn"
                     disabled={isBusy}
                     onClick={() => void handleStatusAction(d, 'active')}
@@ -3457,6 +3689,193 @@ export function register(host: PierWebPluginHost) {
           })}
         </div>
       </section>
+    );
+  }
+
+  function PromoteSessionModal({
+    session,
+    workspace: ws,
+    isEn,
+    onClose,
+    onBootstrapped,
+  }: {
+    session: Session;
+    workspace: MatterWorkspaceSnapshot;
+    isEn: boolean;
+    onClose(): void;
+    onBootstrapped(result: BootstrapMatterResult): Promise<void>;
+  }) {
+    const initialTitle = (session.title || (isEn ? 'New Matter' : '新事项'))
+      .trim()
+      .slice(0, matterLimits.titleChars);
+    const [title, setTitle] = useState(initialTitle);
+    const [parentId, setParentId] = useState('');
+    const [submitting, setSubmitting] = useState(false);
+    const [modalError, setModalError] = useState('');
+    const inputRef = useRef<HTMLInputElement>(null);
+
+    const activeMatters = useMemo(
+      () => ws.matters.filter((m) => m.status === 'active'),
+      [ws.matters],
+    );
+    const matterTitlePath = (m: Matter) => {
+      const byId = new Map(ws.matters.map((x) => [x.id, x]));
+      const parts = [m.title];
+      let cur = m.parentId ? byId.get(m.parentId) : undefined;
+      const seen = new Set([m.id]);
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        parts.unshift(cur.title);
+        cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+      }
+      return parts.join(' / ');
+    };
+
+    useEffect(() => {
+      const input = inputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === 'Escape' && !submitting) {
+          event.preventDefault();
+          onClose();
+        }
+      };
+      window.addEventListener('keydown', onKey);
+      return () => window.removeEventListener('keydown', onKey);
+    }, [onClose, submitting]);
+
+    async function handleSubmit(event: React.FormEvent) {
+      event.preventDefault();
+      const trimmed = title.trim();
+      if (!trimmed || submitting) return;
+      setSubmitting(true);
+      setModalError('');
+      try {
+        const result = await client.bootstrapMatter({
+          title: trimmed,
+          ...(parentId && { parentId }),
+          coordinatorSessionId: session.id,
+        });
+        clearActionError();
+        await onBootstrapped(result);
+      } catch (err) {
+        setModalError(sanitizeErrorReason(err, isEn) || (isEn ? 'Operation failed' : '操作失败'));
+        setSubmitting(false);
+      }
+    }
+
+    return (
+      <div
+        className="matter-promote-backdrop"
+        role="presentation"
+        onClick={(e) => {
+          if (e.target === e.currentTarget && !submitting) onClose();
+        }}
+      >
+        <div
+          className="matter-promote-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项'}
+          data-testid="matter-promote-modal"
+        >
+          <header className="matter-promote-head">
+            <span className="matter-promote-heading">
+              <Icon name="layers" size={15} />
+              <strong>{isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项'}</strong>
+            </span>
+            <button
+              type="button"
+              className="matter-promote-close"
+              aria-label={isEn ? 'Close' : '关闭'}
+              disabled={submitting}
+              onClick={onClose}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          </header>
+
+          <form className="matter-promote-form" onSubmit={(e) => void handleSubmit(e)}>
+            <div className="matter-promote-session-chip">
+              <span className="matter-promote-session-name" title={session.title || session.id}>
+                {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
+              </span>
+              <span className="matter-bootstrap-badge">
+                {isEn ? 'Lead · Collaborate' : '主控 · 协作'}
+              </span>
+            </div>
+
+            {modalError && (
+              <p role="alert" className="matter-promote-error">
+                {modalError}
+              </p>
+            )}
+
+            <label className="matter-promote-field">
+              <span>{isEn ? 'Matter Name' : '事项名称'}</span>
+              <input
+                ref={inputRef}
+                type="text"
+                required
+                maxLength={matterLimits.titleChars}
+                data-testid="matter-promote-title"
+                placeholder={isEn ? 'Enter Matter name…' : '输入新事项名称…'}
+                value={title}
+                disabled={submitting}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </label>
+
+            {activeMatters.length > 0 && (
+              <label className="matter-promote-field">
+                <span>{isEn ? 'Parent Matter (Optional)' : '上级事项（可选）'}</span>
+                <select
+                  data-testid="matter-promote-parent"
+                  value={parentId}
+                  disabled={submitting}
+                  onChange={(e) => setParentId(e.target.value)}
+                >
+                  <option value="">{isEn ? 'Root Matter' : '根级事项'}</option>
+                  {activeMatters.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {matterTitlePath(m)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            <p className="matter-promote-hint">
+              {isEn
+                ? 'Press Enter to create the Matter, promote this session in place, and switch into it.'
+                : '按回车 1 秒创建事项，原地升格为主控并切入该事项。'}
+            </p>
+
+            <div className="matter-promote-actions">
+              <button type="button" className="btn" disabled={submitting} onClick={onClose}>
+                {isEn ? 'Cancel' : '取消'}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                data-testid="matter-promote-submit"
+                disabled={!title.trim() || submitting}
+              >
+                {submitting
+                  ? isEn
+                    ? 'Creating…'
+                    : '创建中…'
+                  : isEn
+                    ? 'Create & Set as Lead'
+                    : '创建并升格为主控'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
     );
   }
 }

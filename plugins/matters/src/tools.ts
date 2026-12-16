@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { PierError, agentIdPattern, pierMcpAccessModes } from '@ai-pier/core';
+import { PierError, agentIdPattern, pierMcpAccessModes, providerIdPattern } from '@ai-pier/core';
 import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier/core/plugin';
 import {
   delegationStatuses,
@@ -52,6 +52,82 @@ const inputs = {
         defaultPermissionMode: z.enum(matterDefaultPermissionModes).nullable().optional(),
       })
       .optional(),
+  }),
+  matter_bootstrap: z.strictObject({
+    title: z.string().min(1).max(matterLimits.titleChars).describe('新事项标题。'),
+    parentId: z
+      .string()
+      .min(1)
+      .max(128)
+      .nullable()
+      .optional()
+      .describe('可选上级事项 ID（支持多级嵌套）；省略或 null 为根级事项。'),
+    summary: z.string().max(matterLimits.summaryChars).optional().describe('事项背景与目标说明。'),
+    policy: z
+      .strictObject({
+        defaultMaxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
+        autoWakeSupervisors: z.boolean().optional(),
+        defaultPermissionMode: z.enum(matterDefaultPermissionModes).nullable().optional(),
+      })
+      .optional(),
+    coordinatorSessionId: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe(
+        '模式 A：将已有会话（如当前会话）原地升格为新事项的主控会话（role=coordinator, contextMode=collaborate）。与 prompt 互斥。',
+      ),
+    prompt: z
+      .string()
+      .min(1)
+      .max(64_000)
+      .optional()
+      .describe(
+        '模式 B：一步创建事项并立即启动全新主控会话的首条目标/指令。与 coordinatorSessionId 互斥。',
+      ),
+    agent: z
+      .string()
+      .regex(agentIdPattern)
+      .optional()
+      .describe('模式 B 可选目标运行时（省略时自动选取默认可用运行时）。'),
+    cwd: z
+      .string()
+      .min(1)
+      .max(4096)
+      .optional()
+      .describe('模式 B 工作目录（使用 prompt 启动全新主控会话时必填）。'),
+    deviceId: z.string().min(1).max(128).optional().describe('模式 B 可选目标设备 ID。'),
+    permissionMode: z.string().min(1).max(64).optional().describe('模式 B 可选权限模式。'),
+    provider: z.string().regex(providerIdPattern).optional().describe('模式 B 可选模型通道 ID。'),
+    settings: settingsSchema.optional(),
+    pierMcp: z
+      .enum(pierMcpAccessModes)
+      .optional()
+      .describe('模式 B 可选 Pier MCP 模式（省略时按目标运行时能力自动协商）。'),
+    requestId: requestId.optional(),
+    initialMemory: z
+      .strictObject({
+        key: z
+          .string()
+          .regex(matterMemoryKeyPattern)
+          .optional()
+          .describe('初始共享记忆主题键（默认 "context"）。'),
+        title: z
+          .string()
+          .min(1)
+          .max(matterLimits.memoryTitleChars)
+          .optional()
+          .describe('初始共享记忆标题（省略时自动生成）。'),
+        content: z
+          .string()
+          .min(1)
+          .max(matterLimits.memoryContentChars)
+          .describe('初始共享记忆 Markdown 正文。'),
+        updatedBy: z.string().max(200).optional(),
+      })
+      .optional()
+      .describe('可选初始共享记忆，创建事项时同步写入（默认 key 为 "context"）。'),
   }),
   matter_session_note: z.strictObject({
     sessionId,
@@ -206,6 +282,18 @@ const metadata = {
       openWorldHint: false,
     },
   },
+  matter_bootstrap: {
+    title: '一步自举新建事项并绑定/启动主控会话',
+    description:
+      '一次调用完成新建事项、可选写入初始共享记忆（默认 key="context"），并原地升格已有会话为主控（coordinatorSessionId）或立即启动全新主控会话（prompt）。当用户在任意普通会话里说「围绕 XX 拉个事项并由你当主控推进」时优先使用。',
+
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
   matter_session_note: {
     title: '更新事项会话索引',
     description:
@@ -281,6 +369,13 @@ const metadata = {
 type Name = keyof typeof inputs;
 type Call = { [N in Name]: { tool: N; args: z.output<(typeof inputs)[N]> } }[Name];
 function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
+  if (call.tool === 'matter_bootstrap' && call.args.coordinatorSessionId && call.args.prompt) {
+    throw new PierError(
+      'invalid_request',
+      '不能同时提供 coordinatorSessionId 与 prompt；请二选一：原地升格已有会话或启动新主控会话。',
+      400,
+    );
+  }
   if (call.tool === 'matter_context' && !call.args.matterId && !call.args.sessionId) {
     throw new PierError('invalid_request', '请提供 matterId 或 sessionId 以读取事项上下文。', 400);
   }
@@ -313,6 +408,9 @@ function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
     }
     case 'matter_create':
       request = { method: 'POST', url: '/api/matters', payload: call.args };
+      break;
+    case 'matter_bootstrap':
+      request = { method: 'POST', url: '/api/matters/bootstrap', payload: call.args };
       break;
     case 'matter_context': {
       const { matterId, sessionId, query, onlyActive, includeDescendants } = call.args;

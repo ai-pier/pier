@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { PierError, resolveInheritedPermissionMode } from '@ai-pier/core';
-import type { Activity, Agent } from '@ai-pier/core';
+import type { Activity, Agent, PierMcpAccess, Receipt, ReplySettings } from '@ai-pier/core';
 
 export { resolveInheritedPermissionMode };
 
@@ -327,6 +327,40 @@ export interface CreateMatterInput {
   ownerId?: string;
   scopeKey?: string;
   policy?: MatterPolicyInput;
+}
+
+export interface BootstrapMatterMemoryInput {
+  key?: string;
+  title?: string;
+  content: string;
+  updatedBy?: string;
+}
+
+export interface BootstrapMatterInput extends CreateMatterInput {
+  /** Mode A: promote an existing session in-place as coordinator (`role: 'coordinator'`, `contextMode: 'collaborate'`). */
+  coordinatorSessionId?: string;
+  /** Mode B: launch a brand-new coordinator session immediately with this initial prompt/goal. */
+  prompt?: string;
+  agent?: Agent;
+  cwd?: string;
+  deviceId?: string;
+  permissionMode?: string;
+  provider?: string;
+  model?: string;
+  effort?: string;
+  settings?: ReplySettings;
+  pierMcp?: PierMcpAccess;
+  requestId?: string;
+  /** Optional initial shared memory written synchronously when bootstrapping (defaults to key: 'context'). */
+  initialMemory?: BootstrapMatterMemoryInput;
+}
+
+export interface BootstrapMatterResult {
+  matter: Matter;
+  coordinatorSessionId?: string;
+  binding?: MatterSessionBinding;
+  memory?: MatterMemoryEntry;
+  receipt?: Receipt;
 }
 
 export interface UpdateMatterInput {

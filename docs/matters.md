@@ -2,7 +2,35 @@
 
 [English](./matters.en.md) · **简体中文** · [文档中心](./README.md) · [CLI、MCP 与 HTTP 参考](./api.md)
 
-Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 9 个、读写 25 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
+Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 个）。按需安装官方插件 `@ai-pier/plugin-matters`（`pier plugin add @ai-pier/plugin-matters` 或简称 `pier plugin add matters`）并重启后台服务后，即可解锁多级事项分组、祖先继承共享记忆、会话花名册与非阻塞多主控递归托管（MCP 增至只读 9 个、读写 26 个），同时保持 Pier Core 纯净与原生会话零污染。详见 [PierPlugin v1 全栈插件标准](./plugins.md)。
+
+### 最省心正确姿势（0 手动建事项、0 手动建主控）
+
+不用再「先手动建事项 → 再手动新建主控 → 再手动绑角色」三步折腾！选下面任意一种方式，**1 步直接开工**：
+
+- **方式 1（最推荐）：直接给任意正在聊的 Agent 发一句话，让它原地自举**
+
+  无论你正在 Codex、Claude Code 还是 Agy 的普通独立会话里聊需求，只要已经装好 Pier 插件与 Skill，直接复制下面这句话发给它：
+
+  ```text
+  围绕「<你的项目或主题名>」在 AI Pier 里拉一个新事项，把当前会话原地升格为主控，并把我们刚才讨论的背景和目标写入事项共享记忆 context；之后按主控协作规范帮我拆解派发并行子任务并推进验收。
+  ```
+
+  Agent 会自动识别自身会话 ID，用一条 `matter_bootstrap`（MCP）或 `pier matter start "<标题>" --session "$SELF_ID" --memory "..."`（CLI）原地完成「建事项 + 写入初始共享记忆 + 升格主控」，立刻开始拆解派活。
+
+- **方式 2：Web 界面「新建事项」一步直启主控**
+
+  点击侧栏 **`+`**（新建事项），填完标题后直接在下方 **「顺手启动主控会话（可选）」** 输入首条目标并按 **回车**——默认自动继承当前会话的运行时（Agent）与工作目录（`cwd`），无需重选，一步建好事项、拉起全新主控会话并自动切入聚焦视图。
+
+- **方式 3：Web 侧栏「独立会话」一键升格为主控**
+
+  聊着聊着发现值得拉成正式事项？在侧栏独立会话行点 **`⋯`** 或直接**右键**，选择 **「以此会话为主控新建事项」**——弹窗自动预填当前会话标题为事项名，按 **回车 1 秒完成**原地升格并自动切入新事项视图。
+
+```sh
+# 命令行同样一条搞定：原地升格当前会话，或一步拉起全新主控
+pier matter start "Web Platform" --session "$SELF_ID" --memory "主仓 ~/workspace/acme-app，独立 worktree 开发"
+pier matter start "Web Platform" --prompt "梳理 v1.0 并行路线并拆解子任务" --cwd ~/workspace/acme-app
+```
 
 当你在多仓库、多分支、多设备之间高并发推进研发任务时，把所有活塞进一条长会话会严重阻塞对话，而散落几十上百条扁平会话又会迅速丢失上下文。本文沉淀了一套经过高强度实战验证的 **「只跟主控说需求 → 主控按共享记忆与花名册自动拆解并派发多路并行子会话 → 子会话在独立 worktree 端到端实测后自动回调 → 主控验收集成与发布」** 完整最佳实践，帮助你 5 分钟直接复用。
 
@@ -135,7 +163,7 @@ _图 1：在侧栏顶部按 `⌘J`（或点击事项下拉框）呼出可搜索�
 
 - **固定 `[独立]` + 自适应事项下拉速切器（`⌘J` / `Ctrl+J`）**：侧栏顶部固定「独立」按钮（未选中且有独立会话运行或待介入时亮起状态点）与当前事项下拉框（带其他事项待介入/运行中徽标）。在非输入框状态下随时按 **`⌘J` / `Ctrl+J`** 打开可搜索速切面板（桌面浮层 / 移动端底部抽屉），用 `↑` / `↓` / `Enter` / `Escape` 零滚动直达任意根事项、子事项或独立会话。
 - **悬停 1 键归档 / 恢复**：鼠标悬停在已完成、闲置或待验收会话行上即可一键 **`归档`**（对于 `reviewing` 待验收会话，一键 **`验收通过并归档`** 会同步将托管单收口为 `completed`）；正在运行的阻塞托管会话自动隐藏快捷归档防误点。点开底部折叠的 **`已完成与历史`**，悬停即可一键 **`恢复活跃`**。
-- **`⋯` 按钮与右键快捷菜单**：每条会话行均支持点 `⋯` 或直接右键呼出菜单，快速完成「验收通过并归档」「验收通过并标为已完成」「取消托管并归档」「设为主控 / 取消主控」「移动到其他事项」「移出事项（回到独立）」，独立会话也可右键一键「归入事项…」。
+- **`⋯` 按钮与右键快捷菜单**：每条会话行均支持点 `⋯` 或直接右键呼出菜单，快速完成「验收通过并归档」「验收通过并标为已完成」「取消托管并归档」「设为主控 / 取消主控」「移动到其他事项」「移出事项（回到独立）」，独立会话也可一键 **「以此会话为主控新建事项」**（按回车 1 秒原地升格）或「归入事项…」。
 - **头部一键 `清理 N` 归档闲置旧会话（带撤销）**：当当前事项存在超过 24 小时未更新的闲置普通成员会话时（自动排除主控、运行中、待介入与活跃托管单），事项头部自动出现 **`清理 N`** 按钮。点击一键归档至「已完成与历史」，同时弹出状态条支持一键 **`撤销`**。
 - **同事项 `@` 优先共享**：在事项内会话输入 `@` 时，联想列表自动按 **同事项 → 同事项树（父子/兄弟）→ 独立会话** 优先排序。
 
@@ -410,6 +438,16 @@ _图 4：三栏并排协同实景——中间主控会话顶部常驻「子任�
 ### CLI 命令速查
 
 ```sh
+# 0. 一条命令零手工自举（新建事项 + 升格已有会话或直启新主控 + 写入初始记忆）
+pier matter start "Web Platform" \
+  --summary "核心平台研发统筹" \
+  --session "$SELF_ID" \
+  --memory "主仓 ~/workspace/acme-app，独立 worktree 开发"
+pier matter start "Release v1.0" \
+  --parent "$ROOT_ID" \
+  --prompt "拆分 v1.0 并行线并开始派发" \
+  --cwd ~/workspace/acme-app --memory-key goals --memory "v1.0 交付清单"
+
 # 1. 查看事项工作区快照 / 仅看根级事项 / 包含已归档事项
 pier matter list
 pier matter list --parent root
@@ -464,14 +502,14 @@ pier matter escalate "$DELEGATION_ID" \
   --option "保留一版兼容层" --option "直接移除"
 ```
 
-### MCP 工具（9 个）与 HTTP 端点
+### MCP 工具（10 个）与 HTTP 端点
 
-安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 9 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
+安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 10 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
 
 - **只读（`read` / `read-write`）**：`matters_list`、`matter_context`
-- **读写编排（`read-write`）**：`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
+- **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
 
-所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
+所有 HTTP 接口挂载在鉴权保护的 `/api/matters/*` 命名空间下（包含统一自举端点 `POST /api/matters/bootstrap`，受管理员与多租户资源 ACL 保护，单会话分享访客默认拒绝 `403`）；`needs-human` 托管单自动接入统一注意力接口 `GET /api/attention`。通过 `POST /api/sessions` 或 `POST /api/workspace/sessions` 创建会话时，也可传入 `pluginData.matters` 直接将新会话归入指定事项。
 
 ### 卸载插件与自定义记忆后端（嵌入式 Hub）
 

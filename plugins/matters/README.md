@@ -19,9 +19,9 @@ pier skill install --target all
 
 Once enabled:
 
-- **CLI**: `pier matter list | create | show | assign | unassign | note | dispatch | memory | delegate | escalate`
-- **MCP (`pier mcp`)**: dynamically registers 9 `matter_*` tools (`matters_list`, `matter_context`, `matter_create`, `matter_session_note`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`) alongside Pier's 16 core tools
-- **Web UI**: dynamically mounts the Matters tree, `MatterDrawer` (overview, inherited memory, searchable session roster with inline note editing, delegations), thread header actions, NewSession selector, `@mention` priority ranker, and `<pier-matter>` bubble cleaner
+- **CLI**: `pier matter start | list | create | show | assign | unassign | note | dispatch | memory | delegate | delegations | delegation | escalate`
+- **MCP (`pier mcp`)**: dynamically registers 10 `matter_*` tools (`matters_list`, `matter_context`, `matter_create`, `matter_bootstrap`, `matter_session_note`, `matter_memory_upsert`, `matter_memory_delete`, `matter_dispatch`, `matter_delegate`, `matter_escalate`) alongside Pier's 16 core tools
+- **Web UI**: dynamically mounts the Matters tree, one-step Create & Launch Lead drawer, 1-click standalone session promotion (`Start Matter as Coordinator`), `MatterDrawer` (overview, inherited memory, searchable session roster with inline note editing, delegations), thread header actions, NewSession selector, `@mention` priority ranker, and `<pier-matter>` bubble cleaner
 
 ## Embed in `@ai-pier/hub`
 
