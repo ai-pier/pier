@@ -387,25 +387,6 @@ export function CommandBar({
       )}
 
       <div className="nav-rail-group nav-rail-utilities">
-        {secondaryPluginViews.length > 0 && (
-          <button
-            ref={moreBtnRef}
-            type="button"
-            className={'rail-btn' + (isSecondaryViewActive || moreOpen ? ' is-active' : '')}
-            onClick={() => setMoreOpen((prev) => !prev)}
-            aria-label={isEn ? 'More views' : '更多视图'}
-            aria-haspopup="menu"
-            aria-expanded={moreOpen}
-            title={isEn ? 'More workspace views' : '更多工作区视图'}
-            data-testid="nav-more-views-trigger"
-            data-active={isSecondaryViewActive ? 'true' : undefined}
-          >
-            <Icon name="more" size={16} />
-            <span className="rail-label">{isEn ? 'More' : '更多'}</span>
-            {isSecondaryViewActive && <span className="rail-btn-dot is-live" />}
-          </button>
-        )}
-
         {hasCommands && (
           <button
             type="button"
@@ -461,6 +442,8 @@ export function CommandBar({
           </button>
         )}
 
+        <span className="rail-divider" aria-hidden="true" />
+
         <button
           type="button"
           className="rail-btn"
@@ -501,6 +484,25 @@ export function CommandBar({
             {theme === 'dark' ? (isEn ? 'Light' : '浅色') : isEn ? 'Dark' : '深色'}
           </span>
         </button>
+
+        {secondaryPluginViews.length > 0 && (
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={'rail-btn' + (isSecondaryViewActive || moreOpen ? ' is-active' : '')}
+            onClick={() => setMoreOpen((prev) => !prev)}
+            aria-label={isEn ? 'More views' : '更多视图'}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            title={isEn ? 'More workspace views' : '更多工作区视图'}
+            data-testid="nav-more-views-trigger"
+            data-active={isSecondaryViewActive ? 'true' : undefined}
+          >
+            <Icon name="more" size={16} />
+            <span className="rail-label">{isEn ? 'More' : '更多'}</span>
+            {isSecondaryViewActive && <span className="rail-btn-dot is-live" />}
+          </button>
+        )}
 
         {demo && (
           <>
