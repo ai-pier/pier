@@ -454,7 +454,7 @@ test(
 
 test(
   'CLI subcommands, MCP tools, and packed tarball ai-pier-plugin-preview-*.tgz work end-to-end',
-  { timeout: 60_000 },
+  { timeout: 180_000 },
   async (t) => {
     const sample = await startSampleDevServer(t);
     const stateDir = await mkdtemp(join(tmpdir(), 'pier-preview-cli-'));
@@ -466,7 +466,9 @@ test(
         '.tgz',
     );
     if (!existsSync(archive)) {
-      await run(process.execPath, [resolve('scripts/build-distributions.mjs')]);
+      await run(process.execPath, [resolve('scripts/build-distributions.mjs')], {
+        signal: t.signal,
+      });
     }
     assert.equal(existsSync(archive), true, `expected tarball at ${archive}`);
 

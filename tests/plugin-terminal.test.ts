@@ -533,7 +533,7 @@ test(
 
 test(
   'CLI (pier terminal list|close), Skill print, and packed tarball install work end-to-end',
-  { timeout: 60_000 },
+  { timeout: 180_000 },
   async (t: TestContext) => {
     const root = await mkdtemp(join(tmpdir(), 'pier-term-cli-'));
     const stateDir = join(root, 'state');
@@ -547,7 +547,9 @@ test(
     const version = process.env.PIER_PACKAGE_VERSION ?? '0.1.0';
     const archive = resolve(`dist/packages/ai-pier-plugin-terminal-${version}.tgz`);
     if (!existsSync(archive)) {
-      await run(process.execPath, [resolve('scripts/build-distributions.mjs')]);
+      await run(process.execPath, [resolve('scripts/build-distributions.mjs')], {
+        signal: t.signal,
+      });
     }
     assert.equal(existsSync(archive), true, `Expected packed tarball at ${archive}`);
 

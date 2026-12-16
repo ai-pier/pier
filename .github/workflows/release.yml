@@ -80,13 +80,15 @@ jobs:
       - run: pnpm format:check
       - run: pnpm build
       - run: pnpm build:pages
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test
-
       - name: Pack all 10 distribution tarballs
         env:
           PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
         run: pnpm pack:distribution
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Run full test suite against packed tarballs
+        env:
+          PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: pnpm test
 
       - name: Publish packages to npmjs
         shell: bash
