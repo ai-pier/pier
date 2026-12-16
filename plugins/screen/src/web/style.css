@@ -1,0 +1,549 @@
+/* ==========================================================================
+   @ai-pier/plugin-screen — Cross-Device Remote Screen (RFB 3.8 / VNC)
+   Strictly aligned with AI Pier --pier-* Light & Dark Semantic Design Tokens
+   ========================================================================== */
+.pier-screen {
+  --screen-bg: var(--pier-bg, var(--bg-canvas, var(--pier-preset-canvas, #ffffff)));
+  --screen-stage-bg: var(--pier-code-fill, var(--bg-code, #f4f5f7));
+  --screen-subtle: var(--pier-subtle-fill, var(--bg-subtle, #f3f4f6));
+  --screen-hover: var(--pier-hover-fill, var(--bg-hover, #eceef1));
+  --screen-border: var(--pier-border, var(--border-default, rgba(17, 24, 39, 0.11)));
+  --screen-border-subtle: var(--pier-border-subtle, var(--border-subtle, rgba(17, 24, 39, 0.07)));
+  --screen-fg: var(--pier-text, var(--ink-primary, #111827));
+  --screen-secondary: var(--pier-text-secondary, var(--ink-secondary, #4b5563));
+  --screen-muted: var(--pier-muted, var(--ink-muted, #6b7280));
+  --screen-accent: var(--pier-focus, var(--accent, #18181b));
+  --screen-accent-fg: var(--pier-inverse-text, var(--ink-inverse, #ffffff));
+  --screen-ok: var(--pier-success, var(--tone-running, #047857));
+  --screen-ok-dot: var(--pier-success-dot, var(--dot-running, #10b981));
+  --screen-ok-bg: var(--pier-success-bg, var(--tone-running-bg, #ecfdf5));
+  --screen-warn: var(--pier-warning, var(--tone-attention, #b45309));
+  --screen-warn-dot: var(--pier-warning-dot, var(--dot-attention, #f59e0b));
+  --screen-warn-bg: var(--pier-warning-bg, var(--tone-attention-bg, #fffbeb));
+  --screen-warn-border: var(
+    --pier-warning-border,
+    var(--tone-attention-border, rgba(217, 119, 6, 0.25))
+  );
+  --screen-danger: var(--pier-error, var(--tone-danger, #dc2626));
+  --screen-danger-bg: var(--pier-error-bg, var(--tone-danger-bg, #fef2f2));
+  --screen-danger-border: var(
+    --pier-error-border,
+    var(--tone-danger-border, rgba(220, 38, 38, 0.24))
+  );
+  --screen-mono: var(
+    --pier-mono,
+    var(--font-mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace)
+  );
+  --screen-sans: var(
+    --pier-font,
+    var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif)
+  );
+
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--screen-bg);
+  color: var(--screen-fg);
+  font-family: var(--screen-sans);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.pier-screen *,
+.pier-screen *::before,
+.pier-screen *::after {
+  box-sizing: border-box;
+}
+
+[data-theme='dark'] .pier-screen,
+.pier-screen[data-pier-theme='dark'] {
+  --screen-bg: var(--pier-bg, var(--bg-canvas, #14171e));
+  --screen-stage-bg: var(--pier-code-fill, var(--bg-code, #0d1117));
+  --screen-subtle: var(--pier-subtle-fill, var(--bg-subtle, #1d222c));
+  --screen-hover: var(--pier-hover-fill, var(--bg-hover, #232936));
+  --screen-border: var(--pier-border, var(--border-default, rgba(255, 255, 255, 0.12)));
+  --screen-border-subtle: var(
+    --pier-border-subtle,
+    var(--border-subtle, rgba(255, 255, 255, 0.07))
+  );
+  --screen-fg: var(--pier-text, var(--ink-primary, #e6edf3));
+  --screen-secondary: var(--pier-text-secondary, var(--ink-secondary, #d1d5db));
+  --screen-muted: var(--pier-muted, var(--ink-muted, #9ca3af));
+  --screen-accent: var(--pier-focus, var(--accent, #f3f4f6));
+  --screen-accent-fg: var(--pier-inverse-text, var(--ink-inverse, #0c0e12));
+  --screen-ok: var(--pier-success, var(--tone-running, #34d399));
+  --screen-ok-dot: var(--pier-success-dot, var(--dot-running, #34d399));
+  --screen-ok-bg: var(--pier-success-bg, var(--tone-running-bg, rgba(16, 185, 129, 0.14)));
+  --screen-warn: var(--pier-warning, var(--tone-attention, #fbbf24));
+  --screen-warn-dot: var(--pier-warning-dot, var(--dot-attention, #fbbf24));
+  --screen-warn-bg: var(--pier-warning-bg, var(--tone-attention-bg, rgba(245, 158, 11, 0.13)));
+  --screen-warn-border: var(
+    --pier-warning-border,
+    var(--tone-attention-border, rgba(251, 191, 36, 0.25))
+  );
+  --screen-danger: var(--pier-error, var(--tone-danger, #f87171));
+  --screen-danger-bg: var(--pier-error-bg, var(--tone-danger-bg, rgba(239, 68, 68, 0.13)));
+  --screen-danger-border: var(
+    --pier-error-border,
+    var(--tone-danger-border, rgba(248, 113, 113, 0.28))
+  );
+}
+
+/* Primary Toolbar Row */
+.pier-screen-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  background: var(--screen-bg);
+  border-bottom: 1px solid var(--screen-border-subtle);
+  min-width: 0;
+}
+
+.pier-screen-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+
+.pier-screen-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--screen-muted);
+  white-space: nowrap;
+}
+
+.pier-screen-status i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.pier-screen-status.is-connected {
+  color: var(--screen-ok);
+}
+
+.pier-screen-status.is-connected i {
+  background: var(--screen-ok-dot);
+}
+
+.pier-screen-status.is-connecting,
+.pier-screen-status.is-authenticating {
+  color: var(--screen-warn);
+}
+
+.pier-screen-status.is-connecting i,
+.pier-screen-status.is-authenticating i {
+  background: var(--screen-warn-dot);
+}
+
+.pier-screen-status.is-error {
+  color: var(--screen-danger);
+}
+
+.pier-screen-badge,
+.pier-screen-dims {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-family: var(--screen-mono);
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--screen-muted);
+  background: var(--screen-subtle);
+  border: 1px solid var(--screen-border-subtle);
+  white-space: nowrap;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pier-screen-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Secondary Endpoint Toolbar Row */
+.pier-screen-subbar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--screen-subtle);
+  border-bottom: 1px solid var(--screen-border-subtle);
+  min-width: 0;
+}
+
+.pier-screen-select {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--screen-border);
+  background: var(--screen-bg);
+  color: var(--screen-fg);
+  font-family: var(--screen-mono);
+  font-size: 11px;
+  outline: none;
+  text-overflow: ellipsis;
+}
+
+.pier-screen-select:focus-visible,
+.pier-screen-host-select:focus-visible,
+.pier-screen-port-input:focus-visible,
+.pier-screen-auth-input:focus-visible,
+.pier-screen-btn:focus-visible {
+  outline: 2px solid var(--screen-accent);
+  outline-offset: 1px;
+}
+
+.pier-screen-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.pier-screen-host-select,
+.pier-screen-port-input {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--screen-border);
+  background: var(--screen-bg);
+  color: var(--screen-fg);
+  font-family: var(--screen-mono);
+  font-size: 11px;
+}
+
+.pier-screen-port-input {
+  width: 72px;
+}
+
+.pier-screen-subactions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+/* Buttons */
+.pier-screen-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--screen-border);
+  background: var(--screen-bg);
+  color: var(--screen-secondary);
+  font-family: var(--screen-sans);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.pier-screen-btn:hover:not(:disabled) {
+  background: var(--screen-hover);
+  color: var(--screen-fg);
+}
+
+.pier-screen-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-screen-btn.is-primary {
+  background: var(--screen-accent);
+  border-color: var(--screen-accent);
+  color: var(--screen-accent-fg);
+}
+
+.pier-screen-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--screen-accent);
+  color: var(--screen-accent-fg);
+}
+
+.pier-screen-btn.is-interactive {
+  background: var(--screen-warn-bg);
+  border-color: var(--screen-warn-border);
+  color: var(--screen-warn);
+}
+
+.pier-screen-btn.is-danger:hover:not(:disabled) {
+  background: var(--screen-danger-bg);
+  border-color: var(--screen-danger-border);
+  color: var(--screen-danger);
+}
+
+/* Notices */
+.pier-screen-toast {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--screen-ok-bg);
+  color: var(--screen-ok);
+  border-bottom: 1px solid var(--screen-border-subtle);
+}
+
+.pier-screen-error {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  background: var(--screen-danger-bg);
+  color: var(--screen-danger);
+  border-bottom: 1px solid var(--screen-danger-border);
+  word-break: break-word;
+}
+
+/* Main Stage */
+.pier-screen-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  background: var(--screen-stage-bg);
+  overflow: hidden;
+}
+
+.pier-screen-stage.is-actual {
+  align-items: flex-start;
+  justify-content: flex-start;
+  overflow: auto;
+}
+
+.pier-screen-canvas {
+  display: block;
+  border-radius: 6px;
+  background: #000000;
+  border: 1px solid var(--screen-border);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+  outline: none;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.pier-screen-canvas.is-hidden {
+  display: none;
+}
+
+.pier-screen-canvas.is-readonly {
+  cursor: default;
+}
+
+.pier-screen-canvas.is-interactive {
+  cursor: crosshair;
+  border-color: var(--screen-warn-border);
+}
+
+.pier-screen-canvas.is-interactive:focus {
+  border-color: var(--screen-warn);
+}
+
+/* VNC Auth Prompt Card */
+.pier-screen-auth-card {
+  width: 100%;
+  max-width: 340px;
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--screen-bg);
+  border: 1px solid var(--screen-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pier-screen-auth-card h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--screen-fg);
+}
+
+.pier-screen-auth-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--screen-muted);
+}
+
+.pier-screen-auth-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--screen-border);
+  background: var(--screen-stage-bg);
+  color: var(--screen-fg);
+  font-family: var(--screen-mono);
+  font-size: 12.5px;
+}
+
+.pier-screen-auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Empty & Onboarding State */
+.pier-screen-empty {
+  width: 100%;
+  max-width: 480px;
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--screen-bg);
+  border: 1px solid var(--screen-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pier-screen-empty-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--screen-fg);
+}
+
+.pier-screen-empty-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--screen-muted);
+}
+
+.pier-screen-snippets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-screen-snippet {
+  border-radius: 7px;
+  border: 1px solid var(--screen-border-subtle);
+  background: var(--screen-stage-bg);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.pier-screen-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--screen-secondary);
+  border-bottom: 1px solid var(--screen-border-subtle);
+}
+
+.pier-screen-snippet-copy {
+  border: none;
+  background: transparent;
+  color: var(--screen-muted);
+  font-family: var(--screen-sans);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.pier-screen-snippet-copy:hover {
+  background: var(--screen-hover);
+  color: var(--screen-fg);
+}
+
+.pier-screen-snippet-code {
+  margin: 0;
+  padding: 7px 9px;
+  font-family: var(--screen-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--screen-fg);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Footer */
+.pier-screen-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--screen-bg);
+  border-top: 1px solid var(--screen-border-subtle);
+  font-size: 11px;
+  color: var(--screen-muted);
+  min-width: 0;
+}
+
+.pier-screen-footer-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--screen-mono);
+}
+
+.pier-screen-footer-hint {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .pier-screen-bar,
+  .pier-screen-subbar {
+    padding: 6px 8px;
+  }
+
+  .pier-screen-footer-hint {
+    display: none;
+  }
+}

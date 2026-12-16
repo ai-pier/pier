@@ -1,0 +1,385 @@
+import { createConnection, type Socket } from 'node:net';
+import { PierError } from '@ai-pier/core';
+import type {
+  PierDeviceStream,
+  PierNodePluginCleanup,
+  PierNodePluginHost,
+  PierNodeStreamContext,
+} from '@ai-pier/core/plugin';
+import {
+  assertAllowedPort,
+  assertLoopbackHost,
+  formatDisplayName,
+  formatTargetLabel,
+  isPortAllowed,
+  isValidTcpPort,
+  resolveAllowedPortSpecs,
+  resolveBoundedIntOption,
+  resolveDetectPorts,
+  screenLimits,
+  type LoopbackHost,
+  type ScreenDetectParams,
+  type ScreenDetectResult,
+  type ScreenPluginOptions,
+  type ScreenTarget,
+} from './model.ts';
+
+function asOptionalObject(params: unknown): Record<string, unknown> {
+  if (params === undefined || params === null) return {};
+  if (typeof params !== 'object' || Array.isArray(params)) {
+    throw new PierError('invalid_request', 'Screen RPC 参数必须为对象。', 400);
+  }
+  return params as Record<string, unknown>;
+}
+
+/**
+ * Safely probe a single loopback TCP port within <= 300ms and peek an RFB banner if emitted.
+ * Always destroys the TCP socket immediately on completion, error, abort, or timeout.
+ */
+async function probeLoopbackPort(
+  host: LoopbackHost,
+  port: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ScreenTarget | undefined> {
+  if (signal?.aborted) return undefined;
+  return await new Promise<ScreenTarget | undefined>((resolve) => {
+    let settled = false;
+    let connected = false;
+    let banner: Buffer = Buffer.alloc(0);
+    const socket = createConnection({
+      host,
+      port,
+      family: host === '::1' ? 6 : 4,
+    });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      socket.removeAllListeners();
+      if (!socket.destroyed) socket.destroy();
+    };
+
+    const finish = (result: ScreenTarget | undefined) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const buildTarget = (rfbVersion?: string): ScreenTarget => {
+      const display = formatDisplayName(port);
+      return {
+        id: host === '::1' ? `[::1]:${port}` : `${host}:${port}`,
+        host,
+        port,
+        ...(display && { display }),
+        ...(rfbVersion && { rfbVersion }),
+        isRfb: Boolean(rfbVersion),
+        label: formatTargetLabel(host, port, display),
+      };
+    };
+
+    const onAbort = () => finish(undefined);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      if (connected) {
+        // Port accepted TCP loopback connection, even if banner arrived slower than timeout.
+        finish(buildTarget(undefined));
+      } else {
+        finish(undefined);
+      }
+    }, timeoutMs);
+    timer.unref();
+
+    socket.once('connect', () => {
+      connected = true;
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      banner = banner.byteLength === 0 ? chunk : Buffer.concat([banner, chunk]);
+      const text = banner.subarray(0, 12).toString('ascii');
+      if (banner.byteLength >= 4 && !text.startsWith('RFB ')) {
+        // Connected service is actively speaking a non-RFB protocol; do not misreport as VNC.
+        finish(undefined);
+        return;
+      }
+      if (banner.byteLength >= 12) {
+        const line = text.replace(/[\r\n]+$/, '');
+        if (/^RFB \d{3}\.\d{3}$/.test(line)) {
+          finish(buildTarget(line));
+        } else {
+          finish(undefined);
+        }
+      }
+    });
+
+    socket.once('error', () => finish(undefined));
+    socket.once('close', () => {
+      if (!settled) {
+        finish(connected ? buildTarget(undefined) : undefined);
+      }
+    });
+  });
+}
+
+async function detectPortAcrossLoopback(
+  port: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ScreenTarget | undefined> {
+  const ipv4 = await probeLoopbackPort('127.0.0.1', port, timeoutMs, signal);
+  if (ipv4) return ipv4;
+  if (signal?.aborted) return undefined;
+  return await probeLoopbackPort('::1', port, Math.min(timeoutMs, 150), signal);
+}
+
+export function registerScreenNode(
+  host: PierNodePluginHost,
+  options: ScreenPluginOptions = {},
+): PierNodePluginCleanup {
+  const allowedPorts = resolveAllowedPortSpecs(options.allowedPorts, host.config.allowedPorts);
+  const defaultDetectPorts = resolveDetectPorts(
+    options.detectPorts,
+    host.config.detectPorts,
+    allowedPorts,
+  );
+  const defaultDetectTimeoutMs = resolveBoundedIntOption(
+    options.detectTimeoutMs,
+    host.config.detectTimeoutMs,
+    screenLimits.defaultDetectTimeoutMs,
+    20,
+    screenLimits.maxDetectTimeoutMs,
+    'detectTimeoutMs',
+  );
+  const connectTimeoutMs = resolveBoundedIntOption(
+    options.connectTimeoutMs,
+    host.config.connectTimeoutMs,
+    screenLimits.defaultConnectTimeoutMs,
+    200,
+    30_000,
+    'connectTimeoutMs',
+  );
+
+  const activeSockets = new Set<Socket>();
+
+  host.registerMethod<ScreenDetectParams, ScreenDetectResult>('detect', async (params, ctx) => {
+    const obj = asOptionalObject(params);
+    let candidatePorts = defaultDetectPorts;
+    if (obj.ports !== undefined) {
+      if (!Array.isArray(obj.ports) || obj.ports.length > screenLimits.maxDetectPortsPerCall) {
+        throw new PierError(
+          'invalid_request',
+          `ports 必须为不超过 ${screenLimits.maxDetectPortsPerCall} 项的端口号数组。`,
+          400,
+        );
+      }
+      const unique = new Set<number>();
+      for (const rawPort of obj.ports) {
+        if (!isValidTcpPort(rawPort)) {
+          throw new PierError('invalid_port', '探测端口号无效。', 400);
+        }
+        if (isPortAllowed(rawPort, allowedPorts)) {
+          unique.add(rawPort);
+        }
+      }
+      candidatePorts = [...unique];
+    }
+
+    let timeoutMs = defaultDetectTimeoutMs;
+    if (obj.timeoutMs !== undefined) {
+      if (
+        typeof obj.timeoutMs !== 'number' ||
+        !Number.isFinite(obj.timeoutMs) ||
+        obj.timeoutMs < 20
+      ) {
+        throw new PierError('invalid_request', 'timeoutMs 参数无效。', 400);
+      }
+      timeoutMs = Math.min(Math.floor(obj.timeoutMs), screenLimits.maxDetectTimeoutMs);
+    }
+
+    const results = await Promise.all(
+      candidatePorts.map((port) => detectPortAcrossLoopback(port, timeoutMs, ctx.signal)),
+    );
+    const targets = results
+      .filter((item): item is ScreenTarget => item !== undefined)
+      .sort((a, b) => a.port - b.port);
+
+    return {
+      deviceId: ctx.deviceId,
+      deviceName: host.deviceName,
+      targets,
+      scannedPorts: candidatePorts,
+      detectedAt: new Date().toISOString(),
+    };
+  });
+
+  // Synchronous validation guarantees SSRF/port violations reject `openDeviceStream()` immediately
+  // with a structured 403 PierError on both local Hub and remote DeviceNode.
+  host.registerStreamHandler(
+    'screen',
+    (stream: PierDeviceStream, ctx: PierNodeStreamContext): void => {
+      let targetHost: LoopbackHost;
+      let targetPort: number;
+      try {
+        targetHost = assertLoopbackHost(ctx.params.host);
+        targetPort = assertAllowedPort(ctx.params.port, allowedPorts);
+      } catch (err) {
+        const code = err instanceof PierError && err.status === 403 ? 4003 : 4000;
+        const reason =
+          err instanceof PierError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : 'screen target forbidden';
+        if (!stream.closed) {
+          stream.close(code, reason);
+        }
+        throw err;
+      }
+
+      const tcp = createConnection({
+        host: targetHost,
+        port: targetPort,
+        family: targetHost === '::1' ? 6 : 4,
+      });
+      tcp.setNoDelay(true);
+      activeSockets.add(tcp);
+
+      let tornDown = false;
+      let connected = false;
+      let streamPaused = false;
+      const highWaterBytes = stream.maxBufferedBytes || screenLimits.defaultMaxBufferedBytes;
+
+      let offData: (() => void) | undefined;
+      let offDrain: (() => void) | undefined;
+      let offBackpressure: (() => void) | undefined;
+      let offClose: (() => void) | undefined;
+
+      const onAbort = () => teardown(1001, 'stream aborted');
+
+      const connectTimer = setTimeout(() => {
+        if (!connected) {
+          teardown(4004, `vnc_connect_timeout: ${targetHost}:${targetPort}`);
+        }
+      }, connectTimeoutMs);
+      connectTimer.unref();
+
+      const teardown = (closeCode = 1000, closeReason = 'screen closed') => {
+        if (tornDown) return;
+        tornDown = true;
+        clearTimeout(connectTimer);
+        ctx.signal.removeEventListener('abort', onAbort);
+        offData?.();
+        offDrain?.();
+        offBackpressure?.();
+        offClose?.();
+        activeSockets.delete(tcp);
+        tcp.removeAllListeners();
+        if (!tcp.destroyed) {
+          tcp.destroy();
+        }
+        if (!stream.closed) {
+          stream.close(closeCode, closeReason);
+        }
+      };
+
+      if (ctx.signal.aborted || stream.closed) {
+        teardown(1001, 'stream already closed');
+        return;
+      }
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+      tcp.once('connect', () => {
+        connected = true;
+        clearTimeout(connectTimer);
+      });
+
+      // Local VNC TCP -> PierDeviceStream (respects 512 KiB stream backpressure).
+      tcp.on('data', (chunk: Buffer) => {
+        if (tornDown || stream.closed) {
+          teardown(1000, 'stream closed');
+          return;
+        }
+        try {
+          const ok = stream.send(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          if (!ok && !tcp.destroyed) {
+            tcp.pause();
+          }
+        } catch (err) {
+          host.log('warn', 'pier.screen.tcp_to_stream_failed', {
+            deviceId: ctx.deviceId,
+            port: targetPort,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          teardown(1011, 'stream send failed');
+        }
+      });
+
+      offDrain = stream.onDrain(() => {
+        if (!tornDown && !tcp.destroyed && !stream.backpressured) {
+          tcp.resume();
+        }
+      });
+
+      offBackpressure = stream.onBackpressure((paused) => {
+        if (tornDown || tcp.destroyed) return;
+        if (paused) {
+          tcp.pause();
+        } else {
+          tcp.resume();
+        }
+      });
+
+      // PierDeviceStream -> Local VNC TCP (respects TCP write buffer backpressure).
+      offData = stream.onData((data) => {
+        if (tornDown || tcp.destroyed) return;
+        const buf =
+          typeof data === 'string'
+            ? Buffer.from(data, 'utf8')
+            : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+        if (buf.byteLength === 0) return;
+        const ok = tcp.write(buf);
+        if ((!ok || tcp.writableLength >= highWaterBytes) && !streamPaused) {
+          streamPaused = true;
+          stream.pause();
+        }
+      });
+
+      tcp.on('drain', () => {
+        if (tornDown || stream.closed) return;
+        if (streamPaused) {
+          streamPaused = false;
+          stream.resume();
+        }
+      });
+
+      tcp.once('end', () => teardown(1000, 'vnc server closed'));
+      tcp.once('close', () => teardown(1000, 'vnc tcp closed'));
+      tcp.on('error', (err) => {
+        const errCode = (err as NodeJS.ErrnoException).code || 'TCP_ERROR';
+        host.log('debug', 'pier.screen.tcp_error', {
+          deviceId: ctx.deviceId,
+          host: targetHost,
+          port: targetPort,
+          code: errCode,
+        });
+        teardown(4004, `vnc_connect_failed: ${errCode}`);
+      });
+
+      offClose = stream.onClose((info) => {
+        teardown(info.code ?? 1000, info.reason ?? 'peer closed');
+      });
+    },
+  );
+
+  return {
+    close() {
+      for (const socket of [...activeSockets]) {
+        if (!socket.destroyed) socket.destroy();
+      }
+      activeSockets.clear();
+    },
+  };
+}

@@ -1,0 +1,1646 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { createServer, type Server, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { chromium } from 'playwright';
+import { PierError, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
+import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
+import { createPierHub, type HubAuthPolicy } from '../packages/hub/src/index.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import {
+  RfbReadOnlyFilter,
+  ScreenClient,
+  assertAllowedPort,
+  assertLoopbackHost,
+  createScreenPlugin,
+  type ScreenStatusResponse,
+  type ScreenTargetsResponse,
+  type ScreenTicketResponse,
+} from '../plugins/screen/src/index.ts';
+import { desEncryptBlock, vncEncryptChallenge } from '../plugins/screen/src/web/des.ts';
+import { keyboardEventToKeysym } from '../plugins/screen/src/web/keysym.ts';
+
+const run = promisify(execFile);
+const cliEntry = resolve('apps/daemon/src/cli.ts');
+const screenPluginEntry = resolve('plugins/screen/src/index.ts');
+
+const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
+const WsClient = daemonRequire('ws') as new (
+  address: string,
+  options?: { headers?: Record<string, string> },
+) => WsSocketLike;
+
+interface WsSocketLike {
+  readyState: number;
+  send(data: string | Buffer | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+  on(event: string, listener: (...args: any[]) => void): this;
+  once(event: string, listener: (...args: any[]) => void): this;
+  off?(event: string, listener: (...args: any[]) => void): this;
+}
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolvePort(port)));
+    });
+  });
+}
+
+async function waitFor(check: () => Promise<boolean> | boolean, label: string, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(40);
+  }
+  throw new Error('Timeout waiting for: ' + label);
+}
+
+async function stopChild(child: ChildProcess | undefined) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill('SIGTERM');
+  const exited = await Promise.race([
+    new Promise<boolean>((resolveExit) => child.once('exit', () => resolveExit(true))),
+    delay(5_000).then(() => false),
+  ]);
+  if (!exited && child.exitCode === null) {
+    child.kill('SIGKILL');
+    await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+  }
+}
+
+async function spawnPierServe(
+  t: TestContext,
+  options: {
+    stateDir: string;
+    port: number;
+    env?: Record<string, string>;
+  },
+): Promise<{ child: ChildProcess; baseUrl: string; token: string }> {
+  const stderrChunks: string[] = [];
+  const child = spawn(process.execPath, [cliEntry, 'serve'], {
+    env: {
+      ...process.env,
+      PIER_STATE_DIR: options.stateDir,
+      PIER_PORT: String(options.port),
+      PIER_HOST: '127.0.0.1',
+      ...(options.env ?? {}),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk.toString('utf8')));
+  t.after(async () => {
+    await stopChild(child);
+  });
+  const baseUrl = `http://127.0.0.1:${options.port}`;
+  await waitFor(
+    async () => {
+      if (child.exitCode !== null) {
+        throw new Error(
+          `pier serve exited early (${child.exitCode}): ${stderrChunks.join('').slice(-1500)}`,
+        );
+      }
+      try {
+        const res = await fetch(baseUrl + '/readyz');
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    `pier serve ready on ${baseUrl}`,
+    20_000,
+  );
+  const journal = new SendJournal(options.stateDir);
+  const token = journal.token;
+  journal.close();
+  return { child, baseUrl, token };
+}
+
+function connectWsExpectStatus(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<{ status: number }> {
+  return new Promise((resolveStatus, reject) => {
+    const ws = new WsClient(url, { headers });
+    ws.once('open', () => {
+      ws.close();
+      reject(new Error(`Expected HTTP rejection for ${url}, but WebSocket upgraded (101)`));
+    });
+    ws.once('unexpected-response', (_req, res: { statusCode?: number; resume(): void }) => {
+      res.resume();
+      ws.terminate();
+      resolveStatus({ status: res.statusCode ?? 0 });
+    });
+    ws.once('error', () => {
+      /* handled by unexpected-response */
+    });
+  });
+}
+
+function connectWsOpen(url: string, headers?: Record<string, string>): Promise<WsSocketLike> {
+  return new Promise((resolveWs, reject) => {
+    const ws = new WsClient(url, { headers });
+    ws.once('open', () => resolveWs(ws));
+    ws.once('unexpected-response', (_req, res: { statusCode?: number; resume(): void }) => {
+      const code = res.statusCode ?? 0;
+      res.resume();
+      ws.terminate();
+      reject(new Error(`Unexpected HTTP status ${code} for ${url}`));
+    });
+    ws.once('error', reject);
+  });
+}
+
+/** Buffered binary reader over a Node `ws` client socket for raw RFB protocol E2E tests. */
+class WsBinaryReader {
+  private chunks: Buffer[] = [];
+  private total = 0;
+  private waiter: {
+    needed: number;
+    resolve: (buf: Buffer) => void;
+    reject: (err: Error) => void;
+  } | null = null;
+  private closedErr: Error | null = null;
+
+  constructor(ws: WsSocketLike) {
+    ws.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      const buf = Buffer.isBuffer(raw)
+        ? raw
+        : raw instanceof ArrayBuffer
+          ? Buffer.from(raw)
+          : Array.isArray(raw)
+            ? Buffer.concat(raw)
+            : Buffer.from(raw as Uint8Array);
+      if (buf.byteLength === 0) return;
+      this.chunks.push(buf);
+      this.total += buf.byteLength;
+      this.flush();
+    });
+    ws.once('close', (code: number, reason: Buffer) => {
+      const err = new Error(`WS closed (${code}: ${reason?.toString('utf8') ?? ''})`);
+      this.closedErr = err;
+      if (this.waiter) {
+        const w = this.waiter;
+        this.waiter = null;
+        w.reject(err);
+      }
+    });
+    ws.once('error', (err: Error) => {
+      this.closedErr = err;
+      if (this.waiter) {
+        const w = this.waiter;
+        this.waiter = null;
+        w.reject(err);
+      }
+    });
+  }
+
+  private flush() {
+    if (!this.waiter || this.total < this.waiter.needed) return;
+    const { needed, resolve } = this.waiter;
+    this.waiter = null;
+    resolve(this.take(needed));
+  }
+
+  private take(needed: number): Buffer {
+    const combined = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
+    const out = combined.subarray(0, needed);
+    const rest = combined.subarray(needed);
+    this.chunks = rest.byteLength > 0 ? [rest] : [];
+    this.total = rest.byteLength;
+    return Buffer.from(out);
+  }
+
+  readExact(needed: number, timeoutMs = 10_000): Promise<Buffer> {
+    if (this.total >= needed) return Promise.resolve(this.take(needed));
+    if (this.closedErr) return Promise.reject(this.closedErr);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.waiter) {
+          this.waiter = null;
+          reject(new Error(`Timeout waiting for ${needed} RFB bytes (have ${this.total})`));
+        }
+      }, timeoutMs);
+      timer.unref();
+      this.waiter = {
+        needed,
+        resolve: (buf) => {
+          clearTimeout(timer);
+          resolve(buf);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+    });
+  }
+}
+
+interface RecordedKeyEvent {
+  down: boolean;
+  keysym: number;
+}
+
+interface RecordedPointerEvent {
+  buttonMask: number;
+  x: number;
+  y: number;
+}
+
+interface MockRfbServerOptions {
+  width?: number;
+  height?: number;
+  name?: string;
+  password?: string;
+}
+
+/**
+ * Full-featured Mock RFB 3.8 TCP server supporting None (1) & VNC Auth (2),
+ * 32bpp Raw (0) + CopyRect (1) color pattern rendering, interactive pointer/key visual echo,
+ * and strict connection accounting for zero-leak verification.
+ */
+class MockRfbServer {
+  readonly width: number;
+  readonly height: number;
+  readonly desktopName: string;
+  readonly password?: string;
+  readonly activeConnections = new Set<Socket>();
+  readonly receivedKeys: RecordedKeyEvent[] = [];
+  readonly receivedPointers: RecordedPointerEvent[] = [];
+  readonly receivedCutTexts: string[] = [];
+  fbuRequestCount = 0;
+
+  private readonly server: Server;
+  private boundPort = 0;
+  private closed = false;
+  private readonly fb: Buffer; // RGBA 32bpp master framebuffer
+
+  constructor(options: MockRfbServerOptions = {}) {
+    this.width = options.width ?? 320;
+    this.height = options.height ?? 200;
+    this.desktopName = options.name ?? 'Mock RFB 3.8 Desktop';
+    this.password = options.password;
+    this.fb = Buffer.alloc(this.width * this.height * 4);
+    this.paintTestPattern();
+    this.server = createServer((socket) => this.handleClient(socket));
+    this.server.unref();
+  }
+
+  get port(): number {
+    return this.boundPort;
+  }
+
+  async listen(port = 0): Promise<number> {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      this.server.once('error', rejectListen);
+      this.server.listen(port, '127.0.0.1', () => {
+        const addr = this.server.address();
+        this.boundPort = typeof addr === 'object' && addr ? addr.port : 0;
+        resolveListen();
+      });
+    });
+    return this.boundPort;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const sock of [...this.activeConnections]) {
+      sock.destroy();
+    }
+    this.activeConnections.clear();
+    await new Promise<void>((resolveClose) => {
+      this.server.close(() => resolveClose());
+    });
+  }
+
+  resetEvents(): void {
+    this.receivedKeys.length = 0;
+    this.receivedPointers.length = 0;
+    this.receivedCutTexts.length = 0;
+    this.fbuRequestCount = 0;
+  }
+
+  private fillRect(x0: number, y0: number, w: number, h: number, r: number, g: number, b: number) {
+    for (let y = Math.max(0, y0); y < Math.min(this.height, y0 + h); y++) {
+      for (let x = Math.max(0, x0); x < Math.min(this.width, x0 + w); x++) {
+        const off = (y * this.width + x) * 4;
+        this.fb[off] = r;
+        this.fb[off + 1] = g;
+        this.fb[off + 2] = b;
+        this.fb[off + 3] = 255;
+      }
+    }
+  }
+
+  private paintTestPattern() {
+    const halfW = Math.floor(this.width / 2);
+    const halfH = Math.floor(this.height / 2);
+    // 4 unmistakable high-contrast quadrants
+    this.fillRect(0, 0, halfW, halfH, 220, 38, 38); // Top-left: Red
+    this.fillRect(halfW, 0, this.width - halfW, halfH, 22, 163, 74); // Top-right: Green
+    this.fillRect(0, halfH, halfW, this.height - halfH, 37, 99, 235); // Bottom-left: Blue
+    this.fillRect(halfW, halfH, this.width - halfW, this.height - halfH, 234, 179, 8); // Bottom-right: Gold
+    // Distinct cyan source block at (10, 10, 40, 40) that CopyRect clones into bottom-right
+    this.fillRect(10, 10, 40, 40, 6, 182, 212);
+  }
+
+  private encodeRawRect(
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    rShift: number,
+    gShift: number,
+    bShift: number,
+  ): Buffer {
+    const out = Buffer.allocUnsafe(w * h * 4);
+    let dst = 0;
+    for (let y = y0; y < y0 + h; y++) {
+      for (let x = x0; x < x0 + w; x++) {
+        const src = (y * this.width + x) * 4;
+        const r = this.fb[src];
+        const g = this.fb[src + 1];
+        const b = this.fb[src + 2];
+        const pixel = ((r << rShift) | (g << gShift) | (b << bShift)) >>> 0;
+        out.writeUInt32LE(pixel, dst);
+        dst += 4;
+      }
+    }
+    return out;
+  }
+
+  private buildFullFrameMessage(rShift: number, gShift: number, bShift: number): Buffer {
+    const copyW = Math.min(40, this.width - 10);
+    const copyH = Math.min(40, this.height - 10);
+    const copyDstX = Math.max(0, this.width - 60);
+    const copyDstY = Math.max(0, this.height - 60);
+
+    const rawPixels = this.encodeRawRect(0, 0, this.width, this.height, rShift, gShift, bShift);
+
+    // FramebufferUpdate header (4B) + Raw rect header (12B) + rawPixels + CopyRect header (12B) + CopyRect src (4B)
+    const msg = Buffer.allocUnsafe(4 + 12 + rawPixels.byteLength + 12 + 4);
+    let off = 0;
+    msg[off++] = 0; // FramebufferUpdate
+    msg[off++] = 0; // padding
+    msg.writeUInt16BE(2, off); // 2 rectangles: Raw + CopyRect
+    off += 2;
+
+    // Rect 1: Raw full screen
+    msg.writeUInt16BE(0, off);
+    msg.writeUInt16BE(0, off + 2);
+    msg.writeUInt16BE(this.width, off + 4);
+    msg.writeUInt16BE(this.height, off + 6);
+    msg.writeInt32BE(0, off + 8); // Raw encoding
+    off += 12;
+    rawPixels.copy(msg, off);
+    off += rawPixels.byteLength;
+
+    // Rect 2: CopyRect cloning the cyan (10,10) block into bottom-right (copyDstX, copyDstY)
+    msg.writeUInt16BE(copyDstX, off);
+    msg.writeUInt16BE(copyDstY, off + 2);
+    msg.writeUInt16BE(copyW, off + 4);
+    msg.writeUInt16BE(copyH, off + 6);
+    msg.writeInt32BE(1, off + 8); // CopyRect encoding
+    off += 12;
+    msg.writeUInt16BE(10, off);
+    msg.writeUInt16BE(10, off + 2);
+    return msg;
+  }
+
+  private buildPatchMessage(
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    rShift: number,
+    gShift: number,
+    bShift: number,
+  ): Buffer {
+    const rawPixels = this.encodeRawRect(x0, y0, w, h, rShift, gShift, bShift);
+    const msg = Buffer.allocUnsafe(4 + 12 + rawPixels.byteLength);
+    msg[0] = 0; // FramebufferUpdate
+    msg[1] = 0;
+    msg.writeUInt16BE(1, 2);
+    msg.writeUInt16BE(x0, 4);
+    msg.writeUInt16BE(y0, 6);
+    msg.writeUInt16BE(w, 8);
+    msg.writeUInt16BE(h, 10);
+    msg.writeInt32BE(0, 12);
+    rawPixels.copy(msg, 16);
+    return msg;
+  }
+
+  private handleClient(socket: Socket) {
+    this.activeConnections.add(socket);
+    socket.setNoDelay(true);
+    socket.once('close', () => {
+      this.activeConnections.delete(socket);
+    });
+    socket.on('error', () => {
+      this.activeConnections.delete(socket);
+    });
+
+    type Stage = 'version' | 'sec-type' | 'vnc-auth' | 'client-init' | 'normal';
+    let stage: Stage = 'version';
+    let buf: Buffer = Buffer.alloc(0);
+    let expectedAuthResponse: Uint8Array | undefined;
+    let rShift = 0;
+    let gShift = 8;
+    let bShift = 16;
+    let awaitingIncremental = false;
+
+    const sendServerInit = () => {
+      const nameBytes = Buffer.from(this.desktopName, 'utf8');
+      const init = Buffer.alloc(24 + nameBytes.byteLength);
+      init.writeUInt16BE(this.width, 0);
+      init.writeUInt16BE(this.height, 2);
+      // 32bpp little-endian RGBX
+      init[4] = 32;
+      init[5] = 24;
+      init[6] = 0;
+      init[7] = 1;
+      init.writeUInt16BE(255, 8);
+      init.writeUInt16BE(255, 10);
+      init.writeUInt16BE(255, 12);
+      init[14] = 0;
+      init[15] = 8;
+      init[16] = 16;
+      init.writeUInt32BE(nameBytes.byteLength, 20);
+      nameBytes.copy(init, 24);
+      socket.write(init);
+    };
+
+    // RFB 3.8 server banner
+    socket.write(Buffer.from('RFB 003.008\n', 'ascii'));
+
+    socket.on('data', (chunk: Buffer) => {
+      buf = buf.byteLength === 0 ? chunk : Buffer.concat([buf, chunk]);
+
+      while (buf.byteLength > 0 && !socket.destroyed) {
+        if (stage === 'version') {
+          if (buf.byteLength < 12) return;
+          buf = buf.subarray(12);
+          // Advertise security type 2 (VNC Auth) when password is set, else 1 (None).
+          const secType = this.password ? 2 : 1;
+          socket.write(Buffer.from([1, secType]));
+          stage = 'sec-type';
+          continue;
+        }
+
+        if (stage === 'sec-type') {
+          const chosen = buf[0];
+          buf = buf.subarray(1);
+          if (this.password) {
+            if (chosen !== 2) {
+              socket.destroy();
+              return;
+            }
+            const challenge = randomBytes(16);
+            expectedAuthResponse = vncEncryptChallenge(challenge, this.password);
+            socket.write(challenge);
+            stage = 'vnc-auth';
+          } else {
+            if (chosen !== 1) {
+              socket.destroy();
+              return;
+            }
+            socket.write(Buffer.from([0, 0, 0, 0])); // SecurityResult = OK
+            stage = 'client-init';
+          }
+          continue;
+        }
+
+        if (stage === 'vnc-auth') {
+          if (buf.byteLength < 16) return;
+          const resp = buf.subarray(0, 16);
+          buf = buf.subarray(16);
+          const ok =
+            expectedAuthResponse !== undefined &&
+            Buffer.compare(resp, Buffer.from(expectedAuthResponse)) === 0;
+          if (ok) {
+            socket.write(Buffer.from([0, 0, 0, 0]));
+            stage = 'client-init';
+          } else {
+            const reason = Buffer.from('Invalid VNC password', 'utf8');
+            const fail = Buffer.alloc(8 + reason.byteLength);
+            fail.writeUInt32BE(1, 0);
+            fail.writeUInt32BE(reason.byteLength, 4);
+            reason.copy(fail, 8);
+            socket.write(fail);
+            socket.end();
+            return;
+          }
+          continue;
+        }
+
+        if (stage === 'client-init') {
+          buf = buf.subarray(1); // shared-flag
+          sendServerInit();
+          stage = 'normal';
+          continue;
+        }
+
+        // Normal Client-to-Server RFB 3.8 messages
+        const msgType = buf[0];
+        if (msgType === 0) {
+          // SetPixelFormat (20 bytes)
+          if (buf.byteLength < 20) return;
+          rShift = buf[14];
+          gShift = buf[15];
+          bShift = buf[16];
+          buf = buf.subarray(20);
+          continue;
+        }
+        if (msgType === 2) {
+          // SetEncodings
+          if (buf.byteLength < 4) return;
+          const count = buf.readUInt16BE(2);
+          const total = 4 + count * 4;
+          if (buf.byteLength < total) return;
+          buf = buf.subarray(total);
+          continue;
+        }
+        if (msgType === 3) {
+          // FramebufferUpdateRequest (10 bytes)
+          if (buf.byteLength < 10) return;
+          const incremental = buf[1] !== 0;
+          buf = buf.subarray(10);
+          this.fbuRequestCount += 1;
+          if (!incremental) {
+            awaitingIncremental = false;
+            socket.write(this.buildFullFrameMessage(rShift, gShift, bShift));
+          } else {
+            awaitingIncremental = true;
+          }
+          continue;
+        }
+        if (msgType === 4) {
+          // KeyEvent (8 bytes)
+          if (buf.byteLength < 8) return;
+          const down = buf[1] !== 0;
+          const keysym = buf.readUInt32BE(4);
+          buf = buf.subarray(8);
+          this.receivedKeys.push({ down, keysym });
+          if (down && awaitingIncremental) {
+            awaitingIncremental = false;
+            // Paint magenta echo marker on key press
+            this.fillRect(140, 80, 24, 24, 217, 70, 239);
+            socket.write(this.buildPatchMessage(140, 80, 24, 24, rShift, gShift, bShift));
+          }
+          continue;
+        }
+        if (msgType === 5) {
+          // PointerEvent (6 bytes)
+          if (buf.byteLength < 6) return;
+          const buttonMask = buf[1];
+          const x = buf.readUInt16BE(2);
+          const y = buf.readUInt16BE(4);
+          buf = buf.subarray(6);
+          this.receivedPointers.push({ buttonMask, x, y });
+          if (buttonMask !== 0 && awaitingIncremental) {
+            awaitingIncremental = false;
+            const px = Math.max(0, Math.min(this.width - 16, x - 8));
+            const py = Math.max(0, Math.min(this.height - 16, y - 8));
+            // Paint crisp white marker square around clicked coordinates
+            this.fillRect(px, py, 16, 16, 255, 255, 255);
+            socket.write(this.buildPatchMessage(px, py, 16, 16, rShift, gShift, bShift));
+          }
+          continue;
+        }
+        if (msgType === 6) {
+          // ClientCutText
+          if (buf.byteLength < 8) return;
+          const len = buf.readUInt32BE(4);
+          if (buf.byteLength < 8 + len) return;
+          const text = buf.subarray(8, 8 + len).toString('latin1');
+          buf = buf.subarray(8 + len);
+          this.receivedCutTexts.push(text);
+          continue;
+        }
+        socket.destroy();
+        return;
+      }
+    });
+  }
+}
+
+function createFixtureAdapter(sessions: readonly NativeSession[]): Adapter {
+  return {
+    agent: 'codex',
+    async list() {
+      return [...sessions];
+    },
+    async lookup(id) {
+      const found = sessions.find((s) => s.nativeId === id);
+      if (!found) throw new PierError('session_not_found', 'Not found', 404);
+      return found;
+    },
+    async read(id) {
+      const found = sessions.find((s) => s.nativeId === id);
+      if (!found) throw new PierError('session_not_found', 'Not found', 404);
+      return {
+        session: found,
+        access: { mode: 'reply' },
+        messages: [
+          {
+            id: 'm1',
+            turnId: 't1',
+            role: 'assistant',
+            text: 'Remote screen observation test session ready.',
+          },
+        ],
+      };
+    },
+    async send() {
+      return { nativeId: sessions[0]?.nativeId ?? 'unknown' };
+    },
+  };
+}
+
+test('unit: DES VNC Auth vectors, KeySym mapping, loopback/port policy, and stateful RFB read-only filter', () => {
+  // 1. Official FIPS 46-3 DES ECB test vectors
+  const vec1 = desEncryptBlock(
+    Buffer.from('0123456789abcdef', 'hex'),
+    Buffer.from('133457799bbcdff1', 'hex'),
+  );
+  assert.equal(Buffer.from(vec1).toString('hex'), '85e813540f0ab405');
+
+  const vec2 = desEncryptBlock(
+    Buffer.from('0123456789abcdef', 'hex'),
+    Buffer.from('0123456789abcdef', 'hex'),
+  );
+  assert.equal(Buffer.from(vec2).toString('hex'), '56cc09e7cfdc4cef');
+
+  // VNC challenge encryption uses first 8 chars only and is deterministic
+  const challenge = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const r1 = vncEncryptChallenge(challenge, 'secret12');
+  const r2 = vncEncryptChallenge(challenge, 'secret12extra');
+  const r3 = vncEncryptChallenge(challenge, 'different');
+  assert.equal(r1.byteLength, 16);
+  assert.deepEqual(r1, r2);
+  assert.notDeepEqual(r1, r3);
+
+  // 2. KeySym mapping
+  assert.equal(keyboardEventToKeysym({ key: 'A', code: 'KeyA' }), 0x41);
+  assert.equal(keyboardEventToKeysym({ key: 'Enter', code: 'Enter' }), 0xff0d);
+  assert.equal(keyboardEventToKeysym({ key: 'Escape', code: 'Escape' }), 0xff1b);
+  assert.equal(keyboardEventToKeysym({ key: 'ArrowUp', code: 'ArrowUp' }), 0xff52);
+  assert.equal(keyboardEventToKeysym({ key: 'Shift', code: 'ShiftRight' }), 0xffe2);
+  assert.equal(keyboardEventToKeysym({ key: '中', code: '' }), 0x01000000 | '中'.codePointAt(0)!);
+
+  // 3. Strict SSRF loopback host & port allowlist policy
+  assert.equal(assertLoopbackHost(undefined), '127.0.0.1');
+  assert.equal(assertLoopbackHost('127.0.0.1'), '127.0.0.1');
+  assert.equal(assertLoopbackHost('::1'), '::1');
+  for (const badHost of [
+    'localhost',
+    '0.0.0.0',
+    '127.0.0.2',
+    '10.0.0.1',
+    '192.168.1.5',
+    '169.254.169.254',
+    '::ffff:127.0.0.1',
+    'example.com',
+  ]) {
+    assert.throws(
+      () => assertLoopbackHost(badHost),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'screen_host_forbidden' && err.status === 403,
+    );
+  }
+  assert.equal(assertAllowedPort(5900, [[5900, 5999]]), 5900);
+  assert.equal(assertAllowedPort(5999, [[5900, 5999]]), 5999);
+  for (const badPort of [22, 80, 443, 5899, 6000, 8080]) {
+    assert.throws(
+      () => assertAllowedPort(badPort, [[5900, 5999]]),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'screen_port_forbidden' && err.status === 403,
+    );
+  }
+
+  // 4. Stateful RfbReadOnlyFilter across 1-byte fragmentation and coalesced input/control frames
+  const filter = new RfbReadOnlyFilter();
+  const fbuReq = Buffer.from([3, 0, 0, 0, 0, 0, 0x01, 0x40, 0x00, 0xc8]); // 10B
+  const keyEv = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x41]); // 8B (MUST DROP)
+  const ptrEv = Buffer.from([5, 1, 0, 50, 0, 60]); // 6B (MUST DROP)
+  const cutPayload = Buffer.from('clipboard-secret-text', 'latin1');
+  const cutEv = Buffer.concat([
+    Buffer.from([6, 0, 0, 0, 0, 0, 0, cutPayload.byteLength]),
+    cutPayload,
+  ]); // 8 + 21B (MUST DROP)
+  const setEnc = Buffer.from([2, 0, 0, 1, 0, 0, 0, 0]); // 8B (ALLOW)
+
+  const streamPayload = Buffer.concat([
+    Buffer.from('RFB 003.008\n', 'ascii'), // 12B version
+    Buffer.from([1]), // security type None
+    Buffer.from([1]), // ClientInit shared=1
+    setEnc,
+    keyEv,
+    ptrEv,
+    fbuReq,
+    cutEv,
+    fbuReq,
+  ]);
+
+  // Feed 1 byte at a time to stress arbitrary TCP/WS fragmentation
+  const forwardedParts: Buffer[] = [];
+  for (let i = 0; i < streamPayload.byteLength; i++) {
+    const res = filter.processClientBytes(streamPayload.subarray(i, i + 1));
+    assert.equal(res.error, undefined);
+    forwardedParts.push(...res.forward);
+  }
+  const forwarded = Buffer.concat(forwardedParts);
+  const expectedForwarded = Buffer.concat([
+    Buffer.from('RFB 003.008\n', 'ascii'),
+    Buffer.from([1]),
+    Buffer.from([1]),
+    setEnc,
+    fbuReq,
+    fbuReq,
+  ]);
+  assert.deepEqual(forwarded, expectedForwarded);
+  const stats = filter.getStats();
+  assert.equal(stats.droppedKeyEvents, 1);
+  assert.equal(stats.droppedPointerEvents, 1);
+  assert.equal(stats.droppedCutTexts, 1);
+  assert.equal(stats.forwardedMessages, 3);
+
+  // Unknown message type in read-only mode fails closed
+  const badRes = filter.processClientBytes(Buffer.from([255, 0, 0, 0]));
+  assert.ok(badRes.error);
+});
+
+test(
+  'dual-process Hub + remote DeviceNode cross-device VNC tunnel E2E: detect, SSRF block, ticket replay, Share Token 403, server-enforced read-only, CLI, throughput & SIGKILL 0-leak teardown',
+  { timeout: 120_000 },
+  async (t: TestContext) => {
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-screen-e2e-'));
+    const hubStateDir = join(workDir, 'hub-state');
+    const nodeStateDir = join(workDir, 'node-state');
+    await mkdir(hubStateDir, { recursive: true, mode: 0o700 });
+    await mkdir(nodeStateDir, { recursive: true, mode: 0o700 });
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    // 1. Start Mock RFB 3.8 TCP server on ephemeral loopback port.
+    const mockRfb = new MockRfbServer({ width: 320, height: 200, name: 'Remote Box Display :0' });
+    const vncPort = await mockRfb.listen();
+    t.after(() => mockRfb.close());
+
+    const allowedPorts: readonly (number | readonly [number, number])[] = [[5900, 5999], vncPort];
+    const detectPorts = [vncPort];
+
+    // Configure Hub with real @ai-pier/plugin-screen plus an inspector hook to verify direct node SSRF checks.
+    const baseScreenPlugin = createScreenPlugin({
+      allowedPorts,
+      detectPorts,
+      detectTimeoutMs: 250,
+    });
+    let screenHost!: PierPluginServerHost;
+    const hubScreenPlugin = {
+      ...baseScreenPlugin,
+      server(host: PierPluginServerHost) {
+        screenHost = host;
+        return baseScreenPlugin.server?.(host);
+      },
+    };
+
+    let localSessionId = '';
+    const localSession: NativeSession = {
+      nativeId: 'local-screen',
+      title: 'Local Screen Session',
+      cwd: workDir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    };
+
+    const policy: HubAuthPolicy = {
+      resolvePrincipal(req) {
+        const user = req.headers['x-test-user'];
+        if (typeof user === 'string' && user.trim()) {
+          return { id: user.trim(), role: 'user' };
+        }
+        return undefined;
+      },
+      authorizeSession(principal, action, ctx) {
+        if (principal.role === 'admin') return true;
+        if (principal.id === 'alice' && ctx.sessionId === localSessionId) return true;
+        if (principal.id === 'viewer' && ctx.sessionId === localSessionId) {
+          return action === 'read';
+        }
+        return false;
+      },
+    };
+
+    const hub = createPierHub({
+      stateDir: hubStateDir,
+      name: 'Screen E2E Hub',
+      plugins: [hubScreenPlugin],
+      bindings: [
+        { source: '000000000000000000000001', adapter: createFixtureAdapter([localSession]) },
+      ],
+      policy,
+    });
+    t.after(() => hub.close());
+    const hubUrl = await hub.listen();
+    const hubApi = new PierClient({ baseUrl: hubUrl, token: hub.masterToken });
+    const screenApi = new ScreenClient(hubApi);
+    localSessionId = (await hubApi.list()).sessions[0]?.id ?? '';
+    assert.ok(localSessionId, 'Expected fixture session ID from Hub');
+
+    // 2. Spawn REAL second OS process (`pier serve`) with @ai-pier/plugin-screen and pair as remote DeviceNode owned by 'alice'.
+    const nodePort = await freePort();
+    await writeFile(
+      join(nodeStateDir, 'plugins.json'),
+      JSON.stringify([
+        {
+          id: 'screen',
+          module: screenPluginEntry,
+          options: {
+            allowedPorts,
+            detectPorts,
+            detectTimeoutMs: 250,
+          },
+        },
+      ]),
+    );
+    const remoteProc = await spawnPierServe(t, {
+      stateDir: nodeStateDir,
+      port: nodePort,
+    });
+    const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
+    const pairAlice = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    await nodeLocalApi.pairDeviceWithCode({
+      origin: hubUrl,
+      code: pairAlice.code,
+      name: 'Remote VNC Devbox',
+    });
+    const remoteDeviceId = (await nodeLocalApi.devices()).id;
+    await waitFor(() => hub.hub.online(remoteDeviceId), 'remote DeviceNode online');
+
+    // 3. Verify GET /api/plugins/screen/targets detects the Mock RFB 3.8 server across the remote DeviceNode.
+    const detectStart = performance.now();
+    const remoteTargets = await screenApi.targets({ deviceId: remoteDeviceId });
+    const detectElapsedMs = performance.now() - detectStart;
+    assert.equal(remoteTargets.deviceId, remoteDeviceId);
+    assert.equal(remoteTargets.online, true);
+    assert.equal(remoteTargets.pluginAvailable, true);
+    assert.equal(remoteTargets.targets.length, 1);
+    assert.equal(remoteTargets.targets[0].host, '127.0.0.1');
+    assert.equal(remoteTargets.targets[0].port, vncPort);
+    assert.equal(remoteTargets.targets[0].isRfb, true);
+    assert.equal(remoteTargets.targets[0].rfbVersion, 'RFB 003.008');
+
+    // Verify `pier screen status` CLI works end-to-end and outputs valid JSON!
+    const cliStart = performance.now();
+    const { stdout: cliStdout } = await run(process.execPath, [cliEntry, 'screen', 'status'], {
+      env: {
+        ...process.env,
+        PIER_HOST: '127.0.0.1',
+        PIER_PORT: new URL(hubUrl).port,
+        PIER_PLUGINS: screenPluginEntry,
+        PIER_STATE_DIR: hubStateDir,
+      },
+    });
+    const cliElapsedMs = performance.now() - cliStart;
+    const cliStatus = JSON.parse(cliStdout) as ScreenStatusResponse;
+    const remoteEntry = cliStatus.devices.find((d) => d.deviceId === remoteDeviceId);
+    assert.ok(remoteEntry?.pluginAvailable);
+    assert.equal(remoteEntry.targets.length, 1);
+    assert.equal(remoteEntry.targets[0].port, vncPort);
+
+    // 4. Verify strict SSRF non-loopback & disallowed-port blocking at BOTH Hub HTTP and remote DeviceNode stream layers!
+    for (const badHost of ['169.254.169.254', '10.0.0.1', '192.168.1.20', 'localhost', '0.0.0.0']) {
+      const ticketRes = await fetch(hubUrl + '/api/plugins/screen/ticket', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer ' + hub.masterToken,
+        },
+        body: JSON.stringify({ deviceId: remoteDeviceId, host: badHost, port: vncPort }),
+      });
+      assert.equal(ticketRes.status, 403, `Hub must block non-loopback host ${badHost}`);
+
+      // Local Hub node() synchronously rejects SSRF directly with 403 PierError
+      await assert.rejects(
+        () =>
+          screenHost.openDeviceStream(hub.hubId, {
+            streamType: 'screen',
+            params: { host: badHost, port: vncPort },
+          }),
+        (err: unknown) =>
+          err instanceof PierError && err.code === 'screen_host_forbidden' && err.status === 403,
+      );
+
+      // Remote DeviceNode independently blocks SSRF before any TCP dial (either rejecting or immediately closing 4003)
+      let remoteBlocked = false;
+      try {
+        const badStream = await screenHost.openDeviceStream(remoteDeviceId, {
+          streamType: 'screen',
+          params: { host: badHost, port: vncPort },
+        });
+        const closeInfo = await new Promise<{ code?: number; reason?: string }>((resolveClose) => {
+          badStream.onClose((info) => resolveClose(info));
+        });
+        assert.equal(closeInfo.code, 4003);
+        assert.match(closeInfo.reason ?? '', /screen_host_forbidden/);
+        remoteBlocked = true;
+      } catch (err) {
+        assert.ok(
+          err instanceof PierError && err.code === 'screen_host_forbidden' && err.status === 403,
+        );
+        remoteBlocked = true;
+      }
+      assert.equal(remoteBlocked, true, `Remote DeviceNode must block SSRF host ${badHost}`);
+    }
+
+    // Disallowed port (SSH port 22) MUST be blocked with 403 at Hub, local Node, and remote DeviceNode!
+    const badPortRes = await fetch(hubUrl + '/api/plugins/screen/ticket', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + hub.masterToken,
+      },
+      body: JSON.stringify({ deviceId: remoteDeviceId, host: '127.0.0.1', port: 22 }),
+    });
+    assert.equal(badPortRes.status, 403);
+    await assert.rejects(
+      () =>
+        screenHost.openDeviceStream(hub.hubId, {
+          streamType: 'screen',
+          params: { host: '127.0.0.1', port: 22 },
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'screen_port_forbidden' && err.status === 403,
+    );
+    {
+      let remotePortBlocked = false;
+      try {
+        const badPortStream = await screenHost.openDeviceStream(remoteDeviceId, {
+          streamType: 'screen',
+          params: { host: '127.0.0.1', port: 22 },
+        });
+        const closeInfo = await new Promise<{ code?: number; reason?: string }>((resolveClose) => {
+          badPortStream.onClose((info) => resolveClose(info));
+        });
+        assert.equal(closeInfo.code, 4003);
+        assert.match(closeInfo.reason ?? '', /screen_port_forbidden/);
+        remotePortBlocked = true;
+      } catch (err) {
+        assert.ok(
+          err instanceof PierError && err.code === 'screen_port_forbidden' && err.status === 403,
+        );
+        remotePortBlocked = true;
+      }
+      assert.equal(remotePortBlocked, true);
+    }
+    await waitFor(
+      () => hub.hub.activeStreamCount(remoteDeviceId) === 0,
+      'blocked streams cleaned up',
+    );
+
+    // 5. Verify Share Token is ALWAYS rejected with 403, and multi-tenant read vs reply permissions are enforced!
+    const shareGrant = hub.issueSessionGrant(localSessionId, { mode: 'reply' });
+    const shareTargetsRes = await fetch(
+      hubUrl + '/api/plugins/screen/targets?sessionId=' + encodeURIComponent(localSessionId),
+      { headers: { authorization: 'Bearer ' + shareGrant.token } },
+    );
+    assert.equal(shareTargetsRes.status, 403);
+
+    const shareTicketRes = await fetch(hubUrl + '/api/plugins/screen/ticket', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + shareGrant.token,
+      },
+      body: JSON.stringify({ sessionId: localSessionId, port: vncPort, readOnly: true }),
+    });
+    assert.equal(shareTicketRes.status, 403);
+
+    // 'viewer' has only `read` on localSessionId -> readOnly ticket allowed, interactive ticket rejected 403!
+    const viewerTargetsRes = await fetch(
+      hubUrl + '/api/plugins/screen/targets?sessionId=' + encodeURIComponent(localSessionId),
+      { headers: { 'x-test-user': 'viewer' } },
+    );
+    assert.equal(viewerTargetsRes.status, 200);
+    const viewerTargetsBody = (await viewerTargetsRes.json()) as ScreenTargetsResponse;
+    assert.equal(viewerTargetsBody.canControl, false);
+
+    const viewerReadTicketRes = await fetch(hubUrl + '/api/plugins/screen/ticket', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-user': 'viewer' },
+      body: JSON.stringify({ sessionId: localSessionId, port: vncPort, readOnly: true }),
+    });
+    assert.equal(viewerReadTicketRes.status, 200);
+
+    const viewerWriteTicketRes = await fetch(hubUrl + '/api/plugins/screen/ticket', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-user': 'viewer' },
+      body: JSON.stringify({ sessionId: localSessionId, port: vncPort, readOnly: false }),
+    });
+    assert.equal(viewerWriteTicketRes.status, 403);
+
+    // Unauthorized user 'mallory' gets 403 even on nonexistent session (authorize BEFORE lookup -> no oracle).
+    const malloryOracleRes = await fetch(
+      hubUrl +
+        '/api/plugins/screen/targets?sessionId=codex.000000000000000000000001.does-not-exist',
+      { headers: { 'x-test-user': 'mallory' } },
+    );
+    assert.equal(malloryOracleRes.status, 403);
+
+    // 6. Verify one-time Ticket + Origin check + Replay rejection + Share Token WS rejection!
+    const wsBase = hubUrl.replace(/^http/, 'ws') + '/api/plugins/screen/ws';
+    const roTicket = await screenApi.issueTicket({
+      deviceId: remoteDeviceId,
+      host: '127.0.0.1',
+      port: vncPort,
+      readOnly: true,
+    });
+    assert.equal(roTicket.readOnly, true);
+    assert.ok(roTicket.ttlMs <= 30_000);
+
+    // Evil Origin & null Origin rejected 403 without consuming ticket
+    assert.equal(
+      (
+        await connectWsExpectStatus(`${wsBase}?ticket=${roTicket.ticket}`, {
+          Origin: 'https://evil.example',
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (await connectWsExpectStatus(`${wsBase}?ticket=${roTicket.ticket}`, { Origin: 'null' }))
+        .status,
+      403,
+    );
+    // Share Token on WS rejected 403
+    assert.equal(
+      (
+        await connectWsExpectStatus(`${wsBase}?ticket=${roTicket.ticket}`, {
+          Origin: hubUrl,
+          Authorization: 'Bearer ' + shareGrant.token,
+        })
+      ).status,
+      403,
+    );
+
+    // 7. Server-Enforced Read-Only E2E across remote DeviceNode outbound WSS tunnel!
+    mockRfb.resetEvents();
+    const firstFrameStart = performance.now();
+    const roWs = await connectWsOpen(`${wsBase}?ticket=${roTicket.ticket}`, { Origin: hubUrl });
+    const roReader = new WsBinaryReader(roWs);
+
+    // Replaying the EXACT same one-time ticket MUST be rejected with 401!
+    assert.equal(
+      (await connectWsExpectStatus(`${wsBase}?ticket=${roTicket.ticket}`, { Origin: hubUrl }))
+        .status,
+      401,
+    );
+
+    // Complete RFB 3.8 handshake over the cross-device tunnel
+    const serverVer = await roReader.readExact(12);
+    assert.equal(serverVer.toString('ascii'), 'RFB 003.008\n');
+    roWs.send(Buffer.from('RFB 003.008\n', 'ascii'));
+    const secCount = await roReader.readExact(1);
+    assert.equal(secCount[0], 1);
+    const secTypes = await roReader.readExact(1);
+    assert.equal(secTypes[0], 1);
+    roWs.send(Buffer.from([1])); // choose None
+    const secResult = await roReader.readExact(4);
+    assert.equal(secResult.readUInt32BE(0), 0);
+    roWs.send(Buffer.from([1])); // ClientInit shared=1
+
+    const serverInitHdr = await roReader.readExact(24);
+    assert.equal(serverInitHdr.readUInt16BE(0), 320);
+    assert.equal(serverInitHdr.readUInt16BE(2), 200);
+    const nameLen = serverInitHdr.readUInt32BE(20);
+    const serverName = (await roReader.readExact(nameLen)).toString('utf8');
+    assert.equal(serverName, 'Remote Box Display :0');
+
+    // Request full framebuffer update AND attempt to smuggle KeyEvent (4), PointerEvent (5), ClientCutText (6)
+    const fbuReq = Buffer.from([3, 0, 0, 0, 0, 0, 0x01, 0x40, 0x00, 0xc8]);
+    const smuggledKey = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x41]);
+    const smuggledPtr = Buffer.from([5, 1, 0, 80, 0, 90]);
+    const smuggledCut = Buffer.concat([
+      Buffer.from([6, 0, 0, 0, 0, 0, 0, 5]),
+      Buffer.from('hello', 'latin1'),
+    ]);
+    // Pack forbidden input packets right between two valid FramebufferUpdateRequests!
+    roWs.send(Buffer.concat([fbuReq, smuggledKey, smuggledPtr, smuggledCut, fbuReq]));
+
+    // Read BOTH full frames (Raw 320x200x4 = 256,000B + CopyRect 16B + headers = 256,032B per frame!)
+    const expectedFrameBytes = 4 + 12 + 320 * 200 * 4 + 12 + 4;
+    const frame1 = await roReader.readExact(expectedFrameBytes);
+    const tunnelFirstFrameMs = performance.now() - firstFrameStart;
+    assert.equal(frame1[0], 0); // FramebufferUpdate
+    assert.equal(frame1.readUInt16BE(2), 2); // 2 rects (Raw + CopyRect)
+    const frame2 = await roReader.readExact(expectedFrameBytes);
+    assert.equal(frame2[0], 0);
+
+    // Server MUST have received BOTH FramebufferUpdateRequests and ZERO keyboard/mouse/clipboard packets!
+    assert.equal(mockRfb.fbuRequestCount, 2);
+    assert.equal(mockRfb.receivedKeys.length, 0, 'Hub MUST strip KeyEvent in readOnly mode');
+    assert.equal(
+      mockRfb.receivedPointers.length,
+      0,
+      'Hub MUST strip PointerEvent in readOnly mode',
+    );
+    assert.equal(
+      mockRfb.receivedCutTexts.length,
+      0,
+      'Hub MUST strip ClientCutText in readOnly mode',
+    );
+
+    // Clean disconnect -> 0 active streams and 0 active TCP connections on Mock RFB!
+    roWs.close(1000, 'done readonly');
+    await waitFor(
+      () => hub.hub.activeStreamCount(remoteDeviceId) === 0 && mockRfb.activeConnections.size === 0,
+      'clean disconnect tears down stream and TCP socket',
+    );
+
+    // 8. Interactive Mode + Sustained Throughput Benchmark (16 full frames = 4.0 MiB across processes)
+    mockRfb.resetEvents();
+    const rwTicket = await screenApi.issueTicket({
+      deviceId: remoteDeviceId,
+      host: '127.0.0.1',
+      port: vncPort,
+      readOnly: false,
+    });
+    assert.equal(rwTicket.readOnly, false);
+    const rwWs = await connectWsOpen(`${wsBase}?ticket=${rwTicket.ticket}`, { Origin: hubUrl });
+    const rwReader = new WsBinaryReader(rwWs);
+
+    // Handshake
+    await rwReader.readExact(12);
+    rwWs.send(Buffer.from('RFB 003.008\n', 'ascii'));
+    await rwReader.readExact(2);
+    rwWs.send(Buffer.from([1]));
+    await rwReader.readExact(4);
+    rwWs.send(Buffer.from([1]));
+    const rwInit = await rwReader.readExact(24);
+    await rwReader.readExact(rwInit.readUInt32BE(20));
+
+    // Send KeyEvent & PointerEvent in interactive mode -> MUST arrive at remote Mock RFB!
+    rwWs.send(Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x58])); // 'X' down
+    rwWs.send(Buffer.from([5, 1, 0, 123, 0, 77])); // left click (123, 77)
+    await waitFor(
+      () => mockRfb.receivedKeys.length === 1 && mockRfb.receivedPointers.length === 1,
+      'interactive key & pointer reached remote RFB server',
+    );
+    assert.deepEqual(mockRfb.receivedKeys[0], { down: true, keysym: 0x58 });
+    assert.deepEqual(mockRfb.receivedPointers[0], { buttonMask: 1, x: 123, y: 77 });
+
+    // Throughput benchmark: pull 16 full 320x200x32bpp frames (~4 MiB) across real dual-process WSS tunnel
+    const benchFrames = 16;
+    const benchStart = performance.now();
+    for (let i = 0; i < benchFrames; i++) {
+      rwWs.send(fbuReq);
+    }
+    let benchBytes = 0;
+    for (let i = 0; i < benchFrames; i++) {
+      const f = await rwReader.readExact(expectedFrameBytes);
+      benchBytes += f.byteLength;
+    }
+    const benchMs = performance.now() - benchStart;
+    const throughputMiBs = benchBytes / (1024 * 1024) / (benchMs / 1000);
+
+    // 9. SIGKILL abrupt remote DeviceNode crash -> instant teardown, activeStreams === 0, zero TCP leaks!
+    assert.equal(hub.hub.activeStreamCount(remoteDeviceId), 1);
+    assert.equal(mockRfb.activeConnections.size, 1);
+
+    const wsClosedPromise = new Promise<number>((resolveClose) =>
+      rwWs.once('close', () => resolveClose(performance.now())),
+    );
+    const killStart = performance.now();
+    remoteProc.child.kill('SIGKILL');
+    const wsClosedAt = await wsClosedPromise;
+    const teardownMs = wsClosedAt - killStart;
+
+    assert.ok(teardownMs < 2000, `SIGKILL teardown took too long: ${teardownMs.toFixed(1)}ms`);
+    await waitFor(
+      () =>
+        hub.hub.activeStreamCount(remoteDeviceId) === 0 &&
+        hub.hub.pendingStreamCount(remoteDeviceId) === 0 &&
+        mockRfb.activeConnections.size === 0,
+      'zero streams and zero TCP connections after SIGKILL',
+    );
+    assert.equal(hub.hub.online(remoteDeviceId), false);
+
+    t.diagnostic(
+      `[perf] dual-process VNC E2E: detect=${detectElapsedMs.toFixed(1)}ms cli=${cliElapsedMs.toFixed(1)}ms firstFrame=${tunnelFirstFrameMs.toFixed(1)}ms throughput=${throughputMiBs.toFixed(1)} MiB/s (${(benchBytes / (1024 * 1024)).toFixed(2)} MiB in ${benchMs.toFixed(1)}ms) sigkillTeardown=${teardownMs.toFixed(1)}ms activeStreams=0 tcpLeaks=0`,
+    );
+  },
+);
+
+test(
+  'Playwright real Web E2E (pier serve): Screen side-pane Canvas Raw+CopyRect pixel rendering, VNC Auth password prompt, interactive click echo, Capture to Composer (never auto-sends), and Desktop 1440px & Mobile 390px Light/Dark zero-overflow verification',
+  { timeout: 120_000 },
+  async (t: TestContext) => {
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-screen-web-'));
+    const stateDir = join(workDir, 'state');
+    const projectDir = join(workDir, 'project');
+    const sendLogFile = join(workDir, 'send-count.txt');
+    const runtimeEntry = join(workDir, 'fixture-screen-rt.mjs');
+    const runtimeConfig = join(workDir, 'runtimes.json');
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(sendLogFile, '0');
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    // Primary Mock RFB 3.8 server (None auth) + secondary VNC Auth server
+    const primaryRfb = new MockRfbServer({
+      width: 320,
+      height: 200,
+      name: 'Devbox Desktop :0',
+    });
+    const authRfb = new MockRfbServer({
+      width: 240,
+      height: 160,
+      name: 'Protected Desktop :1',
+      password: 'pier-vnc',
+    });
+    // Allocate two distinct ephemeral ports in sorted order so primaryRfb (None auth) is deterministically targets[0]
+    const p1 = await freePort();
+    let p2 = await freePort();
+    while (p2 === p1) p2 = await freePort();
+    const [lowPort, highPort] = [p1, p2].sort((a, b) => a - b);
+    const primaryPort = await primaryRfb.listen(lowPort);
+    const authPort = await authRfb.listen(highPort);
+    t.after(async () => {
+      await primaryRfb.close();
+      await authRfb.close();
+    });
+
+    await writeFile(
+      runtimeEntry,
+      `
+import { readFileSync, writeFileSync } from 'node:fs';
+
+export default {
+  protocolVersion: 1,
+  id: 'fixture-screen-rt',
+  label: 'Fixture Screen Runtime',
+  create({ options }) {
+    const session = {
+      nativeId: 'screen-demo',
+      title: '远程桌面观测联调会话',
+      cwd: options.cwd,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    };
+    return {
+      source: options.cwd,
+      adapter: {
+        agent: 'fixture-screen-rt',
+        supportsImageInput: true,
+        async list() {
+          return [session];
+        },
+        async lookup(id) {
+          if (id !== session.nativeId) throw new Error('missing session');
+          return session;
+        },
+        async read(id) {
+          if (id !== session.nativeId) throw new Error('missing session');
+          return {
+            session,
+            access: { mode: 'reply' },
+            messages: [
+              {
+                id: 'm-1',
+                role: 'assistant',
+                text: '点击右上角「屏幕」标签即可观测远端桌面，并可将实时画面截屏回填至输入框草稿。',
+                at: session.updatedAt,
+              },
+            ],
+          };
+        },
+        async send(id) {
+          const prev = Number(readFileSync(options.sendLogFile, 'utf8') || '0');
+          writeFileSync(options.sendLogFile, String(prev + 1));
+          return { nativeId: id };
+        },
+      },
+    };
+  },
+};
+`,
+    );
+    await writeFile(
+      runtimeConfig,
+      JSON.stringify([{ module: runtimeEntry, options: { cwd: projectDir, sendLogFile } }]),
+    );
+
+    await writeFile(
+      join(stateDir, 'plugins.json'),
+      JSON.stringify([
+        {
+          id: 'screen',
+          module: screenPluginEntry,
+          options: {
+            allowedPorts: [[5900, 5999], primaryPort, authPort],
+            detectPorts: [primaryPort, authPort],
+            detectTimeoutMs: 250,
+          },
+        },
+      ]),
+    );
+
+    const servePort = await freePort();
+    const { baseUrl, token } = await spawnPierServe(t, {
+      stateDir,
+      port: servePort,
+      env: {
+        PIER_RUNTIME_CONFIG: runtimeConfig,
+      },
+    });
+
+    const screenshotDir = process.env.PIER_SAVE_SCREENSHOTS_DIR;
+    if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.goto(baseUrl + '/#token=' + encodeURIComponent(token));
+    await page.waitForSelector('[data-testid="reply-input"]');
+    const screenTrigger = page.locator(
+      '[data-testid="plugin-sidepane-trigger"][data-plugin="screen"]',
+    );
+    await screenTrigger.waitFor();
+
+    // 1. Open the Screen side-pane tab -> auto-detects loopback targets & connects in safe View-Only mode!
+    const uiOpenStart = performance.now();
+    await screenTrigger.click();
+    await page.waitForSelector('[data-testid="pier-screen-pane"][data-screen-status="connected"]');
+    await waitFor(async () => {
+      const frames = await page.getAttribute(
+        '[data-testid="pier-screen-pane"]',
+        'data-screen-frames',
+      );
+      return Number(frames || '0') >= 1;
+    }, 'Canvas rendered first RFB 3.8 frame');
+    const uiFirstFrameMs = performance.now() - uiOpenStart;
+
+    const firstFrameBadge = await page
+      .locator('[data-testid="screen-first-frame-ms"]')
+      .textContent();
+    assert.equal(
+      await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-mode'),
+      'readonly',
+      'Must default to View-Only mode',
+    );
+
+    // 2. Verify Canvas pixels actually rendered the exact Raw (4-quadrant + cyan block) & CopyRect (cloned cyan block) colors!
+    const readCanvasRgb = (x: number, y: number) =>
+      page.evaluate(
+        ({ px, py }) => {
+          const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="screen-canvas"]');
+          if (!canvas) throw new Error('missing screen canvas');
+          const ctx2d = canvas.getContext('2d');
+          if (!ctx2d) throw new Error('missing 2d context');
+          const d = ctx2d.getImageData(px, py, 1, 1).data;
+          return [d[0], d[1], d[2], d[3]];
+        },
+        { px: x, py: y },
+      );
+
+    assert.deepEqual(
+      await readCanvasRgb(80, 50),
+      [220, 38, 38, 255],
+      'Top-left quadrant must be Red',
+    );
+    assert.deepEqual(
+      await readCanvasRgb(240, 50),
+      [22, 163, 74, 255],
+      'Top-right quadrant must be Green',
+    );
+    assert.deepEqual(
+      await readCanvasRgb(80, 150),
+      [37, 99, 235, 255],
+      'Bottom-left quadrant must be Blue',
+    );
+    assert.deepEqual(
+      await readCanvasRgb(200, 150),
+      [234, 179, 8, 255],
+      'Bottom-right quadrant must be Gold',
+    );
+    assert.deepEqual(await readCanvasRgb(20, 20), [6, 182, 212, 255], 'Source Raw cyan block');
+    assert.deepEqual(
+      await readCanvasRgb(270, 150),
+      [6, 182, 212, 255],
+      'CopyRect target at (260..300, 140..180) must clone the Cyan block pixel-for-pixel',
+    );
+
+    // 3. Clicking canvas in View-Only mode must send 0 PointerEvents to the RFB server!
+    const canvasLoc = page.locator('[data-testid="screen-canvas"]');
+    await canvasLoc.click({ position: { x: 40, y: 40 } });
+    await delay(120);
+    assert.equal(primaryRfb.receivedPointers.length, 0);
+
+    // 4. Switch to Interactive mode, click Canvas center, and verify pointer arrives at RFB server & white click-echo renders!
+    await page.click('[data-testid="screen-mode-toggle"]');
+    await waitFor(
+      async () =>
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-mode')) ===
+          'interactive' &&
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
+          'connected' &&
+        Number(await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-frames')) >=
+          1,
+      'Interactive mode reconnected and rendered frame',
+    );
+
+    const box = await canvasLoc.boundingBox();
+    assert.ok(box && box.width > 50 && box.height > 50);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await waitFor(
+      () => primaryRfb.receivedPointers.some((p) => p.buttonMask === 1),
+      'Canvas click reached RFB server',
+    );
+    const clickEv = primaryRfb.receivedPointers.find((p) => p.buttonMask === 1)!;
+    assert.ok(
+      Math.abs(clickEv.x - 160) <= 4 && Math.abs(clickEv.y - 100) <= 4,
+      `Expected click near (160, 100), got (${clickEv.x}, ${clickEv.y})`,
+    );
+
+    // Verify server's white click-echo patch painted onto the browser canvas!
+    await waitFor(async () => {
+      const [r, g, b] = await readCanvasRgb(160, 100);
+      return r === 255 && g === 255 && b === 255;
+    }, 'White interactive click-echo pixel rendered on Canvas');
+
+    // Also press 'A' key on focused canvas -> arrives at RFB server!
+    await page.keyboard.press('KeyA');
+    await waitFor(
+      () => primaryRfb.receivedKeys.some((k) => k.down && (k.keysym === 0x61 || k.keysym === 0x41)),
+      'KeyEvent reached RFB server',
+    );
+
+    // 5. Click "截屏回传对话" -> PNG screenshot & contextual draft inserted into Composer, NEVER auto-sent!
+    await page.click('[data-testid="screen-capture-btn"]');
+    const textarea = page.locator('[data-testid="reply-input"]');
+    await waitFor(async () => {
+      const val = await textarea.inputValue();
+      return val.includes('320×200');
+    }, 'Composer received screen capture text');
+    await page.waitForSelector('.draft-photos img');
+    assert.equal(await page.locator('.draft-photos img').count(), 1);
+    const isFocused = await page.evaluate(
+      () => document.activeElement?.getAttribute('data-testid') === 'reply-input',
+    );
+    assert.equal(isFocused, true, 'Composer textarea must be focused after capture');
+    assert.equal((await readFile(sendLogFile, 'utf8')).trim(), '0', 'Capture must NEVER auto-send');
+
+    // Helper asserting zero horizontal overflow on both viewport and Screen pane
+    const assertZeroOverflow = async (label: string) => {
+      const metrics = await page.evaluate(() => {
+        const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+        const pane = document.querySelector<HTMLElement>('[data-testid="pier-screen-pane"]');
+        const paneOverflow = pane ? pane.scrollWidth - pane.clientWidth : 0;
+        return { docOverflow, paneOverflow };
+      });
+      assert.ok(
+        metrics.docOverflow <= 1,
+        `Document horizontal overflow at ${label}: ${metrics.docOverflow}px`,
+      );
+      assert.ok(
+        metrics.paneOverflow <= 1,
+        `Screen pane horizontal overflow at ${label}: ${metrics.paneOverflow}px`,
+      );
+    };
+
+    // Capture Desktop 1440px Light (Screen + Composer PNG draft)
+    await assertZeroOverflow('desktop-1440-light');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-light.png') });
+    }
+
+    // Toggle Dark Theme -> verify & capture Desktop 1440px Dark
+    const darkToggle = page.locator(
+      'button.rail-btn[aria-label*="深色"], button.rail-btn[aria-label*="dark" i]',
+    );
+    await darkToggle.click();
+    await delay(180);
+    await assertZeroOverflow('desktop-1440-dark');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-dark.png') });
+    }
+
+    // 6. Test VNC Auth (password) flow in UI: select authPort target, submit 'pier-vnc', verify render & zero storage persistence!
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${authPort}`);
+    await page.waitForSelector('[data-testid="screen-auth-form"]');
+    await page.fill('[data-testid="screen-auth-input"]', 'pier-vnc');
+    await page.click('[data-testid="screen-auth-submit"]');
+    await waitFor(
+      async () =>
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
+          'connected' &&
+        (await page.locator('[data-testid="screen-dims"]').textContent()) === '240×160' &&
+        Number(await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-frames')) >=
+          1,
+      'VNC Auth password desktop connected and rendered',
+    );
+    const leakedPassword = await page.evaluate(() => {
+      const checkStorage = (s: Storage) => {
+        for (let i = 0; i < s.length; i++) {
+          const k = s.key(i);
+          if (k && (s.getItem(k) || '').includes('pier-vnc')) return true;
+        }
+        return false;
+      };
+      return checkStorage(localStorage) || checkStorage(sessionStorage);
+    });
+    assert.equal(leakedPassword, false, 'VNC password MUST NEVER be persisted in browser storage');
+
+    // Switch back to primary colorful 320x200 desktop for Mobile 390px visual checks
+    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${primaryPort}`);
+    await waitFor(
+      async () =>
+        (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
+          'connected' &&
+        (await page.locator('[data-testid="screen-dims"]').textContent()) === '320×200',
+      'Primary desktop reconnected for mobile checks',
+    );
+
+    // 7. Mobile 390x844 Dark & Light zero-overflow verification!
+    await page.setViewportSize({ width: 390, height: 844 });
+    await delay(200);
+    await assertZeroOverflow('mobile-390-dark');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-mobile-dark.png') });
+    }
+
+    // Toggle back to Light via desktop rail, then return to Mobile 390x844 so the drawer stays open cleanly
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await delay(120);
+    const lightToggle = page.locator(
+      'button.rail-btn[aria-label*="浅色"], button.rail-btn[aria-label*="light" i]',
+    );
+    await lightToggle.first().click();
+    await delay(120);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await delay(200);
+    await assertZeroOverflow('mobile-390-light');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-mobile-light.png') });
+    }
+
+    // Disconnect cleanly and verify zero TCP leaks on both Mock RFB servers!
+    await page.click('[data-testid="screen-disconnect-btn"]');
+    await waitFor(
+      () => primaryRfb.activeConnections.size === 0 && authRfb.activeConnections.size === 0,
+      'Zero active Mock RFB TCP connections after browser disconnect',
+    );
+
+    // 8. Stop Mock RFB servers and click Rescan -> verify friendly VNC startup Empty State (x11vnc / tigervnc)!
+    await primaryRfb.close();
+    await authRfb.close();
+    await page.click('[data-testid="screen-rescan-btn"]');
+    await page.waitForSelector('[data-testid="screen-empty-state"]');
+    await waitFor(async () => {
+      const text = (await page.locator('[data-testid="screen-empty-state"]').textContent()) || '';
+      return text.includes('x11vnc') && text.includes('tigervncserver');
+    }, 'Empty state displays x11vnc and tigervncserver guidance');
+    await assertZeroOverflow('mobile-390-empty');
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'screen-mobile-empty.png') });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await delay(150);
+      await assertZeroOverflow('desktop-1440-empty');
+      await page.screenshot({ path: join(screenshotDir, 'screen-desktop-empty.png') });
+    }
+
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.equal((await readFile(sendLogFile, 'utf8')).trim(), '0', 'Zero messages auto-sent');
+
+    t.diagnostic(
+      `[perf] Playwright real-browser Screen E2E: uiOpenToFirstFrame=${uiFirstFrameMs.toFixed(1)}ms clientFirstFrameBadge=${firstFrameBadge?.trim()} pageErrors=0 consoleErrors=0`,
+    );
+  },
+);
