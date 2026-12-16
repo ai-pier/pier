@@ -12,6 +12,7 @@ import {
   maskSecretIdentifier,
   mergeNotifyPreferences,
   normalizeBackgroundSubject,
+  notifyPrincipalKey,
   type FeishuBindingPublic,
   type FeishuDispatchTarget,
   type NotifyCategory,
@@ -387,7 +388,8 @@ export class NotifyStore {
 
   touchSubject(subject: PluginSubject): void {
     const normalized = normalizeBackgroundSubject(subject);
-    const existing = this.getPreferences(normalized.id);
+    const ownerKey = notifyPrincipalKey(normalized);
+    const existing = this.getPreferences(ownerKey);
     const now = this.nowIso();
     const subjectJson = JSON.stringify(normalized);
     this.transaction(() => {
@@ -399,20 +401,21 @@ export class NotifyStore {
              subject_json=excluded.subject_json,
              updated_at=excluded.updated_at`,
         )
-        .run(normalized.id, subjectJson, JSON.stringify(existing), now);
+        .run(ownerKey, subjectJson, JSON.stringify(existing), now);
       this.db
         .prepare(`UPDATE feishu_bindings SET subject_json=?, updated_at=? WHERE principal_id=?`)
-        .run(subjectJson, now, normalized.id);
+        .run(subjectJson, now, ownerKey);
     });
   }
 
   upsertPreferences(
-    principalId: string,
+    _principalId: string,
     subject: PluginSubject,
     patch?: NotifyPreferencesPatch,
   ): NotifyPreferences {
     const normalized = normalizeBackgroundSubject(subject);
-    const current = this.getPreferences(principalId);
+    const ownerKey = notifyPrincipalKey(normalized);
+    const current = this.getPreferences(ownerKey);
     const next = patch ? mergeNotifyPreferences(current, patch) : current;
     const now = this.nowIso();
     this.db
@@ -424,7 +427,7 @@ export class NotifyStore {
            prefs_json=excluded.prefs_json,
            updated_at=excluded.updated_at`,
       )
-      .run(principalId, JSON.stringify(normalized), JSON.stringify(next), now);
+      .run(ownerKey, JSON.stringify(normalized), JSON.stringify(next), now);
     return next;
   }
 
@@ -619,11 +622,12 @@ export class NotifyStore {
   }
 
   createFeishuPairCode(
-    principalId: string,
+    _principalId: string,
     subject: PluginSubject,
     ttlMs = DEFAULT_PAIR_CODE_TTL_MS,
   ): { code: string; expiresAt: string } {
     const normalized = normalizeBackgroundSubject(subject);
+    const ownerKey = notifyPrincipalKey(normalized);
     const code = generatePairCode();
     const nowMs = this.now();
     const expiresAtMs = nowMs + ttlMs;
@@ -632,13 +636,13 @@ export class NotifyStore {
       // Expire old unused codes for this principal to avoid clutter.
       this.db
         .prepare('DELETE FROM feishu_pair_codes WHERE principal_id=? AND used_at IS NULL')
-        .run(principalId);
+        .run(ownerKey);
       this.db
         .prepare(
           `INSERT INTO feishu_pair_codes(code, principal_id, subject_json, expires_at, used_at, created_at)
            VALUES(?, ?, ?, ?, NULL, ?)`,
         )
-        .run(code, principalId, JSON.stringify(normalized), expiresAtMs, nowIso);
+        .run(code, ownerKey, JSON.stringify(normalized), expiresAtMs, nowIso);
     });
     return { code, expiresAt: new Date(expiresAtMs).toISOString() };
   }
@@ -666,6 +670,7 @@ export class NotifyStore {
       if (row.used_at) return { ok: false, reason: 'used' };
       if (Number(row.expires_at) <= nowMs) return { ok: false, reason: 'expired' };
       const subject = normalizeBackgroundSubject(JSON.parse(row.subject_json) as PluginSubject);
+      const ownerKey = notifyPrincipalKey(subject);
       const subjectJson = JSON.stringify(subject);
       const marked = this.db
         .prepare('UPDATE feishu_pair_codes SET used_at=? WHERE code=? AND used_at IS NULL')
@@ -676,10 +681,10 @@ export class NotifyStore {
         .prepare(
           'DELETE FROM feishu_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND principal_id<>?',
         )
-        .run(identity.appId, identity.tenantKey, identity.openId, row.principal_id);
+        .run(identity.appId, identity.tenantKey, identity.openId, ownerKey);
       const existing = this.db
         .prepare('SELECT default_target_json FROM feishu_bindings WHERE principal_id=?')
-        .get(row.principal_id) as { default_target_json?: string | null } | undefined;
+        .get(ownerKey) as { default_target_json?: string | null } | undefined;
       this.db
         .prepare(
           `INSERT INTO feishu_bindings(
@@ -693,7 +698,7 @@ export class NotifyStore {
              updated_at=excluded.updated_at`,
         )
         .run(
-          row.principal_id,
+          ownerKey,
           identity.appId,
           identity.tenantKey,
           identity.openId,
@@ -703,7 +708,7 @@ export class NotifyStore {
           nowIso,
         );
       this.touchSubject(subject);
-      return { ok: true, principalId: row.principal_id, subject };
+      return { ok: true, principalId: ownerKey, subject };
     });
   }
 

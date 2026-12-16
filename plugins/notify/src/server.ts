@@ -11,6 +11,7 @@ import { WebPushChannel, type WebPushSender } from './channels/web-push.ts';
 import {
   feishuConfigPatchSchema,
   notifyPreferencesPatchSchema,
+  notifyPrincipalKey,
   presenceInputSchema,
   testNotificationInputSchema,
   webPushSubscriptionInputSchema,
@@ -72,7 +73,7 @@ export async function registerNotifyServer(
     action: PluginResourceAction,
     resourceType: string,
     resourceId?: string,
-  ): Promise<{ principal: PluginPrincipal; subject: PluginSubject }> {
+  ): Promise<{ principal: PluginPrincipal; subject: PluginSubject; ownerKey: string }> {
     const principal = host.getRequestPrincipal(req);
     const subject = host.captureSubject(req);
     // Reject unauthenticated callers and single-session share/grant guests (captureSubject returns undefined).
@@ -87,17 +88,18 @@ export async function registerNotifyServer(
     if (!allowed) {
       throw new PierError('forbidden', '无权访问或修改此通知资源。', 403);
     }
+    const ownerKey = notifyPrincipalKey(subject);
     store.touchSubject(subject);
-    return { principal, subject };
+    return { principal, subject, ownerKey };
   }
 
-  function buildStatusSnapshot(principalId: string): NotifyStatusSnapshot {
-    const subCounts = store.countWebPushSubscriptions(principalId);
+  function buildStatusSnapshot(ownerKey: string): NotifyStatusSnapshot {
+    const subCounts = store.countWebPushSubscriptions(ownerKey);
     const feishuApp = feishu.getAppConfigPublic();
     return {
       workspaceRole: router.getWorkspaceRole(),
       activeOnThisHost: router.isHubActive(),
-      preferences: store.getPreferences(principalId),
+      preferences: store.getPreferences(ownerKey),
       webPush: {
         vapidReady: Boolean(webPush.getPublicKey()),
         activeSubscriptions: subCounts.active,
@@ -105,9 +107,9 @@ export async function registerNotifyServer(
       },
       feishu: {
         ...feishuApp,
-        binding: feishu.getBindingPublic(principalId),
+        binding: feishu.getBindingPublic(ownerKey),
       },
-      recentDeliveries: store.deliveryStats(principalId),
+      recentDeliveries: store.deliveryStats(ownerKey),
     };
   }
 
@@ -116,28 +118,28 @@ export async function registerNotifyServer(
       const api = rawApi as FastifyInstance;
 
       api.get('/notify/status', async (req) => {
-        const { principal } = await requireAuthorized(req, 'read', 'notify_preferences');
-        return buildStatusSnapshot(principal.id);
+        const { ownerKey } = await requireAuthorized(req, 'read', 'notify_preferences');
+        return buildStatusSnapshot(ownerKey);
       });
 
       api.get('/notify/preferences', async (req) => {
-        const { principal } = await requireAuthorized(req, 'read', 'notify_preferences');
+        const { ownerKey } = await requireAuthorized(req, 'read', 'notify_preferences');
         return {
-          preferences: store.getPreferences(principal.id),
-          status: buildStatusSnapshot(principal.id),
+          preferences: store.getPreferences(ownerKey),
+          status: buildStatusSnapshot(ownerKey),
         };
       });
 
       const updatePreferencesHandler = async (req: FastifyRequest) => {
-        const { principal, subject } = await requireAuthorized(req, 'write', 'notify_preferences');
+        const { ownerKey, subject } = await requireAuthorized(req, 'write', 'notify_preferences');
         const parsed = notifyPreferencesPatchSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
           throw new PierError('invalid_request', '通知偏好配置格式无效。', 400);
         }
-        const preferences = store.upsertPreferences(principal.id, subject, parsed.data);
+        const preferences = store.upsertPreferences(ownerKey, subject, parsed.data);
         return {
           preferences,
-          status: buildStatusSnapshot(principal.id),
+          status: buildStatusSnapshot(ownerKey),
         };
       };
       api.patch('/notify/preferences', updatePreferencesHandler);
@@ -149,14 +151,14 @@ export async function registerNotifyServer(
       });
 
       api.get('/notify/subscriptions', async (req) => {
-        const { principal } = await requireAuthorized(req, 'read', 'notify_subscription');
+        const { ownerKey } = await requireAuthorized(req, 'read', 'notify_subscription');
         return {
-          subscriptions: store.listWebPushSubscriptionsPublic(principal.id),
+          subscriptions: store.listWebPushSubscriptionsPublic(ownerKey),
         };
       });
 
       api.post('/notify/subscriptions', async (req) => {
-        const { principal } = await requireAuthorized(req, 'write', 'notify_subscription');
+        const { ownerKey } = await requireAuthorized(req, 'write', 'notify_subscription');
         const parsed = webPushSubscriptionInputSchema.safeParse(req.body);
         if (!parsed.success) {
           throw new PierError('invalid_request', 'Web Push 订阅参数无效。', 400);
@@ -165,7 +167,7 @@ export async function registerNotifyServer(
           endpoint: parsed.data.endpoint,
           keys: parsed.data.keys,
         });
-        const subscription = store.upsertWebPushSubscription(principal.id, {
+        const subscription = store.upsertWebPushSubscription(ownerKey, {
           endpoint: validated.endpoint,
           endpointHost: validated.host,
           p256dh: parsed.data.keys.p256dh,
@@ -176,13 +178,13 @@ export async function registerNotifyServer(
       });
 
       api.delete<{ Params: { id: string } }>('/notify/subscriptions/:id', async (req) => {
-        const { principal } = await requireAuthorized(
+        const { ownerKey } = await requireAuthorized(
           req,
           'write',
           'notify_subscription',
           req.params.id,
         );
-        const deleted = store.deleteWebPushSubscription(principal.id, req.params.id);
+        const deleted = store.deleteWebPushSubscription(ownerKey, req.params.id);
         if (!deleted) {
           throw new PierError('not_found', '未找到指定的推送订阅。', 404);
         }
@@ -190,7 +192,7 @@ export async function registerNotifyServer(
       });
 
       api.post('/notify/feishu/pair-code', async (req) => {
-        const { principal, subject } = await requireAuthorized(
+        const { ownerKey, subject } = await requireAuthorized(
           req,
           'write',
           'notify_feishu_binding',
@@ -202,19 +204,23 @@ export async function registerNotifyServer(
             400,
           );
         }
-        return store.createFeishuPairCode(principal.id, subject);
+        return store.createFeishuPairCode(ownerKey, subject);
       });
 
       api.get('/notify/feishu/binding', async (req) => {
-        const { principal } = await requireAuthorized(req, 'read', 'notify_feishu_binding');
+        const { ownerKey } = await requireAuthorized(req, 'read', 'notify_feishu_binding');
         return {
           app: feishu.getAppConfigPublic(),
-          binding: feishu.getBindingPublic(principal.id),
+          binding: feishu.getBindingPublic(ownerKey),
         };
       });
 
       const updateFeishuBindingHandler = async (req: FastifyRequest) => {
-        const { principal } = await requireAuthorized(req, 'write', 'notify_feishu_binding');
+        const { principal, ownerKey } = await requireAuthorized(
+          req,
+          'write',
+          'notify_feishu_binding',
+        );
         const parsed = feishuConfigPatchSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
           throw new PierError('invalid_request', '飞书配置参数无效。', 400);
@@ -238,37 +244,37 @@ export async function registerNotifyServer(
           });
         }
         if (defaultTarget !== undefined) {
-          store.updateFeishuDefaultTarget(principal.id, defaultTarget);
+          store.updateFeishuDefaultTarget(ownerKey, defaultTarget);
         }
         return {
           app: feishu.getAppConfigPublic(),
-          binding: feishu.getBindingPublic(principal.id),
+          binding: feishu.getBindingPublic(ownerKey),
         };
       };
       api.patch('/notify/feishu/binding', updateFeishuBindingHandler);
       api.put('/notify/feishu/binding', updateFeishuBindingHandler);
 
       api.delete('/notify/feishu/binding', async (req) => {
-        const { principal } = await requireAuthorized(req, 'write', 'notify_feishu_binding');
-        const deleted = store.deleteFeishuBinding(principal.id);
+        const { ownerKey } = await requireAuthorized(req, 'write', 'notify_feishu_binding');
+        const deleted = store.deleteFeishuBinding(ownerKey);
         return {
           deleted,
-          binding: feishu.getBindingPublic(principal.id),
+          binding: feishu.getBindingPublic(ownerKey),
         };
       });
 
       api.post('/notify/presence', async (req) => {
-        const { principal } = await requireAuthorized(req, 'write', 'notify_presence');
+        const { ownerKey } = await requireAuthorized(req, 'write', 'notify_presence');
         const parsed = presenceInputSchema.safeParse(req.body);
         if (!parsed.success) {
           throw new PierError('invalid_request', '在看状态上报参数无效。', 400);
         }
-        presence.update(principal.id, parsed.data.tabId, parsed.data.sessionId, parsed.data.active);
+        presence.update(ownerKey, parsed.data.tabId, parsed.data.sessionId, parsed.data.active);
         return { ok: true };
       });
 
       api.post('/notify/test', async (req) => {
-        const { principal, subject } = await requireAuthorized(req, 'write', 'notify_test');
+        const { ownerKey, subject } = await requireAuthorized(req, 'write', 'notify_test');
         const parsed = testNotificationInputSchema.safeParse(req.body ?? {});
         if (!parsed.success) {
           throw new PierError('invalid_request', '测试推送参数无效。', 400);
@@ -277,14 +283,10 @@ export async function registerNotifyServer(
         const results: Record<string, { delivered: boolean; error?: string; skipped?: boolean }> =
           {};
         if (target === 'all' || target === 'web-push') {
-          results['web-push'] = await webPush.sendTest(
-            principal.id,
-            subject,
-            parsed.data.sessionId,
-          );
+          results['web-push'] = await webPush.sendTest(ownerKey, subject, parsed.data.sessionId);
         }
         if (target === 'all' || target === 'feishu') {
-          results.feishu = await feishu.sendTest(principal.id, subject, parsed.data.sessionId);
+          results.feishu = await feishu.sendTest(ownerKey, subject, parsed.data.sessionId);
         }
         return { results };
       });

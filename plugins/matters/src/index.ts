@@ -1961,7 +1961,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               if (previous.status !== 'active' && delegation.status === 'active') {
                 delegation = await engine.observeDelegationResumed(previous, delegation);
               }
-              if (delegation.status !== previous.status) {
+              const escalationRevisionChanged =
+                delegation.status === 'needs-human' &&
+                (delegation.escalation?.escalationRevision ?? 0) !==
+                  (previous.escalation?.escalationRevision ?? 0);
+              if (delegation.status !== previous.status || escalationRevisionChanged) {
                 if (delegation.status === 'needs-human') {
                   emitDelegationTransitionEvent('delegation.escalated', delegation);
                 } else if (delegation.status === 'completed') {

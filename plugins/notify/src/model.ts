@@ -303,14 +303,27 @@ export interface NotifyEventPayload {
  * retains `role: 'admin'`; all external/SSO principals (including external SSO admins) are narrowed
  * to `role: 'user'` so background operations strictly obey per-user ACLs.
  */
+export function isStandaloneLocalAdminSubject(subject: PluginSubject): boolean {
+  return subject.id === 'admin' && subject.role === 'admin' && subject.metadata === undefined;
+}
+
 export function normalizeBackgroundSubject(subject: PluginSubject): PluginSubject {
-  const isStandaloneLocalAdmin =
-    subject.id === 'admin' && subject.role === 'admin' && subject.metadata === undefined;
+  const isStandaloneLocalAdmin = isStandaloneLocalAdminSubject(subject);
   return {
     id: subject.id,
     role: isStandaloneLocalAdmin ? 'admin' : 'user',
     ...(subject.metadata !== undefined && { metadata: structuredClone(subject.metadata) }),
   };
+}
+
+/**
+ * Durable owner key for notification storage, presence, subscriptions, bindings, and dedupe.
+ * Separates the standalone built-in local owner (`local:admin`) from external/user principals
+ * (`user:<id>`), even when an external user has `id === 'admin'`.
+ */
+export function notifyPrincipalKey(subject: PluginSubject): string {
+  const normalized = normalizeBackgroundSubject(subject);
+  return isStandaloneLocalAdminSubject(normalized) ? 'local:admin' : `user:${normalized.id}`;
 }
 
 export function maskSecretIdentifier(value: string | undefined): string | undefined {

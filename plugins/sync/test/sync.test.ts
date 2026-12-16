@@ -19,6 +19,8 @@ import {
   type SyncSnapshot,
 } from '../src/index.ts';
 import { registerCli } from '../src/cli.ts';
+import { scanAssetForSecrets } from '../src/security.ts';
+import { resolveRuntimeTargets } from '../src/writers/index.ts';
 import { mcpFormStateToPayload, mcpPayloadToFormState } from '../src/web/mcp-form.ts';
 
 const execFileAsync = promisify(execFile);
@@ -2297,4 +2299,195 @@ test('round-3 review fixes: stdio URL query credentials rejected, probe does not
     (assetAfterFailedResolve.asset.payload as { content: string }).content,
     'Hub rev 2 content',
   );
+});
+
+test('review regressions: Agy markdown-adopt rollback preserves outside edits, custom Agy CLI/App profile resolution, and sensitive stdio MCP CLI args', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-sync-review-regressions-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. Sensitive stdio MCP CLI arguments (--password short, --token=short) MUST be blocked while ${ENV_VAR} and non-secret flags pass.
+  const findingsSep = scanAssetForSecrets('mcp', {
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@example/db-mcp', '--password', 'shortpw'],
+  });
+  assert.ok(
+    findingsSep.some((f) => f.field === 'mcp.args[3]'),
+    `expected separate --password arg to be rejected, got ${JSON.stringify(findingsSep)}`,
+  );
+  const findingsEq = scanAssetForSecrets('mcp', {
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@example/api-mcp', '--token=shorttok'],
+  });
+  assert.ok(
+    findingsEq.some((f) => f.field === 'mcp.args[2]'),
+    `expected --token=shorttok to be rejected, got ${JSON.stringify(findingsEq)}`,
+  );
+  assert.deepEqual(
+    scanAssetForSecrets('mcp', {
+      transport: 'stdio',
+      command: 'npx',
+      args: [
+        '-y',
+        '@example/db-mcp',
+        '--password',
+        '${DB_PASSWORD}',
+        '--token=${API_TOKEN}',
+        '--password-file',
+        '/etc/db/password.txt',
+      ],
+    }),
+    [],
+  );
+
+  // 2. Custom Agy CLI profile maps to dirname(profile)/config (never $HOME/.gemini),
+  //    and custom non-.gemini Agy App profile is marked unsupported instead of polluting $HOME/.gemini.
+  const fakeHome = join(root, 'fake-home');
+  const customAgyWorkRoot = join(root, 'srv-work');
+  const customAgyCliProfile = join(customAgyWorkRoot, 'antigravity-cli');
+  const customAgyAppProfile = join(root, 'srv-custom', 'antigravity');
+  await mkdir(fakeHome, { recursive: true });
+  await mkdir(customAgyCliProfile, { recursive: true });
+  await mkdir(customAgyAppProfile, { recursive: true });
+
+  const resolvedCustom = await resolveRuntimeTargets(
+    [
+      { agent: 'agy', sourceId: 'src-agy-custom', source: customAgyCliProfile },
+      { agent: 'agy-app', sourceId: 'src-agy-app-custom', source: customAgyAppProfile },
+    ],
+    {
+      homeDir: fakeHome,
+      overlay: {},
+    },
+  );
+  const customAgyRuleTarget = resolvedCustom.targets.find(
+    (item) => item.format === 'markdown-dir' && item.runtimeIds.includes('agy'),
+  );
+  const customAgyMcpTarget = resolvedCustom.targets.find(
+    (item) => item.format === 'json-agy' && item.runtimeIds.includes('agy'),
+  );
+  assert.equal(customAgyRuleTarget?.filePath, join(customAgyWorkRoot, 'config', 'rules'));
+  assert.equal(customAgyMcpTarget?.filePath, join(customAgyWorkRoot, 'config', 'mcp_config.json'));
+  assert.equal(
+    resolvedCustom.targets.some((item) => item.filePath.startsWith(join(fakeHome, '.gemini'))),
+    false,
+    'custom Agy CLI / App profiles must never silently fall back to $HOME/.gemini',
+  );
+  assert.ok(
+    resolvedCustom.unsupportedSources.some(
+      (item) => item.agent === 'agy-app' && item.reason === 'ambiguous_agy_app_profile',
+    ),
+  );
+
+  // 3. Agy markdown-adopt rollback MUST preserve user-written notes appended outside the managed block.
+  const hubDir = join(root, 'hub-state');
+  const hubHome = join(root, 'hub-home');
+  const devEnv = await createIsolatedDeviceEnv(root, 'linux-adopt-rollback');
+  await mkdir(hubDir, { recursive: true, mode: 0o700 });
+  await mkdir(hubHome, { recursive: true });
+
+  const agyRulesDir = join(devEnv.homeDir, '.gemini', 'config', 'rules');
+  await mkdir(agyRulesDir, { recursive: true });
+  const ruleFile = join(agyRulesDir, 'pier-sync-rule-adopted-note.md');
+  const originalRaw = '# Pre-adopt Agy rule\nOriginal content.\n';
+  await writeFile(ruleFile, originalRaw, 'utf8');
+
+  const hub = await createPierHub({
+    stateDir: hubDir,
+    bindings: [{ adapter: fakeAdapter('codex'), source: join(hubHome, '.codex') }],
+    plugins: [createSyncPlugin({ homeDir: hubHome, os: 'linux' })],
+  });
+  t.after(() => hub.close());
+  await hub.app.ready();
+
+  const origin = await hub.listen();
+  const adminAuth = { authorization: `Bearer ${hub.masterToken}` };
+  const node = createPierNode({
+    stateDir: devEnv.stateDir,
+    name: 'adopt-rollback-node',
+    bindings: [{ adapter: fakeAdapter('agy'), source: devEnv.agyCliHome }],
+    plugins: [createSyncPlugin({ homeDir: devEnv.homeDir, os: 'linux' })],
+  });
+  t.after(() => node.close());
+  await node.pairWithCode({ origin, code: (await hub.issuePairCode({ origin })).code });
+  await waitFor(() => hub.hub.online(node.deviceId));
+
+  // Hub creates colliding rule -> apply creates unmanaged_collision -> adopt_device wraps file & saves rollback snapshot
+  await hub.app.inject({
+    method: 'POST',
+    url: '/api/sync/assets',
+    headers: adminAuth,
+    payload: {
+      kind: 'rule',
+      key: 'adopted-note',
+      payload: { content: 'Hub initial placeholder' },
+      scope: { runtimeIds: ['agy'] },
+    },
+  });
+  const pColl = (
+    (
+      await hub.app.inject({
+        method: 'POST',
+        url: '/api/sync/plans',
+        headers: adminAuth,
+        payload: { deviceIds: [node.deviceId] },
+      })
+    ).json() as { plan: SyncPlan }
+  ).plan;
+  const aColl = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/plans/${pColl.id}/apply`,
+    headers: adminAuth,
+  });
+  const collision = (aColl.json() as { conflicts: SyncConflict[] }).conflicts.find(
+    (c) => c.key === 'adopted-note' && c.reason === 'unmanaged_collision',
+  )!;
+  assert.ok(collision);
+
+  const adoptRes = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/conflicts/${collision.id}/resolve`,
+    headers: adminAuth,
+    payload: { resolution: 'adopt_device' },
+  });
+  assert.equal(adoptRes.statusCode, 200, adoptRes.body);
+
+  // Append hand-written notes before & after the adopted managed block
+  const afterAdoptText = await readFile(ruleFile, 'utf8');
+  const topNote = '# Hand-written header\nKeep top note.\n\n';
+  const bottomNote = '\n# Hand-written footer\nKeep bottom note.\n';
+  await writeFile(ruleFile, topNote + afterAdoptText + bottomNote, 'utf8');
+
+  // Roll back the adopt snapshot -> original rule restored AND outside hand-written notes preserved!
+  const snapsRes = await hub.app.inject({
+    method: 'GET',
+    url: `/api/sync/snapshots?deviceId=${encodeURIComponent(node.deviceId)}`,
+    headers: adminAuth,
+  });
+  const adoptSnap = (snapsRes.json() as { snapshots: SyncSnapshot[] }).snapshots.find(
+    (s) => s.kind === 'markdown-adopt',
+  )!;
+  assert.ok(adoptSnap);
+
+  const rbRes = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/snapshots/${encodeURIComponent(adoptSnap.id)}/rollback`,
+    headers: adminAuth,
+  });
+  assert.equal(rbRes.statusCode, 200, rbRes.body);
+  const afterRollbackText = await readFile(ruleFile, 'utf8');
+  assert.ok(
+    afterRollbackText.includes('Original content.'),
+    'original adopted rule must be restored',
+  );
+  assert.ok(
+    afterRollbackText.includes('Keep top note.'),
+    'prepended hand-written note must survive rollback',
+  );
+  assert.ok(
+    afterRollbackText.includes('Keep bottom note.'),
+    'appended hand-written note must survive rollback',
+  );
+  assert.equal(afterRollbackText.includes('<!-- pier-sync:begin -->'), false);
 });

@@ -25,6 +25,8 @@ import type {
   PluginWorkspaceInfo,
 } from '@ai-pier/core/plugin';
 import {
+  buildQuestionCard,
+  notifyPrincipalKey,
   registerNotifyServer,
   type FeishuCardActionEvent,
   type FeishuCardJson,
@@ -689,9 +691,10 @@ test('multi-user multi-tab in-view presence silences only active viewer and neve
     headers: { 'x-test-principal': 'user-a', 'x-test-role': 'user' },
     payload: { tabId: 'tab-ttl', sessionId: 's-1', active: true },
   });
-  assert.equal(h.handle.presence.isViewing('user-a', 's-1'), true);
+  const userAKey = notifyPrincipalKey({ id: 'user-a', role: 'user' });
+  assert.equal(h.handle.presence.isViewing(userAKey, 's-1'), true);
   clock += 45_001;
-  assert.equal(h.handle.presence.isViewing('user-a', 's-1'), false);
+  assert.equal(h.handle.presence.isViewing(userAKey, 's-1'), false);
 });
 
 test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, approval guard, Matters resolve, and thread/DM routing', async (t) => {
@@ -1497,7 +1500,7 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
 
   // 3) Feishu Question card: form validation failure does NOT consume action, valid form succeeds, expired action rejected.
   const qSend = await notifyHandle.feishu.send({
-    principalId: 'admin',
+    principalId: notifyPrincipalKey({ id: 'admin', role: 'admin' }),
     subject: { id: 'admin', role: 'admin' },
     category: 'question',
     dedupeKey: 'question:s-q-form:qk-form',
@@ -1546,12 +1549,12 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
   assert.equal(badForm.toast?.type, 'error');
   assert.equal(badForm.card, undefined);
 
-  // Valid form submission succeeds!
+  // Valid form submission succeeds (using opaque option token)!
   const okForm = await tr.handlers!.onCardAction({
     header: { app_id: 'cli_int', tenant_key: 't-int' },
     context: { open_message_id: qCard.messageId },
     operator: { open_id: 'ou_admin_int' },
-    action: { value: submitVal, form_value: { q_0: 'safe' } },
+    action: { value: submitVal, form_value: { q_0: 'opt:1' } },
   });
   assert.ok(okForm.card);
   await notifyHandle.feishu.flushPendingActions();
@@ -1562,7 +1565,7 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
 
   // Expired card action is cleanly rejected.
   const expAction = notifyHandle.store.createFeishuAction({
-    principalId: 'admin',
+    principalId: notifyPrincipalKey({ id: 'admin', role: 'admin' }),
     appId: 'cli_int',
     tenantKey: 't-int',
     openId: 'ou_admin_int',
@@ -1591,7 +1594,7 @@ test('deferred startup reconcile prevents Fastify plugin boot deadlock when subs
   // Pre-seed an existing principal + subscription with NO watch_cursor (simulates daemon restart).
   const seedStore = new NotifyStore(stateDir);
   seedStore.touchSubject({ id: 'admin', role: 'admin' });
-  seedStore.upsertWebPushSubscription('admin', {
+  seedStore.upsertWebPushSubscription(notifyPrincipalKey({ id: 'admin', role: 'admin' }), {
     endpoint: 'https://fcm.googleapis.com/fcm/send/preseeded-sub-1',
     endpointHost: 'fcm.googleapis.com',
     p256dh:
@@ -1957,8 +1960,15 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
     url: '/api/notify/status',
     headers: { 'x-test-principal': 'user-b', 'x-test-role': 'admin' },
   });
-  assert.equal(h.handle.store.getFeishuBinding('user-b')?.subject.role, 'user');
-  assert.equal(h.handle.store.getPrincipalSubject('user-b')?.role, 'user');
+  assert.equal(
+    h.handle.store.getFeishuBinding(notifyPrincipalKey({ id: 'user-b', role: 'user' }))?.subject
+      .role,
+    'user',
+  );
+  assert.equal(
+    h.handle.store.getPrincipalSubject(notifyPrincipalKey({ id: 'user-b', role: 'user' }))?.role,
+    'user',
+  );
 
   // Default matter target without supervisorSessionId and without agent/cwd MUST fail 400.
   const badMatterTarget = await h.app.inject({
@@ -2043,7 +2053,10 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
     { key: 'ap-fs-err', title: 'Approve', description: 'desc', choices: ['accept'] },
   ]);
   await h.emitBatch([{ type: 'approval.requested', sessionId: 's-fs-err', source: 'native' }]);
-  assert.equal(h.handle.store.deliveryStats('user-b').failed, 1);
+  assert.equal(
+    h.handle.store.deliveryStats(notifyPrincipalKey({ id: 'user-b', role: 'user' })).failed,
+    1,
+  );
   tr.sendCard = origSendCard;
 
   // Hub -> Node transition while a batch is in-flight aborts outbound Feishu send and never recreates transport.
@@ -2104,16 +2117,17 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
     isActive: true,
   });
   await new Promise((r) => setTimeout(r, 20));
+  const userBKey = notifyPrincipalKey({ id: 'user-b', role: 'user' });
   assert.notEqual(mainSlot.instanceKey, sideSlot.instanceKey);
-  assert.equal(h.handle.presence.isViewing('user-b', 's-main'), true);
-  assert.equal(h.handle.presence.isViewing('user-b', 's-side'), true);
+  assert.equal(h.handle.presence.isViewing(userBKey, 's-main'), true);
+  assert.equal(h.handle.presence.isViewing(userBKey, 's-side'), true);
 
   // Deactivating / disposing side thread must NOT clear main thread's presence.
   sideSlot.update({ session: makeDetail('s-side', 'idle').session, isActive: false });
   sideSlot.dispose();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h.handle.presence.isViewing('user-b', 's-side'), false);
-  assert.equal(h.handle.presence.isViewing('user-b', 's-main'), true);
+  assert.equal(h.handle.presence.isViewing(userBKey, 's-side'), false);
+  assert.equal(h.handle.presence.isViewing(userBKey, 's-main'), true);
   mainSlot.dispose();
 });
 
@@ -2247,10 +2261,24 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
   });
 
   // Persisted background subjects: sso-admin narrowed to 'user', standalone local admin remains 'admin'.
-  assert.equal(h.handle.store.getPrincipalSubject('sso-admin')?.role, 'user');
-  assert.equal(h.handle.store.getFeishuBinding('sso-admin')?.subject.role, 'user');
-  assert.equal(h.handle.store.getPrincipalSubject('admin')?.role, 'admin');
-  assert.equal(h.handle.store.getFeishuBinding('admin')?.subject.role, 'admin');
+  assert.equal(
+    h.handle.store.getPrincipalSubject(notifyPrincipalKey({ id: 'sso-admin', role: 'user' }))?.role,
+    'user',
+  );
+  assert.equal(
+    h.handle.store.getFeishuBinding(notifyPrincipalKey({ id: 'sso-admin', role: 'user' }))?.subject
+      .role,
+    'user',
+  );
+  assert.equal(
+    h.handle.store.getPrincipalSubject(notifyPrincipalKey({ id: 'admin', role: 'admin' }))?.role,
+    'admin',
+  );
+  assert.equal(
+    h.handle.store.getFeishuBinding(notifyPrincipalKey({ id: 'admin', role: 'admin' }))?.subject
+      .role,
+    'admin',
+  );
 
   // Trigger approval event + click Feishu card + thread reply for sso-admin -> every requestAs uses role='user',
   // while standalone local admin's background requestAs uses role='admin'.
@@ -2395,8 +2423,9 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
     assert.ok(!json.includes(secretSk), `${label} card leaked sk- token`);
     assert.ok(!json.includes(secretGhp), `${label} card leaked ghp_ token`);
   }
-  // Original server option value is preserved in select_static value field for valid submission.
-  assert.ok(JSON.stringify(formQuestionCard).includes('"value":"raw_server_option_value"'));
+  // Form select_static sends opaque index tokens instead of raw option values (restored server-side on submit).
+  assert.ok(JSON.stringify(formQuestionCard).includes('"value":"opt:0"'));
+  assert.equal(JSON.stringify(formQuestionCard).includes('raw_server_option_value'), false);
 
   // 4a) Rotating appSecret on the SAME appId preserves binding; switching to a DIFFERENT appId invalidates binding.
   const rotateSameApp = await h.app.inject({
@@ -2407,7 +2436,10 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
   });
   assert.equal(rotateSameApp.statusCode, 200);
   assert.equal(rotateSameApp.json<{ binding: { bound: boolean } }>().binding.bound, true);
-  assert.equal(h.handle.feishu.isConfiguredFor('admin'), true);
+  assert.equal(
+    h.handle.feishu.isConfiguredFor(notifyPrincipalKey({ id: 'admin', role: 'admin' })),
+    true,
+  );
   const testSameApp = await h.app.inject({
     method: 'POST',
     url: '/api/notify/test',
@@ -2430,7 +2462,10 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
   const switchBody = switchApp.json<{ binding: { bound: boolean; rebindRequired?: boolean } }>();
   assert.equal(switchBody.binding.bound, false);
   assert.equal(switchBody.binding.rebindRequired, true);
-  assert.equal(h.handle.feishu.isConfiguredFor('admin'), false);
+  assert.equal(
+    h.handle.feishu.isConfiguredFor(notifyPrincipalKey({ id: 'admin', role: 'admin' })),
+    false,
+  );
 
   const statusAfterSwitch = (
     await h.app.inject({
@@ -2591,8 +2626,161 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
     'group chat must never receive replies',
   );
   assert.equal(
-    h.handle.feishu.isConfiguredFor('admin'),
+    h.handle.feishu.isConfiguredFor(notifyPrincipalKey({ id: 'admin', role: 'admin' })),
     false,
     'pair code sent in group chat must NOT redeem binding',
   );
+
+  // Regression: external user with id='admin' & role='user' MUST be strictly isolated from standalone local admin.
+  const extAdminPair = await h.app.inject({
+    method: 'POST',
+    url: '/api/notify/feishu/pair-code',
+    headers: { 'x-test-principal': 'admin', 'x-test-role': 'user' },
+  });
+  assert.equal(extAdminPair.statusCode, 200);
+  await h.handle.feishu.handleInboundMessage({
+    app_id: 'cli_app_v2',
+    tenant_key: 'tenant-1',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_ext_user_admin' } },
+    message: {
+      message_id: 'om_ext_admin_pair',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: extAdminPair.json<{ code: string }>().code }),
+    },
+  });
+
+  const localAdminPair = await h.app.inject({
+    method: 'POST',
+    url: '/api/notify/feishu/pair-code',
+    headers: { 'x-test-principal': 'admin', 'x-test-role': 'admin' },
+  });
+  assert.equal(localAdminPair.statusCode, 200);
+  await h.handle.feishu.handleInboundMessage({
+    app_id: 'cli_app_v2',
+    tenant_key: 'tenant-1',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_local_admin_owner' } },
+    message: {
+      message_id: 'om_local_admin_pair',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: localAdminPair.json<{ code: string }>().code }),
+    },
+  });
+
+  // Standalone local admin touching status/presence MUST NOT upgrade external user:admin binding subject to role='admin'!
+  await h.app.inject({
+    method: 'GET',
+    url: '/api/notify/status',
+    headers: { 'x-test-principal': 'admin', 'x-test-role': 'admin' },
+  });
+  await h.app.inject({
+    method: 'POST',
+    url: '/api/notify/presence',
+    headers: { 'x-test-principal': 'admin', 'x-test-role': 'admin' },
+    payload: { tabId: 'tab-local', sessionId: 's-1', active: true },
+  });
+  const extKey = notifyPrincipalKey({ id: 'admin', role: 'user' });
+  const localKey = notifyPrincipalKey({ id: 'admin', role: 'admin' });
+  assert.notEqual(extKey, localKey);
+  assert.equal(h.handle.store.getFeishuBinding(extKey)?.subject.role, 'user');
+  assert.equal(h.handle.store.getFeishuBinding(extKey)?.openId, 'ou_ext_user_admin');
+  assert.equal(h.handle.store.getFeishuBinding(localKey)?.subject.role, 'admin');
+  assert.equal(h.handle.store.getFeishuBinding(localKey)?.openId, 'ou_local_admin_owner');
+
+  // External user:admin deleting its binding MUST NOT delete standalone local admin's binding!
+  const extDel = await h.app.inject({
+    method: 'DELETE',
+    url: '/api/notify/feishu/binding',
+    headers: { 'x-test-principal': 'admin', 'x-test-role': 'user' },
+  });
+  assert.equal(extDel.statusCode, 200);
+  assert.equal(h.handle.store.getFeishuBinding(extKey), undefined);
+  assert.equal(h.handle.store.getFeishuBinding(localKey)?.openId, 'ou_local_admin_owner');
+
+  // Regression: Feishu question form sends opaque option tokens (never raw sensitive values)
+  // and resolves single-select + multi-select callbacks back to original server-side option values.
+  const sensitivePending = {
+    key: 'qk-sensitive-form',
+    turnId: 'turn-q-sec',
+    blocking: true,
+    skip: 'decline' as const,
+    questions: [
+      {
+        id: 'q_single',
+        title: 'Choose credential source',
+        allowCustom: true,
+        options: [
+          { label: 'Use password=exampleOnly', value: 'password=exampleOnly' },
+          { label: 'Use safe env', value: 'env_safe' },
+        ],
+      },
+      {
+        id: 'q_multi',
+        title: 'Choose extra targets',
+        multiple: true,
+        allowCustom: false,
+        options: [
+          { label: 'DB_PASSWORD=topSecret99', value: 'DB_PASSWORD=topSecret99' },
+          { label: 'Cache node', value: 'cache_node' },
+        ],
+      },
+    ],
+  };
+  const renderedFormCard = buildQuestionCard({
+    actionId: 'act-sec-form',
+    sessionTitle: 'Sensitive Form',
+    question: { sessionId: 's-sec-form', pending: sensitivePending },
+  });
+  const formCardJson = JSON.stringify(renderedFormCard);
+  assert.ok(
+    !formCardJson.includes('exampleOnly'),
+    'form card must never leak raw single-select value',
+  );
+  assert.ok(
+    !formCardJson.includes('topSecret99'),
+    'form card must never leak raw multi-select value',
+  );
+  assert.ok(formCardJson.includes('"opt:0"'), 'form card must use opaque option index tokens');
+
+  const requestCallsBefore = h.requestAsCalls.length;
+  const sendSecForm = await h.handle.feishu.send({
+    principalId: localKey,
+    subject: { id: 'admin', role: 'admin' },
+    category: 'question',
+    dedupeKey: 'question:s-sec-form:qk-sensitive-form',
+    sessionId: 's-sec-form',
+    title: 'Sensitive Form',
+    summary: 'Answer questions',
+    question: { sessionId: 's-sec-form', pending: sensitivePending },
+  });
+  assert.equal(sendSecForm.delivered, true);
+  const sentFormCard = activeTransport.sentCards.at(-1)!;
+  assert.ok(!JSON.stringify(sentFormCard.card).includes('exampleOnly'));
+  assert.ok(!JSON.stringify(sentFormCard.card).includes('topSecret99'));
+  const secFormEl = (
+    sentFormCard.card.elements as Array<{
+      tag: string;
+      elements?: Array<{ tag: string; value?: { actionId?: string; optionIndex?: number } }>;
+    }>
+  ).find((e) => e.tag === 'form')!;
+  const secSubmitVal = secFormEl.elements!.find((e) => e.tag === 'button')!.value!;
+  const secSubmitResp = await activeTransport.handlers!.onCardAction({
+    header: { app_id: 'cli_app_v2', tenant_key: 'tenant-1' },
+    context: { open_message_id: sentFormCard.messageId },
+    operator: { open_id: 'ou_local_admin_owner' },
+    action: { value: secSubmitVal, form_value: { q_0: 'opt:0', q_1: ['opt:0', 'opt:1'] } },
+  });
+  assert.ok(secSubmitResp.card);
+  assert.ok(!JSON.stringify(secSubmitResp.card).includes('exampleOnly'));
+  assert.ok(!JSON.stringify(secSubmitResp.card).includes('topSecret99'));
+  await h.handle.feishu.flushPendingActions();
+  const answerCalls = h.requestAsCalls
+    .slice(requestCallsBefore)
+    .filter((call) => call.input.url.endsWith('/questions/answer'));
+  assert.equal(answerCalls.length, 1);
+  assert.deepEqual((answerCalls[0]!.input.payload as Record<string, unknown>).answers, {
+    q_single: ['password=exampleOnly'],
+    q_multi: ['DB_PASSWORD=topSecret99', 'cache_node'],
+  });
 });

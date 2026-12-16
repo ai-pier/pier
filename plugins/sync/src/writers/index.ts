@@ -292,42 +292,71 @@ export async function resolveRuntimeTargets(
 
     if (src.agent === 'agy' || src.agent === 'agy-app') {
       const resolvedSrc = isAbsolute(src.source) ? resolve(src.source) : '';
-      const geminiRoot =
-        resolvedSrc && basename(dirname(resolvedSrc)) === '.gemini'
-          ? dirname(resolvedSrc)
-          : join(homeDir, '.gemini');
-      const configDir = join(geminiRoot, 'config');
+      const hasParent = Boolean(resolvedSrc && dirname(resolvedSrc) !== resolvedSrc);
+      let geminiRoot: string | undefined;
+      if (src.agent === 'agy') {
+        // Native Agy CLI passes `--gemini-dir dirname(profile)` (see @ai-pier/runtime-agy transport).
+        if (hasParent) {
+          geminiRoot = dirname(resolvedSrc);
+        }
+      } else if (hasParent && basename(dirname(resolvedSrc)) === '.gemini') {
+        // Agy App shares `<geminiDir>/config` when its profile lives under `.gemini/<appDataDir>`;
+        // custom non-`.gemini` profiles have ambiguous config ownership unless explicitly overridden.
+        geminiRoot = dirname(resolvedSrc);
+      }
 
+      const configDir = geminiRoot ? join(geminiRoot, 'config') : undefined;
       const rulesDir = overrides['agy.rulesDir']
         ? resolve(overrides['agy.rulesDir'])
-        : join(configDir, 'rules');
-      await registerTarget(rulesDir, {
-        runtimeIds: [src.agent],
-        sourceIds: [src.sourceId],
-        format: 'markdown-dir',
-        filePath: rulesDir,
-      });
-
+        : configDir
+          ? join(configDir, 'rules')
+          : undefined;
       const skillsDir = overrides['agy.skillsDir']
         ? resolve(overrides['agy.skillsDir'])
-        : join(configDir, 'skills');
-      await registerTarget(skillsDir, {
-        runtimeIds: [src.agent],
-        sourceIds: [src.sourceId],
-        format: 'skills-dir',
-        filePath: skillsDir,
-      });
-
+        : configDir
+          ? join(configDir, 'skills')
+          : undefined;
       const mcpFile = overrides['agy.mcpFile']
         ? resolve(overrides['agy.mcpFile'])
-        : join(configDir, 'mcp_config.json');
-      await registerTarget(dirname(mcpFile), {
-        runtimeIds: [src.agent],
-        sourceIds: [src.sourceId],
-        format: 'json-agy',
-        filePath: mcpFile,
-        supportsEnvVarRef,
-      });
+        : configDir
+          ? join(configDir, 'mcp_config.json')
+          : undefined;
+
+      if (!rulesDir && !skillsDir && !mcpFile) {
+        unsupportedSources.push({
+          agent: src.agent,
+          sourceId: src.sourceId,
+          source: src.source,
+          reason: src.agent === 'agy-app' ? 'ambiguous_agy_app_profile' : 'ambiguous_agy_profile',
+        });
+        continue;
+      }
+
+      if (rulesDir) {
+        await registerTarget(rulesDir, {
+          runtimeIds: [src.agent],
+          sourceIds: [src.sourceId],
+          format: 'markdown-dir',
+          filePath: rulesDir,
+        });
+      }
+      if (skillsDir) {
+        await registerTarget(skillsDir, {
+          runtimeIds: [src.agent],
+          sourceIds: [src.sourceId],
+          format: 'skills-dir',
+          filePath: skillsDir,
+        });
+      }
+      if (mcpFile) {
+        await registerTarget(dirname(mcpFile), {
+          runtimeIds: [src.agent],
+          sourceIds: [src.sourceId],
+          format: 'json-agy',
+          filePath: mcpFile,
+          supportsEnvVarRef,
+        });
+      }
       continue;
     }
 

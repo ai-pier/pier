@@ -67,18 +67,18 @@ pier plugin remove <id>
 pier connect --restart
 ```
 
-| Alias      | Package                    | Key CLI / MCP / Skill                                                                                        |
-| ---------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `matters`  | `@ai-pier/plugin-matters`  | Recursive goals, shared memory, zero-friction bootstrap & delegation playbooks (appended when installed)     |
-| `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|close`)                          |
-| `preview`  | `@ai-pier/plugin-preview`  | Cross-device loopback Dev Server headless preview (`pier preview`, 5 `preview_*` MCP tools)                  |
-| `files`    | `@ai-pier/plugin-files`    | Cross-device sandboxed file tree/search/edit (`pier files`, `files_*` MCP, standalone `ai-pier-files` Skill) |
-| `git`      | `@ai-pier/plugin-git`      | Cross-device Git diff review & local commit (`pier git`, `git_*` MCP, standalone `pier-git` Skill)           |
-| `screen`   | `@ai-pier/plugin-screen`   | Cross-device loopback VNC/RFB 3.3–3.8 observer (`pier screen status`, standalone `pier-screen` Skill)        |
-| `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron & one-shot scheduler (`pier cron`, 6 `cron_*` MCP tools, standalone `pier-cron` Skill)          |
-| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device Token analytics (`pier usage`, 3 `usage_*` MCP tools)                           |
-| `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & Feishu interactive cards (`pier notify`)                                            |
-| `sync`     | `@ai-pier/plugin-sync`     | Cross-device memory/skill/rule/MCP sync & rollback (`pier sync`, 4 `sync_*` MCP tools)                       |
+| Alias      | Package                    | Key CLI / MCP / Skill                                                                                                                |
+| ---------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `matters`  | `@ai-pier/plugin-matters`  | Recursive goals, shared memory, zero-friction bootstrap & delegation playbooks (appended when installed)                             |
+| `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|close`)                                                  |
+| `preview`  | `@ai-pier/plugin-preview`  | Cross-device loopback Dev Server headless preview (`pier preview`, 5 `preview_*` MCP tools)                                          |
+| `files`    | `@ai-pier/plugin-files`    | Cross-device sandboxed file tree/search/edit (`pier files`, `files_*` MCP, standalone `ai-pier-files` Skill)                         |
+| `git`      | `@ai-pier/plugin-git`      | Cross-device Git diff review & local commit (`pier git`, `git_*` MCP, standalone `pier-git` Skill)                                   |
+| `screen`   | `@ai-pier/plugin-screen`   | Cross-device loopback VNC/RFB 3.3–3.8 observer (`pier screen status`, standalone `pier-screen` Skill)                                |
+| `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron & one-shot scheduler (`pier cron`, 6 `cron_*` MCP tools, standalone `pier-cron` Skill)                                  |
+| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device Token analytics (`pier usage`, 3 `usage_*` MCP tools)                                                   |
+| `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & Feishu interactive cards (`pier notify`, read-only `notify_status` MCP)                                     |
+| `sync`     | `@ai-pier/plugin-sync`     | Cross-device memory/skill/rule/MCP sync & rollback (`pier sync`, 2 read-only MCP: `sync_status`/`sync_plan_get`, writes via Web/CLI) |
 
 Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
 

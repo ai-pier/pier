@@ -1454,14 +1454,38 @@ export function registerSyncDevice(
     } else if (snap.kind === 'markdown-adopt') {
       const current = await safeReadFile(allowedRoot, snap.filePath);
       const currentParsed = current !== null ? parseManagedMarkdown(current) : null;
-      if ((currentParsed?.block ?? null) !== snap.afterManagedBlock) {
+      if (!currentParsed?.hasBlock || currentParsed.block !== snap.afterManagedBlock) {
         throw new PierError(
           'rollback_conflict',
           `文件 ${snap.filePath} 的受管区块在接管后被手工修改，已拒绝覆盖回滚。`,
           409,
         );
       }
-      await atomicWriteFile(allowedRoot, snap.filePath, snap.beforeRawText);
+      const { before, after } = currentParsed;
+      let restored: string;
+      if (before === '' && (after === '' || after === '\n' || after === '\r\n')) {
+        restored = snap.beforeRawText;
+      } else {
+        const needLeadingSep =
+          before.length > 0 && !before.endsWith('\n') && !snap.beforeRawText.startsWith('\n');
+        const trimmedAfter =
+          snap.beforeRawText.endsWith('\r\n') && after.startsWith('\r\n')
+            ? after.slice(2)
+            : snap.beforeRawText.endsWith('\n') && after.startsWith('\n')
+              ? after.slice(1)
+              : after;
+        const needTrailingSep =
+          trimmedAfter.length > 0 &&
+          !snap.beforeRawText.endsWith('\n') &&
+          !trimmedAfter.startsWith('\n');
+        restored =
+          before +
+          (needLeadingSep ? '\n' : '') +
+          snap.beforeRawText +
+          (needTrailingSep ? '\n' : '') +
+          trimmedAfter;
+      }
+      await atomicWriteFile(allowedRoot, snap.filePath, restored);
     } else if (snap.kind === 'json-claude' || snap.kind === 'json-agy') {
       await rollbackJsonMcpFile(allowedRoot, snap);
     } else if (snap.kind === 'toml-codex') {

@@ -257,9 +257,10 @@ export function buildQuestionCard(input: {
             tag: 'plain_text',
             content: q.multiple ? '选择一个或多个选项' : '请选择一个选项',
           },
-          options: q.options.map((opt) => ({
+          options: q.options.map((opt, optionIndex) => ({
             text: { tag: 'plain_text', content: truncate(scrubSensitiveTokens(opt.label), 60) },
-            value: opt.value,
+            // Use opaque index tokens instead of raw option values so sensitive values are never sent to Feishu.
+            value: `opt:${optionIndex}`,
           })),
         });
       }

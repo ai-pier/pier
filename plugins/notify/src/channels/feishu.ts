@@ -416,8 +416,24 @@ function buildQuestionResponseFromCallback(
       answers: { [q.id]: [opt.value] },
     };
     validateQuestionResponse(pending, response);
-    return { response, summary: opt.label };
+    return { response, summary: scrubSensitiveTokens(opt.label) };
   }
+
+  const resolveOptionToken = (
+    q: PendingQuestion['questions'][number],
+    raw: string,
+  ): { value: string; label: string } => {
+    const match = /^opt:(\d+)$/.exec(raw);
+    if (!match) {
+      throw new PierError('invalid_request', '所选回答选项无效。', 400);
+    }
+    const idx = Number(match[1]);
+    const opt = Number.isInteger(idx) ? q.options?.[idx] : undefined;
+    if (!opt) {
+      throw new PierError('invalid_request', '所选回答选项无效。', 400);
+    }
+    return { value: opt.value, label: scrubSensitiveTokens(opt.label) };
+  };
 
   const answers: Record<string, string[]> = {};
   const summaries: string[] = [];
@@ -426,12 +442,19 @@ function buildQuestionResponseFromCallback(
     const rawSelected = formValue?.[`q_${i}`];
     const rawCustom = formValue?.[`q_${i}_custom`];
     const selectedValues: string[] = [];
+    const selectedLabels: string[] = [];
     if (Array.isArray(rawSelected)) {
       for (const item of rawSelected) {
-        if (typeof item === 'string' && item.trim()) selectedValues.push(item.trim());
+        if (typeof item === 'string' && item.trim()) {
+          const resolved = resolveOptionToken(q, item.trim());
+          selectedValues.push(resolved.value);
+          selectedLabels.push(resolved.label);
+        }
       }
     } else if (typeof rawSelected === 'string' && rawSelected.trim()) {
-      selectedValues.push(rawSelected.trim());
+      const resolved = resolveOptionToken(q, rawSelected.trim());
+      selectedValues.push(resolved.value);
+      selectedLabels.push(resolved.label);
     }
     const customText = typeof rawCustom === 'string' ? rawCustom.trim() : '';
     if (customText) {
@@ -440,11 +463,13 @@ function buildQuestionResponseFromCallback(
       } else {
         selectedValues.push(customText);
       }
-      summaries.push(customText);
+      summaries.push(scrubSensitiveTokens(customText));
     }
     if (selectedValues.length > 0) {
       answers[q.id] = selectedValues;
-      summaries.push(selectedValues.join(', '));
+      if (selectedLabels.length > 0) {
+        summaries.push(selectedLabels.join(', '));
+      }
     }
   }
   const response: QuestionResponse = {
@@ -950,8 +975,8 @@ export class FeishuChannel implements NotifyChannel {
           kind: 'escalation',
           escalation,
           optionIndex,
-          optionText: optText,
-          summary: optText,
+          optionText: scrubSensitiveTokens(optText),
+          summary: scrubSensitiveTokens(optText),
         };
       }
     } catch (err) {

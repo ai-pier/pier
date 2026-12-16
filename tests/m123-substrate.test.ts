@@ -2117,3 +2117,138 @@ test('PWA sw.js notificationclick only reuses top-level main console windows and
   assert.deepEqual(focusedUrls, ['https://pier.example.com/?view=console#session=old']);
   assert.equal(postedMessages.length, 1);
 });
+
+test('Matters PATCH emits fresh delegation.escalated when escalationRevision changes while already needs-human', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-matters-patch-esc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const app = Fastify();
+  const emitted: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  const host = {
+    pluginId: 'matters',
+    stateDir: dir,
+    registerRoutes(register: (api: unknown) => void) {
+      app.register(
+        async (api) => {
+          register(api);
+        },
+        { prefix: '/api' },
+      );
+    },
+    registerAgentTool() {},
+    registerSessionHook() {},
+    registerAttentionProvider() {},
+    onEvent: () => () => {},
+    onHumanSend: () => () => {},
+    onSessionCreated: () => () => {},
+    registerCreatePromptContributor() {},
+    registerSendPromptContributor() {},
+    listSessions: async () => ({ sessions: [], revision: 1, devices: [] }),
+    emitPluginEvent(event: { type: string; payload: Record<string, unknown> }) {
+      emitted.push(event);
+    },
+    notifyWorkspaceChange() {},
+    log() {},
+    getRequestPrincipal: () => ({ id: 'admin', role: 'admin' as const }),
+    authorizeResource: async () => true,
+    workspace: () => ({ role: 'hub' as const, workspaceId: 'ws-patch-esc', deviceId: 'local' }),
+    onWorkspaceChange: () => () => {},
+    captureSubject: () => ({ id: 'admin', role: 'admin' as const }),
+    requestAs: async () => ({}),
+    watchEvents: () => () => {},
+    async resolveSession(id: string) {
+      return {
+        id,
+        nativeId: id,
+        agent: 'codex',
+        title: id,
+        cwd: dir,
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' as const },
+      };
+    },
+    async inspectCreationCapabilities() {
+      return { canCreate: false, supportsPierMcp: false };
+    },
+    async createSession() {
+      throw new PierError('unsupported', 'unsupported', 501);
+    },
+    async sendCallbackMessage() {
+      throw new PierError('unsupported', 'unsupported', 501);
+    },
+    listDevices: () => [],
+  } as unknown as PierPluginServerHost;
+
+  const plugin = createMattersPlugin({ coalesceMs: 50 });
+  const handle = await plugin.server!(host);
+  t.after(async () => {
+    await handle?.close?.();
+    await app.close();
+  });
+  await app.ready();
+
+  const matter = (
+    await app.inject({
+      method: 'POST',
+      url: '/api/matters',
+      payload: { title: 'Patch Esc Matter' },
+    })
+  ).json() as { id: string };
+  const del = (
+    await app.inject({
+      method: 'POST',
+      url: '/api/matters/delegations',
+      payload: {
+        matterId: matter.id,
+        supervisorSessionId: 'codex.src.sup-1',
+        childSessionId: 'codex.src.child-1',
+        goal: 'Original goal',
+      },
+    })
+  ).json() as { id: string };
+
+  const esc = (
+    await app.inject({
+      method: 'POST',
+      url: `/api/matters/delegations/${del.id}/escalate`,
+      payload: { reason: 'Need choice', options: ['Option A', 'Option B'], toHuman: true },
+    })
+  ).json() as { escalationRevision: number; escalation: { raisedAt: string } };
+  assert.equal(esc.escalationRevision, 1);
+  assert.equal(
+    emitted.filter((e) => e.type === 'delegation.escalated').length,
+    1,
+    'initial escalation emits rev 1 event',
+  );
+
+  // PATCH options while already needs-human -> bumps escalationRevision to 2 AND emits fresh delegation.escalated!
+  const patchedOpts = (
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/matters/delegations/${del.id}`,
+      payload: {
+        escalation: {
+          reason: 'Updated choice',
+          options: ['Option B', 'Option A'],
+          raisedBy: 'coordinator',
+          raisedAt: esc.escalation.raisedAt,
+        },
+      },
+    })
+  ).json() as { escalationRevision: number };
+  assert.equal(patchedOpts.escalationRevision, 2);
+  const escEventsAfterOpts = emitted.filter((e) => e.type === 'delegation.escalated');
+  assert.equal(escEventsAfterOpts.length, 2);
+  assert.equal(escEventsAfterOpts[1]!.payload.escalationRevision, 2);
+
+  // PATCH unrelated goal field without changing options/supervisor -> must NOT emit duplicate escalation event!
+  const patchedGoal = (
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/matters/delegations/${del.id}`,
+      payload: { goal: 'Clarified goal' },
+    })
+  ).json() as { escalationRevision: number };
+  assert.equal(patchedGoal.escalationRevision, 2);
+  assert.equal(emitted.filter((e) => e.type === 'delegation.escalated').length, 2);
+});

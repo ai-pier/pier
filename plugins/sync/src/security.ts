@@ -26,6 +26,9 @@ const SENSITIVE_HEADER_PATTERN =
 const SENSITIVE_QUERY_PARAM_PATTERN =
   /^(token|key|api_key|apikey|secret|password|passwd|auth|access_token|client_secret|sig|signature)$/i;
 
+const SENSITIVE_ARG_FLAG_PATTERN =
+  /^--?(?:[a-z0-9._-]+[-_])?(?:password|passwd|pwd|pass|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|passphrase|credential|credentials|auth[-_]?token|bearer[-_]?token)$/i;
+
 const AUTH_HEADER_ENV_REF_PATTERN = /^(?:(?:Bearer|Basic|Token)\s+)?\$\{[A-Z_][A-Z0-9_]*\}$/;
 
 const KNOWN_SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
@@ -130,10 +133,44 @@ function scanMcpPayload(payload: McpPayload, findings: SecretFinding[]) {
   if (payload.transport === 'stdio') {
     const cmdKnown = detectKnownSecretPattern(payload.command);
     if (cmdKnown) findings.push({ field: 'mcp.command', reason: `detected ${cmdKnown}` });
-    for (const [idx, arg] of (payload.args ?? []).entries()) {
+    const args = payload.args ?? [];
+    for (let idx = 0; idx < args.length; idx++) {
+      const arg = args[idx]!;
       const trimmedArg = arg.trim();
-      const flagValMatch = /^--?[a-z0-9._-]+=(.+)$/i.exec(trimmedArg);
-      const urlCandidate = flagValMatch ? flagValMatch[1] : trimmedArg;
+      const flagValMatch = /^(--?[a-z0-9._-]+)=(.*)$/i.exec(trimmedArg);
+      if (flagValMatch) {
+        const flagName = flagValMatch[1]!;
+        const flagValue = flagValMatch[2]!.trim();
+        if (SENSITIVE_ARG_FLAG_PATTERN.test(flagName)) {
+          if (!envVarRefPattern.test(flagValue) && !AUTH_HEADER_ENV_REF_PATTERN.test(flagValue)) {
+            findings.push({
+              field: `mcp.args[${idx}]`,
+              reason: `sensitive CLI argument ${flagName} must use \${ENV_VAR} instead of plaintext`,
+            });
+          }
+          continue;
+        }
+      } else if (SENSITIVE_ARG_FLAG_PATTERN.test(trimmedArg)) {
+        const nextArg = args[idx + 1];
+        if (nextArg !== undefined) {
+          const nextTrimmed = nextArg.trim();
+          const looksLikeLongFlag = /^--[a-z][a-z0-9._-]*$/i.test(nextTrimmed);
+          if (!looksLikeLongFlag) {
+            if (
+              !envVarRefPattern.test(nextTrimmed) &&
+              !AUTH_HEADER_ENV_REF_PATTERN.test(nextTrimmed)
+            ) {
+              findings.push({
+                field: `mcp.args[${idx + 1}]`,
+                reason: `sensitive CLI argument ${trimmedArg} must use \${ENV_VAR} instead of plaintext`,
+              });
+            }
+            idx += 1;
+            continue;
+          }
+        }
+      }
+      const urlCandidate = flagValMatch ? flagValMatch[2]!.trim() : trimmedArg;
       if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i.test(urlCandidate)) {
         findings.push({
           field: `mcp.args[${idx}]`,

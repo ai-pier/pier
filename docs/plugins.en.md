@@ -4,12 +4,12 @@
 
 The Pier core substrate (`@ai-pier/cli`, `createPierHub`, `Dockerfile.hub`) loads **zero capability plugins by default**. When bootstrapping with the one-command installer `npx -y @ai-pier/setup`, the recommended official plugins (`matters`, `terminal`, `preview`) and bundled Skill are installed automatically for out-of-the-box convenience (pass `--minimal` or `--no-plugins` to keep zero plugins). A plugin package can contribute HTTP routes, session hooks, MCP tools, CLI commands, Skill sections and browser UI. Install trusted code only. Plugins share the Node process or browser origin. Native runtimes retain ownership of their sessions and profiles.
 
-## Official Plugin Suite (8 Built-In Alias Packages)
+## Official Plugin Suite (10 Built-In Alias Packages)
 
-All 8 official plugins implement `PierPlugin v1` with zero core coupling and can be installed individually or all at once in a single command:
+All 10 official plugins implement `PierPlugin v1` with zero core coupling and can be installed individually or all at once in a single command:
 
 ```sh
-pier plugin add matters terminal preview files git screen cron usage
+pier plugin add matters terminal preview files git screen cron usage notify sync
 pier connect --restart
 pier skill install --target all
 ```
@@ -24,8 +24,8 @@ pier skill install --target all
 | `screen`   | `@ai-pier/plugin-screen`   | Cross-device read-only / interactive remote desktop (VNC over outbound WSS, RFB 3.3/3.7/3.8, loopback-only anti-SSRF, server-enforced View-Only filter, screenshot capture)                                    | `pier screen`   | Standalone `pier-screen` Skill                                                               | Local & cross-device (`node()` + outbound `openDeviceStream`); right workbench **Tools** menu                                                          |
 | `cron`     | `@ai-pier/plugin-cron`     | Zero-dependency 5-field Cron (IANA timezone/DST) & one-shot scheduler with SQLite persistence & reentrancy lock; wakes existing or safely spawns new sessions                                                  | `pier cron`     | 6 `cron_*` MCP tools (2 read + 4 write); standalone `pier-cron` Skill                        | Targets local or paired online devices; primary left-rail view (`placement: 'primary'`)                                                                |
 | `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device federated Token usage analytics across Claude Code, Codex & Agy (zero secrets/transcripts, 4+2 orthogonal metrics)                                                                | `pier usage`    | 3 read-only MCP (`usage_summary`/`usage_timeseries`/`usage_session`); merged into Skill      | Local & cross-device incremental federation (`node()` RPC); left-rail **More** & `⌘K` (`placement: 'secondary'`) + React `/ui` & Vue `/vue` dashboards |
-| `notify`   | `@ai-pier/plugin-notify`   | Anti-disturbance proactive notifications & mobile decision loop (approvals, questions, Matter escalations & long turns, in-view presence silencing, PWA Web Push + Feishu WSClient interactive cards)          | `pier notify`   | Merged into `ai-pier` Skill                                                                  | Active on Hub only; **Settings → Plugins** (`settings.plugin`) + `thread.top` presence heartbeat                                                       |
-| `sync`     | `@ai-pier/plugin-sync`     | Cross-device bidirectional sync for memories, skills, rules & typed MCP configs (Hub canonical store + optional private Git one-way backup, 3-way merge, zero-pollution surgical writers & lossless rollback)  | `pier sync`     | 4 MCP tools (`sync_status`/`sync_plan`/`sync_apply`/`sync_conflicts`); merged into Skill     | Local & cross-device (isomorphic `node()` RPC); **Settings → Plugins** (`settings.plugin`)                                                             |
+| `notify`   | `@ai-pier/plugin-notify`   | Anti-disturbance proactive notifications & mobile decision loop (approvals, questions, Matter escalations & long turns, in-view presence silencing, PWA Web Push + Feishu WSClient interactive cards)          | `pier notify`   | 1 read-only MCP (`notify_status`); merged into `ai-pier` Skill                               | Active on Hub only; **Settings → Plugins** (`settings.plugin`) + `thread.top` presence heartbeat                                                       |
+| `sync`     | `@ai-pier/plugin-sync`     | Cross-device bidirectional sync for memories, skills, rules & typed MCP configs (Hub canonical store + optional private Git one-way backup, 3-way merge, zero-pollution surgical writers & lossless rollback)  | `pier sync`     | 2 read-only MCP (`sync_status`/`sync_plan_get`, writes via Web/CLI); merged into Skill       | Local & cross-device (isomorphic `node()` RPC); **Settings → Plugins** (`settings.plugin`)                                                             |
 
 ## Install and migrate
 
@@ -36,8 +36,8 @@ To expose a **Configure** button, call `host.registerSlot('settings.plugin', mou
 Easiest way: let your Agent install and reload them, or run in your terminal:
 
 ```sh
-# Install all 8 official plugins at once (or pick any subset of aliases)
-pier plugin add matters terminal preview files git screen cron usage
+# Install all 10 official plugins at once (or pick any subset of aliases)
+pier plugin add matters terminal preview files git screen cron usage notify sync
 pier connect --restart
 pier skill install --target all
 ```
