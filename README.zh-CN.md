@@ -13,6 +13,7 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 <p>
   <a href="https://ai-pier.github.io/pier/?lang=zh"><strong>在线文档站</strong></a> &nbsp;·&nbsp;
   <a href="https://ai-pier.github.io/pier/demo/?lang=zh"><strong>在线交互 Demo</strong></a> &nbsp;·&nbsp;
+  <a href="./docs/matters.md"><strong>主控 + 事项最佳实践</strong></a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="#核心场景与能力样板间">核心场景</a> &nbsp;·&nbsp;
   <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
@@ -159,9 +160,11 @@ flowchart LR
 
 ---
 
-### 事项主控工作方式
+### 事项主控工作方式（实战最佳实践）
 
-Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
+> **推荐阅读**：直接查看完整指南 **[事项（Matters）、共享记忆与主控协调器最佳实践](./docs/matters.md)**，内含可直接复制的 5 套共享记忆模板、多路独立 `git worktree` 零冲突并行工作流、侧栏速切（`⌘J` / `Ctrl+J`、一键归档与 `清理 N`）、`PierSidePane` 终端/浏览器同屏检视及托管生命周期治理。
+
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters`（或 `@ai-pier/plugin-matters`，推荐搭配 `terminal`、`preview`），服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接即可获得只读 9 个、读写 25 个工具。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
 
 1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
 2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
@@ -280,7 +283,7 @@ pier share revoke "$SESSION_ID" "$SHARE_ID"
 | 主题                                | 简体中文                                                         | English                                                                |
 | ----------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | **使用会话工作区与单会话分享**      | [docs/workspace.md](./docs/workspace.md)                         | [docs/workspace.en.md](./docs/workspace.en.md)                         |
-| **多级事项分组、共享记忆与多主控**  | [docs/matters.md](./docs/matters.md)                             | [docs/matters.en.md](./docs/matters.en.md)                             |
+| **事项、共享记忆与主控最佳实践**    | [docs/matters.md](./docs/matters.md)                             | [docs/matters.en.md](./docs/matters.en.md)                             |
 | **多设备汇总中心与配对**            | [docs/multi-device.md](./docs/multi-device.md)                   | [docs/multi-device.en.md](./docs/multi-device.en.md)                   |
 | **零服务器多设备方案（Tailscale）** | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) |
 | **CLI、MCP 与 HTTP 接口参考**       | [docs/api.md](./docs/api.md)                                     | [docs/api.en.md](./docs/api.en.md)                                     |
