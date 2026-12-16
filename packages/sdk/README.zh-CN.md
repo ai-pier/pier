@@ -48,6 +48,7 @@ if (!session) {
 | 管理代理 API 网关与无损 Fork 切换通道      | `providers()` / `probeProviderDraft()` / `upsertProvider()` / `providerModels()` / `fork(id, requestId, options)` |
 | 跨端持久化清理 / 恢复失败状态提示          | `attentionDismissals()` / `dismissAttention(items)` / `restoreAttention(sessionIds)`                              |
 | 签发免密单会话能力凭证（嵌入式 UI）        | `issueSessionGrant(sessionId, opts)` / `listSessionGrants()` / `revokeSessionGrant()`                             |
+| 多组件共享单条 SSE 连接（引用计数与退避）  | `createSharedEventStream(client, options)`（`SharedEventStream`，支持按 `sessionId`/事件类型过滤）                |
 
 先从 `workspaceDevices()` 的 `devices` 取得完整设备 ID。以下代码可接在上例中，`deviceId` 来自调用方选择的设备。
 

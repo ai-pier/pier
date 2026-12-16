@@ -51,6 +51,7 @@ export interface StoredSessionShare extends SessionShare {
 export class SendJournal {
   private readonly db: DatabaseSync;
   private readonly locks: string;
+  private closed = false;
   readonly token: string;
   readonly directory: string;
 
@@ -814,7 +815,23 @@ export class SendJournal {
     return this.saveAttentionDismissals(current, scope);
   }
 
+  ping(): boolean {
+    if (this.closed) return false;
+    try {
+      return Boolean(this.db.prepare('SELECT 1 AS ok').get());
+    } catch {
+      return false;
+    }
+  }
+
   close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best-effort WAL checkpoint during shutdown.
+    }
     this.db.close();
   }
 }

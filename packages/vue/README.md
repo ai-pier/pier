@@ -68,7 +68,8 @@ const selectedId = ref('');
 ## Capabilities
 
 - **Scoped Slots**: Customize `user`, `answer`, `work`, `tool`, `reasoning`, `plan`, `notice`, `visualization`, and `attachment` on `MessageFlow`, plus `#leading` / `#trailing` on `RunningBar`.
+- **Clickable `@session` Mentions (`onOpenMention`)**: Pass `:on-open-mention` on `MessageFlow`, `PierSessionEmbed`, or `SubmissionPreview` to handle clicked `@Title` mention chips consistently with `@ai-pier/react`.
 - **Single-Block Embedding (`MessageBlock`)**: Keep your existing chat list/pagination and delegate individual messages, tool records, and custom cards to `MessageBlock`.
 - **Custom Card Registry (`createPierCards`)**: Register Vue components per `(type, version)` globally via `app.use(extensions)` or per session via `:extensions`.
-- **HTML Sandbox (`HtmlPreview` + `buildHtmlRuntime`)**: Copy sandbox assets during build with `import { buildHtmlRuntime } from '@ai-pier/vue/build-html-runtime'` and optionally configure `htmlRuntimeAssets` for subpath or CDN hosting.
+- **HTML Sandbox (`HtmlPreview` + Vite Plugin / `buildHtmlRuntime`)**: In Vite apps, add `pierHtmlRuntimePlugin()` from `@ai-pier/vue/vite` (`{ outDir?: string; base?: string }`, default `pier-html`) to serve QuickJS runtime assets with strict CSP in dev/preview and emit them on build automatically; for custom bundlers, call `await buildHtmlRuntime(distDir)` from `@ai-pier/vue/build-html-runtime`.
 - **Live Reference**: Open `/vue/#session=<SESSION_ID>` from a running Pier daemon (or see [vue-preview.ts](../../apps/web/src/vue-preview.ts) and [Host.vue](./test/fixtures/Host.vue)).

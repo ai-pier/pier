@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, stat, rename, mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -84,10 +85,49 @@ async function load(entry: Entry): Promise<PierPlugin> {
     );
   }
 }
+async function resolveEnvPluginModule(rawSpec: string): Promise<string> {
+  const expanded = expand(rawSpec.trim());
+  if (!expanded) throw new Error('Empty plugin specifier in PIER_PLUGINS');
+  if (isAbsolute(expanded)) {
+    if (!existsSync(expanded)) {
+      throw new Error('Missing plugin path from PIER_PLUGINS: ' + expanded);
+    }
+    return (await stat(expanded)).isDirectory() ? await resolvePackageEntry(expanded) : expanded;
+  }
+  const pkgName = NPM_SPEC_PATTERN.test(expanded) ? splitNpmSpec(expanded).name : expanded;
+  const localDir = join(process.cwd(), 'node_modules', pkgName);
+  if (existsSync(localDir) && (await stat(localDir)).isDirectory()) {
+    return await resolvePackageEntry(localDir);
+  }
+  for (const anchor of [join(process.cwd(), 'package.json'), import.meta.url]) {
+    try {
+      const req = createRequire(anchor);
+      return req.resolve(pkgName);
+    } catch {
+      /* try next resolver */
+    }
+  }
+  throw new Error(
+    `Cannot resolve plugin "${rawSpec}" from PIER_PLUGINS. Ensure it is installed (e.g. npm install ${pkgName}) or pass an absolute module path.`,
+  );
+}
+
 export async function loadServerPlugins(state: string, env = process.env) {
   const { entries } = await readEntries(state, env);
+  const envSpecs = (env.PIER_PLUGINS ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const allEntries: Entry[] = [...entries];
+  const seenModules = new Set(entries.map((entry) => entry.module));
+  for (const spec of envSpecs) {
+    const modulePath = await resolveEnvPluginModule(spec);
+    if (seenModules.has(modulePath)) continue;
+    seenModules.add(modulePath);
+    allEntries.push({ module: modulePath, source: spec });
+  }
   const plugins: PierPlugin[] = [];
-  for (const entry of entries) {
+  for (const entry of allEntries) {
     const plugin = await load(entry);
     if (plugins.some((p) => p.id === plugin.id)) throw new Error('Duplicate plugin: ' + plugin.id);
     const options = Object.freeze(entry.options ?? {});

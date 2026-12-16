@@ -78,6 +78,7 @@ export class EventStore {
   private readonly db: DatabaseSync;
   private readonly listeners = new Set<EventStoreListener>();
   private pendingNotifications: StoredEventRow[] | null = null;
+  private closed = false;
   readonly collectorLock: DatabaseSync;
   readonly epoch: string;
   constructor(dir: string) {
@@ -930,7 +931,22 @@ export class EventStore {
         } as PierEvent,
       }));
   }
+  ping(): boolean {
+    if (this.closed) return false;
+    try {
+      return Boolean(this.db.prepare('SELECT 1 AS ok').get());
+    } catch {
+      return false;
+    }
+  }
   close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best-effort WAL checkpoint during shutdown.
+    }
     this.collectorLock.close();
     this.db.close();
   }

@@ -77,6 +77,8 @@ test(
     await page.goto(host.origin);
 
     await page.getByText('A 的问题', { exact: true }).waitFor();
+    await page.getByRole('button', { name: /@设计评审/ }).click();
+    assert.equal(await page.getByLabel('打开引用').textContent(), 'codex.ref.A:设计评审');
     await page
       .getByRole('article', { name: 'answer' })
       .locator('strong')

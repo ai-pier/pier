@@ -8,7 +8,11 @@
   "exports": {
     ".": "./src/index.ts",
     "./styles.css": "./styles.css",
-    "./build-html-runtime": "./build-html-runtime.mjs"
+    "./build-html-runtime": "./build-html-runtime.mjs",
+    "./vite": {
+      "types": "./vite.d.mts",
+      "import": "./vite.mjs"
+    }
   },
   "peerDependencies": {
     "vue": "^3.3.8"

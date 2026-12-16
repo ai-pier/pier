@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Approval, Decision, Detail, LiveConversation, Receipt } from '@ai-pier/core';
+import type {
+  Approval,
+  Decision,
+  Detail,
+  LiveConversation,
+  ParsedSessionMention,
+  Receipt,
+} from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
@@ -44,6 +51,8 @@ export interface PierSessionEmbedProps {
   onTokenExpired?: () => void | Promise<string | undefined>;
   /** Fired after a reply is acknowledged by the origin device. */
   onSent?: (receipt: Receipt) => void;
+  /** Invoked when the user clicks an inline or trailing @session mention chip. */
+  onOpenMention?: (mention: ParsedSessionMention) => void;
   /** Fired on read/send/SSE errors. */
   onError?: (error: Error) => void;
   className?: string;
@@ -101,6 +110,7 @@ export function PierSessionEmbed({
   showHeader = true,
   onTokenExpired,
   onSent,
+  onOpenMention,
   onError,
   className,
 }: PierSessionEmbedProps) {
@@ -362,6 +372,7 @@ export function PierSessionEmbed({
               toolBodyLoader={client}
               htmlRuntimeAssets={htmlRuntimeAssets}
               renderers={renderers}
+              onOpenMention={onOpenMention}
             />
             <RunningBar activity={detail.session.activity} turns={detail.turns} />
           </>

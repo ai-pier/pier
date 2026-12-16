@@ -77,6 +77,14 @@ import type {
 } from '@ai-pier/core';
 export { pierMcpServers } from './mcp-config.ts';
 export type { PierMcpConfigOptions } from './mcp-config.ts';
+export {
+  SharedEventStream,
+  createSharedEventStream,
+  type PierEventStreamSource,
+  type SharedEventStreamOptions,
+  type SharedEventStreamState,
+  type SharedEventSubscriptionOptions,
+} from './shared-event-stream.ts';
 export type {
   PierEvent,
   PierObservation,

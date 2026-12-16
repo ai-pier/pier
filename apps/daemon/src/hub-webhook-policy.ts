@@ -8,6 +8,52 @@ import type {
   HubPrincipal,
 } from './hub-policy.ts';
 
+export const FORBIDDEN_WEBHOOK_FORWARD_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'host',
+  'content-length',
+  'content-type',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'te',
+  'trailer',
+  'upgrade',
+]);
+
+export const FORBIDDEN_WEBHOOK_FORWARD_PREFIXES: readonly string[] = ['x-forwarded-', 'x-pier-'];
+
+const HTTP_HEADER_NAME_PATTERN = /^[a-z0-9!#$%&'*+.^_`|~-]+$/;
+
+/**
+ * Returns true if a header name is unconditionally blocked from outbound webhook forwarding
+ * to prevent credential leaks, host/framing smuggling, or X-Pier-* signature spoofing.
+ */
+export function isForbiddenWebhookForwardHeader(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower || !HTTP_HEADER_NAME_PATTERN.test(lower)) return true;
+  if (FORBIDDEN_WEBHOOK_FORWARD_HEADERS.has(lower)) return true;
+  return FORBIDDEN_WEBHOOK_FORWARD_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+/**
+ * Case-insensitively normalize and sanitize configured webhook forward header names,
+ * silently dropping any empty, invalid, or hardcoded forbidden headers.
+ */
+export function normalizeWebhookForwardHeaders(headers?: readonly string[]): string[] {
+  if (!headers?.length) return [];
+  const normalized = new Set<string>();
+  for (const raw of headers) {
+    if (typeof raw !== 'string') continue;
+    const lower = raw.trim().toLowerCase();
+    if (!lower || isForbiddenWebhookForwardHeader(lower)) continue;
+    normalized.add(lower);
+  }
+  return [...normalized];
+}
+
 export interface WebhookHubPolicyOptions {
   /** Optional explicit cross-origin allowlist (e.g. `['https://app.example.com']`). */
   allowedOrigins?: readonly string[];
@@ -23,6 +69,13 @@ export interface WebhookHubPolicyOptions {
   eventWebhookUrl?: string;
   /** Optional shared secret used to sign webhook requests with `X-Pier-Webhook-Signature: sha256=<hex>`. */
   webhookSecret?: string;
+  /**
+   * Optional allowlist of safe inbound HTTP headers (case-insensitive) to forward on outbound
+   * synchronous auth/enroll/ACL webhook requests (e.g. canary lane or distributed tracing headers).
+   * Sensitive headers (`authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`,
+   * `connection`, `x-forwarded-*`, `x-pier-*`) are unconditionally stripped even if configured.
+   */
+  webhookForwardHeaders?: readonly string[];
   /** Request timeout in milliseconds (default 5000). */
   timeoutMs?: number;
   /** Optional custom fetch implementation (defaults to global `fetch`). */
@@ -50,15 +103,44 @@ function signatureHeader(body: string, secret?: string): Record<string, string> 
   return { 'x-pier-webhook-signature': 'sha256=' + mac };
 }
 
+function pickSafeForwardedHeaders(
+  req: FastifyRequest | undefined,
+  allowlist: ReadonlySet<string>,
+): Record<string, string> {
+  if (!req || !allowlist.size) return {};
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(req.headers)) {
+    const key = rawKey.toLowerCase();
+    if (!allowlist.has(key) || isForbiddenWebhookForwardHeader(key)) continue;
+    const value = Array.isArray(rawValue)
+      ? rawValue
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .join(', ')
+      : typeof rawValue === 'string'
+        ? rawValue.trim()
+        : '';
+    if (!value || /[\r\n]/.test(value)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 async function postWebhookJson<T>(
   url: string,
   payload: object,
-  options: { secret?: string; timeoutMs: number; fetchImpl: typeof fetch },
+  options: {
+    secret?: string;
+    timeoutMs: number;
+    fetchImpl: typeof fetch;
+    forwardedHeaders?: Record<string, string>;
+  },
 ): Promise<T | undefined> {
   const body = JSON.stringify(payload);
   const res = await options.fetchImpl(url, {
     method: 'POST',
     headers: {
+      ...options.forwardedHeaders,
       'content-type': 'application/json',
       ...signatureHeader(body, options.secret),
     },
@@ -69,7 +151,7 @@ async function postWebhookJson<T>(
   return (await res.json()) as T;
 }
 
-function pickForwardHeaders(req: FastifyRequest): Record<string, string> {
+function pickAuthPayloadHeaders(req: FastifyRequest): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of [
     'authorization',
@@ -92,13 +174,14 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
   const timeoutMs = options.timeoutMs ?? 5000;
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const secret = options.webhookSecret?.trim() || undefined;
+  const forwardAllowlist = new Set(normalizeWebhookForwardHeaders(options.webhookForwardHeaders));
 
   return {
     ...(options.allowedOrigins?.length && { allowedOrigins: options.allowedOrigins }),
     ...(options.serviceTokens?.length && { serviceTokens: options.serviceTokens }),
     ...(authResolveUrl && {
       async resolvePrincipal(req): Promise<HubPrincipal | undefined> {
-        const headers = pickForwardHeaders(req);
+        const headers = pickAuthPayloadHeaders(req);
         if (!Object.keys(headers).length) return undefined;
         try {
           const data = await postWebhookJson<{ principal?: HubPrincipal | null }>(
@@ -108,7 +191,12 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
               path: req.url.split('?', 1)[0],
               headers,
             },
-            { secret, timeoutMs, fetchImpl },
+            {
+              secret,
+              timeoutMs,
+              fetchImpl,
+              forwardedHeaders: pickSafeForwardedHeaders(req, forwardAllowlist),
+            },
           );
           const p = data?.principal;
           if (!p || typeof p.id !== 'string' || !p.id.trim()) return undefined;
@@ -132,9 +220,14 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
               bearerToken: input.bearerToken,
               deviceId: input.deviceId,
               name: input.name,
-              headers: pickForwardHeaders(input.request),
+              headers: pickAuthPayloadHeaders(input.request),
             },
-            { secret, timeoutMs, fetchImpl },
+            {
+              secret,
+              timeoutMs,
+              fetchImpl,
+              forwardedHeaders: pickSafeForwardedHeaders(input.request, forwardAllowlist),
+            },
           );
           if (!data?.ownerId || typeof data.ownerId !== 'string' || !data.ownerId.trim()) {
             return undefined;
@@ -152,11 +245,17 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
     }),
     ...(sessionAclUrl && {
       async authorizeSession(principal, action, context): Promise<boolean> {
+        const { request, ...aclContext } = context;
         try {
           const data = await postWebhookJson<{ allowed?: boolean }>(
             sessionAclUrl,
-            { principal, action, ...context },
-            { secret, timeoutMs, fetchImpl },
+            { principal, action, ...aclContext },
+            {
+              secret,
+              timeoutMs,
+              fetchImpl,
+              forwardedHeaders: pickSafeForwardedHeaders(request, forwardAllowlist),
+            },
           );
           return data?.allowed === true;
         } catch {

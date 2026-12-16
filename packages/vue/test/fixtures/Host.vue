@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { defineComponent, h, inject, provide, ref } from 'vue';
-import type { Activity, Message, TurnSummary } from '@ai-pier/core';
+import {
+  formatMentionEnvelope,
+  type Activity,
+  type Message,
+  type TurnSummary,
+} from '@ai-pier/core';
 import {
   CardHost,
   HtmlPreview,
@@ -10,6 +15,7 @@ import {
   WorkDisclosure,
   WorkSteps,
   type CardReply,
+  type ParsedSessionMention,
   type PierImageLoader,
 } from '@ai-pier/vue';
 import '@ai-pier/vue/styles.css';
@@ -61,6 +67,19 @@ function transcript(session: string): Message[] {
       text: answer,
       phase: 'final_answer',
     },
+    {
+      id: 'mention-question',
+      turnId: 'mention',
+      role: 'user',
+      text: formatMentionEnvelope('请参考 @设计评审 的结论', [
+        {
+          sessionId: 'codex.ref.' + session,
+          title: '设计评审',
+          agent: 'codex',
+          hasSummary: false,
+        },
+      ]),
+    },
   ];
 }
 const session = ref('A');
@@ -101,6 +120,10 @@ const replies = ref<string[]>([]);
 function reply(request: CardReply) {
   replies.value.push(request.protocolText);
 }
+const openedMentions = ref<string[]>([]);
+function openMention(mention: ParsedSessionMention) {
+  openedMentions.value.push(`${mention.sessionId}:${mention.title}`);
+}
 const html = '<button onclick="persona.reply(\'继续讨论\')">继续</button>';
 </script>
 
@@ -108,7 +131,13 @@ const html = '<button onclick="persona.reply(\'继续讨论\')">继续</button>'
   <button @click="update">更新消息</button>
   <button @click="switchSession">切换会话</button>
   <CardHost :on-reply="reply">
-    <MessageFlow :session-id="session" :messages="messages" :turns="turns" agent="codex">
+    <MessageFlow
+      :session-id="session"
+      :messages="messages"
+      :turns="turns"
+      agent="codex"
+      :on-open-mention="openMention"
+    >
       <template #work="{ sessionId, exchange, preset }">
         <section :aria-label="sessionId + ' ' + exchange.id">
           <TeamCounter />
@@ -146,4 +175,5 @@ const html = '<button onclick="persona.reply(\'继续讨论\')">继续</button>'
   />
   <output aria-label="图片请求">{{ loads.join(' ') }}</output>
   <output aria-label="原生回复">{{ replies.join('\n') }}</output>
+  <output aria-label="打开引用">{{ openedMentions.join(',') }}</output>
 </template>

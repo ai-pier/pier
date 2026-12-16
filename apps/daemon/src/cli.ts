@@ -161,12 +161,14 @@ program
           enrollAuthUrl: config.webhooks.enrollAuthUrl,
           sessionAclUrl: config.webhooks.sessionAclUrl,
           webhookSecret: config.webhooks.webhookSecret,
+          webhookForwardHeaders: config.webhooks.webhookForwardHeaders,
         })
       : undefined;
     const onEvent = createWebhookEventListener({
       eventWebhookUrl: config.webhooks.eventWebhookUrl,
       webhookSecret: config.webhooks.webhookSecret,
     });
+    let shuttingDown = false;
     const app = buildServer({
       plugins,
       service,
@@ -175,16 +177,33 @@ program
       logLevel: config.logLevel,
       hub,
       node,
+      version: cliVersion,
+      isShuttingDown: () => shuttingDown,
       localBrowserApproval: platformBrowserApproval(),
       suggestOrigin: createTailscaleOriginSuggester(config.port),
       ...(policy && { policy }),
       ...(onEvent && { onEvent }),
       webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
     });
-    for (const signal of ['SIGINT', 'SIGTERM'])
-      process.once(signal, () => {
-        void app.close();
-      });
+    const gracefulShutdown = (signal: NodeJS.Signals) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      app.log.info({ signal }, 'pier.shutdown.start');
+      void app.close().then(
+        () => {
+          app.log.info({ signal }, 'pier.shutdown.complete');
+        },
+        (error) => {
+          app.log.error(
+            { signal, error: error instanceof Error ? error.message : String(error) },
+            'pier.shutdown.failed',
+          );
+          process.exitCode = 1;
+        },
+      );
+    };
+    for (const signal of ['SIGINT', 'SIGTERM'] as const)
+      process.once(signal, () => gracefulShutdown(signal));
     await app.listen({ host: config.host, port: config.port });
     await node.start();
     process.send?.({

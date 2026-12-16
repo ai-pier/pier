@@ -1,9 +1,26 @@
 {
   "name": "@ai-pier/setup",
   "version": "0.1.0",
-  "description": "One-command Pier device setup for macOS and Linux",
+  "description": "One-command Pier device setup and Hub pairing CLI for macOS and Linux",
   "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "packages/setup"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "bin": {
+    "pier-setup": "./bin/pier-setup.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "files": [
+    "bin/pier-setup.mjs",
     "install.sh",
     "README.md"
   ]

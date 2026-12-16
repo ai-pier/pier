@@ -46,6 +46,8 @@ import {
 import {
   createWebhookEventListener,
   createWebhookHubPolicy,
+  isForbiddenWebhookForwardHeader,
+  normalizeWebhookForwardHeaders,
   type WebhookHubPolicyOptions,
 } from '../../../apps/daemon/src/hub-webhook-policy.ts';
 import { SendJournal } from '../../../apps/daemon/src/journal.ts';
@@ -59,6 +61,8 @@ export {
   certificatePin,
   createWebhookEventListener,
   createWebhookHubPolicy,
+  isForbiddenWebhookForwardHeader,
+  normalizeWebhookForwardHeaders,
   DeviceHub,
   DeviceNode,
   DevicesStore,

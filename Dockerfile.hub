@@ -1,14 +1,21 @@
 # Minimal Managed Hub image for running AI Pier as a stateful multi-user gateway
 # paired with any stateless BFF (Serverless, Go, Python, Java, Node.js).
 #
-# Build:
-#   docker build -f Dockerfile.hub -t ai-pier-hub:0.7.0 .
+# Build (default: zero plugins):
+#   docker build -f Dockerfile.hub -t ai-pier-hub:0.9.2 .
+#
+# Build with optional official/custom PierPlugin v1 packages pre-installed:
+#   docker build -f Dockerfile.hub \
+#     --build-arg PIER_VERSION=0.9.2 \
+#     --build-arg PIER_PLUGINS="@ai-pier/plugin-matters" \
+#     -t ai-pier-hub:0.9.2-matters .
 #
 # Run:
 #   docker run -d --name pier-hub -p 4477:4477 \
 #     -v pier-state:/data/state \
 #     -e PIER_HOST=0.0.0.0 \
 #     -e PIER_STATE_DIR=/data/state \
+#     -e PIER_PLUGINS=@ai-pier/plugin-matters \
 #     -e PIER_ALLOWED_ORIGINS=https://app.example.com \
 #     -e PIER_SERVICE_TOKENS=your-bff-service-token \
 #     -e PIER_AUTH_RESOLVE_URL=https://bff.example.com/internal/pier/auth \
@@ -16,14 +23,20 @@
 #     -e PIER_SESSION_ACL_URL=https://bff.example.com/internal/pier/acl \
 #     -e PIER_EVENT_WEBHOOK_URL=https://bff.example.com/internal/pier/events \
 #     -e PIER_WEBHOOK_SECRET=your-hmac-secret \
-#     ai-pier-hub:0.7.0
+#     -e PIER_WEBHOOK_FORWARD_HEADERS=x-lane,x-trace-id \
+#     ai-pier-hub:0.9.2-matters
 
 FROM node:24-slim
 
-ARG PIER_VERSION=0.7.0
+ARG PIER_VERSION=0.9.2
+ARG PIER_PLUGINS=""
 
 WORKDIR /app
 RUN npm install --no-audit --no-fund "@ai-pier/cli@${PIER_VERSION}" \
+  && if [ -n "${PIER_PLUGINS}" ]; then \
+       plugins="$(printf '%s' "${PIER_PLUGINS}" | tr ',' ' ')"; \
+       npm install --no-audit --no-fund ${plugins}; \
+     fi \
   && mkdir -p /data/state \
   && chmod 700 /data/state
 
@@ -31,8 +44,15 @@ ENV PIER_HOST=0.0.0.0
 ENV PIER_PORT=4477
 ENV PIER_STATE_DIR=/data/state
 ENV PIER_LOG_LEVEL=info
+ENV PIER_PLUGINS="${PIER_PLUGINS}"
+ENV PIER_WEBHOOK_FORWARD_HEADERS=""
 
 VOLUME ["/data/state"]
 EXPOSE 4477
 
-CMD ["npx", "--no-install", "pier", "serve"]
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PIER_PORT || 4477) + '/healthz').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+# Invoke the CLI binary directly as PID 1 so SIGTERM triggers graceful Fastify close
+# and SQLite WAL checkpoint (PRAGMA wal_checkpoint(TRUNCATE)) before exit.
+CMD ["./node_modules/.bin/pier", "serve"]

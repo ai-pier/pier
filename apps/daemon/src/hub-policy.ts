@@ -21,6 +21,8 @@ export interface HubSessionAuthContext {
   sessionId: string;
   deviceId?: string;
   ownerId?: string;
+  /** Optional inbound HTTP request (for forwarding allowlisted trace/routing headers to ACL webhooks). */
+  request?: FastifyRequest;
 }
 
 export interface HubEnrollAuthInput {

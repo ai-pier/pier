@@ -48,6 +48,7 @@ For browser hosts or remote services with an explicit bearer token, construct `n
 | Passwordless single-session capability grants         | `issueSessionGrant(sessionId, opts)` / `listSessionGrants()` / `revokeSessionGrant()`                             |
 | Invoke any of the 16 MCP tools over HTTP              | `callAgentTool(tool, args)`                                                                                       |
 | Stream durable SSE events                             | `subscribe(onEvent, { session, after, onReady, onCatalog, onError })`                                             |
+| Multiplex one SSE connection across widgets           | `createSharedEventStream(client, options)` (`SharedEventStream`, ref-counted + backoff + session/type filters)    |
 
 ## First-Class `@session` Mentions
 

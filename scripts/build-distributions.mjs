@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import {
+  chmod,
   copyFile,
   cp,
   mkdir,
@@ -27,6 +28,7 @@ const cli = join(staging, 'cli');
 const core = join(staging, 'core');
 const hubPkg = join(staging, 'hub');
 const reactPkg = join(staging, 'react');
+const setupPkg = join(staging, 'setup');
 const node = process.execPath;
 const repoMeta = (directory) => ({
   repository: { type: 'git', url: 'https://github.com/ai-pier/pier.git', directory },
@@ -404,6 +406,8 @@ await writeFile(
   join(reactPkg, 'build-html-runtime.d.mts'),
   'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
 );
+await copyFile(join(reactRoot, 'vite.mjs'), join(reactPkg, 'vite.mjs'));
+await copyFile(join(reactRoot, 'vite.d.mts'), join(reactPkg, 'vite.d.mts'));
 await cp(join(reactRoot, 'licenses'), join(reactPkg, 'licenses'), { recursive: true });
 const reactRequire = createRequire(join(reactRoot, 'package.json'));
 await includeNotices(
@@ -436,6 +440,10 @@ await writeFile(
           types: './build-html-runtime.d.mts',
           import: './build-html-runtime.mjs',
         },
+        './vite': {
+          types: './vite.d.mts',
+          import: './vite.mjs',
+        },
         './assets/pier-html/*': './assets/pier-html/*',
       },
       peerDependencies: reactManifest.peerDependencies,
@@ -449,8 +457,35 @@ const vueRoot = join(root, 'packages/vue');
 run(node, ['build-package.mjs'], vueRoot, { ...process.env, PIER_PACKAGE_VERSION: version });
 const vuePkg = join(vueRoot, 'dist/package');
 
+const setupRoot = join(root, 'packages/setup');
+const setupManifest = JSON.parse(await readFile(join(setupRoot, 'package.json'), 'utf8'));
+await mkdir(join(setupPkg, 'bin'), { recursive: true });
+await copyFile(join(setupRoot, 'bin/pier-setup.mjs'), join(setupPkg, 'bin/pier-setup.mjs'));
+await copyFile(join(setupRoot, 'install.sh'), join(setupPkg, 'install.sh'));
+await copyFile(join(setupRoot, 'README.md'), join(setupPkg, 'README.md'));
+await chmod(join(setupPkg, 'bin/pier-setup.mjs'), 0o755);
+await chmod(join(setupPkg, 'install.sh'), 0o755);
+await writeFile(
+  join(setupPkg, 'package.json'),
+  JSON.stringify(
+    {
+      name: setupManifest.name,
+      version,
+      license: setupManifest.license || 'MIT',
+      ...repoMeta('packages/setup'),
+      type: 'module',
+      description: setupManifest.description,
+      bin: setupManifest.bin,
+      engines: setupManifest.engines,
+      files: ['bin/pier-setup.mjs', 'install.sh', 'README.md', 'LICENSE'],
+    },
+    null,
+    2,
+  ) + '\n',
+);
+
 try {
-  for (const packageDir of [sdk, cli, core, hubPkg, reactPkg, vuePkg, pluginPkg]) {
+  for (const packageDir of [sdk, cli, core, hubPkg, reactPkg, vuePkg, pluginPkg, setupPkg]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
     run('npm', ['pack', '--quiet', '--pack-destination', output], packageDir);
   }
