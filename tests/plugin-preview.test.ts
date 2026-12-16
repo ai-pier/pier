@@ -465,6 +465,9 @@ test(
         (process.env.PIER_PACKAGE_VERSION ?? '0.1.0') +
         '.tgz',
     );
+    if (!existsSync(archive)) {
+      await run(process.execPath, [resolve('scripts/build-distributions.mjs')]);
+    }
     assert.equal(existsSync(archive), true, `expected tarball at ${archive}`);
 
     const baseEnv = {

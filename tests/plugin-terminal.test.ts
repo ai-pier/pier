@@ -546,6 +546,9 @@ test(
 
     const version = process.env.PIER_PACKAGE_VERSION ?? '0.1.0';
     const archive = resolve(`dist/packages/ai-pier-plugin-terminal-${version}.tgz`);
+    if (!existsSync(archive)) {
+      await run(process.execPath, [resolve('scripts/build-distributions.mjs')]);
+    }
     assert.equal(existsSync(archive), true, `Expected packed tarball at ${archive}`);
 
     const baseEnv = {
