@@ -26,7 +26,7 @@ const delegationLabels: Record<DelegationStatus, string> = {
   active: '执行中',
   reviewing: '待主控验收',
   'waiting-approval': '待审批',
-  'needs-human': '待介入',
+  'needs-human': '待拍板',
   'paused-by-human': '人工接管',
   completed: '已完成',
   cancelled: '已取消',
@@ -899,18 +899,34 @@ export function MatterDrawer({
                                 </button>
                               </div>
                               {d.escalation && (
-                                <div className="matter-escalation-box">
-                                  <strong>需人工介入：{d.escalation.reason}</strong>
-                                  {d.escalation.options && d.escalation.options.length > 0 && (
-                                    <ul>
-                                      {d.escalation.options.map((opt, idx) => (
-                                        <li key={idx}>{opt}</li>
-                                      ))}
-                                    </ul>
+                                <div
+                                  className={
+                                    'matter-escalation-box' +
+                                    (d.status === 'needs-human' ? '' : ' is-resolved')
+                                  }
+                                >
+                                  <strong>
+                                    {d.status === 'needs-human'
+                                      ? `待人工拍板：${d.escalation.reason}`
+                                      : `历史升级记录：${d.escalation.reason}`}
+                                  </strong>
+                                  {d.escalation.resolution && (
+                                    <p className="matter-escalation-resolution">
+                                      处理记录：{d.escalation.resolution}
+                                    </p>
                                   )}
+                                  {d.status === 'needs-human' &&
+                                    d.escalation.options &&
+                                    d.escalation.options.length > 0 && (
+                                      <ul>
+                                        {d.escalation.options.map((opt, idx) => (
+                                          <li key={idx}>{opt}</li>
+                                        ))}
+                                      </ul>
+                                    )}
                                 </div>
                               )}
-                              {d.lastSummary && !d.escalation && (
+                              {d.lastSummary && (!d.escalation || d.status !== 'needs-human') && (
                                 <p className="matter-delegation-summary">{d.lastSummary}</p>
                               )}
                             </li>

@@ -110,15 +110,25 @@ function createReactiveMockAdapter(cwd: string) {
 
   function addSession(
     title: string,
-    options?: { nativeId?: string; activity?: Activity['state']; initialMessages?: Message[] },
+    options?: {
+      nativeId?: string;
+      activity?: Activity['state'];
+      since?: string;
+      updatedAt?: string;
+      initialMessages?: Message[];
+    },
   ) {
     const nativeId = options?.nativeId ?? randomUUID();
+    const updatedAt = options?.updatedAt ?? new Date().toISOString();
     const record = {
       nativeId,
       cwd,
       title,
-      updatedAt: new Date().toISOString(),
-      activity: { state: options?.activity ?? ('idle' as const) },
+      updatedAt,
+      activity: {
+        state: options?.activity ?? ('idle' as const),
+        ...(options?.since && { since: options.since }),
+      },
       messages: [...(options?.initialMessages ?? [])],
       received: [] as string[],
     };
@@ -2322,5 +2332,297 @@ test(
     const client2 = new PierClient({ baseUrl: base2, token: journal2.token });
     const detailAfter = await client2.read(childId);
     assert.equal(detailAfter.replySelection?.permissionMode, 'full-access');
+  },
+);
+
+test(
+  'Needs Attention triage: deduplicated needs-human counts, 72h failed alignment, thread.top escalation action card, human send auto-clear, and sidebar one-click clear',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-attention-triage-'));
+    const mock = createReactiveMockAdapter(dir);
+    const now = Date.now();
+    const recentIso = new Date(now - 2 * 60 * 60 * 1000).toISOString();
+    const staleIso = new Date(now - 96 * 60 * 60 * 1000).toISOString();
+
+    const supRec = mock.addSession('Main Coordinator Session');
+    const child1Rec = mock.addSession('Escalated Child Task 1');
+    const child2Rec = mock.addSession('Escalated Child Task 2');
+    const child3Rec = mock.addSession('Escalated Child Task 3');
+    const childHumanRec = mock.addSession('Human Takeover Child');
+    const staleFailedRec = mock.addSession('Stale Failed Task (>72h)', {
+      activity: 'failed',
+      since: staleIso,
+      updatedAt: staleIso,
+    });
+    const recentFailedRec = mock.addSession('Recent Failed Task (<72h)', {
+      activity: 'failed',
+      since: recentIso,
+      updatedAt: recentIso,
+    });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const matter = await matters.createMatter({ title: 'Attention Triage Matter' });
+    const subMatter = await matters.createMatter({
+      title: 'Escalated Sub-Track',
+      parentId: matter.id,
+    });
+
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const supId = byNative(supRec.nativeId);
+    const child1Id = byNative(child1Rec.nativeId);
+    const child2Id = byNative(child2Rec.nativeId);
+    const child3Id = byNative(child3Rec.nativeId);
+    const childHumanId = byNative(childHumanRec.nativeId);
+    const staleFailedId = byNative(staleFailedRec.nativeId);
+    const recentFailedId = byNative(recentFailedRec.nativeId);
+
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: supId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    for (const id of [child1Id, child2Id, child3Id, childHumanId]) {
+      await matters.assignSessionMatter(subMatter.id, {
+        sessionId: id,
+        role: 'member',
+        contextMode: 'collaborate',
+      });
+    }
+    for (const id of [staleFailedId, recentFailedId]) {
+      await matters.assignSessionMatter(matter.id, {
+        sessionId: id,
+        role: 'member',
+        contextMode: 'organize',
+      });
+    }
+
+    // 1. Human send to a needs-human child automatically transitions to paused-by-human while preserving escalation history
+    const delHuman = await matters.createDelegation({
+      matterId: subMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: childHumanId,
+      goal: 'Investigate payment retry deadlock',
+    });
+    await matters.escalateDelegation(delHuman.id, {
+      reason: 'Need confirmation on idempotency key strategy',
+      options: ['Reuse request ID', 'Generate per attempt'],
+    });
+    assert.equal(
+      (await client.attention({ sessionIds: [childHumanId] })).total,
+      1,
+      'needs-human child appears in /api/attention before human send',
+    );
+    await client.send(childHumanId, '我自己接管处理，直接复用 requestId', randomUUID());
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === delHuman.id)?.status === 'paused-by-human';
+    });
+    const pausedAfterSend = (await matters.mattersWorkspace()).delegations.find(
+      (d) => d.id === delHuman.id,
+    )!;
+    assert.equal(pausedAfterSend.status, 'paused-by-human');
+    assert.equal(
+      pausedAfterSend.escalation?.reason,
+      'Need confirmation on idempotency key strategy',
+    );
+    assert.deepEqual(pausedAfterSend.escalation?.options, [
+      'Reuse request ID',
+      'Generate per attempt',
+    ]);
+    assert.ok(pausedAfterSend.escalation?.resolvedAt, 'resolvedAt recorded on human takeover');
+    assert.equal(
+      (await client.attention({ sessionIds: [childHumanId] })).total,
+      0,
+      'needs-human alert cleared from /api/attention immediately after human send',
+    );
+
+    // 2. Create 2 needs-human escalations under the same supervisor (plus 1 recent failed + 1 >72h stale failed)
+    const del1 = await matters.createDelegation({
+      matterId: subMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: child1Id,
+      goal: 'Choose cache eviction strategy',
+    });
+    await matters.escalateDelegation(del1.id, {
+      reason: 'LRU vs LFU tradeoff needs product sign-off',
+      options: ['Use LRU with 10m TTL', 'Use LFU with bounded size'],
+    });
+    const del2 = await matters.createDelegation({
+      matterId: subMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: child2Id,
+      goal: 'Approve database migration window',
+    });
+    await matters.escalateDelegation(del2.id, {
+      reason: 'Schema change requires online backfill confirmation',
+      options: ['Run dual-write migration', 'Schedule maintenance window'],
+    });
+
+    // Verify GET /api/attention matches exact active count: 2 needs-human + 1 recent failed = 3 (excludes supervisor & >72h failed!)
+    const snap = await client.attention();
+    assert.equal(snap.total, 3);
+    assert.equal(
+      (await client.attention({ sessionIds: [supId] })).total,
+      0,
+      'supervisor must never be counted as needing human attention',
+    );
+    assert.equal(
+      (await client.attention({ sessionIds: [staleFailedId] })).total,
+      0,
+      '>72h failed session must not appear in attention',
+    );
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+
+    // Sidebar 待介入 tab = 3 (2 needs-human + 1 recent failed), Matter pill alert = 3 (no ghost supervisor, no >72h failed)
+    const attentionTab = page.locator('.triage-tab', { hasText: '待介入' });
+    await attentionTab.getByText('3', { exact: true }).waitFor();
+    const matterPill = page.locator(
+      `[data-testid="matter-scope-pill"][data-matter-id="${matter.id}"]`,
+    );
+    await matterPill.locator('.matter-signal.is-alert').getByText('3', { exact: true }).waitFor();
+
+    // Open 待介入 filter: verify supervisor and stale >72h failed are absent
+    await attentionTab.click();
+    await page.getByTestId('matter-global-results').waitFor();
+    assert.equal(await page.locator(`[data-session-id="${supId}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${staleFailedId}"]`).count(), 0);
+    await page.locator(`[data-session-id="${child1Id}"]`).waitFor();
+    await page.locator(`[data-session-id="${child2Id}"]`).waitFor();
+    await page.locator(`[data-session-id="${recentFailedId}"]`).waitFor();
+
+    // Dismiss recent failed session from sidebar -> both sidebar 待介入 and Matter pill drop from 3 to 2!
+    await page
+      .locator('.session-item', { hasText: 'Recent Failed Task (<72h)' })
+      .getByTestId('session-dismiss-btn')
+      .click();
+    await attentionTab.getByText('2', { exact: true }).waitFor();
+    await matterPill.locator('.matter-signal.is-alert').getByText('2', { exact: true }).waitFor();
+    assert.equal(
+      (await client.attention()).total,
+      2,
+      'GET /api/attention, sidebar, and matter pill all agree on 2',
+    );
+
+    // 3. Open supervisor session -> thread.top shows 2 child escalation cards with child links
+    await page.locator('.triage-tab', { hasText: '全部' }).click();
+    await page.locator(`[data-session-id="${supId}"]`).click();
+    await page.getByTestId('thread-escalation-strip').waitFor();
+    assert.equal(
+      await page
+        .locator('[data-testid="thread-escalation-card"][data-view-role="supervisor"]')
+        .count(),
+      2,
+    );
+
+    // Click child 1 link from supervisor card -> jumps to child 1 and shows child escalation card
+    await page
+      .locator(`[data-testid="thread-escalation-card"][data-delegation-id="${del1.id}"]`)
+      .getByTestId('escalation-child-link')
+      .click();
+    const child1Card = page.locator(
+      `[data-testid="thread-escalation-card"][data-delegation-id="${del1.id}"][data-view-role="child"]`,
+    );
+    await child1Card.waitFor();
+    await child1Card.getByText('LRU vs LFU tradeoff needs product sign-off').waitFor();
+
+    // Click suggested option on child 1 -> sends decision message + restores delegation to active + drops count 2 -> 1
+    await child1Card.getByRole('button', { name: 'Use LRU with 10m TTL' }).click();
+    await waitFor(() => child1Rec.received.some((msg) => msg.includes('Use LRU with 10m TTL')));
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === del1.id)?.status === 'active';
+    });
+    await attentionTab.getByText('1', { exact: true }).waitFor();
+    await matterPill.locator('.matter-signal.is-alert').getByText('1', { exact: true }).waitFor();
+    assert.equal(await page.getByTestId('thread-escalation-strip').count(), 0);
+
+    // 4. Open child 2 and click 「标为已完成」 -> completes delegation and clears 待介入 to 0
+    await page.locator(`[data-session-id="${child2Id}"]`).click();
+    const child2Card = page.locator(
+      `[data-testid="thread-escalation-card"][data-delegation-id="${del2.id}"]`,
+    );
+    await child2Card.waitFor();
+    await child2Card.getByTestId('escalation-complete-btn').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === del2.id)?.status === 'completed';
+    });
+    await waitFor(async () => (await matterPill.locator('.matter-signal.is-alert').count()) === 0);
+    assert.equal((await client.attention()).total, 0);
+
+    // 5. Escalate child 3 twice to test 「恢复托管」, 「取消托管」, and sidebar one-click clear for needs-human
+    const del3 = await matters.createDelegation({
+      matterId: subMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: child3Id,
+      goal: 'Verify rollout guardrails',
+    });
+    await matters.escalateDelegation(del3.id, { reason: 'First blocker needing resume' });
+    await page.locator(`[data-session-id="${child3Id}"]`).click();
+    const child3Card = page.locator(
+      `[data-testid="thread-escalation-card"][data-delegation-id="${del3.id}"]`,
+    );
+    await child3Card.waitFor();
+    await child3Card.getByTestId('escalation-resume-btn').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === del3.id)?.status === 'active';
+    });
+    await waitFor(async () => (await page.getByTestId('thread-escalation-strip').count()) === 0);
+
+    // Re-escalate and test sidebar one-click clear in 待介入 view
+    await matters.escalateDelegation(del3.id, { reason: 'Second blocker cleared from sidebar' });
+    await attentionTab.getByText('1', { exact: true }).waitFor();
+    await attentionTab.click();
+    await page
+      .locator('.session-item', { hasText: 'Escalated Child Task 3' })
+      .getByTestId('session-dismiss-btn')
+      .click();
+    await page.getByText('暂无待介入会话。', { exact: true }).waitFor();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === del3.id)?.status === 'paused-by-human';
+    });
+    assert.equal((await client.attention()).total, 0);
+
+    // Re-escalate and test 「取消托管」
+    await matters.escalateDelegation(del3.id, { reason: 'Third blocker to cancel' });
+    await page.locator('.triage-tab', { hasText: '全部' }).click();
+    await page.locator(`[data-session-id="${child3Id}"]`).click();
+    await child3Card.waitFor();
+    await child3Card.getByTestId('escalation-cancel-btn').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === del3.id)?.status === 'cancelled';
+    });
+    assert.equal((await client.attention()).total, 0);
   },
 );

@@ -244,14 +244,15 @@ function runtime(initialApi?: PierClient) {
     },
     snapshot: () => version,
     update(
-      next: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision'>,
+      next: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision' | 'dismissals'>,
       commands: Actions,
     ) {
       actions = commands;
       if (
         next.sessions === state.sessions &&
         next.selectedSessionId === state.selectedSessionId &&
-        next.catalogRevision === state.catalogRevision
+        next.catalogRevision === state.catalogRevision &&
+        next.dismissals === state.dismissals
       )
         return;
       state = { ...state, ...next };
@@ -306,7 +307,7 @@ export function PluginProvider({
   children,
 }: {
   api?: PierClient;
-  state: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision'>;
+  state: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision' | 'dismissals'>;
   actions: Actions;
   children: React.ReactNode;
 }) {

@@ -10,12 +10,13 @@ import {
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
-import type { Session } from '@ai-pier/core';
+import { isAttentionSession, type Session } from '@ai-pier/core';
 import type {
   PierWebPluginHost,
   MentionRank,
   PierWebSlotContexts,
   PierWebSlot,
+  SidebarSessionAction,
   SidebarSessionPill,
   SidebarSessionRowHandle,
 } from '@ai-pier/core/plugin';
@@ -80,10 +81,20 @@ const delegationShortLabel: Record<DelegationStatus, { zh: string; en: string }>
   active: { zh: '托管中', en: 'Active' },
   reviewing: { zh: '待验收', en: 'Review' },
   'waiting-approval': { zh: '待审批', en: 'Approval' },
-  'needs-human': { zh: '待介入', en: 'Escalated' },
+  'needs-human': { zh: '待拍板', en: 'Decision' },
   'paused-by-human': { zh: '人工接管', en: 'Paused' },
   completed: { zh: '已完成', en: 'Done' },
   cancelled: { zh: '已取消', en: 'Cancelled' },
+};
+
+const delegationPriority: Record<DelegationStatus, number> = {
+  'needs-human': 0,
+  'waiting-approval': 1,
+  reviewing: 2,
+  active: 3,
+  'paused-by-human': 4,
+  completed: 5,
+  cancelled: 6,
 };
 
 function delegationPillTone(status: DelegationStatus): SidebarSessionPill['tone'] {
@@ -98,13 +109,12 @@ function isLiveRunning(s: Session): boolean {
   return s.activity.state === 'running';
 }
 
-function isLiveAttention(s: Session, needsHumanIds: ReadonlySet<string>): boolean {
-  return (
-    needsHumanIds.has(s.id) ||
-    s.activity.state === 'waiting-approval' ||
-    s.activity.state === 'waiting-input' ||
-    s.activity.state === 'failed'
-  );
+function isLiveAttention(
+  s: Session,
+  needsHumanIds: ReadonlySet<string>,
+  dismissals?: Readonly<Record<string, string>>,
+): boolean {
+  return needsHumanIds.has(s.id) || isAttentionSession(s, dismissals);
 }
 
 function isLiveDelegation(del: MatterDelegation | undefined): boolean {
@@ -116,8 +126,9 @@ function isFocusVisibleSession(
   binding: MatterSessionBinding | undefined,
   delegation: MatterDelegation | undefined,
   needsHumanIds: ReadonlySet<string>,
+  dismissals?: Readonly<Record<string, string>>,
 ): boolean {
-  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds)) return true;
+  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return true;
   if (isLiveDelegation(delegation)) return true;
   if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
     return false;
@@ -133,38 +144,77 @@ function HostSessionRow({
   pills,
   indent,
   muted,
+  subtitle,
+  subtitleTitle,
+  action,
   mountSessionRow,
 }: {
   session: Session;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;
+  subtitle?: string;
+  subtitleTitle?: string;
+  action?: SidebarSessionAction;
   mountSessionRow: PierWebSlotContexts['sidebar.top']['mountSessionRow'];
 }) {
   const ref = useRef<HTMLLIElement>(null);
   const handleRef = useRef<SidebarSessionRowHandle | undefined>(undefined);
-  const pillSig = pills?.map((p) => `${p.label}:${p.tone ?? ''}`).join('|') ?? '';
+  const actionRef = useRef<SidebarSessionAction | undefined>(action);
+  actionRef.current = action;
+  const stableAction = useMemo<SidebarSessionAction | undefined>(
+    () =>
+      action
+        ? {
+            label: action.label,
+            title: action.title,
+            icon: action.icon,
+            onClick: () => actionRef.current?.onClick(),
+          }
+        : undefined,
+    [action?.label, action?.title, action?.icon, Boolean(action)],
+  );
+  const pillSig = pills?.map((p) => `${p.label}:${p.tone ?? ''}:${p.title ?? ''}`).join('|') ?? '';
+  const actionSig = stableAction
+    ? `${stableAction.label}:${stableAction.title ?? ''}:${stableAction.icon ?? ''}`
+    : '';
+  const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}#${subtitle ?? ''}#${subtitleTitle ?? ''}#${actionSig}`;
   const lastSigRef = useRef<string>('');
   const lastSessionRef = useRef<Session | undefined>(undefined);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const handle = mountSessionRow(el, { session, pills, indent, muted });
+    const handle = mountSessionRow(el, {
+      session,
+      pills,
+      indent,
+      muted,
+      subtitle,
+      subtitleTitle,
+      action: stableAction,
+    });
     handleRef.current = handle;
     lastSessionRef.current = session;
-    lastSigRef.current = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}`;
+    lastSigRef.current = sig;
     return () => {
       handle.dispose();
       handleRef.current = undefined;
     };
   }, [mountSessionRow]);
   useLayoutEffect(() => {
-    const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}`;
     if (lastSessionRef.current === session && lastSigRef.current === sig) return;
     lastSessionRef.current = session;
     lastSigRef.current = sig;
-    handleRef.current?.update({ session, pills, indent, muted });
-  }, [session, indent, muted, pillSig, pills]);
+    handleRef.current?.update({
+      session,
+      pills,
+      indent,
+      muted,
+      subtitle,
+      subtitleTitle,
+      action: stableAction,
+    });
+  }, [session, sig, pills, indent, muted, subtitle, subtitleTitle, stableAction]);
   return <li ref={ref} className="session-item" />;
 }
 
@@ -191,17 +241,26 @@ function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     (d) => d.status !== 'cancelled',
   );
   const needsHumanSessionIds = new Set<string>();
+  const needsHumanByChild = new Map<string, MatterDelegation[]>();
+  const needsHumanBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationsBySupervisor = new Map<string, MatterDelegation[]>();
   const delegationByChild = new Map<string, MatterDelegation>();
   for (const d of liveDelegations) {
     if (d.status === 'needs-human') {
+      // Attribute a needs-human delegation strictly once to its childSessionId, never double-counting supervisorSessionId.
       needsHumanSessionIds.add(d.childSessionId);
-      needsHumanSessionIds.add(d.supervisorSessionId);
+      const childList = needsHumanByChild.get(d.childSessionId) ?? [];
+      childList.push(d);
+      needsHumanByChild.set(d.childSessionId, childList);
+      const supList = needsHumanBySupervisor.get(d.supervisorSessionId) ?? [];
+      supList.push(d);
+      needsHumanBySupervisor.set(d.supervisorSessionId, supList);
     }
     const list = delegationsBySupervisor.get(d.supervisorSessionId) ?? [];
     list.push(d);
     delegationsBySupervisor.set(d.supervisorSessionId, list);
-    if (!delegationByChild.has(d.childSessionId) || d.status !== 'completed') {
+    const prev = delegationByChild.get(d.childSessionId);
+    if (!prev || delegationPriority[d.status] < delegationPriority[prev.status]) {
       delegationByChild.set(d.childSessionId, d);
     }
   }
@@ -212,6 +271,8 @@ function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     bindingBySession,
     bindingsByMatter,
     needsHumanSessionIds,
+    needsHumanByChild,
+    needsHumanBySupervisor,
     delegationsBySupervisor,
     delegationByChild,
     memoryCounts: mattersWorkspace?.memoryCounts ?? {},
@@ -259,6 +320,7 @@ function computeSubtreeStats(
   m: MatterModel,
   matterId: string,
   sessionMap: ReadonlyMap<string, Session>,
+  dismissals?: Readonly<Record<string, string>>,
   searchNeedle = '',
   seen = new Set<string>(),
 ): SubtreeStats {
@@ -287,12 +349,12 @@ function computeSubtreeStats(
     sessions += 1;
     const del = m.delegationByChild.get(b.sessionId);
     if (isLiveRunning(s)) running += 1;
-    if (isLiveAttention(s, m.needsHumanSessionIds)) needsHuman += 1;
+    if (isLiveAttention(s, m.needsHumanSessionIds, dismissals)) needsHuman += 1;
     if (isLiveDelegation(del)) activeDelegations += 1;
-    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds)) active += 1;
+    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds, dismissals)) active += 1;
   }
   for (const child of m.childrenByParent.get(matterId) ?? []) {
-    const sub = computeSubtreeStats(m, child.id, sessionMap, searchNeedle, seen);
+    const sub = computeSubtreeStats(m, child.id, sessionMap, dismissals, searchNeedle, seen);
     sessions += sub.sessions;
     active += sub.active;
     running += sub.running;
@@ -372,6 +434,7 @@ export function register(host: PierWebPluginHost) {
     m: MatterModel,
     allSessions: readonly Session[],
     selectedSessionId?: string,
+    dismissals?: Readonly<Record<string, string>>,
   ): string {
     const roots = m.childrenByParent.get('__root__') ?? [];
     if (roots.length === 0) return STANDALONE_SCOPE;
@@ -381,7 +444,7 @@ export function register(host: PierWebPluginHost) {
     }
     const sessionMap = new Map(allSessions.map((s) => [s.id, s]));
     const attentionRoot = roots.find(
-      (r) => computeSubtreeStats(m, r.id, sessionMap).needsHuman > 0,
+      (r) => computeSubtreeStats(m, r.id, sessionMap, dismissals).needsHuman > 0,
     );
     if (attentionRoot) return attentionRoot.id;
     if (selectedSessionId) {
@@ -412,6 +475,41 @@ export function register(host: PierWebPluginHost) {
   function refresh() {
     void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
+  }
+  async function refreshWorkspaceNow() {
+    await cache.refetchQueries({ queryKey: ['matters-workspace'] });
+    void cache.invalidateQueries({ queryKey: ['matter-detail'] });
+    host.refreshCatalog();
+  }
+  async function resolveNeedsHumanInSidebar(session: Session, dismissCore?: (s: Session) => void) {
+    const targets = (workspace?.delegations ?? []).filter(
+      (d) => d.status === 'needs-human' && d.childSessionId === session.id,
+    );
+    const now = new Date().toISOString();
+    try {
+      if (targets.length > 0) {
+        await Promise.all(
+          targets.map((d) =>
+            client.updateDelegation(d.id, {
+              status: 'paused-by-human',
+              lastSummary: '用户已在侧边栏一键解除待拍板告警。',
+              ...(d.escalation && {
+                escalation: {
+                  ...d.escalation,
+                  resolvedAt: d.escalation.resolvedAt ?? now,
+                  resolution: d.escalation.resolution ?? '侧边栏一键解除待拍板',
+                },
+              }),
+            }),
+          ),
+        );
+      }
+      dismissCore?.(session);
+      await refreshWorkspaceNow();
+    } catch {
+      error = true;
+      host.invalidate();
+    }
   }
   async function assign(sessionId: string, matterId: string | null) {
     try {
@@ -526,7 +624,13 @@ export function register(host: PierWebPluginHost) {
     if (!workspace) return { hiddenSessionIds: [] };
     const m = model(workspace);
     const hasRoots = (m.childrenByParent.get('__root__')?.length ?? 0) > 0;
-    const effective = resolveEffectiveScope(m, allSessions, host.getState().selectedSessionId);
+    const hostState = host.getState();
+    const effective = resolveEffectiveScope(
+      m,
+      allSessions,
+      hostState.selectedSessionId,
+      hostState.dismissals,
+    );
     const suppressStandalone =
       hasRoots &&
       !filterCtx?.hasActiveFilter &&
@@ -566,6 +670,7 @@ export function register(host: PierWebPluginHost) {
 
   mount('sidebar.top', (ctx) => (workspace ? <Tree {...ctx} /> : null));
   mount('session.header.actions', (ctx) => (workspace ? <Header {...ctx} /> : null));
+  mount('thread.top', (ctx) => (workspace ? <ThreadTopEscalations {...ctx} /> : null));
   mount('new-session.fields', (ctx) => (workspace ? <Fields {...ctx} /> : null));
   mount('overlay', () => (
     <>
@@ -621,6 +726,9 @@ export function register(host: PierWebPluginHost) {
     hasActiveFilter,
     search,
     grouped,
+    dismissals,
+    dismissible,
+    dismiss,
     mountSessionRow,
   }: PierWebSlotContexts['sidebar.top']) {
     const matterModel = model(workspace!);
@@ -646,7 +754,12 @@ export function register(host: PierWebPluginHost) {
     const pickerInputRef = useRef<HTMLInputElement>(null);
 
     const rootMatters = matterModel.childrenByParent.get('__root__') ?? [];
-    const effectiveScope = resolveEffectiveScope(matterModel, allSessions, selectedSessionId);
+    const effectiveScope = resolveEffectiveScope(
+      matterModel,
+      allSessions,
+      selectedSessionId,
+      dismissals,
+    );
     const effectiveDrill =
       effectiveScope !== STANDALONE_SCOPE &&
       drillMatterId &&
@@ -658,10 +771,10 @@ export function register(host: PierWebPluginHost) {
     const rootStatsMap = useMemo(() => {
       const map = new Map<string, SubtreeStats>();
       for (const r of rootMatters) {
-        map.set(r.id, computeSubtreeStats(matterModel, r.id, allById));
+        map.set(r.id, computeSubtreeStats(matterModel, r.id, allById, dismissals));
       }
       return map;
-    }, [rootMatters, matterModel, allById]);
+    }, [rootMatters, matterModel, allById, dismissals]);
 
     // Prioritize matters needing attention or actively running so live telemetry stays visible first.
     const orderedRoots = useMemo(() => {
@@ -755,6 +868,10 @@ export function register(host: PierWebPluginHost) {
     ) {
       const del = extra?.delegation ?? matterModel.delegationByChild.get(s.id);
       const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
+      const escalatedList = matterModel.needsHumanByChild.get(s.id) ?? [];
+      const primaryEsc = escalatedList[0];
+      const escReason =
+        primaryEsc?.escalation?.reason || primaryEsc?.lastSummary || primaryEsc?.goal;
       const pills: SidebarSessionPill[] = [];
       if (extra?.matterTag) {
         pills.push({ label: extra.matterTag, tone: 'muted' });
@@ -771,8 +888,36 @@ export function register(host: PierWebPluginHost) {
         delLabel &&
         !redundantActivePill
       ) {
-        pills.push({ label: delLabel, tone: delegationPillTone(del.status) });
+        const pillTitle =
+          del.status === 'needs-human'
+            ? isEn
+              ? `Decision needed: ${escReason || del.goal}`
+              : `待拍板：${escReason || del.goal}`
+            : undefined;
+        pills.push({
+          label: delLabel,
+          tone: delegationPillTone(del.status),
+          ...(pillTitle && { title: pillTitle }),
+        });
       }
+      const subtitle = primaryEsc ? escReason : undefined;
+      const subtitleTitle = primaryEsc
+        ? isEn
+          ? `Decision needed: ${escReason}`
+          : `待人工拍板：${escReason}`
+        : undefined;
+      const action: SidebarSessionAction | undefined = primaryEsc
+        ? {
+            label: isEn ? 'Clear decision alert' : '解除待拍板告警',
+            title: isEn
+              ? 'Acknowledge and clear from Attention (pauses delegation)'
+              : '一键解除待拍板告警（转为人工接管并移出待介入）',
+            icon: 'close',
+            onClick: () => {
+              void resolveNeedsHumanInSidebar(s, dismissible.has(s.id) ? dismiss : undefined);
+            },
+          }
+        : undefined;
       return (
         <HostSessionRow
           key={s.id}
@@ -780,6 +925,9 @@ export function register(host: PierWebPluginHost) {
           pills={pills.length ? pills : undefined}
           indent={extra?.indent}
           muted={extra?.muted}
+          subtitle={subtitle}
+          subtitleTitle={subtitleTitle}
+          action={action}
           mountSessionRow={mountSessionRow}
         />
       );
@@ -797,7 +945,7 @@ export function register(host: PierWebPluginHost) {
         const s = filteredById.get(b.sessionId);
         if (!s) continue;
         const del = matterModel.delegationByChild.get(b.sessionId);
-        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds)) {
+        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds, dismissals)) {
           activeBindings.push(b);
         } else {
           historyBindings.push(b);
@@ -1000,7 +1148,7 @@ export function register(host: PierWebPluginHost) {
           )}
 
           {childMatters.map((sub) => {
-            const subStats = computeSubtreeStats(matterModel, sub.id, filteredById);
+            const subStats = computeSubtreeStats(matterModel, sub.id, filteredById, dismissals);
             const isLive =
               subStats.needsHuman > 0 || subStats.running > 0 || subStats.activeDelegations > 0;
             const isExpanded = subExpanded[sub.id] !== undefined ? subExpanded[sub.id] : isLive;
@@ -1092,7 +1240,12 @@ export function register(host: PierWebPluginHost) {
                         </div>
                       ))}
                     {grandChildren.map((gc) => {
-                      const gcStats = computeSubtreeStats(matterModel, gc.id, filteredById);
+                      const gcStats = computeSubtreeStats(
+                        matterModel,
+                        gc.id,
+                        filteredById,
+                        dismissals,
+                      );
                       return (
                         <button
                           key={gc.id}
@@ -1140,8 +1293,8 @@ export function register(host: PierWebPluginHost) {
       const boundMatches = filtered
         .filter((s) => matterModel.bindingBySession.has(s.id))
         .sort((a, b) => {
-          const aAlert = isLiveAttention(a, matterModel.needsHumanSessionIds) ? 1 : 0;
-          const bAlert = isLiveAttention(b, matterModel.needsHumanSessionIds) ? 1 : 0;
+          const aAlert = isLiveAttention(a, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
+          const bAlert = isLiveAttention(b, matterModel.needsHumanSessionIds, dismissals) ? 1 : 0;
           if (aAlert !== bAlert) return bAlert - aAlert;
           const aRun = isLiveRunning(a) ? 1 : 0;
           const bRun = isLiveRunning(b) ? 1 : 0;
@@ -1207,7 +1360,7 @@ export function register(host: PierWebPluginHost) {
           const childrenNodes = renderPickerTree(m.id, depth + 1);
           const selfMatches = !q || m.title.toLowerCase().includes(q);
           if (!selfMatches && childrenNodes.length === 0) continue;
-          const st = computeSubtreeStats(matterModel, m.id, allById);
+          const st = computeSubtreeStats(matterModel, m.id, allById, dismissals);
           const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
           const isSelected =
             !hasActiveFilter &&
@@ -1627,6 +1780,296 @@ export function register(host: PierWebPluginHost) {
           </div>
         )}
       </>
+    );
+  }
+
+  function ThreadTopEscalations({
+    session,
+    isEn,
+    canReply,
+    sendMessage,
+  }: PierWebSlotContexts['thread.top']) {
+    const matterModel = model(workspace!);
+    const allSessions = host.getState().sessions;
+    const sessionsById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
+    const [busyId, setBusyId] = useState('');
+    const [actionError, setActionError] = useState('');
+
+    useEffect(() => {
+      setActionError('');
+    }, [session.id]);
+
+    const entries = useMemo(() => {
+      const childItems = (matterModel.needsHumanByChild.get(session.id) ?? []).map((d) => ({
+        delegation: d,
+        viewRole: 'child' as const,
+      }));
+      const supItems = (matterModel.needsHumanBySupervisor.get(session.id) ?? [])
+        .filter((d) => d.childSessionId !== session.id)
+        .map((d) => ({
+          delegation: d,
+          viewRole: 'supervisor' as const,
+        }));
+      return [...childItems, ...supItems];
+    }, [matterModel, session.id]);
+
+    if (entries.length === 0) return null;
+
+    async function handleStatusAction(
+      d: MatterDelegation,
+      nextStatus: 'completed' | 'active' | 'cancelled',
+    ) {
+      if (busyId) return;
+      setBusyId(d.id);
+      setActionError('');
+      const resolutionLabel =
+        nextStatus === 'completed'
+          ? isEn
+            ? 'Marked completed by human'
+            : '人工标为已完成'
+          : nextStatus === 'active'
+            ? isEn
+              ? 'Resumed delegation by human'
+              : '人工恢复托管'
+            : isEn
+              ? 'Cancelled delegation by human'
+              : '人工取消托管';
+      try {
+        await client.updateDelegation(d.id, {
+          status: nextStatus,
+          ...(nextStatus === 'active' && { resetAutoRounds: true }),
+          lastSummary: resolutionLabel,
+          ...(d.escalation && {
+            escalation: {
+              ...d.escalation,
+              resolvedAt: new Date().toISOString(),
+              resolution: resolutionLabel,
+            },
+          }),
+        });
+        await refreshWorkspaceNow();
+      } catch (err) {
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : isEn
+              ? 'Failed to update delegation status.'
+              : '更新托管状态失败，请重试。',
+        );
+      } finally {
+        setBusyId('');
+      }
+    }
+
+    async function handleOptionDecision(
+      d: MatterDelegation,
+      viewRole: 'child' | 'supervisor',
+      option: string,
+      childTitle: string,
+    ) {
+      if (busyId || !canReply) return;
+      setBusyId(d.id);
+      setActionError('');
+      const messageText =
+        viewRole === 'child'
+          ? isEn
+            ? `Decision on escalated task: ${option}`
+            : `人工拍板决定：${option}`
+          : isEn
+            ? `Decision for child task "${childTitle}": ${option}`
+            : `关于子任务「${childTitle}」的拍板决定：${option}`;
+      try {
+        // Send message first so any human-send listener runs before restoring status to active.
+        await sendMessage(messageText);
+        await client.updateDelegation(d.id, {
+          status: 'active',
+          resetAutoRounds: true,
+          lastSummary: isEn ? `Human decision sent: ${option}` : `人工已拍板：${option}`,
+          ...(d.escalation && {
+            escalation: {
+              ...d.escalation,
+              resolvedAt: new Date().toISOString(),
+              resolution: option,
+            },
+          }),
+        });
+        await refreshWorkspaceNow();
+      } catch (err) {
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : isEn
+              ? 'Failed to send decision.'
+              : '发送拍板意见失败，请重试或直接点击下方状态按钮。',
+        );
+      } finally {
+        setBusyId('');
+      }
+    }
+
+    return (
+      <section
+        className="matter-escalation-strip"
+        data-testid="thread-escalation-strip"
+        aria-label={isEn ? 'Escalations awaiting your decision' : '待人工拍板事项'}
+      >
+        <div className="matter-escalation-stack">
+          {actionError && (
+            <div className="matter-esc-error" role="alert">
+              <span>{actionError}</span>
+              <button
+                type="button"
+                className="matter-esc-error-close"
+                aria-label={isEn ? 'Dismiss error' : '关闭提示'}
+                onClick={() => setActionError('')}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+          )}
+          {entries.map(({ delegation: d, viewRole }) => {
+            const isBusy = busyId === d.id;
+            const matter = matterModel.matterById.get(d.matterId);
+            const childSession = sessionsById.get(d.childSessionId);
+            const childTitle = childSession?.title || d.childSessionId.slice(-12);
+            const reason =
+              d.escalation?.reason ||
+              d.lastSummary ||
+              (isEn
+                ? 'This delegated task needs your decision to continue.'
+                : '该托管子任务已触发人工升级，请拍板决定下一步。');
+            const options = d.escalation?.options ?? [];
+            return (
+              <article
+                key={d.id}
+                className="matter-escalation-card"
+                data-testid="thread-escalation-card"
+                data-delegation-id={d.id}
+                data-view-role={viewRole}
+              >
+                <div className="matter-esc-head">
+                  <span className="matter-esc-badge">
+                    <Icon name="alert" size={12} />
+                    <span>
+                      {viewRole === 'supervisor'
+                        ? isEn
+                          ? 'Child Needs Decision'
+                          : '子任务待拍板'
+                        : isEn
+                          ? 'Needs Decision'
+                          : '待人工拍板'}
+                    </span>
+                  </span>
+                  {viewRole === 'supervisor' && (
+                    <button
+                      type="button"
+                      className="matter-esc-child-link"
+                      data-testid="escalation-child-link"
+                      title={
+                        isEn ? `Open child session: ${childTitle}` : `切换到子会话：${childTitle}`
+                      }
+                      onClick={() => host.selectSession(d.childSessionId)}
+                    >
+                      <span>{childTitle}</span>
+                      <Icon name="arrowRight" size={11} />
+                    </button>
+                  )}
+                  {matter && (
+                    <button
+                      type="button"
+                      className="matter-esc-matter-link"
+                      title={isEn ? `Open matter: ${matter.title}` : `打开事项：${matter.title}`}
+                      onClick={() => open(matter.id)}
+                    >
+                      <Icon name="folder" size={11} />
+                      <span>{matter.title}</span>
+                    </button>
+                  )}
+                  <span className="matter-esc-rounds">
+                    {isEn
+                      ? `${d.autoRounds}/${d.maxAutoRounds} rounds`
+                      : `自动 ${d.autoRounds}/${d.maxAutoRounds} 轮`}
+                  </span>
+                </div>
+
+                <p className="matter-esc-goal" title={d.goal}>
+                  <strong>{isEn ? 'Goal' : '任务目标'}</strong>
+                  <span>{d.goal}</span>
+                </p>
+                <p className="matter-esc-reason" data-testid="escalation-reason">
+                  {reason}
+                </p>
+
+                {options.length > 0 && (
+                  <div
+                    className="matter-esc-options"
+                    role="group"
+                    aria-label={isEn ? 'Suggested options' : '建议选项'}
+                  >
+                    <span className="matter-esc-options-label">
+                      {isEn ? 'Options' : '建议选项'}
+                    </span>
+                    <div className="matter-esc-options-list">
+                      {options.map((opt, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          className="matter-esc-option-btn"
+                          data-testid="escalation-option-btn"
+                          disabled={isBusy || !canReply}
+                          title={
+                            canReply
+                              ? isEn
+                                ? `Send "${opt}" and resume delegation`
+                                : `发送拍板意见「${opt}」并恢复托管`
+                              : isEn
+                                ? 'Session cannot accept replies right now; use status actions below'
+                                : '当前会话暂不可回复，可直接通过下方按钮更新托管状态'
+                          }
+                          onClick={() => void handleOptionDecision(d, viewRole, opt, childTitle)}
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="matter-esc-actions">
+                  <button
+                    type="button"
+                    className="matter-esc-btn is-primary"
+                    data-testid="escalation-complete-btn"
+                    disabled={isBusy}
+                    onClick={() => void handleStatusAction(d, 'completed')}
+                  >
+                    <Icon name="check" size={12} />
+                    <span>{isEn ? 'Mark Completed' : '标为已完成'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="matter-esc-btn"
+                    data-testid="escalation-resume-btn"
+                    disabled={isBusy}
+                    onClick={() => void handleStatusAction(d, 'active')}
+                  >
+                    <span>{isEn ? 'Resume Delegation' : '恢复托管'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="matter-esc-btn is-danger"
+                    data-testid="escalation-cancel-btn"
+                    disabled={isBusy}
+                    onClick={() => void handleStatusAction(d, 'cancelled')}
+                  >
+                    <span>{isEn ? 'Cancel Delegation' : '取消托管'}</span>
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>
     );
   }
 }

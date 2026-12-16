@@ -34,7 +34,7 @@ import { createPierLifecycle, isPierAccessDenied, visiblePierData } from '@ai-pi
 import { usePierEvents } from './usePierEvents.ts';
 import { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
-import { pierCacheScope } from './pier-cache.ts';
+import { pierCacheScope, pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
 import { AccessGate } from './AccessGate.tsx';
 import { CommandBar } from './CommandBar.tsx';
@@ -64,6 +64,7 @@ import {
   useSendMode,
   useTheme,
   type MeshEdge,
+  type ThemeMode,
   type WorkspaceView,
 } from './orchestration.ts';
 import {
@@ -97,6 +98,7 @@ type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, SessionL
 function SessionThreadPane({
   api,
   sendMode,
+  theme,
   lifecycle,
   toolBodyLoader,
   selected,
@@ -122,6 +124,7 @@ function SessionThreadPane({
 }: {
   api: PierClient;
   sendMode: TurnDelivery['mode'];
+  theme: ThemeMode;
   lifecycle: WorkspaceLifecycle;
   toolBodyLoader: { readToolBody(id: string, ref: ToolBodyRef): Promise<any> };
   selected: string;
@@ -145,6 +148,8 @@ function SessionThreadPane({
   onActivatePane?(): void;
   ariaLabel?: string;
 }) {
+  const { locale, isEn } = useLocale();
+  const cache = useQueryClient();
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
   const jumpTo = (messageId: string) => setJump({ sessionId: selected, messageId });
 
@@ -204,6 +209,33 @@ function SessionThreadPane({
     [page?.messages, plugins],
   );
   const session = current?.session ?? listed;
+  const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
+  const directSend = useMutation({
+    mutationKey: ['reply', selected],
+    mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
+      const receipt = await api.send(selected, text, requestId);
+      return { receipt };
+    },
+    onSettled: () => {
+      if (!selected) return;
+      void Promise.all([
+        cache.invalidateQueries({ queryKey: pierKeys.session(selected) }),
+        cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+      ]);
+    },
+  });
+  const sendDirectMessage = directSend.mutateAsync;
+  const sendThreadMessage = useCallback(
+    async (text: string) => {
+      if (!selected || !canReply) {
+        throw new Error(
+          isEn ? 'This session cannot accept replies right now.' : '当前会话暂不可回复。',
+        );
+      }
+      await sendDirectMessage({ requestId: crypto.randomUUID(), text });
+    },
+    [selected, canReply, isEn, sendDirectMessage],
+  );
 
   return (
     <main
@@ -243,6 +275,19 @@ function SessionThreadPane({
             刷新
           </button>
         </div>
+      )}
+      {session && (
+        <PluginSlot
+          name="thread.top"
+          context={{
+            session,
+            locale,
+            isEn,
+            theme,
+            canReply,
+            sendMessage: sendThreadMessage,
+          }}
+        />
       )}
       {current && transcript ? (
         <SubmissionHandoff detail={transcript} key={'submission-' + selected}>
@@ -785,6 +830,7 @@ function Workspace({
         <SessionThreadPane
           api={api}
           sendMode={sendMode.mode}
+          theme={theme}
           lifecycle={lifecycle}
           toolBodyLoader={toolBodyLoader}
           selected={sessionId}
@@ -823,6 +869,7 @@ function Workspace({
         sessions,
         selectedSessionId: selected,
         catalogRevision: catalogData?.catalog?.revision,
+        dismissals,
       }}
       actions={{
         selectSession: openInConsole,
@@ -901,6 +948,7 @@ function Workspace({
                 <SessionThreadPane
                   api={api}
                   sendMode={sendMode.mode}
+                  theme={theme}
                   lifecycle={lifecycle}
                   toolBodyLoader={toolBodyLoader}
                   selected={selected}

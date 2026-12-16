@@ -110,12 +110,25 @@ export class RecursiveDelegationEngine {
       if (
         delegation.status === 'active' ||
         delegation.status === 'reviewing' ||
-        delegation.status === 'waiting-approval'
+        delegation.status === 'waiting-approval' ||
+        delegation.status === 'needs-human'
       ) {
+        const wasEscalated = delegation.status === 'needs-human';
+        const resolvedEscalation =
+          wasEscalated && delegation.escalation
+            ? {
+                ...delegation.escalation,
+                resolvedAt: delegation.escalation.resolvedAt ?? new Date().toISOString(),
+                resolution: delegation.escalation.resolution ?? '用户已手动发消息介入处理。',
+              }
+            : undefined;
         this.store.transitionDelegation(delegation.id, {
           status: 'paused-by-human',
           pendingCallback: false,
-          lastSummary: '用户已手动接管该子会话，已暂停自动回调。',
+          lastSummary: wasEscalated
+            ? '用户已手动发消息接管该子会话，已解除待介入告警并暂停自动回调。'
+            : '用户已手动接管该子会话，已暂停自动回调。',
+          ...(resolvedEscalation && { escalation: resolvedEscalation }),
         });
         changed = true;
       }

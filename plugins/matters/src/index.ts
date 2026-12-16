@@ -284,11 +284,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
         const items: AttentionItem[] = [];
         for (const delegation of needingHuman) {
-          if (
-            filterSet &&
-            !filterSet.has(delegation.childSessionId) &&
-            !filterSet.has(delegation.supervisorSessionId)
-          ) {
+          if (filterSet && !filterSet.has(delegation.childSessionId)) {
             continue;
           }
           const matter = store.getMatter(delegation.matterId);
@@ -549,9 +545,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   d.status === 'reviewing' ||
                   d.status === 'waiting-approval',
               ).length,
-              needsHumanCount: subDelegations.filter(
-                (d) => d.status === 'needs-human' || d.status === 'waiting-approval',
-              ).length,
+              needsHumanCount: new Set(
+                subDelegations
+                  .filter((d) => d.status === 'needs-human' || d.status === 'waiting-approval')
+                  .map((d) => d.childSessionId),
+              ).size,
             };
           });
 

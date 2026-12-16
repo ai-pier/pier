@@ -346,8 +346,8 @@ export function register(host) {
 
     // 1. Verify inline file:// chips show basenames only (hide file:// and directory) and line suffix
     const chips = page.getByTestId('file-link-chip');
-    assert.equal(await chips.count(), 5);
     await chips.filter({ hasText: 'prototype.html' }).waitFor();
+    assert.equal(await chips.count(), 5);
     await chips.filter({ hasText: 'design-plan.md' }).waitFor();
     await chips.filter({ hasText: 'server.ts:3-5' }).waitFor();
     await chips.filter({ hasText: 'chart.png' }).waitFor();

@@ -15,6 +15,12 @@ const paths = {
   search: <path d="M21 21l-4.4-4.4m2.4-5.6a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" />,
   arrowRight: <path d="M5 12h14M13 6l6 6-6 6" />,
   check: <path d="m5 12 4 4L19 6" />,
+  alert: (
+    <g>
+      <path d="M12 9v4M12 17h.01" />
+      <path d="M10.3 3.9 2.6 17.3A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.7L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+    </g>
+  ),
   sliders: (
     <g>
       <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3" />

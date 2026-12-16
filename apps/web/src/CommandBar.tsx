@@ -1,9 +1,10 @@
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import type { Session } from '@ai-pier/core';
 import { BrandMark } from './AgentLogo.tsx';
 import { isStandaloneShowcase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
+import { usePlugins } from './plugin-host.ts';
 import {
   isAttentionSession,
   isRunningSession,
@@ -39,7 +40,11 @@ export function CommandBar({
   onJumpAttention(): void;
 }) {
   const { isEn } = useLocale();
-  const hasAttention = sessions.some((s) => isAttentionSession(s, dismissals));
+  const plugins = usePlugins();
+  const partition = useMemo(() => plugins.partition(sessions), [plugins, sessions]);
+  const hasAttention = sessions.some(
+    (s) => isAttentionSession(s, dismissals) || partition.attention.has(s.id),
+  );
   const hasRunning = sessions.some(isRunningSession);
   const settings = useRef<HTMLDialogElement>(null);
 

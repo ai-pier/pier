@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { type Agent, type Session } from '@ai-pier/core';
-import type { SidebarSessionPill, SidebarSessionRowOptions } from '@ai-pier/core/plugin';
+import type { SidebarSessionRowOptions } from '@ai-pier/core/plugin';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
 import { centerDeviceLabel, DeviceBadge } from './DeviceBadge.tsx';
@@ -223,8 +223,16 @@ export function Sidebar({
   }, [sessions, activeAgent, search, activeDevice, triage, dismissals, centerLabel, partition]);
 
   const dismissibleInAttention = useMemo(
-    () => (triage === 'attention' ? filtered.filter(isDismissibleAttention) : []),
-    [triage, filtered],
+    () =>
+      triage === 'attention'
+        ? filtered.filter(
+            (s) =>
+              isRecentFailedSession(s) &&
+              isDismissibleAttention(s) &&
+              !isSessionAttentionDismissed(s, dismissals),
+          )
+        : [],
+    [triage, filtered, dismissals],
   );
 
   const groups = useMemo(() => {
@@ -246,16 +254,12 @@ export function Sidebar({
     return [...buckets.entries()]
       .map(([key, value]) => ({ key, title: value.title, items: value.items }))
       .sort((a, b) => {
-        const aLive = a.items.some((s) => isAttentionSession(s, dismissals) || isRunningSession(s))
-          ? 1
-          : 0;
-        const bLive = b.items.some((s) => isAttentionSession(s, dismissals) || isRunningSession(s))
-          ? 1
-          : 0;
+        const aLive = a.items.some((s) => isSessionAttention(s) || isRunningSession(s)) ? 1 : 0;
+        const bLive = b.items.some((s) => isSessionAttention(s) || isRunningSession(s)) ? 1 : 0;
         if (aLive !== bLive) return bLive - aLive;
         return b.items.length - a.items.length;
       });
-  }, [filtered, groupMode, dismissals]);
+  }, [filtered, groupMode, dismissals, partition.attention]);
 
   const partitioned = groupMode === 'none' && partition.groups;
   const standaloneFiltered = filtered.filter((s) => !partition.hidden.has(s.id));
@@ -263,17 +267,47 @@ export function Sidebar({
     ? !partition.suppressStandalone && standaloneFiltered.length > shown
     : groups.some((g) => g.items.length > shown);
 
-  function renderSessionItemContent(s: Session, pills?: readonly SidebarSessionPill[]) {
+  function attentionReasonTooltip(
+    s: Session,
+    rowOptions?: Pick<SidebarSessionRowOptions, 'pills' | 'subtitle' | 'subtitleTitle'>,
+  ): string | undefined {
+    const reasons: string[] = [];
+    const pillReasons = (rowOptions?.pills ?? []).map((p) => p.title).filter(Boolean) as string[];
+    if (pillReasons.length) reasons.push(...pillReasons);
+    else if (rowOptions?.subtitleTitle || rowOptions?.subtitle) {
+      reasons.push(rowOptions.subtitleTitle || rowOptions.subtitle || '');
+    }
+    const dismissed = isSessionAttentionDismissed(s, dismissals);
+    if (s.activity.state === 'waiting-approval') {
+      reasons.push(isEn ? 'Waiting for approval' : '等待审批');
+    } else if (s.activity.state === 'waiting-input') {
+      reasons.push(isEn ? 'Waiting for your answer' : '等待提问回复');
+    } else if (s.activity.state === 'failed' && !dismissed && isRecentFailedSession(s)) {
+      reasons.push(isEn ? 'Last turn failed' : '执行失败');
+    }
+    if (!reasons.length) return undefined;
+    const prefix = isEn ? 'Needs Attention: ' : '待介入原因：';
+    return prefix + [...new Set(reasons)].join(' · ');
+  }
+
+  function renderSessionItemContent(
+    s: Session,
+    rowOptions?: Pick<SidebarSessionRowOptions, 'pills' | 'subtitle' | 'subtitleTitle' | 'action'>,
+  ) {
+    const pills = rowOptions?.pills;
+    const rowAction = rowOptions?.action;
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
     const hasActiveStatus =
       !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
+    const rowTooltip = attentionReasonTooltip(s, rowOptions);
     return (
       <>
         <button
           className="session-row"
           type="button"
           aria-current={s.id === selected ? 'true' : undefined}
+          title={rowTooltip}
           data-testid="session-row"
           data-session-id={s.id}
           onClick={() => onPick(s.id)}
@@ -292,6 +326,7 @@ export function Sidebar({
               <span
                 key={`${pill.label}-${index}`}
                 className={'sidebar-plugin-pill is-' + (pill.tone ?? 'neutral')}
+                title={pill.title}
               >
                 {pill.label}
               </span>
@@ -317,21 +352,49 @@ export function Sidebar({
               <span>{agentName(s.agent, s.agentLabel)}</span>
             )}
           </span>
+          {rowOptions?.subtitle && (
+            <span
+              className={'row-subtitle' + (partition.attention.has(s.id) ? ' is-attention' : '')}
+              title={rowOptions.subtitleTitle ?? rowOptions.subtitle}
+            >
+              {rowOptions.subtitle}
+            </span>
+          )}
         </button>
-        {canDismiss && (
+        {rowAction ? (
           <button
             type="button"
             className="session-dismiss-btn"
-            aria-label="清理失败状态"
-            title="清理该失败状态，从待介入移除"
+            aria-label={rowAction.label}
+            title={rowAction.title ?? rowAction.label}
             data-testid="session-dismiss-btn"
             onClick={(event) => {
               event.stopPropagation();
-              onDismissAttention([s]);
+              rowAction.onClick();
             }}
           >
-            <Icon name="close" size={12} />
+            <Icon name={rowAction.icon ?? 'close'} size={12} />
           </button>
+        ) : (
+          canDismiss && (
+            <button
+              type="button"
+              className="session-dismiss-btn"
+              aria-label={isEn ? 'Dismiss failed alert' : '清理失败状态'}
+              title={
+                isEn
+                  ? 'Ignore this failed alert and remove from Attention'
+                  : '清理该失败状态，从待介入移除'
+              }
+              data-testid="session-dismiss-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                onDismissAttention([s]);
+              }}
+            >
+              <Icon name="close" size={12} />
+            </button>
+          )
         )}
       </>
     );
@@ -359,10 +422,11 @@ export function Sidebar({
       const s = row.options.session;
       const isDismissed = isSessionAttentionDismissed(s, dismissals);
       const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+      const hasTrailingAction = Boolean(row.options.action || canDismiss);
       const indentPx = row.options.indent ? Math.min(row.options.indent, 4) * 12 : 0;
       row.container.className =
         'session-item' +
-        (canDismiss ? ' has-dismiss' : '') +
+        (hasTrailingAction ? ' has-dismiss' : '') +
         (triage === 'attention' ? ' is-attention-mode' : '') +
         (indentPx ? ' is-nested-session' : '') +
         (row.options.muted ? ' is-muted-session' : '');
@@ -611,14 +675,18 @@ export function Sidebar({
         )}
         {triage === 'attention' && dismissibleInAttention.length > 0 && onDismissAttention && (
           <div className="triage-clear-bar" data-testid="attention-clear-bar">
-            <span>{dismissibleInAttention.length} 条近期失败记录</span>
+            <span>
+              {isEn
+                ? `${dismissibleInAttention.length} recent failed`
+                : `${dismissibleInAttention.length} 条近期失败记录`}
+            </span>
             <button
               type="button"
               className="triage-clear-btn"
               data-testid="attention-clear-all"
               onClick={() => onDismissAttention(dismissibleInAttention)}
             >
-              全部清理
+              {isEn ? 'Clear all' : '全部清理'}
             </button>
           </div>
         )}
@@ -661,6 +729,7 @@ export function Sidebar({
             hasActiveFilter,
             isEn,
             grouped: groupMode !== 'none',
+            dismissals,
             dismissible: new Set(
               filtered
                 .filter(
@@ -678,7 +747,12 @@ export function Sidebar({
         {pluginRows.map((row) =>
           row.container.isConnected
             ? createPortal(
-                renderSessionItemContent(row.options.session, row.options.pills),
+                renderSessionItemContent(row.options.session, {
+                  pills: row.options.pills,
+                  subtitle: row.options.subtitle,
+                  subtitleTitle: row.options.subtitleTitle,
+                  action: row.options.action,
+                }),
                 row.container,
                 String(row.key),
               )
@@ -748,14 +822,18 @@ export function Sidebar({
 
         {triage === 'attention' && dismissedCount > 0 && onRestoreAttention && (
           <div className="triage-restored-foot" data-testid="attention-dismissed-foot">
-            <span>已清理 {dismissedCount} 条历史失败状态</span>
+            <span>
+              {isEn
+                ? `${dismissedCount} dismissed failed alert${dismissedCount > 1 ? 's' : ''}`
+                : `已清理 ${dismissedCount} 条历史失败状态`}
+            </span>
             <button
               type="button"
               className="quiet-link-btn"
               data-testid="attention-restore-all"
               onClick={() => onRestoreAttention()}
             >
-              恢复查看
+              {isEn ? 'Restore' : '恢复查看'}
             </button>
           </div>
         )}

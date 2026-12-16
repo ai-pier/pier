@@ -214,16 +214,27 @@ export interface PierWebState {
   devices: readonly { id: string; name: string; online: boolean }[];
   catalogRevision?: number;
   runtimes: readonly RuntimeSource[];
+  dismissals?: Readonly<Record<string, string>>;
 }
 export interface SidebarSessionPill {
   label: string;
   tone?: 'neutral' | 'active' | 'warning' | 'danger' | 'muted';
+  title?: string;
+}
+export interface SidebarSessionAction {
+  label: string;
+  title?: string;
+  icon?: 'close' | 'check';
+  onClick(): void;
 }
 export interface SidebarSessionRowOptions {
   session: Session;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;
+  subtitle?: string;
+  subtitleTitle?: string;
+  action?: SidebarSessionAction;
 }
 export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
@@ -273,6 +284,7 @@ export interface PierWebSlotContexts {
     hasActiveFilter: boolean;
     isEn: boolean;
     grouped: boolean;
+    dismissals?: Readonly<Record<string, string>>;
     dismissible: ReadonlySet<string>;
     dismiss(session: Session): void;
     mountSessionRow(
@@ -281,6 +293,14 @@ export interface PierWebSlotContexts {
     ): SidebarSessionRowHandle;
   };
   'session.header.actions': { session: Session; isEn: boolean };
+  'thread.top': {
+    session: Session;
+    locale: 'zh' | 'en';
+    isEn: boolean;
+    theme: 'light' | 'dark';
+    canReply: boolean;
+    sendMessage(text: string): Promise<void>;
+  };
   'new-session.fields': {
     pluginData: Record<string, unknown>;
     setPluginData(value: unknown): void;
