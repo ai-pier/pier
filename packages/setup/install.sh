@@ -16,6 +16,7 @@ invitation_link=''
 enroll_token=''
 device_name=''
 cert_pin=''
+install_only=0
 passthrough_args=()
 
 cleanup() {
@@ -43,6 +44,7 @@ Options:
   --registry <url>        npm registry URL (default: https://registry.npmjs.org)
   --node-mirror <url>     Node.js download mirror (default: https://nodejs.org/dist)
   --cli-version <ver>     @ai-pier/cli version or dist-tag when installing from npm
+  --install-only          Prepare Node 24 and install @ai-pier/cli without starting Pier
   --no-open               Do not open browser when launching standalone workspace
   -h, --help              Show this help message
 EOF
@@ -148,6 +150,10 @@ while [[ $# -gt 0 ]]; do
     --cli-version=*)
       cli_version=${1#*=}
       [[ -n "$cli_version" ]] || fail '参数 --cli-version 缺少有效取值。'
+      shift
+      ;;
+    --install-only)
+      install_only=1
       shift
       ;;
     --)
@@ -361,6 +367,21 @@ if [[ -z "${PIER_RUNTIME_CONFIG:-}" && -f "$release/runtimes.json" ]]; then
   export PIER_RUNTIME_CONFIG="$release/runtimes.json"
 fi
 
+if [[ "$install_only" -eq 1 || "${PIER_SETUP_INSTALL_ONLY:-0}" == "1" ]]; then
+  if [[ -n "${PIER_SETUP_META_FILE:-}" ]]; then
+    "$node_bin" --input-type=module - "$PIER_SETUP_META_FILE" "$node_bin" "$release/$bin_path" "$release" "$install_root_path" <<'NODE'
+import { writeFileSync } from 'node:fs';
+const [, , metaFile, nodeBin, cliBin, releaseDir, installRoot] = process.argv;
+writeFileSync(
+  metaFile,
+  JSON.stringify({ nodeBin, cliBin, releaseDir, installRoot }, null, 2),
+  { mode: 0o600 },
+);
+NODE
+  fi
+  exit 0
+fi
+
 if [[ -n "$hub_origin" || -n "$invitation_link" ]]; then
   connect_args=(connect)
   if [[ -n "$hub_origin" ]]; then connect_args+=(--hub "$hub_origin"); fi
@@ -371,6 +392,19 @@ if [[ -n "$hub_origin" || -n "$invitation_link" ]]; then
   if [[ -n "$cert_pin" ]]; then connect_args+=(--pin "$cert_pin"); fi
   printf '%s\n' '正在连接 Pier 汇总中心…'
   exec "$node_bin" "$release/$bin_path" "${connect_args[@]}" "${passthrough_args[@]+"${passthrough_args[@]}"}"
+fi
+
+if [[ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" ]]; then
+  has_no_open=0
+  for arg in "${passthrough_args[@]+"${passthrough_args[@]}"}"; do
+    if [[ "$arg" == "--no-open" ]]; then
+      has_no_open=1
+      break
+    fi
+  done
+  if [[ "$has_no_open" -eq 0 ]]; then
+    passthrough_args+=(--no-open)
+  fi
 fi
 
 printf '%s\n' '正在打开 Pier…'

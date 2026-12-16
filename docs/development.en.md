@@ -173,7 +173,7 @@ To overlay team-specific guides, quick-start tabs, site badge, and images onto t
 node apps/web/build.mjs dist/team-docs --showcase --base / --no-sourcemaps --docs-overlay ./team-overlay
 ```
 
-`overlay.json` supports `siteBadge`, `extraGroups` (`position: "start" | "end"`), `extraDocs` (relative Markdown files and optional `sourceUrl`), `extraQuickStartTabs`, and `extraImagesDir`, merging them into `docs-bundle.json`, `docs-overlay.json`, and `images/` without exposing local filesystem paths.
+`overlay.json` supports `siteBadge`, `extraGroups` (`position: "start" | "end"`), `extraDocs` (relative Markdown files and optional `sourceUrl`), `extraQuickStartTabs`, `hiddenQuickStartTabIds` (hide specific built-in Quick Start tabs), `replaceQuickStartTabs` (when `true` with non-empty `extraQuickStartTabs`, show only overlay tabs), and `extraImagesDir`, merging them into `docs-bundle.json`, `docs-overlay.json`, and `images/` without exposing local filesystem paths.
 
 ## Debugging Commands
 

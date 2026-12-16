@@ -2,9 +2,20 @@
 
 [English](./plugins.en.md) · [文档中心](./README.md) · [事项参考实现](../plugins/matters/src/index.ts)
 
-Pier 默认加载 **0 个能力插件**。一个独立包可以同时提供 HTTP 路由、会话钩子、MCP 工具、CLI 命令、Skill 章节和浏览器界面。只安装可信代码，插件与宿主共享 Node 进程或浏览器源。原生会话仍归所属运行时及其配置档案管理。
+Pier 核心底座（`@ai-pier/cli`、`createPierHub`、`Dockerfile.hub`）默认加载 **0 个能力插件**。使用一键引导 `npx -y @ai-pier/setup` 时，默认会自动为你安装推荐官方插件（`matters`、`terminal`、`preview`）并同步 Skill（传 `--minimal` 或 `--no-plugins` 可保持核心 0 插件）。一个独立插件包可以同时提供 HTTP 路由、会话钩子、MCP 工具、CLI 命令、Skill 章节和浏览器界面。只安装可信代码，插件与宿主共享 Node 进程或浏览器源。原生会话仍归所属运行时及其配置档案管理。
 
 ## 安装与迁移
+
+最省心方式：直接让 Agent 帮你安装并重载，或在终端一键运行：
+
+```sh
+# 推荐官方插件一键装齐（已通过 npx -y @ai-pier/setup 安装时默认已包含）
+pier plugin add matters terminal preview
+pier connect --restart
+pier skill install --target all
+```
+
+也可以按需单独安装或查看状态：
 
 ```sh
 pier plugin add matters

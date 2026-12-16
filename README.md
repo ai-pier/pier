@@ -55,7 +55,7 @@ Don't want to customize? Run or drop in the ready-made experience in minutes. Bu
 
 | Adoption Path                                           | Best For                                                                                                         | What You Use                                                                                                                                                                                        |
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Out of the Box — Ready-to-Use Workspace**          | Teams & individuals who want immediate multi-device PC + mobile control with zero frontend work                  | `npm i -g @ai-pier/cli` + `pier runtime add codex claude agy-app` + `pier connect` (and one-command pairing `pier connect --hub ... --pair <CODE>`)                                                 |
+| **1. Out of the Box — Ready-to-Use Workspace**          | Teams & individuals who want immediate multi-device PC + mobile control with zero frontend work                  | Paste the quick-start prompt to your Agent or run 1 line `npx -y @ai-pier/setup` (and `npx -y @ai-pier/setup --hub ... --pair <CODE>` to enroll more machines)                                      |
 | **2. Out of the Box — Drop-In UI / Zero-Code Hub**      | Existing React/Vue apps or Go/Python/Java/Serverless platforms adding live session panels fast                   | Drop in `<PierSessionPicker />` + `<PierSessionEmbed />` (`@ai-pier/react` / `@ai-pier/vue`) and optionally deploy `Dockerfile.hub` (HMAC-SHA256 webhook auth/ACL/events)                           |
 | **3. Composable — Custom UI & Orchestrators**           | Platform teams designing bespoke Agent command surfaces, workflows, or headless automations                      | Throw away the built-in Web UI; build directly on HTTP/SSE, `@ai-pier/sdk` (+ `/lifecycle`), 16 core stdio MCP tools, `@ai-pier/core/timeline`, or low-level `<MessageFlow />` / `<MessageBlock />` |
 | **4. Composable — Embedded Hub & Pluggable Extensions** | Enterprises integrating SSO, private runtimes, internal proxy gateways, or custom CLI workflows (zero core fork) | Embed `@ai-pier/hub` (`createPierHub`) + `createPierNode`, and mount [`RuntimeExtension`](./docs/runtime-extensions.en.md), [`ProviderExtension`, or `CliExtension`](./docs/extensions.en.md)       |
@@ -173,55 +173,57 @@ Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools
 
 ## Quick Start
 
-### 1. From Zero to Running — Single Machine (macOS / Linux, Node.js `>= 24.12`)
+### 1. Start in 1 Minute — Local Mac/Linux or Remote SSH Devbox
 
-No repository clone or local build required. If your devbox defaults to Node 20/22, switch first with `nvm install 24 && nvm use 24` (or use the self-contained zero-Node installer [`@ai-pier/setup`](./packages/setup/README.md)). Then install `@ai-pier/cli`, register whichever native runtimes exist on your machine, and start the background daemon:
+No repository clone, no manual `nvm` switching (works on **Node.js 18+**), and no memorized SSH port-forwarding flags.
 
-```sh
-# 1. Install the Pier CLI & daemon globally (add --registry=https://registry.npmjs.org if behind a mirror)
-npm install -g @ai-pier/cli
-pier --version
+**Option A — Paste to Your Agent (Recommended)**
 
-# 2. Install & register native runtimes on this machine (codex / claude / agy / agy-app)
-pier runtime add codex claude agy-app
-pier runtime list         # Already running Pier? Reload with `pier connect --restart`
+Paste this prompt into **Claude Code, Codex, or Antigravity**:
 
-# 3. Start in the background (SSH-safe; stays running after terminal disconnect)
-pier connect
-pier doctor               # Verify discovered runtimes, session counts, and zero issues
-pier status               # Inspect daemon PID, version, role, and connected devices
-
-# 4. Open the Web Console (or inspect the zero-dependency /examples/ showcase)
-pier open --print         # Prints a 10-minute one-time login URL (or use `pier password` over HTTPS)
+```text
+Run `npx -y @ai-pier/setup --json` on this machine to install and start AI Pier (automatically prepares Node 24, detects local Agent runtimes, installs recommended official plugins & Skill, and starts the background daemon).
+Read the JSON output and reply with:
+1. If `isSsh` is true, send me the exact `access.sshForwardCommand`, `access.ideAutoForwardHint`, and `access.loginUrl` (noting that VS Code / Cursor / Antigravity Remote-SSH usually auto-forwards port 4477 so I can open the login URL directly);
+2. If `isSsh` is false, send me `access.loginUrl` to open the workspace;
+3. Any brief items from `warnings` if non-empty.
 ```
 
-> **Opening from a remote SSH devbox?** Pier safely listens on `127.0.0.1:4477` by default. Before opening the URL printed by `pier open --print` in your local browser, forward port `4477` first (`ssh -N -L 4477:127.0.0.1:4477 <user>@<host>` or enable port `4477` in your IDE Remote-SSH panel) — or skip port forwarding via `pier expose tailscale` + `pier open --tailscale --print`.
+**Option B — One-Command Terminal Setup**
+
+```sh
+# Prepares Node 24, registers local runtimes (codex/claude/agy-app/agy), installs official plugins & Skill, and starts Pier
+npx -y @ai-pier/setup
+
+# Core-only minimal setup (skip recommended official plugins)
+npx -y @ai-pier/setup --minimal
+```
+
+> **Remote SSH devbox?** `@ai-pier/setup` detects SSH automatically, switches to headless mode, and prints your real copy-ready `ssh -N -L ...` command plus a 10-minute one-time login link. In VS Code / Cursor / Antigravity Remote-SSH, port `4477` is usually forwarded automatically so you can open the link directly.
 >
-> **Note on `agy-app`**: Registering `agy-app` succeeds on any machine, while discovering and replying to live `agy-app` sessions requires its local/desktop Sidecar bridge to be running.
+> **Prefer manual global install (`Node.js >= 24.12`)?** Run `npm install -g @ai-pier/cli && pier runtime add codex claude agy-app && pier connect --restart && pier open --print` (see [Quick Start & Examples](./examples/README.md) and [`@ai-pier/setup`](./packages/setup/README.md)).
 
-### 2. Pair a Second Machine in One Command (Hub ↔ Remote Node)
-
-Turn your first machine (e.g. a Linux devbox) into a multi-device Hub and connect your laptop or another server in two commands:
+### 2. Multi-Device & Mobile Access in One Command
 
 ```sh
-# On Machine A (Hub): generate a 10-minute one-time pair command
+# Option A — Zero-server personal Hub (Tailscale): run on your always-on Hub
+pier expose tailscale
+# On your second machine (works even on a fresh box without Node 24 or Pier):
+npx -y @ai-pier/setup --hub https://<your-node>.tailnet.ts.net --pair <CODE>
+# Open directly on your phone or laptop browser (zero port forwarding):
+pier open --tailscale --print
+
+# Option B — Existing HTTPS Hub: mint a short pair code, then enroll any machine in one line
 pier pair-code --origin https://pier.example
-# Output includes a ready-to-run command with --hub, --pair, and optional TLS --pin:
-#   pier connect --hub https://pier.example --pair <CODE> --pin <CERT_PIN>
-
-# On Machine B (Remote Node — after installing @ai-pier/cli and adding its runtimes):
-pier connect --hub https://pier.example --pair <CODE> --pin <CERT_PIN>
-pier status               # Confirms role: "node" and hub.connection: "connected"
-
-# Back on Machine A (Hub): verify both machines & aggregated sessions are online
-pier workspace-devices
+npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>
+# (Already have @ai-pier/cli installed? Run `pier connect --hub https://pier.example --pair <CODE>`)
 ```
 
-- **Zero-server personal multi-device setup**: No cloud VM or reverse proxy? Run `pier expose tailscale` on your always-on machine for an automatic private trusted HTTPS Hub and ready-to-paste pair command — see [Zero-Server Multi-Device Setup (Tailscale Serve)](./docs/zero-server-tailscale.en.md).
+- **Verify connected machines**: `pier workspace-devices` (on Hub) or `pier status` (on Node)
+- **Zero-server personal Hub guide**: [Zero-Server Multi-Device Setup (Tailscale Serve)](./docs/zero-server-tailscale.en.md)
 - **Try the zero-dependency showcase immediately**: visit `http://127.0.0.1:4477/examples/`
 - **Stop or unpair cleanly**: `pier disconnect --stop` (on a node) or `pier revoke-device <deviceId>` (on the hub)
 - **Run from source / contribute**: `git clone https://github.com/ai-pier/pier.git && cd pier && bash start-device.sh`
-- **No Node.js on target machine?** Use the [One-Command Installer](./packages/setup/README.md).
 
 ### 3. Give Your Agents Cross-Session MCP Tools
 
@@ -271,7 +273,7 @@ See [examples/README.md](./examples/README.md) for how to run each script agains
 | `@ai-pier/sdk`       | Typed HTTP/SSE client, local auth helper (`/local`), MCP config builder, and framework-agnostic TanStack lifecycle (`/lifecycle`)                       | [packages/sdk/README.md](./packages/sdk/README.md)               |
 | `@ai-pier/react`     | Embeddable React 19 `MessageFlow`, `RunningBar`, `TurnImages`, `CardHost`, and QuickJS `HtmlPreview`                                                    | [packages/react/README.md](./packages/react/README.md)           |
 | `@ai-pier/vue`       | Embeddable Vue 3 (`>= 3.3.8`) `MessageFlow`, `MessageBlock`, scoped slots, custom card registry, and `HtmlPreview`                                      | [packages/vue/README.md](./packages/vue/README.md)               |
-| `@ai-pier/setup`     | Portable one-command installer (`install.sh`) for macOS and Linux (x64 & arm64)                                                                         | [packages/setup/README.md](./packages/setup/README.md)           |
+| `@ai-pier/setup`     | Zero-dependency one-command installer (`npx -y @ai-pier/setup` / `install.sh`, Node 18+, auto Node 24, runtimes, plugins & SSH detection)               | [packages/setup/README.md](./packages/setup/README.md)           |
 | `@ai-pier/runtime-*` | Standalone runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App) in [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md) |
 
 ---
