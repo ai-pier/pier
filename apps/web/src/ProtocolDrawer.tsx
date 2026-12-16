@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Icon } from './Icon.tsx';
 import { useLocale, type UiLocale } from './i18n.tsx';
-import type { WorkspaceView } from './orchestration.ts';
 
 type ProtocolSnippet = {
   title: string;
@@ -11,83 +10,64 @@ type ProtocolSnippet = {
   code: string;
 };
 
-const snippetsByLocale: Record<UiLocale, Record<WorkspaceView, ProtocolSnippet>> = {
+const snippetsByLocale: Record<UiLocale, ProtocolSnippet> = {
   zh: {
-    console: {
-      title: '跨设备上下文直供与多会话工作台 · 底座原语映射',
-      subtitle:
-        '跨设备 @session 提及传递上下文、千级多设备目录、SSE 实时流、原位续聊与单会话分享。',
-      primitives: [
-        'SessionMention (@session 跨机提及)',
-        'GET /api/sessions (ETag 304)',
-        'GET /api/events (SSE)',
-        'POST /api/sessions/:id/messages',
-        'POST /api/sessions/:id/shares',
-        'POST /api/shares/:shareId/login',
-        '@ai-pier/sdk',
-        '@ai-pier/react · MessageFlow',
-        '@ai-pier/vue · MessageFlow',
-      ],
-      mcpTools: ['workspace_devices', 'sessions_find', 'session_read', 'session_send'],
-      code: `import { PierClient } from '@ai-pier/sdk';
+    title: 'AI Pier v0.11 · 开放能力底座原语映射',
+    subtitle:
+      '跨设备 @session 提及、PierPlugin v1 全栈插件（SidePane / WorkspaceView / watchVisibility）、默认代理网关、SSE 实时流与单会话分享。',
+    primitives: [
+      'SessionMention (@session 跨机提及)',
+      'PierPlugin v1 (SidePane / WorkspaceView / CLI / Skill)',
+      'GET /api/sessions (ETag 304)',
+      'GET /api/events (SSE)',
+      'PUT /api/providers/defaults/:wireApi',
+      'GET /api/plugin-management',
+      '@ai-pier/sdk',
+      '@ai-pier/react · MessageFlow',
+      '@ai-pier/vue · MessageFlow',
+    ],
+    mcpTools: [
+      'workspace_devices',
+      'sessions_find',
+      'session_read',
+      'session_send',
+      'workspace_session_create',
+      'operation_get',
+    ],
+    code: `import { PierClient } from '@ai-pier/sdk';
 
-// 1. 直接连接本机或汇聚中心，不依赖本样板间 UI
+// 1. 直接连接本机或汇聚中心，不依赖自带界面
 const client = new PierClient({ baseUrl, token });
 
 // 2. 在 Mac 的 Codex 会话里直接 @ 开发机上的 Agy 会话传递上下文
 await client.send(macCodexSessionId, '按开发机上刚定位的根因修复超时问题', crypto.randomUUID(), {
   mentions: [{ sessionId: devboxAgySessionId, mode: 'auto' }],
 });`,
-    },
-    mesh: {
-      title: '全会话网状协作（Mesh）· 底座原语映射',
-      subtitle: '打破孤立会话：任意设备、任意运行时之间自由发现、互查上下文与跨模型 Review。',
-      primitives: [
-        'POST /api/agent-tools',
-        'GET /api/sessions/search',
-        'GET /api/sessions/:id/conversation',
-        'POST /api/sessions/:id/messages (text + images)',
-      ],
-      mcpTools: [
-        'workspace_devices',
-        'sessions_find',
-        'session_read',
-        'session_send',
-        'operation_get',
-      ],
-      code: `// 任意 Agent 或你自建的调度平台，只需同一组开放原语即可织网：
-const { sessions } = await client.findWorkspaceSessions('网关超时');
-const ctx = await client.callAgentTool('session_read', {
-  sessionId: sessions[0].id,
-  turns: 3,
-});
-
-// 跨设备向另一台机器上的 Claude / Codex / Agy 发送上下文或截图做交叉 Review
-await client.callAgentTool('session_send', {
-  sessionId: reviewerSessionId,
-  text: '请基于上述上下文核查是否存在竞态风险并给出修补建议。',
-  requestId: crypto.randomUUID(),
-});`,
-    },
   },
   en: {
-    console: {
-      title: 'Cross-Device @Context & Console · Underlying Primitives',
-      subtitle:
-        'Cross-device @session mentions, 1,000+ federated session catalog, live SSE streams, in-place continuation, and isolated single-session sharing.',
-      primitives: [
-        'SessionMention (Cross-Device @)',
-        'GET /api/sessions (ETag 304)',
-        'GET /api/events (SSE)',
-        'POST /api/sessions/:id/messages',
-        'POST /api/sessions/:id/shares',
-        'POST /api/shares/:shareId/login',
-        '@ai-pier/sdk',
-        '@ai-pier/react · MessageFlow',
-        '@ai-pier/vue · MessageFlow',
-      ],
-      mcpTools: ['workspace_devices', 'sessions_find', 'session_read', 'session_send'],
-      code: `import { PierClient } from '@ai-pier/sdk';
+    title: 'AI Pier v0.11 · Open Capability Substrate Primitives',
+    subtitle:
+      'Cross-device @session mentions, PierPlugin v1 full-stack plugins (SidePane / WorkspaceView / watchVisibility), per-protocol default gateways, SSE resync, and isolated sharing.',
+    primitives: [
+      'SessionMention (Cross-Device @)',
+      'PierPlugin v1 (SidePane / WorkspaceView / CLI / Skill)',
+      'GET /api/sessions (ETag 304)',
+      'GET /api/events (SSE)',
+      'PUT /api/providers/defaults/:wireApi',
+      'GET /api/plugin-management',
+      '@ai-pier/sdk',
+      '@ai-pier/react · MessageFlow',
+      '@ai-pier/vue · MessageFlow',
+    ],
+    mcpTools: [
+      'workspace_devices',
+      'sessions_find',
+      'session_read',
+      'session_send',
+      'workspace_session_create',
+      'operation_get',
+    ],
+    code: `import { PierClient } from '@ai-pier/sdk';
 
 // 1. Connect directly to your local daemon or multi-device Hub — no UI lock-in
 const client = new PierClient({ baseUrl, token });
@@ -99,45 +79,13 @@ await client.send(
   crypto.randomUUID(),
   { mentions: [{ sessionId: devboxAgySessionId, mode: 'auto' }] },
 );`,
-    },
-    mesh: {
-      title: 'All-to-All Mesh Collaboration · Underlying Primitives',
-      subtitle:
-        'Break session silos: discover peers across devices & runtimes, pull compact session_read digests, and trigger cross-model reviews.',
-      primitives: [
-        'POST /api/agent-tools',
-        'GET /api/sessions/search',
-        'GET /api/sessions/:id/conversation',
-        'POST /api/sessions/:id/messages (text + images)',
-      ],
-      mcpTools: [
-        'workspace_devices',
-        'sessions_find',
-        'session_read',
-        'session_send',
-        'operation_get',
-      ],
-      code: `// Any Agent or custom orchestrator can weave a mesh using the same open primitives:
-const { sessions } = await client.findWorkspaceSessions('gateway timeout');
-const ctx = await client.callAgentTool('session_read', {
-  sessionId: sessions[0].id,
-  turns: 3,
-});
-
-// Send context or local screenshots to Claude / Codex / Agy on another machine
-await client.callAgentTool('session_send', {
-  sessionId: reviewerSessionId,
-  text: 'Review the latest context for race conditions and suggest a fix.',
-  requestId: crypto.randomUUID(),
-});`,
-    },
   },
 };
 
-export function ProtocolDrawer({ view, onClose }: { view: WorkspaceView; onClose(): void }) {
+export function ProtocolDrawer({ onClose }: { onClose(): void }) {
   const { locale, isEn } = useLocale();
   const [copied, setCopied] = useState(false);
-  const spec = snippetsByLocale[locale][view];
+  const spec = snippetsByLocale[locale];
 
   return (
     <div
@@ -174,21 +122,22 @@ export function ProtocolDrawer({ view, onClose }: { view: WorkspaceView; onClose
           <div className="protocol-callout">
             {isEn ? (
               <>
-                <strong>Design Philosophy: Open Substrate First, Replaceable Showcase</strong>
+                <strong>Design Philosophy: Open Substrate First, Modular Plugins</strong>
                 <br />
-                Both the Console and Mesh views you see here are built entirely on public HTTP/SSE
-                contracts, <code>@ai-pier/sdk</code>, and standard MCP tools. Reuse any component or{' '}
-                <strong>discard this built-in UI completely</strong> to build your own Agent command
-                platform on top of the same substrate.
+                Everything in this v0.11 workspace — console, side workbench tools, scheduled
+                automations, usage analytics, and pluggable extensions — runs on public HTTP/SSE
+                contracts, <code>@ai-pier/sdk</code>, and <code>PierPlugin v1</code>. Reuse
+                individual pieces or <strong>build your own Agent UI</strong> on top of the same
+                substrate.
               </>
             ) : (
               <>
-                <strong>设计初心：能力底座开放，样板间可拆可换</strong>
+                <strong>设计初心：能力底座开放，插件与界面可拆可换</strong>
                 <br />
-                当前看到的「跨设备会话工作台」与「网状协作」全部构建在公开的 HTTP/SSE 契约、
-                <code>@ai-pier/sdk</code> 与标准 MCP 工具之上。你可以直接复用局部组件，也可以
-                <strong>完全丢弃这套自带界面</strong>，基于同一套底座搭建属于自己的 Agent
-                指挥作战平台。
+                当前 v0.11
+                样板间呈现的跨设备工作台、右侧文件/Git/终端/预览/屏幕工作台、定时任务、用量统计与插件管理，全部建立在公开
+                HTTP/SSE 契约、<code>@ai-pier/sdk</code> 与 <code>PierPlugin v1</code>{' '}
+                之上，支持按需复用或<strong>完全自建界面</strong>。
               </>
             )}
           </div>

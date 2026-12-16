@@ -10,8 +10,8 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierService } from '../packages/core/src/service.ts';
 
 test(
-  'public showcase renders cross-device @context handoff, shared console, and mesh collaboration without contacting private APIs',
-  { timeout: 60_000 },
+  'public v0.11 showcase renders @context, workbench tools (with Git watchVisibility), Matters decision card, multi-reply timeline, plugins, Cron, Usage, and gateways without contacting private APIs',
+  { timeout: 90_000 },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'pier-examples-'));
     const unexpected = async (): Promise<never> => {
@@ -53,7 +53,7 @@ test(
     assert.equal(examplesPath, '/examples/');
     await entry.close();
 
-    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.clock.install();
     page.setDefaultTimeout(9000);
     const requests: string[] = [];
@@ -63,14 +63,74 @@ test(
     });
     page.on('pageerror', (error) => errors.push(error.message));
 
-    // 1. Default landing: Cross-Device Context Handoff & Console Workspace (no Hierarchy tab)
+    // 1. Default landing: aligned 1:1 with v0.11.0 (no Mesh, no left-rail API/Protocol tab)
     await page.goto(new URL(examplesPath, address).href);
-    await page.getByTestId('showcase-card-console').getByText('跨设备上下文直供').waitFor();
-    await page.getByTestId('showcase-card-mesh').getByText('打破设备与模型孤岛').waitFor();
-    assert.equal(await page.getByRole('tab', { name: '层级作战台' }).count(), 0);
+    const card01 = page.getByTestId('showcase-card-context');
+    await card01.getByText('跨设备 @ 上下文与右侧工作台').waitFor();
+    assert.equal(await card01.getAttribute('aria-current'), 'page');
+    await page.getByTestId('thread-title').getByText('支付回调流式输出超时修复').waitFor();
+
+    const nav = page.getByRole('navigation', { name: '主导航' });
+    assert.equal(await nav.getByRole('tab', { name: /协作网|Mesh/ }).count(), 0);
+    assert.equal(await nav.getByRole('button', { name: /开放底座|Open Substrate/ }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: /在协作网中查看/ }).count(), 0);
+    await nav.getByRole('tab', { name: '会话工作台' }).waitFor();
+    await nav.getByRole('tab', { name: '插件管理' }).waitFor();
+    await nav.getByRole('tab', { name: /定时任务/ }).waitFor();
+    await nav.getByTestId('command-palette-trigger').waitFor();
+    await nav.getByTestId('nav-providers-btn').waitFor();
+    await nav.getByTestId('nav-more-views-trigger').waitFor();
     assert.equal(await page.getByRole('link', { name: '进入真实会话' }).getAttribute('href'), '/');
 
-    // Click cross-device @mention chip in Mac Codex prompt -> opens Linux Devbox Agy App in right-side PierSidePane
+    // 2. Top-bar "工具 ⌄" side workbench: Files, Git, Terminal, Preview (element -> draft), Screen
+    const toolsBtn = page.getByTestId('plugin-sidepane-tools-trigger');
+    await toolsBtn.click();
+    const toolsMenu = page.getByTestId('plugin-sidepane-tools-menu');
+    await toolsMenu.waitFor();
+    await toolsMenu.getByRole('menuitem', { name: '文件' }).waitFor();
+    await toolsMenu.getByRole('menuitem', { name: 'Git' }).waitFor();
+    await toolsMenu.getByRole('menuitem', { name: '终端' }).waitFor();
+    await toolsMenu.getByRole('menuitem', { name: '预览' }).waitFor();
+    await toolsMenu.getByRole('menuitem', { name: '屏幕' }).waitFor();
+
+    await toolsMenu.getByRole('menuitem', { name: '文件' }).click();
+    await page.getByTestId('showcase-pane-files').waitFor();
+
+    await toolsBtn.click();
+    await page
+      .getByTestId('plugin-sidepane-tools-menu')
+      .getByRole('menuitem', { name: 'Git' })
+      .click();
+    await page.getByTestId('showcase-pane-git').getByText('feat/streaming-flush').waitFor();
+
+    await toolsBtn.click();
+    await page
+      .getByTestId('plugin-sidepane-tools-menu')
+      .getByRole('menuitem', { name: '终端' })
+      .click();
+    await page.getByTestId('showcase-pane-terminal').waitFor();
+
+    await toolsBtn.click();
+    await page
+      .getByTestId('plugin-sidepane-tools-menu')
+      .getByRole('menuitem', { name: '预览' })
+      .click();
+    const previewPane = page.getByTestId('showcase-pane-preview');
+    await previewPane.getByTestId('preview-el-cta').click();
+    await previewPane.getByTestId('preview-draft-sent').waitFor();
+    const replyInput = page.getByTestId('reply-input');
+    assert.match(await replyInput.inputValue(), /checkout-submit/);
+    await replyInput.fill('');
+
+    await toolsBtn.click();
+    await page
+      .getByTestId('plugin-sidepane-tools-menu')
+      .getByRole('menuitem', { name: '屏幕' })
+      .click();
+    await page.getByTestId('showcase-pane-screen').waitFor();
+    await page.getByTestId('side-pane-close').click();
+
+    // 3. Cross-device @mention chip slide-over preview + rich native thread features
     const chip = page.getByTestId('message-mention').first();
     await chip.getByText('@排查支付回调超时与堆栈定位').waitFor();
     await chip.click();
@@ -79,8 +139,6 @@ test(
     await sidePane.getByTestId('side-pane-close').click();
     await sidePane.waitFor({ state: 'detached' });
 
-    // Type '@' in Mac Codex composer -> inline mention popover shows cross-device sessions
-    const replyInput = page.getByTestId('reply-input');
     await replyInput.click();
     await replyInput.pressSequentially('@');
     const popover = page.getByTestId('mention-popover');
@@ -89,13 +147,6 @@ test(
     await page.keyboard.press('Escape');
     await replyInput.fill('');
 
-    // Verify rich native rendering (table, work steps, zoomable image, QuickJS HTML dashboard)
-    const sidebar = page.getByRole('complementary', { name: '会话列表' });
-    await sidebar
-      .getByTestId('session-row')
-      .filter({ hasText: '支付回调流式输出超时修复' })
-      .getByText('可协作')
-      .waitFor();
     await page.getByRole('table').getByText('1,280 req/s', { exact: true }).waitFor();
     await page.getByRole('button', { name: '已工作 13s' }).click();
     await page.getByText('已读取开发机 Agy App 会话上下文', { exact: false }).waitFor();
@@ -110,7 +161,7 @@ test(
     await frame.getByRole('button', { name: '对比优化前基线' }).click();
     await frame.getByText('74 ms', { exact: true }).waitFor();
 
-    // Connection / ETag cache / disconnect & resync verification
+    // ETag cache & disconnect/resync verification
     await page.getByText('演示数据 · 连接与缓存', { exact: true }).click();
     await page.getByRole('button', { name: '读最近 2 轮' }).click();
     await page.getByText(/取到最近 \d+ 轮。/).waitFor();
@@ -130,75 +181,90 @@ test(
     await page.getByRole('button', { name: '重连并补读' }).click();
     await summary.waitFor();
 
-    // Filter by device & inspect Mac Agy App thread
-    await page.getByTestId('sidebar-filter-toggle').click();
-    await page.getByRole('combobox', { name: '筛选设备' }).click();
-    await page.locator('[role="option"][data-value="demo-mac"]').click();
-    await page
-      .getByTestId('session-row')
-      .filter({ hasText: '移动端注意力分流与筛选交互调优' })
-      .click();
-    await page.getByText('移动端 390px 触控布局', { exact: false }).waitFor();
-
-    // Create remote collaborative session on Mac
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '新建会话' });
-    await dialog.getByRole('combobox', { name: '设备' }).click();
-    await dialog.locator('[role="option"][data-value="demo-mac"]').click();
-    await dialog.getByLabel('所选设备的工作目录').fill('/example/project');
-    await dialog.getByLabel('首条消息').fill('共享界面远程创建验证');
-    await dialog.getByRole('button', { name: '创建并发送' }).click();
-    await page
-      .getByTestId('thread-title')
-      .getByText('共享界面远程创建验证', { exact: true })
-      .waitFor();
+    // 4. Non-Git directory session: Git tool MUST auto-hide in "工具 ⌄" via watchVisibility
+    const sidebar = page.getByRole('complementary', { name: '会话列表' });
     await sidebar
       .getByTestId('session-row')
-      .filter({ hasText: '共享界面远程创建验证' })
-      .getByText('可协作')
-      .waitFor();
+      .filter({ hasText: '本地发布备忘（非 Git 目录）' })
+      .click();
+    await page.getByTestId('thread-title').getByText('本地发布备忘（非 Git 目录）').waitFor();
+    await toolsBtn.click();
+    const nonGitMenu = page.getByTestId('plugin-sidepane-tools-menu');
+    await nonGitMenu.getByRole('menuitem', { name: '文件' }).waitFor();
+    assert.equal(await nonGitMenu.getByRole('menuitem', { name: 'Git' }).count(), 0);
+    await page.keyboard.press('Escape');
 
-    // 2. Switch to Mesh All-to-All Collaboration View via the Showcase card
-    await page.getByTestId('showcase-card-mesh').click();
-    await page.getByRole('heading', { name: '全会话网状协作' }).waitFor();
-    assert.ok((await page.getByTestId('mesh-node').count()) >= 4);
-    await page.getByRole('button', { name: '一键演练：跨设备交叉 Review' }).click();
-    await page.getByText('已通过 MCP session_send', { exact: false }).waitFor();
+    // 5. Card 02: Matters Lead + upgraded A/B/C Decision Card + Multi-segment final_answer timeline
+    await page.getByTestId('showcase-card-matters').click();
+    await page.locator('[data-testid="showcase-card-matters"][aria-current="page"]').waitFor();
+    await page.getByText('阶段一 · 根因确认与跨设备派发', { exact: false }).waitFor();
+    await page.getByText('阶段二 · 压测回归全绿', { exact: false }).waitFor();
+    const decisionCard = page.getByTestId('showcase-decision-card');
+    await decisionCard.getByTestId('decision-rationale-toggle').click();
+    await decisionCard.getByTestId('decision-rationale-body').waitFor();
+    await decisionCard.getByTestId('decision-option-A').click();
+    await decisionCard.getByTestId('decision-resolved-banner').waitFor();
     await page.clock.fastForward(3000);
 
-    // Verify Open Platform Protocol X-Ray Drawer
+    // 6. Card 03 -> Dedicated Plugins page (8 official + pure CLI plugin badge), Cron, More -> Usage, Gateways
+    await page.getByTestId('showcase-card-ecosystem').click();
+    const pluginsMain = page.getByRole('main', { name: '插件管理' });
+    await pluginsMain.getByTestId('plugin-matters').waitFor();
+    await pluginsMain.getByTestId('plugin-cron').waitFor();
+    await pluginsMain
+      .getByTestId('plugin-cli-release-notes')
+      .getByText('已启用 · CLI / Skill')
+      .waitFor();
+
+    await nav.getByRole('tab', { name: /定时任务/ }).click();
+    await page.getByTestId('showcase-cron-view').getByText('工作日网关回归巡检').waitFor();
+    await page.getByTestId('showcase-cron-view').getByText('一次性触发', { exact: true }).waitFor();
+
+    await nav.getByTestId('nav-more-views-trigger').click();
+    await page
+      .getByTestId('nav-more-views-menu')
+      .getByRole('menuitemradio', { name: /用量/ })
+      .click();
+    await page
+      .getByTestId('showcase-usage-view')
+      .getByText('跨设备多通道 Token 用量统计')
+      .waitFor();
+
+    await nav.getByTestId('nav-providers-btn').click();
+    const providersDialog = page.getByRole('dialog', { name: /模型通道/ });
+    await providersDialog.getByTestId('provider-item-magpie-openai').waitFor();
+    assert.equal(
+      await providersDialog
+        .getByTestId('provider-default-btn-magpie-openai')
+        .getAttribute('aria-pressed'),
+      'true',
+    );
+    await providersDialog.getByTestId('provider-default-btn-cliproxyapi-anthropic').click();
+    await providersDialog
+      .locator('[data-testid="provider-default-btn-cliproxyapi-anthropic"][aria-pressed="true"]')
+      .waitFor();
+    await providersDialog.getByTestId('provider-mode-dual').click();
+    await providersDialog.getByTestId('dual-template-magpie').waitFor();
+    await providersDialog.getByTestId('dual-template-cliproxyapi').waitFor();
+    await providersDialog.getByTestId('dual-template-litellm').waitFor();
+    await providersDialog.getByTestId('dual-template-custom').waitFor();
+    await providersDialog.getByRole('button', { name: '关闭' }).click();
+
+    // 7. Open Substrate X-Ray modal from top ShowcaseGuide bar & EN locale switch
     await page.getByRole('button', { name: '查看底层原语' }).click();
     const protocolDialog = page.getByRole('dialog', { name: '开放能力底座' });
-    await protocolDialog.getByText('设计初心：能力底座开放，样板间可拆可换').waitFor();
+    await protocolDialog.getByText('设计初心：能力底座开放，插件与界面可拆可换').waitFor();
     await protocolDialog.getByRole('button', { name: '关闭' }).click();
 
-    // 3. Switch Showcase to English (EN) and verify bilingual UI + fixtures + URL sync
     await page.getByTestId('locale-en').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'en');
-    await page.getByRole('heading', { name: 'Session Mesh' }).waitFor();
-    await page.getByRole('button', { name: 'Simulate Cross-Device Review' }).waitFor();
-    await page.getByTestId('showcase-card-console').click();
+    await page.getByTestId('showcase-card-context').click();
     await page
-      .getByTestId('showcase-card-console')
-      .getByText('Cross-Device @Context & Multi-Session Console')
+      .getByTestId('showcase-card-context')
+      .getByText('Cross-Device @Context & Side Workbench')
       .waitFor();
-    await page
-      .getByTestId('message-mention')
-      .first()
-      .getByText('@Investigate Payment Callback Timeout')
-      .waitFor();
-    await page
-      .getByLabel('Interactive showcase guide')
-      .getByRole('button', { name: 'Open Substrate' })
-      .click();
-    const enProtocol = page.getByRole('dialog', { name: 'Open Capability Substrate' });
-    await enProtocol.getByText('Design Philosophy: Open Substrate First').waitFor();
-    await enProtocol.getByRole('button', { name: 'Close' }).click();
-
-    // Switch cleanly back to Chinese (ZH)
     await page.getByTestId('locale-zh').click();
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'zh');
-    await page.getByTestId('showcase-card-console').getByText('跨设备上下文直供').waitFor();
 
     assert.equal(new URL(page.url()).pathname, '/examples/');
     assert.deepEqual(requests, []);

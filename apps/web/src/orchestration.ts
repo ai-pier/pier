@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Session, TurnDelivery } from '@ai-pier/core';
 
-export type WorkspaceView = 'console' | 'mesh';
+export type WorkspaceView = 'console';
 export type WorkspacePage = WorkspaceView | 'plugins' | 'settings';
 export type ThemeMode = 'light' | 'dark';
 
 const THEME_KEY = 'ai-pier.theme';
 const SEND_MODE_KEY = 'ai-pier.send-mode';
-const MESH_KEY = 'ai-pier.mesh-edges.v1';
 const ATTENTION_DISMISSALS_KEY = 'ai-pier.attention-dismissals.v1';
 
 export function useSendMode() {
@@ -52,37 +51,6 @@ export function useTheme() {
   }, [theme]);
   const toggle = useCallback(() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark')), []);
   return { theme, setTheme, toggle };
-}
-
-export type MeshEdgeKind = 'query' | 'dispatch' | 'review' | 'negotiate';
-
-export interface MeshEdge {
-  id: string;
-  from: string;
-  to: string;
-  kind: MeshEdgeKind;
-  label: string;
-  at: string;
-  status?: 'active' | 'done' | 'pending';
-}
-
-export function loadMeshEdges(): MeshEdge[] {
-  try {
-    const raw = localStorage.getItem(MESH_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-export function saveMeshEdges(edges: MeshEdge[]) {
-  try {
-    localStorage.setItem(MESH_KEY, JSON.stringify(edges.slice(0, 80)));
-  } catch {
-    /* ignore */
-  }
 }
 
 export function loadAttentionDismissals(): Record<string, string> {

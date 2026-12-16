@@ -376,7 +376,6 @@ export function ThreadHeader({
   onJump,
   prompts,
   showDevice = false,
-  onOpenMesh,
   onShare,
   sidePaneTriggers,
 }: {
@@ -388,7 +387,6 @@ export function ThreadHeader({
   onDismissAttention?(session: Session): void;
   onJump(id: string): void;
   showDevice?: boolean;
-  onOpenMesh?(sessionId: string): void;
   onShare?(session: Session): void;
   sidePaneTriggers?: ReactNode;
 }) {
@@ -488,21 +486,6 @@ export function ThreadHeader({
                 title="生成密码保护的单会话分享链接"
               >
                 <Icon name="share" size={15} />
-              </button>
-            )}
-            {onOpenMesh && (
-              <button
-                type="button"
-                className="icon-button thread-action-mesh"
-                onClick={() => onOpenMesh(session.id)}
-                aria-label={isEn ? 'Inspect in Mesh' : '在协作网中查看'}
-                title={
-                  isEn
-                    ? 'Inspect in Mesh view and collaborate with peer sessions'
-                    : '在协作网中查看并互查其他会话'
-                }
-              >
-                <Icon name="network" size={15} />
               </button>
             )}
             {prompts.length > 0 && (

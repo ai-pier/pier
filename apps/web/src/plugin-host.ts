@@ -34,6 +34,11 @@ import type {
 import { BubbleTransformer } from '@ai-pier/react';
 import { appendComposerDraft } from './composer-draft.ts';
 
+export interface BuiltinWebPlugin {
+  id: string;
+  register(host: PierWebPluginHost): (() => void) | void;
+}
+
 type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
 type Actions = Pick<
   PierWebPluginHost,
@@ -201,7 +206,11 @@ function runtime(initialApi?: PierClient) {
       '';
     return appendComposerDraft(targetSessionId, payload);
   }
-  function start(api: PierClient, cache: QueryClient) {
+  function start(
+    api: PierClient,
+    cache: QueryClient,
+    builtinPlugins?: readonly BuiltinWebPlugin[],
+  ) {
     sidePaneClient = {
       request: api.requestJson.bind(api),
       readArtifact: api.readArtifact.bind(api),
@@ -209,31 +218,148 @@ function runtime(initialApi?: PierClient) {
     const controller = new AbortController();
     const { signal } = controller;
     const stops = new Set<() => void>();
-    async function discover() {
-      const plugins = await api.plugins({ signal });
-      if (signal.aborted || !plugins.some((p) => p.web)) return;
-      for (const { id, web } of plugins) {
-        if (!web || signal.aborted) continue;
-        const cleanup = new Set<() => void>();
-        const stop = () => {
-          cleanup.forEach((fn) => safely(id, fn));
-          cleanup.clear();
-          stops.delete(stop);
+
+    function createPluginContext(id: string) {
+      const cleanup = new Set<() => void>();
+      const stop = () => {
+        cleanup.forEach((fn) => safely(id, fn));
+        cleanup.clear();
+        stops.delete(stop);
+        invalidate();
+      };
+      stops.add(stop);
+      function add<T>(set: Set<T>, fn: T) {
+        if (signal.aborted) throw new Error('Workspace closed');
+        set.add(fn);
+        const remove = () => {
+          set.delete(fn);
+          cleanup.delete(remove);
           invalidate();
         };
-        stops.add(stop);
-        function add<T>(set: Set<T>, fn: T) {
+        cleanup.add(remove);
+        invalidate();
+        return remove;
+      }
+      const host: PierWebPluginHost = {
+        request: api.requestJson.bind(api),
+        getState: () => state,
+        subscribe(fn) {
+          const cb = () => safely(id, fn);
+          listeners.add(cb);
+          const off = () => {
+            listeners.delete(cb);
+            cleanup.delete(off);
+          };
+          cleanup.add(off);
+          return off;
+        },
+        selectSession: (sid) => actions.selectSession(sid),
+        openNewSession: (opts) => actions.openNewSession(opts),
+        refreshCatalog: () => actions.refreshCatalog(),
+        invalidate,
+        invalidateSidePaneTabs: invalidate,
+        registerSlot(name, mount) {
+          if ([...slots].some((s) => s.id === id && s.name === name))
+            throw new Error('Duplicate plugin slot');
+          return add(slots, { id, name, mount: mount as PierWebMount<never> });
+        },
+        registerSidePaneTab(tab) {
+          const tabId = tab?.id?.trim();
+          if (!tabId) throw new Error('Side pane tab id is required');
+          const key = `${id}:${tabId}`;
+          if ([...sidePaneTabs].some((entry) => entry.key === key)) {
+            throw new Error('Duplicate plugin side pane tab');
+          }
           if (signal.aborted) throw new Error('Workspace closed');
-          set.add(fn);
+          const entry: RegisteredSidePaneTab = {
+            key,
+            pluginId: id,
+            tab: { ...tab, id: tabId },
+            sequence: ++sidePaneSequence,
+          };
+          sidePaneTabs.add(entry);
+          sidePaneRegistrationVersion++;
           const remove = () => {
-            set.delete(fn);
+            if (!sidePaneTabs.delete(entry)) return;
+            sidePaneRegistrationVersion++;
             cleanup.delete(remove);
             invalidate();
           };
           cleanup.add(remove);
           invalidate();
           return remove;
+        },
+        openSidePaneTab(tabId) {
+          const direct = [...sidePaneTabs].find(
+            (entry) => entry.key === tabId || (entry.pluginId === id && entry.tab.id === tabId),
+          );
+          actions.openSidePaneTab(direct?.key ?? `${id}:${tabId}`);
+        },
+        registerWorkspaceView(view) {
+          const viewId = view?.id?.trim();
+          if (!viewId) throw new Error('Workspace view id is required');
+          const key = `${id}:${viewId}`;
+          if ([...workspaceViews].some((entry) => entry.key === key)) {
+            throw new Error('Duplicate plugin workspace view');
+          }
+          return add(workspaceViews, {
+            key,
+            pluginId: id,
+            view: { ...view, id: viewId },
+            sequence: ++workspaceViewSequence,
+          });
+        },
+        openWorkspaceView(viewId) {
+          const direct = [...workspaceViews].find(
+            (entry) => entry.key === viewId || (entry.pluginId === id && entry.view.id === viewId),
+          );
+          actions.openWorkspaceView(direct?.key ?? viewId);
+        },
+        appendComposerContext: (payload) => appendComposerContext(payload),
+        registerCommand(command) {
+          if (signal.aborted) throw new Error('Workspace closed');
+          return registerCommandEntry(id, command, cleanup);
+        },
+        getRegisteredCommands,
+        registerBubbleTransformer: (fn) =>
+          add(transformers, (text) => safely(id, () => fn(text)) ?? { text }),
+        registerSidebarPartitioner: (fn) =>
+          add(
+            partitioners,
+            (sessions, context) =>
+              safely(id, () => fn(sessions, context)) ?? { hiddenSessionIds: [] },
+          ),
+        registerSidebarSessionMenuProvider: (fn) =>
+          add(
+            sessionMenuProviders,
+            (session, context) => safely(id, () => fn(session, context)) ?? [],
+          ),
+        registerMentionRanker: (fn) =>
+          add(rankers, (opts) => safely(id, () => fn(opts)) ?? new Map()),
+      };
+      return { host, cleanup, stop };
+    }
+
+    if (builtinPlugins?.length) {
+      for (const plugin of builtinPlugins) {
+        if (signal.aborted) break;
+        const { host, cleanup, stop } = createPluginContext(plugin.id);
+        try {
+          const dispose = plugin.register(host);
+          if (typeof dispose === 'function') cleanup.add(dispose);
+        } catch {
+          stop();
+          report(plugin.id);
         }
+      }
+    }
+
+    async function discover() {
+      const plugins = await api.plugins({ signal });
+      if (signal.aborted || (!plugins.some((p) => p.web) && !builtinPlugins?.length)) return;
+      for (const { id, web } of plugins) {
+        if (!web || signal.aborted) continue;
+        const { host, cleanup, stop } = createPluginContext(id);
         try {
           const { cssUrl, entryUrl } = web;
           if (cssUrl) {
@@ -246,104 +372,6 @@ function runtime(initialApi?: PierClient) {
           }
           const module = await import(/* @vite-ignore */ entryUrl);
           if (signal.aborted) return;
-          const host: PierWebPluginHost = {
-            request: api.requestJson.bind(api),
-            getState: () => state,
-            subscribe(fn) {
-              const cb = () => safely(id, fn);
-              listeners.add(cb);
-              const off = () => {
-                listeners.delete(cb);
-                cleanup.delete(off);
-              };
-              cleanup.add(off);
-              return off;
-            },
-            selectSession: (id) => actions.selectSession(id),
-            openNewSession: (opts) => actions.openNewSession(opts),
-            refreshCatalog: () => actions.refreshCatalog(),
-            invalidate,
-            invalidateSidePaneTabs: invalidate,
-            registerSlot(name, mount) {
-              if ([...slots].some((s) => s.id === id && s.name === name))
-                throw new Error('Duplicate plugin slot');
-              return add(slots, { id, name, mount: mount as PierWebMount<never> });
-            },
-            registerSidePaneTab(tab) {
-              const tabId = tab?.id?.trim();
-              if (!tabId) throw new Error('Side pane tab id is required');
-              const key = `${id}:${tabId}`;
-              if ([...sidePaneTabs].some((entry) => entry.key === key)) {
-                throw new Error('Duplicate plugin side pane tab');
-              }
-              if (signal.aborted) throw new Error('Workspace closed');
-              const entry: RegisteredSidePaneTab = {
-                key,
-                pluginId: id,
-                tab: { ...tab, id: tabId },
-                sequence: ++sidePaneSequence,
-              };
-              sidePaneTabs.add(entry);
-              sidePaneRegistrationVersion++;
-              const remove = () => {
-                if (!sidePaneTabs.delete(entry)) return;
-                sidePaneRegistrationVersion++;
-                cleanup.delete(remove);
-                invalidate();
-              };
-              cleanup.add(remove);
-              invalidate();
-              return remove;
-            },
-            openSidePaneTab(tabId) {
-              const direct = [...sidePaneTabs].find(
-                (entry) => entry.key === tabId || (entry.pluginId === id && entry.tab.id === tabId),
-              );
-              actions.openSidePaneTab(direct?.key ?? `${id}:${tabId}`);
-            },
-            registerWorkspaceView(view) {
-              const viewId = view?.id?.trim();
-              if (!viewId) throw new Error('Workspace view id is required');
-              const key = `${id}:${viewId}`;
-              if ([...workspaceViews].some((entry) => entry.key === key)) {
-                throw new Error('Duplicate plugin workspace view');
-              }
-              return add(workspaceViews, {
-                key,
-                pluginId: id,
-                view: { ...view, id: viewId },
-                sequence: ++workspaceViewSequence,
-              });
-            },
-            openWorkspaceView(viewId) {
-              const direct = [...workspaceViews].find(
-                (entry) =>
-                  entry.key === viewId || (entry.pluginId === id && entry.view.id === viewId),
-              );
-              actions.openWorkspaceView(direct?.key ?? viewId);
-            },
-            appendComposerContext: (payload) => appendComposerContext(payload),
-            registerCommand(command) {
-              if (signal.aborted) throw new Error('Workspace closed');
-              return registerCommandEntry(id, command, cleanup);
-            },
-            getRegisteredCommands,
-            registerBubbleTransformer: (fn) =>
-              add(transformers, (text) => safely(id, () => fn(text)) ?? { text }),
-            registerSidebarPartitioner: (fn) =>
-              add(
-                partitioners,
-                (sessions, context) =>
-                  safely(id, () => fn(sessions, context)) ?? { hiddenSessionIds: [] },
-              ),
-            registerSidebarSessionMenuProvider: (fn) =>
-              add(
-                sessionMenuProviders,
-                (session, context) => safely(id, () => fn(session, context)) ?? [],
-              ),
-            registerMentionRanker: (fn) =>
-              add(rankers, (opts) => safely(id, () => fn(opts)) ?? new Map()),
-          };
           const dispose = await module.register(host);
           if (typeof dispose === 'function') {
             if (signal.aborted) dispose();
@@ -507,11 +535,13 @@ function runtime(initialApi?: PierClient) {
 const Context = createContext(runtime());
 export function PluginProvider({
   api,
+  builtinPlugins,
   state,
   actions,
   children,
 }: {
   api?: PierClient;
+  builtinPlugins?: readonly BuiltinWebPlugin[];
   state: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision' | 'dismissals'>;
   actions: Actions;
   children: React.ReactNode;
@@ -519,7 +549,10 @@ export function PluginProvider({
   const cache = useQueryClient();
   const host = useMemo(() => runtime(api), [api]);
   useLayoutEffect(() => host.update(state, actions));
-  useEffect(() => api && host.start(api, cache), [api, host, cache]);
+  useEffect(
+    () => api && host.start(api, cache, builtinPlugins),
+    [api, host, cache, builtinPlugins],
+  );
   const version = useSyncExternalStore(host.subscribe, host.snapshot);
   const transform = useMemo(() => host.transform.bind(host), [version, host]);
   const hasShortcutCommands = useMemo(

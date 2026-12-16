@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import type { Session } from '@ai-pier/core';
 import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
 import { BrandMark } from './AgentLogo.tsx';
-import { isStandaloneShowcase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
@@ -24,7 +23,6 @@ export function CommandBar({
   onToggleTheme,
   onOpenDevices,
   onOpenProviders,
-  onOpenProtocol,
 }: {
   view: string;
   onChangeView(view: string): void;
@@ -35,7 +33,6 @@ export function CommandBar({
   onToggleTheme(): void;
   onOpenDevices(): void;
   onOpenProviders(): void;
-  onOpenProtocol(): void;
   onJumpAttention(): void;
 }) {
   const { isEn } = useLocale();
@@ -215,21 +212,6 @@ export function CommandBar({
           )}
         </button>
 
-        {demo && (
-          <button
-            type="button"
-            role="tab"
-            className="rail-btn"
-            aria-selected={view === 'mesh'}
-            aria-label={isEn ? 'Mesh Collaboration' : '网状协作'}
-            title={isEn ? 'All-to-All Mesh Collaboration' : '全会话网状协作（Mesh）'}
-            onClick={() => onChangeView('mesh')}
-          >
-            <Icon name="network" size={16} />
-            <span className="rail-label">{isEn ? 'Mesh' : '协作网'}</span>
-          </button>
-        )}
-
         {primaryPluginViews.map((entry) => {
           const title = localizedText(entry.view.title, isEn);
           const desc = entry.view.description ? localizedText(entry.view.description, isEn) : title;
@@ -397,23 +379,6 @@ export function CommandBar({
           <span className="rail-label">{isEn ? 'Devices' : '设备'}</span>
         </button>
 
-        {demo && (
-          <button
-            type="button"
-            className="rail-btn"
-            onClick={onOpenProtocol}
-            aria-label={isEn ? 'Open Substrate' : '开放底座'}
-            title={
-              isEn
-                ? 'Inspect open HTTP/SSE, SDK, and MCP primitives'
-                : '查看底层开放协议、SDK 与 MCP 原语'
-            }
-          >
-            <Icon name="code" size={16} />
-            <span className="rail-label">{isEn ? 'API' : '底座'}</span>
-          </button>
-        )}
-
         <span className="rail-divider" aria-hidden="true" />
 
         <button
@@ -473,38 +438,6 @@ export function CommandBar({
             <span className="rail-label">{isEn ? 'More' : '更多'}</span>
             {isSecondaryViewActive && <span className="rail-btn-dot is-live" />}
           </button>
-        )}
-
-        {demo && (
-          <>
-            <span className="rail-divider" aria-hidden="true" />
-
-            {isStandaloneShowcase() ? (
-              <a
-                className="rail-btn"
-                href="https://github.com/ai-pier/pier"
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={isEn ? 'GitHub Repository' : 'GitHub 仓库'}
-                title={isEn ? 'View source code & docs on GitHub' : '前往 GitHub 查看源码与文档'}
-              >
-                <Icon name="arrowRight" size={16} />
-                <span className="rail-label">GitHub</span>
-              </a>
-            ) : (
-              <a
-                className="rail-btn"
-                href="/"
-                aria-label={isEn ? 'Return to Live Workspace' : '返回真实工作区'}
-                title={
-                  isEn ? 'Switch back to your live multi-device workspace' : '切回真实多设备工作区'
-                }
-              >
-                <Icon name="arrowRight" size={16} />
-                <span className="rail-label">{isEn ? 'Live' : '真实台'}</span>
-              </a>
-            )}
-          </>
         )}
       </div>
 

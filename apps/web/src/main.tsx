@@ -26,7 +26,6 @@ import {
   type ParsedSessionMention,
   type Session,
   type SessionList,
-  type SessionMention,
   type ToolBodyRef,
   type TurnDelivery,
 } from '@ai-pier/core';
@@ -47,11 +46,11 @@ import { SessionCards } from './SessionCards.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { Devices } from './Devices.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
-import { MeshView } from './MeshView.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
+import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
 import { PluginSidePaneTriggers, SidePaneHost, type SidePaneEntry } from './SidePaneHost.tsx';
 import { LocaleProvider, useLocale } from './i18n.tsx';
 import { demoScenarioOptions, type DemoScenarioId } from './demo-scenarios.ts';
@@ -61,12 +60,9 @@ import {
   isAttentionSession,
   isSessionAttentionDismissed,
   loadAttentionDismissals,
-  loadMeshEdges,
   saveAttentionDismissals,
-  saveMeshEdges,
   useSendMode,
   useTheme,
-  type MeshEdge,
   type ThemeMode,
 } from './orchestration.ts';
 import {
@@ -112,13 +108,11 @@ function SessionThreadPane({
   disconnected,
   onRefresh,
   demo,
-  onOpenMesh,
   onShare,
   onManageProviders,
   onSwitchRuntime,
   onPreviewSession,
   onOpenFile,
-  onMentionSent,
   sidePaneTriggers,
   shortcutsActive = true,
   onActivatePane,
@@ -138,13 +132,11 @@ function SessionThreadPane({
   disconnected: boolean;
   onRefresh(): void;
   demo?: DemoSource;
-  onOpenMesh?(sessionId: string): void;
   onShare?(session: Session): void;
   onManageProviders?(): void;
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, ref: FileLinkRef): void;
-  onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
   sidePaneTriggers?: ReactNode;
   shortcutsActive?: boolean;
   onActivatePane?(): void;
@@ -266,7 +258,6 @@ function SessionThreadPane({
         onDismissAttention={onDismissAttention ? (s) => onDismissAttention([s]) : undefined}
         onJump={jumpTo}
         showDevice={catalogSessions.some((item) => item.device)}
-        onOpenMesh={onOpenMesh}
         onShare={onShare}
         sidePaneTriggers={sidePaneTriggers}
       />
@@ -334,7 +325,6 @@ function SessionThreadPane({
                 onManageProviders={onManageProviders}
                 onSwitchRuntime={onSwitchRuntime}
                 onPreviewSession={onPreviewSession}
-                onMentionSent={onMentionSent}
                 example={
                   demo && selected === demo.primarySessionId
                     ? { text: demo.scenario.task, label: demo.scenario.action }
@@ -359,15 +349,13 @@ function SessionThreadPane({
   );
 }
 
-function initialView(demo?: DemoSource): string {
+function initialView(): string {
   const param = new URLSearchParams(location.search).get('view');
-  if (param === 'settings' || (param === 'plugins' && !demo)) return param;
+  if (param === 'settings' || param === 'plugins') return param;
   if (param === 'console') return 'console';
-  if (demo && param === 'mesh') return 'mesh';
-  if (!demo && param && /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/.test(param)) {
+  if (param && /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/.test(param)) {
     return param;
   }
-  if (demo) return demo.scenarioId === 'mesh' ? 'mesh' : 'console';
   return 'console';
 }
 
@@ -394,6 +382,7 @@ function PluginWorkspaceViewOutlet({
   return (
     <div className="shell-workspace">
       <PluginWorkspaceViewMount
+        key={entry.key}
         entry={entry}
         context={{
           client: plugins.getSidePaneClient(),
@@ -445,23 +434,23 @@ function Workspace({
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
 
-  const [view, setView] = useState<string>(() => initialView(demo));
+  const [view, setView] = useState<string>(() => initialView());
   useEffect(() => {
-    const restore = () => setView(initialView(demo));
+    const restore = () => setView(initialView());
     window.addEventListener('popstate', restore);
     return () => window.removeEventListener('popstate', restore);
-  }, [demo]);
+  }, []);
   const selectView = useCallback(
     (next: string) => {
-      const target = !demo && next === 'mesh' ? 'console' : next;
+      const target = next === 'mesh' ? 'console' : next;
       if (target === view) return;
       const url = new URL(location.href);
-      if (target === 'console' && !demo) url.searchParams.delete('view');
+      if (target === 'console') url.searchParams.delete('view');
       else url.searchParams.set('view', target);
       history.pushState(target === 'settings' ? { fromWorkspace: true } : null, '', url);
       setView(target);
     },
-    [view, demo],
+    [view],
   );
   const [creating, setCreating] = useState(() => hasPendingCreation(!!demo));
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
@@ -619,7 +608,6 @@ function Workspace({
   const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
   const [activeSideTabId, setActiveSideTabId] = useState<string>('');
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
-  const [meshFocusId, setMeshFocusId] = useState<string>('');
   const [forcedTriage, setForcedTriage] = useState<'attention' | 'running' | undefined>();
   const [demoResult, setDemoResult] = useState('');
 
@@ -719,42 +707,10 @@ function Workspace({
     [],
   );
 
-  // Mesh edges (in-memory for demo, localStorage persisted for real workspace)
-  const [meshEdges, setMeshEdges] = useState<MeshEdge[]>(() =>
-    demo ? demo.initialMeshEdges : loadMeshEdges(),
-  );
-  const addMeshEdge = useCallback(
-    (edge: MeshEdge) => {
-      setMeshEdges((prev) => {
-        const next = [edge, ...prev].slice(0, 80);
-        if (!demo) saveMeshEdges(next);
-        return next;
-      });
-    },
-    [demo],
-  );
-
-  const handleMentionSent = useCallback(
-    (fromSessionId: string, sentMentions: readonly SessionMention[]) => {
-      for (const item of sentMentions) {
-        addMeshEdge({
-          id: crypto.randomUUID(),
-          from: fromSessionId,
-          to: item.sessionId,
-          kind: 'query',
-          label: isEn
-            ? `Mentioned @${item.title || item.sessionId} in message`
-            : `在消息中提及 @${item.title || item.sessionId}`,
-          at: new Date().toISOString(),
-          status: 'done',
-        });
-      }
-    },
-    [addMeshEdge, isEn],
-  );
-
-  const selected = locationId;
   const first = demo?.primarySessionId ?? sessions[0]?.id;
+  const isDesktop =
+    typeof window !== 'undefined' && window.matchMedia('(min-width: 761px)').matches;
+  const selected = locationId || (demo && isDesktop && first ? first : '');
 
   useEffect(() => {
     if (!locationId && first && window.matchMedia('(min-width: 761px)').matches) {
@@ -801,10 +757,13 @@ function Workspace({
     selectView('console');
   }
 
-  function openInMesh(sessionId: string) {
-    closeSidePane();
-    setMeshFocusId(sessionId);
-    selectView('mesh');
+  function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
+    if (step.targetView === 'console') {
+      if (step.targetSessionId) navigate(step.targetSessionId);
+      selectView('console');
+    } else {
+      selectView(step.targetView);
+    }
   }
 
   function jumpToAttention() {
@@ -898,12 +857,10 @@ function Workspace({
           disconnected={disconnected}
           onRefresh={refresh}
           demo={demo}
-          onOpenMesh={demo ? openInMesh : undefined}
           onShare={demo ? undefined : setShareTarget}
           onManageProviders={() => setShowProviders(true)}
           onPreviewSession={openSessionSideTab}
           onOpenFile={openArtifactTab}
-          onMentionSent={handleMentionSent}
           shortcutsActive={activePane === 'side-pane' && isActive}
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
@@ -920,7 +877,8 @@ function Workspace({
 
   return (
     <PluginProvider
-      api={demo ? undefined : api}
+      api={api}
+      builtinPlugins={demo?.builtinPlugins}
       state={{
         sessions,
         selectedSessionId: selected,
@@ -952,16 +910,16 @@ function Workspace({
             onToggleTheme={toggleTheme}
             onOpenDevices={() => setShowDevices(true)}
             onOpenProviders={() => setShowProviders(true)}
-            onOpenProtocol={() => setShowProtocol(true)}
             onJumpAttention={jumpToAttention}
           />
         )}
 
         <div className="app-main">
-          {demo && (view === 'console' || view === 'mesh') && (
+          {demo && view !== 'settings' && (
             <ShowcaseGuide
-              view={view === 'mesh' ? 'mesh' : 'console'}
-              onSelectView={selectView}
+              view={view}
+              selectedSessionId={selected}
+              onSelectStep={handleSelectShowcaseStep}
               onOpenProtocol={() => setShowProtocol(true)}
             />
           )}
@@ -980,7 +938,7 @@ function Workspace({
               theme={theme}
               onToggleTheme={toggleTheme}
               onBack={() => (history.state?.fromWorkspace ? history.back() : selectView('console'))}
-              onOpenPlugins={demo ? undefined : () => selectView('plugins')}
+              onOpenPlugins={() => selectView('plugins')}
             />
           )}
 
@@ -988,7 +946,7 @@ function Workspace({
             <div
               className={
                 'shell' +
-                (locationId ? ' has-selection' : '') +
+                (selected ? ' has-selection' : '') +
                 (sidePaneOpen ? ' has-side-pane' : '')
               }
             >
@@ -1036,12 +994,10 @@ function Workspace({
                   disconnected={disconnected}
                   onRefresh={refresh}
                   demo={demo}
-                  onOpenMesh={demo ? openInMesh : undefined}
                   onShare={demo ? undefined : setShareTarget}
                   onManageProviders={() => setShowProviders(true)}
                   onPreviewSession={openSessionSideTab}
                   onOpenFile={openArtifactTab}
-                  onMentionSent={handleMentionSent}
                   shortcutsActive={mainShortcutsActive}
                   onActivatePane={() => setActivePane('main')}
                   sidePaneTriggers={
@@ -1065,28 +1021,7 @@ function Workspace({
             </div>
           </Activity>
 
-          {demo && view === 'mesh' && (
-            <div className="shell-workspace">
-              <MeshView
-                client={api}
-                sessions={sessions}
-                edges={meshEdges}
-                onAddEdge={addMeshEdge}
-                initialFocusId={meshFocusId}
-                onInspectThread={openSessionSideTab}
-                onOpenInConsole={openInConsole}
-                onCreateSession={() => {
-                  setCreationSeed(undefined);
-                  setCreationPreset('mesh');
-                  setCreating(true);
-                }}
-                demo={!!demo}
-              />
-              {sidePaneElement}
-            </div>
-          )}
-
-          {view !== 'console' && view !== 'mesh' && view !== 'plugins' && view !== 'settings' && (
+          {view !== 'console' && view !== 'plugins' && view !== 'settings' && (
             <PluginWorkspaceViewOutlet
               viewKey={view}
               locale={locale}
@@ -1103,12 +1038,7 @@ function Workspace({
           <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
         )}
 
-        {showProtocol && (
-          <ProtocolDrawer
-            view={view === 'mesh' ? 'mesh' : 'console'}
-            onClose={() => setShowProtocol(false)}
-          />
-        )}
+        {showProtocol && <ProtocolDrawer onClose={() => setShowProtocol(false)} />}
 
         {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
 

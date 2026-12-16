@@ -3,3 +3,5 @@
 @import './design-system.css';
 @import './workspace.css';
 @import './side-pane.css';
+@import './docs-site/showcase/showcase-workbench.css';
+@import './docs-site/showcase/showcase-views.css';
