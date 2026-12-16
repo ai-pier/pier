@@ -21,6 +21,7 @@ import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { connection } from '../apps/daemon/src/device-wire.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 
 const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
 const WsClient = daemonRequire('ws') as new (
@@ -1213,7 +1214,7 @@ export default {
     // 2. Verify Composer draft text + image attachment appeared AND textarea is focused AND 0 messages sent!
     const textarea = page.locator('[data-testid="reply-input"]');
     await waitFor(
-      async () => (await textarea.inputValue()).includes('export const verified = true;'),
+      async () => (await editorRawValue(textarea)).includes('export const verified = true;'),
       'composer received appended markdown',
     );
     await page.waitForSelector('.draft-photos img');
@@ -1274,7 +1275,7 @@ export default {
     // Click the command item in palette and verify it executes run() cleanly!
     await page.click('[data-command-id="append-summary-note"]');
     await waitFor(
-      async () => (await textarea.inputValue()).includes('[command-triggered-1]'),
+      async () => (await editorRawValue(textarea)).includes('[command-triggered-1]'),
       'command palette run appended draft',
     );
     assert.equal((await readFile(sendLogFile, 'utf8')).trim(), '0');
@@ -1282,7 +1283,7 @@ export default {
     // Trigger via registered keyboard shortcut Alt+Shift+E!
     await page.keyboard.press('Alt+Shift+E');
     await waitFor(
-      async () => (await textarea.inputValue()).includes('[command-triggered-2]'),
+      async () => (await editorRawValue(textarea)).includes('[command-triggered-2]'),
       'keyboard shortcut triggered registered command',
     );
     assert.equal((await readFile(sendLogFile, 'utf8')).trim(), '0');

@@ -19,6 +19,7 @@ import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 import {
   createPreviewPlugin,
   parseProcNetTcp,
@@ -1282,11 +1283,11 @@ test(
     await page.mouse.click(btnX, btnY);
     const textarea = page.locator('[data-testid="reply-input"]');
     await waitFor(
-      async () => (await textarea.inputValue()).includes('#count-btn'),
+      async () => (await editorRawValue(textarea)).includes('#count-btn'),
       'composer received picked element selector',
       10_000,
     );
-    const draftAfterPick = await textarea.inputValue();
+    const draftAfterPick = await editorRawValue(textarea);
     assert.ok(draftAfterPick.includes('<button>'), 'picked markdown includes element tag');
     assert.ok(draftAfterPick.includes('#count-btn'), 'picked markdown includes CSS selector');
     assert.ok(draftAfterPick.includes('Clicks: 0'), 'picked markdown includes text snippet');
@@ -1298,7 +1299,7 @@ test(
     await workbench.getByTestId('preview-send-screenshot-btn').click();
     await page.waitForSelector('.draft-photos img', { timeout: 10_000 });
     assert.equal(await page.locator('.draft-photos img').count(), 1);
-    const draftAfterShot = await textarea.inputValue();
+    const draftAfterShot = await editorRawValue(textarea);
     assert.ok(draftAfterShot.includes('Preview Screenshot'));
     assert.ok(draftAfterShot.includes(`127.0.0.1:${sample.port}`));
     const isFocused = await page.evaluate(

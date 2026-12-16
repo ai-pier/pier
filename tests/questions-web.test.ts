@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { editorValue, waitForEditorValue } from './fixtures/editor.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -229,45 +230,42 @@ test(
         () => document.querySelector('.dictation-wave path')!.getBoundingClientRect().height > 8,
       );
       await dictate('海');
-      await page.waitForFunction(
-        () => document.querySelector<HTMLTextAreaElement>('#reply')?.value === '海',
-      );
+      await waitForEditorValue(page, '#reply', '海');
       await dictate('海边', '散步');
-      await page.waitForFunction(
-        () => document.querySelector<HTMLTextAreaElement>('#reply')?.value === '海边散步',
-      );
+      await waitForEditorValue(page, '#reply', '海边散步');
       assert.equal(await submit.count(), 0);
-      await dictate('长句测试'.repeat(70), '末尾');
+      await dictate('长句测试'.repeat(160), '末尾');
       await page.waitForFunction(() => {
-        const input = document.querySelector<HTMLTextAreaElement>('#reply')!;
+        const input = document.querySelector<HTMLElement>('#reply');
+        if (!input) return false;
+        const scroller =
+          input instanceof HTMLTextAreaElement ? input : input.closest<HTMLElement>('.cm-scroller');
+        if (!scroller) return false;
+        const text = input instanceof HTMLTextAreaElement ? input.value : (input.textContent ?? '');
         return (
-          input.value.endsWith('末尾') &&
-          input.scrollTop > 0 &&
-          input.scrollHeight - input.scrollTop - input.clientHeight < 2
+          text.endsWith('末尾') &&
+          scroller.scrollTop > 0 &&
+          scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 2
         );
       });
       await page.keyboard.press('Escape');
       await released();
       assert.equal(await wave.count(), 0);
-      assert.equal(await draft.inputValue(), '');
+      assert.equal(await editorValue(draft), '');
       assert.equal(await page.evaluate(() => Reflect.get(window, 'aborted')), true);
       await dictate('迟到的识别结果');
-      assert.equal(await draft.inputValue(), '');
+      assert.equal(await editorValue(draft), '');
       await mic.click();
       await wave.waitFor();
       await page.evaluate(() => Reflect.get(window, 'speech').onerror({ error: 'not-allowed' }));
       await page.getByText(/麦克风权限/).waitFor();
       await released();
-      assert.equal(await draft.inputValue(), '');
+      assert.equal(await editorValue(draft), '');
       await mic.click();
       await wave.waitFor();
       await resume(true);
       await dictate('今天天气不错');
-      const expectDraft = (text: string) =>
-        page.waitForFunction(
-          (text) => document.querySelector<HTMLTextAreaElement>('#reply')?.value === text,
-          text,
-        );
+      const expectDraft = (text: string) => waitForEditorValue(page, '#reply', text);
       await expectDraft('今天天气不错，');
       await dictate('今天天气不错我们去散步');
       await expectDraft('今天天气不错，我们去散步');
@@ -279,14 +277,14 @@ test(
       await dictate('然后吃饭？');
       await stop.click();
       await released();
-      assert.equal(await draft.inputValue(), '今天天气不错，我们去散步。然后吃饭？');
+      assert.equal(await editorValue(draft), '今天天气不错，我们去散步。然后吃饭？');
       await draft.fill('');
       await mic.click();
       await wave.waitFor();
       await dictate('普通草稿');
       await stop.click();
       await released();
-      assert.equal(await draft.inputValue(), '普通草稿');
+      assert.equal(await editorValue(draft), '普通草稿');
       assert.equal(await mic.count(), 0);
       assert.ok(await submit.isEnabled());
       assert.deepEqual(sends, []);
@@ -299,7 +297,7 @@ test(
       assert.ok(await draft.evaluate((el) => el === document.activeElement));
       assert.equal(await card.getByRole('button', { name: '语音输入' }).count(), 0);
       await page.keyboard.press('2');
-      assert.equal(await draft.inputValue(), '普通草稿2');
+      assert.equal(await editorValue(draft), '普通草稿2');
       assert.equal(await card.getByRole('button', { name: '下一题' }).isDisabled(), true);
       await draft.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
       assert.equal(await card.isVisible(), true);
@@ -308,7 +306,7 @@ test(
       await page.keyboard.press('2');
       await card.getByRole('button', { name: '下一题' }).click();
       await card.getByRole('textbox').fill('明天');
-      assert.equal(await draft.inputValue(), '普通草稿2');
+      assert.equal(await editorValue(draft), '普通草稿2');
       assert.ok(await send.isEnabled());
       assert.equal(await send.textContent(), '');
       await card.getByRole('textbox').dispatchEvent('keydown', { key: 'Enter', isComposing: true });
@@ -316,8 +314,13 @@ test(
       await page.keyboard.press('3');
       await draft.press('Enter');
       await page.waitForFunction(() => {
-        const input = document.querySelector<HTMLTextAreaElement>('#reply');
-        return input && !input.disabled && !input.value;
+        const input = document.querySelector<HTMLElement>('#reply');
+        if (!input) return false;
+        if (input instanceof HTMLTextAreaElement) return !input.disabled && !input.value;
+        return (
+          input.getAttribute('aria-disabled') !== 'true' &&
+          input.getAttribute('data-empty') === 'true'
+        );
       });
       assert.deepEqual(sends, ['普通草稿23']);
       assert.deepEqual(answers, []);
@@ -332,7 +335,7 @@ test(
       await draft.fill('保留草稿');
       await send.click();
       await card.waitFor({ state: 'hidden' });
-      assert.equal(await draft.inputValue(), '保留草稿');
+      assert.equal(await editorValue(draft), '保留草稿');
       assert.deepEqual(answers, [
         { key: 'async', action: 'submit', answers: { where: ['sea'], when: ['明天'] } },
       ]);
@@ -359,12 +362,12 @@ test(
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await page.getByRole('button', { name: '返回应用' }).click();
       await draft.waitFor();
-      assert.equal(await draft.inputValue(), '下一轮再开始');
+      assert.equal(await editorValue(draft), '下一轮再开始');
       await submit.click();
       await page.getByTestId('reply-queue').locator('summary').getByText('下一轮再开始').waitFor();
       assert.equal(queued.length, 1);
       assert.equal(await page.getByTestId('transcript').getByText('下一轮再开始').count(), 0);
-      assert.equal(await draft.inputValue(), '');
+      assert.equal(await editorValue(draft), '');
       assert.equal(await card.getByText(/选填/).count(), 0);
       assert.equal(await card.getByRole('textbox').count(), 0);
       assert.equal(await mic.count(), 0);
@@ -392,7 +395,15 @@ test(
       await card.getByText(/另有 1 组待答/).waitFor();
       await draft.fill('仅支持引导');
       await submit.click();
-      await page.locator('#reply:placeholder-shown:enabled').waitFor();
+      await page.waitForFunction(() => {
+        const input = document.querySelector<HTMLElement>('#reply');
+        if (!input) return false;
+        if (input instanceof HTMLTextAreaElement) return !input.disabled && !input.value;
+        return (
+          input.getAttribute('aria-disabled') !== 'true' &&
+          input.getAttribute('data-empty') === 'true'
+        );
+      });
       assert.deepEqual(sends, ['普通草稿23', '仅支持引导']);
       assert.equal(queued.length, 2);
       canQueue = true;
@@ -459,13 +470,24 @@ test(
       await firstMic.click();
       await dialog.locator('.dictation-wave').waitFor();
       await dictate('新任务');
-      await dialog.locator('textarea:not(:placeholder-shown):read-only').waitFor();
-      assert.equal(await first.inputValue(), '新任务');
+      await waitForEditorValue(page, '#new-session-prompt', '新任务');
+      assert.equal(await first.isEditable(), false);
+      assert.equal(await editorValue(first), '新任务');
       await resume(false);
       await dialog.getByRole('button', { name: '停止语音输入' }).click();
       await released();
-      await dialog.locator('textarea:not(:placeholder-shown):read-write').waitFor();
-      assert.equal(await first.inputValue(), '新任务');
+      await page.waitForFunction(() => {
+        const input = document.querySelector<HTMLElement>('#new-session-prompt');
+        if (!input) return false;
+        if (input instanceof HTMLTextAreaElement)
+          return !input.readOnly && input.value === '新任务';
+        return (
+          input.getAttribute('aria-readonly') !== 'true' &&
+          input.getAttribute('contenteditable') === 'true' &&
+          (input.textContent ?? '') === '新任务'
+        );
+      });
+      assert.equal(await editorValue(first), '新任务');
       await page.evaluate(() => Reflect.set(window, 'SpeechRecognition', undefined));
       assert.equal(await firstMic.count(), 0);
       assert.ok(await dialog.getByRole('button', { name: '创建并发送' }).isVisible());

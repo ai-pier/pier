@@ -347,6 +347,109 @@
   font-size: 15px;
   line-height: 1.6;
 }
+:where([data-pier-ui]) .flow-user-words.is-markdown {
+  white-space: normal;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown > :first-child {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown > :last-child {
+  margin-bottom: 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown p {
+  margin: 0.42em 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.65em 0 0.28em;
+  line-height: 1.35;
+  font-weight: 650;
+  font-size: 1em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown h1 {
+  font-size: 1.24em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown h2 {
+  font-size: 1.14em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown h3 {
+  font-size: 1.06em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown :is(ul, ol) {
+  margin: 0.42em 0;
+  padding-left: 1.4em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown li + li {
+  margin-top: 0.16em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown li > p {
+  margin: 0.2em 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown blockquote {
+  margin: 0.45em 0;
+  padding-left: 0.78em;
+  border-left: 2.5px solid var(--pier-border, #c8cad2);
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown :not(pre) > code {
+  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
+  font-size: 0.88em;
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--pier-text, #17171b) 8%, transparent);
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .flow-user-code {
+  margin: 0.5em 0;
+  border-radius: 7px;
+  border: 1px solid var(--pier-border, #dcdde2);
+  background: var(--pier-code-fill, #f0f1f4);
+  overflow: hidden;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .flow-user-code-lang {
+  display: block;
+  padding: 3px 10px 0;
+  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
+  font-size: 10.5px;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown .flow-user-code pre {
+  margin: 0;
+  padding: 7px 10px 8px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.5;
+  background: transparent;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown a {
+  color: var(--link-color, var(--pier-link, #2563eb));
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 2px;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown a:hover {
+  text-decoration-color: currentColor;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--pier-border, #dcdde2);
+  margin: 0.55em 0;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown del {
+  opacity: 0.72;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0.45em 0;
+  font-size: 0.9em;
+}
+:where([data-pier-ui]) .flow-user-words.is-markdown :is(th, td) {
+  border: 1px solid var(--pier-border, #dcdde2);
+  padding: 0.24em 0.55em;
+  text-align: left;
+}
 :where([data-pier-ui]) .flow-user-words[data-folded] {
   max-height: 10lh;
   overflow-y: auto;

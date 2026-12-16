@@ -8,6 +8,7 @@ import { chromium } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 
 test(
   'public v0.11 showcase renders @context, workbench tools (with Git watchVisibility), Matters decision card, multi-reply timeline, plugins, Cron, Usage, and gateways without contacting private APIs',
@@ -119,7 +120,7 @@ test(
     await previewPane.getByTestId('preview-el-cta').click();
     await previewPane.getByTestId('preview-draft-sent').waitFor();
     const replyInput = page.getByTestId('reply-input');
-    assert.match(await replyInput.inputValue(), /checkout-submit/);
+    assert.match(await editorRawValue(replyInput), /checkout-submit/);
     await replyInput.fill('');
 
     await toolsBtn.click();

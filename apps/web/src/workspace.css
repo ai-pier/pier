@@ -493,12 +493,24 @@
   border-bottom: 1px solid var(--border-default);
 }
 
+.settings-group + .settings-group {
+  margin-top: 28px;
+}
+
 .settings-row {
   display: flex;
   gap: 14px 28px;
   align-items: center;
   justify-content: space-between;
   padding: 16px 0;
+}
+
+.settings-row + .settings-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-row-copy {
+  min-width: 0;
 }
 
 .settings-row strong {
@@ -509,6 +521,53 @@
   margin: 4px 0 0;
   color: var(--ink-muted);
   font-size: 13px;
+}
+
+.settings-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-active);
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.settings-switch:hover:not(:disabled) {
+  border-color: var(--ink-muted);
+}
+
+.settings-switch[aria-checked='true'] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.settings-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg-canvas);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  transform: translateX(0);
+  transition: transform 140ms ease;
+}
+
+.settings-switch[aria-checked='true'] .settings-switch-thumb {
+  background: var(--ink-inverse);
+  transform: translateX(18px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-switch,
+  .settings-switch-thumb {
+    transition: none;
+  }
 }
 
 .settings-options {
@@ -2719,6 +2778,282 @@
 
 .composer > .reading > form textarea::placeholder {
   color: var(--ink-faint);
+}
+
+/* Hybrid Live-Preview Markdown Editor (CodeMirror 6) */
+.md-editor-shell {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.md-editor-host {
+  width: 100%;
+  min-width: 0;
+}
+
+.md-editor-shell .cm-editor {
+  width: 100%;
+  min-width: 0;
+  background: transparent;
+  color: var(--ink-primary);
+  outline: none;
+}
+
+.md-editor-shell .cm-editor.cm-focused {
+  outline: none;
+}
+
+.md-editor-shell .cm-scroller {
+  font-family: var(--font-sans);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+
+.md-editor-shell.is-composer .cm-scroller {
+  min-height: 40px;
+  max-height: 220px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.md-editor-shell.is-composer .cm-content {
+  min-height: 40px;
+  padding: 0;
+}
+
+.md-editor-shell.is-modal .cm-scroller {
+  min-height: 76px;
+  max-height: 240px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.md-editor-shell.is-modal .cm-content {
+  min-height: 76px;
+  padding: 2px 0;
+}
+
+.md-editor-shell .cm-content {
+  caret-color: var(--ink-primary);
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.md-editor-shell .cm-line {
+  padding: 0;
+}
+
+.md-editor-shell .cm-cursor,
+.md-editor-shell .cm-dropCursor {
+  border-left-color: var(--ink-primary);
+}
+
+.md-editor-shell .cm-selectionBackground,
+.md-editor-shell .cm-content ::selection {
+  background: color-mix(in srgb, var(--link-color) 20%, transparent);
+}
+
+.md-editor-shell.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.md-editor-placeholder {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  color: var(--ink-faint);
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.md-editor-shell.is-composer .md-editor-placeholder {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.md-editor-shell.is-modal .md-editor-placeholder {
+  padding: 2px 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.md-editor-shell .cm-md-syntax {
+  color: var(--ink-faint);
+  font-weight: 400;
+  font-style: normal;
+  text-decoration: none;
+  opacity: 0.78;
+}
+
+.md-editor-shell .cm-md-h {
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.38;
+}
+
+.md-editor-shell .cm-md-h1 {
+  font-size: 1.32em;
+}
+
+.md-editor-shell .cm-md-h2 {
+  font-size: 1.18em;
+}
+
+.md-editor-shell .cm-md-h3 {
+  font-size: 1.08em;
+}
+
+.md-editor-shell .cm-md-h4,
+.md-editor-shell .cm-md-h5,
+.md-editor-shell .cm-md-h6 {
+  font-size: 1.02em;
+}
+
+.md-editor-shell .cm-md-strong {
+  font-weight: 650;
+}
+
+.md-editor-shell .cm-md-em {
+  font-style: italic;
+}
+
+.md-editor-shell .cm-md-strike {
+  text-decoration: line-through;
+  color: var(--ink-muted);
+}
+
+.md-editor-shell .cm-md-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.89em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.md-editor-shell .cm-md-inline-code.is-editing {
+  padding: 0 2px;
+}
+
+.md-editor-shell .cm-md-link {
+  color: var(--link-color);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--link-color) 38%, transparent);
+  text-underline-offset: 2px;
+}
+
+.md-editor-shell .cm-md-quote {
+  padding-left: 11px;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+.md-editor-shell .cm-md-bullet {
+  display: inline-block;
+  width: 0.9em;
+  text-align: center;
+  color: var(--ink-muted);
+  font-weight: 600;
+  user-select: none;
+}
+
+.md-editor-shell .cm-md-ol-mark {
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+}
+
+.md-editor-shell .cm-md-task-mark {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  color: var(--ink-muted);
+}
+
+.md-editor-shell .cm-md-codeblock {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  line-height: 1.5;
+  background: var(--bg-code);
+  border-left: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  padding: 0 10px;
+}
+
+.md-editor-shell .cm-md-codeblock-start {
+  border-top: 1px solid var(--border-subtle);
+  border-top-left-radius: var(--radius-sm);
+  border-top-right-radius: var(--radius-sm);
+  padding-top: 5px;
+}
+
+.md-editor-shell .cm-md-codeblock-end {
+  border-bottom: 1px solid var(--border-subtle);
+  border-bottom-left-radius: var(--radius-sm);
+  border-bottom-right-radius: var(--radius-sm);
+  padding-bottom: 6px;
+}
+
+.md-editor-shell .cm-md-codeblock-header {
+  padding-top: 4px;
+  padding-bottom: 2px;
+  line-height: 1.25;
+}
+
+.md-editor-shell .cm-md-code-lang {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.md-editor-shell .cm-md-code-cap {
+  display: inline-block;
+  height: 2px;
+}
+
+.md-editor-shell .cm-md-codeblock-fence-hidden {
+  line-height: 0.4;
+  padding-bottom: 5px;
+}
+
+.md-editor-shell .cm-md-hr {
+  display: inline-block;
+  width: 100%;
+  height: 1px;
+  vertical-align: middle;
+  background: var(--border-default);
+}
+
+.md-editor-shell .cm-md-mention {
+  display: inline;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(37, 99, 235, 0.09);
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  color: var(--link-color);
+  font-weight: 550;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+[data-theme='dark'] .md-editor-shell .cm-md-mention {
+  background: rgba(96, 165, 250, 0.14);
+  border-color: rgba(96, 165, 250, 0.3);
 }
 
 .composer > .reading > .question-card {
@@ -6576,6 +6911,10 @@
   .dir-picker-field input,
   .launch-composer-box textarea,
   .composer > .reading > form textarea,
+  .md-editor-shell.is-composer .cm-scroller,
+  .md-editor-shell.is-composer .md-editor-placeholder,
+  .md-editor-shell.is-modal .cm-scroller,
+  .md-editor-shell.is-modal .md-editor-placeholder,
   .new-session input:not([type='checkbox']):not([type='file']),
   .new-session select,
   .new-session textarea,

@@ -7,7 +7,41 @@ export type ThemeMode = 'light' | 'dark';
 
 const THEME_KEY = 'ai-pier.theme';
 const SEND_MODE_KEY = 'ai-pier.send-mode';
+const EDITOR_MARKDOWN_KEY = 'ai-pier.editor-markdown';
 const ATTENTION_DISMISSALS_KEY = 'ai-pier.attention-dismissals.v1';
+
+export function useEditorMarkdown() {
+  const [enabled, setEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(EDITOR_MARKDOWN_KEY);
+      if (saved === 'false' || saved === '0') return false;
+      if (saved === 'true' || saved === '1') return true;
+    } catch {
+      /* Browser storage may be restricted. */
+    }
+    return true;
+  });
+  const change = useCallback((next: boolean) => {
+    setEnabled(next);
+    try {
+      localStorage.setItem(EDITOR_MARKDOWN_KEY, String(next));
+    } catch {
+      /* Keep the preference for this page. */
+    }
+  }, []);
+  const toggle = useCallback(() => {
+    setEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(EDITOR_MARKDOWN_KEY, String(next));
+      } catch {
+        /* Keep the preference for this page. */
+      }
+      return next;
+    });
+  }, []);
+  return { enabled, change, toggle };
+}
 
 export function useSendMode() {
   const [mode, setMode] = useState<TurnDelivery['mode']>(() => {

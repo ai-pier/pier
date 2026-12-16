@@ -15,6 +15,7 @@ import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
 import { createPierHub, type HubAuthPolicy } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 import {
   RfbReadOnlyFilter,
   ScreenClient,
@@ -2087,7 +2088,7 @@ export default {
     await page.click('[data-testid="screen-capture-btn"]');
     const textarea = page.locator('[data-testid="reply-input"]');
     await waitFor(async () => {
-      const val = await textarea.inputValue();
+      const val = await editorRawValue(textarea);
       return val.includes('320×200');
     }, 'Composer received screen capture text');
     await page.waitForSelector('.draft-photos img');

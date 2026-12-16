@@ -25,6 +25,7 @@ import {
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
 import { useDictation } from './useDictation.tsx';
+import { MarkdownEditor, type EditorHandle } from './MarkdownEditor.tsx';
 import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
@@ -61,6 +62,7 @@ function settleDraft(id: string, requestId: string) {
 export function Composer({
   id,
   sendMode = 'steer',
+  editorMarkdown = true,
   detail,
   sessions,
   client,
@@ -78,6 +80,7 @@ export function Composer({
 }: {
   id: string;
   sendMode?: TurnDelivery['mode'];
+  editorMarkdown?: boolean;
   detail: Detail;
   sessions?: readonly Session[];
   client: PierClient;
@@ -108,7 +111,7 @@ export function Composer({
   const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
   const draft: ReturnType<typeof loadDraft> = useMemo(() => JSON.parse(snapshot), [snapshot]);
   const fileInput = useRef<HTMLInputElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<EditorHandle>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const attaching = useRef(false);
   const [choosing, setChoosing] = useState(false);
@@ -137,12 +140,20 @@ export function Composer({
       const targetId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
       if (targetId && targetId !== id) return;
       requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el || el.disabled) return;
-        el.focus();
-        const end = el.value.length;
-        el.setSelectionRange(end, end);
-        el.scrollTop = el.scrollHeight;
+        const editor = editorRef.current;
+        const el = editor?.getElement();
+        if (!editor || !el) return;
+        if (
+          el instanceof HTMLTextAreaElement
+            ? el.disabled
+            : el.getAttribute('aria-disabled') === 'true'
+        ) {
+          return;
+        }
+        editor.focus();
+        const end = editor.getValue().length;
+        editor.setCaret(end);
+        editor.scrollToBottom();
       });
     };
     window.addEventListener(composerFocusEvent, onFocusRequest);
@@ -153,6 +164,13 @@ export function Composer({
   const selectedMentionIds = useMemo(
     () => new Set((draft.mentions ?? []).map((m) => m.sessionId)),
     [draft.mentions],
+  );
+  const mentionTitles = useMemo(
+    () =>
+      (draft.mentions ?? [])
+        .map((m) => m.title || sessionsById.get(m.sessionId)?.title || '')
+        .filter(Boolean),
+    [draft.mentions, sessionsById],
   );
   const hasMentionSupport = !!sessions && sessions.some((s) => s.id !== id);
   const plugins = usePlugins();
@@ -400,7 +418,7 @@ export function Composer({
   }
   function pickMention(target: Session) {
     const current = loadDraft(id);
-    const caret = textareaRef.current?.selectionStart ?? current.text.length;
+    const caret = editorRef.current?.getCaret() ?? current.text.length;
     const { nextText, nextCaret } = insertMentionIntoText(
       current.text,
       mentionRange,
@@ -411,6 +429,7 @@ export function Composer({
     const nextMentions = existing.some((m) => m.sessionId === target.id)
       ? existing
       : [...existing, sessionToMention(target)].slice(0, sessionMentionLimits.count);
+    editorRef.current?.queueCaret(nextCaret);
     write(id, {
       ...current,
       text: nextText,
@@ -421,12 +440,7 @@ export function Composer({
     setMentionRange(null);
     setMentionButtonOpen(false);
     setMentionIndex(0);
-    requestAnimationFrame(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
+    editorRef.current?.focus();
   }
 
   function removeMention(targetSessionId: string) {
@@ -444,11 +458,17 @@ export function Composer({
   const canQueue = !!queueableTurnId && !pendingFork;
   const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue;
   function updateText(text: string) {
-    write(id, { ...loadDraft(id), text, requestId: undefined, requestSettings: undefined });
+    try {
+      write(id, { ...loadDraft(id), text, requestId: undefined, requestSettings: undefined });
+      setFileError('');
+    } catch (err) {
+      setFileError(problem(err));
+      throw err;
+    }
     setMentionRange(null);
   }
   const voice = useDictation(
-    textareaRef,
+    editorRef,
     awaitingDelivery || delivered ? '' : draft.text,
     updateText,
     readOnly || locked || busy || choosing || hasPayload || questions.expanded,
@@ -687,10 +707,15 @@ export function Composer({
               <label className="sr-only" htmlFor="reply">
                 {isEn ? 'Reply to session' : '回复当前会话'}
               </label>
-              <textarea
-                ref={textareaRef}
+              <MarkdownEditor
+                ref={editorRef}
+                markdown={editorMarkdown}
+                variant="composer"
+                resetKey={id}
                 id="reply"
                 rows={2}
+                ariaLabel={isEn ? 'Reply to session' : '回复当前会话'}
+                testId="reply-input"
                 placeholder={
                   voice.active || awaitingDelivery
                     ? ''
@@ -718,13 +743,13 @@ export function Composer({
                                 ? 'What shall we work on?'
                                 : '今天我们来做些什么？'
                 }
-                data-testid="reply-input"
                 value={voice.text}
                 readOnly={voice.active}
                 disabled={locked}
-                onChange={(e) => {
-                  const nextText = e.target.value;
-                  const caret = e.currentTarget.selectionStart ?? nextText.length;
+                acceptsFiles={detail.acceptsImages}
+                submitOnEnter
+                mentionTitles={mentionTitles}
+                onChange={(nextText, caret) => {
                   updateText(nextText);
                   if (hasMentionSupport) {
                     const active = findActiveMentionQuery(nextText, caret);
@@ -735,52 +760,43 @@ export function Composer({
                     }
                   }
                 }}
-                onClick={(e) => {
+                onSelectionChange={(currentText, caret) => {
                   if (!hasMentionSupport) return;
-                  const caret = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
-                  setMentionRange(findActiveMentionQuery(e.currentTarget.value, caret));
+                  setMentionRange(findActiveMentionQuery(currentText, caret));
                 }}
-                onKeyDown={(e) => {
-                  if (mentionRange && hasMentionSupport) {
-                    if (e.key === 'ArrowDown' && inlineCandidates.length) {
-                      e.preventDefault();
-                      setMentionIndex((prev) => (prev + 1) % inlineCandidates.length);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp' && inlineCandidates.length) {
-                      e.preventDefault();
-                      setMentionIndex(
-                        (prev) => (prev - 1 + inlineCandidates.length) % inlineCandidates.length,
-                      );
-                      return;
-                    }
-                    if (
-                      (e.key === 'Enter' || e.key === 'Tab') &&
-                      !e.nativeEvent.isComposing &&
-                      inlineCandidates.length > 0
-                    ) {
-                      e.preventDefault();
-                      const picked =
-                        inlineCandidates[Math.min(mentionIndex, inlineCandidates.length - 1)];
-                      if (picked) pickMention(picked);
-                      return;
-                    }
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      setMentionRange(null);
-                      return;
-                    }
+                onSubmit={submit}
+                onMentionKeyDown={(e) => {
+                  if (!mentionRange || !hasMentionSupport) return false;
+                  if (e.key === 'ArrowDown' && inlineCandidates.length) {
+                    e.preventDefault();
+                    setMentionIndex((prev) => (prev + 1) % inlineCandidates.length);
+                    return true;
+                  }
+                  if (e.key === 'ArrowUp' && inlineCandidates.length) {
+                    e.preventDefault();
+                    setMentionIndex(
+                      (prev) => (prev - 1 + inlineCandidates.length) % inlineCandidates.length,
+                    );
+                    return true;
                   }
                   if (
-                    !e.nativeEvent.isComposing &&
-                    e.nativeEvent.keyCode !== 229 &&
-                    e.key === 'Enter' &&
-                    !e.shiftKey &&
-                    (e.metaKey || e.ctrlKey || matchMedia('(pointer:fine)').matches)
+                    (e.key === 'Enter' || e.key === 'Tab') &&
+                    !e.isComposing &&
+                    inlineCandidates.length > 0
                   ) {
                     e.preventDefault();
-                    submit();
+                    const picked =
+                      inlineCandidates[Math.min(mentionIndex, inlineCandidates.length - 1)];
+                    if (picked) pickMention(picked);
+                    return true;
                   }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMentionRange(null);
+                    return true;
+                  }
+                  return false;
                 }}
               />
               {hasMentionSupport && sessions && (

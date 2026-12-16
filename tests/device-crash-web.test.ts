@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import { editorValue } from './fixtures/editor.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
@@ -152,12 +153,12 @@ test(
     const verify = page.getByRole('button', { name: '已核对未送达，重新编辑' });
     await verify.waitFor();
     await page.getByText('送达结果待核对', { exact: true }).waitFor();
-    assert.equal(await input.inputValue(), '保留这条待核对的消息');
+    assert.equal(await editorValue(input), '保留这条待核对的消息');
     assert.equal(await page.getByTestId('send').isDisabled(), true);
     await page.reload();
     await verify.waitFor();
     await page.getByText('送达结果待核对', { exact: true }).waitFor();
-    assert.equal(await input.inputValue(), '保留这条待核对的消息');
+    assert.equal(await editorValue(input), '保留这条待核对的消息');
     assert.equal(await readFile(deliveries, 'utf8'), dispatched + '\n');
   },
 );
