@@ -13,6 +13,7 @@ import type {
   SessionList,
   SessionMention,
   TranscriptPage,
+  TurnDelivery,
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { advanceTranscript, prependTranscript } from '@ai-pier/core/timeline';
@@ -28,6 +29,7 @@ import {
   insertMentionIntoText,
   rankMentionCandidates,
   readComposerImages,
+  resolveTurnDelivery,
   toReplyImages,
   type ActiveMentionRange,
   type ComposerImageItem,
@@ -39,6 +41,7 @@ import {
   ComposerReplyControlsDrawer,
   ComposerReplyControlsTrigger,
 } from './composer/ComposerControls.tsx';
+import { PierQuestionCard } from './primitives/QuestionCard.tsx';
 import { authErrorStatus, makeUuid, type PierLocale } from './primitives/shared.ts';
 
 export type PierSessionEmbedClient = Pick<
@@ -57,7 +60,12 @@ export type PierSessionEmbedClient = Pick<
   Partial<
     Pick<
       PierClient,
-      'readHistory' | 'list' | 'replyModels' | 'sessionPermissionModes' | 'permissionModes'
+      | 'readHistory'
+      | 'list'
+      | 'replyModels'
+      | 'sessionPermissionModes'
+      | 'permissionModes'
+      | 'answerQuestion'
     >
   > & {
     /** Optional structural alias for `list()` used by custom client wrappers. */
@@ -93,6 +101,10 @@ export interface PierSessionEmbedProps {
   enableImages?: boolean;
   /** Progressive enhancement: enable model / reasoning effort / guarded permission controls (default false). */
   enableReplyControls?: boolean;
+  /** Progressive enhancement: enable in-flight turn delivery controls (`steer` / `queue`) and queued preview bar (default false). */
+  enableDeliveryControls?: boolean;
+  /** Progressive enhancement: render interactive native question cards for `detail.pendingQuestions` (default false). */
+  enableQuestions?: boolean;
   /** UI language (default `'zh'`). */
   locale?: PierLocale;
   /** Called on HTTP 401/403 so the host can issue a fresh token; returning a new token retries automatically. */
@@ -457,6 +469,8 @@ export function PierSessionEmbed({
   enableMentions = false,
   enableImages = false,
   enableReplyControls = false,
+  enableDeliveryControls = false,
+  enableQuestions = false,
   locale = 'zh',
   onTokenExpired,
   onSent,
@@ -534,6 +548,7 @@ export function PierSessionEmbed({
   const [controlsLoading, setControlsLoading] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [replySettings, setReplySettings] = useState<ReplySettings>({});
+  const [deliveryMode, setDeliveryMode] = useState<TurnDelivery['mode']>('steer');
 
   useEffect(() => {
     setMentions([]);
@@ -546,6 +561,7 @@ export function PierSessionEmbed({
     setReplySettings({});
     setReplyCatalog(undefined);
     setPermissionModes([]);
+    setDeliveryMode('steer');
   }, [sessionId]);
 
   const handleAuthError = useCallback(
@@ -729,7 +745,7 @@ export function PierSessionEmbed({
     const controller = new AbortController();
     setControlsLoading(true);
     const modelsPromise =
-      detailCanConfigure !== false && client.replyModels
+      detailCanConfigure === true && client.replyModels
         ? client.replyModels(sessionId, { signal: controller.signal }).catch(() => undefined)
         : Promise.resolve(undefined);
     const permsPromise = client.sessionPermissionModes
@@ -880,8 +896,42 @@ export function PierSessionEmbed({
 
   const canReply = mode !== 'read-only' && detail?.access.mode === 'reply';
   const isRunning = detail?.session.activity.state === 'running';
+  const canSteer = Boolean(
+    enableDeliveryControls && mode !== 'read-only' && detail?.steerableTurnId,
+  );
+  const canQueue = Boolean(
+    enableDeliveryControls && mode !== 'read-only' && detail?.queueableTurnId,
+  );
+  const activeDelivery = useMemo(
+    () =>
+      enableDeliveryControls && mode !== 'read-only' && detail
+        ? resolveTurnDelivery(detail, deliveryMode)
+        : undefined,
+    [enableDeliveryControls, mode, detail, deliveryMode],
+  );
+  const queuedMessages = enableDeliveryControls ? (detail?.queuedMessages ?? []) : [];
+  const pendingQuestions =
+    enableQuestions && mode !== 'read-only' ? (detail?.pendingQuestions ?? []) : [];
+  const canCompose = canReply || Boolean(activeDelivery);
   const canAttachImages = enableImages && detail?.acceptsImages !== false;
-  const hasEnhancedComposer = enableMentions || enableImages || enableReplyControls;
+  const hasEnhancedComposer =
+    enableMentions || enableImages || enableReplyControls || Boolean(activeDelivery);
+
+  const questionClient = useMemo(
+    () =>
+      client.answerQuestion ? { answerQuestion: client.answerQuestion.bind(client) } : undefined,
+    [client],
+  );
+  const handleQuestionAnswered = useCallback(() => {
+    void loadDetail(true);
+  }, [loadDetail]);
+  const handleQuestionError = useCallback(
+    (err: Error) => {
+      void handleAuthError(err);
+      onErrorRef.current?.(err);
+    },
+    [handleAuthError],
+  );
 
   const selectedMentionIds = useMemo(() => new Set(mentions.map((m) => m.sessionId)), [mentions]);
   const mentionPopoverOpen = enableMentions && (!!mentionRange || mentionManualOpen);
@@ -960,7 +1010,7 @@ export function PierSessionEmbed({
 
   const handleSend = async () => {
     const text = draft.trim();
-    if (!canSendPayload || sending || !canReply) return;
+    if (!canSendPayload || sending || !canCompose) return;
     setSending(true);
     setError('');
     setMentionRange(null);
@@ -970,6 +1020,7 @@ export function PierSessionEmbed({
         images?: ReturnType<typeof toReplyImages>;
         mentions?: SessionMention[];
         settings?: ReplySettings;
+        delivery?: TurnDelivery;
       } = {};
       if (enableImages && images.length > 0) {
         sendOptions.images = toReplyImages(images);
@@ -977,7 +1028,9 @@ export function PierSessionEmbed({
       if (enableMentions && mentions.length > 0) {
         sendOptions.mentions = mentions;
       }
-      if (enableReplyControls) {
+      if (activeDelivery) {
+        sendOptions.delivery = activeDelivery;
+      } else if (enableReplyControls) {
         const compact = compactReplySettings(replySettings);
         if (compact) sendOptions.settings = compact;
       }
@@ -1037,13 +1090,37 @@ export function PierSessionEmbed({
     }
   };
 
-  const composerPlaceholder = enableMentions
+  const composerPlaceholder = activeDelivery
+    ? activeDelivery.mode === 'queue'
+      ? isEn
+        ? 'Queue a message for the next turn (Cmd/Ctrl + Enter)…'
+        : '排入队列，当前轮次结束后发送（Cmd/Ctrl + Enter）…'
+      : isEn
+        ? 'Steer the active turn with extra guidance (Cmd/Ctrl + Enter)…'
+        : '给当前轮次补充引导（Cmd/Ctrl + Enter）…'
+    : enableMentions
+      ? isEn
+        ? 'Write a reply… Type @ to mention a session (Cmd/Ctrl + Enter to send)'
+        : '输入追问内容，输入 @ 可引用会话（Cmd/Ctrl + Enter 发送）…'
+      : isEn
+        ? 'Write a reply (Cmd/Ctrl + Enter to send)…'
+        : '输入追问内容（Cmd/Ctrl + Enter 发送）…';
+
+  const sendButtonLabel = sending
     ? isEn
-      ? 'Write a reply… Type @ to mention a session (Cmd/Ctrl + Enter to send)'
-      : '输入追问内容，输入 @ 可引用会话（Cmd/Ctrl + Enter 发送）…'
-    : isEn
-      ? 'Write a reply (Cmd/Ctrl + Enter to send)…'
-      : '输入追问内容（Cmd/Ctrl + Enter 发送）…';
+      ? 'Sending…'
+      : '发送中…'
+    : activeDelivery?.mode === 'queue'
+      ? isEn
+        ? 'Queue'
+        : '排队发送'
+      : activeDelivery?.mode === 'steer'
+        ? isEn
+          ? 'Steer'
+          : '插话发送'
+        : isEn
+          ? 'Send'
+          : '发送';
 
   return (
     <div
@@ -1058,12 +1135,12 @@ export function PierSessionEmbed({
             <span className={`dlg-embed-status is-${detail?.session.activity.state ?? 'unknown'}`}>
               {activityLabel(detail?.session.activity.state, locale)}
             </span>
-            {!canReply && detail && (
+            {!canCompose && pendingQuestions.length === 0 && detail && (
               <span className="dlg-embed-pill">{isEn ? 'Read-only' : '只读'}</span>
             )}
           </div>
           <div className="dlg-embed-actions">
-            {canReply && detail?.interruptibleTurnId && (
+            {(canCompose || pendingQuestions.length > 0) && detail?.interruptibleTurnId && (
               <button
                 type="button"
                 className="dlg-embed-btn is-danger"
@@ -1235,7 +1312,37 @@ export function PierSessionEmbed({
         </div>
       )}
 
-      {canReply ? (
+      {enableQuestions && mode !== 'read-only' && detail && (
+        <PierQuestionCard
+          requests={pendingQuestions}
+          sessionId={sessionId}
+          client={questionClient}
+          locale={locale}
+          embedded
+          onAnswered={handleQuestionAnswered}
+          onError={handleQuestionError}
+        />
+      )}
+
+      {queuedMessages.length > 0 && (
+        <details className="pier-delivery-queue" data-testid="pier-embed-queue-preview">
+          <summary className="pier-delivery-queue-summary">
+            <span className="pier-delivery-queue-count">
+              {isEn ? `${queuedMessages.length} queued` : `已排队 ${queuedMessages.length} 条`}
+            </span>
+            <span className="pier-delivery-queue-next">
+              {queuedMessages[0].text || (isEn ? 'Image' : '图片')}
+            </span>
+          </summary>
+          <ol className="pier-delivery-queue-list">
+            {queuedMessages.map((item) => (
+              <li key={item.id}>{item.text || (isEn ? 'Image' : '图片')}</li>
+            ))}
+          </ol>
+        </details>
+      )}
+
+      {canCompose ? (
         hasEnhancedComposer ? (
           <footer
             className={'pier-embed-composer-rich' + (draggingFiles ? ' is-dragging' : '')}
@@ -1445,16 +1552,83 @@ export function PierSessionEmbed({
                     onToggle={() => setControlsOpen((prev) => !prev)}
                   />
                 )}
+
+                {activeDelivery &&
+                  (canSteer && canQueue ? (
+                    <div
+                      className="pier-delivery-switch"
+                      role="group"
+                      aria-label={isEn ? 'In-flight delivery mode' : '运行中发送模式'}
+                      data-testid="pier-embed-delivery-switch"
+                    >
+                      <button
+                        type="button"
+                        className={
+                          'pier-delivery-opt' +
+                          (activeDelivery.mode === 'steer' ? ' is-active' : '')
+                        }
+                        aria-pressed={activeDelivery.mode === 'steer'}
+                        disabled={sending}
+                        title={isEn ? 'Guide the active turn immediately' : '立即插话引导当前轮次'}
+                        data-testid="pier-embed-delivery-steer"
+                        onClick={() => setDeliveryMode('steer')}
+                      >
+                        {isEn ? 'Steer' : '插话引导'}
+                      </button>
+                      <button
+                        type="button"
+                        className={
+                          'pier-delivery-opt' +
+                          (activeDelivery.mode === 'queue' ? ' is-active' : '')
+                        }
+                        aria-pressed={activeDelivery.mode === 'queue'}
+                        disabled={sending}
+                        title={
+                          isEn
+                            ? 'Queue to send after this turn finishes'
+                            : '排入队列，当前轮次结束后自动发送'
+                        }
+                        data-testid="pier-embed-delivery-queue"
+                        onClick={() => setDeliveryMode('queue')}
+                      >
+                        {isEn ? 'Queue' : '排队待发'}
+                      </button>
+                    </div>
+                  ) : (
+                    <span
+                      className="pier-delivery-badge"
+                      data-testid="pier-embed-delivery-badge"
+                      data-delivery-mode={activeDelivery.mode}
+                      title={
+                        activeDelivery.mode === 'queue'
+                          ? isEn
+                            ? 'Messages will be queued until this turn finishes'
+                            : '当前仅支持排队待发，轮次结束后自动发送'
+                          : isEn
+                            ? 'Messages will steer the active turn immediately'
+                            : '当前仅支持插话引导，将立即补充到当前轮次'
+                      }
+                    >
+                      {activeDelivery.mode === 'queue'
+                        ? isEn
+                          ? 'Queue'
+                          : '排队待发'
+                        : isEn
+                          ? 'Steer'
+                          : '插话引导'}
+                    </span>
+                  ))}
               </div>
 
               <button
                 type="button"
                 className="dlg-embed-btn is-primary"
                 data-testid="pier-embed-send-btn"
+                data-delivery-mode={activeDelivery?.mode ?? 'normal'}
                 disabled={sending || !canSendPayload}
                 onClick={() => void handleSend()}
               >
-                {sending ? (isEn ? 'Sending…' : '发送中…') : isEn ? 'Send' : '发送'}
+                {sendButtonLabel}
               </button>
             </div>
 
@@ -1503,7 +1677,8 @@ export function PierSessionEmbed({
           </footer>
         )
       ) : (
-        detail && (
+        detail &&
+        pendingQuestions.length === 0 && (
           <footer className="dlg-embed-readonly">
             {detail.access.mode === 'read-only'
               ? detail.access.reason

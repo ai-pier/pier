@@ -67,6 +67,7 @@ export {
   ACCEPT_COMPOSER_IMAGES,
   SUPPORTED_COMPOSER_IMAGE_TYPES,
   addMentionItem,
+  buildQuestionAnswers,
   cleanMentionTitle,
   compactReplySettings,
   findActiveMentionQuery,
@@ -74,15 +75,18 @@ export {
   formatPermissionLabel,
   insertMentionIntoText,
   isElevatedPermissionMode,
+  isQuestionStepReady,
   rankMentionCandidates,
   readComposerImages,
   requiresPermissionConfirmation,
+  resolveTurnDelivery,
   sessionToMention,
   toReplyImages,
   validateComposerImages,
   type ActiveMentionRange,
   type ComposerImageItem,
   type MentionRankContext,
+  type QuestionDraft,
 } from './composer/headless.ts';
 export { PermissionGuardBanner } from './composer/ComposerControls.tsx';
 export {
@@ -116,3 +120,8 @@ export {
   type PierForkDialogClient,
   type PierForkDialogProps,
 } from './primitives/ForkDialog.tsx';
+export {
+  PierQuestionCard,
+  type PierQuestionCardClient,
+  type PierQuestionCardProps,
+} from './primitives/QuestionCard.tsx';

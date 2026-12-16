@@ -75,6 +75,8 @@ export const PierSessionEmbed = defineComponent({
     enableMentions: { type: Boolean, default: false },
     enableImages: { type: Boolean, default: false },
     enableReplyControls: { type: Boolean, default: false },
+    enableDeliveryControls: { type: Boolean, default: false },
+    enableQuestions: { type: Boolean, default: false },
     locale: {
       type: String as PropType<PierLocale>,
       default: 'zh',
@@ -135,6 +137,8 @@ export const PierSessionEmbed = defineComponent({
         enableMentions: props.enableMentions,
         enableImages: props.enableImages,
         enableReplyControls: props.enableReplyControls,
+        enableDeliveryControls: props.enableDeliveryControls,
+        enableQuestions: props.enableQuestions,
         locale: props.locale,
         className: props.className,
         onSent: (receipt: Receipt) => emit('sent', receipt),

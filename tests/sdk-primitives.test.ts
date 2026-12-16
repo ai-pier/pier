@@ -15,21 +15,28 @@ import {
   type Message,
   type NativeChange,
   type NativeSession,
+  type PendingQuestion,
   type PermissionMode,
+  type QuestionResponse,
   type ReplyImage,
   type ReplyModels,
   type ReplySettings,
+  type TurnDelivery,
 } from '../packages/core/src/index.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import {
+  buildQuestionAnswers,
   compactReplySettings,
   findActiveMentionQuery,
+  formatPermissionLabel,
   insertMentionIntoText,
   isElevatedPermissionMode,
+  isQuestionStepReady,
   rankMentionCandidates,
   requiresPermissionConfirmation,
+  resolveTurnDelivery,
   validateComposerImages,
 } from '../packages/react/src/composer/headless.ts';
 
@@ -130,6 +137,114 @@ test('headless composer helpers handle @mention detection, ranking, image limits
   assert.deepEqual(
     compactReplySettings({ model: 'gpt-5', effort: '', permissionMode: 'ask-user' }),
     { model: 'gpt-5', permissionMode: 'ask-user' },
+  );
+
+  // read-only permission mode labels (zh / en)
+  const readOnlyMode: PermissionMode = {
+    id: 'read-only',
+    label: '只读',
+    description: '仅读取文件与上下文，禁止写入或执行修改',
+  };
+  assert.equal(formatPermissionLabel(undefined, 'read-only', 'zh'), '只读');
+  assert.equal(formatPermissionLabel(undefined, 'read-only', 'en'), 'Read-only');
+  assert.equal(formatPermissionLabel(readOnlyMode, 'read-only', 'zh'), '只读');
+  assert.equal(formatPermissionLabel(readOnlyMode, 'read-only', 'en'), 'Read-only');
+
+  // In-flight delivery resolution
+  assert.deepEqual(resolveTurnDelivery({ steerableTurnId: 't1', queueableTurnId: 't1' }, 'steer'), {
+    mode: 'steer',
+    turnId: 't1',
+  });
+  assert.deepEqual(resolveTurnDelivery({ steerableTurnId: 't1', queueableTurnId: 't1' }, 'queue'), {
+    mode: 'queue',
+    turnId: 't1',
+  });
+  assert.deepEqual(resolveTurnDelivery({ steerableTurnId: 't1' }, 'queue'), {
+    mode: 'steer',
+    turnId: 't1',
+  });
+  assert.deepEqual(resolveTurnDelivery({ queueableTurnId: 't2' }, 'steer'), {
+    mode: 'queue',
+    turnId: 't2',
+  });
+  assert.equal(resolveTurnDelivery({}, 'steer'), undefined);
+
+  // Question answer assembly & step readiness
+  const sampleQuestions: PendingQuestion['questions'] = [
+    {
+      id: 'scope',
+      title: 'Which packages?',
+      options: [
+        { label: 'React', value: 'react' },
+        { label: 'Vue', value: 'vue' },
+      ],
+      multiple: true,
+      allowCustom: true,
+      customId: 'scope_note',
+    },
+    {
+      id: 'notes',
+      title: 'Any extra notes?',
+      allowCustom: true,
+      required: false,
+    },
+  ];
+  assert.equal(
+    isQuestionStepReady(
+      sampleQuestions,
+      [
+        { selected: [], text: '' },
+        { selected: [], text: '' },
+      ],
+      0,
+    ),
+    false,
+  );
+  assert.equal(
+    isQuestionStepReady(
+      sampleQuestions,
+      [
+        { selected: ['react'], text: '' },
+        { selected: [], text: '' },
+      ],
+      0,
+    ),
+    true,
+  );
+  assert.equal(
+    isQuestionStepReady(
+      sampleQuestions,
+      [
+        { selected: [], text: '' },
+        { selected: [], text: '' },
+      ],
+      1,
+    ),
+    false,
+  );
+  assert.equal(
+    isQuestionStepReady(
+      sampleQuestions,
+      [
+        { selected: ['react'], text: '' },
+        { selected: [], text: '' },
+      ],
+      1,
+    ),
+    true,
+  );
+  assert.deepEqual(
+    {
+      ...buildQuestionAnswers(sampleQuestions, [
+        { selected: ['react', 'vue'], text: 'keep lightweight' },
+        { selected: [], text: 'ship in next' },
+      ]),
+    },
+    {
+      scope: ['react', 'vue'],
+      scope_note: ['keep lightweight'],
+      notes: ['ship in next'],
+    },
   );
 });
 
@@ -1212,6 +1327,697 @@ function onDualEvent(file: FileLinkRef) {
       ],
     );
     assert.deepEqual(vueIssues, [], 'Vue page should have zero console errors or Vue warnings');
+    await vuePage.close();
+  },
+);
+
+test(
+  'React and Vue PierSessionEmbed progressive delivery controls (steer/queue), native question cards, and read-only permission labels work end-to-end',
+  { timeout: 90_000 },
+  async (t) => {
+    const workRoot = await mkdtemp(join(tmpdir(), 'pier-embed-delivery-questions-'));
+    const hubDir = join(workRoot, 'hub');
+    const projectDir = join(workRoot, 'demo-project');
+    await Promise.all([mkdir(hubDir, { mode: 0o700 }), mkdir(projectDir, { recursive: true })]);
+    t.after(() => rm(workRoot, { recursive: true, force: true }));
+
+    const reactNativeId = randomUUID();
+    const vueNativeId = randomUUID();
+    const blockingNativeId = randomUUID();
+    const now = new Date().toISOString();
+
+    const makeMultiQuestion = (key: string): PendingQuestion => ({
+      key,
+      turnId: 'turn-live',
+      blocking: false,
+      skip: 'decline',
+      questions: [
+        {
+          id: 'targets',
+          title: '选择本次交付目标',
+          options: [
+            {
+              label: 'React SDK',
+              value: 'react',
+              description: '包含 PierSessionEmbed 与 PierQuestionCard',
+            },
+            { label: 'Vue 3 SDK', value: 'vue', description: '对称透传 props 与类型导出' },
+          ],
+          multiple: true,
+          allowCustom: true,
+          customId: 'targets_custom',
+        },
+        {
+          id: 'verify',
+          title: '补充验收说明',
+          allowCustom: true,
+          required: false,
+        },
+      ],
+    });
+
+    const makeBlockingQuestion = (key: string): PendingQuestion => ({
+      key,
+      turnId: 'turn-block',
+      blocking: true,
+      skip: 'decline',
+      questions: [
+        {
+          id: 'confirm',
+          title: '确认发布前运行完整检查？',
+          options: [
+            { label: '运行完整检查', value: 'full' },
+            { label: '仅跑增量用例', value: 'fast' },
+          ],
+          allowCustom: false,
+        },
+      ],
+    });
+
+    interface SessionState {
+      session: NativeSession;
+      messages: Message[];
+      steerableTurnId?: string;
+      queueableTurnId?: string;
+      queuedMessages: Array<{ id: string; text: string; clientMessageId: string }>;
+      pendingQuestions: PendingQuestion[];
+    }
+
+    const sessions = new Map<string, SessionState>([
+      [
+        reactNativeId,
+        {
+          session: {
+            nativeId: reactNativeId,
+            cwd: projectDir,
+            title: 'React Delivery & Questions',
+            updatedAt: now,
+            activity: { state: 'running', since: now },
+          },
+          messages: [
+            { id: 'r1', turnId: 'turn-live', role: 'user', text: 'Upgrade embedded controls.' },
+            { id: 'r2', turnId: 'turn-live', role: 'assistant', text: 'Working on turn-live…' },
+          ],
+          steerableTurnId: 'turn-live',
+          queueableTurnId: 'turn-live',
+          queuedMessages: [
+            { id: 'q-seed-1', text: 'Seed queued follow-up', clientMessageId: 'q-seed-1' },
+          ],
+          pendingQuestions: [makeMultiQuestion('q-react-1')],
+        },
+      ],
+      [
+        vueNativeId,
+        {
+          session: {
+            nativeId: vueNativeId,
+            cwd: projectDir,
+            title: 'Vue Delivery & Questions',
+            updatedAt: now,
+            activity: { state: 'running', since: now },
+          },
+          messages: [
+            { id: 'v1', turnId: 'turn-live', role: 'user', text: 'Verify Vue embed.' },
+            { id: 'v2', turnId: 'turn-live', role: 'assistant', text: 'Running Vue task…' },
+          ],
+          steerableTurnId: 'turn-live',
+          queueableTurnId: 'turn-live',
+          queuedMessages: [
+            { id: 'vq-seed-1', text: 'Existing queued item', clientMessageId: 'vq-seed-1' },
+          ],
+          pendingQuestions: [makeMultiQuestion('q-vue-1')],
+        },
+      ],
+      [
+        blockingNativeId,
+        {
+          session: {
+            nativeId: blockingNativeId,
+            cwd: projectDir,
+            title: 'Blocking Question Session',
+            updatedAt: now,
+            activity: { state: 'waiting-input', since: now },
+          },
+          messages: [
+            {
+              id: 'b1',
+              turnId: 'turn-block',
+              role: 'assistant',
+              text: 'Waiting for user decision.',
+            },
+          ],
+          queuedMessages: [],
+          pendingQuestions: [makeBlockingQuestion('q-block-1')],
+        },
+      ],
+    ]);
+
+    const permissions: PermissionMode[] = [
+      { id: 'read-only', label: '只读', description: '仅读取文件，禁止写入' },
+      { id: 'ask-user', label: '请求批准', description: '执行前询问确认', isDefault: true },
+    ];
+
+    const deliverySends: Array<{
+      nativeId: string;
+      text: string;
+      delivery?: TurnDelivery;
+      settings?: ReplySettings;
+    }> = [];
+    const questionAnswers: Array<{ nativeId: string; response: QuestionResponse }> = [];
+    let emitChange: ((change: NativeChange) => void) | undefined;
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportsTurnDelivery: true,
+      list: async () => [...sessions.values()].map((s) => ({ ...s.session })),
+      lookup: async (id) => {
+        const entry = sessions.get(id);
+        if (!entry) throw new PierError('session_not_found', '会话不存在。', 404);
+        return { ...entry.session };
+      },
+      read: async (id) => {
+        const entry = sessions.get(id);
+        if (!entry) throw new PierError('session_not_found', '会话不存在。', 404);
+        const hasBlocking = entry.pendingQuestions.some((q) => q.blocking);
+        return {
+          session: { ...entry.session },
+          access: hasBlocking ? { mode: 'read-only', reason: '正在等待答复' } : { mode: 'reply' },
+          canConfigureReply: true,
+          replySelection: { permissionMode: 'read-only' },
+          messages: [...entry.messages],
+          turns: [{ id: entry.steerableTurnId ?? 'turn-block', status: 'running', startedAt: now }],
+          steerableTurnId: entry.steerableTurnId,
+          queueableTurnId: entry.queueableTurnId,
+          queuedMessages: [...entry.queuedMessages],
+          pendingQuestions: [...entry.pendingQuestions],
+        };
+      },
+      replyModels: async () => ({
+        current: { model: 'gpt-5.2', effort: 'medium' },
+        controls: { model: true, effort: true },
+        models: [
+          {
+            id: 'gpt-5.2',
+            name: 'GPT-5.2',
+            defaultEffort: 'medium',
+            efforts: [{ id: 'medium', description: 'Balanced' }],
+          },
+        ],
+      }),
+      permissionModes: async () => permissions,
+      send: async (id, text, _images, settings, context) => {
+        const entry = sessions.get(id);
+        if (!entry) throw new PierError('session_not_found', '会话不存在。', 404);
+        deliverySends.push({ nativeId: id, text, delivery: context?.delivery, settings });
+        const reqId = context?.requestId ?? randomUUID();
+        if (context?.delivery?.mode === 'queue') {
+          entry.queuedMessages.push({ id: reqId, text, clientMessageId: reqId });
+          emitChange?.({ nativeId: id, scope: 'session' });
+          return { nativeId: id, queuedId: reqId, clientMessageId: reqId };
+        }
+        entry.messages.push({
+          id: 'steer-' + deliverySends.length,
+          turnId: context?.delivery?.turnId ?? 'turn-live',
+          role: 'user',
+          text,
+        });
+        emitChange?.({ nativeId: id, scope: 'messages' });
+        return {
+          nativeId: id,
+          turnId: context?.delivery?.turnId ?? 'turn-live',
+          clientMessageId: reqId,
+        };
+      },
+      answerQuestion: async (id, response) => {
+        const entry = sessions.get(id);
+        if (!entry) throw new PierError('session_not_found', '会话不存在。', 404);
+        questionAnswers.push({ nativeId: id, response });
+        entry.pendingQuestions = entry.pendingQuestions.filter((q) => q.key !== response.key);
+        if (
+          entry.pendingQuestions.length === 0 &&
+          entry.session.activity?.state === 'waiting-input'
+        ) {
+          entry.session.activity = { state: 'idle' };
+        }
+        emitChange?.({ nativeId: id, scope: 'session' });
+      },
+      observe: async (listener) => {
+        emitChange = listener;
+        return () => {
+          emitChange = undefined;
+        };
+      },
+    };
+
+    const files = new Map<string, Uint8Array>();
+    let cfgJson = '{}';
+    const renderHtml = (entry: string) =>
+      `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/${entry}.css"></head>` +
+      `<body><div id="app"></div><script>window.__PIER_CFG__=${cfgJson};</script><script type="module" src="/${entry}.js"></script></body></html>`;
+
+    const hostServer = createServer((req, res) => {
+      const url = req.url ?? '/';
+      if (url === '/react') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(renderHtml('react-dq'));
+        return;
+      }
+      if (url === '/vue') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(renderHtml('vue-dq'));
+        return;
+      }
+      const asset = files.get(url);
+      if (!asset) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.setHeader(
+        'Content-Type',
+        url.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8',
+      );
+      res.end(asset);
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      hostServer.once('error', rejectListen);
+      hostServer.listen(0, '127.0.0.1', resolveListen);
+    });
+    t.after(async () => {
+      hostServer.closeAllConnections();
+      await new Promise<void>((resolveClose) => hostServer.close(() => resolveClose()));
+    });
+    const hostAddr = hostServer.address();
+    assert.ok(hostAddr && typeof hostAddr === 'object');
+    const hostOrigin = `http://127.0.0.1:${hostAddr.port}`;
+
+    const hub = createPierHub({
+      stateDir: hubDir,
+      name: 'dq-test-hub',
+      bindings: [{ adapter, source: projectDir }],
+      policy: { allowedOrigins: [hostOrigin] },
+    });
+    t.after(() => hub.close());
+    const hubUrl = await hub.listen({ host: '127.0.0.1', port: 0 });
+    const api = new PierClient({ baseUrl: hubUrl, token: hub.masterToken });
+    const catalog = await api.list();
+    const reactSession = catalog.sessions.find((s) => s.nativeId === reactNativeId)!;
+    const vueSession = catalog.sessions.find((s) => s.nativeId === vueNativeId)!;
+    const blockingSession = catalog.sessions.find((s) => s.nativeId === blockingNativeId)!;
+    assert.ok(reactSession && vueSession && blockingSession);
+
+    const repoRoot = resolve('.');
+    const vueRequire = createRequire(join(repoRoot, 'packages/vue/package.json'));
+    const { parse, compileScript } = vueRequire('vue/compiler-sfc');
+
+    const reactAppSrc = `
+      import { createElement, useMemo, useState } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { PierClient, createSharedEventStream } from '@ai-pier/sdk';
+      import { PierSessionEmbed, PierQuestionCard } from '@ai-pier/react';
+      import '@ai-pier/react/styles.css';
+
+      const cfg = window.__PIER_CFG__;
+      const standaloneQuestion = {
+        key: 'standalone-local',
+        turnId: 'turn-s',
+        blocking: false,
+        skip: 'local',
+        questions: [
+          {
+            id: 'theme',
+            title: '选择预览主题',
+            options: [
+              { label: '浅色', value: 'light' },
+              { label: '深色', value: 'dark' },
+            ],
+            allowCustom: false,
+          },
+        ],
+      };
+
+      function App() {
+        const client = useMemo(() => new PierClient({ baseUrl: cfg.hubUrl, token: cfg.token }), []);
+        const stream = useMemo(() => createSharedEventStream(client), [client]);
+        const [events, setEvents] = useState([]);
+        return createElement('div', { style: { display: 'grid', gap: '16px', padding: '16px', maxWidth: '880px' } },
+          createElement('output', { 'data-testid': 'react-dq-log' }, JSON.stringify(events)),
+          createElement('section', { 'data-testid': 'react-default-embed' },
+            createElement(PierSessionEmbed, {
+              client,
+              eventStream: stream,
+              sessionId: cfg.reactSessionId,
+            }),
+          ),
+          createElement('section', { 'data-testid': 'react-enhanced-embed' },
+            createElement(PierSessionEmbed, {
+              client,
+              eventStream: stream,
+              sessionId: cfg.reactSessionId,
+              enableDeliveryControls: true,
+              enableQuestions: true,
+              enableReplyControls: true,
+              onSent: (r) => setEvents((prev) => [...prev, r.queuedId ? 'queued:' + r.queuedId : 'sent:' + (r.turnId || r.nativeId)]),
+            }),
+          ),
+          createElement('section', { 'data-testid': 'react-blocking-embed' },
+            createElement(PierSessionEmbed, {
+              client,
+              eventStream: stream,
+              sessionId: cfg.blockingSessionId,
+              enableQuestions: true,
+            }),
+          ),
+          createElement('section', { 'data-testid': 'react-standalone-question' },
+            createElement(PierQuestionCard, {
+              request: standaloneQuestion,
+              onLocalSkip: (req) => setEvents((prev) => [...prev, 'local-skip:' + req.key]),
+            }),
+          ),
+        );
+      }
+      createRoot(document.getElementById('app')).render(createElement(App));
+    `;
+
+    const vueSfcSrc = `<script setup lang="ts">
+import { ref } from 'vue';
+import { PierClient, createSharedEventStream } from '@ai-pier/sdk';
+import { PierSessionEmbed, PierQuestionCard } from '@ai-pier/vue';
+import '@ai-pier/vue/styles.css';
+import type { PendingQuestion, QuestionResponse, Receipt } from '@ai-pier/core';
+
+const cfg = (window as unknown as { __PIER_CFG__: Record<string, string> }).__PIER_CFG__;
+const client = new PierClient({ baseUrl: cfg.hubUrl, token: cfg.token });
+const stream = createSharedEventStream(client);
+const events = ref<string[]>([]);
+
+const standaloneRequest: PendingQuestion = {
+  key: 'vue-standalone',
+  turnId: 'turn-vs',
+  blocking: false,
+  skip: 'none',
+  questions: [
+    {
+      id: 'choice',
+      title: 'Pick standalone option',
+      options: [
+        { label: 'Alpha', value: 'alpha', description: 'First choice' },
+        { label: 'Beta', value: 'beta', description: 'Second choice' },
+      ],
+      allowCustom: false,
+    },
+  ],
+};
+
+function onSent(receipt: Receipt) {
+  events.value = [...events.value, receipt.queuedId ? 'vue-queued:' + receipt.queuedId : 'vue-sent:' + (receipt.turnId || receipt.nativeId)];
+}
+async function submitStandalone(response: QuestionResponse) {
+  events.value = [...events.value, 'vue-standalone-submit:' + response.action];
+}
+function onStandaloneAnswered(response: QuestionResponse) {
+  events.value = [...events.value, 'vue-standalone-answered:' + response.key];
+}
+</script>
+<template>
+  <div style="display:grid;gap:16px;padding:16px;max-width:880px">
+    <output data-testid="vue-dq-log">{{ JSON.stringify(events) }}</output>
+    <section data-testid="vue-default-embed">
+      <PierSessionEmbed :client="client" :event-stream="stream" :session-id="cfg.vueSessionId" locale="en" />
+    </section>
+    <section data-testid="vue-enhanced-embed">
+      <PierSessionEmbed
+        :client="client"
+        :event-stream="stream"
+        :session-id="cfg.vueSessionId"
+        enable-delivery-controls
+        enable-questions
+        enable-reply-controls
+        locale="en"
+        @sent="onSent"
+      />
+    </section>
+    <section data-testid="vue-standalone-question">
+      <PierQuestionCard
+        :request="standaloneRequest"
+        :on-submit="submitStandalone"
+        locale="en"
+        @answered="onStandaloneAnswered"
+      />
+    </section>
+  </div>
+</template>
+`;
+    await writeFile(join(workRoot, 'VueDQApp.vue'), vueSfcSrc);
+
+    const workspaceAlias = {
+      '@ai-pier/sdk': join(repoRoot, 'packages/sdk/src/index.ts'),
+      '@ai-pier/react': join(repoRoot, 'packages/react/src/index.ts'),
+      '@ai-pier/react/styles.css': join(repoRoot, 'packages/react/src/flow.css'),
+      '@ai-pier/vue': join(repoRoot, 'packages/vue/src/index.ts'),
+      '@ai-pier/vue/styles.css': join(repoRoot, 'packages/vue/styles.css'),
+    };
+
+    const [reactBundle, vueBundle] = await Promise.all([
+      build({
+        stdin: {
+          contents: reactAppSrc,
+          sourcefile: 'react-dq.ts',
+          resolveDir: join(repoRoot, 'apps/web'),
+          loader: 'ts',
+        },
+        alias: workspaceAlias,
+        outdir: 'react-out',
+        entryNames: 'react-dq',
+        bundle: true,
+        format: 'esm',
+        jsx: 'automatic',
+        define: { 'process.env.NODE_ENV': '"production"' },
+        write: false,
+      }),
+      build({
+        stdin: {
+          contents: `import { createApp } from 'vue'; import VueDQApp from './VueDQApp.vue'; createApp(VueDQApp).mount('#app');`,
+          sourcefile: 'vue-dq.ts',
+          resolveDir: workRoot,
+          loader: 'ts',
+        },
+        nodePaths: [join(repoRoot, 'packages/vue/node_modules'), join(repoRoot, 'node_modules')],
+        alias: workspaceAlias,
+        outdir: 'vue-out',
+        entryNames: 'vue-dq',
+        bundle: true,
+        format: 'esm',
+        jsx: 'automatic',
+        define: {
+          'process.env.NODE_ENV': '"development"',
+          __VUE_OPTIONS_API__: 'true',
+          __VUE_PROD_DEVTOOLS__: 'false',
+          __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+        },
+        plugins: [
+          {
+            name: 'vue-sfc',
+            setup(builder) {
+              builder.onLoad({ filter: /\.vue$/ }, async ({ path }) => {
+                const { descriptor, errors } = parse(await readFile(path, 'utf8'), {
+                  filename: path,
+                });
+                assert.deepEqual(errors, []);
+                const script = compileScript(descriptor, { id: 'vue-dq', inlineTemplate: true });
+                return { contents: script.content, loader: 'ts', resolveDir: dirname(path) };
+              });
+            },
+          },
+        ],
+        write: false,
+      }),
+    ]);
+
+    for (const f of [...reactBundle.outputFiles, ...vueBundle.outputFiles]) {
+      files.set('/' + basename(f.path), f.contents);
+    }
+
+    cfgJson = JSON.stringify({
+      hubUrl,
+      token: hub.masterToken,
+      reactSessionId: reactSession.id,
+      vueSessionId: vueSession.id,
+      blockingSessionId: blockingSession.id,
+    });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+    });
+    t.after(() => browser.close());
+
+    // === 1. React E2E verification ===
+    const reactPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    reactPage.setDefaultTimeout(12_000);
+    const reactErrors: string[] = [];
+    reactPage.on('pageerror', (err) => reactErrors.push(err.message));
+    reactPage.on('console', (msg) => {
+      if (msg.type() === 'error') reactErrors.push(msg.text());
+    });
+
+    await reactPage.goto(`${hostOrigin}/react`);
+
+    // 1a. Default embed keeps progressive delivery controls & questions disabled
+    const reactDefault = reactPage.getByTestId('react-default-embed');
+    await reactDefault.getByText('Working on turn-live…').waitFor();
+    assert.equal(await reactDefault.getByTestId('pier-embed-delivery-switch').count(), 0);
+    assert.equal(await reactDefault.getByTestId('pier-embed-queue-preview').count(), 0);
+    assert.equal(await reactDefault.getByTestId('pier-question-card').count(), 0);
+
+    // 1b. Enhanced React embed: read-only permission label, steer, queue, queued preview, multi-step question card
+    const reactEnhanced = reactPage.getByTestId('react-enhanced-embed');
+    await reactEnhanced.getByTestId('pier-embed-delivery-switch').waitFor();
+    await reactEnhanced.getByTestId('pier-embed-controls-toggle').getByText('只读').waitFor();
+    await reactEnhanced.getByTestId('pier-embed-queue-preview').getByText('已排队 1 条').waitFor();
+
+    // Send steer message (default mode)
+    await reactEnhanced.getByTestId('pier-embed-input').fill('Steer guidance now');
+    await reactEnhanced.getByTestId('pier-embed-send-btn').click();
+    await reactPage.getByTestId('react-dq-log').filter({ hasText: 'sent:turn-live' }).waitFor();
+    assert.equal(deliverySends.length, 1);
+    assert.equal(deliverySends[0].text, 'Steer guidance now');
+    assert.deepEqual(deliverySends[0].delivery, { mode: 'steer', turnId: 'turn-live' });
+    assert.equal(deliverySends[0].settings, undefined);
+
+    // Switch to queue mode & send queued message
+    await reactEnhanced.getByTestId('pier-embed-delivery-queue').click();
+    await reactEnhanced.getByTestId('pier-embed-input').fill('Queued follow-up after turn');
+    await reactEnhanced.getByTestId('pier-embed-send-btn').click();
+    await reactEnhanced.getByTestId('pier-embed-queue-preview').getByText('已排队 2 条').waitFor();
+    await reactEnhanced.getByTestId('pier-embed-queue-preview').locator('summary').click();
+    await reactEnhanced
+      .getByTestId('pier-embed-queue-preview')
+      .getByText('Queued follow-up after turn')
+      .waitFor();
+    assert.equal(deliverySends.length, 2);
+    assert.deepEqual(deliverySends[1].delivery, { mode: 'queue', turnId: 'turn-live' });
+
+    // Answer multi-step, multi-select + custom text question card
+    const reactQ = reactEnhanced.getByTestId('pier-question-card');
+    await reactQ.getByText('选择本次交付目标').waitFor();
+    await reactQ.locator('[data-option-value="react"]').click();
+    await reactQ.locator('[data-option-value="vue"]').click();
+    await reactQ.getByTestId('pier-question-custom-input').fill('strict boundary');
+    await reactQ.getByTestId('pier-question-submit').click();
+    await reactQ.getByText('补充验收说明').waitFor();
+    await reactQ.getByTestId('pier-question-custom-input').fill('verify desktop and mobile');
+    await reactQ.getByTestId('pier-question-submit').click();
+    await reactEnhanced.getByTestId('pier-question-notice').getByText('已发送答复').waitFor();
+    assert.equal(questionAnswers.length, 1);
+    assert.deepEqual(questionAnswers[0], {
+      nativeId: reactNativeId,
+      response: {
+        key: 'q-react-1',
+        action: 'submit',
+        answers: {
+          targets: ['react', 'vue'],
+          targets_custom: ['strict boundary'],
+          verify: ['verify desktop and mobile'],
+        },
+      },
+    });
+
+    // 1c. Blocking question renders even when access.mode === 'read-only', and supports skip: 'decline'
+    const reactBlocking = reactPage.getByTestId('react-blocking-embed');
+    const blockingCard = reactBlocking.getByTestId('pier-question-card');
+    await blockingCard.getByText('确认发布前运行完整检查？').waitFor();
+    await blockingCard.getByTestId('pier-question-skip').click();
+    await reactBlocking.getByTestId('pier-question-notice').getByText('已跳过问题').waitFor();
+    assert.equal(questionAnswers.length, 2);
+    assert.deepEqual(questionAnswers[1], {
+      nativeId: blockingNativeId,
+      response: { key: 'q-block-1', action: 'skip' },
+    });
+
+    // 1d. Standalone React PierQuestionCard supports collapse/reopen and skip: 'local'
+    const reactStandalone = reactPage.getByTestId('react-standalone-question');
+    await reactStandalone.getByTestId('pier-question-collapse').click();
+    await reactStandalone.getByTestId('pier-question-reopen').click();
+    await reactStandalone.getByTestId('pier-question-skip').click();
+    await reactPage
+      .getByTestId('react-dq-log')
+      .filter({ hasText: 'local-skip:standalone-local' })
+      .waitFor();
+
+    assert.deepEqual(
+      reactErrors,
+      [],
+      'React delivery/questions page should have zero console/page errors',
+    );
+    await reactPage.close();
+
+    // === 2. Vue 3 E2E verification ===
+    const vuePage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    vuePage.setDefaultTimeout(12_000);
+    const vueIssues: string[] = [];
+    vuePage.on('pageerror', (err) => vueIssues.push(err.message));
+    vuePage.on('console', (msg) => {
+      if (
+        msg.type() === 'error' ||
+        (msg.type() === 'warning' && msg.text().includes('[Vue warn]'))
+      ) {
+        vueIssues.push(msg.text());
+      }
+    });
+
+    await vuePage.goto(`${hostOrigin}/vue`);
+
+    // 2a. Default Vue embed hides progressive controls
+    const vueDefault = vuePage.getByTestId('vue-default-embed');
+    await vueDefault.getByText('Running Vue task…').waitFor();
+    assert.equal(await vueDefault.getByTestId('pier-embed-delivery-switch').count(), 0);
+    assert.equal(await vueDefault.getByTestId('pier-question-card').count(), 0);
+
+    // 2b. Enhanced Vue embed (en locale): Read-only permission label, steer, queue, question card
+    const vueEnhanced = vuePage.getByTestId('vue-enhanced-embed');
+    await vueEnhanced.getByTestId('pier-embed-delivery-switch').waitFor();
+    await vueEnhanced.getByTestId('pier-embed-controls-toggle').getByText('Read-only').waitFor();
+    await vueEnhanced.getByTestId('pier-embed-queue-preview').getByText('1 queued').waitFor();
+
+    await vueEnhanced.getByTestId('pier-embed-input').fill('Vue steer note');
+    await vueEnhanced.getByTestId('pier-embed-send-btn').click();
+    await vuePage.getByTestId('vue-dq-log').filter({ hasText: 'vue-sent:turn-live' }).waitFor();
+    assert.deepEqual(deliverySends.at(-1)?.delivery, { mode: 'steer', turnId: 'turn-live' });
+
+    await vueEnhanced.getByTestId('pier-embed-delivery-queue').click();
+    await vueEnhanced.getByTestId('pier-embed-input').fill('Vue queued follow-up');
+    await vueEnhanced.getByTestId('pier-embed-send-btn').click();
+    await vueEnhanced.getByTestId('pier-embed-queue-preview').getByText('2 queued').waitFor();
+    assert.deepEqual(deliverySends.at(-1)?.delivery, { mode: 'queue', turnId: 'turn-live' });
+
+    const vueQ = vueEnhanced.getByTestId('pier-question-card');
+    await vueQ.locator('[data-option-value="vue"]').click();
+    await vueQ.getByTestId('pier-question-submit').click();
+    await vueQ.getByTestId('pier-question-submit').click();
+    await vueEnhanced.getByTestId('pier-question-notice').getByText('Answer submitted').waitFor();
+    assert.deepEqual(questionAnswers.at(-1), {
+      nativeId: vueNativeId,
+      response: {
+        key: 'q-vue-1',
+        action: 'submit',
+        answers: { targets: ['vue'] },
+      },
+    });
+
+    // 2c. Standalone Vue PierQuestionCard
+    const vueStandalone = vuePage.getByTestId('vue-standalone-question');
+    await vueStandalone.locator('[data-option-value="alpha"]').click();
+    await vueStandalone.getByTestId('pier-question-submit').click();
+    await vuePage
+      .getByTestId('vue-dq-log')
+      .filter({ hasText: 'vue-standalone-answered:vue-standalone' })
+      .waitFor();
+
+    assert.deepEqual(
+      vueIssues,
+      [],
+      'Vue delivery/questions page should have zero errors or Vue warnings',
+    );
     await vuePage.close();
   },
 );

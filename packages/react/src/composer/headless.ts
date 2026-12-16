@@ -2,10 +2,12 @@ import {
   replyImageLimits,
   sessionMentionLimits,
   type PermissionMode,
+  type Question,
   type ReplyImage,
   type ReplySettings,
   type Session,
   type SessionMention,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import { makeUuid, type PierLocale } from '../primitives/shared.ts';
 
@@ -318,6 +320,7 @@ export function formatEffortLabel(effort: string, locale: PierLocale = 'zh'): st
 
 const permissionLabelsZh: Record<string, string> = {
   dontAsk: '自动拒绝',
+  'read-only': '只读',
   acceptEdits: '自动接受编辑',
   'accept-edits': '自动接受编辑',
   auto: '自动模式',
@@ -331,6 +334,7 @@ const permissionLabelsZh: Record<string, string> = {
 
 const permissionLabelsEn: Record<string, string> = {
   dontAsk: 'Auto Deny',
+  'read-only': 'Read-only',
   acceptEdits: 'Auto-Accept Edits',
   'accept-edits': 'Auto-Accept Edits',
   auto: 'Auto Mode',
@@ -363,4 +367,67 @@ export function compactReplySettings(settings?: ReplySettings): ReplySettings | 
   if (settings.effort) next.effort = settings.effort;
   if (settings.permissionMode) next.permissionMode = settings.permissionMode;
   return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/** Resolve the effective in-flight turn delivery target from runtime capabilities and user preference. */
+export function resolveTurnDelivery(
+  capabilities: { steerableTurnId?: string; queueableTurnId?: string },
+  preferredMode: TurnDelivery['mode'] = 'steer',
+): TurnDelivery | undefined {
+  const { steerableTurnId, queueableTurnId } = capabilities;
+  if (steerableTurnId && queueableTurnId) {
+    return preferredMode === 'queue'
+      ? { mode: 'queue', turnId: queueableTurnId }
+      : { mode: 'steer', turnId: steerableTurnId };
+  }
+  if (steerableTurnId) return { mode: 'steer', turnId: steerableTurnId };
+  if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
+  return undefined;
+}
+
+export interface QuestionDraft {
+  selected: string[];
+  text: string;
+}
+
+/** Determine whether the current question step can advance or submit. */
+export function isQuestionStepReady(
+  questions: readonly Question[],
+  drafts: readonly QuestionDraft[],
+  index: number,
+): boolean {
+  const question = questions[index];
+  const draft = drafts[index];
+  if (!question || !draft) return false;
+  const last = index === questions.length - 1;
+  const hasCurrent = draft.selected.length > 0 || draft.text.trim().length > 0;
+  if (question.required === false) {
+    if (!last) return true;
+    return drafts.some((item) => item.selected.length > 0 || item.text.trim().length > 0);
+  }
+  return hasCurrent;
+}
+
+/** Build a protocol-valid answer map matching `@ai-pier/core` `validateQuestionResponse`. */
+export function buildQuestionAnswers(
+  questions: readonly Question[],
+  drafts: readonly QuestionDraft[],
+): Record<string, string[]> {
+  const answers: Record<string, string[]> = Object.create(null);
+  questions.forEach((question, i) => {
+    const draft = drafts[i];
+    if (!draft) return;
+    if (draft.selected.length > 0) {
+      answers[question.id] = [...draft.selected];
+    }
+    const trimmed = draft.text.trim();
+    if (trimmed) {
+      const targetId = question.customId ?? question.id;
+      const existing = answers[targetId] ?? [];
+      if (!existing.includes(trimmed)) {
+        answers[targetId] = [...existing, trimmed];
+      }
+    }
+  });
+  return answers;
 }

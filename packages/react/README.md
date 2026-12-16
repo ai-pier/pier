@@ -61,6 +61,8 @@ import '@ai-pier/react/styles.css';
 
 ## Customization & Primitives
 
+- **In-Flight Delivery Controls (`enableDeliveryControls`)**: Opt in on `<PierSessionEmbed enableDeliveryControls />` to toggle `steer` / `queue` delivery during running turns and display a collapsible preview bar for `queuedMessages`.
+- **Native Question Cards (`enableQuestions` & `<PierQuestionCard />`)**: Opt in on `<PierSessionEmbed enableQuestions />` (or mount `<PierQuestionCard />` standalone) to answer single-select, multi-select, and free-text `pendingQuestions` via `client.answerQuestion(...)`.
 - **Typed Renderers (`renderers`)**: Override or wrap `user`, `answer`, `work`, `reasoning`, `tool`, `plan`, `notice`, `visualization`, or `attachment`. Return `undefined` to keep the preset or `null` to hide a block.
 - **Clickable `@session` Mentions (`onOpenMention`)**: `<MessageFlow />` automatically strips raw `<pier-mentions>` envelopes and renders referenced `@Title` tokens as clean clickable chips; handle `onOpenMention={(mention) => ...}` to open a preview drawer or jump to the referenced session.
 - **Clickable `file://` Artifact Chips (`onOpenFile`)**: Pass `onOpenFile={(ref) => ...}` on `<MessageFlow />` or `<PierSessionEmbed />` to receive parsed `FileLinkRef` (`path`, `name`, `startLine`, `endLine`, `rawHref`) and open `<PierArtifactPreview />` directly.

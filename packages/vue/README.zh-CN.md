@@ -35,6 +35,8 @@ const selectedId = ref('');
 </template>
 ```
 
+`PierSessionEmbed` 与 React 版本对称支持按需开启 `enable-mentions`、`enable-images`、`enable-reply-controls`、`enable-delivery-controls`（运行中插话引导/排队待发切换与排队预览条）及 `enable-questions`（原生提问答题卡），并同步导出可独立复用的 `PierQuestionCard` 原语。
+
 ## 自由组装：接入底层 `MessageFlow`
 
 在你的 Vue 应用中安装 `@ai-pier/vue`（仓库内使用 `"workspace:*"`）。以下组件接收 SDK 的会话详情，宿主在首次读取和事件刷新后更新 `detail`。

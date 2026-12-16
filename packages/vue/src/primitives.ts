@@ -4,6 +4,7 @@ import {
   PierDirectoryPicker as ReactPierDirectoryPicker,
   PierForkDialog as ReactPierForkDialog,
   PierNewSessionDialog as ReactPierNewSessionDialog,
+  PierQuestionCard as ReactPierQuestionCard,
   PierShareDialog as ReactPierShareDialog,
   type PierAttentionListClient,
   type PierAttentionListProps,
@@ -15,6 +16,8 @@ import {
   type PierLocale,
   type PierNewSessionDialogClient,
   type PierNewSessionDialogProps,
+  type PierQuestionCardClient,
+  type PierQuestionCardProps,
   type PierRecentDirectory,
   type PierShareDialogClient,
   type PierShareDialogProps,
@@ -24,6 +27,8 @@ import type {
   AttentionItem,
   DevicePairCodeResult,
   IssuedSessionGrant,
+  PendingQuestion,
+  QuestionResponse,
   Receipt,
   SessionShare,
 } from '@ai-pier/core';
@@ -43,6 +48,8 @@ export type {
   PierLocale,
   PierNewSessionDialogClient,
   PierNewSessionDialogProps,
+  PierQuestionCardClient,
+  PierQuestionCardProps,
   PierRecentDirectory,
   PierShareDialogClient,
   PierShareDialogProps,
@@ -55,6 +62,7 @@ const DirectoryPickerView = wrapReactComponent(ReactPierDirectoryPicker);
 const NewSessionDialogView = wrapReactComponent(ReactPierNewSessionDialog);
 const ShareDialogView = wrapReactComponent(ReactPierShareDialog);
 const ForkDialogView = wrapReactComponent(ReactPierForkDialog);
+const QuestionCardView = wrapReactComponent(ReactPierQuestionCard);
 
 export const PierAttentionList = defineComponent({
   name: 'PierAttentionList',
@@ -346,5 +354,47 @@ export const PierForkDialog = defineComponent({
         onError: (error: Error) => emit('error', error),
       } satisfies PierForkDialogProps);
     };
+  },
+});
+
+export const PierQuestionCard = defineComponent({
+  name: 'PierQuestionCard',
+  props: {
+    request: Object as PropType<PierQuestionCardProps['request']>,
+    requests: Array as PropType<PierQuestionCardProps['requests']>,
+    sessionId: String,
+    client: Object as PropType<PierQuestionCardProps['client']>,
+    onSubmit: Function as PropType<PierQuestionCardProps['onSubmit']>,
+    disabled: { type: Boolean, default: false },
+    collapsible: { type: Boolean, default: true },
+    defaultExpanded: { type: Boolean, default: true },
+    locale: { type: String as PropType<PierLocale>, default: 'zh' },
+    embedded: { type: Boolean, default: false },
+    className: String,
+  },
+  emits: {
+    answered: (_response: QuestionResponse, _request: PendingQuestion) => true,
+    localSkip: (_request: PendingQuestion) => true,
+    error: (_error: Error) => true,
+  },
+  setup(props, { emit }) {
+    return () =>
+      h(QuestionCardView, {
+        request: props.request ? toRaw(props.request) : undefined,
+        requests: props.requests ? toRaw(props.requests) : undefined,
+        sessionId: props.sessionId,
+        client: props.client ? toRaw(props.client) : undefined,
+        onSubmit: props.onSubmit,
+        disabled: props.disabled,
+        collapsible: props.collapsible,
+        defaultExpanded: props.defaultExpanded,
+        locale: props.locale,
+        embedded: props.embedded,
+        className: props.className,
+        onAnswered: (response: QuestionResponse, request: PendingQuestion) =>
+          emit('answered', response, request),
+        onLocalSkip: (request: PendingQuestion) => emit('localSkip', request),
+        onError: (error: Error) => emit('error', error),
+      } satisfies PierQuestionCardProps);
   },
 });

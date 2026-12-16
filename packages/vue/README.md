@@ -67,6 +67,7 @@ const selectedId = ref('');
 
 ## Capabilities
 
+- **Progressive Embed Enhancements (`enableDeliveryControls` & `enableQuestions`)**: Enable in-flight `steer` / `queue` delivery switching + queued message previews and interactive native question cards on `PierSessionEmbed`, or mount `PierQuestionCard` standalone.
 - **Scoped Slots**: Customize `user`, `answer`, `work`, `tool`, `reasoning`, `plan`, `notice`, `visualization`, and `attachment` on `MessageFlow`, plus `#leading` / `#trailing` on `RunningBar`.
 - **Clickable `@session` Mentions (`onOpenMention`)**: Pass `:on-open-mention` on `MessageFlow`, `PierSessionEmbed`, or `SubmissionPreview` to handle clicked `@Title` mention chips consistently with `@ai-pier/react`.
 - **Clickable `file://` Artifact Chips (`onOpenFile` / `@open-file`)**: Pass `:onOpenFile` / `:on-open-file` or listen to `@open-file` on `PierSessionEmbed` (and `:onOpenFile` on `MessageFlow`) to receive `FileLinkRef` and open `<PierArtifactPreview />`.

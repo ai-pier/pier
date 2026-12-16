@@ -933,6 +933,417 @@
 }
 
 /* ==========================================================================
+   In-Flight Turn Delivery Controls & Queued Preview Bar (PierSessionEmbed)
+   ========================================================================== */
+
+:where([data-pier-ui]) .pier-delivery-queue {
+  border: 1px solid var(--pier-border);
+  border-radius: var(--pier-radius-sm);
+  background: var(--pier-subtle-fill);
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--pier-muted);
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-summary::-webkit-details-marker {
+  display: none;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-summary::after {
+  content: '▾';
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--pier-muted);
+}
+
+:where([data-pier-ui]) .pier-delivery-queue[open] .pier-delivery-queue-summary::after {
+  content: '▴';
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--pier-info-bg);
+  color: var(--pier-info);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-next {
+  flex: 1;
+  min-width: 0;
+  color: var(--pier-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue[open] .pier-delivery-queue-next {
+  display: none;
+}
+
+:where([data-pier-ui]) .pier-delivery-queue-list {
+  margin: 7px 0 2px;
+  padding-inline-start: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+  color: var(--pier-text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+:where([data-pier-ui]) .pier-delivery-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-border);
+  background: var(--pier-subtle-fill);
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .pier-delivery-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pier-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+:where([data-pier-ui]) .pier-delivery-opt:hover:not(:disabled):not(.is-active) {
+  color: var(--pier-text);
+}
+
+:where([data-pier-ui]) .pier-delivery-opt.is-active {
+  background: var(--pier-surface);
+  border-color: var(--pier-border);
+  color: var(--pier-text);
+  box-shadow: var(--pier-shadow-sm);
+}
+
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .pier-delivery-opt.is-active {
+  background: var(--pier-hover-fill);
+  border-color: var(--pier-border-strong);
+  color: var(--pier-text);
+}
+
+:where([data-pier-ui]) .pier-delivery-opt:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+:where([data-pier-ui]) .pier-delivery-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pier-border);
+  background: var(--pier-info-bg);
+  color: var(--pier-info);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   PierQuestionCard (Standalone & Embedded in PierSessionEmbed)
+   ========================================================================== */
+
+:where([data-pier-ui]).pier-question-card,
+:where([data-pier-ui]) .pier-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--pier-radius-md);
+  border: 1px solid var(--pier-border-strong);
+  background: var(--pier-surface-elevated);
+  color: var(--pier-text);
+  box-shadow: var(--pier-shadow-sm);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+:where([data-pier-ui]) .pier-question-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-question-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--pier-muted);
+}
+
+:where([data-pier-ui]) .pier-question-head-label {
+  font-weight: 550;
+}
+
+:where([data-pier-ui]) .pier-q-icon,
+:where([data-pier-ui]) .pier-q-check {
+  flex-shrink: 0;
+}
+
+:where([data-pier-ui]) .pier-question-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-question-title {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--pier-text);
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+
+:where([data-pier-ui]) .pier-question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-border);
+  background: var(--pier-subtle-fill);
+  color: var(--pier-text);
+  text-align: start;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+
+:where([data-pier-ui]) .pier-question-option:hover:not(:disabled) {
+  background: var(--pier-hover-fill);
+  border-color: var(--pier-border-strong);
+}
+
+:where([data-pier-ui]) .pier-question-option.is-selected,
+:where([data-pier-ui]) .pier-question-option[aria-pressed='true'] {
+  background: var(--pier-surface);
+  border-color: var(--pier-accent);
+}
+
+:where([data-pier-ui]) .pier-question-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+:where([data-pier-ui]) .pier-question-kbd {
+  flex-shrink: 0;
+  min-width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--pier-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--pier-muted);
+  background: var(--pier-surface);
+  border: 1px solid var(--pier-border);
+  border-radius: 5px;
+}
+
+:where([data-pier-ui]) .pier-question-option.is-selected .pier-question-kbd,
+:where([data-pier-ui]) .pier-question-option[aria-pressed='true'] .pier-question-kbd {
+  background: var(--pier-accent);
+  border-color: var(--pier-accent);
+  color: var(--pier-accent-fg);
+}
+
+:where([data-pier-ui]) .pier-question-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-question-option-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--pier-text);
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-question-option-desc {
+  font-size: 11.5px;
+  color: var(--pier-muted);
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-question-option .pier-q-check {
+  margin-inline-start: auto;
+  margin-top: 3px;
+  color: var(--pier-text);
+}
+
+:where([data-pier-ui]) .pier-question-actions {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-question-custom {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 5px 9px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-border);
+  background: var(--pier-subtle-fill);
+  color: var(--pier-muted);
+}
+
+:where([data-pier-ui]) .pier-question-custom:focus-within {
+  border-color: var(--pier-focus);
+  background: var(--pier-surface);
+}
+
+:where([data-pier-ui]) .pier-question-custom-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pier-text);
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 2px 0;
+  resize: none;
+  max-height: 120px;
+}
+
+:where([data-pier-ui]) .pier-question-custom-input:focus {
+  outline: none;
+}
+
+:where([data-pier-ui]) .pier-question-custom-input::placeholder {
+  color: var(--pier-muted);
+}
+
+:where([data-pier-ui]) .pier-question-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+
+:where([data-pier-ui]).pier-question-reopen,
+:where([data-pier-ui]) .pier-question-reopen {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 6px 11px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-border-strong);
+  background: var(--pier-subtle-fill);
+  color: var(--pier-text);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+:where([data-pier-ui]).pier-question-reopen:hover,
+:where([data-pier-ui]) .pier-question-reopen:hover {
+  background: var(--pier-hover-fill);
+}
+
+:where([data-pier-ui]) .pier-question-reopen-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+:where([data-pier-ui]).pier-question-notice,
+:where([data-pier-ui]) .pier-question-notice {
+  padding: 6px 10px;
+  border-radius: var(--pier-radius-sm);
+  background: var(--pier-success-bg);
+  color: var(--pier-success);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+/* ==========================================================================
    PierAttentionList
    ========================================================================== */
 
@@ -1468,5 +1879,33 @@
 
   :where([data-pier-ui]) .pier-attention-dismiss {
     align-self: flex-end;
+  }
+
+  :where([data-pier-ui]).pier-question-card,
+  :where([data-pier-ui]) .pier-question-card {
+    padding: 11px 12px;
+  }
+
+  :where([data-pier-ui]) .pier-question-option {
+    min-height: 40px;
+    padding: 8px 9px;
+  }
+
+  :where([data-pier-ui]) .pier-question-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  :where([data-pier-ui]) .pier-question-custom {
+    flex: 1 1 auto;
+  }
+
+  :where([data-pier-ui]) .pier-question-buttons {
+    margin-inline-start: 0;
+    justify-content: flex-end;
+  }
+
+  :where([data-pier-ui]) .pier-question-buttons .pier-btn {
+    min-height: 36px;
   }
 }
