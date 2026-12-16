@@ -1,9 +1,26 @@
 const paths = {
+  settings: (
+    <g>
+      <circle cx="12" cy="12" r="3" />
+      <path d="m10 2-.6 2.5-2 .9-2.3-1.2-2 3.5L5 9.5v5l-1.9 1.8 2 3.5 2.3-1.2 2 .9L10 22h4l.6-2.5 2-.9 2.3 1.2 2-3.5-1.9-1.8v-5l1.9-1.8-2-3.5-2.3 1.2-2-.9L14 2Z" />
+    </g>
+  ),
+  microphone: (
+    <g>
+      <rect x="8" y="2" width="8" height="13" rx="4" />
+      <path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6" />
+    </g>
+  ),
+  stop: <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />,
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
   chevronLeft: <path d="M15 18l-6-6 6-6" />,
   chevronRight: <path d="m9 18 6-6-6-6" />,
   chevronDown: <path d="m6 9 6 6 6-6" />,
   check: <path d="m5 12 4 4L19 6" />,
+  pencil: <path d="m14 5 5 5M3 21l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L4 16Z" />,
+  question: (
+    <path d="M5 18a9 9 0 1 1 3 2L3 21l2-3ZM9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2M12 16h.01" />
+  ),
   search: <path d="M21 21l-4.4-4.4m2.4-5.6a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" />,
   shield: <path d="M12 3 5 6v5c0 4.5 2.8 7.8 7 10 4.2-2.2 7-5.5 7-10V6l-7-3Z" />,
   up: <path d="M12 19V5M5 12l7-7 7 7" />,

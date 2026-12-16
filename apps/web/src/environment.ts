@@ -1,3 +1,4 @@
+import type { TurnDelivery } from '@ai-pier/core';
 import { discardImages, type DraftImage } from './draft-images.ts';
 import { PierClientError, type ReplySettings, type SessionMention } from '@ai-pier/sdk';
 
@@ -26,7 +27,8 @@ export function storeToken(token: string) {
       const images = loadDraft(key.slice(DRAFT_PREFIX.length)).images;
       if (images?.length) void discardImages(images);
       sessionStorage.removeItem(key);
-    } else if (key.startsWith('ai-pier.card.')) sessionStorage.removeItem(key);
+    } else if (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))
+      sessionStorage.removeItem(key);
   }
   sessionStorage.setItem(TOKEN_KEY, token);
 }
@@ -177,6 +179,7 @@ export interface Draft {
   text: string;
   requestId?: string;
   requestSettings?: ReplySettings | null;
+  requestDelivery?: TurnDelivery;
   settings?: ReplySettings;
 }
 function draftMentions(input: unknown): SessionMention[] | undefined {
@@ -216,6 +219,12 @@ export function loadDraft(id: string): Draft {
             : undefined,
           mentions: draftMentions(v.mentions),
           requestId: typeof v.requestId === 'string' ? v.requestId : undefined,
+          requestDelivery:
+            v.requestId &&
+            (v.requestDelivery?.mode === 'queue' || v.requestDelivery?.mode === 'steer') &&
+            typeof v.requestDelivery.turnId === 'string'
+              ? v.requestDelivery
+              : undefined,
           requestSettings: v.requestSettings === null ? null : draftSettings(v.requestSettings),
           settings: draftSettings(v.settings),
         };

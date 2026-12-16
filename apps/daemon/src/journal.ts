@@ -9,6 +9,7 @@ import type {
   Operation,
   Receipt,
   ReplySettings,
+  TurnDelivery,
   SessionGrantSummary,
   SessionMcpProvider,
   SessionShare,
@@ -655,6 +656,7 @@ export class SendJournal {
     scope: {
       cwd: string;
       kind: Operation['kind'];
+      delivery?: TurnDelivery;
       images?: { mediaType: string; sha256: string }[];
       settings?: ReplySettings;
       creation?: boolean;
@@ -666,6 +668,7 @@ export class SendJournal {
       JSON.stringify([
         scope.kind,
         text,
+        ...(scope.delivery ? ['delivery', scope.delivery.mode, scope.delivery.turnId] : []),
         ...(scope.creation ? ['create', scope.cwd] : []),
         ...(scope.sourceSession ? ['fork', scope.sourceSession] : []),
         ...(scope.pierMcp ? [scope.pierMcp] : []),

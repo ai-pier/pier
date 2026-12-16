@@ -53,6 +53,7 @@ test(
     // Codex can return an opaque native thread ID with non-standard version and variant bits.
     const nativeId = 'deadbeef-0000-b000-6000-000000000002';
     let sends = 0;
+    let answered = 0;
     let toolReads = 0;
     const toolRef = { turnId: 'phase-1', itemId: 'first-tool', revision: 'a'.repeat(64) };
     const remoteMessages: Message[] = [];
@@ -88,6 +89,7 @@ test(
       return {
         agent: 'codex',
         supportsImageInput: true,
+        supportsTurnDelivery: true,
         async list() {
           if (title === 'Laptop' && remoteListFails) throw new Error('source unavailable');
           if (title === 'Laptop') await remoteListGate;
@@ -139,8 +141,22 @@ test(
           toolReads++;
           return { source: session, body: { output: 'Laptop tool result' } };
         },
+        async answerQuestion(id, response) {
+          assert.equal(title, 'Laptop');
+          assert.equal(id, nativeId);
+          assert.deepEqual(response, {
+            key: 'remote-question',
+            action: 'submit',
+            answers: { choice: ['1'] },
+          });
+          answered++;
+        },
         async send(id, text, _images, _settings, context) {
           assert.equal(id, nativeId);
+          if (text === 'next turn') {
+            assert.deepEqual(context?.delivery, { mode: 'queue', turnId: 'original' });
+            return { nativeId, queuedId: 'pending' };
+          }
           if (text === 'from Laptop to Hub' || text === 'from Hub to Laptop') {
             assert.equal(title, text === 'from Laptop to Hub' ? 'Hub' : 'Laptop');
             const received = title === 'Laptop' ? remoteMessages : hubMessages;
@@ -284,6 +300,22 @@ test(
     assert.equal(foreign.device?.name, 'Laptop');
     assert.notEqual(foreign.id, catalog.sessions.find((s) => !s.device)?.id);
     assert.equal((await center.client.read(foreign.id)).messages[0].text, 'Laptop');
+    const answerId = randomUUID();
+    for (let i = 0; i < 2; i++) {
+      await center.client.answerQuestion(
+        foreign.id,
+        {
+          key: 'remote-question',
+          action: 'submit',
+          answers: { choice: ['1'] },
+        },
+        answerId,
+      );
+    }
+    assert.equal(answered, 1);
+    assert.equal((await center.client.operation(answerId)).sessionId, foreign.id);
+    const remoteAnswer = await remote.client.operation(answerId);
+    assert.equal(remoteAnswer.kind, 'question');
     await hubPage.getByTestId('session-row').filter({ hasText: 'Laptop' }).click();
     await hubPage.getByRole('main').getByText('Laptop', { exact: true }).first().waitFor();
     const remoteWork = hubPage.getByRole('main').getByTestId('work-group').first();
@@ -325,6 +357,13 @@ test(
       'remote event reaches center',
     );
     assert.equal((await center.client.read(foreign.id)).messages[0].text, 'Laptop updated');
+    // An explicit delivery targets an existing turn even when both devices remember its permissions.
+    center.journal.rememberSessionPermissionMode(foreign.id, 'review');
+    remote.journal.rememberSessionPermissionMode(remoteAnswer.sessionId, 'review');
+    const queued = await center.client.send(foreign.id, 'next turn', randomUUID(), {
+      delivery: { mode: 'queue', turnId: 'original' },
+    });
+    assert.equal(queued.queuedId, 'pending');
     const op = randomUUID();
     assert.equal((await center.client.send(foreign.id, 'hello remote', op)).nativeId, nativeId);
     assert.equal((await center.client.send(foreign.id, 'hello remote', op)).nativeId, nativeId);

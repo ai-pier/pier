@@ -229,6 +229,7 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 | `POST /api/sessions/:id/interrupt`             | 提交 `{ turnId, requestId }` 以中断可中断的轮次。                                                                                                                                                  |
 | `POST /api/sessions/:id/approvals/inspect`     | 用户明确查看时，从持有会话的原生运行时读取待确认请求。                                                                                                                                             |
 | `POST /api/sessions/:id/approvals/decision`    | 提交 `{ key, decision, requestId }`，服务校验原生请求身份及可选项。                                                                                                                                |
+| `POST /api/sessions/:id/questions/answer`      | 提交原生问题的回答 `{ key, action: "submit", answers, requestId }`。密码分享访客不可用。                                                                                                           |
 | `GET /api/operations/:requestId`               | 查询投递记录、回执或错误。                                                                                                                                                                         |
 | `GET /api/sessions/:id/shares`                 | 列出指定会话当前有效的密码分享链接。                                                                                                                                                               |
 | `POST /api/sessions/:id/shares`                | 创建单会话密码分享（`{ password, mode?: 'read-only' \| 'reply', ttlHours?: number \| null }`）。                                                                                                   |
@@ -237,6 +238,10 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 | `GET /api/shares/:shareId/status`              | 公开接口：检查分享链接状态（权限模式与过期时间，不暴露会话标识或内容）。                                                                                                                           |
 | `POST /api/shares/:shareId/login`              | 公开接口：校验分享密码并签发严格绑定至单个会话的受限访客令牌。                                                                                                                                     |
 | `GET /api/events`                              | 订阅目录和会话变化（单会话访客仅允许传 `?session=<授权会话ID>`）。                                                                                                                                 |
+
+运行中发送时，按会话详情里的 `steerableTurnId` 或 `queueableTurnId` 选择投递方式。在 `POST /api/sessions/:id/messages` 中传入 `delivery: { mode: "steer", turnId }` 可引导当前轮，改用 `"queue"` 则交给原生队列。两者均沿用当前设置，不传 `settings`。排队回执中的 `queuedId` 表示已入队，可从 `queuedMessages` 查看待发内容。轮次变化后刷新详情，重新选择发送方式。密码分享访客不可使用这两项操作。
+
+会话详情的 `pendingQuestions` 只列出当前可回答的请求。每次提交一个请求，`answers` 按题目 `id` 填写选项 `value` 数组，自填内容用 `customId ?? id` 对应的单元素数组。仅当 `skip` 为 `decline` 时可提交 `{ key, action: "skip", requestId }`。为 `local` 时仅在本地隐藏，为 `none` 时不可跳过。遇到 `question_stale` 时刷新详情，投递结果不明时按 `requestId` 查询回执，避免重复发送。
 
 每次写入都使用完整会话 ID。HTTP 错误里的 `error.code` 用于客户端判断错误类型，响应的 `requestId` 用于定位网络请求。提交消息时由调用方提供的 `requestId` 标识一次业务操作，可跨网络请求核对。Claude 项目目录中出现同一个原生 UUID 对应多个有效记录时，目录会报告 `source_identity_conflict`，冲突会话的读取和发送会被拒绝。
 

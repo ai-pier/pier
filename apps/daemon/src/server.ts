@@ -12,6 +12,7 @@ import { eventRoutes } from './event-stream.ts';
 import { agentReadRoutes, writeDiscovery } from './agent-routes.ts';
 import { agentToolInputs, createAgentToolExecutor, parseAgentToolCall } from './agent-tools.ts';
 import { createNativeSession } from './create-session.ts';
+import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
 import { listLocalDirectories } from './directories.ts';
 import serveStatic from '@fastify/static';
 import { replyImageSchema, validateReplyImages } from './reply-images.ts';
@@ -42,6 +43,7 @@ import {
   type Receipt,
   type ReplyImage,
   type ReplySettings,
+  type TurnDelivery,
   type SessionList,
   type SessionMention,
   type SessionStatusSummary,
@@ -402,6 +404,7 @@ const sessionReplyRoutes = new Set([
   '/api/sessions/:id/fork',
   '/api/sessions/:id/approvals/inspect',
   '/api/sessions/:id/approvals/decision',
+  '/api/sessions/:id/questions/answer',
 ]);
 const sessionManageRoutes = new Set([
   '/api/sessions/:id/shares',
@@ -477,7 +480,14 @@ function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail {
     provider: _omitSessionProvider,
     ...session
   } = detail.session;
-  const { provider: _omitProvider, ...restDetail } = detail;
+  const {
+    provider: _omitProvider,
+    pendingQuestions: _omitQuestions,
+    steerableTurnId: _omitSteer,
+    queueableTurnId: _omitQueue,
+    queuedMessages: _omitQueued,
+    ...restDetail
+  } = detail;
   const baseDetail: Detail = {
     ...restDetail,
     session: { ...session, cwd: projectName },
@@ -505,6 +515,15 @@ const body = {
     text: { type: 'string', maxLength: 64000 },
     images: replyImageSchema,
     settings: replySettingsSchema,
+    delivery: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['mode', 'turnId'],
+      properties: {
+        mode: { type: 'string', enum: ['steer', 'queue'] },
+        turnId: { type: 'string', minLength: 1, maxLength: 256 },
+      },
+    },
     mentions: sessionMentionsSchema,
     requestId: { type: 'string', format: 'uuid' },
   },
@@ -2311,6 +2330,7 @@ export function buildServer({
           requestId: string;
           images?: ReplyImage[];
           settings?: ReplySettings;
+          delivery?: TurnDelivery;
           mentions?: SessionMention[];
           actor?: 'agent';
         };
@@ -2322,7 +2342,9 @@ export function buildServer({
         },
         async (req) => {
           if (req.body.actor === 'agent') requireAdmin(req);
-          const { text: rawText, requestId, images, settings, mentions } = req.body;
+          const { text: rawText, requestId, images, settings, mentions, delivery } = req.body;
+          if (delivery && shareGrants.has(req))
+            throw new PierError('share_scope_denied', '分享链接不支持引导或排队。', 403);
           assertMentionsAllowed(shareGrants.has(req), mentions);
           if (!rawText.trim() && !images?.length && !mentions?.length)
             throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
@@ -2395,7 +2417,9 @@ export function buildServer({
               }
             }
           };
-          const effectiveSettings = applyRememberedPermissionMode(req.params.id, settings);
+          const effectiveSettings = delivery
+            ? settings
+            : applyRememberedPermissionMode(req.params.id, settings);
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
             const remoteReceipt = await service.dispatchRemote(
               req.params.id,
@@ -2403,6 +2427,7 @@ export function buildServer({
               requestId,
               {
                 text,
+                ...(delivery && { delivery }),
                 ...(images?.length && { images }),
                 ...(effectiveSettings && { settings: effectiveSettings }),
               },
@@ -2425,6 +2450,7 @@ export function buildServer({
             images,
             effectiveSettings,
             requestId,
+            delivery,
           );
           const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
           const receipt = await journal.dispatch(
@@ -2440,7 +2466,7 @@ export function buildServer({
                 events.stream({ id: req.params.id, cwd, agent }, requestId, update),
               );
             },
-            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings },
+            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
           );
           await commitSendDelivered();
           req.log.info(
@@ -2592,6 +2618,19 @@ export function buildServer({
             'pier.interrupt.acknowledged',
           );
           return receipt;
+        },
+      );
+      api.post<{ Params: { id: string } }>(
+        '/sessions/:id/questions/answer',
+        { schema: { params }, bodyLimit: 1024 * 1024 },
+        async (req) => {
+          const { requestId, ...response } = parseQuestionSubmission(req.body);
+          const { id } = req.params;
+          if (service instanceof FederatedService && parseRemote(id))
+            return service.dispatchRemote(id, 'question', requestId, response);
+          if (hub?.store.operationRoute(requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          return answerNativeQuestion(service, journal, id, requestId, response);
         },
       );
       // Inspection is an explicit join to the original owner and may subscribe this client.

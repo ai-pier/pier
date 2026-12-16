@@ -12,11 +12,13 @@ function Interrupt({
   turnId,
   client,
   stale,
+  questionOpen,
 }: {
   sessionId: string;
   turnId: string;
   client: PierClient;
   stale: boolean;
+  questionOpen: boolean;
 }) {
   const cache = useQueryClient();
   const request = useRef<string>(undefined);
@@ -32,10 +34,12 @@ function Interrupt({
     },
   });
   useEffect(() => {
+    if (questionOpen) return;
     function shortcut(e: KeyboardEvent) {
       if (
         e.key !== 'Escape' ||
         e.isComposing ||
+        e.keyCode === 229 ||
         e.defaultPrevented ||
         e.repeat ||
         document.querySelector('dialog[open], [popover]:popover-open, details.head-menu[open]')
@@ -55,7 +59,7 @@ function Interrupt({
     }
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
-  }, []);
+  }, [questionOpen]);
   return (
     <>
       {mutation.error && (
@@ -80,9 +84,7 @@ function Interrupt({
         ) : mutation.isPending ? (
           '正在中断…'
         ) : (
-          <>
-            中断 <kbd>Esc</kbd>
-          </>
+          <>中断 {!questionOpen && <kbd>Esc</kbd>}</>
         )}
       </button>
     </>
@@ -94,11 +96,13 @@ export function RunningBar({
   client,
   stale,
   awaitingReply,
+  questionOpen,
 }: {
   detail: Detail;
   client: PierClient;
   stale: boolean;
   awaitingReply?: RunningBarProps['awaitingReply'];
+  questionOpen: boolean;
 }) {
   const { session, turns, interruptibleTurnId } = detail;
   return (
@@ -114,6 +118,7 @@ export function RunningBar({
             turnId={interruptibleTurnId}
             client={client}
             stale={stale}
+            questionOpen={questionOpen}
           />
         )
       }

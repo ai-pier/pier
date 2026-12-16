@@ -115,6 +115,58 @@
   margin: 4px 0;
 }
 
+.workspace-settings {
+  width: min(400px, calc(100% - 32px));
+  color: var(--ink-primary);
+}
+
+.workspace-settings::backdrop {
+  background: var(--bg-overlay);
+}
+
+.workspace-settings fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.workspace-settings legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+.workspace-settings label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-top: 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.workspace-settings label:has(:checked) {
+  border-color: var(--accent);
+  background: var(--bg-subtle);
+}
+
+.workspace-settings input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.workspace-settings small,
+.workspace-settings p {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.workspace-settings p {
+  margin: 12px 0 0;
+}
+
 /* ==========================================================================
    Showcase Narrative Guide Strip (/examples/ ONLY — Crisp Philosophy Clarity)
    ========================================================================== */
@@ -1501,6 +1553,139 @@
   color: var(--ink-faint);
 }
 
+.composer > .reading > .question-card {
+  max-height: 58dvh;
+  padding: 10px 16px 14px;
+  border-radius: var(--radius-xl);
+  overflow-y: auto;
+}
+
+.composer > .reading > .question-card:has(~ form) {
+  max-height: clamp(38dvh, 100dvh - 357px, 420px);
+  margin-bottom: 8px;
+}
+
+.composer:has(.question-card) {
+  max-height: calc(100dvh - 120px);
+  overflow-y: auto;
+}
+
+.question-header,
+.question-actions,
+.question-actions label,
+.question-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.question-header,
+.question-note {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.question-header .icon-button,
+.question-option svg {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.question-body {
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  min-height: 50px;
+  margin: 0 -6px;
+}
+
+.question-body strong {
+  display: block;
+  padding: 4px 6px 10px;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+
+.question-option {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px;
+  text-align: left;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+}
+
+.question-option small {
+  display: block;
+  color: var(--ink-muted);
+}
+
+.question-option kbd {
+  flex-shrink: 0;
+  min-width: 22px;
+  text-align: center;
+  font: 12px/20px var(--font-mono);
+  color: var(--ink-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+}
+
+.question-option:hover:not(:disabled),
+.question-option[aria-pressed='true'] {
+  background: var(--bg-hover);
+}
+
+.question-option[aria-pressed='true'] kbd {
+  background: var(--accent);
+  color: var(--ink-inverse);
+}
+
+.question-option:focus-visible {
+  outline-offset: -2px;
+}
+
+.question-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.question-actions .btn {
+  border-radius: var(--radius-pill);
+}
+
+.question-actions label {
+  flex: 1 1 180px;
+  color: var(--ink-muted);
+  min-width: 0;
+}
+
+.composer > .reading > .question-card textarea {
+  min-width: 0;
+  min-height: 0;
+  padding: 6px 0;
+  max-height: 16dvh;
+  field-sizing: content;
+}
+
+.question-reopen,
+.question-note {
+  max-width: 100%;
+  margin-bottom: 6px;
+}
+
+.question-reopen span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 540px) {
+  .question-actions .btn,
+  .question-option {
+    min-height: 40px;
+  }
+}
+
 .compose-actions {
   display: flex;
   align-items: center;
@@ -1546,8 +1731,39 @@
   white-space: nowrap;
 }
 
-.compose-status:empty {
+.compose-status:empty,
+.compose-status:has(+ .dictation-wave) {
   display: none;
+}
+
+.reply-queue {
+  font-size: 13px;
+  color: var(--ink-muted);
+  margin: 0 6px 8px;
+}
+
+.reply-queue summary {
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reply-queue summary span {
+  margin-left: 12px;
+  color: var(--ink-secondary);
+}
+
+.reply-queue[open] summary span {
+  display: none;
+}
+
+.reply-queue ol {
+  max-height: 15dvh;
+  overflow: auto;
+  padding-left: 24px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .compose-attach {
@@ -1573,6 +1789,47 @@
   background: var(--bg-subtle);
   border-color: var(--border-subtle);
   color: var(--ink-primary);
+}
+
+.dictation-wave {
+  width: clamp(72px, 24vw, 120px);
+  height: 24px;
+  flex-shrink: 0;
+  color: var(--link-color);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-wave path {
+    transition: d 50ms linear;
+  }
+}
+
+@media (max-width: 540px) {
+  :is(.compose-actions, .launch-control-strip):has(.dictation-wave)
+    .exec-trigger
+    > span:not(.exec-seg-runtime) {
+    display: none;
+  }
+}
+
+@media (max-width: 374px) {
+  :is(.compose-actions, .launch-control-strip):has(.dictation-wave)
+    .exec-seg-runtime
+    > span:last-child {
+    display: none;
+  }
+}
+
+.dictation-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--tone-danger);
+}
+
+.dictation-state button {
+  flex-shrink: 0;
 }
 
 /* Session Mention Chips & Floating @ Picker */
@@ -1786,7 +2043,7 @@
   box-shadow: 0 0 0 2px var(--border-strong);
 }
 
-.compose-actions button[type='submit'] {
+.send-icon {
   width: 30px;
   height: 30px;
   border-radius: var(--radius-pill);
@@ -1803,15 +2060,21 @@
     transform 100ms ease;
 }
 
-.compose-actions button[type='submit']:hover:not(:disabled) {
+.send-icon:hover:not(:disabled) {
   background: var(--accent-strong);
 }
 
-.compose-actions button[type='submit']:disabled {
+.send-icon:disabled {
   background: var(--bg-subtle);
   color: var(--ink-faint);
   opacity: 1;
   cursor: default;
+}
+
+.send-icon[aria-pressed='true'],
+.send-icon[aria-pressed='true']:hover:not(:disabled) {
+  color: var(--tone-danger);
+  background: var(--tone-danger-bg);
 }
 
 .compose-context {
@@ -4729,33 +4992,6 @@
   display: none;
 }
 
-.launch-submit-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 13px;
-  border-radius: var(--radius-pill);
-  border: 0;
-  background: var(--accent);
-  color: var(--ink-inverse);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background 120ms ease;
-}
-
-.launch-submit-btn:hover:not(:disabled) {
-  background: var(--accent-strong);
-}
-
-.launch-submit-btn:disabled {
-  background: var(--bg-subtle);
-  color: var(--ink-faint);
-  cursor: default;
-}
-
 .fork-model-row {
   display: flex;
   align-items: center;
@@ -4889,6 +5125,10 @@
     align-items: end;
     padding: 0;
   }
+  .workspace-settings {
+    margin: auto 0 0;
+    max-width: 100%;
+  }
   .modal-card,
   .new-session {
     width: 100%;
@@ -4978,13 +5218,10 @@
     min-height: 40px;
     padding: 8px 9px;
   }
-  .launch-submit-btn {
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    justify-content: center;
+  .send-icon {
+    width: 36px;
+    height: 36px;
   }
-  .launch-submit-label,
   .launch-shortcut-hint,
   .launch-mcp-toggle small {
     display: none;

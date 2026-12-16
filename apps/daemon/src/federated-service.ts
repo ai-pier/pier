@@ -413,14 +413,14 @@ export class FederatedService extends PierService {
   }
   async dispatchRemote(
     id: string,
-    kind: 'message' | 'interrupt' | 'approval',
+    kind: 'message' | 'interrupt' | 'approval' | 'question',
     requestId: string,
     payload: object,
   ) {
     const ref = this.device(id);
     if (this.journal.hasOperation(requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
-    const method = kind === 'message' ? 'send' : kind === 'interrupt' ? 'interrupt' : 'decision';
+    const method = kind === 'message' ? 'send' : kind === 'approval' ? 'decision' : kind;
     // The origin authorizes the native session before executing or returning a recorded receipt.
     return this.hub.call(ref.device, method, { id: ref.session, requestId, ...payload }, () => {
       this.hub.store.registerOperation(requestId, ref.device, ref.session, kind, payload);

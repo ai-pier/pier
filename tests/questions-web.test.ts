@@ -1,0 +1,479 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  PierError,
+  type Adapter,
+  type NativeChange,
+  type NativeSession,
+  type PendingQuestion,
+  type QuestionResponse,
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+
+test(
+  'Web answers native questions independently of chat and interrupt',
+  { timeout: 35_000 },
+  async () => {
+    const session: NativeSession = {
+      nativeId: 'native',
+      cwd: '/tmp/pier-questions',
+      title: '假期计划',
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'running' },
+    };
+    const asyncRequest: PendingQuestion = {
+      key: 'async',
+      turnId: 'turn1',
+      blocking: false,
+      skip: 'local',
+      questions: [
+        {
+          id: 'where',
+          title: '去哪儿？',
+          options: [
+            { label: '在家', value: 'home' },
+            { label: '去海边', value: 'sea', description: '可以游泳' },
+          ],
+          allowCustom: true,
+        },
+        { id: 'when', title: '什么时候？', allowCustom: true },
+      ],
+    };
+    const blockingRequest: PendingQuestion = {
+      key: 'blocking',
+      turnId: 'turn1',
+      blocking: true,
+      skip: 'decline',
+      questions: [
+        { ...asyncRequest.questions[0], multiple: true, allowCustom: false, required: false },
+      ],
+    };
+    let publish!: (change: NativeChange) => void;
+    let pending: PendingQuestion[] = [];
+    let canQueue = true;
+    const answers: QuestionResponse[] = [];
+    let interrupts = 0;
+    const sends: string[] = [];
+    const queued: { id: string; text: string; clientMessageId: string }[] = [];
+    function update(...questions: PendingQuestion[]) {
+      pending = questions;
+      session.activity = { state: pending.some((q) => q.blocking) ? 'waiting-input' : 'running' };
+      publish({ nativeId: session.nativeId, scope: 'session' });
+    }
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportsTurnDelivery: true,
+      async observe(listener) {
+        publish = listener;
+        return () => {};
+      },
+      async list() {
+        return [session];
+      },
+      async lookup() {
+        return session;
+      },
+      async read() {
+        return {
+          session,
+          access: pending.some((q) => q.blocking)
+            ? { mode: 'read-only', reason: '正在等待答复' }
+            : { mode: 'reply' },
+          messages: [{ id: 'list', role: 'assistant', text: '去哪儿？\n\n- 在家\n- 去海边' }],
+          interruptibleTurnId: 'turn1',
+          steerableTurnId: 'turn1',
+          queueableTurnId: canQueue ? 'turn1' : undefined,
+          queuedMessages: queued,
+          pendingQuestions: pending,
+        };
+      },
+      async send(_id, text, _images, _settings, context) {
+        assert.ok(context?.delivery);
+        assert.equal(context.delivery.turnId, 'turn1');
+        if (context.delivery.mode === 'queue') {
+          queued.push({ id: context.requestId, text, clientMessageId: context.requestId });
+          return {
+            nativeId: session.nativeId,
+            queuedId: context.requestId,
+            clientMessageId: context.requestId,
+          };
+        }
+        assert.equal(context.delivery.mode, 'steer');
+        sends.push(text);
+        return { nativeId: session.nativeId };
+      },
+      async interrupt() {
+        interrupts++;
+      },
+      async answerQuestion(id, response) {
+        assert.equal(id, session.nativeId);
+        answers.push(response);
+        if (response.key === 'uncertain') throw new PierError('delivery_unknown', '结果未知', 502);
+        pending = pending.filter((request) => request.key !== response.key);
+        if (response.key === 'stale') throw new PierError('question_stale', '其他设备已回答', 409);
+      },
+    };
+    const state = await mkdtemp(join(tmpdir(), 'pier-questions-'));
+    const journal = new SendJournal(state);
+    const server = buildServer({
+      journal,
+      service: new PierService([{ adapter, source: 'questions' }], () => true),
+      webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
+    });
+    let browser;
+    try {
+      const address = await server.listen({ host: '127.0.0.1', port: 0 });
+      browser = await chromium.launch({
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      });
+      const page = await browser.newPage();
+      page.setDefaultTimeout(6000);
+      // Drive browser recognition events without recording audio or contacting a speech service.
+      await page.addInitScript(() => {
+        // A silent, controllable microphone exercises the real Web Audio analyser.
+        navigator.mediaDevices.getUserMedia = async () => {
+          const audio = new AudioContext();
+          const mic = audio.createMediaStreamDestination();
+          const tone = audio.createOscillator();
+          const gain = audio.createGain();
+          gain.gain.value = 0;
+          tone.connect(gain).connect(mic);
+          tone.start();
+          Object.assign(window, { gain, audio, track: mic.stream.getAudioTracks()[0] });
+          return mic.stream;
+        };
+        class Speech {
+          onend!: () => void;
+          start(track?: MediaStreamTrack) {
+            Reflect.set(window, 'starts', (Reflect.get(window, 'starts') ?? 0) + 1);
+            Reflect.set(window, 'speech', this);
+            Reflect.set(window, 'recognitionTrack', track);
+          }
+          stop() {
+            this.onend();
+          }
+          abort() {
+            Reflect.set(window, 'aborted', true);
+          }
+        }
+        Object.assign(window, { SpeechRecognition: undefined, webkitSpeechRecognition: Speech });
+      });
+      const dictate = (...words: string[]) =>
+        page.evaluate((words) => {
+          const speech = Reflect.get(window, 'speech');
+          speech.onresult({
+            results: words.map((transcript, index) => ({
+              0: { transcript },
+              isFinal: index < words.length - 1,
+            })),
+          });
+        }, words);
+      const released = async () => {
+        assert.equal(await page.evaluate(() => Reflect.get(window, 'track').readyState), 'ended');
+        await page.evaluate(() => Reflect.get(window, 'audio').close());
+      };
+      const resume = async (silent: boolean) => {
+        const starts = await page.evaluate((silent) => {
+          const count = Reflect.get(window, 'starts');
+          const speech = Reflect.get(window, 'speech');
+          if (silent) speech.onerror({ error: 'no-speech' });
+          speech.onend();
+          return count;
+        }, silent);
+        await page.waitForFunction((n) => Reflect.get(window, 'starts') > n, starts);
+        assert.equal(await page.evaluate(() => Reflect.get(window, 'track').readyState), 'live');
+      };
+      await page.goto(address + '/?open=1#invite=' + journal.issueAccessLink());
+      const draft = page.getByTestId('reply-input');
+      const card = page.getByTestId('question-card');
+      const send = card.getByRole('button', { name: '发送' });
+      const skip = card.getByRole('button', { name: '跳过' });
+      const mic = page.getByRole('button', { name: '语音输入', exact: true });
+      const stop = page.getByRole('button', { name: '停止语音输入' });
+      const submit = page.getByTestId('send');
+      const settings = page.getByRole('button', { name: '设置', exact: true });
+      const preferences = page.getByRole('dialog', { name: '设置' });
+      const steer = preferences.getByRole('radio', { name: /引导/ });
+      const queue = preferences.getByRole('radio', { name: /排队/ });
+      await draft.fill('已有内容');
+      assert.equal(await mic.count(), 0);
+      assert.equal(await submit.getAttribute('aria-label'), '发送');
+      assert.equal(await page.getByRole('button', { name: /排队|引导/ }).count(), 0);
+      await draft.fill('');
+      await draft.press('Enter');
+      assert.equal(await stop.count(), 0);
+      const buttonBox = await mic.boundingBox();
+      await mic.click();
+      assert.equal(await page.getByText(/正在听写|取消听写|正在启动麦克风/).count(), 0);
+      const wave = page.locator('.dictation-wave path');
+      await wave.waitFor();
+      assert.deepEqual(await stop.boundingBox(), buttonBox);
+      assert.ok(
+        await page.evaluate(
+          () => Reflect.get(window, 'track') === Reflect.get(window, 'recognitionTrack'),
+        ),
+      );
+      assert.ok(await page.evaluate(() => Reflect.get(window, 'speech').interimResults));
+      assert.equal(await page.evaluate(() => Reflect.get(window, 'speech').lang), 'zh-CN');
+      assert.ok(await wave.evaluate((node) => node.getBoundingClientRect().height < 4));
+      await page.evaluate(() => (Reflect.get(window, 'gain').gain.value = 0.25));
+      await page.waitForFunction(
+        () => document.querySelector('.dictation-wave path')!.getBoundingClientRect().height > 8,
+      );
+      await dictate('海');
+      await page.waitForFunction(
+        () => document.querySelector<HTMLTextAreaElement>('#reply')?.value === '海',
+      );
+      await dictate('海边', '散步');
+      await page.waitForFunction(
+        () => document.querySelector<HTMLTextAreaElement>('#reply')?.value === '海边散步',
+      );
+      assert.equal(await submit.count(), 0);
+      await dictate('长句测试'.repeat(70), '末尾');
+      await page.waitForFunction(() => {
+        const input = document.querySelector<HTMLTextAreaElement>('#reply')!;
+        return (
+          input.value.endsWith('末尾') &&
+          input.scrollTop > 0 &&
+          input.scrollHeight - input.scrollTop - input.clientHeight < 2
+        );
+      });
+      await page.keyboard.press('Escape');
+      await released();
+      assert.equal(await wave.count(), 0);
+      assert.equal(await draft.inputValue(), '');
+      assert.equal(await page.evaluate(() => Reflect.get(window, 'aborted')), true);
+      await dictate('迟到的识别结果');
+      assert.equal(await draft.inputValue(), '');
+      await mic.click();
+      await wave.waitFor();
+      await page.evaluate(() => Reflect.get(window, 'speech').onerror({ error: 'not-allowed' }));
+      await page.getByText(/麦克风权限/).waitFor();
+      await released();
+      assert.equal(await draft.inputValue(), '');
+      await mic.click();
+      await wave.waitFor();
+      await resume(true);
+      await dictate('今天天气不错');
+      const expectDraft = (text: string) =>
+        page.waitForFunction(
+          (text) => document.querySelector<HTMLTextAreaElement>('#reply')?.value === text,
+          text,
+        );
+      await expectDraft('今天天气不错，');
+      await dictate('今天天气不错我们去散步');
+      await expectDraft('今天天气不错，我们去散步');
+      await resume(false);
+      await resume(true);
+      await expectDraft('今天天气不错，我们去散步。');
+      await dictate('然后吃饭');
+      await expectDraft('今天天气不错，我们去散步。然后吃饭，');
+      await dictate('然后吃饭？');
+      await stop.click();
+      await released();
+      assert.equal(await draft.inputValue(), '今天天气不错，我们去散步。然后吃饭？');
+      await draft.fill('');
+      await mic.click();
+      await wave.waitFor();
+      await dictate('普通草稿');
+      await stop.click();
+      await released();
+      assert.equal(await draft.inputValue(), '普通草稿');
+      assert.equal(await mic.count(), 0);
+      assert.ok(await submit.isEnabled());
+      assert.deepEqual(sends, []);
+      await draft.focus();
+      assert.equal(await card.count(), 0, 'Markdown lists are not native questions');
+
+      update(asyncRequest);
+      await card.getByText('可以游泳').waitFor();
+      assert.equal(await draft.isVisible(), true, 'chat stays available alongside questions');
+      assert.ok(await draft.evaluate((el) => el === document.activeElement));
+      assert.equal(await card.getByRole('button', { name: '语音输入' }).count(), 0);
+      await page.keyboard.press('2');
+      assert.equal(await draft.inputValue(), '普通草稿2');
+      assert.equal(await card.getByRole('button', { name: '下一题' }).isDisabled(), true);
+      await draft.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+      assert.equal(await card.isVisible(), true);
+      await draft.press('Escape');
+      await page.getByRole('button', { name: '展开问题' }).click();
+      await page.keyboard.press('2');
+      await card.getByRole('button', { name: '下一题' }).click();
+      await card.getByRole('textbox').fill('明天');
+      assert.equal(await draft.inputValue(), '普通草稿2');
+      assert.ok(await send.isEnabled());
+      assert.equal(await send.textContent(), '');
+      await card.getByRole('textbox').dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+      await draft.focus();
+      await page.keyboard.press('3');
+      await draft.press('Enter');
+      await page.waitForFunction(() => {
+        const input = document.querySelector<HTMLTextAreaElement>('#reply');
+        return input && !input.disabled && !input.value;
+      });
+      assert.deepEqual(sends, ['普通草稿23']);
+      assert.deepEqual(answers, []);
+      assert.equal(await mic.count(), 0, 'no dictation while a question is open');
+      await settings.click();
+      assert.ok(await steer.isChecked());
+      await queue.check();
+      await page.keyboard.press('Escape');
+      await preferences.waitFor({ state: 'hidden' });
+      assert.ok(await card.isVisible());
+      assert.equal(await card.getByRole('textbox').inputValue(), '明天');
+      await draft.fill('保留草稿');
+      await send.click();
+      await card.waitFor({ state: 'hidden' });
+      assert.equal(await draft.inputValue(), '保留草稿');
+      assert.deepEqual(answers, [
+        { key: 'async', action: 'submit', answers: { where: ['sea'], when: ['明天'] } },
+      ]);
+
+      update({ ...asyncRequest, key: 'dismiss' });
+      await card.waitFor();
+      await page.setViewportSize({ width: 390, height: 640 });
+      const bounds = await draft.boundingBox();
+      assert.ok(bounds && bounds.y + bounds.height <= 640);
+      const transcript = await page.getByTestId('transcript').boundingBox();
+      assert.ok(transcript && transcript.height > 50);
+      await skip.click();
+      await card.waitFor({ state: 'hidden' });
+      await page.reload();
+      await draft.waitFor();
+      assert.equal(await card.count(), 0);
+      assert.equal(answers.length, 1, 'local skip survives reload and sends nothing');
+
+      update(blockingRequest);
+      await card.waitFor();
+      await draft.fill('下一轮再开始');
+      await settings.click();
+      assert.ok(await queue.isChecked(), 'delivery mode survives reload');
+      await preferences.getByRole('button', { name: '关闭设置' }).click();
+      assert.equal(await draft.inputValue(), '下一轮再开始');
+      await submit.click();
+      await page.getByTestId('reply-queue').locator('summary').getByText('下一轮再开始').waitFor();
+      assert.equal(queued.length, 1);
+      assert.equal(await page.getByTestId('transcript').getByText('下一轮再开始').count(), 0);
+      assert.equal(await draft.inputValue(), '');
+      assert.equal(await card.getByText(/选填/).count(), 0);
+      assert.equal(await card.getByRole('textbox').count(), 0);
+      assert.equal(await mic.count(), 0);
+      assert.equal(await send.isDisabled(), true);
+      await card.getByText('在家').click();
+      await card.getByText('去海边').click();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await send.click();
+      await card.waitFor({ state: 'hidden' });
+      assert.deepEqual(answers[1], {
+        key: 'blocking',
+        action: 'submit',
+        answers: { where: ['home', 'sea'] },
+      });
+
+      await draft.fill('也要排队');
+      await draft.press('Enter');
+      await page.getByTestId('reply-queue').getByText('已排队 2 条', { exact: false }).waitFor();
+      assert.deepEqual(
+        queued.map((item) => item.text),
+        ['下一轮再开始', '也要排队'],
+      );
+      canQueue = false;
+      update({ ...asyncRequest, key: 'later' }, { ...blockingRequest, key: 'decline' });
+      await card.getByText(/另有 1 组待答/).waitFor();
+      await draft.fill('仅支持引导');
+      await submit.click();
+      await page.locator('#reply:placeholder-shown:enabled').waitFor();
+      assert.deepEqual(sends, ['普通草稿23', '仅支持引导']);
+      assert.equal(queued.length, 2);
+      canQueue = true;
+      await skip.click();
+      await card.getByRole('button', { name: '下一题' }).waitFor();
+      await skip.click();
+      await card.waitFor({ state: 'hidden' });
+      assert.deepEqual(answers[2], { key: 'decline', action: 'skip' });
+      update({ ...blockingRequest, key: 'stale' });
+      await skip.click();
+      await page.getByText(/其他设备已回答/).waitFor();
+      await card.waitFor({ state: 'hidden' });
+
+      update({
+        ...blockingRequest,
+        key: 'optional',
+        skip: 'none',
+        questions: [
+          blockingRequest.questions[0],
+          {
+            ...asyncRequest.questions[0],
+            id: 'location',
+            customId: 'location_other',
+            required: false,
+          },
+        ],
+      });
+      await card.getByRole('button', { name: '下一题' }).click();
+      assert.equal(await skip.count(), 0);
+      assert.equal(await send.isDisabled(), true);
+      await card.getByRole('textbox').fill('sea');
+      await send.click();
+      await card.waitFor({ state: 'hidden' });
+      assert.deepEqual(answers[4], {
+        key: 'optional',
+        action: 'submit',
+        answers: { location_other: ['sea'] },
+      });
+
+      update({ ...blockingRequest, key: 'uncertain' });
+      await skip.click();
+      await card.getByText(/核对原会话/).waitFor();
+      await page.reload();
+      await card.getByText(/核对原会话/).waitFor();
+      assert.equal(await skip.isDisabled(), true);
+      await card.getByRole('button', { name: '已核对未送达，重新编辑' }).click();
+      assert.equal(await skip.isDisabled(), false);
+      assert.equal(answers.length, 6);
+      assert.equal(interrupts, 0);
+      assert.deepEqual(sends, ['普通草稿23', '仅支持引导']);
+      await settings.click();
+      assert.ok(await queue.isChecked(), 'a steer-only session keeps the queue preference');
+      await page.keyboard.press('Escape');
+
+      await page.goto(address + '/examples/');
+      await page.getByRole('button', { name: '新建', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '新建会话' });
+      const first = dialog.getByLabel('首条消息');
+      const firstMic = dialog.getByRole('button', { name: '语音输入' });
+      await page.evaluate(() => {
+        Reflect.set(window, 'SpeechRecognition', Reflect.get(window, 'webkitSpeechRecognition'));
+        Reflect.deleteProperty(window, 'webkitSpeechRecognition');
+      });
+      await firstMic.click();
+      await dialog.locator('.dictation-wave').waitFor();
+      await dictate('新任务');
+      await dialog.locator('textarea:not(:placeholder-shown):read-only').waitFor();
+      assert.equal(await first.inputValue(), '新任务');
+      await resume(false);
+      await dialog.getByRole('button', { name: '停止语音输入' }).click();
+      await released();
+      await dialog.locator('textarea:not(:placeholder-shown):read-write').waitFor();
+      assert.equal(await first.inputValue(), '新任务');
+      await page.evaluate(() => Reflect.set(window, 'SpeechRecognition', undefined));
+      assert.equal(await firstMic.count(), 0);
+      assert.ok(await dialog.getByRole('button', { name: '创建并发送' }).isVisible());
+      await first.fill('');
+      await firstMic.click();
+      await dialog.getByText(/不支持语音识别/).waitFor();
+      assert.ok(await first.isEditable());
+    } finally {
+      await browser?.close();
+      await server.close();
+      await rm(state, { force: true, recursive: true });
+    }
+  },
+);

@@ -17,6 +17,8 @@ import type {
   NativeDetail,
   NativeStreamUpdate,
   NativeSession,
+  QuestionResponse,
+  TurnDelivery,
   ReplyImage,
   ReplySettings,
   Session,
@@ -274,7 +276,9 @@ export class PierService {
     return {
       ...detail,
       session,
-      acceptsImages: adapter.supportsImageInput === true && detail.access.mode === 'reply',
+      acceptsImages:
+        adapter.supportsImageInput === true &&
+        (detail.access.mode === 'reply' || !!detail.steerableTurnId || !!detail.queueableTurnId),
       ...(session.provider && { provider: session.provider }),
       ...(adapter.fork && { canFork: true }),
       ...(adapter.forkRequiresPrompt && { forkRequiresPrompt: true }),
@@ -484,6 +488,7 @@ export class PierService {
     images?: readonly ReplyImage[],
     settings?: ReplySettings,
     requestId?: string,
+    delivery?: TurnDelivery,
   ) {
     const { adapter, nativeId, session } = await this.authorize(id);
     const currentProvider =
@@ -500,6 +505,10 @@ export class PierService {
       cwd: session.cwd,
       agent: adapter.agent,
       deliver: async (onStream?: (update: NativeStreamUpdate) => void) => {
+        if (delivery && (!adapter.supportsTurnDelivery || !requestId))
+          throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
+        if (delivery && settings)
+          throw new PierError('reply_settings_unavailable', '运行中发送不能更改本轮设置。', 409);
         await validatePermission(adapter, settings?.permissionMode);
         if (images?.length && !adapter.supportsImageInput)
           throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
@@ -516,6 +525,7 @@ export class PierService {
         const receipt = requestId
           ? await adapter.send(nativeId, text, images, settings, {
               requestId,
+              ...(delivery && { delivery }),
               ...(onStream && { onStream }),
             })
           : settings
@@ -558,6 +568,19 @@ export class PierService {
         if (!adapter.decideApproval)
           throw new PierError('review_unavailable', '请在原客户端处理权限请求', 409);
         await adapter.decideApproval(nativeId, key, decision);
+        return { nativeId };
+      },
+    };
+  }
+
+  async prepareAnswer(id: string, response: QuestionResponse, requestId: string) {
+    const { adapter, nativeId, session } = await this.authorize(id);
+    return {
+      cwd: session.cwd,
+      deliver: async () => {
+        if (!adapter.answerQuestion)
+          throw new PierError('question_unavailable', '请在原客户端回答此问题。', 409);
+        await adapter.answerQuestion(nativeId, response, requestId);
         return { nativeId };
       },
     };

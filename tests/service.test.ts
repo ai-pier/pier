@@ -10,6 +10,7 @@ import { PierError, validateReplySettings } from '../packages/core/src/index.ts'
 import type {
   Adapter,
   NativeSession,
+  QuestionResponse,
   ReplyModels,
   ReplySettings,
 } from '../packages/core/src/index.ts';
@@ -120,6 +121,73 @@ test('SDK → loopback HTTP → original source; direct fresh reads and persiste
   await assert.rejects(restricted.client.operation(requestId), { status: 404 });
   await assert.rejects(restricted.client.read(b.id), { status: 404 });
   await assert.rejects(restricted.client.send(b.id, 'hello', requestId), { status: 404 });
+});
+
+test('question answers use the native request even while chat is blocked and replay receipts only', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-answers-'));
+  const journal = new SendJournal(dir);
+  const source = adapter('codex', async () => assert.fail('answer must not start a turn'));
+  let delivered = 0;
+  source.read = async () => ({
+    session: native,
+    access: { mode: 'read-only', reason: 'waiting' },
+    messages: [],
+    pendingQuestions: [
+      {
+        key: 'pending',
+        turnId: 'turn',
+        blocking: true,
+        skip: 'none',
+        questions: [{ id: 'where', title: 'Where?', allowCustom: true }],
+      },
+    ],
+  });
+  const answer: QuestionResponse = {
+    key: 'pending',
+    action: 'submit',
+    answers: { where: ['At home'] },
+  };
+  source.answerQuestion = async (id, response, operationId) => {
+    assert.equal(id, nativeId);
+    assert.deepEqual(response, answer);
+    assert.equal(operationId, requestId);
+    delivered++;
+  };
+  const app = buildServer({
+    journal,
+    service: new PierService([{ adapter: source, source: 'questions' }], () => true),
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+  const [{ id }] = (await client.list()).sessions;
+  assert.equal((await client.read(id)).pendingQuestions?.[0].key, 'pending');
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual(await client.answerQuestion(id, answer, requestId), { nativeId });
+  assert.equal((await client.operation(requestId)).kind, 'question');
+  const queueId = crypto.randomUUID();
+  const queued = { delivery: { mode: 'queue' as const, turnId: 'turn' } };
+  await assert.rejects(client.send(id, 'later', queueId, queued), { code: 'delivery_unavailable' });
+  await assert.rejects(
+    client.send(id, 'later', queueId, { delivery: { mode: 'steer', turnId: 'turn' } }),
+    { code: 'request_conflict' },
+  );
+  await assert.rejects(
+    client.answerQuestion(id, { ...answer, answers: { where: ['Elsewhere'] } }, requestId),
+    {
+      code: 'request_conflict',
+    },
+  );
+  await assert.rejects(
+    client.answerQuestion(id, { ...answer, answers: { where: [] } }, crypto.randomUUID()),
+    {
+      code: 'invalid_request',
+    },
+  );
+  assert.equal(delivered, 1);
 });
 
 test('a fixed native model can accept an effort-only reply setting through the API', async (t) => {
@@ -404,6 +472,7 @@ test('every HTTP entry for private session data requires authentication before d
     ['POST', '/api/sessions/id/messages'],
     ['POST', '/api/sessions/id/approvals/inspect'],
     ['POST', '/api/sessions/id/approvals/decision'],
+    ['POST', '/api/sessions/id/questions/answer'],
     ['GET', '/api/operations/id'],
   ] as const) {
     const response = await app.inject({ method, url: path });

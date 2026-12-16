@@ -56,9 +56,11 @@ import type {
   ProviderProbeResult,
   ProviderProfile,
   ProviderWireApi,
+  QuestionResponse,
   Receipt,
   ReplyModels,
   ReplySettings,
+  TurnDelivery,
   RuntimeSource,
   PermissionMode,
   SessionGrantSummary,
@@ -111,10 +113,14 @@ export type {
   Operation,
   Approval,
   Decision,
+  Question,
+  PendingQuestion,
+  QuestionResponse,
   ReplyControls,
   ReplyModel,
   ReplyModels,
   ReplySettings,
+  TurnDelivery,
   PermissionMode,
   ProviderWireApi,
   ProviderProfile,
@@ -996,6 +1002,13 @@ export class PierClient {
       body: JSON.stringify({ key, decision, requestId }),
     });
   }
+  answerQuestion(id: string, response: QuestionResponse, requestId: string) {
+    return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/questions/answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...response, requestId }),
+    });
+  }
   interrupt(id: string, turnId: string, requestId: string, options: { signal?: AbortSignal } = {}) {
     return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/interrupt', {
       ...options,
@@ -1014,6 +1027,7 @@ export class PierClient {
     options: {
       signal?: AbortSignal;
       images?: readonly ReplyImage[];
+      delivery?: TurnDelivery;
       settings?: ReplySettings;
       mentions?: readonly SessionMention[];
       actor?: 'agent';
@@ -1030,6 +1044,7 @@ export class PierClient {
         ...(options.images?.length && { images: options.images }),
         ...(options.settings && { settings: options.settings }),
         ...(options.mentions?.length && { mentions: options.mentions }),
+        ...(options.delivery && { delivery: options.delivery }),
       }),
     }).catch((error: unknown) => {
       if (error instanceof PierClientError || options.signal?.aborted) throw error;

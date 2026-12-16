@@ -770,6 +770,10 @@ export class EventStore {
       messages,
       access,
       canReview,
+      pendingQuestions,
+      steerableTurnId,
+      queueableTurnId,
+      queuedMessages,
       interruptibleTurnId,
       acceptsImages,
       canConfigureReply,
@@ -792,6 +796,10 @@ export class EventStore {
       const caps = hash([
         access,
         Boolean(canReview),
+        ...(pendingQuestions?.length ? [['questions', pendingQuestions]] : []),
+        ...(steerableTurnId || queueableTurnId || queuedMessages?.length
+          ? [['delivery', steerableTurnId, queueableTurnId, queuedMessages]]
+          : []),
         ...(interruptibleTurnId ? [interruptibleTurnId] : []),
         ...(acceptsImages ? [true] : []),
         ...(canConfigureReply ? ['configure-reply'] : []),
