@@ -202,7 +202,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   );
 });
 test('plugin management persists module options, survives missing modules and installs isolated tarballs', async (t) => {
-  const { command, stateDir, env } = await fixture(t);
+  const { command, commandWithStderr, stateDir, env } = await fixture(t);
   const file = join(stateDir, 'sample.mjs');
   await writeFile(
     file,
@@ -213,7 +213,9 @@ test('plugin management persists module options, survives missing modules and in
   assert.match(await command('skill', 'print'), /Sample playbook/);
   assert.equal(JSON.parse(await command('plugin', 'list')).entries[0].id, 'sample');
   await rm(file);
-  await assert.rejects(() => command('--help'), /Cannot load PierPlugin/);
+  const brokenHelp = await commandWithStderr('--help');
+  assert.match(brokenHelp.stderr, /Cannot load PierPlugin/);
+  await assert.rejects(() => command('sample'), /Cannot load PierPlugin/);
   await command('plugin', 'remove', 'sample');
   const archive = resolve(
     'dist/packages/ai-pier-plugin-matters-' +

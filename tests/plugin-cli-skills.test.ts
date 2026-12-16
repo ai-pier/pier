@@ -1,0 +1,899 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { createPierHub } from '../packages/hub/src/index.ts';
+import {
+  addPluginEntries,
+  ensurePluginDataDir,
+  redactSecrets,
+  validateSkillReferencePath,
+} from '../apps/daemon/src/plugins.ts';
+import { PierPluginCliError } from '../packages/core/src/plugin.ts';
+
+const execFileAsync = promisify(execFile);
+const cliEntry = resolve('apps/daemon/src/cli.ts');
+const pluginCorePath = resolve('packages/core/src/plugin.ts');
+
+async function runCli(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  try {
+    const res = await execFileAsync(process.execPath, [cliEntry, ...args], { env });
+    return { stdout: res.stdout, stderr: res.stderr, exitCode: 0 };
+  } catch (error) {
+    const err = error as {
+      stdout?: string;
+      stderr?: string;
+      code?: number | string;
+    };
+    return {
+      stdout: String(err.stdout ?? ''),
+      stderr: String(err.stderr ?? ''),
+      exitCode: typeof err.code === 'number' ? err.code : 1,
+    };
+  }
+}
+
+async function packSamplePlugin(
+  workDir: string,
+  pkgName: string,
+  version: string,
+  sourceCode: string,
+): Promise<{ tarballPath: string; pkgDir: string }> {
+  const pkgDir = join(workDir, `${pkgName.replace(/[^a-z0-9-]/gi, '_')}-${version}`);
+  await mkdir(pkgDir, { recursive: true });
+  await writeFile(
+    join(pkgDir, 'package.json'),
+    JSON.stringify(
+      {
+        name: pkgName,
+        version,
+        type: 'module',
+        main: './index.js',
+        exports: './index.js',
+        files: ['index.js'],
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(join(pkgDir, 'index.js'), sourceCode);
+  const { stdout } = await execFileAsync('npm', ['pack', '--quiet', '--ignore-scripts'], {
+    cwd: pkgDir,
+  });
+  const tarballName = stdout.trim().split(/\r?\n/).pop()!;
+  return { tarballPath: join(pkgDir, tarballName), pkgDir };
+}
+
+test('progressive multi-file skills: auto-install into detected host roots, protect hand-written skills, detect drift, and remove cleanly', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-skills-v1-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  const extraSkillRoot = join(root, 'custom-skills');
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Pre-create ~/.agents (detected host root) WITHOUT ever running `pier skill install`.
+  // Leave ~/.claude and ~/.codex absent to verify we never create non-existent host roots.
+  await mkdir(join(homeDir, '.agents', 'skills', 'user-own-skill'), { recursive: true });
+  const userOwnSkillPath = join(homeDir, '.agents', 'skills', 'user-own-skill', 'SKILL.md');
+  const userOwnBody =
+    '---\nname: user-own-skill\ndescription: Hand-written by user\n---\n\nKeep me!\n';
+  await writeFile(userOwnSkillPath, userOwnBody);
+
+  // Also create an unmanaged skill with the SAME directory name as one of the plugin's bundles
+  // to verify we NEVER overwrite user-authored skills lacking the pier-managed-skill marker.
+  await mkdir(join(homeDir, '.agents', 'skills', 'conflict-skill'), { recursive: true });
+  const conflictSkillPath = join(homeDir, '.agents', 'skills', 'conflict-skill', 'SKILL.md');
+  const conflictBody =
+    '---\nname: conflict-skill\ndescription: User custom skill\n---\n\nDo not overwrite!\n';
+  await writeFile(conflictSkillPath, conflictBody);
+
+  const pluginPath = join(root, 'sample-skill-plugin.mjs');
+  await writeFile(
+    pluginPath,
+    `export default {
+  protocolVersion: 1,
+  id: 'sample-cli',
+  name: 'Sample CLI',
+  version: '2.1.0',
+  skill: 'LEGACY_FULL_SKILL_SHOULD_BE_SKIPPED_WHEN_SUMMARY_EXISTS',
+  skillSummary: '## Sample CLI Summary\\nUse \`pier sample-cli\` and read standalone \`sample-guide\` skill.',
+  skills: [
+    {
+      name: 'sample-guide',
+      description: 'Guide for sample-cli: progressive usage & references',
+      body: '# Sample Guide\\nRun \`pier sample-cli ok\`. See references/guide.md for details.',
+      references: {
+        'guide.md': '# Detailed Reference\\nStep 1: verify.',
+        'nested/faq.md': '# FAQ\\nCommon questions.',
+      },
+    },
+    {
+      name: 'conflict-skill',
+      description: 'Should be skipped when unmanaged skill exists',
+      body: '# Plugin version that must NOT clobber user skill',
+    },
+  ],
+  cli({ program, output }) {
+    program.command('sample-cli').command('ok').action(() => output({ ok: true }));
+  },
+};\n`,
+  );
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PIER_STATE_DIR: stateDir,
+    PIER_SKILL_ROOTS: extraSkillRoot,
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+
+  // 1. Add plugin: should auto-materialize standalone skills into ~/.agents/skills and extraSkillRoot,
+  // skip unmanaged conflict-skill, keep user-own-skill untouched, and never create ~/.claude or ~/.codex.
+  const addRes = await runCli(['plugin', 'add', pluginPath], env);
+  assert.equal(addRes.exitCode, 0, addRes.stderr);
+  const addJson = JSON.parse(addRes.stdout) as {
+    restartRequired: boolean;
+    skillsRefreshed: string[];
+    skillsSkipped?: Array<{ name: string; reason: string }>;
+    added: Array<{ id: string; commands?: string[]; hasServer: boolean; hasWeb: boolean }>;
+  };
+  assert.equal(addJson.restartRequired, false);
+  assert.deepEqual(addJson.added[0].commands, ['sample-cli']);
+  assert.equal(addJson.added[0].hasServer, false);
+  assert.equal(addJson.added[0].hasWeb, false);
+
+  const managedSkillMd = join(homeDir, '.agents', 'skills', 'sample-guide', 'SKILL.md');
+  const managedRefGuide = join(
+    homeDir,
+    '.agents',
+    'skills',
+    'sample-guide',
+    'references',
+    'guide.md',
+  );
+  const managedRefFaq = join(
+    homeDir,
+    '.agents',
+    'skills',
+    'sample-guide',
+    'references',
+    'nested',
+    'faq.md',
+  );
+  assert.equal(existsSync(managedSkillMd), true);
+  assert.equal(existsSync(managedRefGuide), true);
+  assert.equal(existsSync(managedRefFaq), true);
+  assert.equal(existsSync(join(extraSkillRoot, 'sample-guide', 'SKILL.md')), true);
+  assert.equal(existsSync(join(homeDir, '.claude')), false);
+  assert.equal(existsSync(join(homeDir, '.codex')), false);
+
+  // Verify YAML header & ownership marker
+  const managedContent = await readFile(managedSkillMd, 'utf8');
+  assert.match(
+    managedContent,
+    /^---\nname: sample-guide\ndescription: "Guide for sample-cli: progressive usage & references"\n---/,
+  );
+  assert.match(managedContent, /<!-- pier-managed-skill: plugin=sample-cli@2\.1\.0 -->/);
+  assert.equal(await readFile(managedRefGuide, 'utf8'), '# Detailed Reference\nStep 1: verify.');
+  assert.equal(await readFile(managedRefFaq, 'utf8'), '# FAQ\nCommon questions.');
+
+  // Verify unmanaged conflict-skill and user-own-skill were NOT modified
+  assert.equal(await readFile(conflictSkillPath, 'utf8'), conflictBody);
+  assert.equal(await readFile(userOwnSkillPath, 'utf8'), userOwnBody);
+  assert.ok(
+    addJson.skillsSkipped?.some(
+      (s) => s.name === 'conflict-skill' && s.reason === 'unmanaged_existing_skill',
+    ),
+  );
+  assert.match(addRes.stderr, /conflict-skill/);
+
+  // 2. `pier skill print` uses `skillSummary` and does NOT emit legacy `skill`
+  const printRes = await runCli(['skill', 'print'], env);
+  assert.equal(printRes.exitCode, 0, printRes.stderr);
+  assert.match(printRes.stdout, /## Sample CLI Summary/);
+  assert.doesNotMatch(printRes.stdout, /LEGACY_FULL_SKILL_SHOULD_BE_SKIPPED_WHEN_SUMMARY_EXISTS/);
+
+  // 3. `pier skill status` detects unmanaged conflict & reference file drift
+  const status1 = JSON.parse((await runCli(['skill', 'status'], env)).stdout) as {
+    upToDate: boolean;
+    targets: Array<{
+      target: string;
+      upToDate: boolean;
+      pluginSkills?: Array<{
+        name: string;
+        managed: boolean;
+        upToDate: boolean;
+        conflict?: string;
+        driftedFiles?: string[];
+      }>;
+    }>;
+  };
+  const agentsTarget1 = status1.targets.find((item) => item.target === 'agents')!;
+  assert.equal(agentsTarget1.pluginSkills?.find((s) => s.name === 'sample-guide')?.upToDate, true);
+  assert.equal(
+    agentsTarget1.pluginSkills?.find((s) => s.name === 'conflict-skill')?.conflict,
+    'unmanaged',
+  );
+  assert.equal(status1.upToDate, false);
+
+  // Tamper with a reference file -> status detects drift
+  await writeFile(managedRefGuide, 'TAMPERED');
+  const statusDrifted = JSON.parse((await runCli(['skill', 'status'], env)).stdout) as {
+    targets: Array<{
+      target: string;
+      pluginSkills?: Array<{ name: string; upToDate: boolean; driftedFiles?: string[] }>;
+    }>;
+  };
+  const driftedGuide = statusDrifted.targets
+    .find((item) => item.target === 'agents')
+    ?.pluginSkills?.find((s) => s.name === 'sample-guide');
+  assert.equal(driftedGuide?.upToDate, false);
+  assert.deepEqual(driftedGuide?.driftedFiles, ['references/guide.md']);
+
+  // 4. `pier skill install --target agents` installs core ai-pier/SKILL.md, repairs drifted reference,
+  // and still preserves unmanaged conflict-skill.
+  const installRes = await runCli(['skill', 'install', '--target', 'agents'], env);
+  assert.equal(installRes.exitCode, 0, installRes.stderr);
+  const installJson = JSON.parse(installRes.stdout) as {
+    installed: string[];
+    pluginSkills?: string[];
+    skipped?: Array<{ name: string }>;
+  };
+  assert.equal(installJson.installed.length, 1);
+  assert.ok(installJson.pluginSkills?.includes(managedSkillMd));
+  assert.ok(installJson.skipped?.some((s) => s.name === 'conflict-skill'));
+  assert.equal(await readFile(managedRefGuide, 'utf8'), '# Detailed Reference\nStep 1: verify.');
+  assert.equal(await readFile(conflictSkillPath, 'utf8'), conflictBody);
+
+  // 5. `pier plugin remove sample-cli` deletes ONLY directories carrying `plugin=sample-cli@...`
+  const rmRes = await runCli(['plugin', 'remove', 'sample-cli'], env);
+  assert.equal(rmRes.exitCode, 0, rmRes.stderr);
+  const rmJson = JSON.parse(rmRes.stdout) as {
+    restartRequired: boolean;
+    skillsRemoved?: string[];
+  };
+  assert.equal(rmJson.restartRequired, false);
+  assert.equal(existsSync(join(homeDir, '.agents', 'skills', 'sample-guide')), false);
+  assert.equal(existsSync(join(extraSkillRoot, 'sample-guide')), false);
+  assert.equal(existsSync(join(extraSkillRoot, 'conflict-skill')), false);
+  // Hand-written skills MUST remain intact!
+  assert.equal(await readFile(userOwnSkillPath, 'utf8'), userOwnBody);
+  assert.equal(await readFile(conflictSkillPath, 'utf8'), conflictBody);
+  // Core ai-pier/SKILL.md was refreshed without sample-cli summary
+  const coreAfterRm = await readFile(
+    join(homeDir, '.agents', 'skills', 'ai-pier', 'SKILL.md'),
+    'utf8',
+  );
+  assert.doesNotMatch(coreAfterRm, /## Sample CLI Summary/);
+});
+
+test('skill bundle validation rejects path traversal and reserved ai-pier name', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-skills-val-'));
+  const stateDir = join(root, 'state');
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  for (const badPath of ['../escape.md', '/abs.md', 'a/../../b.md', 'a\\b.md', '', './a.md']) {
+    assert.throws(() => validateSkillReferencePath(badPath), /Invalid plugin skill reference path/);
+  }
+  assert.equal(validateSkillReferencePath('guide.md'), 'guide.md');
+  assert.equal(validateSkillReferencePath('nested/ref-1.md'), 'nested/ref-1.md');
+
+  const reservedNamePlugin = join(root, 'reserved.mjs');
+  await writeFile(
+    reservedNamePlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'bad-skill-name',
+  name: 'Bad',
+  skills: [{ name: 'ai-pier', description: 'Reserved', body: 'no' }],
+};\n`,
+  );
+  await assert.rejects(
+    () => addPluginEntries(stateDir, [reservedNamePlugin]),
+    /Invalid plugin skill bundle name/,
+  );
+
+  const traversalNamePlugin = join(root, 'traversal-name.mjs');
+  await writeFile(
+    traversalNamePlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'bad-traversal',
+  name: 'Bad',
+  skills: [{ name: '../escape', description: 'Escape', body: 'no' }],
+};\n`,
+  );
+  await assert.rejects(
+    () => addPluginEntries(stateDir, [traversalNamePlugin]),
+    /Invalid plugin skill bundle name/,
+  );
+
+  const traversalRefPlugin = join(root, 'traversal-ref.mjs');
+  await writeFile(
+    traversalRefPlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'bad-ref',
+  name: 'Bad',
+  skills: [{ name: 'good-name', description: 'Ref escape', body: 'ok', references: { '../secret.md': 'nope' } }],
+};\n`,
+  );
+  await assert.rejects(
+    () => addPluginEntries(stateDir, [traversalRefPlugin]),
+    /Invalid plugin skill reference path/,
+  );
+});
+
+test('private registry persistence, redacted stderr classification, install-* cleanup, and restartRequired accuracy', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-registry-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  const npmCache = join(root, 'npm-cache');
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(npmCache, { recursive: true });
+
+  const v1Pack = await packSamplePlugin(
+    root,
+    'example-reg-cli',
+    '1.0.0',
+    `export default {
+  protocolVersion: 1,
+  id: 'example-reg-cli',
+  name: 'Example Registry CLI',
+  version: '1.0.0',
+  cli({ program, output }) {
+    program.command('reg-demo').action(() => output({ version: '1.0.0' }));
+  },
+};\n`,
+  );
+  const v2Pack = await packSamplePlugin(
+    root,
+    'example-reg-cli',
+    '1.1.0',
+    `export default {
+  protocolVersion: 1,
+  id: 'example-reg-cli',
+  name: 'Example Registry CLI',
+  version: '1.1.0',
+  cli({ program, output }) {
+    program.command('reg-demo').action(() => output({ version: '1.1.0' }));
+  },
+};\n`,
+  );
+
+  const v1Bytes = await readFile(v1Pack.tarballPath);
+  const v2Bytes = await readFile(v2Pack.tarballPath);
+  const sha = (buf: Buffer) => createHash('sha1').update(buf).digest('hex');
+
+  let publishV2 = false;
+  let registryHitCount = 0;
+  const openSockets = new Set<import('node:net').Socket>();
+
+  const registryServer = createServer((req, res) => {
+    const url = req.url ?? '/';
+    if (url === '/pkg-auth') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error:
+            'Unable to authenticate with Bearer super-secret-bearer-token-9999 and _authToken=npm_secretToken1234567890',
+        }),
+      );
+      return;
+    }
+    if (url === '/pkg-missing') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+      return;
+    }
+    if (url === '/pkg-timeout') {
+      // Intentionally hold connection open to trigger timeout handling
+      return;
+    }
+    if (url === '/example-reg-cli') {
+      registryHitCount++;
+      const addr = registryServer.address() as { port: number };
+      const origin = `http://127.0.0.1:${addr.port}`;
+      const versions: Record<string, unknown> = {
+        '1.0.0': {
+          name: 'example-reg-cli',
+          version: '1.0.0',
+          type: 'module',
+          main: './index.js',
+          exports: './index.js',
+          dist: {
+            shasum: sha(v1Bytes),
+            tarball: `${origin}/tarballs/example-reg-cli-1.0.0.tgz`,
+          },
+        },
+      };
+      if (publishV2) {
+        versions['1.1.0'] = {
+          name: 'example-reg-cli',
+          version: '1.1.0',
+          type: 'module',
+          main: './index.js',
+          exports: './index.js',
+          dist: {
+            shasum: sha(v2Bytes),
+            tarball: `${origin}/tarballs/example-reg-cli-1.1.0.tgz`,
+          },
+        };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          name: 'example-reg-cli',
+          'dist-tags': { latest: publishV2 ? '1.1.0' : '1.0.0' },
+          versions,
+        }),
+      );
+      return;
+    }
+    if (url === '/tarballs/example-reg-cli-1.0.0.tgz') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(v1Bytes);
+      return;
+    }
+    if (url === '/tarballs/example-reg-cli-1.1.0.tgz') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(v2Bytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  registryServer.on('connection', (socket) => {
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+  });
+
+  await new Promise<void>((resolveListen) => registryServer.listen(0, '127.0.0.1', resolveListen));
+  const regPort = (registryServer.address() as { port: number }).port;
+  const registryUrl = `http://127.0.0.1:${regPort}/`;
+
+  // Also launch a real local Pier Hub so we can prove CLI-only plugin suppresses daemon restart prompt
+  // while server-bearing plugin DOES emit it!
+  const hub = createPierHub({ stateDir });
+  const hubBaseUrl = await hub.listen();
+  const hubPort = new URL(hubBaseUrl).port;
+
+  t.after(async () => {
+    for (const sock of openSockets) sock.destroy();
+    await new Promise<void>((r) => registryServer.close(() => r()));
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PIER_STATE_DIR: stateDir,
+    PIER_PORT: hubPort,
+    npm_config_cache: npmCache,
+    npm_config_fetch_retries: '0',
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+
+  // 1. Redaction unit check
+  const redacted = redactSecrets(
+    'http://alice:TopSecretPass99@reg.example/pkg Authorization: Bearer abcdef123456 _authToken=npm_1234567890abcdef?token=xyz999',
+  );
+  assert.doesNotMatch(redacted, /TopSecretPass99|abcdef123456|npm_1234567890abcdef|xyz999/);
+
+  // 2. 401/403 auth failure: clearly classified AND credentials redacted
+  const authFail = await runCli(
+    [
+      'plugin',
+      'add',
+      'pkg-auth',
+      '--registry',
+      `http://user:MySecretPassword42@127.0.0.1:${regPort}/`,
+    ],
+    env,
+  );
+  assert.notEqual(authFail.exitCode, 0);
+  assert.match(authFail.stderr, /401\/403|authentication failed/i);
+  assert.doesNotMatch(
+    authFail.stderr,
+    /MySecretPassword42|super-secret-bearer-token-9999|npm_secretToken1234567890/,
+  );
+
+  // 3. 404 package not found
+  const notFoundFail = await runCli(
+    ['plugin', 'add', 'pkg-missing', '--registry', registryUrl],
+    env,
+  );
+  assert.notEqual(notFoundFail.exitCode, 0);
+  assert.match(notFoundFail.stderr, /404|not found/i);
+
+  // 4. Network timeout
+  const timeoutFail = await runCli(['plugin', 'add', 'pkg-timeout', '--registry', registryUrl], {
+    ...env,
+    PIER_PLUGIN_INSTALL_TIMEOUT_MS: '800',
+  });
+  assert.notEqual(timeoutFail.exitCode, 0);
+  assert.match(timeoutFail.stderr, /timeout|unreachable/i);
+
+  // 5. Successful install from private registry (pure CLI plugin):
+  // - persists `registry`, `commands`, `hasServer: false`, `hasWeb: false`
+  // - returns `restartRequired: false` and emits NO restart prompt even though Hub is live!
+  const addV1 = await runCli(['plugin', 'add', 'example-reg-cli', '--registry', registryUrl], env);
+  assert.equal(addV1.exitCode, 0, addV1.stderr);
+  const addV1Json = JSON.parse(addV1.stdout) as {
+    restartRequired: boolean;
+    added: Array<{ id: string; registry?: string; commands?: string[] }>;
+  };
+  assert.equal(addV1Json.restartRequired, false);
+  assert.equal(addV1Json.added[0].registry, registryUrl);
+  assert.deepEqual(addV1Json.added[0].commands, ['reg-demo']);
+  assert.doesNotMatch(addV1.stderr, /pier connect --restart/);
+
+  const v1Run = await runCli(['reg-demo'], env);
+  assert.equal(v1Run.exitCode, 0, v1Run.stderr);
+  assert.deepEqual(JSON.parse(v1Run.stdout), { version: '1.0.0' });
+
+  const installDirsAfterV1 = (await readdir(join(stateDir, 'plugin-packages'))).filter((n) =>
+    n.startsWith('install-'),
+  );
+  assert.equal(installDirsAfterV1.length, 1);
+
+  // 6. Upgrade WITHOUT `--registry` reuses saved `registry` and reclaims old `install-*` dir!
+  publishV2 = true;
+  const hitsBeforeUpgrade = registryHitCount;
+  const upgradeRes = await runCli(['plugin', 'add', 'example-reg-cli', '--upgrade'], env);
+  assert.equal(upgradeRes.exitCode, 0, upgradeRes.stderr);
+  assert.ok(registryHitCount > hitsBeforeUpgrade, 'upgrade must query persisted private registry');
+  const upgradeJson = JSON.parse(upgradeRes.stdout) as {
+    restartRequired: boolean;
+    cleanedInstallDirs?: string[];
+    added: Array<{ registry?: string }>;
+  };
+  assert.equal(upgradeJson.restartRequired, false);
+  assert.equal(upgradeJson.added[0].registry, registryUrl);
+  assert.equal(upgradeJson.cleanedInstallDirs?.length, 1);
+
+  const installDirsAfterUpgrade = (await readdir(join(stateDir, 'plugin-packages'))).filter((n) =>
+    n.startsWith('install-'),
+  );
+  assert.equal(installDirsAfterUpgrade.length, 1);
+  assert.notEqual(installDirsAfterUpgrade[0], installDirsAfterV1[0]);
+
+  const v2Run = await runCli(['reg-demo'], env);
+  assert.equal(v2Run.exitCode, 0, v2Run.stderr);
+  assert.deepEqual(JSON.parse(v2Run.stdout), { version: '1.1.0' });
+
+  // 7. Remove pure CLI plugin: `restartRequired: false`, no restart hint, and cleans up install-* dir!
+  const removeCliRes = await runCli(['plugin', 'remove', 'example-reg-cli'], env);
+  assert.equal(removeCliRes.exitCode, 0, removeCliRes.stderr);
+  const removeCliJson = JSON.parse(removeCliRes.stdout) as {
+    restartRequired: boolean;
+    cleanedInstallDirs?: string[];
+  };
+  assert.equal(removeCliJson.restartRequired, false);
+  assert.doesNotMatch(removeCliRes.stderr, /pier connect --restart/);
+  assert.equal(removeCliJson.cleanedInstallDirs?.length, 1);
+  const installDirsAfterRm = (await readdir(join(stateDir, 'plugin-packages'))).filter((n) =>
+    n.startsWith('install-'),
+  );
+  assert.equal(installDirsAfterRm.length, 0);
+
+  // 8. Server plugin DOES set `restartRequired: true` and emit restart hint when daemon is live
+  const srvPlugin = join(root, 'server-plugin.mjs');
+  await writeFile(
+    srvPlugin,
+    `export default { protocolVersion: 1, id: 'srv-demo', name: 'Server Demo', server() {} };\n`,
+  );
+  const addSrv = await runCli(['plugin', 'add', srvPlugin], env);
+  assert.equal(addSrv.exitCode, 0, addSrv.stderr);
+  assert.equal(JSON.parse(addSrv.stdout).restartRequired, true);
+  assert.match(addSrv.stderr, /pier connect --restart/);
+
+  const rmSrv = await runCli(['plugin', 'remove', 'srv-demo'], env);
+  assert.equal(rmSrv.exitCode, 0, rmSrv.stderr);
+  assert.equal(JSON.parse(rmSrv.stdout).restartRequired, true);
+  assert.match(rmSrv.stderr, /pier connect --restart/);
+});
+
+test('CLI lazy loading avoids importing unrelated plugins and fault isolation protects core commands and healthy plugins', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-lazy-fault-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  const importLog = join(root, 'imports.log');
+  await mkdir(homeDir, { recursive: true });
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const alphaPath = join(root, 'alpha.mjs');
+  await writeFile(
+    alphaPath,
+    `import { appendFileSync } from 'node:fs';
+if (process.env.TEST_IMPORT_LOG) appendFileSync(process.env.TEST_IMPORT_LOG, 'alpha\\n');
+export default {
+  protocolVersion: 1,
+  id: 'alpha-cli',
+  name: 'Alpha CLI',
+  cli({ program, output }) {
+    program.command('alpha-cmd').alias('ac').action(() => output({ plugin: 'alpha' }));
+  },
+};\n`,
+  );
+
+  const betaPath = join(root, 'beta.mjs');
+  await writeFile(
+    betaPath,
+    `import { appendFileSync } from 'node:fs';
+if (process.env.TEST_IMPORT_LOG) appendFileSync(process.env.TEST_IMPORT_LOG, 'beta\\n');
+export default {
+  protocolVersion: 1,
+  id: 'beta-cli',
+  name: 'Beta CLI',
+  cli({ program, output }) {
+    program.command('beta-cmd').action(() => output({ plugin: 'beta' }));
+  },
+};\n`,
+  );
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PIER_STATE_DIR: stateDir,
+    PIER_PORT: '1',
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+
+  assert.equal((await runCli(['plugin', 'add', alphaPath, betaPath], env)).exitCode, 0);
+
+  // Verify commands cached in plugins.json (including alias!)
+  const manifest = JSON.parse(await readFile(join(stateDir, 'plugins.json'), 'utf8')) as Array<{
+    id: string;
+    commands?: string[];
+  }>;
+  assert.deepEqual(manifest.find((e) => e.id === 'alpha-cli')?.commands, ['ac', 'alpha-cmd']);
+  assert.deepEqual(manifest.find((e) => e.id === 'beta-cli')?.commands, ['beta-cmd']);
+
+  // 1. Built-in command `pier status` imports ZERO plugins
+  const envWithLog = { ...env, TEST_IMPORT_LOG: importLog };
+  const statusRes = await runCli(['status'], envWithLog);
+  assert.equal(statusRes.exitCode, 0, statusRes.stderr);
+  assert.equal(existsSync(importLog), false, 'built-in command must import zero plugins');
+
+  // 2. Calling `pier alpha-cmd` imports ONLY alpha (beta is NOT imported)
+  const alphaRes = await runCli(['alpha-cmd'], envWithLog);
+  assert.equal(alphaRes.exitCode, 0, alphaRes.stderr);
+  assert.deepEqual(JSON.parse(alphaRes.stdout), { plugin: 'alpha' });
+  assert.equal((await readFile(importLog, 'utf8')).trim(), 'alpha');
+
+  // 3. Calling alias `pier ac` also lazy-loads ONLY alpha
+  await rm(importLog, { force: true });
+  const aliasRes = await runCli(['ac'], envWithLog);
+  assert.equal(aliasRes.exitCode, 0, aliasRes.stderr);
+  assert.deepEqual(JSON.parse(aliasRes.stdout), { plugin: 'alpha' });
+  assert.equal((await readFile(importLog, 'utf8')).trim(), 'alpha');
+
+  // 4. `pier --help` loads both plugins
+  await rm(importLog, { force: true });
+  const helpRes = await runCli(['--help'], envWithLog);
+  assert.equal(helpRes.exitCode, 0, helpRes.stderr);
+  assert.match(helpRes.stdout, /alpha-cmd/);
+  assert.match(helpRes.stdout, /beta-cmd/);
+  assert.deepEqual((await readFile(importLog, 'utf8')).trim().split('\n').sort(), [
+    'alpha',
+    'beta',
+  ]);
+
+  // 5. Legacy entry missing `commands` gracefully falls back to full load
+  await rm(importLog, { force: true });
+  const legacyManifest = manifest.map((item) =>
+    item.id === 'beta-cli' ? { id: item.id, module: betaPath, source: betaPath } : item,
+  );
+  await writeFile(join(stateDir, 'plugins.json'), JSON.stringify(legacyManifest, null, 2));
+  const fallbackRes = await runCli(['beta-cmd'], envWithLog);
+  assert.equal(fallbackRes.exitCode, 0, fallbackRes.stderr);
+  assert.deepEqual(JSON.parse(fallbackRes.stdout), { plugin: 'beta' });
+  assert.deepEqual((await readFile(importLog, 'utf8')).trim().split('\n').sort(), [
+    'alpha',
+    'beta',
+  ]);
+
+  // Re-add beta so commands cache is restored, then test single-plugin fault isolation!
+  assert.equal((await runCli(['plugin', 'add', betaPath], env)).exitCode, 0);
+
+  // Break betaPath (syntax/import error) AND add a third plugin whose cli() throws after partial registration
+  const crashInitPath = join(root, 'crash-init.mjs');
+  await writeFile(
+    crashInitPath,
+    `export default {
+  protocolVersion: 1,
+  id: 'crash-init',
+  name: 'Crash Init',
+  cli({ program }) {
+    program.command('crash-cmd');
+    if (process.env.TRIGGER_CLI_CRASH === '1') {
+      throw new Error('simulated cli init failure');
+    }
+  },
+};\n`,
+  );
+  assert.equal((await runCli(['plugin', 'add', crashInitPath], env)).exitCode, 0);
+
+  // Corrupt betaPath so dynamic import() fails
+  await writeFile(betaPath, 'export default {{{ BROKEN SYNTAX;\n');
+  const faultEnv = { ...env, TRIGGER_CLI_CRASH: '1' };
+
+  // `pier --help` MUST still exit 0, warn to stderr, keep healthy `alpha-cmd`, and roll back `crash-cmd`
+  const isolatedHelp = await runCli(['--help'], faultEnv);
+  assert.equal(isolatedHelp.exitCode, 0, isolatedHelp.stderr);
+  assert.match(isolatedHelp.stdout, /alpha-cmd/);
+  assert.doesNotMatch(isolatedHelp.stdout, /crash-cmd/);
+  assert.match(isolatedHelp.stderr, /beta-cli/);
+  assert.match(isolatedHelp.stderr, /simulated cli init failure/);
+
+  // `pier status` and healthy `pier alpha-cmd` are completely unaffected
+  assert.equal((await runCli(['status'], faultEnv)).exitCode, 0);
+  const healthyAfterFault = await runCli(['alpha-cmd'], faultEnv);
+  assert.equal(healthyAfterFault.exitCode, 0, healthyAfterFault.stderr);
+  assert.deepEqual(JSON.parse(healthyAfterFault.stdout), { plugin: 'alpha' });
+
+  // Invoking broken plugins' own commands MUST fail with non-zero exit code and clear diagnostics
+  const brokenImportCall = await runCli(['beta-cmd'], faultEnv);
+  assert.notEqual(brokenImportCall.exitCode, 0);
+  assert.match(brokenImportCall.stderr, /Cannot load PierPlugin/);
+
+  const brokenInitCall = await runCli(['crash-cmd'], faultEnv);
+  assert.notEqual(brokenInitCall.exitCode, 0);
+  assert.match(brokenInitCall.stderr, /simulated cli init failure/);
+});
+
+test('semantic exit codes with PierPluginCliError and pluginDataDir isolation (0700 + anti-traversal)', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-exit-data-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  await mkdir(homeDir, { recursive: true });
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Direct unit check on ensurePluginDataDir traversal protection & 0700 permissions
+  for (const badId of ['../escape', 'a/b', 'a\\b', '.', '..', '', 'UpperCase']) {
+    assert.throws(() => ensurePluginDataDir(stateDir, badId), /Invalid plugin ID/);
+  }
+  const directDir = ensurePluginDataDir(stateDir, 'sample-direct');
+  assert.equal(directDir, join(stateDir, 'plugin-data', 'sample-direct'));
+  assert.equal((await stat(join(stateDir, 'plugin-data'))).mode & 0o777, 0o700);
+  assert.equal((await stat(directDir)).mode & 0o777, 0o700);
+
+  // Verify PierPluginCliError Symbol.hasInstance contract
+  const sampleErr = new PierPluginCliError('guard_blocked', 'Needs approval', {
+    exitCode: 10,
+    recoverable: true,
+    hint: 'Pass --confirm',
+    details: { step: 2 },
+  });
+  assert.ok(sampleErr instanceof PierPluginCliError);
+  assert.equal(sampleErr.exitCode, 10);
+
+  // End-to-end CLI plugin testing PierPluginCliError, structural error object, and ctx.pluginDataDir
+  const pluginPath = join(root, 'semantic-plugin.mjs');
+  await writeFile(
+    pluginPath,
+    `import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { PierPluginCliError } from ${JSON.stringify(pluginCorePath)};
+
+export default {
+  protocolVersion: 1,
+  id: 'semantic-cli',
+  name: 'Semantic CLI',
+  cli({ program, output, pluginDataDir }) {
+    const cmd = program.command('semantic');
+    cmd.command('guard').action(() => {
+      throw new PierPluginCliError('guard_blocked', 'Confirmation required before executing', {
+        exitCode: 10,
+        recoverable: true,
+        hint: 'Re-run with --confirm',
+        details: { resource: 'demo-item' },
+      });
+    });
+    cmd.command('auth-expired').action(() => {
+      throw Object.assign(new Error('Session token expired'), {
+        code: 'auth_expired',
+        exitCode: 3,
+        recoverable: true,
+        hint: 'Run semantic login',
+      });
+    });
+    cmd.command('bad-args').action(() => {
+      throw { code: 'invalid_input', message: 'Missing required flag', exitCode: 2 };
+    });
+    cmd.command('store').action(() => {
+      const dir = pluginDataDir('semantic-cli');
+      const file = join(dir, 'cache.json');
+      writeFileSync(file, JSON.stringify({ cached: true }), { mode: 0o600 });
+      output({ dir, file });
+    });
+    cmd.command('escape').action(() => {
+      pluginDataDir('../outside');
+    });
+  },
+};\n`,
+  );
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PIER_STATE_DIR: stateDir,
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+
+  assert.equal((await runCli(['plugin', 'add', pluginPath], env)).exitCode, 0);
+
+  // 1. PierPluginCliError preserves exitCode 10 & structured JSON stderr
+  const guardRes = await runCli(['semantic', 'guard'], env);
+  assert.equal(guardRes.exitCode, 10);
+  const guardErr = JSON.parse(guardRes.stderr.trim()) as {
+    code: string;
+    message: string;
+    exitCode: number;
+    recoverable: boolean;
+    hint: string;
+    details: { resource: string };
+  };
+  assert.deepEqual(guardErr, {
+    code: 'guard_blocked',
+    message: 'Confirmation required before executing',
+    exitCode: 10,
+    recoverable: true,
+    hint: 'Re-run with --confirm',
+    details: { resource: 'demo-item' },
+  });
+
+  // 2. Structurally compatible Error object preserves exitCode 3
+  const authRes = await runCli(['semantic', 'auth-expired'], env);
+  assert.equal(authRes.exitCode, 3);
+  const authErr = JSON.parse(authRes.stderr.trim());
+  assert.equal(authErr.code, 'auth_expired');
+  assert.equal(authErr.exitCode, 3);
+  assert.equal(authErr.recoverable, true);
+  assert.equal(authErr.hint, 'Run semantic login');
+
+  // 3. Plain object with code + exitCode preserves exitCode 2
+  const badArgsRes = await runCli(['semantic', 'bad-args'], env);
+  assert.equal(badArgsRes.exitCode, 2);
+  const badArgsErr = JSON.parse(badArgsRes.stderr.trim());
+  assert.equal(badArgsErr.code, 'invalid_input');
+  assert.equal(badArgsErr.exitCode, 2);
+
+  // 4. ctx.pluginDataDir creates 0700 isolated directory and never pollutes plugins.json
+  const storeRes = await runCli(['semantic', 'store'], env);
+  assert.equal(storeRes.exitCode, 0, storeRes.stderr);
+  const storeOut = JSON.parse(storeRes.stdout) as { dir: string; file: string };
+  assert.equal(storeOut.dir, join(stateDir, 'plugin-data', 'semantic-cli'));
+  assert.equal((await stat(storeOut.dir)).mode & 0o777, 0o700);
+  assert.deepEqual(JSON.parse(await readFile(storeOut.file, 'utf8')), { cached: true });
+  const pluginsJsonRaw = await readFile(join(stateDir, 'plugins.json'), 'utf8');
+  assert.doesNotMatch(pluginsJsonRaw, /cache\.json/);
+
+  // 5. ctx.pluginDataDir rejects traversal inside CLI command
+  const escapeRes = await runCli(['semantic', 'escape'], env);
+  assert.equal(escapeRes.exitCode, 1);
+  assert.match(escapeRes.stderr, /Invalid plugin ID/);
+});

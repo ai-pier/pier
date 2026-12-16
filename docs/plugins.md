@@ -14,9 +14,9 @@ pier skill print
 pier matter list
 ```
 
-`matters` 是 `@ai-pier/plugin-matters` 的简称。仅在已有后台服务时需要重启。前台进程需重新启动 `pier serve`。重新连接 MCP、刷新工作台，再用 `pier skill install` 更新已安装的 Skill。升级旧版时使用相同状态目录，插件会原地升级 `matters.sqlite`。运行 `pier plugin remove matters` 后重启即可停用，数据库和安装文件保留。
+`matters` 是 `@ai-pier/plugin-matters` 的简称。仅当插件声明了 `server` 或 `web` 能力且已有后台服务运行时才需要重启（`restartRequired: true`）；纯 CLI + Skill 插件安装或卸载返回 `restartRequired: false`，无需重启守护进程。前台进程需重新启动 `pier serve`。重新连接 MCP、刷新工作台，或用 `pier skill status` / `pier skill install` 检查并同步本地 Skill。升级旧版时使用相同状态目录，插件会原地升级 `matters.sqlite`。运行 `pier plugin remove matters` 后重启即可停用：插件业务数据（如 `plugin-data/<id>` 或数据库）保留，不再被任何条目引用的旧 `<stateDir>/plugin-packages/install-*` 目录会自动回收。
 
-`pier plugin add <targets...>` 接受 npm 包名（可带版本）、本地压缩包、带 package.json 的目录或 ESM 文件。对单个目标可传 `--options '{"coalesceMs":250}'`。用 `--registry <url>` 指定仓库，`--upgrade` 重新安装。npm 包和压缩包安装在 `<stateDir>/plugin-packages/`，安装脚本禁用。目录和文件直接登记绝对入口路径。移除可传 ID 或路径。清单默认是 `<stateDir>/plugins.json`，可用绝对路径 `PIER_PLUGINS_CONFIG` 覆盖。最小清单如下。
+`pier plugin add <targets...>` 接受 npm 包名（可带版本）、本地压缩包、带 package.json 的目录或 ESM 文件。对单个目标可传 `--options '{"coalesceMs":250}'`。用 `--registry <url>` 指定私有或自定义 npm 仓库，`--upgrade` 重新安装；已保存的 `registry` 会持久化到 `plugins.json`，后续执行 `--upgrade` 时若未显式传 `--registry` 会自动沿用。`npm install` 失败时会输出脱敏后的关键诊断摘要（区分 401/403 私有源鉴权失败、404 包不存在与网络超时，绝不泄露 Token 或密码）。npm 包和压缩包安装在 `<stateDir>/plugin-packages/`，安装脚本禁用。目录和文件直接登记绝对入口路径。移除可传 ID 或路径。清单默认是 `<stateDir>/plugins.json`，可用绝对路径 `PIER_PLUGINS_CONFIG` 覆盖。最小清单如下。
 
 ```json
 [{ "module": "/opt/pier/example.mjs", "options": {} }]
@@ -55,7 +55,15 @@ export default {
 - 每次 `server(host)` 为该实例构造依赖，从 `host.stateDir` 恢复持久化状态，校验 `host.options`。通过 `registerRoutes` 在已鉴权的 Fastify 作用域注册相对路径，例如 `/example` 会成为 `/api/example`。工具用 `ctx.request({ method, url, payload })` 调用同一 HTTP 处理链。返回的 `close()` 负责注销监听器、清理定时器和关闭数据库。
 - `PierClient.create` 和 `host.createSession` 接受 `pluginData`，顶层必须为普通 JSON 对象，序列化上限 64 KiB。插件读取自己的键，例如 `{ matters: { matterId, role: 'coordinator' } }`。在 `registerCreatePromptContributor` 中先校验，未参与时原样返回文本。在 `onSessionCreated` 中按请求和会话标识幂等写入。使用 `registerSendPromptContributor` 的 `onDelivered` 确认投递后再记录一次性状态。
 - 使用 `onEvent`、`onHumanSend` 观察活动与人工接管。通过 `listSessions`、`readSession`、`readSessionConfiguration`、`sendSystemMessage` 访问原生能力。变更后调用 `notifyWorkspaceChange()`。日志只记录来源、操作标识和结果。
-- `cli(ctx)` 通过 Commander 根命令 `ctx.program` 挂载命令，复用 `ctx.client()` 和 `ctx.output()`。插件客户端用 `PierClient.requestJson<T>(path, init)` 复用鉴权与错误处理。`skill` 支持字符串或返回字符串的同步或异步函数，按清单顺序追加到核心 Skill。
+- `cli(ctx)` 通过 Commander 根命令 `ctx.program` 挂载命令，复用 `ctx.client()`、`ctx.output()` 与 `ctx.pluginDataDir(pluginId)`。
+  - **独立隔离数据目录**：调用 `ctx.pluginDataDir(pluginId)` 返回并确保权限为 `0700` 的 `<stateDir>/plugin-data/<pluginId>` 目录（严格校验 `pluginId` 防路径穿越），用于存放凭据、缓存或审计日志，避免污染 `plugins.json`。
+  - **按命令懒加载与单插件故障隔离**：`pier plugin add` 时自动探测并缓存插件注册的顶层子命令名到 `plugins.json` 的 `commands` 字段。执行常规 `pier <subcommand>` 时仅按目标子命令动态 `import()` 匹配插件（其余插件零导入、零冷启动开销；缺 `commands` 的旧条目自动回退全量加载）。单个插件加载或 `cli()` 初始化失败时仅输出 `stderr` 诊断警告并隔离跳过，绝不击穿 `pier status`/`list`/`--help` 或其他正常插件；仅在调用该故障插件自身子命令时返回非零退出码。
+  - **语义退出码与结构化错误透传**：插件命令可抛出 `@ai-pier/core/plugin` 导出的 `PierPluginCliError`（含 `code`、`message`、`exitCode`、`recoverable`、`hint`、`details`）或具备 `code` 与数字 `exitCode` 的同结构错误对象。CLI 顶层捕获后会向 `stderr` 输出标准 JSON 并精确保留 `process.exitCode = err.exitCode`（如 `2`/`3`/`10`）。
+- **渐进式多文件 Skill 托管（兼容既有 `skill`）**：
+  - `skill` 支持字符串或同步/异步函数，按清单顺序追加到核心 `ai-pier/SKILL.md`。
+  - 若提供 `skillSummary`，`ai-pier/SKILL.md` 仅追加轻量 `skillSummary`（不再重复拼接旧 `skill`），避免核心 Skill 膨胀。
+  - 若提供 `skills`（`PierPluginSkillBundle[]` 或其同步/异步工厂），每个条目会按 `name`（严格匹配 `/^[a-z0-9][a-z0-9-]{0,63}$/` 且不可为 `ai-pier`）独立落盘到 `<skillRoot>/<name>/SKILL.md`（自动生成 YAML 头部及归属指纹注释 `<!-- pier-managed-skill: plugin=<pluginId>@<version> -->`）及按需读取的 `references/<relPath>`（严格防 `../` 路径穿越）。
+  - `pier plugin add` 除刷新已安装的 `ai-pier/SKILL.md` 外，会自动向本机已存在的 Agent 宿主目录（`~/.agents` / `~/.claude` / `~/.codex`，亦可通过 `PIER_SKILL_ROOTS` 指定额外绝对路径目录）落盘独立插件 Skill，且**绝不覆盖**缺少同插件归属指纹的用户手写 Skill；`pier plugin remove` 仅精准删除带有该插件归属指纹的托管目录；`pier skill install` 与 `pier skill status` 同步覆盖与漂移检测核心与独立插件 Skill 及 `references/`。
 
 ## 发现与权限
 

@@ -86,6 +86,11 @@ export interface CliExtensionContext {
   }>;
   /** Prints structured JSON to stdout for consistent CLI & agent consumption. */
   output(value: unknown): void;
+  /**
+   * Resolves and ensures (with 0700 permissions) the isolated per-plugin data directory
+   * `<stateDir>/plugin-data/<pluginId>` after strictly validating `pluginId`.
+   */
+  pluginDataDir(pluginId: string): string;
   env: Readonly<NodeJS.ProcessEnv>;
   options: Readonly<Record<string, unknown>>;
 }

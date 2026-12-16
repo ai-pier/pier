@@ -1,20 +1,29 @@
 import {
   addPluginEntries,
-  removePluginEntry,
+  ensurePluginDataDir,
   listPluginEntries,
+  loadPluginsIsolated,
   loadServerPlugins,
+  parseManagedSkillMarker,
+  removePluginEntry,
+  renderManagedSkillMarkdown,
+  resolvePluginSkillBundles,
+  validateSkillReferencePath,
+  type PluginLoadFailure,
+  type ResolvedPluginSkillBundle,
 } from './plugins.ts';
 import { execSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { text as readText } from 'node:stream/consumers';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Command, InvalidArgumentError, Option } from 'commander';
 import { conversationLimits } from '@ai-pier/core/agent-view';
+import { isPierPluginCliError, PierPluginCliError, type PierPlugin } from '@ai-pier/core/plugin';
 import {
   agentIdPattern,
   pierMcpAccessModes,
@@ -1259,28 +1268,78 @@ shareCommand
   .action(async (sessionId: string, shareId: string) =>
     output(await client().revokeSessionShare(sessionId, shareId)),
   );
-let plugins: Awaited<ReturnType<typeof loadServerPlugins>> = [];
+let plugins: PierPlugin[] = [];
 type SkillTargetName = 'agents' | 'claude' | 'codex';
+interface SkillTargetInfo {
+  target: string;
+  hostDir: string;
+  skillRoot: string;
+  path: string;
+  fromEnv?: boolean;
+}
 interface SkillFingerprint {
   cli: string;
   plugins: string[];
   marker: string;
 }
-const skillTargetSpecs: ReadonlyArray<{ name: SkillTargetName; rel: string }> = [
-  { name: 'agents', rel: '.agents/skills/ai-pier/SKILL.md' },
-  { name: 'claude', rel: '.claude/skills/ai-pier/SKILL.md' },
-  { name: 'codex', rel: '.codex/skills/ai-pier/SKILL.md' },
+interface OwnedSkillBundle {
+  pluginId: string;
+  version: string;
+  bundle: ResolvedPluginSkillBundle;
+  renderedSkillMd: string;
+}
+interface SkippedSkillConflict {
+  name: string;
+  pluginId: string;
+  path: string;
+  reason: string;
+}
+const skillTargetSpecs: ReadonlyArray<{ name: SkillTargetName; hostRel: string }> = [
+  { name: 'agents', hostRel: '.agents' },
+  { name: 'claude', hostRel: '.claude' },
+  { name: 'codex', hostRel: '.codex' },
 ];
 const skillMarkerPattern = /<!--\s*pier-skill:\s*cli=(\S+)\s+plugins=(\S*)\s*-->/;
-function skillTargets(target: SkillTargetName | 'all' = 'all') {
-  const home = process.env.HOME || homedir();
+function skillTargets(
+  target: SkillTargetName | 'all' = 'all',
+  env: NodeJS.ProcessEnv = process.env,
+): SkillTargetInfo[] {
+  const home = env.HOME || homedir();
   const specs =
     target === 'all' ? skillTargetSpecs : skillTargetSpecs.filter((item) => item.name === target);
-  return specs.map((item) => ({ target: item.name, path: join(home, item.rel) }));
+  const resolved: SkillTargetInfo[] = specs.map((item) => {
+    const hostDir = join(home, item.hostRel);
+    const skillRoot = join(hostDir, 'skills');
+    return {
+      target: item.name,
+      hostDir,
+      skillRoot,
+      path: join(skillRoot, 'ai-pier', 'SKILL.md'),
+    };
+  });
+  if (target === 'all' && env.PIER_SKILL_ROOTS?.trim()) {
+    const seenRoots = new Set(resolved.map((item) => resolve(item.skillRoot)));
+    for (const rawRoot of env.PIER_SKILL_ROOTS.split(',')) {
+      const trimmed = rawRoot.trim();
+      if (!trimmed) continue;
+      if (!isAbsolute(trimmed)) {
+        throw new Error('PIER_SKILL_ROOTS entries must be absolute paths: ' + trimmed);
+      }
+      const normalized = resolve(trimmed);
+      if (seenRoots.has(normalized)) continue;
+      seenRoots.add(normalized);
+      resolved.push({
+        target: 'custom:' + normalized,
+        hostDir: normalized,
+        skillRoot: normalized,
+        path: join(normalized, 'ai-pier', 'SKILL.md'),
+        fromEnv: true,
+      });
+    }
+  }
+  return resolved;
 }
-function currentSkillFingerprint(
-  loaded: Awaited<ReturnType<typeof loadServerPlugins>> = plugins,
-): SkillFingerprint {
+function currentSkillFingerprint(loaded: readonly PierPlugin[] = plugins): SkillFingerprint {
   const pluginSpecs = loaded.map((p) => `${p.id}@${p.version ?? '0.0.0'}`).sort();
   const pluginsValue = pluginSpecs.length ? pluginSpecs.join(',') : 'none';
   return {
@@ -1310,43 +1369,301 @@ function parseSkillFingerprint(content: string): SkillFingerprint | undefined {
   };
 }
 function injectSkillMarker(markdown: string, marker: string): string {
-  const fm = /^---\r?\n[\s\S]*?\r?\n---\r?\n/.exec(markdown);
-  if (fm) {
-    const head = markdown.slice(0, fm[0].length);
-    const rest = markdown.slice(fm[0].length).replace(/^\r?\n/, '');
+  const header = /^---\r?\n[\s\S]*?\r?\n---\r?\n/.exec(markdown);
+  if (header) {
+    const head = markdown.slice(0, header[0].length);
+    const rest = markdown.slice(header[0].length).replace(/^\r?\n/, '');
     return `${head}\n${marker}\n\n${rest}`;
   }
   return `${marker}\n\n${markdown}`;
 }
+function warnPluginFailures(failures: readonly PluginLoadFailure[]) {
+  for (const failure of failures) {
+    console.error(
+      `[pier] Warning: skipping plugin "${failure.id ?? failure.module}": ${failure.error}`,
+    );
+  }
+}
+async function listRelativeFiles(rootDir: string, prefix = ''): Promise<string[]> {
+  if (!existsSync(rootDir)) return [];
+  const entries = await readdir(rootDir, { withFileTypes: true });
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...(await listRelativeFiles(full, rel)));
+    } else if (entry.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out.sort();
+}
+async function pruneEmptyDirs(rootDir: string): Promise<void> {
+  if (!existsSync(rootDir)) return;
+  const entries = await readdir(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const child = join(rootDir, entry.name);
+    await pruneEmptyDirs(child);
+    const remaining = await readdir(child);
+    if (remaining.length === 0) {
+      await rm(child, { recursive: true, force: true });
+    }
+  }
+}
+async function inspectManagedSkillOwner(
+  skillDir: string,
+): Promise<
+  | { state: 'missing' }
+  | { state: 'managed'; pluginId: string; version: string; marker: string; content: string }
+  | { state: 'unmanaged' }
+> {
+  if (!existsSync(skillDir)) return { state: 'missing' };
+  const dirStat = await lstat(skillDir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return { state: 'unmanaged' };
+  const skillMdPath = join(skillDir, 'SKILL.md');
+  if (!existsSync(skillMdPath)) return { state: 'unmanaged' };
+  const fileStat = await lstat(skillMdPath);
+  if (!fileStat.isFile() || fileStat.isSymbolicLink()) return { state: 'unmanaged' };
+  const content = await readFile(skillMdPath, 'utf8');
+  const parsed = parseManagedSkillMarker(content);
+  if (!parsed) return { state: 'unmanaged' };
+  return { state: 'managed', ...parsed, content };
+}
+async function collectPluginSkillBundles(
+  loaded: readonly PierPlugin[],
+): Promise<OwnedSkillBundle[]> {
+  const items: OwnedSkillBundle[] = [];
+  for (const plugin of loaded) {
+    if (!plugin.skills) continue;
+    try {
+      const bundles = await resolvePluginSkillBundles(plugin);
+      const version = plugin.version ?? '0.0.0';
+      for (const bundle of bundles) {
+        items.push({
+          pluginId: plugin.id,
+          version,
+          bundle,
+          renderedSkillMd: renderManagedSkillMarkdown(plugin.id, version, bundle),
+        });
+      }
+    } catch (error) {
+      console.error(
+        `[pier] Warning: failed to resolve skill bundles for plugin "${plugin.id}": ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+  return items;
+}
+async function syncBundleReferences(
+  skillDir: string,
+  references: Readonly<Record<string, string>>,
+): Promise<void> {
+  const refsRoot = resolve(skillDir, 'references');
+  const expectedEntries = Object.entries(references);
+  if (expectedEntries.length === 0) {
+    if (existsSync(refsRoot)) {
+      const refsStat = await lstat(refsRoot);
+      if (refsStat.isDirectory() && !refsStat.isSymbolicLink()) {
+        await rm(refsRoot, { recursive: true, force: true });
+      }
+    }
+    return;
+  }
+  await mkdir(refsRoot, { recursive: true });
+  const expectedKeys = new Set<string>();
+  for (const [relPath, content] of expectedEntries) {
+    validateSkillReferencePath(relPath);
+    expectedKeys.add(relPath);
+    const dest = resolve(refsRoot, ...relPath.split('/'));
+    const rel = relative(refsRoot, dest);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      throw new Error('Invalid plugin skill reference path: ' + relPath);
+    }
+    await mkdir(dirname(dest), { recursive: true });
+    if (existsSync(dest)) {
+      const st = await lstat(dest);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error('Refusing to overwrite non-regular reference file: ' + dest);
+      }
+    }
+    await writeFile(dest, content);
+  }
+  const actualFiles = await listRelativeFiles(refsRoot);
+  for (const existingRel of actualFiles) {
+    if (!expectedKeys.has(existingRel)) {
+      await rm(resolve(refsRoot, ...existingRel.split('/')), { force: true });
+    }
+  }
+  await pruneEmptyDirs(refsRoot);
+}
+async function syncPluginSkillsInRoot(
+  skillRoot: string,
+  ownedBundles: readonly OwnedSkillBundle[],
+  activePluginIds: ReadonlySet<string>,
+): Promise<{ written: string[]; skipped: SkippedSkillConflict[]; removed: string[] }> {
+  const written: string[] = [];
+  const skipped: SkippedSkillConflict[] = [];
+  const removed: string[] = [];
+
+  for (const item of ownedBundles) {
+    const skillDir = join(skillRoot, item.bundle.name);
+    const skillMdPath = join(skillDir, 'SKILL.md');
+    const owner = await inspectManagedSkillOwner(skillDir);
+    if (owner.state === 'unmanaged') {
+      skipped.push({
+        name: item.bundle.name,
+        pluginId: item.pluginId,
+        path: skillMdPath,
+        reason: 'unmanaged_existing_skill',
+      });
+      continue;
+    }
+    if (owner.state === 'managed' && owner.pluginId !== item.pluginId) {
+      skipped.push({
+        name: item.bundle.name,
+        pluginId: item.pluginId,
+        path: skillMdPath,
+        reason: `owned_by_${owner.pluginId}`,
+      });
+      continue;
+    }
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(skillMdPath, item.renderedSkillMd);
+    await syncBundleReferences(skillDir, item.bundle.references);
+    written.push(skillMdPath);
+  }
+
+  if (activePluginIds.size > 0 && existsSync(skillRoot)) {
+    const expectedByPlugin = new Map<string, Set<string>>();
+    for (const id of activePluginIds) expectedByPlugin.set(id, new Set());
+    for (const item of ownedBundles) {
+      expectedByPlugin.get(item.pluginId)?.add(item.bundle.name);
+    }
+    const entries = await readdir(skillRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === 'ai-pier' || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const skillDir = join(skillRoot, entry.name);
+      const owner = await inspectManagedSkillOwner(skillDir);
+      if (
+        owner.state === 'managed' &&
+        activePluginIds.has(owner.pluginId) &&
+        !expectedByPlugin.get(owner.pluginId)?.has(entry.name)
+      ) {
+        await rm(skillDir, { recursive: true, force: true });
+        removed.push(skillDir);
+      }
+    }
+  }
+
+  return { written, skipped, removed };
+}
+async function removeManagedPluginSkills(removedPluginId: string): Promise<string[]> {
+  const removed: string[] = [];
+  for (const target of skillTargets('all')) {
+    if (!existsSync(target.skillRoot)) continue;
+    const entries = await readdir(target.skillRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === 'ai-pier' || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const skillDir = join(target.skillRoot, entry.name);
+      const owner = await inspectManagedSkillOwner(skillDir);
+      if (owner.state === 'managed' && owner.pluginId === removedPluginId) {
+        await rm(skillDir, { recursive: true, force: true });
+        removed.push(skillDir);
+      }
+    }
+  }
+  return removed;
+}
 const pluginCommand = program.command('plugin').description('管理全栈插件（plugins.json）');
 pluginCommand.command('list').action(async () => output(await listPluginEntries(config.state)));
-async function refreshInstalledSkills(): Promise<string[]> {
-  const existing = skillTargets('all').filter(({ path }) => existsSync(path));
-  if (!existing.length) return [];
-  const loaded = await loadServerPlugins(config.state, process.env);
-  const content = await composedSkill(loaded);
+async function syncSkillsAfterPluginChange(opts: {
+  mode: 'add' | 'remove';
+  addedPluginIds?: readonly string[];
+  removedPluginId?: string;
+}): Promise<{
+  refreshed: string[];
+  removed: string[];
+  skipped: SkippedSkillConflict[];
+}> {
   const refreshed: string[] = [];
-  for (const { path } of existing) {
-    await writeFile(path, content);
-    refreshed.push(path);
+  const removed: string[] = [];
+  const skipped: SkippedSkillConflict[] = [];
+  const { plugins: loaded, failures } = await loadPluginsIsolated(config.state, process.env);
+  warnPluginFailures(failures);
+
+  const allTargets = skillTargets('all');
+  const existingCore = allTargets.filter(({ path }) => existsSync(path));
+  if (existingCore.length) {
+    const content = await composedSkill(loaded);
+    for (const { path } of existingCore) {
+      await writeFile(path, content);
+      refreshed.push(path);
+    }
   }
-  return refreshed;
+
+  if (opts.mode === 'add') {
+    const ownedBundles = await collectPluginSkillBundles(loaded);
+    const activeIds = new Set<string>([...loaded.map((p) => p.id), ...(opts.addedPluginIds ?? [])]);
+    const detectedTargets = allTargets.filter(
+      (target) => existsSync(target.path) || existsSync(target.hostDir) || Boolean(target.fromEnv),
+    );
+    for (const target of detectedTargets) {
+      if (ownedBundles.length === 0 && !existsSync(target.skillRoot)) continue;
+      const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds);
+      refreshed.push(...res.written);
+      removed.push(...res.removed);
+      skipped.push(...res.skipped);
+    }
+  } else if (opts.removedPluginId) {
+    removed.push(...(await removeManagedPluginSkills(opts.removedPluginId)));
+  }
+
+  return { refreshed, removed, skipped };
 }
-async function reportChange<T extends Record<string, unknown>>(result: T) {
+async function reportChange<T extends { restartRequired?: boolean } & Record<string, unknown>>(
+  result: T,
+  syncOpts: {
+    mode: 'add' | 'remove';
+    addedPluginIds?: readonly string[];
+    removedPluginId?: string;
+  },
+) {
   let skillsRefreshed: string[] = [];
+  let skillsRemoved: string[] = [];
+  let skillsSkipped: SkippedSkillConflict[] = [];
   try {
-    skillsRefreshed = await refreshInstalledSkills();
+    const synced = await syncSkillsAfterPluginChange(syncOpts);
+    skillsRefreshed = synced.refreshed;
+    skillsRemoved = synced.removed;
+    skillsSkipped = synced.skipped;
   } catch (error) {
     console.error(
       '本地 Skill 自动同步失败（可执行 pier skill install --target all 手动刷新）：' +
         (error instanceof Error ? error.message : String(error)),
     );
   }
-  output({ ...result, skillsRefreshed });
+  output({
+    ...result,
+    skillsRefreshed,
+    ...(skillsRemoved.length > 0 && { skillsRemoved }),
+    ...(skillsSkipped.length > 0 && { skillsSkipped }),
+  });
   if (skillsRefreshed.length) {
     console.error('已自动同步本地 Skill：' + skillsRefreshed.join(', '));
   }
-  if (await isLocalDaemonReachable(config.port))
+  if (skillsRemoved.length) {
+    console.error('已清理托管插件 Skill：' + skillsRemoved.join(', '));
+  }
+  for (const item of skillsSkipped) {
+    console.error(
+      `提示：已跳过插件 "${item.pluginId}" 的 Skill "${item.name}"（${item.path} 存在非托管或归属其他插件的 Skill，未覆盖）。`,
+    );
+  }
+  if (result.restartRequired && (await isLocalDaemonReachable(config.port)))
     console.error('检测到正在运行的 Pier 服务。执行 pier connect --restart 使插件变更生效。');
 }
 pluginCommand
@@ -1355,23 +1672,32 @@ pluginCommand
   .option('--registry <url>')
   .option('--upgrade')
   .action(
-    async (targets: string[], opts: { options?: string; registry?: string; upgrade?: boolean }) =>
-      reportChange(
-        await addPluginEntries(config.state, targets, {
-          ...opts,
-          options: parseJsonOptions(opts.options),
-        }),
-      ),
+    async (targets: string[], opts: { options?: string; registry?: string; upgrade?: boolean }) => {
+      const result = await addPluginEntries(config.state, targets, {
+        ...opts,
+        options: parseJsonOptions(opts.options),
+      });
+      await reportChange(result, {
+        mode: 'add',
+        addedPluginIds: result.added.map((item) => item.id),
+      });
+    },
   );
-pluginCommand
-  .command('remove <target>')
-  .action(async (target: string) => reportChange(await removePluginEntry(config.state, target)));
-async function composedSkill(loaded: Awaited<ReturnType<typeof loadServerPlugins>> = plugins) {
+pluginCommand.command('remove <target>').action(async (target: string) => {
+  const result = await removePluginEntry(config.state, target);
+  await reportChange(result, { mode: 'remove', removedPluginId: result.id });
+});
+async function composedSkill(loaded: readonly PierPlugin[] = plugins) {
   const fp = currentSkillFingerprint(loaded);
   const baseSkill = injectSkillMarker(await readFile(resolveBundledSkillPath(), 'utf8'), fp.marker);
   const parts = [baseSkill];
-  for (const { skill } of loaded)
-    if (skill) parts.push(typeof skill === 'string' ? skill : await skill());
+  for (const plugin of loaded) {
+    if (plugin.skillSummary !== undefined) {
+      if (plugin.skillSummary.trim()) parts.push(plugin.skillSummary);
+    } else if (plugin.skill) {
+      parts.push(typeof plugin.skill === 'string' ? plugin.skill : await plugin.skill());
+    }
+  }
   return parts.join('\n');
 }
 function resolveBundledSkillPath(): string {
@@ -1403,32 +1729,129 @@ skillCommand
   });
 skillCommand
   .command('status')
-  .description('检查本机已安装的 ai-pier Skill 是否与当前 CLI 版本及插件组合同步')
+  .description('检查本机已安装的 ai-pier Skill 及插件独立 Skill 是否与当前 CLI 版本和插件组合同步')
   .action(async () => {
-    const current = currentSkillFingerprint();
+    const currentFp = currentSkillFingerprint();
+    const ownedBundles = await collectPluginSkillBundles(plugins);
+    const current = {
+      ...currentFp,
+      pluginSkills: ownedBundles.map((item) => ({
+        name: item.bundle.name,
+        pluginId: item.pluginId,
+        version: item.version,
+        references: Object.keys(item.bundle.references).sort(),
+      })),
+    };
     const targets = await Promise.all(
-      skillTargets('all').map(async ({ target, path }) => {
-        if (!existsSync(path)) {
-          return { target, path, installed: false, upToDate: false };
-        }
-        const found = parseSkillFingerprint(await readFile(path, 'utf8'));
-        const upToDate = Boolean(found && found.marker === current.marker);
+      skillTargets('all').map(async ({ target, path, skillRoot }) => {
+        const coreInstalled = existsSync(path);
+        const found = coreInstalled
+          ? parseSkillFingerprint(await readFile(path, 'utf8'))
+          : undefined;
+        const coreUpToDate = Boolean(coreInstalled && found && found.marker === currentFp.marker);
+
+        const pluginSkills = await Promise.all(
+          ownedBundles.map(async (item) => {
+            const skillDir = join(skillRoot, item.bundle.name);
+            const skillMdPath = join(skillDir, 'SKILL.md');
+            const owner = await inspectManagedSkillOwner(skillDir);
+            if (owner.state === 'missing') {
+              return {
+                name: item.bundle.name,
+                pluginId: item.pluginId,
+                path: skillMdPath,
+                installed: false,
+                managed: false,
+                upToDate: false,
+              };
+            }
+            if (owner.state === 'unmanaged') {
+              return {
+                name: item.bundle.name,
+                pluginId: item.pluginId,
+                path: skillMdPath,
+                installed: true,
+                managed: false,
+                upToDate: false,
+                conflict: 'unmanaged',
+              };
+            }
+            if (owner.pluginId !== item.pluginId) {
+              return {
+                name: item.bundle.name,
+                pluginId: item.pluginId,
+                path: skillMdPath,
+                installed: true,
+                managed: false,
+                upToDate: false,
+                conflict: 'owned_by_other_plugin',
+                ownerPluginId: owner.pluginId,
+              };
+            }
+            const driftedFiles: string[] = [];
+            if (owner.content !== item.renderedSkillMd) {
+              driftedFiles.push('SKILL.md');
+            }
+            const refsRoot = resolve(skillDir, 'references');
+            const expectedRefKeys = Object.keys(item.bundle.references).sort();
+            const actualRefKeys = await listRelativeFiles(refsRoot);
+            const expectedRefSet = new Set(expectedRefKeys);
+            for (const key of expectedRefKeys) {
+              const refPath = resolve(refsRoot, ...key.split('/'));
+              if (!existsSync(refPath)) {
+                driftedFiles.push('references/' + key);
+                continue;
+              }
+              const actual = await readFile(refPath, 'utf8');
+              if (actual !== item.bundle.references[key]) {
+                driftedFiles.push('references/' + key);
+              }
+            }
+            for (const key of actualRefKeys) {
+              if (!expectedRefSet.has(key)) {
+                driftedFiles.push('references/' + key);
+              }
+            }
+            return {
+              name: item.bundle.name,
+              pluginId: item.pluginId,
+              path: skillMdPath,
+              installed: true,
+              managed: true,
+              version: owner.version,
+              upToDate: driftedFiles.length === 0,
+              ...(driftedFiles.length > 0 && { driftedFiles }),
+            };
+          }),
+        );
+
+        const anyPluginInstalled = pluginSkills.some((item) => item.installed);
+        const allPluginUpToDate = pluginSkills.every((item) => item.upToDate);
+        const targetUpToDate = coreInstalled
+          ? coreUpToDate && allPluginUpToDate
+          : anyPluginInstalled
+            ? allPluginUpToDate
+            : false;
+
         return {
           target,
           path,
-          installed: true,
-          upToDate,
+          installed: coreInstalled,
+          upToDate: targetUpToDate,
           ...(found && { cli: found.cli, plugins: found.plugins, marker: found.marker }),
+          ...(pluginSkills.length > 0 && { pluginSkills }),
         };
       }),
     );
-    const installedTargets = targets.filter((item) => item.installed);
-    const upToDate = installedTargets.length > 0 && installedTargets.every((item) => item.upToDate);
+    const activeTargets = targets.filter(
+      (item) => item.installed || (item.pluginSkills?.some((skill) => skill.installed) ?? false),
+    );
+    const upToDate = activeTargets.length > 0 && activeTargets.every((item) => item.upToDate);
     output({ upToDate, targets, current });
   });
 skillCommand
   .command('install')
-  .description('将 ai-pier Skill 安装到本机 Agent Skill 目录')
+  .description('将 ai-pier Skill 及插件独立 Skill 安装到本机 Agent Skill 目录')
   .addOption(
     new Option('--target <target>', '安装目标目录集合')
       .choices(['agents', 'claude', 'codex', 'all'])
@@ -1437,12 +1860,33 @@ skillCommand
   .action(async (opts: { target: SkillTargetName | 'all' }) => {
     const src = resolveBundledSkillPath();
     const content = await composedSkill();
-    const targets = skillTargets(opts.target).map(({ path }) => path);
-    for (const dest of targets) {
-      await mkdir(dirname(dest), { recursive: true });
-      await writeFile(dest, content);
+    const ownedBundles = await collectPluginSkillBundles(plugins);
+    const activeIds = new Set(plugins.map((p) => p.id));
+    const resolvedTargets = skillTargets(opts.target);
+    const installed: string[] = [];
+    const pluginSkills: string[] = [];
+    const skipped: SkippedSkillConflict[] = [];
+    for (const target of resolvedTargets) {
+      await mkdir(dirname(target.path), { recursive: true });
+      await writeFile(target.path, content);
+      installed.push(target.path);
+      if (ownedBundles.length > 0 || existsSync(target.skillRoot)) {
+        const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds);
+        pluginSkills.push(...res.written);
+        skipped.push(...res.skipped);
+      }
     }
-    output({ installed: targets, source: src });
+    output({
+      installed,
+      ...(pluginSkills.length > 0 && { pluginSkills }),
+      ...(skipped.length > 0 && { skipped }),
+      source: src,
+    });
+    for (const item of skipped) {
+      console.error(
+        `提示：已跳过插件 "${item.pluginId}" 的 Skill "${item.name}"（${item.path} 存在非托管或归属其他插件的 Skill，未覆盖）。`,
+      );
+    }
   });
 program
   .command('doctor')
@@ -1464,9 +1908,49 @@ program
     });
     if (list.issues.length) process.exitCode = 1;
   });
+
+function formatPluginCliErrorPayload(err: {
+  code: string;
+  message?: string;
+  exitCode?: number;
+  recoverable?: boolean;
+  hint?: string;
+  details?: unknown;
+}) {
+  const exitCode =
+    typeof err.exitCode === 'number' &&
+    Number.isInteger(err.exitCode) &&
+    err.exitCode >= 0 &&
+    err.exitCode <= 255
+      ? err.exitCode
+      : 1;
+  const basePayload: Record<string, unknown> = {
+    code: err.code,
+    message: typeof err.message === 'string' ? err.message : err.code,
+    exitCode,
+    ...(err.recoverable !== undefined && { recoverable: err.recoverable }),
+    ...(err.hint !== undefined && { hint: err.hint }),
+  };
+  if (err.details !== undefined) {
+    try {
+      const json = JSON.stringify({ ...basePayload, details: err.details });
+      return { exitCode, json };
+    } catch {
+      return { exitCode, json: JSON.stringify(basePayload) };
+    }
+  }
+  return { exitCode, json: JSON.stringify(basePayload) };
+}
+
 try {
-  if (!['plugin', 'extension'].includes(process.argv[2])) {
-    plugins = await loadServerPlugins(config.state, process.env);
+  const firstArg = process.argv[2];
+  const skipPluginInit =
+    firstArg === 'plugin' ||
+    firstArg === 'extension' ||
+    firstArg === '-v' ||
+    firstArg === '--version';
+
+  if (!skipPluginInit) {
     const context = {
       program,
       client,
@@ -1477,9 +1961,68 @@ try {
         ...(config.roots && { roots: Object.freeze([...config.roots]) }),
       }),
       output,
+      pluginDataDir: (pluginId: string) => ensurePluginDataDir(config.state, pluginId),
     };
-    for (const plugin of plugins) await plugin.cli?.({ ...context, env: process.env, options: {} });
-    await loadCliExtensions(config.state, process.env, context);
+
+    if (firstArg === 'serve') {
+      plugins = await loadServerPlugins(config.state, process.env);
+    } else if (firstArg === 'skill' || firstArg === 'mcp') {
+      const loaded = await loadPluginsIsolated(config.state, process.env);
+      plugins = loaded.plugins;
+      warnPluginFailures(loaded.failures);
+    } else {
+      const isHelpCommand =
+        !firstArg || firstArg === '--help' || firstArg === '-h' || firstArg === 'help';
+      const loaded = await loadPluginsIsolated(
+        config.state,
+        process.env,
+        isHelpCommand ? {} : { command: firstArg },
+      );
+      plugins = loaded.plugins;
+      const allFailures: PluginLoadFailure[] = [...loaded.failures];
+      warnPluginFailures(loaded.failures);
+
+      for (const plugin of plugins) {
+        if (!plugin.cli) continue;
+        const beforeCommands = new Set(program.commands);
+        try {
+          await plugin.cli({ ...context, env: process.env, options: {} });
+        } catch (error) {
+          const mutableCommands = program.commands as Command[];
+          for (let idx = mutableCommands.length - 1; idx >= 0; idx--) {
+            if (!beforeCommands.has(mutableCommands[idx])) {
+              mutableCommands.splice(idx, 1);
+            }
+          }
+          const message =
+            `Plugin "${plugin.id}" CLI initialization failed: ` +
+            (error instanceof Error ? error.message : String(error));
+          const failure: PluginLoadFailure = {
+            id: plugin.id,
+            module: '',
+            commands: loaded.pluginCommands.get(plugin.id),
+            error: message,
+          };
+          allFailures.push(failure);
+          console.error(`[pier] Warning: skipping plugin "${plugin.id}": ${message}`);
+        }
+      }
+      await loadCliExtensions(config.state, process.env, context);
+
+      if (firstArg && !isHelpCommand && allFailures.length > 0) {
+        const hasRegistered = program.commands.some(
+          (cmd) => cmd.name() === firstArg || cmd.aliases().includes(firstArg),
+        );
+        if (!hasRegistered) {
+          const matchedFailure = allFailures.find(
+            (item) => item.commands?.includes(firstArg) || item.id === firstArg,
+          );
+          if (matchedFailure) {
+            throw new Error(matchedFailure.error);
+          }
+        }
+      }
+    }
   }
   await program.parseAsync();
 } catch (err) {
@@ -1492,8 +2035,13 @@ try {
         httpRequestId: err.requestId,
       }),
     );
+    process.exitCode = 1;
+  } else if (err instanceof PierPluginCliError || isPierPluginCliError(err)) {
+    const { exitCode, json } = formatPluginCliErrorPayload(err);
+    console.error(json);
+    process.exitCode = exitCode;
   } else {
     console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
   }
-  process.exitCode = 1;
 }
