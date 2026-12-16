@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
@@ -829,6 +830,388 @@ test(
       .waitFor();
 
     assert.deepEqual(vueErrors, [], 'Vue page should have zero console/page errors');
+    await vuePage.close();
+  },
+);
+
+test(
+  'React and Vue PierSessionEmbed forward onOpenFile and @open-file with full FileLinkRef',
+  { timeout: 60_000 },
+  async (t) => {
+    const workRoot = await mkdtemp(join(tmpdir(), 'pier-embed-open-file-'));
+    t.after(() => rm(workRoot, { recursive: true, force: true }));
+
+    const repoRoot = resolve('.');
+    const vueRequire = createRequire(join(repoRoot, 'packages/vue/package.json'));
+    const { parse, compileScript } = vueRequire('vue/compiler-sfc');
+
+    const mockClientSource = `
+      export const mockClient = {
+        async read(id) {
+          return {
+            session: {
+              id,
+              nativeId: id,
+              agent: 'codex',
+              cwd: '/workspace',
+              title: 'Embed File Link Session',
+              updatedAt: '2026-12-16T00:00:00Z',
+              activity: { state: 'idle' },
+            },
+            access: { mode: 'read-only', reason: 'fixture' },
+            acceptsImages: false,
+            messages: [
+              { id: 'u1', turnId: 't1', role: 'user', text: 'Inspect files.' },
+              {
+                id: 'a1',
+                turnId: 't1',
+                role: 'assistant',
+                phase: 'final_answer',
+                text:
+                  'Check [report.ts](file:///workspace/src/report.ts#L12-L28), ' +
+                  '[guide.md](file:///workspace/docs/guide.md#L5), and ' +
+                  '[index.html](file:///workspace/public/index.html).',
+              },
+            ],
+            turns: [{ id: 't1', status: 'completed' }],
+          };
+        },
+        async readLive() {
+          return { sessionId: '', version: { epoch: 'e', sequence: 0 }, messages: [] };
+        },
+        async readToolBody() {
+          throw new Error('unused');
+        },
+        async approvals() {
+          return [];
+        },
+        async decide() {},
+        async interrupt() {},
+        async send() {
+          return { nativeId: 'x' };
+        },
+        subscribe() {
+          return () => {};
+        },
+        async image() {
+          throw new Error('unused');
+        },
+        async html() {
+          throw new Error('unused');
+        },
+      };
+    `;
+    await writeFile(join(workRoot, 'mock-client.ts'), mockClientSource);
+
+    const reactEntry = `
+      import { createElement, useState } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { PierSessionEmbed } from '@ai-pier/react';
+      import '@ai-pier/react/styles.css';
+      import { mockClient } from './mock-client.ts';
+
+      function App() {
+        const [events, setEvents] = useState([]);
+        return createElement('div', { style: { display: 'grid', gap: '16px', padding: '16px' } },
+          createElement('output', { 'data-testid': 'react-open-log' }, JSON.stringify(events)),
+          createElement('section', { 'data-testid': 'react-embed-active' },
+            createElement(PierSessionEmbed, {
+              client: mockClient,
+              sessionId: 'react-s1',
+              mode: 'read-only',
+              onOpenFile: (ref) => setEvents((prev) => [...prev, ref]),
+            }),
+          ),
+          createElement('section', { 'data-testid': 'react-embed-inert' },
+            createElement(PierSessionEmbed, {
+              client: mockClient,
+              sessionId: 'react-s2',
+              mode: 'read-only',
+            }),
+          ),
+        );
+      }
+      createRoot(document.getElementById('app')).render(createElement(App));
+    `;
+
+    const vueSfc = `<script setup lang="ts">
+import { ref } from 'vue';
+import { PierSessionEmbed, type FileLinkRef } from '@ai-pier/vue';
+import '@ai-pier/vue/styles.css';
+import { mockClient } from './mock-client.ts';
+
+const propEvents = ref<FileLinkRef[]>([]);
+const kebabPropEvents = ref<FileLinkRef[]>([]);
+const emitEvents = ref<FileLinkRef[]>([]);
+const dualEvents = ref<Array<{ source: string; ref: FileLinkRef }>>([]);
+
+function onPropOpen(file: FileLinkRef) {
+  propEvents.value = [...propEvents.value, file];
+}
+function onKebabPropOpen(file: FileLinkRef) {
+  kebabPropEvents.value = [...kebabPropEvents.value, file];
+}
+function onEventOpen(file: FileLinkRef) {
+  emitEvents.value = [...emitEvents.value, file];
+}
+function onDualProp(file: FileLinkRef) {
+  dualEvents.value = [...dualEvents.value, { source: 'prop', ref: file }];
+}
+function onDualEvent(file: FileLinkRef) {
+  dualEvents.value = [...dualEvents.value, { source: 'event', ref: file }];
+}
+</script>
+<template>
+  <div style="display:grid;gap:16px;padding:16px">
+    <output data-testid="vue-prop-log">{{ JSON.stringify(propEvents) }}</output>
+    <output data-testid="vue-kebab-prop-log">{{ JSON.stringify(kebabPropEvents) }}</output>
+    <output data-testid="vue-emit-log">{{ JSON.stringify(emitEvents) }}</output>
+    <output data-testid="vue-dual-log">{{ JSON.stringify(dualEvents) }}</output>
+
+    <section data-testid="vue-embed-prop">
+      <PierSessionEmbed :client="mockClient" session-id="vue-prop" mode="read-only" :onOpenFile="onPropOpen" />
+    </section>
+    <section data-testid="vue-embed-kebab-prop">
+      <PierSessionEmbed :client="mockClient" session-id="vue-kebab" mode="read-only" :on-open-file="onKebabPropOpen" />
+    </section>
+    <section data-testid="vue-embed-emit">
+      <PierSessionEmbed :client="mockClient" session-id="vue-emit" mode="read-only" @open-file="onEventOpen" />
+    </section>
+    <section data-testid="vue-embed-dual">
+      <PierSessionEmbed
+        :client="mockClient"
+        session-id="vue-dual"
+        mode="read-only"
+        :onOpenFile="onDualProp"
+        @open-file="onDualEvent"
+      />
+    </section>
+    <section data-testid="vue-embed-inert">
+      <PierSessionEmbed :client="mockClient" session-id="vue-inert" mode="read-only" />
+    </section>
+  </div>
+</template>
+`;
+    await writeFile(join(workRoot, 'VueApp.vue'), vueSfc);
+
+    const workspaceAlias = {
+      '@ai-pier/react': join(repoRoot, 'packages/react/src/index.ts'),
+      '@ai-pier/react/styles.css': join(repoRoot, 'packages/react/src/flow.css'),
+      '@ai-pier/vue': join(repoRoot, 'packages/vue/src/index.ts'),
+      '@ai-pier/vue/styles.css': join(repoRoot, 'packages/vue/styles.css'),
+    };
+
+    const [reactBundle, vueBundle] = await Promise.all([
+      build({
+        stdin: {
+          contents: reactEntry,
+          sourcefile: 'react-embed-open-file.ts',
+          resolveDir: workRoot,
+          loader: 'ts',
+        },
+        nodePaths: [join(repoRoot, 'apps/web/node_modules'), join(repoRoot, 'node_modules')],
+        alias: workspaceAlias,
+        outdir: 'react-out',
+        entryNames: 'react-app',
+        bundle: true,
+        format: 'esm',
+        jsx: 'automatic',
+        define: { 'process.env.NODE_ENV': '"production"' },
+        write: false,
+      }),
+      build({
+        stdin: {
+          contents: `import { createApp } from 'vue'; import VueApp from './VueApp.vue'; createApp(VueApp).mount('#app');`,
+          sourcefile: 'vue-embed-open-file.ts',
+          resolveDir: workRoot,
+          loader: 'ts',
+        },
+        nodePaths: [join(repoRoot, 'packages/vue/node_modules'), join(repoRoot, 'node_modules')],
+        alias: workspaceAlias,
+        outdir: 'vue-out',
+        entryNames: 'vue-app',
+        bundle: true,
+        format: 'esm',
+        jsx: 'automatic',
+        define: {
+          'process.env.NODE_ENV': '"development"',
+          __VUE_OPTIONS_API__: 'true',
+          __VUE_PROD_DEVTOOLS__: 'false',
+          __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+        },
+        plugins: [
+          {
+            name: 'vue-sfc',
+            setup(builder) {
+              builder.onLoad({ filter: /\.vue$/ }, async ({ path }) => {
+                const { descriptor, errors } = parse(await readFile(path, 'utf8'), {
+                  filename: path,
+                });
+                assert.deepEqual(errors, []);
+                const script = compileScript(descriptor, {
+                  id: 'embed-file',
+                  inlineTemplate: true,
+                });
+                return { contents: script.content, loader: 'ts', resolveDir: dirname(path) };
+              });
+            },
+          },
+        ],
+        write: false,
+      }),
+    ]);
+
+    const assets = new Map<string, Uint8Array>();
+    for (const file of [...reactBundle.outputFiles, ...vueBundle.outputFiles]) {
+      assets.set('/' + basename(file.path), file.contents);
+    }
+
+    const renderPage = (entry: string) =>
+      `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/${entry}.css"></head>` +
+      `<body><div id="app"></div><script type="module" src="/${entry}.js"></script></body></html>`;
+
+    const server = createServer((req, res) => {
+      if (req.url === '/react') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(renderPage('react-app'));
+        return;
+      }
+      if (req.url === '/vue') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(renderPage('vue-app'));
+        return;
+      }
+      const asset = assets.get(req.url ?? '');
+      if (!asset) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.setHeader(
+        'Content-Type',
+        req.url?.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8',
+      );
+      res.end(asset);
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen(0, '127.0.0.1', resolveListen);
+    });
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    });
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const origin = `http://127.0.0.1:${addr.port}`;
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+    });
+    t.after(() => browser.close());
+
+    const expectedRange = {
+      path: '/workspace/src/report.ts',
+      name: 'report.ts',
+      startLine: 12,
+      endLine: 28,
+      rawHref: 'file:///workspace/src/report.ts#L12-L28',
+    };
+    const expectedSingle = {
+      path: '/workspace/docs/guide.md',
+      name: 'guide.md',
+      startLine: 5,
+      rawHref: 'file:///workspace/docs/guide.md#L5',
+    };
+    const expectedPlain = {
+      path: '/workspace/public/index.html',
+      name: 'index.html',
+      rawHref: 'file:///workspace/public/index.html',
+    };
+
+    // 1. Verify React <PierSessionEmbed onOpenFile={...} /> and inert mode
+    const reactPage = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    reactPage.setDefaultTimeout(10_000);
+    const reactErrors: string[] = [];
+    reactPage.on('pageerror', (err) => reactErrors.push(err.message));
+    reactPage.on('console', (msg) => {
+      if (msg.type() === 'error') reactErrors.push(msg.text());
+    });
+
+    await reactPage.goto(`${origin}/react`);
+    const reactActive = reactPage.getByTestId('react-embed-active');
+    const reactInert = reactPage.getByTestId('react-embed-inert');
+    await reactActive
+      .getByTestId('file-link-chip')
+      .filter({ hasText: 'report.ts:12-28' })
+      .waitFor();
+    await reactInert.getByText('Embed File Link Session').waitFor();
+    assert.equal(await reactInert.getByTestId('file-link-chip').count(), 0);
+
+    await reactActive.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).click();
+    await reactActive.getByTestId('file-link-chip').filter({ hasText: 'guide.md:5' }).click();
+    await reactActive.getByTestId('file-link-chip').filter({ hasText: 'index.html' }).click();
+
+    const reactParsed = JSON.parse(
+      (await reactPage.getByTestId('react-open-log').textContent()) || '[]',
+    );
+    assert.deepEqual(reactParsed, [expectedRange, expectedSingle, expectedPlain]);
+    assert.deepEqual(reactErrors, []);
+    await reactPage.close();
+
+    // 2. Verify Vue SFC <PierSessionEmbed /> with :onOpenFile, :on-open-file, @open-file, combined, and inert mode
+    const vuePage = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    vuePage.setDefaultTimeout(10_000);
+    const vueIssues: string[] = [];
+    vuePage.on('pageerror', (err) => vueIssues.push(err.message));
+    vuePage.on('console', (msg) => {
+      if (msg.type() === 'error' || msg.type() === 'warning') {
+        if (msg.text().includes('[Vue warn]') || msg.type() === 'error') {
+          vueIssues.push(msg.text());
+        }
+      }
+    });
+
+    await vuePage.goto(`${origin}/vue`);
+    const vueProp = vuePage.getByTestId('vue-embed-prop');
+    const vueKebab = vuePage.getByTestId('vue-embed-kebab-prop');
+    const vueEmit = vuePage.getByTestId('vue-embed-emit');
+    const vueDual = vuePage.getByTestId('vue-embed-dual');
+    const vueInert = vuePage.getByTestId('vue-embed-inert');
+
+    await vueProp.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).waitFor();
+    await vueKebab.getByTestId('file-link-chip').filter({ hasText: 'guide.md:5' }).waitFor();
+    await vueEmit.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).waitFor();
+    await vueDual.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).waitFor();
+    await vueInert.getByText('Embed File Link Session').waitFor();
+    assert.equal(await vueInert.getByTestId('file-link-chip').count(), 0);
+
+    await vueProp.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).click();
+    await vueKebab.getByTestId('file-link-chip').filter({ hasText: 'guide.md:5' }).click();
+    await vueEmit.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).click();
+    await vueEmit.getByTestId('file-link-chip').filter({ hasText: 'index.html' }).click();
+    await vueDual.getByTestId('file-link-chip').filter({ hasText: 'report.ts:12-28' }).click();
+
+    assert.deepEqual(
+      JSON.parse((await vuePage.getByTestId('vue-prop-log').textContent()) || '[]'),
+      [expectedRange],
+    );
+    assert.deepEqual(
+      JSON.parse((await vuePage.getByTestId('vue-kebab-prop-log').textContent()) || '[]'),
+      [expectedSingle],
+    );
+    assert.deepEqual(
+      JSON.parse((await vuePage.getByTestId('vue-emit-log').textContent()) || '[]'),
+      [expectedRange, expectedPlain],
+    );
+    assert.deepEqual(
+      JSON.parse((await vuePage.getByTestId('vue-dual-log').textContent()) || '[]'),
+      [
+        { source: 'prop', ref: expectedRange },
+        { source: 'event', ref: expectedRange },
+      ],
+    );
+    assert.deepEqual(vueIssues, [], 'Vue page should have zero console errors or Vue warnings');
     await vuePage.close();
   },
 );

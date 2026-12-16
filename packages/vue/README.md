@@ -69,6 +69,7 @@ const selectedId = ref('');
 
 - **Scoped Slots**: Customize `user`, `answer`, `work`, `tool`, `reasoning`, `plan`, `notice`, `visualization`, and `attachment` on `MessageFlow`, plus `#leading` / `#trailing` on `RunningBar`.
 - **Clickable `@session` Mentions (`onOpenMention`)**: Pass `:on-open-mention` on `MessageFlow`, `PierSessionEmbed`, or `SubmissionPreview` to handle clicked `@Title` mention chips consistently with `@ai-pier/react`.
+- **Clickable `file://` Artifact Chips (`onOpenFile` / `@open-file`)**: Pass `:onOpenFile` / `:on-open-file` or listen to `@open-file` on `PierSessionEmbed` (and `:onOpenFile` on `MessageFlow`) to receive `FileLinkRef` and open `<PierArtifactPreview />`.
 - **Single-Block Embedding (`MessageBlock`)**: Keep your existing chat list/pagination and delegate individual messages, tool records, and custom cards to `MessageBlock`.
 - **Custom Card Registry (`createPierCards`)**: Register Vue components per `(type, version)` globally via `app.use(extensions)` or per session via `:extensions`.
 - **HTML Sandbox (`HtmlPreview` + Vite Plugin / `buildHtmlRuntime`)**: In Vite apps, add `pierHtmlRuntimePlugin()` from `@ai-pier/vue/vite` (`{ outDir?: string; base?: string }`, default `pier-html`) to serve QuickJS runtime assets with strict CSP in dev/preview and emit them on build automatically; for custom bundlers, call `await buildHtmlRuntime(distDir)` from `@ai-pier/vue/build-html-runtime`.

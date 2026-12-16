@@ -18,6 +18,7 @@ import { applyLiveConversation } from '@ai-pier/core/live';
 import { advanceTranscript, prependTranscript } from '@ai-pier/core/timeline';
 import { PierClient, PierClientError, type SharedEventStream } from '@ai-pier/sdk';
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
+import type { FileLinkRef } from './flow/file-link.ts';
 import { RunningBar } from './RunningBar.tsx';
 import {
   ACCEPT_COMPOSER_IMAGES,
@@ -100,6 +101,8 @@ export interface PierSessionEmbedProps {
   onSent?: (receipt: Receipt) => void;
   /** Invoked when the user clicks an inline or trailing @session mention chip. */
   onOpenMention?: (mention: ParsedSessionMention) => void;
+  /** Invoked when the user clicks a `file://` inline artifact chip. */
+  onOpenFile?: (ref: FileLinkRef) => void;
   /** Fired on read/send/SSE errors. */
   onError?: (error: Error) => void;
   className?: string;
@@ -458,6 +461,7 @@ export function PierSessionEmbed({
   onTokenExpired,
   onSent,
   onOpenMention,
+  onOpenFile,
   onError,
   className,
 }: PierSessionEmbedProps) {
@@ -1185,6 +1189,7 @@ export function PierSessionEmbed({
               htmlRuntimeAssets={htmlRuntimeAssets}
               renderers={renderers}
               onOpenMention={onOpenMention}
+              onOpenFile={onOpenFile}
             />
             <RunningBar activity={detail.session.activity} turns={projectedTurns} />
           </div>

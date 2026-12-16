@@ -63,6 +63,7 @@ import '@ai-pier/react/styles.css';
 
 - **Typed Renderers (`renderers`)**: Override or wrap `user`, `answer`, `work`, `reasoning`, `tool`, `plan`, `notice`, `visualization`, or `attachment`. Return `undefined` to keep the preset or `null` to hide a block.
 - **Clickable `@session` Mentions (`onOpenMention`)**: `<MessageFlow />` automatically strips raw `<pier-mentions>` envelopes and renders referenced `@Title` tokens as clean clickable chips; handle `onOpenMention={(mention) => ...}` to open a preview drawer or jump to the referenced session.
+- **Clickable `file://` Artifact Chips (`onOpenFile`)**: Pass `onOpenFile={(ref) => ...}` on `<MessageFlow />` or `<PierSessionEmbed />` to receive parsed `FileLinkRef` (`path`, `name`, `startLine`, `endLine`, `rawHref`) and open `<PierArtifactPreview />` directly.
 - **Lazy Tool Bodies (`toolBodyLoader`)**: Pair with `read(id, { toolBodies: 'on-demand' })` to fetch large tool inputs/outputs only when expanded.
 - **Authorized Media (`PierImageLoader`)**: Pass a `PierClient` directly or implement `image(sessionId, key, { size, signal })` backed by your own media/auth service.
 - **Interactive Cards (`CardHost`)**: Wrap `<MessageFlow />` in `<CardHost onReply={...} onOpen={...} canOpen={...} />` so interactive cards delegate replies and navigation back to your host.
