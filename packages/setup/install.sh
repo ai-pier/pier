@@ -34,7 +34,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --hub <origin>          Hub origin URL to pair with after installation
+  --hub <origin>          Hub URL to pair with after installation (supports path-prefix reverse proxies)
   --pair <code>           One-time pairing code from the Hub (requires --hub)
   --invitation <link>     Full pier://pair invitation link
   --token <token>         Bearer token for direct Hub enrollment (requires --hub)

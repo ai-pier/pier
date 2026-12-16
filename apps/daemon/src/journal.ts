@@ -13,9 +13,10 @@ import type {
   SessionGrantSummary,
   SessionMcpProvider,
   SessionShare,
+  SessionVisibility,
   ShareMode,
 } from '@ai-pier/core';
-import { PierError, shareIdPattern } from '@ai-pier/core';
+import { isPermissionModeWithinCeiling, PierError, shareIdPattern } from '@ai-pier/core';
 import { accessTokenKey, pierDatabase, requirePrivateStateDirectory } from '@ai-pier/core/local';
 
 interface Entry {
@@ -48,6 +49,18 @@ export interface ShareGrant {
 }
 export interface StoredSessionShare extends SessionShare {
   verifier: string;
+}
+export interface SessionPermissionLock {
+  sessionId: string;
+  maxPermissionMode: string;
+  lockedAt: string;
+}
+export interface SessionIsolationMetadata {
+  sessionId: string;
+  visibility: SessionVisibility;
+  ephemeral: boolean;
+  delegatedOwnerId?: string;
+  updatedAt: string;
 }
 export class SendJournal {
   private readonly db: DatabaseSync;
@@ -112,6 +125,18 @@ export class SendJournal {
       CREATE TABLE IF NOT EXISTS session_permissions (
         session_id TEXT PRIMARY KEY,
         permission_mode TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_permission_locks (
+        session_id TEXT PRIMARY KEY,
+        max_permission_mode TEXT NOT NULL,
+        locked_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_isolation (
+        session_id TEXT PRIMARY KEY,
+        visibility TEXT NOT NULL DEFAULT 'normal' CHECK(visibility IN ('normal','hidden')),
+        ephemeral INTEGER NOT NULL DEFAULT 0 CHECK(ephemeral IN (0, 1)),
+        delegated_owner_id TEXT,
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
@@ -203,6 +228,8 @@ export class SendJournal {
     const id = sessionId.trim();
     const permissionMode = mode.trim();
     if (!id || !permissionMode) return;
+    const lock = this.sessionPermissionLock(id);
+    if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.maxPermissionMode)) return;
     this.db
       .prepare(
         'INSERT OR REPLACE INTO session_permissions(session_id,permission_mode,updated_at) VALUES(?,?,?)',
@@ -216,6 +243,184 @@ export class SendJournal {
     return this.db
       .prepare('SELECT permission_mode FROM session_permissions WHERE session_id=?')
       .get(id)?.permission_mode as string | undefined;
+  }
+
+  /**
+   * Persist an unbreakable per-session permission mode ceiling.
+   * Once locked, the ceiling can never be raised or cleared (only kept or tightened).
+   */
+  lockSessionPermissionMode(sessionId: string, maxPermissionMode: string): SessionPermissionLock {
+    const id = sessionId.trim();
+    const mode = maxPermissionMode.trim();
+    if (!id || !mode) {
+      throw new PierError('invalid_request', '会话标识和权限上限模式不能为空。', 400);
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare(
+          'SELECT max_permission_mode, locked_at FROM session_permission_locks WHERE session_id=?',
+        )
+        .get(id) as { max_permission_mode: string; locked_at: string } | undefined;
+      if (existing) {
+        if (!isPermissionModeWithinCeiling(mode, existing.max_permission_mode)) {
+          throw new PierError(
+            'permission_locked',
+            '该会话已锁定权限上限，无法解除或提高权限等级。',
+            403,
+          );
+        }
+        if (mode === existing.max_permission_mode) {
+          this.db.exec('COMMIT');
+          return {
+            sessionId: id,
+            maxPermissionMode: existing.max_permission_mode,
+            lockedAt: existing.locked_at,
+          };
+        }
+        const now = new Date().toISOString();
+        this.db
+          .prepare(
+            'UPDATE session_permission_locks SET max_permission_mode=?, locked_at=? WHERE session_id=?',
+          )
+          .run(mode, now, id);
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO session_permissions(session_id,permission_mode,updated_at) VALUES(?,?,?)',
+          )
+          .run(id, mode, now);
+        this.db.exec('COMMIT');
+        return { sessionId: id, maxPermissionMode: mode, lockedAt: now };
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          'INSERT INTO session_permission_locks(session_id,max_permission_mode,locked_at) VALUES(?,?,?)',
+        )
+        .run(id, mode, now);
+      this.db.exec('COMMIT');
+      return { sessionId: id, maxPermissionMode: mode, lockedAt: now };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  sessionPermissionLock(sessionId: string): SessionPermissionLock | undefined {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const row = this.db
+      .prepare(
+        'SELECT session_id, max_permission_mode, locked_at FROM session_permission_locks WHERE session_id=?',
+      )
+      .get(id) as
+      | { session_id: string; max_permission_mode: string; locked_at: string }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      sessionId: row.session_id,
+      maxPermissionMode: row.max_permission_mode,
+      lockedAt: row.locked_at,
+    };
+  }
+
+  allSessionPermissionLocks(): Map<string, SessionPermissionLock> {
+    const rows = this.db
+      .prepare('SELECT session_id, max_permission_mode, locked_at FROM session_permission_locks')
+      .all() as Array<{ session_id: string; max_permission_mode: string; locked_at: string }>;
+    const out = new Map<string, SessionPermissionLock>();
+    for (const row of rows) {
+      out.set(row.session_id, {
+        sessionId: row.session_id,
+        maxPermissionMode: row.max_permission_mode,
+        lockedAt: row.locked_at,
+      });
+    }
+    return out;
+  }
+
+  /** Persist host-side session visibility, ephemeral flag, and delegated owner without touching native transcripts. */
+  setSessionIsolation(
+    sessionId: string,
+    input: {
+      visibility?: SessionVisibility;
+      ephemeral?: boolean;
+      delegatedOwnerId?: string;
+    },
+  ): SessionIsolationMetadata {
+    const id = sessionId.trim();
+    if (!id) throw new PierError('invalid_request', '会话标识不能为空。', 400);
+    const visibility: SessionVisibility = input.visibility === 'hidden' ? 'hidden' : 'normal';
+    const ephemeral = input.ephemeral === true;
+    const delegatedOwnerId = input.delegatedOwnerId?.trim() || undefined;
+    if (delegatedOwnerId && delegatedOwnerId.length > 256) {
+      throw new PierError('invalid_request', 'delegatedOwnerId 过长。', 400);
+    }
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO session_isolation(session_id, visibility, ephemeral, delegated_owner_id, updated_at)
+         VALUES(?,?,?,?,?)`,
+      )
+      .run(id, visibility, ephemeral ? 1 : 0, delegatedOwnerId ?? null, updatedAt);
+    return {
+      sessionId: id,
+      visibility,
+      ephemeral,
+      ...(delegatedOwnerId && { delegatedOwnerId }),
+      updatedAt,
+    };
+  }
+
+  sessionIsolation(sessionId: string): SessionIsolationMetadata | undefined {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const row = this.db
+      .prepare(
+        'SELECT session_id, visibility, ephemeral, delegated_owner_id, updated_at FROM session_isolation WHERE session_id=?',
+      )
+      .get(id) as
+      | {
+          session_id: string;
+          visibility: SessionVisibility;
+          ephemeral: number;
+          delegated_owner_id: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      sessionId: row.session_id,
+      visibility: row.visibility,
+      ephemeral: row.ephemeral === 1,
+      ...(row.delegated_owner_id && { delegatedOwnerId: row.delegated_owner_id }),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  allSessionIsolations(): Map<string, SessionIsolationMetadata> {
+    const rows = this.db
+      .prepare(
+        'SELECT session_id, visibility, ephemeral, delegated_owner_id, updated_at FROM session_isolation',
+      )
+      .all() as Array<{
+      session_id: string;
+      visibility: SessionVisibility;
+      ephemeral: number;
+      delegated_owner_id: string | null;
+      updated_at: string;
+    }>;
+    const out = new Map<string, SessionIsolationMetadata>();
+    for (const row of rows) {
+      out.set(row.session_id, {
+        sessionId: row.session_id,
+        visibility: row.visibility,
+        ephemeral: row.ephemeral === 1,
+        ...(row.delegated_owner_id && { delegatedOwnerId: row.delegated_owner_id }),
+        updatedAt: row.updated_at,
+      });
+    }
+    return out;
   }
 
   issueAccessLink() {

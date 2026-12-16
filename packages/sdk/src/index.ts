@@ -9,17 +9,24 @@ export {
   formatMentionEnvelope,
   isAttentionSession,
   isDismissibleAttention,
+  isPermissionModeWithinCeiling,
   isPierTurnTerminal,
+  isReadOnlyPermissionMode,
   isRecentFailedSession,
   isSessionAttentionDismissed,
   nativeProviderId,
   parseMentionEnvelope,
+  permissionPrivilegeRank,
+  permissionSemanticTier,
   providerIdPattern,
   providerWireApis,
   replyImageLimits,
+  resolveInheritedPermissionMode,
   resolveMentionSummaryNeed,
+  resolvePermissionModeForCeiling,
   sessionMentionLimits,
   sessionMentionModes,
+  sessionVisibilities,
   sessionWaitTargets,
   shareIdPattern,
   shareModes,
@@ -33,12 +40,14 @@ export type {
   AttentionSnapshot,
   ComputeSessionAttentionOptions,
   ParsedSessionMention,
+  PermissionSemanticTier,
   ReplyImage,
   ResolvedSessionMention,
   SessionArtifact,
   SessionArtifactKind,
   SessionMention,
   SessionMentionMode,
+  SessionVisibility,
 } from '@ai-pier/core';
 import type {
   CollaborationFilter,
@@ -86,6 +95,7 @@ import type {
   SessionShare,
   SessionShareStatus,
   SessionStatusSummary,
+  SessionVisibility,
   SessionWaitResult,
   SessionWaitUntil,
   ShareLoginResult,
@@ -181,6 +191,14 @@ export interface CreateSessionOptions {
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
   pluginData?: Record<string, unknown>;
+  /** Optional immutable server-enforced permission mode ceiling (e.g. `'read-only'`, `'plan'`, `'ask'`). */
+  maxPermissionMode?: string;
+  /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
+  visibility?: SessionVisibility;
+  /** Marks the session as temporary/ephemeral. */
+  ephemeral?: boolean;
+  /** Optional delegated principal ID for restricted read-only access (admin only on create). */
+  delegatedOwnerId?: string;
 }
 
 export interface ForkSessionOptions {
@@ -189,6 +207,14 @@ export interface ForkSessionOptions {
   settings?: ReplySettings;
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
+  /** Optional immutable server-enforced permission mode ceiling for the forked session. */
+  maxPermissionMode?: string;
+  /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
+  visibility?: SessionVisibility;
+  /** Marks the forked session as temporary/ephemeral. */
+  ephemeral?: boolean;
+  /** Optional delegated principal ID (admin, or self for read-only fork). */
+  delegatedOwnerId?: string;
   signal?: AbortSignal;
 }
 
@@ -278,10 +304,12 @@ export class PierClient {
   private readonly token: string;
   private readonly transport: typeof fetch;
   private catalog?: { etag: string; data: SessionList };
+  private catalogWithHidden?: { etag: string; data: SessionList };
   private catalogRequest = 0;
   private catalogReceived = 0;
+  private catalogWithHiddenReceived = 0;
   constructor(options: { baseUrl?: string; token?: string; fetch?: typeof fetch } = {}) {
-    this.base = (options.baseUrl ?? '').replace(/\/$/, '');
+    this.base = (options.baseUrl ?? '').replace(/\/+$/, '');
     this.token = options.token ?? '';
     this.transport = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
@@ -592,11 +620,16 @@ export class PierClient {
       );
     return () => stream.close();
   }
-  async list({ signal }: { signal?: AbortSignal } = {}): Promise<SessionList> {
-    const previous = this.catalog;
+  async list({
+    signal,
+    includeHidden,
+  }: { signal?: AbortSignal; includeHidden?: boolean } = {}): Promise<SessionList> {
+    const withHidden = includeHidden === true;
+    const path = withHidden ? '/api/sessions?includeHidden=true' : '/api/sessions';
+    const previous = withHidden ? this.catalogWithHidden : this.catalog;
     const request = ++this.catalogRequest;
     const response = await this.response(
-      '/api/sessions',
+      path,
       { signal, headers: previous && { 'If-None-Match': previous.etag } },
       !!previous,
     );
@@ -604,20 +637,32 @@ export class PierClient {
     if (response.status === 304) {
       if (!previous || etag !== previous.etag)
         throw new PierClientError('invalid_revision', '会话目录版本与缓存不一致。', 502);
-      this.catalogReceived = Math.max(this.catalogReceived, request);
+      if (withHidden) {
+        this.catalogWithHiddenReceived = Math.max(this.catalogWithHiddenReceived, request);
+      } else {
+        this.catalogReceived = Math.max(this.catalogReceived, request);
+      }
       return structuredClone(previous.data);
     }
     const data = (await response.json()) as SessionList;
     signal?.throwIfAborted();
     // A slower response must not overwrite a snapshot from a later read.
-    if (request > this.catalogReceived) {
+    if (withHidden) {
+      if (request > this.catalogWithHiddenReceived) {
+        this.catalogWithHiddenReceived = request;
+        this.catalogWithHidden = etag ? { etag, data: structuredClone(data) } : undefined;
+      }
+    } else if (request > this.catalogReceived) {
       this.catalogReceived = request;
       this.catalog = etag ? { etag, data: structuredClone(data) } : undefined;
     }
     return data;
   }
-  refreshCatalog(options: { signal?: AbortSignal } = {}) {
-    return this.request<SessionList>('/api/sessions/refresh', { ...options, method: 'POST' });
+  refreshCatalog(options: { includeHidden?: boolean; signal?: AbortSignal } = {}) {
+    const path = options.includeHidden
+      ? '/api/sessions/refresh?includeHidden=true'
+      : '/api/sessions/refresh';
+    return this.request<SessionList>(path, { signal: options.signal, method: 'POST' });
   }
   devices(options: { signal?: AbortSignal } = {}) {
     return this.request<PierWorkspace>('/api/devices', options);
@@ -753,7 +798,17 @@ export class PierClient {
       options && !Array.isArray(options)
         ? (options as CreateSessionOptions)
         : { images: options as readonly ReplyImage[] | undefined, settings: legacySettings };
-    const { images, settings, mentions, pierMcp, pluginData } = creation;
+    const {
+      images,
+      settings,
+      mentions,
+      pierMcp,
+      pluginData,
+      maxPermissionMode,
+      visibility,
+      ephemeral,
+      delegatedOwnerId,
+    } = creation;
     return this.request<Receipt>('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -766,6 +821,10 @@ export class PierClient {
         ...(settings && { settings }),
         ...(mentions?.length && { mentions }),
         ...(pierMcp && { pierMcp }),
+        ...(maxPermissionMode !== undefined && { maxPermissionMode }),
+        ...(visibility !== undefined && { visibility }),
+        ...(ephemeral !== undefined && { ephemeral }),
+        ...(delegatedOwnerId !== undefined && { delegatedOwnerId }),
         pluginData,
       }),
     });
@@ -850,6 +909,14 @@ export class PierClient {
         ...(options.settings && { settings: options.settings }),
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.pierMcp && { pierMcp: options.pierMcp }),
+        ...(options.maxPermissionMode !== undefined && {
+          maxPermissionMode: options.maxPermissionMode,
+        }),
+        ...(options.visibility !== undefined && { visibility: options.visibility }),
+        ...(options.ephemeral !== undefined && { ephemeral: options.ephemeral }),
+        ...(options.delegatedOwnerId !== undefined && {
+          delegatedOwnerId: options.delegatedOwnerId,
+        }),
       }),
     }).catch((error: unknown) => {
       if (error instanceof PierClientError || options.signal?.aborted) throw error;

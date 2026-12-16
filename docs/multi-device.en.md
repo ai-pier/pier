@@ -14,7 +14,7 @@ Designate one always-on machine as the **Hub** and connect laptops, workstations
 ## 1. Start the Hub & Create an Invitation
 
 1. Start Pier from source (`bash start-device.sh`) or via the [installer](../packages/setup/README.md). Press `Enter` at the first-run pairing prompt.
-2. Expose `127.0.0.1:4477` through an HTTPS reverse proxy that forwards WebSocket upgrades on `/api/device-link` and streams SSE on `/api/events` without buffering.
+2. Expose `127.0.0.1:4477` through an HTTPS reverse proxy that forwards WebSocket upgrades on `/api/device-link` and `/api/device-stream` and streams SSE on `/api/events` without buffering. Both root origins (`https://pier.example`) and clean path-prefix reverse-proxy URLs (`https://host.example/pier-hub`, with the proxy stripping the prefix before forwarding upstream; `..`, `//`, queries, and hashes are rejected) are supported end-to-end.
 3. If your HTTPS proxy uses a self-signed certificate, set `PIER_PUBLIC_CERT` to the absolute path of the PEM certificate before starting the hub. Pairing links will embed the public key pin so nodes verify the hub before sending credentials.
 4. Generate a 10-minute one-time pairing link either from **Devices** in the Web UI or via CLI:
 

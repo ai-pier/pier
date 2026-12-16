@@ -7,8 +7,9 @@ Portable one-command setup CLI and bootstrap script (`npx @ai-pier/setup` / `ins
 ## Quick Start (Online via npm)
 
 ```sh
-# Install & pair directly with a managed Hub using a one-time pair code
+# Install & pair directly with a managed Hub (root domain or reverse-proxy path prefix)
 npx @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234
+npx @ai-pier/setup --hub https://hub.example.com/pier-hub --pair ABCD-1234
 
 # Install & start a standalone local Pier workspace (headless SSH)
 npx @ai-pier/setup --no-open
@@ -38,8 +39,9 @@ bash install.sh --no-open
 适用于 Intel 与 ARM 64 位 macOS / Linux 的一键引导包（支持 `npx @ai-pier/setup` 与离线 `install.sh`）。入口脚本零第三方依赖且兼容 Node.js 18/20/22/24，会自动检测本机 Node.js `>= 24.12` 或下载隔离的 Node 24 运行环境，安装 `@ai-pier/cli` 并在传入 `--hub` / `--pair` 时自动完成入网配对。
 
 ```sh
-# 一键安装并配对接入汇总中心
+# 一键安装并配对接入汇总中心（支持根域名或反代路径前缀）
 npx @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234
+npx @ai-pier/setup --hub https://hub.example.com/pier-hub --pair ABCD-1234
 
 # 仅安装并启动本机独立工作区（无头 SSH 推荐 --no-open）
 npx @ai-pier/setup --no-open

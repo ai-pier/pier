@@ -15,7 +15,7 @@ export interface HubPrincipal {
   metadata?: Record<string, unknown>;
 }
 
-export type HubSessionAction = 'read' | 'reply' | 'manage' | 'mention';
+export type HubSessionAction = 'read' | 'reply' | 'manage' | 'mention' | 'fork-readonly';
 
 export interface HubSessionAuthContext {
   sessionId: string;

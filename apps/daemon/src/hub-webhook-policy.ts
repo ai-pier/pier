@@ -63,7 +63,7 @@ export interface WebhookHubPolicyOptions {
   authResolveUrl?: string;
   /** HTTP POST endpoint receiving `{ bearerToken, deviceId, name }` and returning `{ ownerId, name? } | { ownerId: null }`. */
   enrollAuthUrl?: string;
-  /** HTTP POST endpoint receiving `{ principal, action, sessionId, deviceId, ownerId }` and returning `{ allowed: boolean }`. */
+  /** HTTP POST endpoint receiving `{ principal, action, sessionId, deviceId, ownerId }` (`action`: `'read' | 'reply' | 'manage' | 'mention' | 'fork-readonly'`) and returning `{ allowed: boolean }`. */
   sessionAclUrl?: string;
   /** HTTP POST endpoint receiving `{ principal, action, pluginId, resourceType, resourceId, ownerId, scopeKey }` and returning `{ allowed: boolean }`. */
   resourceAclUrl?: string;

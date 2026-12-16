@@ -2,6 +2,8 @@ import WebSocket from 'ws';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
 import {
   agentIdPattern,
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
   pierMcpAccessModes,
   PierError,
   nativeProviderId,
@@ -35,7 +37,7 @@ import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import {
   connection,
   fromRpc,
-  hubOrigin,
+  hubWsUrl,
   historyCursor,
   historyTurns,
   imagesSchema,
@@ -257,9 +259,7 @@ export class DeviceNode {
     const hub = this.store.joined();
     if (!hub) return;
     this.setConnectionState('connecting');
-    const url = new URL(hubOrigin(hub.origin));
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    url.pathname = '/api/device-link';
+    const url = hubWsUrl(hub.origin, '/api/device-link');
     const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
     const socket = new WebSocket(url, {
       ...(agent && { agent }),
@@ -478,9 +478,7 @@ export class DeviceNode {
       const validatedParams = validateStreamParams(p.params);
       const maxBufferedBytes = normalizeMaxBufferedBytes(p.maxBufferedBytes);
       const idleTimeoutMs = normalizeIdleTimeoutMs(p.idleTimeoutMs);
-      const url = new URL(hubOrigin(hub.origin));
-      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-      url.pathname = '/api/device-stream';
+      const url = hubWsUrl(hub.origin, '/api/device-stream');
       const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
       const streamSocket = new WebSocket(url, {
         ...(agent && { agent }),
@@ -493,28 +491,50 @@ export class DeviceNode {
         handshakeTimeout: 10_000,
       });
 
-      await new Promise<void>((resolve, reject) => {
+      const abortController = new AbortController();
+      let streamRef: WebSocketDeviceStream | undefined;
+      const stream = await new Promise<WebSocketDeviceStream>((resolve, reject) => {
         let settled = false;
-        const finish = (err?: Error) => {
+        const finish = (err?: Error, opened?: WebSocketDeviceStream) => {
           if (settled) return;
           settled = true;
           streamSocket.off('open', onOpen);
           streamSocket.off('unexpected-response', onUnexpected);
           streamSocket.off('error', onError);
           streamSocket.off('close', onClose);
-          if (err) {
+          if (err || !opened) {
             agent?.destroy();
             try {
               streamSocket.terminate();
             } catch {
               /* ignore */
             }
-            reject(err);
+            reject(err ?? new PierError('stream_connect_failed', '数据流连接失败。', 502));
           } else {
-            resolve();
+            resolve(opened);
           }
         };
-        const onOpen = () => finish();
+        const onOpen = () => {
+          // Attach WebSocketDeviceStream synchronously during 'open' so any WebSocket frames
+          // coalesced with the HTTP 101 response (common behind reverse proxies) are buffered
+          // instead of dropped before listeners bind on the next microtask.
+          const opened = new WebSocketDeviceStream({
+            streamId: p.streamId,
+            deviceId: this.store.id,
+            pluginId: p.pluginId,
+            streamType: p.streamType,
+            socket: streamSocket,
+            maxBufferedBytes,
+            idleTimeoutMs,
+            onCleanup: () => {
+              if (streamRef) this.activeStreams.delete(streamRef);
+              agent?.destroy();
+              abortController.abort();
+            },
+          });
+          streamRef = opened;
+          finish(undefined, opened);
+        };
         const onUnexpected = (_req: unknown, res: { statusCode?: number; resume(): void }) => {
           const status = res.statusCode ?? 502;
           res.resume();
@@ -539,28 +559,10 @@ export class DeviceNode {
       });
 
       if (this.closed || !this.ready) {
-        agent?.destroy();
-        streamSocket.terminate();
+        stream.terminate(4001, 'device link closed');
         throw new PierError('device_offline', '设备控制链路已中断。', 503);
       }
 
-      const abortController = new AbortController();
-      let streamRef: WebSocketDeviceStream | undefined;
-      const stream = new WebSocketDeviceStream({
-        streamId: p.streamId,
-        deviceId: this.store.id,
-        pluginId: p.pluginId,
-        streamType: p.streamType,
-        socket: streamSocket,
-        maxBufferedBytes,
-        idleTimeoutMs,
-        onCleanup: () => {
-          if (streamRef) this.activeStreams.delete(streamRef);
-          agent?.destroy();
-          abortController.abort();
-        },
-      });
-      streamRef = stream;
       this.activeStreams.add(stream);
       try {
         const pending = handler(stream, {
@@ -715,15 +717,32 @@ export class DeviceNode {
         pierMcp: z.enum(pierMcpAccessModes).optional(),
       }),
       async (p) => {
+        const parentLock = this.journal.sessionPermissionLock(p.id);
+        let effectiveSettings = p.settings;
+        if (parentLock) {
+          if (
+            p.settings?.permissionMode &&
+            !isPermissionModeWithinCeiling(p.settings.permissionMode, parentLock.maxPermissionMode)
+          ) {
+            throw new PierError(
+              'permission_locked',
+              '源会话已锁定权限上限，Fork 不得突破该上限。',
+              403,
+            );
+          }
+          if (!p.settings?.permissionMode) {
+            effectiveSettings = { ...p.settings, permissionMode: parentLock.maxPermissionMode };
+          }
+        }
         const prepared = await this.service.prepareFork(p.id, {
           text: p.text,
           images: p.images,
-          settings: p.settings,
+          settings: effectiveSettings,
           pierMcp: p.pierMcp,
           requestId: p.requestId,
         });
         const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
-        return this.journal.dispatch(
+        const receipt = await this.journal.dispatch(
           prepared.session,
           p.text ?? '',
           p.requestId,
@@ -739,12 +758,16 @@ export class DeviceNode {
             cwd: prepared.cwd,
             kind: 'fork',
             images: fingerprints,
-            settings: p.settings,
+            settings: effectiveSettings,
             creation: true,
             sourceSession: p.id,
             pierMcp: p.pierMcp,
           },
         );
+        if (parentLock && receipt.sessionId) {
+          this.journal.lockSessionPermissionMode(receipt.sessionId, parentLock.maxPermissionMode);
+        }
+        return receipt;
       },
     );
     serve('html', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({
@@ -780,13 +803,34 @@ export class DeviceNode {
       }) => {
         if (!p.text.trim() && !p.images?.length)
           throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+        const lock = this.journal.sessionPermissionLock(p.id);
+        if (
+          lock &&
+          p.settings?.permissionMode &&
+          !isPermissionModeWithinCeiling(p.settings.permissionMode, lock.maxPermissionMode)
+        ) {
+          throw new PierError(
+            'permission_locked',
+            '该会话已锁定权限上限，禁止超出锁定权限模式。',
+            403,
+          );
+        }
         const rememberedPermission =
           p.delivery || p.settings?.permissionMode
             ? undefined
             : this.journal.sessionPermissionMode(p.id);
-        const effectiveSettings = rememberedPermission
-          ? { ...p.settings, permissionMode: rememberedPermission }
-          : p.settings;
+        const effectivePermission =
+          p.settings?.permissionMode ??
+          (lock
+            ? rememberedPermission &&
+              isPermissionModeWithinCeiling(rememberedPermission, lock.maxPermissionMode)
+              ? rememberedPermission
+              : lock.maxPermissionMode
+            : rememberedPermission);
+        const effectiveSettings =
+          !p.delivery && effectivePermission
+            ? { ...p.settings, permissionMode: effectivePermission }
+            : p.settings;
         const prepared = await this.service.prepareSend(
           p.id,
           p.text,
@@ -844,6 +888,14 @@ export class DeviceNode {
         requestId,
       }),
       async (p) => {
+        const lock = this.journal.sessionPermissionLock(p.id);
+        if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && p.decision === 'accept') {
+          throw new PierError(
+            'permission_locked',
+            '该会话已锁定为只读权限上限，禁止批准提权或写入操作。',
+            403,
+          );
+        }
         const prepared = await this.service.prepareDecision(p.id, p.key, p.decision);
         return this.journal.dispatch(
           p.id,

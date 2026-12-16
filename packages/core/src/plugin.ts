@@ -289,7 +289,7 @@ export interface PluginPrincipal {
   metadata?: Record<string, unknown>;
 }
 export type PluginResourceAction = 'read' | 'write' | 'manage';
-export type PluginSessionAction = 'read' | 'reply' | 'manage' | 'mention';
+export type PluginSessionAction = 'read' | 'reply' | 'manage' | 'mention' | 'fork-readonly';
 export interface PluginRuntimeRoot {
   agent: Agent;
   label: string;

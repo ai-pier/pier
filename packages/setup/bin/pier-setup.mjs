@@ -29,7 +29,7 @@ export function formatHelp(version = '0.1.0') {
     '  pier-setup [options]',
     '',
     'Options:',
-    '  --hub <origin>          Hub origin URL (e.g. https://hub.example.com)',
+    '  --hub <origin>          Hub origin URL (e.g. https://hub.example.com or https://hub.example.com/pier-hub)',
     '  --pair <code>           One-time pairing code issued by the Hub (requires --hub)',
     '  --invitation <link>     Full pier://pair invitation link',
     '  --token <token>         Host auth Bearer token for direct enrollment (requires --hub)',
@@ -44,6 +44,7 @@ export function formatHelp(version = '0.1.0') {
     '',
     'Examples:',
     '  npx @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234',
+    '  npx @ai-pier/setup --hub https://hub.example.com/pier-hub --pair ABCD-1234',
     '  npx @ai-pier/setup --registry https://registry.npmmirror.com --no-open',
   ].join('\n');
 }

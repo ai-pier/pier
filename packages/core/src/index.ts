@@ -116,6 +116,8 @@ export interface NativeSession {
   cwd: string;
   updatedAt: string;
 }
+export const sessionVisibilities = ['normal', 'hidden'] as const;
+export type SessionVisibility = (typeof sessionVisibilities)[number];
 /** Source-owned IDs keep their original spelling, including identifiers from existing links. */
 export const nativeIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
 export interface Session extends NativeSession {
@@ -123,6 +125,12 @@ export interface Session extends NativeSession {
   pierMcp?: PierMcpAccess;
   /** Bound proxy provider profile ID; absent means native runtime default. */
   provider?: string;
+  /** Session visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden=true`). */
+  visibility?: SessionVisibility;
+  /** Marks a temporary/ephemeral session (e.g., an exploratory read-only fork). */
+  ephemeral?: boolean;
+  /** Server-enforced immutable permission mode ceiling when locked. */
+  maxPermissionMode?: string;
   /** Remote node identity; absent for the local device. */
   device?: {
     id: string;
@@ -295,19 +303,79 @@ export interface PermissionMode {
   isDefault?: boolean;
   requiresConfirmation?: boolean;
 }
-type PermissionSemanticTier = 'full' | 'auto' | 'plan' | 'ask' | 'deny';
+export type PermissionSemanticTier = 'full' | 'auto' | 'plan' | 'ask' | 'deny';
 const permissionSemanticTiers: Readonly<Record<PermissionSemanticTier, readonly string[]>> = {
   full: ['full-access', 'bypassPermissions', 'turbo', 'danger-full-access'],
   auto: ['auto-review', 'auto', 'acceptEdits', 'accept-edits'],
-  plan: ['plan'],
+  plan: ['plan', 'read-only'],
   ask: ['ask-user', 'default', 'manual', 'ask'],
   deny: ['dontAsk'],
 };
-function permissionTierOf(mode: string): PermissionSemanticTier | undefined {
+const permissionTierPrivilegeRank: Readonly<Record<PermissionSemanticTier, number>> = {
+  plan: 0,
+  deny: 0,
+  ask: 1,
+  auto: 2,
+  full: 3,
+};
+export function permissionSemanticTier(
+  mode: string | undefined,
+): PermissionSemanticTier | undefined {
+  const normalized = mode?.trim();
+  if (!normalized) return undefined;
   for (const [tier, ids] of Object.entries(permissionSemanticTiers) as Array<
     [PermissionSemanticTier, readonly string[]]
   >) {
-    if (ids.includes(mode)) return tier;
+    if (ids.includes(normalized)) return tier;
+  }
+  return undefined;
+}
+/**
+ * Return the semantic privilege rank for a permission mode:
+ * `0` = read-only (`read-only` / `plan` / `dontAsk`), `1` = `ask`, `2` = `auto`, `3` = `full-access`.
+ * Unknown modes return `undefined` so ceiling checks fail closed.
+ */
+export function permissionPrivilegeRank(mode: string | undefined): number | undefined {
+  const tier = permissionSemanticTier(mode);
+  return tier ? permissionTierPrivilegeRank[tier] : undefined;
+}
+/** True when `mode` belongs to the lowest read-only privilege tier (`read-only` / `plan` / `dontAsk`). */
+export function isReadOnlyPermissionMode(mode: string | undefined): boolean {
+  return permissionPrivilegeRank(mode) === 0;
+}
+/**
+ * Check whether `requestedMode` does not exceed an immutable `maxPermissionMode` ceiling.
+ * Fails closed: unrecognized modes are rejected unless identical to `maxPermissionMode`.
+ */
+export function isPermissionModeWithinCeiling(
+  requestedMode: string | undefined,
+  maxPermissionMode: string,
+): boolean {
+  const max = maxPermissionMode.trim();
+  const req = requestedMode?.trim();
+  if (!max || !req) return false;
+  if (req === max) return true;
+  const maxRank = permissionPrivilegeRank(max);
+  const reqRank = permissionPrivilegeRank(req);
+  if (maxRank === undefined || reqRank === undefined) return false;
+  return reqRank <= maxRank;
+}
+/**
+ * Resolve a concrete runtime permission mode compatible with `ceiling` without ever escalating above it.
+ */
+export function resolvePermissionModeForCeiling(
+  ceiling: string,
+  targetModes: readonly PermissionMode[],
+): string | undefined {
+  const max = ceiling.trim();
+  if (!max || targetModes.length === 0) return undefined;
+  const exact = targetModes.find((mode) => mode.id === max);
+  if (exact) return exact.id;
+  const inherited = resolveInheritedPermissionMode(max, targetModes);
+  if (inherited && isPermissionModeWithinCeiling(inherited, max)) return inherited;
+  if (isReadOnlyPermissionMode(max)) {
+    const readOnlyFallback = targetModes.find((mode) => isReadOnlyPermissionMode(mode.id));
+    if (readOnlyFallback) return readOnlyFallback.id;
   }
   return undefined;
 }
@@ -324,7 +392,7 @@ export function resolveInheritedPermissionMode(
   if (!source || targetModes.length === 0) return undefined;
   const exact = targetModes.find((mode) => mode.id === source);
   if (exact) return exact.id;
-  const tier = permissionTierOf(source);
+  const tier = permissionSemanticTier(source);
   if (!tier) return undefined;
   const candidates =
     source === 'acceptEdits'
@@ -833,6 +901,9 @@ export interface SessionStatusSummary {
   cwd?: string;
   updatedAt?: string;
   activity?: Activity;
+  visibility?: SessionVisibility;
+  ephemeral?: boolean;
+  maxPermissionMode?: string;
   device?: {
     id: string;
     name: string;

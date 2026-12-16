@@ -3,6 +3,7 @@ import { Agent, request as httpsRequest } from 'node:https';
 import { connect, type ConnectionOptions } from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { PierError } from '@ai-pier/core';
+import { hubUrl } from './device-wire.ts';
 
 export function certificatePin(pem: string | Buffer) {
   const key = new X509Certificate(pem).publicKey.export({ type: 'spki', format: 'der' });
@@ -50,9 +51,10 @@ export async function hubPost(
   body: unknown,
   options: { pin?: string; headers?: Record<string, string> } = {},
 ) {
+  const target = hubUrl(origin, path).href;
   const headers = { 'content-type': 'application/json', ...options.headers };
   if (!options.pin)
-    return fetch(origin + path, {
+    return fetch(target, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -63,7 +65,7 @@ export async function hubPost(
   try {
     return await new Promise<Response>((resolve, reject) => {
       const req = httpsRequest(
-        origin + path,
+        target,
         { method: 'POST', agent, headers, timeout: 10000 },
         (res) => {
           const chunks: Buffer[] = [];

@@ -20,7 +20,10 @@ import {
   PierError,
   computeSessionAttention,
   historyLimits,
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
   replyImageLimits,
+  resolvePermissionModeForCeiling,
   agentIdPattern,
   pierMcpAccessModes,
   nativeProviderId,
@@ -28,6 +31,7 @@ import {
   providerWireApis,
   sessionMentionLimits,
   sessionMentionModes,
+  sessionVisibilities,
   sessionWaitTargets,
   shareIdPattern,
   shareModes,
@@ -48,9 +52,11 @@ import {
   type ReplyImage,
   type ReplySettings,
   type TurnDelivery,
+  type Session,
   type SessionList,
   type SessionMention,
   type SessionStatusSummary,
+  type SessionVisibility,
   type SessionWaitResult,
   type SessionWaitUntil,
   type ShareMode,
@@ -76,7 +82,13 @@ import type {
   PluginWebSocketOptions,
 } from '@ai-pier/core/plugin';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
-import { accessLinkPattern, type SendJournal, type ShareGrant } from './journal.ts';
+import {
+  accessLinkPattern,
+  type SendJournal,
+  type SessionIsolationMetadata,
+  type SessionPermissionLock,
+  type ShareGrant,
+} from './journal.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
 import websocket from '@fastify/websocket';
@@ -226,6 +238,12 @@ const forkBodySchema = {
     settings: replySettingsSchema,
     mentions: sessionMentionsSchema,
     pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+    maxPermissionMode: {
+      anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 64, pattern: '\\S' }],
+    },
+    visibility: { type: 'string', enum: [...sessionVisibilities] },
+    ephemeral: { type: 'boolean' },
+    delegatedOwnerId: { type: 'string', minLength: 1, maxLength: 256, pattern: '\\S' },
     requestId: { type: 'string', format: 'uuid' },
   },
 };
@@ -422,7 +440,6 @@ const sessionReadRoutes = new Set([
 const sessionReplyRoutes = new Set([
   '/api/sessions/:id/messages',
   '/api/sessions/:id/interrupt',
-  '/api/sessions/:id/fork',
   '/api/sessions/:id/approvals/inspect',
   '/api/sessions/:id/approvals/decision',
   '/api/sessions/:id/questions/answer',
@@ -1032,15 +1049,97 @@ export function buildServer({
     sessionId: string,
     replySelection?: ReplySettings,
   ): ReplySettings | undefined {
+    const lock = journal.sessionPermissionLock(sessionId);
+    if (lock) {
+      if (replySelection?.permissionMode) {
+        return isPermissionModeWithinCeiling(replySelection.permissionMode, lock.maxPermissionMode)
+          ? replySelection
+          : { ...replySelection, permissionMode: lock.maxPermissionMode };
+      }
+      const remembered = journal.sessionPermissionMode(sessionId);
+      const effective =
+        remembered && isPermissionModeWithinCeiling(remembered, lock.maxPermissionMode)
+          ? remembered
+          : lock.maxPermissionMode;
+      return { ...replySelection, permissionMode: effective };
+    }
     if (replySelection?.permissionMode) return replySelection;
     const remembered = journal.sessionPermissionMode(sessionId);
     if (!remembered) return replySelection;
     return { ...replySelection, permissionMode: remembered };
   }
 
+  function enforceMessagePermissionCeiling(
+    sessionId: string,
+    settings: ReplySettings | undefined,
+    delivery?: TurnDelivery,
+  ): ReplySettings | undefined {
+    const lock = journal.sessionPermissionLock(sessionId);
+    if (!lock) {
+      return delivery ? settings : applyRememberedPermissionMode(sessionId, settings);
+    }
+    if (settings?.permissionMode) {
+      if (!isPermissionModeWithinCeiling(settings.permissionMode, lock.maxPermissionMode)) {
+        throw new PierError(
+          'permission_locked',
+          '该会话已锁定权限上限，禁止超出锁定权限模式。',
+          403,
+        );
+      }
+      return settings;
+    }
+    if (delivery) return settings;
+    const remembered = journal.sessionPermissionMode(sessionId);
+    const enforcedMode =
+      remembered && isPermissionModeWithinCeiling(remembered, lock.maxPermissionMode)
+        ? remembered
+        : lock.maxPermissionMode;
+    return { ...settings, permissionMode: enforcedMode };
+  }
+
+  function annotateSession(
+    session: Session,
+    isolations: ReadonlyMap<string, SessionIsolationMetadata>,
+    locks: ReadonlyMap<string, SessionPermissionLock>,
+  ): Session {
+    const meta = isolations.get(session.id);
+    const lock = locks.get(session.id);
+    if (!meta && !lock) return session;
+    return {
+      ...session,
+      ...(meta && { visibility: meta.visibility }),
+      ...(meta?.ephemeral && { ephemeral: true }),
+      ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
+    };
+  }
+
+  function annotateCatalog<T extends SessionList>(list: T): T {
+    const isolations = journal.allSessionIsolations();
+    const locks = journal.allSessionPermissionLocks();
+    if (!isolations.size && !locks.size) return list;
+    return {
+      ...list,
+      sessions: list.sessions.map((s) => annotateSession(s, isolations, locks)),
+    };
+  }
+
   function withRememberedPermission(sessionId: string, detail: Detail): Detail {
     const replySelection = applyRememberedPermissionMode(sessionId, detail.replySelection);
-    return replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
+    let next = replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
+    const meta = journal.sessionIsolation(sessionId);
+    const lock = journal.sessionPermissionLock(sessionId);
+    if (meta || lock) {
+      next = {
+        ...next,
+        session: {
+          ...next.session,
+          ...(meta && { visibility: meta.visibility }),
+          ...(meta?.ephemeral && { ephemeral: true }),
+          ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
+        },
+      };
+    }
+    return next;
   }
 
   async function sendSystemCallbackMessage(
@@ -1129,8 +1228,8 @@ export function buildServer({
     notifyWorkspaceChange() {
       events.notifyDirectoryChange();
     },
-    listSessions() {
-      return directory.read();
+    async listSessions() {
+      return annotateCatalog(await directory.read());
     },
     async readSession(sessionId, recentTurns = 1) {
       const detail = await events.read(sessionId, () =>
@@ -1601,14 +1700,76 @@ export function buildServer({
       throw new PierError('forbidden', '此操作仅限工作区管理员执行。', 403);
     }
   }
-  function filterCatalogForPrincipal<T extends SessionList>(list: T, principal?: HubPrincipal): T {
-    if (!principal || principal.role === 'admin') return list;
+  function isDelegatedReadOnlyOwner(
+    principalId: string,
+    sessionId: string,
+    isolations?: ReadonlyMap<string, SessionIsolationMetadata>,
+    locks?: ReadonlyMap<string, SessionPermissionLock>,
+  ): boolean {
+    const meta = isolations ? isolations.get(sessionId) : journal.sessionIsolation(sessionId);
+    if (!meta || meta.delegatedOwnerId !== principalId) return false;
+    const lock = locks ? locks.get(sessionId) : journal.sessionPermissionLock(sessionId);
+    return Boolean(lock && isReadOnlyPermissionMode(lock.maxPermissionMode));
+  }
+
+  function filterCatalogForPrincipal<T extends SessionList>(
+    list: T,
+    principal?: HubPrincipal,
+    options: { includeHidden?: boolean } = {},
+  ): T {
+    const isolations = journal.allSessionIsolations();
+    const locks = journal.allSessionPermissionLocks();
+    const includeHidden = options.includeHidden === true;
+    const annotatedSessions =
+      isolations.size || locks.size
+        ? list.sessions.map((s) => annotateSession(s, isolations, locks))
+        : list.sessions;
+    if (!principal || principal.role === 'admin') {
+      const visibleSessions = includeHidden
+        ? annotatedSessions
+        : annotatedSessions.filter((s) => s.visibility !== 'hidden');
+      return visibleSessions === list.sessions ? list : { ...list, sessions: visibleSessions };
+    }
     const owned = new Set((hub?.store.list(principal.id) ?? []).map((d) => d.id));
     return {
       ...list,
-      sessions: list.sessions.filter((s) => !!s.device && owned.has(s.device.id)),
+      sessions: annotatedSessions.filter((s) => {
+        if (!includeHidden && s.visibility === 'hidden') return false;
+        if (s.device && owned.has(s.device.id)) return true;
+        return isDelegatedReadOnlyOwner(principal.id, s.id, isolations, locks);
+      }),
       issues: list.issues.filter((issue) => !!issue.deviceId && owned.has(issue.deviceId)),
     };
+  }
+  async function checkPrincipalSession(
+    principal: HubPrincipal,
+    action: HubSessionAction,
+    sessionId: string,
+    request?: FastifyRequest,
+  ): Promise<boolean> {
+    if (principal.role === 'admin') return true;
+    if (
+      (action === 'read' || action === 'reply' || action === 'fork-readonly') &&
+      isDelegatedReadOnlyOwner(principal.id, sessionId)
+    ) {
+      return true;
+    }
+    const { deviceId, ownerId } = resolveSessionOwner(hub, sessionId);
+    if (policy?.authorizeSession) {
+      try {
+        return (
+          (await policy.authorizeSession(principal, action, {
+            sessionId,
+            deviceId,
+            ownerId,
+            ...(request && { request }),
+          })) === true
+        );
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(ownerId && ownerId === principal.id);
   }
   async function authorizePrincipalSession(
     principal: HubPrincipal,
@@ -1616,31 +1777,11 @@ export function buildServer({
     sessionId: string,
     request?: FastifyRequest,
   ) {
-    if (principal.role === 'admin') return;
-    const { deviceId, ownerId } = resolveSessionOwner(hub, sessionId);
-    const deny = () => {
-      if (action === 'mention') {
-        throw new PierError('mention_access_denied', '无权提及或引用目标会话。', 403);
-      }
-      throw new PierError('session_access_denied', '无权访问此会话。', 403);
-    };
-    if (policy?.authorizeSession) {
-      let allowed = false;
-      try {
-        allowed =
-          (await policy.authorizeSession(principal, action, {
-            sessionId,
-            deviceId,
-            ownerId,
-            ...(request && { request }),
-          })) === true;
-      } catch {
-        allowed = false;
-      }
-      if (!allowed) deny();
-      return;
+    if (await checkPrincipalSession(principal, action, sessionId, request)) return;
+    if (action === 'mention') {
+      throw new PierError('mention_access_denied', '无权提及或引用目标会话。', 403);
     }
-    if (!ownerId || ownerId !== principal.id) deny();
+    throw new PierError('session_access_denied', '无权访问此会话。', 403);
   }
   async function authorizePluginResource(
     pluginId: string,
@@ -2521,12 +2662,13 @@ export function buildServer({
           async (req) => {
             const principal = principals.get(req);
             const ownerId = principal?.role === 'user' ? principal.id : undefined;
+            const normalizedOrigin = hubOrigin(req.body.origin);
             return {
               link: invitationLink(
-                hubOrigin(req.body.origin),
+                normalizedOrigin,
                 hub.store.id,
                 hub.store.issueInvitation(ownerId),
-                req.body.origin.startsWith('https:') ? hub.publicPin : undefined,
+                normalizedOrigin.startsWith('https:') ? hub.publicPin : undefined,
               ),
               expiresIn: 600,
             };
@@ -2715,7 +2857,10 @@ export function buildServer({
           if (!principal || principal.role === 'admin') return true;
           const querySession = (req.query as { session?: string } | undefined)?.session;
           if (typeof querySession === 'string') return sessionId === querySession;
-          return resolveSessionOwner(hub, sessionId).ownerId === principal.id;
+          return (
+            resolveSessionOwner(hub, sessionId).ownerId === principal.id ||
+            isDelegatedReadOnlyOwner(principal.id, sessionId)
+          );
         },
         (req, event) => {
           if (shareGrants.has(req)) return false;
@@ -2726,7 +2871,10 @@ export function buildServer({
           if (principal.role === 'admin') return true;
           if (event.ownerId) return event.ownerId === principal.id;
           if (event.sessionId)
-            return resolveSessionOwner(hub, event.sessionId).ownerId === principal.id;
+            return (
+              resolveSessionOwner(hub, event.sessionId).ownerId === principal.id ||
+              isDelegatedReadOnlyOwner(principal.id, event.sessionId)
+            );
           return false;
         },
       );
@@ -2810,12 +2958,27 @@ export function buildServer({
           }) ?? [],
         () => !!hub?.store.joined(),
         (req, detail) => {
+          const annotated = withRememberedPermission(detail.session.id, detail);
           const grant = shareGrants.get(req);
-          return grant ? sanitizeSharedDetail(detail, grant) : detail;
+          return grant ? sanitizeSharedDetail(annotated, grant) : annotated;
         },
         (req) => {
           const principal = principals.get(req);
-          if (!principal || principal.role === 'admin') return undefined;
+          if (!principal || principal.role === 'admin') {
+            return {
+              key: 'admin',
+              includeCenter: true,
+              devices: () =>
+                hub?.store.list().map((d) => ({
+                  id: d.id,
+                  name: d.name,
+                  role: 'node' as const,
+                  online: hub.online(d.id),
+                  ...creationFields(hub.pierCreationSources(d.id)),
+                })) ?? [],
+              filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
+            };
+          }
           return {
             key: 'user:' + principal.id,
             includeCenter: false,
@@ -2996,25 +3159,62 @@ export function buildServer({
           return service.permissionModes(req.params.agent);
         },
       );
-      api.get('/sessions', async (req, reply) => {
-        const principal = principals.get(req);
-        const rawResult = await directory.read();
-        const result = filterCatalogForPrincipal(rawResult, principal);
-        req.log.debug(
-          { sessions: result.sessions.length, revision: result.catalog.revision },
-          'pier.catalog.read',
-        );
-        reply.header('Cache-Control', 'private, no-store');
-        const discoveryKey =
-          principal?.role === 'user' ? 'sessions-v1/user/' + principal.id : 'sessions-v1';
-        return writeDiscovery(req, reply, discoveryKey, { ...result, machineId: hostname() });
-      });
-      api.post('/sessions/refresh', async (req) => {
-        requireAdmin(req);
-        const request = events.requestCatalog();
-        observer.wake();
-        return { ...(await directory.read(request)), machineId: hostname() };
-      });
+      api.get<{ Querystring: { includeHidden?: string } }>(
+        '/sessions',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                includeHidden: { enum: ['true', 'false', '1', '0'] },
+              },
+            },
+          },
+        },
+        async (req, reply) => {
+          const principal = principals.get(req);
+          const includeHidden =
+            req.query.includeHidden === 'true' || req.query.includeHidden === '1';
+          const rawResult = await directory.read();
+          const result = filterCatalogForPrincipal(rawResult, principal, { includeHidden });
+          req.log.debug(
+            { sessions: result.sessions.length, revision: result.catalog.revision, includeHidden },
+            'pier.catalog.read',
+          );
+          reply.header('Cache-Control', 'private, no-store');
+          const baseKey =
+            principal?.role === 'user' ? 'sessions-v1/user/' + principal.id : 'sessions-v1';
+          const discoveryKey = includeHidden ? baseKey + '/hidden' : baseKey;
+          return writeDiscovery(req, reply, discoveryKey, { ...result, machineId: hostname() });
+        },
+      );
+      api.post<{ Querystring: { includeHidden?: string } }>(
+        '/sessions/refresh',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                includeHidden: { enum: ['true', 'false', '1', '0'] },
+              },
+            },
+          },
+        },
+        async (req) => {
+          requireAdmin(req);
+          const includeHidden =
+            req.query.includeHidden === 'true' || req.query.includeHidden === '1';
+          const request = events.requestCatalog();
+          observer.wake();
+          const refreshed = await directory.read(request);
+          return {
+            ...filterCatalogForPrincipal(refreshed, principals.get(req), { includeHidden }),
+            machineId: hostname(),
+          };
+        },
+      );
       api.post<{ Body: { sessionIds: string[] } }>(
         '/sessions/status',
         {
@@ -3041,6 +3241,8 @@ export function buildServer({
               continue;
             }
             const storedDevice = found.device ? hub?.store.get(found.device.id) : undefined;
+            const meta = journal.sessionIsolation(id);
+            const lock = journal.sessionPermissionLock(id);
             statuses.push({
               sessionId: id,
               found: true,
@@ -3049,6 +3251,9 @@ export function buildServer({
               cwd: found.cwd,
               updatedAt: found.updatedAt,
               activity: found.activity,
+              ...(meta && { visibility: meta.visibility }),
+              ...(meta?.ephemeral && { ephemeral: true }),
+              ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
               ...(found.device && {
                 device: {
                   id: found.device.id,
@@ -3072,6 +3277,10 @@ export function buildServer({
           settings?: ReplySettings;
           mentions?: SessionMention[];
           pierMcp?: PierMcpAccess;
+          maxPermissionMode?: string;
+          visibility?: SessionVisibility;
+          ephemeral?: boolean;
+          delegatedOwnerId?: string;
         };
       }>(
         '/sessions',
@@ -3091,6 +3300,10 @@ export function buildServer({
                 settings: replySettingsSchema,
                 mentions: sessionMentionsSchema,
                 pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+                maxPermissionMode: { type: 'string', minLength: 1, maxLength: 64, pattern: '\\S' },
+                visibility: { type: 'string', enum: [...sessionVisibilities] },
+                ephemeral: { type: 'boolean' },
+                delegatedOwnerId: { type: 'string', minLength: 1, maxLength: 256, pattern: '\\S' },
                 pluginData: { type: 'object', additionalProperties: true },
               },
             },
@@ -3100,9 +3313,45 @@ export function buildServer({
           requireAdmin(req);
           if (hub?.store.operationRoute(req.body.requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-          const { mentions, pluginData, ...rest } = req.body as typeof req.body & {
+          const {
+            mentions,
+            pluginData,
+            maxPermissionMode,
+            visibility,
+            ephemeral,
+            delegatedOwnerId,
+            ...rest
+          } = req.body as typeof req.body & {
             pluginData?: Record<string, unknown>;
           };
+          const trimmedMaxMode = maxPermissionMode?.trim() || undefined;
+          let effectiveMaxMode = trimmedMaxMode;
+          let effectiveSettings = rest.settings;
+          if (trimmedMaxMode) {
+            if (
+              rest.settings?.permissionMode &&
+              !isPermissionModeWithinCeiling(rest.settings.permissionMode, trimmedMaxMode)
+            ) {
+              throw new PierError(
+                'permission_locked',
+                '所选权限模式超出该会话的 maxPermissionMode 上限。',
+                403,
+              );
+            }
+            const availableModes = await service.permissionModes(rest.agent).catch(() => []);
+            const resolvedCeiling =
+              resolvePermissionModeForCeiling(trimmedMaxMode, availableModes) ?? trimmedMaxMode;
+            effectiveMaxMode = resolvedCeiling;
+            if (!rest.settings?.permissionMode) {
+              effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
+            } else if (
+              availableModes.length > 0 &&
+              !availableModes.some((mode) => mode.id === rest.settings!.permissionMode) &&
+              isReadOnlyPermissionMode(rest.settings.permissionMode)
+            ) {
+              effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
+            }
+          }
           const resolved = mentions?.length
             ? await resolveAndFormatMentions({
                 text: rest.text,
@@ -3122,9 +3371,26 @@ export function buildServer({
           );
           const receipt = await createNativeSession(service, journal, events, {
             ...rest,
+            ...(effectiveSettings && { settings: effectiveSettings }),
             text: contributedText,
           });
           if (receipt.sessionId) {
+            if (effectiveMaxMode) {
+              journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
+            }
+            if (
+              visibility !== undefined ||
+              ephemeral !== undefined ||
+              delegatedOwnerId !== undefined
+            ) {
+              journal.setSessionIsolation(receipt.sessionId, {
+                ...(visibility !== undefined && { visibility }),
+                ...(ephemeral !== undefined && { ephemeral }),
+                ...(delegatedOwnerId !== undefined && {
+                  delegatedOwnerId: delegatedOwnerId.trim(),
+                }),
+              });
+            }
             await notifySessionCreated({
               sessionId: receipt.sessionId,
               agent: rest.agent,
@@ -3251,7 +3517,14 @@ export function buildServer({
       api.get<{ Params: { id: string } }>(
         '/sessions/:id/permission-modes',
         { schema: { params } },
-        async (req) => service.sessionPermissionModes(req.params.id),
+        async (req) => {
+          const modes = await service.sessionPermissionModes(req.params.id);
+          const lock = journal.sessionPermissionLock(req.params.id);
+          if (!lock) return modes;
+          return modes.filter((mode) =>
+            isPermissionModeWithinCeiling(mode.id, lock.maxPermissionMode),
+          );
+        },
       );
       api.post<{
         Params: { id: string };
@@ -3347,9 +3620,11 @@ export function buildServer({
               }
             }
           };
-          const effectiveSettings = delivery
-            ? settings
-            : applyRememberedPermissionMode(req.params.id, settings);
+          const effectiveSettings = enforceMessagePermissionCeiling(
+            req.params.id,
+            settings,
+            delivery,
+          );
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
             const remoteReceipt = await service.dispatchRemote(
               req.params.id,
@@ -3419,6 +3694,10 @@ export function buildServer({
           settings?: ReplySettings;
           mentions?: SessionMention[];
           pierMcp?: PierMcpAccess;
+          maxPermissionMode?: string | null;
+          visibility?: SessionVisibility;
+          ephemeral?: boolean;
+          delegatedOwnerId?: string;
           requestId: string;
         };
       }>(
@@ -3428,18 +3707,194 @@ export function buildServer({
           schema: { params, body: forkBodySchema },
         },
         async (req) => {
-          const { text: rawText, images, settings, mentions, pierMcp, requestId } = req.body;
+          const {
+            text: rawText,
+            images,
+            settings,
+            mentions,
+            pierMcp,
+            maxPermissionMode,
+            visibility,
+            ephemeral,
+            delegatedOwnerId,
+            requestId,
+          } = req.body;
           assertMentionsAllowed(shareGrants.has(req), mentions);
+          const principal = principals.get(req);
+          const sourceId = req.params.id;
+          const parentLock = journal.sessionPermissionLock(sourceId);
+          if (maxPermissionMode === null) {
+            if (parentLock) {
+              throw new PierError(
+                'permission_locked',
+                '源会话已锁定权限上限，禁止解除权限上限锁。',
+                403,
+              );
+            }
+            throw new PierError('invalid_request', 'maxPermissionMode 不能为空值。', 400);
+          }
+          const requestedMode = settings?.permissionMode?.trim() || undefined;
+          const requestedMax = maxPermissionMode?.trim() || undefined;
+          if (
+            requestedMax &&
+            requestedMode &&
+            !isPermissionModeWithinCeiling(requestedMode, requestedMax)
+          ) {
+            throw new PierError(
+              'permission_locked',
+              '所选权限模式超出该会话的 maxPermissionMode 上限。',
+              403,
+            );
+          }
+          const isExplicitlyReadOnly =
+            (requestedMax !== undefined && isReadOnlyPermissionMode(requestedMax)) ||
+            (requestedMax === undefined &&
+              requestedMode !== undefined &&
+              isReadOnlyPermissionMode(requestedMode));
+          const isExplicitlyNonReadOnly =
+            (requestedMode !== undefined && !isReadOnlyPermissionMode(requestedMode)) ||
+            (requestedMax !== undefined && !isReadOnlyPermissionMode(requestedMax));
+
+          let authorizedViaReadOnlyFork = false;
+          if (principal?.role === 'user') {
+            if (isExplicitlyNonReadOnly) {
+              const hasReply = await checkPrincipalSession(principal, 'reply', sourceId, req);
+              if (!hasReply) {
+                const hasForkReadOnly = await checkPrincipalSession(
+                  principal,
+                  'fork-readonly',
+                  sourceId,
+                  req,
+                );
+                if (hasForkReadOnly) {
+                  throw new PierError(
+                    'permission_locked',
+                    '当前仅有只读 Fork 权限，禁止以非只读权限模式 Fork 会话。',
+                    403,
+                  );
+                }
+                throw new PierError('session_access_denied', '无权访问此会话。', 403);
+              }
+            } else if (isExplicitlyReadOnly) {
+              const hasForkReadOnly = await checkPrincipalSession(
+                principal,
+                'fork-readonly',
+                sourceId,
+                req,
+              );
+              if (hasForkReadOnly) {
+                authorizedViaReadOnlyFork = true;
+              } else {
+                const hasReply = await checkPrincipalSession(principal, 'reply', sourceId, req);
+                if (!hasReply) {
+                  throw new PierError('session_access_denied', '无权访问此会话。', 403);
+                }
+              }
+            } else {
+              const hasReply = await checkPrincipalSession(principal, 'reply', sourceId, req);
+              if (!hasReply) {
+                const hasForkReadOnly = await checkPrincipalSession(
+                  principal,
+                  'fork-readonly',
+                  sourceId,
+                  req,
+                );
+                if (hasForkReadOnly) {
+                  authorizedViaReadOnlyFork = true;
+                } else {
+                  throw new PierError('session_access_denied', '无权访问此会话。', 403);
+                }
+              }
+            }
+          }
+
+          if (parentLock) {
+            if (
+              requestedMode &&
+              !isPermissionModeWithinCeiling(requestedMode, parentLock.maxPermissionMode)
+            ) {
+              throw new PierError(
+                'permission_locked',
+                '源会话已锁定权限上限，Fork 不得突破该上限。',
+                403,
+              );
+            }
+            if (
+              requestedMax &&
+              !isPermissionModeWithinCeiling(requestedMax, parentLock.maxPermissionMode)
+            ) {
+              throw new PierError(
+                'permission_locked',
+                '源会话已锁定权限上限，Fork 不得解除或提高该上限。',
+                403,
+              );
+            }
+          }
+
+          const targetCeiling = authorizedViaReadOnlyFork
+            ? (requestedMax ?? requestedMode ?? 'read-only')
+            : (requestedMax ??
+              (isExplicitlyReadOnly ? requestedMode : undefined) ??
+              parentLock?.maxPermissionMode);
+
+          let effectiveSettings = settings;
+          let effectiveMaxPermissionMode: string | undefined;
+          if (targetCeiling) {
+            const availableModes = await service.sessionPermissionModes(sourceId).catch(() => []);
+            const resolvedCeiling =
+              resolvePermissionModeForCeiling(targetCeiling, availableModes) ?? targetCeiling;
+            let resolvedPermissionMode = requestedMode;
+            if (!resolvedPermissionMode) {
+              resolvedPermissionMode = resolvedCeiling;
+            } else if (
+              availableModes.length > 0 &&
+              !availableModes.some((mode) => mode.id === resolvedPermissionMode) &&
+              isReadOnlyPermissionMode(resolvedPermissionMode)
+            ) {
+              resolvedPermissionMode =
+                resolvePermissionModeForCeiling(resolvedPermissionMode, availableModes) ??
+                resolvedPermissionMode;
+            }
+            effectiveMaxPermissionMode = resolvedCeiling;
+            effectiveSettings = { ...settings, permissionMode: resolvedPermissionMode };
+          }
+
+          const trimmedDelegated = delegatedOwnerId?.trim() || undefined;
+          const isLockedReadOnly = Boolean(
+            effectiveMaxPermissionMode && isReadOnlyPermissionMode(effectiveMaxPermissionMode),
+          );
+          if (principal?.role === 'user' && trimmedDelegated !== undefined) {
+            if (trimmedDelegated !== principal.id) {
+              throw new PierError(
+                'forbidden',
+                '普通用户禁止将 delegatedOwnerId 指定为其他用户。',
+                403,
+              );
+            }
+            if (!isLockedReadOnly) {
+              throw new PierError(
+                'forbidden',
+                '普通用户仅可在只读 Fork 场景下指定 delegatedOwnerId。',
+                403,
+              );
+            }
+          }
+          const sourceOwnerId = resolveSessionOwner(hub, sourceId).ownerId;
+          const effectiveDelegatedOwnerId =
+            trimmedDelegated ??
+            (principal?.role === 'user' && isLockedReadOnly && sourceOwnerId !== principal.id
+              ? principal.id
+              : undefined);
+
           let text = rawText;
           if (mentions?.length) {
-            const principal = principals.get(req);
             const catalog = await directory.read().catch(() => ({ sessions: [] }));
-            const receiver = catalog.sessions.find((s) => s.id === req.params.id);
+            const receiver = catalog.sessions.find((s) => s.id === sourceId);
             const resolved = await resolveAndFormatMentions({
               text: rawText ?? '',
               mentions,
-              receiverSessionId: req.params.id,
-              receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
+              receiverSessionId: sourceId,
+              receiverDeviceId: parseRemote(sourceId)?.device ?? receiver?.device?.id,
               receiverHasMcp: !!(pierMcp ?? receiver?.pierMcp),
               service,
               directory,
@@ -3450,28 +3905,50 @@ export function buildServer({
             });
             text = resolved.text;
           }
-          if (service instanceof FederatedService && parseRemote(req.params.id)) {
-            const remoteReceipt = await service.remoteFork(req.params.id, {
+
+          const persistForkSecurity = (forkedSessionId: string | undefined) => {
+            if (!forkedSessionId) return;
+            if (effectiveMaxPermissionMode) {
+              journal.lockSessionPermissionMode(forkedSessionId, effectiveMaxPermissionMode);
+            }
+            if (effectiveSettings?.permissionMode) {
+              journal.rememberSessionPermissionMode(
+                forkedSessionId,
+                effectiveSettings.permissionMode,
+              );
+            }
+            if (
+              visibility !== undefined ||
+              ephemeral !== undefined ||
+              effectiveDelegatedOwnerId !== undefined
+            ) {
+              journal.setSessionIsolation(forkedSessionId, {
+                ...(visibility !== undefined && { visibility }),
+                ...(ephemeral !== undefined && { ephemeral }),
+                ...(effectiveDelegatedOwnerId !== undefined && {
+                  delegatedOwnerId: effectiveDelegatedOwnerId,
+                }),
+              });
+            }
+          };
+
+          if (service instanceof FederatedService && parseRemote(sourceId)) {
+            const remoteReceipt = await service.remoteFork(sourceId, {
               text,
               images,
-              settings,
+              settings: effectiveSettings,
               pierMcp,
               requestId,
             });
-            if (remoteReceipt.sessionId && settings?.permissionMode) {
-              journal.rememberSessionPermissionMode(
-                remoteReceipt.sessionId,
-                settings.permissionMode,
-              );
-            }
+            persistForkSecurity(remoteReceipt.sessionId);
             return remoteReceipt;
           }
           if (hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-          const prepared = await service.prepareFork(req.params.id, {
+          const prepared = await service.prepareFork(sourceId, {
             text,
             images,
-            settings,
+            settings: effectiveSettings,
             pierMcp,
             requestId,
           });
@@ -3483,9 +3960,9 @@ export function buildServer({
             () => {
               req.log.info(
                 {
-                  sourceSession: req.params.id,
+                  sourceSession: sourceId,
                   operationId: requestId,
-                  provider: settings?.provider,
+                  provider: effectiveSettings?.provider,
                 },
                 'pier.fork.dispatch',
               );
@@ -3497,19 +3974,20 @@ export function buildServer({
               cwd: prepared.cwd,
               kind: 'fork',
               images: fingerprints,
-              settings,
+              settings: effectiveSettings,
               creation: true,
-              sourceSession: req.params.id,
+              sourceSession: sourceId,
               pierMcp,
             },
           );
+          persistForkSecurity(receipt.sessionId);
           observer.wake();
           req.log.info(
             {
-              sourceSession: req.params.id,
+              sourceSession: sourceId,
               forkedSession: receipt.sessionId,
               operationId: requestId,
-              provider: settings?.provider,
+              provider: effectiveSettings?.provider,
             },
             'pier.fork.acknowledged',
           );
@@ -3591,6 +4069,14 @@ export function buildServer({
         },
         async (req) => {
           const { key, decision, requestId } = req.body;
+          const lock = journal.sessionPermissionLock(req.params.id);
+          if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && decision === 'accept') {
+            throw new PierError(
+              'permission_locked',
+              '该会话已锁定为只读权限上限，禁止批准提权或写入操作。',
+              403,
+            );
+          }
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
             await service.dispatchRemote(req.params.id, 'approval', requestId, { key, decision });
             return { ok: true };
