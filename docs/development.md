@@ -17,14 +17,14 @@ pnpm start
 ## 构建安装包
 
 ```sh
-# 一次性打包全部 10 个分发压缩包到 dist/packages/
-PIER_PACKAGE_VERSION=0.10.1 pnpm pack:distribution
+# 一次性打包全部 15 个分发压缩包到 dist/packages/
+PIER_PACKAGE_VERSION=0.11.0 pnpm pack:distribution
 
 # 如需单独构建便携 Vue 组件包到 packages/vue/dist/
 pnpm --filter @ai-pier/vue pack:portable
 ```
 
-`pnpm pack:distribution` 会统一输出全部 10 个 `@ai-pier/*` 分发包（`core`、`sdk`、`hub`、`cli`、`react`、`vue`、`plugin-matters`、`plugin-terminal`、`plugin-preview`、`setup`）到 `dist/packages/`，生成的 `package.json` 自动写入 Sigstore Provenance 所需的 `repository`、`homepage` 与 `bugs` 元数据。CLI 包可配合[安装脚本](../packages/setup/README.md)复制到另一台机器。
+`pnpm pack:distribution` 会统一输出全部 15 个 `@ai-pier/*` 分发包（`core`、`sdk`、`hub`、`react`、`vue`、`cli`、`setup`、`plugin-matters`、`plugin-terminal`、`plugin-preview`、`plugin-usage`、`plugin-files`、`plugin-git`、`plugin-screen`、`plugin-cron`）到 `dist/packages/`，生成的 `package.json` 自动写入 Sigstore Provenance 所需的 `repository`、`homepage` 与 `bugs` 元数据。CLI 包可配合[安装脚本](../packages/setup/README.md)复制到另一台机器。
 
 如需构建可部署到 GitHub Pages 的纯静态样板间与文档站（在仓库 Settings → Pages 选择 GitHub Actions 后由 `.github/workflows/pages.yml` 自动发布）：
 
@@ -50,14 +50,14 @@ node apps/web/build.mjs dist/team-docs --showcase --base / --no-sourcemaps --doc
 
 ### 分发包与版本策略一览
 
-| 仓库                                                                          | Workflow 文件                   | 版本策略             | 发布包清单                                                                                                                                                                                            |
-| ----------------------------------------------------------------------------- | ------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | 10 个包统一版本号    | `@ai-pier/core`、`@ai-pier/sdk`、`@ai-pier/hub`、`@ai-pier/cli`、`@ai-pier/react`、`@ai-pier/vue`、`@ai-pier/plugin-matters`、`@ai-pier/plugin-terminal`、`@ai-pier/plugin-preview`、`@ai-pier/setup` |
-| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | 4 个包各自独立版本号 | `@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`                                                                                               |
+| 仓库                                                                          | Workflow 文件                   | 版本策略             | 发布包清单                                                                                                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------------------------- | ------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | 15 个包统一版本号    | `@ai-pier/core`、`@ai-pier/sdk`、`@ai-pier/hub`、`@ai-pier/react`、`@ai-pier/vue`、`@ai-pier/cli`、`@ai-pier/setup`、`@ai-pier/plugin-matters`、`@ai-pier/plugin-terminal`、`@ai-pier/plugin-preview`、`@ai-pier/plugin-usage`、`@ai-pier/plugin-files`、`@ai-pier/plugin-git`、`@ai-pier/plugin-screen`、`@ai-pier/plugin-cron` |
+| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | 4 个包各自独立版本号 | `@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`                                                                                                                                                                                                                          |
 
 ### 方式一：推送 Git Tag 自动发布（推荐）
 
-#### 主仓 `ai-pier/pier`（统一版本号发布全部 10 个包）
+#### 主仓 `ai-pier/pier`（统一版本号发布全部 15 个包）
 
 ```sh
 git checkout main

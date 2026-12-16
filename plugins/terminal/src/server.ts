@@ -141,6 +141,16 @@ function mapDeviceInfo(device: PierPluginDeviceInfo): TerminalDeviceInfo {
  * Routes all PTY control RPCs and duplex binary streams isomorphically through
  * `host.callDevicePlugin()` and `host.openDeviceStream()` for both local Hub and remote DeviceNodes.
  */
+export interface TerminalSseRequestLike {
+  raw: { once(event: 'close', listener: () => void): unknown };
+}
+
+export interface TerminalSseReplyLike {
+  getHeaders(): Record<string, string | string[] | number | undefined>;
+  hijack(): unknown;
+  raw: unknown;
+}
+
 export class TerminalManager {
   private readonly host: PierPluginServerHost;
   private readonly streamTokenTtlMs: number;
@@ -435,7 +445,7 @@ export class TerminalManager {
     }
   }
 
-  issueWsTicket(req: FastifyRequest, term: TrackedTerminal): TerminalWsTicketResponse {
+  issueWsTicket(req: unknown, term: TrackedTerminal): TerminalWsTicketResponse {
     const issued = this.host.issueStreamTicket({
       request: req,
       deviceId: term.deviceId,
@@ -464,8 +474,8 @@ export class TerminalManager {
 
   async attachSseStream(
     term: TrackedTerminal,
-    req: FastifyRequest,
-    reply: FastifyReply,
+    req: TerminalSseRequestLike,
+    reply: TerminalSseReplyLike,
     afterSeq: number,
   ): Promise<void> {
     const abort = new AbortController();
@@ -491,7 +501,7 @@ export class TerminalManager {
     outHeaders['x-accel-buffering'] = 'no';
 
     reply.hijack();
-    const res: ServerResponse = reply.raw;
+    const res = reply.raw as ServerResponse;
     res.writeHead(200, outHeaders);
     res.flushHeaders?.();
 

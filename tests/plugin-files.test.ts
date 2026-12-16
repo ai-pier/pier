@@ -277,11 +277,19 @@ test('core packages and apps keep zero coupling to @ai-pier/plugin-files', async
       if (!/\.(ts|tsx|css)$/.test(file) || file.startsWith('docs-site/')) continue;
       const fullPath = join(dir, file);
       const source = await readFile(fullPath, 'utf8');
-      assert.doesNotMatch(
-        source,
-        /plugin-files|\/plugins\/files|createFilesPlugin|SafeFsExecutor/i,
-        `Unexpected plugin-files coupling in ${fullPath}`,
-      );
+      const lines = source
+        .split('\n')
+        .filter((line) =>
+          /plugin-files|\/plugins\/files|createFilesPlugin|SafeFsExecutor/i.test(line),
+        );
+      if (dir === 'apps/daemon/src' && file === 'plugins.ts') {
+        assert.deepEqual(
+          lines.map((line) => line.trim()),
+          ["files: '@ai-pier/plugin-files',"],
+        );
+      } else {
+        assert.equal(lines.length, 0, `Unexpected plugin-files coupling in ${fullPath}`);
+      }
     }
   }
 });

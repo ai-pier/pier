@@ -4,13 +4,34 @@
 
 Pier 核心底座（`@ai-pier/cli`、`createPierHub`、`Dockerfile.hub`）默认加载 **0 个能力插件**。使用一键引导 `npx -y @ai-pier/setup` 时，默认会自动为你安装推荐官方插件（`matters`、`terminal`、`preview`）并同步 Skill（传 `--minimal` 或 `--no-plugins` 可保持核心 0 插件）。一个独立插件包可以同时提供 HTTP 路由、会话钩子、MCP 工具、CLI 命令、Skill 章节和浏览器界面。只安装可信代码，插件与宿主共享 Node 进程或浏览器源。原生会话仍归所属运行时及其配置档案管理。
 
+## 官方插件矩阵（8 个独立包）
+
+全部 8 个官方插件均遵循 `PierPlugin v1` 标准，零硬编码耦合、按需独立安装。一行装齐全部官方插件：
+
+```sh
+pier plugin add matters terminal preview usage files git screen cron
+pier connect --restart
+pier skill install --target all
+```
+
+| 短名别名   | npm 包名                   | 一句话能力说明                                                                                           |
+| ---------- | -------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `matters`  | `@ai-pier/plugin-matters`  | 递归多级事项、祖先共享记忆、会话花名册索引与多主控非阻塞派发协作                                         |
+| `terminal` | `@ai-pier/plugin-terminal` | 基于 `node()` + `openDeviceStream` 与 xterm.js 的跨设备交互式 PTY 终端（右侧 `workbench.sidePane` 标签） |
+| `preview`  | `@ai-pier/plugin-preview`  | 基于无头 Chromium 与回环防 SSRF 保护的跨设备浏览器与本地服务预览，支持一键元素/截图回填 Composer         |
+| `usage`    | `@ai-pier/plugin-usage`    | 跨设备多渠道 Token 用量与成本联邦统计（覆盖 Claude Code / Codex / Agy，提供工作区视图及 React/Vue 看板） |
+| `files`    | `@ai-pier/plugin-files`    | 跨设备工作区文件树、全文检索与安全文本编辑（`realpath` 沙箱隔离与乐观锁校验，挂载于右侧边栏）            |
+| `git`      | `@ai-pier/plugin-git`      | 跨设备 Git 状态、统一 Diff 审阅、暂存与本地提交，支持行级批注回填 Composer 草稿                          |
+| `screen`   | `@ai-pier/plugin-screen`   | 零入站端口出站 WSS 隧道的跨设备回环 VNC/RFB 3.8 桌面观测与交互控制，支持服务端只读过滤与一键截图进草稿   |
+| `cron`     | `@ai-pier/plugin-cron`     | 零依赖 5 段式 Cron 与一次性定时任务调度器（SQLite 持久化、防重入锁、安全会话派发与独立工作区管理视图）   |
+
 ## 安装与迁移
 
 最省心方式：直接让 Agent 帮你安装并重载，或在终端一键运行：
 
 ```sh
-# 推荐官方插件一键装齐（已通过 npx -y @ai-pier/setup 安装时默认已包含）
-pier plugin add matters terminal preview
+# 一行装齐全部 8 个官方插件（也可按需只挑其中几个短名）
+pier plugin add matters terminal preview usage files git screen cron
 pier connect --restart
 pier skill install --target all
 ```
@@ -25,7 +46,7 @@ pier skill print
 pier matter list
 ```
 
-`matters` 是 `@ai-pier/plugin-matters` 的简称。仅当插件声明了 `server` 或 `web` 能力且已有后台服务运行时才需要重启（`restartRequired: true`）；纯 CLI + Skill 插件安装或卸载返回 `restartRequired: false`，无需重启守护进程。前台进程需重新启动 `pier serve`。重新连接 MCP、刷新工作台，或用 `pier skill status` / `pier skill install` 检查并同步本地 Skill。升级旧版时使用相同状态目录，插件会原地升级 `matters.sqlite`。运行 `pier plugin remove matters` 后重启即可停用：插件业务数据（如 `plugin-data/<id>` 或数据库）保留，不再被任何条目引用的旧 `<stateDir>/plugin-packages/install-*` 目录会自动回收。
+`matters`、`terminal`、`preview`、`usage`、`files`、`git`、`screen`、`cron` 分别对应 `@ai-pier/plugin-*` 的内置短名别名。仅当插件声明了 `server` 或 `web` 能力且已有后台服务运行时才需要重启（`restartRequired: true`）；纯 CLI + Skill 插件安装或卸载返回 `restartRequired: false`，无需重启守护进程。前台进程需重新启动 `pier serve`。重新连接 MCP、刷新工作台，或用 `pier skill status` / `pier skill install` 检查并同步本地 Skill。升级旧版时使用相同状态目录，插件会原地升级 `matters.sqlite`。运行 `pier plugin remove matters` 后重启即可停用：插件业务数据（如 `plugin-data/<id>` 或数据库）保留，不再被任何条目引用的旧 `<stateDir>/plugin-packages/install-*` 目录会自动回收。
 
 `pier plugin add <targets...>` 接受 npm 包名（可带版本）、本地压缩包、带 package.json 的目录或 ESM 文件。对单个目标可传 `--options '{"coalesceMs":250}'`。用 `--registry <url>` 指定私有或自定义 npm 仓库，`--upgrade` 重新安装；已保存的 `registry` 会持久化到 `plugins.json`，后续执行 `--upgrade` 时若未显式传 `--registry` 会自动沿用。`npm install` 失败时会输出脱敏后的关键诊断摘要（区分 401/403 私有源鉴权失败、404 包不存在与网络超时，绝不泄露 Token 或密码）。npm 包和压缩包安装在 `<stateDir>/plugin-packages/`，安装脚本禁用。目录和文件直接登记绝对入口路径。移除可传 ID 或路径。清单默认是 `<stateDir>/plugins.json`，可用绝对路径 `PIER_PLUGINS_CONFIG` 覆盖。最小清单如下。
 
@@ -109,7 +130,7 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-插槽还包括 `session.header.actions`、`new-session.fields`、`workbench.sidePane` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式，避免插件重复手写会话行。右侧工作台插件与浏览器宿主支持 `appendComposerContext({ text, markdown, images, focus, sessionId })` 安全追加草稿文本与图片附件并聚焦输入框（仅填草稿、绝不静默自动发送），以及 `registerCommand(...)` / `getRegisteredCommands()` 注册全局通用命令项与快捷键（由 `CommandBar` 命令面板统一消费，0 插件态零渲染开销）。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
+插槽还包括 `session.header.actions`、`thread.top`、`new-session.fields`、`workbench.sidePane` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。此外，浏览器宿主提供 `registerSidePaneTab` / `openSidePaneTab` 注册右侧常驻工具栏标签（如 `terminal`、`preview`、`files`、`git`、`screen`），以及 `registerWorkspaceView` / `openWorkspaceView` 注册顶层工作区主视图（如 `usage` 用量看板、`cron` 定时任务管理）。在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式，避免插件重复手写会话行。右侧工作台插件与浏览器宿主支持 `appendComposerContext({ text, markdown, images, focus, sessionId })` 安全追加草稿文本与图片附件并聚焦输入框（仅填草稿、绝不静默自动发送），以及 `registerCommand(...)` / `getRegisteredCommands()` 注册全局通用命令项与快捷键（由 `CommandBar` 命令面板统一消费，0 插件态零渲染开销）。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';

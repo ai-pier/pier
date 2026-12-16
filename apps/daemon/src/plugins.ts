@@ -22,6 +22,10 @@ export const builtinPluginAliases = {
   terminal: '@ai-pier/plugin-terminal',
   preview: '@ai-pier/plugin-preview',
   usage: '@ai-pier/plugin-usage',
+  files: '@ai-pier/plugin-files',
+  git: '@ai-pier/plugin-git',
+  screen: '@ai-pier/plugin-screen',
+  cron: '@ai-pier/plugin-cron',
 };
 
 const registryUrlSchema = z.string().refine((value) => {

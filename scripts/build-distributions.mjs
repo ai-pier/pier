@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -452,7 +453,18 @@ async function buildOfficialPlugin({
   );
   await writeFile(join(targetPkg, 'dist/index.d.ts'), targetTypes);
   await cp(join(targetRoot, 'dist/web'), join(targetPkg, 'web'), { recursive: true });
-  await copyFile(join(targetRoot, 'SKILL.md'), join(targetPkg, 'SKILL.md'));
+  let hasSkillAsset = false;
+  if (existsSync(join(targetRoot, 'SKILL.md'))) {
+    await copyFile(join(targetRoot, 'SKILL.md'), join(targetPkg, 'SKILL.md'));
+    hasSkillAsset = true;
+  }
+  if (existsSync(join(targetRoot, 'skills'))) {
+    await cp(join(targetRoot, 'skills'), join(targetPkg, 'skills'), { recursive: true });
+    hasSkillAsset = true;
+  }
+  if (!hasSkillAsset) {
+    throw new Error(`Missing SKILL.md or skills/ directory in ${dir}`);
+  }
   await copyFile(join(targetRoot, 'README.md'), join(targetPkg, 'README.md'));
   await writeFile(
     join(targetPkg, 'package.json'),
@@ -462,7 +474,7 @@ async function buildOfficialPlugin({
         version,
         license: targetManifest.license || 'MIT',
         ...repoMeta(dir),
-        description,
+        description: description ?? targetManifest.description,
         type: 'module',
         pierWeb: '../web/',
         exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
@@ -494,6 +506,27 @@ const previewPluginPkg = await buildOfficialPlugin({
   description:
     'Official PierPlugin v1 browser & local dev server preview plugin for AI Pier workbench.sidePane with headless Chromium remote viewport and isolated sandbox fallback',
   external: ['playwright', 'playwright-core'],
+});
+
+const filesPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/files',
+  stagingName: 'plugin-files',
+});
+
+const gitPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/git',
+  stagingName: 'plugin-git',
+});
+
+const screenPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/screen',
+  stagingName: 'plugin-screen',
+});
+
+const cronPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/cron',
+  stagingName: 'plugin-cron',
+  importedLibraries: ['node:sqlite'],
 });
 
 const usageRoot = join(root, 'plugins/usage');
@@ -759,17 +792,21 @@ await writeFile(
 
 try {
   for (const packageDir of [
-    sdk,
-    cli,
     core,
+    sdk,
     hubPkg,
     reactPkg,
     vuePkg,
+    cli,
+    setupPkg,
     pluginPkg,
     terminalPluginPkg,
     previewPluginPkg,
     usagePkg,
-    setupPkg,
+    filesPluginPkg,
+    gitPluginPkg,
+    screenPluginPkg,
+    cronPluginPkg,
   ]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
     run('npm', ['pack', '--quiet', '--pack-destination', output], packageDir);

@@ -75,9 +75,30 @@ test(
       join(directory, 'package.json'),
       '{"name":"pier-sdk-consumer","private":true,"type":"module"}\n',
     );
-    const artifacts = ['cli', 'sdk', 'core', 'hub', 'react', 'vue', 'plugin-matters'].map((name) =>
-      join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`),
-    );
+    const allPackageNames = [
+      'core',
+      'sdk',
+      'hub',
+      'react',
+      'vue',
+      'cli',
+      'setup',
+      'plugin-matters',
+      'plugin-terminal',
+      'plugin-preview',
+      'plugin-usage',
+      'plugin-files',
+      'plugin-git',
+      'plugin-screen',
+      'plugin-cron',
+    ];
+    for (const name of allPackageNames) {
+      const tgz = join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`);
+      assert.equal(existsSync(tgz), true, `missing distribution tarball: ${tgz}`);
+    }
+    const artifacts = allPackageNames
+      .filter((name) => name !== 'setup')
+      .map((name) => join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`));
     await exec('npm', ['install', '--no-audit', '--no-fund', '@types/react@^19', ...artifacts]);
     for (const rel of [
       'node_modules/@ai-pier/react/index.js',
@@ -91,6 +112,36 @@ test(
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.js',
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.d.ts',
       'node_modules/@ai-pier/plugin-matters/dist/ui/matter-panel.css',
+      'node_modules/@ai-pier/plugin-terminal/dist/index.js',
+      'node_modules/@ai-pier/plugin-terminal/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-terminal/web/entry.js',
+      'node_modules/@ai-pier/plugin-terminal/SKILL.md',
+      'node_modules/@ai-pier/plugin-preview/dist/index.js',
+      'node_modules/@ai-pier/plugin-preview/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-preview/web/entry.js',
+      'node_modules/@ai-pier/plugin-preview/SKILL.md',
+      'node_modules/@ai-pier/plugin-usage/dist/index.js',
+      'node_modules/@ai-pier/plugin-usage/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-usage/dist/ui/index.js',
+      'node_modules/@ai-pier/plugin-usage/dist/vue/index.js',
+      'node_modules/@ai-pier/plugin-usage/web/entry.js',
+      'node_modules/@ai-pier/plugin-usage/SKILL.md',
+      'node_modules/@ai-pier/plugin-files/dist/index.js',
+      'node_modules/@ai-pier/plugin-files/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-files/web/entry.js',
+      'node_modules/@ai-pier/plugin-files/SKILL.md',
+      'node_modules/@ai-pier/plugin-git/dist/index.js',
+      'node_modules/@ai-pier/plugin-git/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-git/web/entry.js',
+      'node_modules/@ai-pier/plugin-git/SKILL.md',
+      'node_modules/@ai-pier/plugin-screen/dist/index.js',
+      'node_modules/@ai-pier/plugin-screen/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-screen/web/entry.js',
+      'node_modules/@ai-pier/plugin-screen/SKILL.md',
+      'node_modules/@ai-pier/plugin-cron/dist/index.js',
+      'node_modules/@ai-pier/plugin-cron/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-cron/web/entry.js',
+      'node_modules/@ai-pier/plugin-cron/skills/pier-cron/SKILL.md',
     ]) {
       assert.equal(existsSync(join(directory, rel)), true, `missing packed asset: ${rel}`);
     }
@@ -178,15 +229,31 @@ test(
     import { type PierPlugin } from '@ai-pier/core/plugin';
     import { createMattersPlugin, MattersClient } from '@ai-pier/plugin-matters';
     import type { PierMatterPanel, PierMatterPanelProps } from '@ai-pier/plugin-matters/ui';
+    import { createTerminalPlugin } from '@ai-pier/plugin-terminal';
+    import { createPreviewPlugin } from '@ai-pier/plugin-preview';
+    import { createUsagePlugin } from '@ai-pier/plugin-usage';
+    import { createFilesPlugin } from '@ai-pier/plugin-files';
+    import { createGitPlugin } from '@ai-pier/plugin-git';
+    import { createScreenPlugin } from '@ai-pier/plugin-screen';
+    import { createCronPlugin } from '@ai-pier/plugin-cron';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
     const _webhookPolicy: typeof createWebhookHubPolicy = createWebhookHubPolicy;
     const _policyCheck: HubAuthPolicy = { allowedOrigins: ['https://app.example.com'] };
     const client: PierClient = openLocalPier();
-    const plugin:PierPlugin=createMattersPlugin()
-    const pluginOptions:Parameters<typeof createPierHub>[0]={stateDir:'./state',plugins:[plugin]}
-    void [pluginOptions,new MattersClient(client)]
+    const plugins: PierPlugin[] = [
+      createMattersPlugin(),
+      createTerminalPlugin(),
+      createPreviewPlugin(),
+      createUsagePlugin(),
+      createFilesPlugin(),
+      createGitPlugin(),
+      createScreenPlugin(),
+      createCronPlugin(),
+    ];
+    const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
+    void [pluginOptions, new MattersClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const _reactEmbedCheck: ReactEmbedProps = {
       client,

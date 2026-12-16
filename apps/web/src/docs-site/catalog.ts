@@ -93,10 +93,13 @@ export const docCatalog: readonly DocNavItem[] = [
   {
     slug: 'plugins',
     group: 'customize',
-    title: { zh: 'PierPlugin v1 全栈插件开发', en: 'PierPlugin v1 development' },
+    title: {
+      zh: 'PierPlugin v1 全栈插件与 8 大官方插件',
+      en: 'PierPlugin v1 & 8 Official Plugins',
+    },
     summary: {
-      zh: '按需安装插件，扩展 HTTP、MCP、CLI、Skill 和 Web 插槽。',
-      en: 'Install plugins and contribute HTTP routes, tools, CLI commands, skills and Web slots.',
+      zh: '一行装齐 matters/terminal/preview/usage/files/git/screen/cron，基于 node()、openDeviceStream、registerWorkspaceView、appendComposerContext 与渐进式 skills 构建跨设备插件。',
+      en: 'Install matters/terminal/preview/usage/files/git/screen/cron in one command, or build cross-device plugins with node(), openDeviceStream, registerWorkspaceView, appendComposerContext & skills.',
     },
     githubPath: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
   },
@@ -420,14 +423,14 @@ export const journeyCards: readonly JourneyCard[] = [
     },
     bullets: {
       zh: [
+        'PierPlugin v1：node() 跨设备 RPC、openDeviceStream、工作区视图、Composer 上下文与渐进式 skills（含 8 大官方插件）',
         'RuntimeExtension v1 接入任意自定义 Agent',
-        'ProviderExtension v1 挂载私有代理网关与 Fork 切换',
-        'CliExtension v1 扩展自定义 pier 子命令',
+        'ProviderExtension v1 与 CliExtension v1 扩展私有网关与子命令',
       ],
       en: [
+        'PierPlugin v1: node() RPC, openDeviceStream, WorkspaceView, Composer context & progressive skills (8 official plugins)',
         'RuntimeExtension v1 for custom Agent runtimes',
-        'ProviderExtension v1 for private proxy gateways',
-        'CliExtension v1 for custom pier subcommands',
+        'ProviderExtension v1 & CliExtension v1 for private gateways & subcommands',
       ],
     },
   },
@@ -515,6 +518,70 @@ export const packageMatrix: Array<{
       en: 'Vue 3 parity SFC components with scoped-slot customization & live SSE streaming',
     },
     slug: 'architecture',
+  },
+  {
+    pkg: '@ai-pier/plugin-matters',
+    role: {
+      zh: '递归多级事项、祖先共享记忆、会话花名册索引与多主控非阻塞派发（pier plugin add matters）',
+      en: 'Recursive Matters, ancestor-inherited shared memory, session roster index & multi-coordinator delegation',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-terminal',
+    role: {
+      zh: '基于 node() + openDeviceStream 与 xterm.js 的跨设备交互式远程 PTY 终端',
+      en: 'Cross-device interactive remote PTY terminal (node() + openDeviceStream + xterm.js) in workbench.sidePane',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-preview',
+    role: {
+      zh: '无头 Chromium 与本地开发服务跨设备预览（防 SSRF 回环隔离 + 元素/截图回填 Composer）',
+      en: 'Cross-device headless Chromium & local dev-server preview with loopback anti-SSRF & Composer capture',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-usage',
+    role: {
+      zh: '跨设备多渠道 Token 用量与成本联邦统计（工作区视图 + React/Vue 看板）',
+      en: 'Cross-device federated token & cost analytics across Claude Code, Codex & Agy (workspace view + React/Vue)',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-files',
+    role: {
+      zh: '跨设备工作区文件树、检索与安全文本编辑（realpath 沙箱与乐观锁）',
+      en: 'Cross-device sandboxed workspace file tree, search & text editor with realpath containment & optimistic locking',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-git',
+    role: {
+      zh: '跨设备 Git 状态、统一 Diff 审查、暂存提交与审阅批注回填 Composer',
+      en: 'Cross-device Git status, unified diff review with Composer draft comments, staging & local commits',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-screen',
+    role: {
+      zh: '零入站端口出站 WSS 隧道的跨设备回环 VNC/RFB 3.8 远控与一键截图进草稿',
+      en: 'Cross-device loopback-only VNC/RFB 3.8 viewer & controller over outbound WSS tunnels with screenshot capture',
+    },
+    slug: 'plugins',
+  },
+  {
+    pkg: '@ai-pier/plugin-cron',
+    role: {
+      zh: '零依赖 5 段式 Cron 与一次性定时任务引擎（SQLite 持久化、防重入锁与工作区管理视图）',
+      en: 'Zero-dependency 5-field Cron & one-shot scheduler with SQLite persistence, reentrancy lock & workspace view',
+    },
+    slug: 'plugins',
   },
   {
     pkg: '@ai-pier/runtime-*',

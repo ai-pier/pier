@@ -4,13 +4,34 @@
 
 The Pier core substrate (`@ai-pier/cli`, `createPierHub`, `Dockerfile.hub`) loads **zero capability plugins by default**. When bootstrapping with the one-command installer `npx -y @ai-pier/setup`, the recommended official plugins (`matters`, `terminal`, `preview`) and bundled Skill are installed automatically for out-of-the-box convenience (pass `--minimal` or `--no-plugins` to keep zero plugins). A plugin package can contribute HTTP routes, session hooks, MCP tools, CLI commands, Skill sections and browser UI. Install trusted code only. Plugins share the Node process or browser origin. Native runtimes retain ownership of their sessions and profiles.
 
+## Official Plugin Suite (8 Independent Packages)
+
+All 8 official plugins implement `PierPlugin v1` with zero core coupling and can be installed individually or all at once in a single command:
+
+```sh
+pier plugin add matters terminal preview usage files git screen cron
+pier connect --restart
+pier skill install --target all
+```
+
+| Alias      | Package                    | Capability Summary                                                                                                                      |
+| ---------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `matters`  | `@ai-pier/plugin-matters`  | Recursive Matters, ancestor-inherited shared memory, session roster index, and non-blocking multi-coordinator delegation                |
+| `terminal` | `@ai-pier/plugin-terminal` | Cross-device interactive remote PTY terminal (`node()` + `openDeviceStream` + xterm.js) in `workbench.sidePane`                         |
+| `preview`  | `@ai-pier/plugin-preview`  | Cross-device headless Chromium & local dev-server preview with loopback anti-SSRF protection and Composer element/screenshot capture    |
+| `usage`    | `@ai-pier/plugin-usage`    | Cross-device federated token & cost analytics across Claude Code, Codex, and Agy with a workspace view plus React/Vue dashboards        |
+| `files`    | `@ai-pier/plugin-files`    | Cross-device workspace file explorer, search, and text editor with `realpath` sandboxing and optimistic locking in `workbench.sidePane` |
+| `git`      | `@ai-pier/plugin-git`      | Cross-device Git status, unified diff review with line comments appended to Composer drafts, staging, and local commits                 |
+| `screen`   | `@ai-pier/plugin-screen`   | Cross-device loopback-only VNC/RFB 3.8 viewer & controller over outbound WSS tunnels with read-only filtering and screenshot capture    |
+| `cron`     | `@ai-pier/plugin-cron`     | Zero-dependency 5-field Cron & one-shot task scheduler with SQLite persistence, reentrancy lock, safe session dispatch & workspace view |
+
 ## Install and migrate
 
 Easiest way: let your Agent install and reload them, or run in your terminal:
 
 ```sh
-# Install all recommended official plugins at once (included by default via npx -y @ai-pier/setup)
-pier plugin add matters terminal preview
+# Install all 8 official plugins at once (or pick any subset of aliases)
+pier plugin add matters terminal preview usage files git screen cron
 pier connect --restart
 pier skill install --target all
 ```
@@ -25,7 +46,7 @@ pier skill print
 pier matter list
 ```
 
-The alias `matters` resolves to `@ai-pier/plugin-matters`. Restarting a running daemon is only required when a plugin declares `server` or `web` capabilities (`restartRequired: true`); pure CLI + Skill plugins return `restartRequired: false` and do not require a daemon restart. Relaunch a foreground `pier serve` manually. Reconnect MCP, reload the workspace, and run `pier skill status` or `pier skill install` to verify or sync local Skills. Keep the original state directory to migrate `matters.sqlite` in place. Run `pier plugin remove matters` and restart to disable it: plugin state under `plugin-data/<id>` and databases remain on disk, while unreferenced `<stateDir>/plugin-packages/install-*` directories are automatically reclaimed.
+The built-in aliases `matters`, `terminal`, `preview`, `usage`, `files`, `git`, `screen`, and `cron` resolve to `@ai-pier/plugin-*`. Restarting a running daemon is only required when a plugin declares `server` or `web` capabilities (`restartRequired: true`); pure CLI + Skill plugins return `restartRequired: false` and do not require a daemon restart. Relaunch a foreground `pier serve` manually. Reconnect MCP, reload the workspace, and run `pier skill status` or `pier skill install` to verify or sync local Skills. Keep the original state directory to migrate `matters.sqlite` in place. Run `pier plugin remove matters` and restart to disable it: plugin state under `plugin-data/<id>` and databases remain on disk, while unreferenced `<stateDir>/plugin-packages/install-*` directories are automatically reclaimed.
 
 `pier plugin add <targets...>` accepts npm names with optional versions, local tarballs, package directories and ESM files. Supply `--options '{"coalesceMs":250}'` for a single target. Use `--registry <url>` to select a private or custom npm registry and `--upgrade` to reinstall; the saved `registry` is persisted in `plugins.json` and automatically reused on subsequent `--upgrade` runs when `--registry` is omitted. Failed `npm install` calls emit a redacted diagnostic summary (clearly distinguishing 401/403 private registry auth failures, 404 package not found, and network timeouts without ever printing tokens or passwords). npm packages and tarballs install under `<stateDir>/plugin-packages/` with lifecycle scripts disabled. Local files and directories register an absolute entry path. Remove by ID or path. The default manifest is `<stateDir>/plugins.json`. To override it set `PIER_PLUGINS_CONFIG` to an absolute path. A minimal manifest looks like this.
 
@@ -109,7 +130,7 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-Other slots are `session.header.actions`, `new-session.fields`, `workbench.sidePane` and `overlay`. Retain the mounted node and update it via `update(context)`. When rendering grouped session lists inside `sidebar.top`, call `context.mountSessionRow(li, { session, pills, indent })` to reuse the host's native `AgentLogo`, compact timestamps, activity/MCP/device badges and light/dark styles instead of duplicating session-row markup. Side-pane tabs and web plugins can call `appendComposerContext({ text, markdown, images, focus, sessionId })` to safely append draft text/markdown or image attachments and focus the session composer (draft-only; never auto-sends), and register global commands via `registerCommand(...)` / `getRegisteredCommands()` (consumed by `CommandBar` and keyboard shortcuts with zero extra UI overhead when no plugins register commands). A field calls `context.setPluginData(value)` to write its own key or passes undefined to clear it. Use `request`, `getState`, `subscribe`, `selectSession`, `openNewSession` and `refreshCatalog` for workspace interactions. Call `invalidate()` when plugin state changes. Register bubble text and pills via `registerBubbleTransformer`, session scores and labels via `registerMentionRanker`, and grouped `hiddenSessionIds` via `registerSidebarPartitioner`.
+Other slots are `session.header.actions`, `thread.top`, `new-session.fields`, `workbench.sidePane` and `overlay`. Retain the mounted node and update it via `update(context)`. In addition, the web host provides `registerSidePaneTab` / `openSidePaneTab` for persistent side-pane tabs (`terminal`, `preview`, `files`, `git`, `screen`) and `registerWorkspaceView` / `openWorkspaceView` for full workspace views (`usage` analytics, `cron` scheduler). When rendering grouped session lists inside `sidebar.top`, call `context.mountSessionRow(li, { session, pills, indent })` to reuse the host's native `AgentLogo`, compact timestamps, activity/MCP/device badges and light/dark styles instead of duplicating session-row markup. Side-pane tabs and web plugins can call `appendComposerContext({ text, markdown, images, focus, sessionId })` to safely append draft text/markdown or image attachments and focus the session composer (draft-only; never auto-sends), and register global commands via `registerCommand(...)` / `getRegisteredCommands()` (consumed by `CommandBar` and keyboard shortcuts with zero extra UI overhead when no plugins register commands). A field calls `context.setPluginData(value)` to write its own key or passes undefined to clear it. Use `request`, `getState`, `subscribe`, `selectSession`, `openNewSession` and `refreshCatalog` for workspace interactions. Call `invalidate()` when plugin state changes. Register bubble text and pills via `registerBubbleTransformer`, session scores and labels via `registerMentionRanker`, and grouped `hiddenSessionIds` via `registerSidebarPartitioner`.
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';

@@ -25,6 +25,32 @@ test('Pier workspace packages stay product-scoped under AI Pier', async () => {
       if (dependency.startsWith('@ai-pier/'))
         assert.ok(Object.values(packages).includes(dependency.slice('@ai-pier/'.length)));
   }
+
+  const officialPlugins = [
+    'matters',
+    'terminal',
+    'preview',
+    'usage',
+    'files',
+    'git',
+    'screen',
+    'cron',
+  ];
+  for (const id of officialPlugins) {
+    const manifest = JSON.parse(
+      await readFile(new URL(`../plugins/${id}/package.json`, import.meta.url), 'utf8'),
+    );
+    assert.equal(manifest.name, '@ai-pier/plugin-' + id);
+    assert.equal(manifest.license, 'MIT');
+    for (const dependency of Object.keys(manifest.dependencies ?? {})) {
+      if (dependency.startsWith('@ai-pier/')) {
+        assert.ok(
+          ['@ai-pier/core', '@ai-pier/sdk'].includes(dependency),
+          `Plugin ${manifest.name} should only depend on public @ai-pier/core or @ai-pier/sdk, found ${dependency}`,
+        );
+      }
+    }
+  }
 });
 
 // Exercise the exact registration program shipped in the installer, rather than

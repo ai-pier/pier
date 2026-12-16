@@ -12,7 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
-import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
+import { builtinPluginAliases, loadServerPlugins } from '../apps/daemon/src/plugins.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 
@@ -332,6 +332,19 @@ test('plugin add/remove auto-refreshes only already-installed local Skills and s
   assert.match(afterRemoveBody, /<!-- pier-skill: cli=\S+ plugins=none -->/);
   const afterRemoveStatus = JSON.parse(await command('skill', 'status')) as { upToDate: boolean };
   assert.equal(afterRemoveStatus.upToDate, true);
+});
+
+test('builtinPluginAliases registers all 8 official plugins without core coupling', async () => {
+  assert.deepEqual(builtinPluginAliases, {
+    matters: '@ai-pier/plugin-matters',
+    terminal: '@ai-pier/plugin-terminal',
+    preview: '@ai-pier/plugin-preview',
+    usage: '@ai-pier/plugin-usage',
+    files: '@ai-pier/plugin-files',
+    git: '@ai-pier/plugin-git',
+    screen: '@ai-pier/plugin-screen',
+    cron: '@ai-pier/plugin-cron',
+  });
 });
 
 test('the base packages and workspace remain independent of the reference plugin', async () => {

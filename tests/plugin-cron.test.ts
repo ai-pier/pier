@@ -266,7 +266,14 @@ test('Core remains 100% decoupled, CSS uses only semantic tokens, and SKILL.md <
       const fullPath = join(dir, file);
       const source = await readFile(fullPath, 'utf8');
       const lines = source.split('\n').filter((line) => forbidden.test(line));
-      assert.equal(lines.length, 0, `Core domain leakage in ${fullPath}: ${lines.join(' | ')}`);
+      if (dir === 'apps/daemon/src' && file === 'plugins.ts') {
+        assert.deepEqual(
+          lines.map((line) => line.trim()),
+          ["cron: '@ai-pier/plugin-cron',"],
+        );
+      } else {
+        assert.equal(lines.length, 0, `Core domain leakage in ${fullPath}: ${lines.join(' | ')}`);
+      }
     }
   }
 
