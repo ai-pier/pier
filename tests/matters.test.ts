@@ -3984,6 +3984,196 @@ test(
 );
 
 test(
+  'Coordinator reply tracking: idempotent migration, coordinator-only lastReplyAt/lastReplyPreview with Markdown stripping, and member/tool-only exclusion',
+  { timeout: 30_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-coord-reply-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    // 1. Legacy SQLite migration adds last_reply_at / last_reply_preview idempotently and enforces monotonic timestamps
+    const migrateDir = join(dir, 'migrate');
+    const legacyStore = new MattersStore(migrateDir);
+    const legacyMatter = legacyStore.createMatter({ title: 'Legacy Reply Matter' });
+    legacyStore.assignSession(legacyMatter.id, {
+      sessionId: 'coord-legacy',
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    assert.equal(
+      legacyStore.recordSessionReply('coord-legacy', '2026-12-16T10:00:00.000Z', 'Initial summary'),
+      true,
+    );
+    // Identical timestamp + preview is idempotent (no spurious revision bump)
+    const revAfterFirst = legacyStore.revision;
+    assert.equal(
+      legacyStore.recordSessionReply('coord-legacy', '2026-12-16T10:00:00.000Z', 'Initial summary'),
+      false,
+    );
+    assert.equal(legacyStore.revision, revAfterFirst);
+    // Older timestamp must not regress newer reply
+    assert.equal(
+      legacyStore.recordSessionReply('coord-legacy', '2026-12-16T09:59:00.000Z', 'Stale summary'),
+      false,
+    );
+    // Overlong preview truncates to matterLimits.replyPreviewChars
+    assert.equal(
+      legacyStore.recordSessionReply('coord-legacy', '2026-12-16T10:05:00.000Z', 'A'.repeat(160)),
+      true,
+    );
+    legacyStore.close();
+
+    const reopened = new MattersStore(migrateDir);
+    try {
+      const persisted = reopened.getBinding('coord-legacy');
+      assert.equal(persisted?.lastReplyAt, '2026-12-16T10:05:00.000Z');
+      assert.equal(persisted?.lastReplyPreview?.length, matterLimits.replyPreviewChars);
+    } finally {
+      reopened.close();
+    }
+
+    // 2. Runtime engine: only role === 'coordinator' records substantive user-facing assistant text
+    const runtimeDir = join(dir, 'runtime');
+    const mock = createReactiveMockAdapter(runtimeDir);
+    const coordRec = mock.addSession('Platform Lead');
+    const memberRec = mock.addSession('Background Worker');
+
+    const journal = new SendJournal(runtimeDir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: runtimeDir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => server.close());
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const matter = await matters.createMatter({ title: 'Reply Signal Matter' });
+    const sessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => sessions.find((s) => s.nativeId === nativeId)!.id;
+    const coordId = byNative(coordRec.nativeId);
+    const memberId = byNative(memberRec.nativeId);
+
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: coordId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: memberId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+
+    // 2a. Member completion must NEVER write lastReplyAt on member or on coordinator
+    mock.setActivity(memberRec.nativeId, 'running');
+    mock.setActivity(memberRec.nativeId, 'idle', {
+      assistantReply: 'Member background work completed.',
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const wsAfterMember = await matters.mattersWorkspace();
+    assert.equal(
+      wsAfterMember.bindings.find((b) => b.sessionId === memberId)?.lastReplyAt,
+      undefined,
+      'member session must never record lastReplyAt',
+    );
+    assert.equal(
+      wsAfterMember.bindings.find((b) => b.sessionId === coordId)?.lastReplyAt,
+      undefined,
+      'member completion must never mark coordinator lastReplyAt',
+    );
+
+    // 2b. Coordinator turn with ONLY tool calls or whitespace must NOT record lastReplyAt
+    coordRec.messages.push(
+      {
+        id: 'u-tool-only',
+        role: 'user',
+        text: 'Inspect repo state',
+        at: new Date().toISOString(),
+        turnId: 'turn-tool-only',
+      },
+      {
+        id: 't-tool-only',
+        role: 'tool',
+        text: 'git status clean',
+        at: new Date().toISOString(),
+        turnId: 'turn-tool-only',
+        presentation: { kind: 'tool', name: 'run_command', status: 'completed' },
+      },
+    );
+    mock.setActivity(coordRec.nativeId, 'running', { turnId: 'turn-tool-only' });
+    mock.setActivity(coordRec.nativeId, 'idle', { turnId: 'turn-tool-only' });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(
+      (await matters.mattersWorkspace()).bindings.find((b) => b.sessionId === coordId)?.lastReplyAt,
+      undefined,
+      'tool-only turn without user-facing assistant text must not set lastReplyAt',
+    );
+
+    // 2c. Coordinator substantive Markdown reply strips code blocks & syntax into clean <=100-char 1-line preview
+    const richReply = [
+      '## 交付完成',
+      '',
+      '本次已修复 **3 个边界问题** 并验证 [单测报告](https://example.com/report)：',
+      '```ts',
+      'const ignoredCodeBlock = "should_not_appear_in_preview";',
+      '```',
+      '关键字段 `last_reply_at` 已入库并同步到前端。',
+    ].join('\n');
+    mock.setActivity(coordRec.nativeId, 'running');
+    mock.setActivity(coordRec.nativeId, 'idle', { assistantReply: richReply });
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return Boolean(ws.bindings.find((b) => b.sessionId === coordId)?.lastReplyAt);
+    });
+    const bindingAfterRich = (await matters.mattersWorkspace()).bindings.find(
+      (b) => b.sessionId === coordId,
+    )!;
+    assert.ok(bindingAfterRich.lastReplyAt);
+    assert.ok(bindingAfterRich.lastReplyPreview);
+    assert.ok(!bindingAfterRich.lastReplyPreview.includes('\n'), 'preview must be single-line');
+    assert.ok(
+      !bindingAfterRich.lastReplyPreview.includes('should_not_appear_in_preview'),
+      'fenced code blocks must be stripped',
+    );
+    assert.ok(
+      !bindingAfterRich.lastReplyPreview.includes('##') &&
+        !bindingAfterRich.lastReplyPreview.includes('**'),
+      'markdown syntax must be stripped',
+    );
+    assert.ok(bindingAfterRich.lastReplyPreview.includes('交付完成'));
+    assert.ok(bindingAfterRich.lastReplyPreview.includes('3 个边界问题'));
+    assert.ok(bindingAfterRich.lastReplyPreview.includes('last_reply_at'));
+    assert.ok(bindingAfterRich.lastReplyPreview.length <= matterLimits.replyPreviewChars);
+
+    // 2d. Overlong coordinator reply truncates cleanly with ellipsis to <=100 chars
+    const longReply =
+      '这是一段很长的主控阶段汇报内容，用于验证超过一百字时的单行纯文本截断效果。'.repeat(5);
+    await new Promise((r) => setTimeout(r, 20));
+    mock.setActivity(coordRec.nativeId, 'running');
+    mock.setActivity(coordRec.nativeId, 'idle', { assistantReply: longReply });
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return (
+        ws.bindings.find((b) => b.sessionId === coordId)?.lastReplyPreview?.endsWith('…') === true
+      );
+    });
+    const bindingAfterLong = (await matters.mattersWorkspace()).bindings.find(
+      (b) => b.sessionId === coordId,
+    )!;
+    assert.ok(
+      (bindingAfterLong.lastReplyPreview?.length ?? 0) <= matterLimits.replyPreviewChars,
+      'truncated preview must not exceed 100 chars',
+    );
+  },
+);
+
+test(
   'Resuming paused-by-human or needs-human delegation for an already-idle child immediately triggers reviewing & supervisor callback',
   { timeout: 45_000 },
   async (t) => {
@@ -4232,5 +4422,422 @@ test(
     });
     assert.equal(resumedMid.status, 'active');
     assert.equal(resumedMid.pendingCallback, false);
+  },
+);
+
+test(
+  'Coordinators tab, unread blue dot baseline & clearing, narrow-screen single-row top bar, and per-scope last-opened session memory with coordinator fallback',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-coordinators-tab-'));
+    const mock = createReactiveMockAdapter(dir);
+    const t0 = '2026-12-16T08:00:00.000Z';
+    const t1 = '2026-12-16T08:10:00.000Z';
+    const t2 = '2026-12-16T08:20:00.000Z';
+    const t3 = '2026-12-16T08:30:00.000Z';
+
+    const coordARec = mock.addSession('Alpha Main Coordinator', { updatedAt: t2 });
+    const memberARec = mock.addSession('Alpha Worker Subtask', { updatedAt: t1 });
+    const archivedCoordRec = mock.addSession('Alpha Archived Lead', { updatedAt: t3 });
+    const coordBOldRec = mock.addSession('Beta Older Coordinator', { updatedAt: t0 });
+    const coordBRecentRec = mock.addSession('Beta Active Coordinator', { updatedAt: t3 });
+    const memberBRec = mock.addSession('Beta Worker Task', { updatedAt: t1 });
+    const memberCOldRec = mock.addSession('Sandbox Old Task', { updatedAt: t0 });
+    const memberCRecentRec = mock.addSession('Sandbox Recent Task', { updatedAt: t2 });
+    const archivedMatterCoordRec = mock.addSession('Archived Matter Lead', { updatedAt: t3 });
+    const standaloneRec = mock.addSession('Standalone Ad-hoc Chat', { updatedAt: t1 });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const matterA = await matters.createMatter({ title: 'AI Pier Core Platform Very Long Title' });
+    const matterB = await matters.createMatter({ title: 'Release Ops' });
+    const matterC = await matters.createMatter({ title: 'Member Only Sandbox' });
+    const matterD = await matters.createMatter({ title: 'Empty Workspace' });
+    const archivedMatter = await matters.createMatter({ title: 'Legacy Archived Matter' });
+
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const coordAId = byNative(coordARec.nativeId);
+    const memberAId = byNative(memberARec.nativeId);
+    const archivedCoordId = byNative(archivedCoordRec.nativeId);
+    const coordBOldId = byNative(coordBOldRec.nativeId);
+    const coordBRecentId = byNative(coordBRecentRec.nativeId);
+    const memberBId = byNative(memberBRec.nativeId);
+    const memberCOldId = byNative(memberCOldRec.nativeId);
+    const memberCRecentId = byNative(memberCRecentRec.nativeId);
+    const archivedMatterCoordId = byNative(archivedMatterCoordRec.nativeId);
+    const standaloneId = byNative(standaloneRec.nativeId);
+
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: coordAId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: memberAId,
+      role: 'member',
+      contextMode: 'organize',
+    });
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: archivedCoordId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.updateMatterSessionIndex(archivedCoordId, { workState: 'archived' });
+
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: coordBOldId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: coordBRecentId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: memberBId,
+      role: 'member',
+      contextMode: 'organize',
+    });
+
+    await matters.assignSessionMatter(matterC.id, {
+      sessionId: memberCOldId,
+      role: 'member',
+      contextMode: 'organize',
+    });
+    await matters.assignSessionMatter(matterC.id, {
+      sessionId: memberCRecentId,
+      role: 'member',
+      contextMode: 'organize',
+    });
+
+    await matters.assignSessionMatter(archivedMatter.id, {
+      sessionId: archivedMatterCoordId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.updateMatter(archivedMatter.id, { status: 'archived' });
+
+    // Pre-existing coordinator reply BEFORE first page load (must initialize read baseline with 0 false blue dots!)
+    mock.setActivity(coordARec.nativeId, 'running');
+    mock.setActivity(coordARec.nativeId, 'idle', {
+      assistantReply: 'Historical baseline summary from before upgrade.',
+    });
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return Boolean(ws.bindings.find((b) => b.sessionId === coordAId)?.lastReplyAt);
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    // Bare test server runs without DeviceHub; satisfy /api/devices probe so consoleErrors stays strictly empty.
+    await page.route('**/api/devices', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'test-hub', name: 'Test', role: 'hub', devices: [] }),
+      }),
+    );
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+
+    // 1. Baseline anti-false-positive: pre-existing coordinator reply must NOT light up blue dot on initial upgrade
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(
+      await page.getByTestId('matter-coordinators-dot').count(),
+      0,
+      'Pre-existing coordinators must initialize read baseline without false blue dots',
+    );
+
+    // 2. Top bar single-row compact geometry on desktop (300px sidebar) and mobile (390x844)
+    const assertSingleRowTopBar = async (label: string) => {
+      const geom = await page.getByTestId('matter-scope-bar').evaluate((el) => {
+        const standalone = el.querySelector<HTMLElement>('[data-testid="matter-scope-standalone"]');
+        const coords = el.querySelector<HTMLElement>('[data-testid="matter-scope-coordinators"]');
+        const picker = el.querySelector<HTMLElement>('[data-testid="matter-picker-btn"]');
+        const add = el.querySelector<HTMLElement>('[data-testid="create-matter-btn"]');
+        const r = el.getBoundingClientRect();
+        const rs = standalone?.getBoundingClientRect();
+        const rc = coords?.getBoundingClientRect();
+        const rp = picker?.getBoundingClientRect();
+        const ra = add?.getBoundingClientRect();
+        return {
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          height: r.height,
+          orderOk:
+            !!rs &&
+            !!rc &&
+            !!rp &&
+            !!ra &&
+            rs.right <= rc.left + 1 &&
+            rc.right <= rp.left + 1 &&
+            rp.right <= ra.left + 1,
+          sameRow:
+            !!rs &&
+            !!rc &&
+            !!rp &&
+            !!ra &&
+            Math.abs(rs.top - rc.top) <= 2 &&
+            Math.abs(rc.top - rp.top) <= 2 &&
+            Math.abs(rp.top - ra.top) <= 2,
+          noWrapText: !!rs && !!rc && rs.height <= 34 && rc.height <= 34,
+        };
+      });
+      assert.ok(
+        geom.scrollWidth <= geom.clientWidth,
+        `${label}: scope bar overflow (${geom.scrollWidth} > ${geom.clientWidth})`,
+      );
+      assert.ok(geom.height <= 46, `${label}: scope bar height too tall (${geom.height})`);
+      assert.ok(geom.sameRow && geom.orderOk && geom.noWrapText, `${label}: not single-row`);
+    };
+    await assertSingleRowTopBar('desktop-1440');
+
+    // 3. Switch matter auto-memory & fallback:
+    //    In Matter A select memberA1 -> switch to never-opened Matter B (lands on coordBRecent!) -> switch back to Matter A (restores memberA1!)
+    const pickerBtn = page.getByTestId('matter-picker-btn');
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterA.id}"]`)
+      .click();
+    await page.locator(`[data-session-id="${memberAId}"]`).click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Alpha Worker Subtask',
+    );
+
+    // Switch A -> B (never opened before): right pane must automatically switch to coordBRecent (most recently active coordinator)
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterB.id}"]`)
+      .click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Beta Active Coordinator',
+    );
+
+    // Switch B -> A: right pane must automatically restore Alpha Worker Subtask
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterA.id}"]`)
+      .click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Alpha Worker Subtask',
+    );
+
+    // Switch A -> C (no coordinator): right pane falls back to most recent unarchived member (Sandbox Recent Task)
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterC.id}"]`)
+      .click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Sandbox Recent Task',
+    );
+
+    // Switch C -> D (completely empty matter): keeps current thread cleanly without error
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterD.id}"]`)
+      .click();
+    await waitFor(
+      async () => (await pickerBtn.getAttribute('data-active-matter-id')) === matterD.id,
+    );
+    assert.ok(
+      (await page.locator('[data-testid="thread-title"]').textContent())?.includes(
+        'Sandbox Recent Task',
+      ),
+    );
+
+    // Return to Matter A (auto-restores Alpha Worker Subtask so coordBRecent is NOT currently selected)
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterA.id}"]`)
+      .click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Alpha Worker Subtask',
+    );
+
+    // 4. Member completion must NOT light blue dot on「主控」button
+    mock.setActivity(memberBRec.nativeId, 'running');
+    mock.setActivity(memberBRec.nativeId, 'idle', {
+      assistantReply: 'Worker finished quietly without alerting leads tab.',
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(
+      await page.getByTestId('matter-coordinators-dot').count(),
+      0,
+      'Member reply must not trigger blue dot on coordinators button',
+    );
+
+    // 5. Coordinator running -> green dot; coordinator new reply -> blue dot -> click「主控」shows list & 1-line preview -> click row clears blue dot!
+    mock.setActivity(coordBRecentRec.nativeId, 'running');
+    await waitFor(
+      async () =>
+        (await page.getByTestId('matter-coordinators-dot').getAttribute('data-tone')) === 'live',
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    mock.setActivity(coordBRecentRec.nativeId, 'idle', {
+      assistantReply: '**发布检查通过**：所有回归单测绿灯，可随时切流上线。',
+    });
+    await waitFor(
+      async () =>
+        (await page.getByTestId('matter-coordinators-dot').getAttribute('data-tone')) === 'unread',
+    );
+
+    // Open「主控」tab
+    await page.getByTestId('matter-scope-coordinators').click();
+    const coordList = page.getByTestId('matter-coordinators-list');
+    await coordList.waitFor();
+
+    // Excluded items: archived coordinator, archived matter's coordinator, members, standalone
+    assert.equal(await page.locator(`[data-session-id="${archivedCoordId}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${archivedMatterCoordId}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${memberAId}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${standaloneId}"]`).count(), 0);
+
+    // Unread coordinator sorts first with blue unread marker, matter light tag, and 1-line reply preview
+    const coordIdsInOrder = await coordList
+      .locator('[data-testid="session-row"]')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('data-session-id')));
+    assert.equal(coordIdsInOrder[0], coordBRecentId, 'Unread coordinator must sort first');
+    assert.equal(coordIdsInOrder.length, 3);
+
+    const unreadItem = coordList.locator('li.session-item[data-coord-unread="true"]');
+    assert.equal(await unreadItem.count(), 1);
+    await unreadItem.locator('.sidebar-plugin-pill.is-muted', { hasText: 'Release Ops' }).waitFor();
+    await unreadItem
+      .locator('.row-subtitle', { hasText: '发布检查通过：所有回归单测绿灯，可随时切流上线。' })
+      .waitFor();
+
+    // Click unread coordinator -> switches right conversation, stays in「主控」tab, and immediately clears blue dot!
+    await page.locator(`[data-session-id="${coordBRecentId}"]`).click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Beta Active Coordinator',
+    );
+    await waitFor(async () => (await page.getByTestId('matter-coordinators-dot').count()) === 0);
+    assert.equal(await coordList.locator('li.session-item[data-coord-unread="true"]').count(), 0);
+    assert.equal(
+      await page.getByTestId('matter-scope-coordinators').getAttribute('aria-pressed'),
+      'true',
+      'Clicking a coordinator inside Leads tab must stay in Leads tab',
+    );
+
+    // 6. Hidden-tab viewing guard: active coordinator reply while tab is hidden lights blue dot, then clears on visibilitychange -> visible
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    mock.setActivity(coordBRecentRec.nativeId, 'running');
+    mock.setActivity(coordBRecentRec.nativeId, 'idle', {
+      assistantReply: '后台补充回复：已确认监控指标平稳。',
+    });
+    await waitFor(
+      async () =>
+        (await page.getByTestId('matter-coordinators-dot').getAttribute('data-tone')) === 'unread',
+    );
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(async () => (await page.getByTestId('matter-coordinators-dot').count()) === 0);
+
+    // 7. Remembered session archived -> switching back to Matter A falls back to Matter A's active coordinator
+    const archivedWorkspaceSynced = page.waitForResponse(async (res) => {
+      if (!res.url().includes('/api/matters/workspace') || res.status() !== 200) return false;
+      const body = (await res.json()) as {
+        bindings?: Array<{ sessionId: string; workState?: string }>;
+      };
+      return (
+        body.bindings?.some((b) => b.sessionId === memberAId && b.workState === 'archived') ?? false
+      );
+    });
+    await matters.updateMatterSessionIndex(memberAId, { workState: 'archived' });
+    await archivedWorkspaceSynced;
+    await pickerBtn.click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${matterA.id}"]`)
+      .click();
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="thread-title"]')?.textContent?.includes(expected),
+      'Alpha Main Coordinator',
+    );
+    await page.getByTestId('matter-scope-coordinators').click();
+    await coordList.waitFor();
+
+    // 8. Attention priority: waiting-approval coordinator turns dot orange and sorts first
+    mock.setActivity(coordBOldRec.nativeId, 'waiting-approval');
+    await waitFor(
+      async () =>
+        (await page.getByTestId('matter-coordinators-dot').getAttribute('data-tone')) === 'alert',
+    );
+    await waitFor(async () => {
+      const firstId = await coordList
+        .locator('[data-testid="session-row"]')
+        .first()
+        .getAttribute('data-session-id');
+      return firstId === coordBOldId;
+    });
+
+    // 9. Mobile viewport (390x844) single-row top bar check (navigate back to sidebar root first)
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await assertSingleRowTopBar('mobile-390');
+
+    // Persistence verified across reload (stays in __coordinators__ scope)
+    assert.equal(
+      await page.getByTestId('matter-scope-coordinators').getAttribute('aria-pressed'),
+      'true',
+    );
+
+    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   },
 );
