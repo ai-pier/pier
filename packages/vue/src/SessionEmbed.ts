@@ -1,6 +1,7 @@
 import {
   PierSessionEmbed as ReactPierSessionEmbed,
   PierSessionPicker as ReactPierSessionPicker,
+  type FileLinkRef,
   type PierLocale,
   type PierSessionEmbedClient,
   type PierSessionEmbedProps as ReactPierSessionEmbedProps,
@@ -8,7 +9,7 @@ import {
   type PierSessionPickerProps as ReactPierSessionPickerProps,
 } from '@ai-pier/react';
 import type { Receipt, Session } from '@ai-pier/core';
-import { defineComponent, h, toRaw, type PropType } from 'vue';
+import { defineComponent, getCurrentInstance, h, toRaw, type PropType } from 'vue';
 import { wrapReactComponent } from './bridge.ts';
 
 export type { PierSessionPickerClient, PierSessionEmbedClient };
@@ -82,16 +83,45 @@ export const PierSessionEmbed = defineComponent({
     onTokenExpired: Function as PropType<PierSessionEmbedProps['onTokenExpired']>,
     /** Invoked when the user clicks an inline or trailing @session mention chip. */
     onOpenMention: Function as PropType<PierSessionEmbedProps['onOpenMention']>,
+    /** Invoked when the user clicks a `file://` inline artifact chip. */
+    onOpenFile: [Function, Array] as PropType<PierSessionEmbedProps['onOpenFile']>,
     className: String,
   },
   emits: {
     sent: (_receipt: Receipt) => true,
     error: (_error: Error) => true,
     tokenExpired: () => true,
+    'open-file': (_ref: FileLinkRef) => true,
   },
   setup(props, { emit }) {
-    return () =>
-      h(EmbedView, {
+    const instance = getCurrentInstance();
+    const hasOpenFileEventListener = () => {
+      const vnodeProps = instance?.vnode.props;
+      return Boolean(
+        vnodeProps?.onOpenFile ||
+        vnodeProps?.['onOpen-file'] ||
+        vnodeProps?.onOpenFileOnce ||
+        vnodeProps?.['onOpen-fileOnce'],
+      );
+    };
+    const dispatchOpenFile = (ref: FileLinkRef) => {
+      const hasListener = hasOpenFileEventListener();
+      if (hasListener) emit('open-file', ref);
+      const rawKebabProp = instance?.vnode.props?.['on-open-file'];
+      if (typeof rawKebabProp === 'function') {
+        (rawKebabProp as (file: FileLinkRef) => void)(ref);
+      } else if (!hasListener && typeof props.onOpenFile === 'function') {
+        props.onOpenFile(ref);
+      }
+    };
+
+    return () => {
+      const hasOpenFile = Boolean(
+        props.onOpenFile ||
+        hasOpenFileEventListener() ||
+        typeof instance?.vnode.props?.['on-open-file'] === 'function',
+      );
+      return h(EmbedView, {
         client: props.client ? toRaw(props.client) : undefined,
         eventStream: props.eventStream ? toRaw(props.eventStream) : undefined,
         hubOrigin: props.hubOrigin,
@@ -109,6 +139,7 @@ export const PierSessionEmbed = defineComponent({
         className: props.className,
         onSent: (receipt: Receipt) => emit('sent', receipt),
         onOpenMention: props.onOpenMention,
+        onOpenFile: hasOpenFile ? dispatchOpenFile : undefined,
         onError: (error: Error) => emit('error', error),
         onTokenExpired: props.onTokenExpired
           ? () => props.onTokenExpired?.()
@@ -116,5 +147,6 @@ export const PierSessionEmbed = defineComponent({
               emit('tokenExpired');
             },
       } satisfies PierSessionEmbedProps);
+    };
   },
 });
