@@ -1,4 +1,96 @@
-import type { Message, TranscriptPage, TurnSummary } from './index.ts';
+import type { Message, Presentation, TranscriptPage, TurnSummary } from './index.ts';
+
+export interface PlanStepItem {
+  text: string;
+  status: string;
+}
+
+export type NormalizedPlanStepStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'completed'
+  | 'skipped'
+  | 'failed'
+  | 'cancelled';
+
+export type StepsPlanPresentation = {
+  kind: 'plan';
+  steps: PlanStepItem[];
+};
+
+export interface ActivePlan {
+  messageId: string;
+  exchangeId: string;
+  turnId?: string;
+  text: string;
+  steps: readonly PlanStepItem[];
+}
+
+/** Normalize provider-specific plan step statuses into Pier's canonical UI state set. */
+export function normalizePlanStepStatus(status: string): NormalizedPlanStepStatus | 'unknown' {
+  const trimmed = status.trim();
+  switch (trimmed) {
+    case 'pending':
+    case 'todo':
+      return 'pending';
+    case 'in_progress':
+    case 'inProgress':
+    case 'running':
+      return 'in_progress';
+    case 'completed':
+    case 'done':
+      return 'completed';
+    case 'skipped':
+      return 'skipped';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+    case 'canceled':
+    case 'interrupted':
+      return 'cancelled';
+    default: {
+      const lower = trimmed.toLowerCase();
+      if (lower === 'pending' || lower === 'todo') return 'pending';
+      if (lower === 'in_progress' || lower === 'inprogress' || lower === 'running')
+        return 'in_progress';
+      if (lower === 'completed' || lower === 'done') return 'completed';
+      if (lower === 'skipped') return 'skipped';
+      if (lower === 'failed') return 'failed';
+      if (lower === 'cancelled' || lower === 'canceled' || lower === 'interrupted')
+        return 'cancelled';
+      return 'unknown';
+    }
+  }
+}
+
+/** True only for structured step checklists (`steps` is a non-empty array), not pure Markdown plan docs. */
+export function isStepsPlanPresentation(
+  presentation: Presentation | undefined,
+): presentation is StepsPlanPresentation {
+  return (
+    presentation?.kind === 'plan' &&
+    Array.isArray(presentation.steps) &&
+    presentation.steps.length > 0
+  );
+}
+
+export function isStepsPlan(
+  message: Pick<Message, 'presentation'>,
+): message is Message & { presentation: StepsPlanPresentation } {
+  return isStepsPlanPresentation(message.presentation);
+}
+
+/** Identify earlier structured steps-plan snapshots superseded by a later snapshot in the same sequence. */
+export function supersededPlanIds(messages: readonly Message[]): Set<string> {
+  let latestId: string | undefined;
+  const superseded = new Set<string>();
+  for (const m of messages) {
+    if (!isStepsPlan(m)) continue;
+    if (latestId !== undefined) superseded.add(latestId);
+    latestId = m.id;
+  }
+  return superseded;
+}
 
 /** A new latest window replaces the overlapping suffix. An exact source turn is the continuity proof. */
 export function advanceTranscript(
@@ -262,8 +354,12 @@ export interface Exchange {
   lastInput: boolean;
   prompt: Message[];
   steps: Message[];
-  /** Grouped trace, retaining narration boundaries even when that message is shown in the answer slot. */
+  /** Grouped trace, retaining narration and plan boundaries even when a message is shown in the answer slot. */
   workEntries: WorkEntry[];
+  /** Structured steps-plan message IDs superseded by a newer steps snapshot in this exchange. */
+  supersededPlanIds: ReadonlySet<string>;
+  /** Latest structured steps-plan snapshot in this exchange, excluding pure document plans. */
+  latestStepsPlan?: ActivePlan;
   answer: Message[];
   images: Message[];
   live: boolean;
@@ -320,6 +416,17 @@ export function selectExchanges(
     });
     const steps = history.filter((m) => !outside.has(m.id));
     const workEntries = groupWorkSteps(history, outside);
+    const supersededPlans = supersededPlanIds(steps);
+    const latestPlanMessage = steps.findLast(isStepsPlan);
+    const latestStepsPlan: ActivePlan | undefined = latestPlanMessage
+      ? {
+          messageId: latestPlanMessage.id,
+          exchangeId: id,
+          ...(latestPlanMessage.turnId !== undefined && { turnId: latestPlanMessage.turnId }),
+          text: latestPlanMessage.text,
+          steps: latestPlanMessage.presentation.steps,
+        }
+      : undefined;
     const timing = clock(items, wholeTurn);
     const images = [...uniqueImages.values()];
     const hasTurnStatusBadge =
@@ -336,6 +443,8 @@ export function selectExchanges(
       prompt,
       steps,
       workEntries,
+      supersededPlanIds: supersededPlans,
+      ...(latestStepsPlan && { latestStepsPlan }),
       images,
       answer,
       turn,
@@ -347,6 +456,29 @@ export function selectExchanges(
   });
 }
 
+/** Extract the latest structured steps checklist for the active live exchange, or undefined when idle/completed. */
+export function selectActivePlan(
+  messages: readonly Message[],
+  opts: { active?: boolean; turns?: readonly TurnSummary[] } = {},
+): ActivePlan | undefined {
+  if (!opts.active || !messages.length) return undefined;
+  const current = selectExchanges(messages, {
+    start: exchangeStartAt(messages, messages.length - 1),
+    active: true,
+    turns: opts.turns,
+  }).at(-1);
+  if (!current?.live || !current.latestStepsPlan) return undefined;
+  const runningTurn = opts.turns?.findLast((turn) => turn.status === 'running');
+  if (
+    runningTurn &&
+    current.latestStepsPlan.turnId !== undefined &&
+    current.latestStepsPlan.turnId !== runningTurn.id
+  ) {
+    return undefined;
+  }
+  return current.latestStepsPlan;
+}
+
 export type WorkAction = {
   kind: 'command' | 'read' | 'edit' | 'tool';
   name: string;
@@ -355,7 +487,7 @@ export type WorkAction = {
 export type WorkEntry =
   | { kind: 'step'; message: Message }
   | { kind: 'actions'; messages: Message[]; actions: WorkAction[] };
-/** Narration delimits runs. Thoughts, notices and tools keep their
+/** Narration and plan updates delimit runs. Thoughts, notices and tools keep their
  * original positions inside the run; the header counts tool calls only. */
 export function groupWorkSteps(
   steps: readonly Message[],
@@ -404,7 +536,7 @@ export function groupWorkSteps(
     run = [];
   }
   for (const m of steps) {
-    if (narration(m) || m.role === 'user') {
+    if (narration(m) || m.role === 'user' || m.presentation?.kind === 'plan') {
       flush();
       if (!outside.has(m.id)) result.push({ kind: 'step', message: m });
     } else if (!outside.has(m.id)) run.push(m);

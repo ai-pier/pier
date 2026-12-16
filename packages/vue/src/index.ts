@@ -69,6 +69,7 @@ export {
   type RunningBarProps,
   type WorkDisclosureProps,
 } from './run-controls.ts';
+export { PlanDock, type PlanDockProps } from './PlanDock.ts';
 export {
   PierSessionPicker,
   PierSessionEmbed,

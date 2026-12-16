@@ -5,8 +5,13 @@ import {
   advanceTranscript,
   prependTranscript,
   selectExchanges,
+  selectActivePlan,
   exchangeStartAt,
   groupWorkSteps,
+  isStepsPlan,
+  isStepsPlanPresentation,
+  normalizePlanStepStatus,
+  supersededPlanIds,
 } from '../src/timeline.ts';
 
 test('reply waiting requires the exact persisted input and ends on progress or a terminal turn', () => {
@@ -702,5 +707,209 @@ test('single-round commentary, shared-sourceMessageId blocks, and trailing attac
   assert.deepEqual(
     directExchanges.map((e) => e.showWork),
     [false, false, false],
+  );
+});
+
+test('groupWorkSteps separates plan updates from adjacent action groups without swallowing them', () => {
+  const cmd = (id: string): Message => ({
+    id,
+    role: 'tool',
+    text: '',
+    presentation: { kind: 'tool', name: 'shell', actionKind: 'command', status: 'completed' },
+  });
+  const structuredPlan: Message = {
+    id: 'plan-1',
+    role: 'assistant',
+    text: '',
+    presentation: {
+      kind: 'plan',
+      steps: [
+        { text: 'Read code', status: 'completed' },
+        { text: 'Edit files', status: 'in_progress' },
+      ],
+    },
+  };
+  const docPlan: Message = {
+    id: 'plan-doc',
+    role: 'assistant',
+    text: '## Proposal\nDetailed plan doc',
+    presentation: { kind: 'plan' },
+  };
+  const entries = groupWorkSteps([
+    cmd('c1'),
+    cmd('c2'),
+    structuredPlan,
+    cmd('c3'),
+    docPlan,
+    cmd('c4'),
+    cmd('c5'),
+  ]);
+  assert.deepEqual(
+    entries.map((entry) =>
+      entry.kind === 'actions' ? entry.messages.map((m) => m.id) : entry.message.id,
+    ),
+    [['c1', 'c2'], 'plan-1', 'c3', 'plan-doc', ['c4', 'c5']],
+  );
+});
+
+test('plan helpers normalize statuses, mark superseded snapshots per exchange, and select active steps plans only while live', () => {
+  assert.equal(normalizePlanStepStatus('pending'), 'pending');
+  assert.equal(normalizePlanStepStatus('todo'), 'pending');
+  assert.equal(normalizePlanStepStatus('in_progress'), 'in_progress');
+  assert.equal(normalizePlanStepStatus('inProgress'), 'in_progress');
+  assert.equal(normalizePlanStepStatus('running'), 'in_progress');
+  assert.equal(normalizePlanStepStatus('completed'), 'completed');
+  assert.equal(normalizePlanStepStatus('done'), 'completed');
+  assert.equal(normalizePlanStepStatus('skipped'), 'skipped');
+  assert.equal(normalizePlanStepStatus('failed'), 'failed');
+  assert.equal(normalizePlanStepStatus('cancelled'), 'cancelled');
+  assert.equal(normalizePlanStepStatus('canceled'), 'cancelled');
+  assert.equal(normalizePlanStepStatus('interrupted'), 'cancelled');
+  assert.equal(normalizePlanStepStatus('custom_status'), 'unknown');
+
+  const stepsPlan = (
+    id: string,
+    turnId: string,
+    text: string,
+    steps: { text: string; status: string }[],
+  ): Message => ({
+    id,
+    turnId,
+    role: 'assistant',
+    text,
+    presentation: { kind: 'plan', steps },
+  });
+  const docPlan = (id: string, turnId: string, text: string, emptySteps = false): Message => ({
+    id,
+    turnId,
+    role: 'assistant',
+    text,
+    presentation: emptySteps ? { kind: 'plan', steps: [] } : { kind: 'plan' },
+  });
+
+  const p1 = stepsPlan('p1', 't1', '', [{ text: 'Step 1', status: 'in_progress' }]);
+  const p2 = stepsPlan('p2', 't1', 'Progress note', [
+    { text: 'Step 1', status: 'done' },
+    { text: 'Step 2', status: 'in_progress' },
+  ]);
+  const d1 = docPlan('d1', 't1', '# Architecture Plan');
+  const d2 = docPlan('d2', 't1', '# Empty Steps Doc', true);
+
+  assert.equal(isStepsPlan(p1), true);
+  assert.equal(isStepsPlan(d1), false);
+  assert.equal(isStepsPlan(d2), false);
+  assert.equal(isStepsPlanPresentation(p1.presentation), true);
+  assert.equal(isStepsPlanPresentation(d2.presentation), false);
+
+  assert.deepEqual([...supersededPlanIds([p1, d1, p2, d2])], ['p1']);
+
+  const liveTranscript: Message[] = [
+    { id: 'u1', turnId: 't1', role: 'user', text: 'Build feature' },
+    p1,
+    d1,
+    p2,
+    d2,
+  ];
+  const [liveExchange] = selectExchanges(liveTranscript, {
+    active: true,
+    turns: [{ id: 't1', status: 'running' }],
+  });
+  assert.deepEqual([...liveExchange.supersededPlanIds], ['p1']);
+  assert.equal(liveExchange.latestStepsPlan?.messageId, 'p2');
+  assert.equal(liveExchange.latestStepsPlan?.turnId, 't1');
+  assert.equal(liveExchange.latestStepsPlan?.text, 'Progress note');
+  assert.equal(liveExchange.latestStepsPlan?.steps.length, 2);
+
+  // Active running exchange returns latest structured steps plan (not doc plan).
+  const activePlan = selectActivePlan(liveTranscript, {
+    active: true,
+    turns: [{ id: 't1', status: 'running' }],
+  });
+  assert.deepEqual(activePlan, {
+    messageId: 'p2',
+    exchangeId: 'u1',
+    turnId: 't1',
+    text: 'Progress note',
+    steps: [
+      { text: 'Step 1', status: 'done' },
+      { text: 'Step 2', status: 'in_progress' },
+    ],
+  });
+
+  // Idle session or completed turn returns undefined.
+  assert.equal(
+    selectActivePlan(liveTranscript, { active: false, turns: [{ id: 't1', status: 'running' }] }),
+    undefined,
+  );
+  assert.equal(
+    selectActivePlan(liveTranscript, { active: true, turns: [{ id: 't1', status: 'completed' }] }),
+    undefined,
+  );
+
+  // Pure document plan never enters PlanDock.
+  assert.equal(
+    selectActivePlan(
+      [
+        { id: 'u-doc', turnId: 't-doc', role: 'user', text: 'Plan it' },
+        docPlan('doc-only', 't-doc', '## Doc'),
+        docPlan('doc-empty', 't-doc', '## Empty', true),
+      ],
+      { active: true, turns: [{ id: 't-doc', status: 'running' }] },
+    ),
+    undefined,
+  );
+
+  // New live turn without steps does not inherit an older completed turn's plan.
+  const twoTurns: Message[] = [
+    ...liveTranscript,
+    { id: 'a1', turnId: 't1', role: 'assistant', phase: 'final_answer', text: 'Done 1' },
+    { id: 'u2', turnId: 't2', role: 'user', text: 'Next task' },
+  ];
+  assert.equal(
+    selectActivePlan(twoTurns, {
+      active: true,
+      turns: [
+        { id: 't1', status: 'completed' },
+        { id: 't2', status: 'running' },
+      ],
+    }),
+    undefined,
+  );
+
+  // New running turn with no messages yet must not reuse a prior turn's plan even if prior turn status is unknown.
+  assert.equal(
+    selectActivePlan(liveTranscript, {
+      active: true,
+      turns: [
+        { id: 't1', status: 'unknown' },
+        { id: 't2', status: 'running' },
+      ],
+    }),
+    undefined,
+  );
+
+  // Wakeup round 2 within the same turnId does not leak round 1's plan.
+  const wakeup: Message[] = [
+    { id: 'wu', turnId: 'tw', role: 'user', text: 'Run async' },
+    stepsPlan('wp1', 'tw', '', [{ text: 'Spawn', status: 'completed' }]),
+    {
+      id: 'wa1',
+      turnId: 'tw',
+      sourceMessageId: 's1',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Spawned',
+    },
+    {
+      id: 'wt2',
+      turnId: 'tw',
+      role: 'tool',
+      text: '',
+      presentation: { kind: 'tool', name: 'check', status: 'running' },
+    },
+  ];
+  assert.equal(
+    selectActivePlan(wakeup, { active: true, turns: [{ id: 'tw', status: 'running' }] }),
+    undefined,
   );
 });

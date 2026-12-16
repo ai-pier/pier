@@ -57,8 +57,10 @@ body {
   flex-direction: column;
   align-items: flex-end;
 }
+.vue-preview-controls > [data-plan-dock],
 .vue-preview-controls > :last-child {
   align-self: stretch;
+  width: 100%;
 }
 .vue-preview-history-bar {
   display: flex;

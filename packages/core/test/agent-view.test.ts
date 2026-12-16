@@ -252,3 +252,38 @@ test('multi-round wakeups inside one turnId project as independent exchanges so 
     assert.equal(final?.truncated, undefined);
   }
 });
+
+test('selectConversation summarizes structured steps plans with empty text and preserves plan notes', () => {
+  const d = detail([
+    message('u', 'user', 'Track steps'),
+    message('p-empty', 'assistant', '', {
+      presentation: {
+        kind: 'plan',
+        steps: [
+          { text: 'Inspect timeline', status: 'completed' },
+          { text: 'Build dock', status: 'in_progress' },
+          { text: 'Verify UI', status: 'pending' },
+        ],
+      },
+    }),
+    message('p-note', 'assistant', 'Updated execution checklist', {
+      presentation: {
+        kind: 'plan',
+        steps: [{ text: 'Verify UI', status: 'completed' }],
+      },
+    }),
+    message('p-doc', 'assistant', '## Architecture doc', {
+      presentation: { kind: 'plan' },
+    }),
+  ]);
+  const [exchange] = selectConversation(d).exchanges;
+  assert.deepEqual(
+    exchange.messages.map((m) => ({ id: m.id, kind: m.kind, text: m.text })),
+    [
+      { id: 'u', kind: 'text', text: 'Track steps' },
+      { id: 'p-empty', kind: 'plan', text: '计划（3 步）' },
+      { id: 'p-note', kind: 'plan', text: 'Updated execution checklist' },
+      { id: 'p-doc', kind: 'plan', text: '## Architecture doc' },
+    ],
+  );
+});
