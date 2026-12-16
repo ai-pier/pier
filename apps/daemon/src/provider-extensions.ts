@@ -22,7 +22,12 @@ import { providerExtensionVersion, type ProviderExtension } from '@ai-pier/core/
 import { z } from 'zod';
 import { redactSecrets, sanitizeRegistryUrl } from './plugins.ts';
 import type { ProviderStore } from './provider-store.ts';
-import { NPM_SPEC_PATTERN, resolvePackageEntry, splitNpmSpec } from './runtimes.ts';
+import {
+  NPM_SPEC_PATTERN,
+  resolvePackageEntry,
+  resolveRegisteredOptions,
+  splitNpmSpec,
+} from './runtimes.ts';
 
 const execFileAsync = promisify(execFile);
 const defaultInstallTimeoutMs = 120_000;
@@ -736,15 +741,13 @@ export async function addProviderExtensionEntries(
           resolve(item.module) === resolve(installed.modulePath) ||
           item.id === installed.extension.id ||
           existingIds.get(idx) === installed.extension.id ||
-          (installed.packageName !== undefined && item.package === installed.packageName),
+          (installed.packageName !== undefined && item.package === installed.packageName) ||
+          (matchedExisting !== undefined &&
+            item === matchedExisting &&
+            (!item.id || item.id === installed.extension.id)),
       );
       const prevEntry = replaceIndex >= 0 ? entries[replaceIndex] : undefined;
-      const effectiveOptions =
-        opts.options !== undefined
-          ? Object.keys(opts.options).length > 0
-            ? opts.options
-            : undefined
-          : prevEntry?.options;
+      const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
       const entryRegistry =
         effectiveSavedRegistry ?? (!isLocalPath ? prevEntry?.registry : undefined);
       const trimmedLabel = installed.extension.label?.trim().slice(0, 256);

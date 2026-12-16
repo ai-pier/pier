@@ -115,6 +115,14 @@ export async function importRuntimeExtension(modulePath: string): Promise<Runtim
   return extension;
 }
 
+export function resolveRegisteredOptions(
+  incoming: Record<string, unknown> | undefined,
+  existing: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  const chosen = incoming !== undefined ? incoming : existing;
+  return chosen && Object.keys(chosen).length > 0 ? chosen : undefined;
+}
+
 export function splitNpmSpec(spec: string): { name: string; hasVersion: boolean } {
   if (spec.startsWith('@')) {
     const slash = spec.indexOf('/');
@@ -273,7 +281,7 @@ async function resolveRuntimeTarget(
   stateDir: string,
   rawTarget: string,
   opts: { registry?: string; upgrade?: boolean; env?: NodeJS.ProcessEnv },
-): Promise<{ modulePath: string; installedFrom?: string }> {
+): Promise<{ modulePath: string; installedFrom?: string; packageName?: string }> {
   const env = opts.env ?? process.env;
   const trimmed = rawTarget.trim();
   if (!trimmed) throw new PierError('invalid_request', '运行时扩展标识不能为空。', 400);
@@ -296,7 +304,11 @@ async function resolveRuntimeTarget(
         throw new PierError('runtime_install_failed', `无法识别压缩包中的包名：${absPath}`, 500);
       }
       const pkgDir = join(installDir, 'node_modules', ...matchedName.split('/'));
-      return { modulePath: await resolvePackageEntry(pkgDir), installedFrom: absPath };
+      return {
+        modulePath: await resolvePackageEntry(pkgDir),
+        installedFrom: absPath,
+        packageName: matchedName,
+      };
     }
     return { modulePath: absPath };
   }
@@ -313,13 +325,22 @@ async function resolveRuntimeTarget(
   if (!opts.upgrade && !hasVersion) {
     const existingDir = await findInstalledPackageDir(stateDir, name);
     if (existingDir) {
-      return { modulePath: await resolvePackageEntry(existingDir), installedFrom: name };
+      return {
+        modulePath: await resolvePackageEntry(existingDir),
+        installedFrom: name,
+        packageName: name,
+      };
     }
   }
   const installDir = runtimePackagesDir(stateDir);
-  await runNpmInstall(installDir, expanded, opts.registry, env);
+  const installSpec = opts.upgrade && !hasVersion ? `${name}@latest` : expanded;
+  await runNpmInstall(installDir, installSpec, opts.registry, env);
   const pkgDir = join(installDir, 'node_modules', ...name.split('/'));
-  return { modulePath: await resolvePackageEntry(pkgDir), installedFrom: expanded };
+  return {
+    modulePath: await resolvePackageEntry(pkgDir),
+    installedFrom: expanded,
+    packageName: name,
+  };
 }
 
 export async function listRuntimeEntries(
@@ -365,7 +386,7 @@ export async function addRuntimeEntries(
       400,
     );
   }
-  if (targets.length > 1 && opts.options && Object.keys(opts.options).length > 0) {
+  if (targets.length > 1 && opts.options !== undefined) {
     throw new PierError(
       'invalid_request',
       '同时添加多个运行时时不能共用 --options，请单独为需要配置的运行时执行 add。',
@@ -389,15 +410,28 @@ export async function addRuntimeEntries(
 
   const added: AddRuntimeResult[] = [];
   for (const target of targets) {
-    const { modulePath, installedFrom } = await resolveRuntimeTarget(stateDir, target, opts);
-    const ext = await importRuntimeExtension(modulePath);
-    const entry: RuntimeConfigEntry = {
-      module: modulePath,
-      ...(opts.options && Object.keys(opts.options).length > 0 && { options: opts.options }),
-    };
-    const existingIndex = entries.findIndex(
-      (item, idx) => resolve(item.module) === modulePath || existingIds.get(idx) === ext.id,
+    const { modulePath, installedFrom, packageName } = await resolveRuntimeTarget(
+      stateDir,
+      target,
+      opts,
     );
+    const normalizedModule = resolve(modulePath);
+    const ext = await importRuntimeExtension(normalizedModule);
+    const pkgSegment = packageName ? `/node_modules/${packageName}/` : undefined;
+    const existingIndex = entries.findIndex(
+      (item, idx) =>
+        resolve(item.module) === normalizedModule ||
+        existingIds.get(idx) === ext.id ||
+        (pkgSegment !== undefined &&
+          (!existingIds.has(idx) || existingIds.get(idx) === ext.id) &&
+          item.module.replaceAll('\\', '/').includes(pkgSegment)),
+    );
+    const prevEntry = existingIndex >= 0 ? entries[existingIndex] : undefined;
+    const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
+    const entry: RuntimeConfigEntry = {
+      module: normalizedModule,
+      ...(effectiveOptions !== undefined && { options: effectiveOptions }),
+    };
     if (existingIndex >= 0) {
       entries[existingIndex] = entry;
       existingIds.set(existingIndex, ext.id);
@@ -409,7 +443,7 @@ export async function addRuntimeEntries(
       target,
       id: ext.id,
       label: ext.label,
-      module: modulePath,
+      module: normalizedModule,
       ...(installedFrom && { installedFrom }),
       updated: existingIndex >= 0,
     });

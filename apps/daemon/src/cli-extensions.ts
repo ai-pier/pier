@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +10,7 @@ import {
   type CliExtensionContext,
 } from '@ai-pier/core/runtime';
 import { z } from 'zod';
+import { resolveRegisteredOptions } from './runtimes.ts';
 
 export interface CliExtensionConfigEntry {
   module: string;
@@ -76,11 +78,26 @@ export async function addCliExtensionEntry(
   const normalizedPath = resolve(modulePath);
   const extension = await importCliExtension(normalizedPath);
   const { file, entries } = await readCliExtensionEntries(stateDir, env);
+  let existingIndex = entries.findIndex((item) => resolve(item.module) === normalizedPath);
+  if (existingIndex < 0) {
+    for (let i = 0; i < entries.length; i++) {
+      if (!existsSync(entries[i].module)) continue;
+      try {
+        if ((await importCliExtension(entries[i].module)).id === extension.id) {
+          existingIndex = i;
+          break;
+        }
+      } catch {
+        /* keep broken entry untouched */
+      }
+    }
+  }
+  const prevEntry = existingIndex >= 0 ? entries[existingIndex] : undefined;
+  const effectiveOptions = resolveRegisteredOptions(options, prevEntry?.options);
   const entry: CliExtensionConfigEntry = {
     module: normalizedPath,
-    ...(options && Object.keys(options).length > 0 && { options }),
+    ...(effectiveOptions !== undefined && { options: effectiveOptions }),
   };
-  const existingIndex = entries.findIndex((item) => resolve(item.module) === normalizedPath);
   if (existingIndex >= 0) entries[existingIndex] = entry;
   else entries.push(entry);
   await writeCliExtensionEntries(file, entries);

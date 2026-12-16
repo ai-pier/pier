@@ -29,7 +29,12 @@ export type {
   PluginManagementInventory,
   PluginManagementIssue,
 };
-import { resolvePackageEntry, NPM_SPEC_PATTERN, splitNpmSpec } from './runtimes.ts';
+import {
+  resolvePackageEntry,
+  resolveRegisteredOptions,
+  NPM_SPEC_PATTERN,
+  splitNpmSpec,
+} from './runtimes.ts';
 
 export const builtinPluginAliases = {
   matters: '@ai-pier/plugin-matters',
@@ -962,7 +967,7 @@ export async function addPluginEntries(
   targets: readonly string[],
   opts: InstallOptions = {},
 ) {
-  if (!targets.length || (targets.length > 1 && opts.options))
+  if (!targets.length || (targets.length > 1 && opts.options !== undefined))
     throw new Error('Specify one plugin with --options');
   const explicitSavedRegistry = opts.registry ? sanitizeRegistryUrl(opts.registry) : undefined;
   const env = opts.env ?? process.env;
@@ -1017,10 +1022,14 @@ export async function addPluginEntries(
     await resolvePluginSkillBundles(plugin);
     const { id, name } = plugin;
     const i = entries.findIndex(
-      (e) => e.id === id || e.module === next.module || e.source === next.source,
+      (e) =>
+        e.id === id ||
+        e.module === next.module ||
+        (next.source !== undefined && e.source === next.source) ||
+        (existing !== undefined && e === existing && (!e.id || e.id === id)),
     );
     const prevEntry = i >= 0 ? entries[i] : undefined;
-    const effectiveOptions = opts.options ?? prevEntry?.options;
+    const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
     const commands = await probePluginCommands(plugin, state, effectiveOptions, env);
     const hasServer = typeof plugin.server === 'function';
     const hasWeb = Boolean(plugin.web);

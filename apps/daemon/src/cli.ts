@@ -692,7 +692,7 @@ function parseHeaderPairs(pairs: readonly string[]): Record<string, string> {
   return out;
 }
 function parseJsonOptions(raw?: string): Record<string, unknown> | undefined {
-  if (!raw) return undefined;
+  if (raw === undefined) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
