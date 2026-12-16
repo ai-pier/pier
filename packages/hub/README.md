@@ -85,10 +85,12 @@ pier serve
 Desktop apps (Electron / Tauri) and IDE plugins can publish local sessions to a Hub in-process without spawning external CLI binaries:
 
 ```ts
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createPierNode } from '@ai-pier/hub';
 
 const node = createPierNode({
-  stateDir: '/Users/me/.local/state/my-desktop-app/pier-node',
+  stateDir: join(homedir(), '.local/state/my-desktop-app/pier-node'),
   name: 'My MacBook',
   bindings: localRuntimeBindings,
 });
@@ -97,3 +99,11 @@ node.onStatusChange((state) => console.log('Hub connection:', state));
 await node.enroll({ origin: 'https://hub.example.com', authToken: ssoToken });
 // Later: node.disconnect(); await node.close();
 ```
+
+## 全栈插件
+
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](../../docs/plugins.md)。
+
+## Full-stack plugins
+
+Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` to install `@ai-pier/plugin-matters`. Restart a running background daemon with `pier connect --restart` and start a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](../../docs/plugins.en.md).

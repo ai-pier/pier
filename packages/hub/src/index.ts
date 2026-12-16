@@ -1,3 +1,5 @@
+import type { PierPlugin } from '@ai-pier/core/plugin';
+export type * from '@ai-pier/core/plugin';
 import { mkdirSync } from 'node:fs';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import {
@@ -102,6 +104,7 @@ export type {
 };
 
 export interface CreatePierHubOptions {
+  plugins?: readonly PierPlugin[];
   /** Directory storing SQLite hub state (created automatically if it does not exist). */
   stateDir: string;
   /** Optional display name of this Hub (defaults to machine hostname). */
@@ -185,6 +188,7 @@ export function createPierHub(options: CreatePierHubOptions): PierHubInstance {
   if (options.onEvent) listeners.add(options.onEvent);
 
   const app = buildServer({
+    plugins: options.plugins ?? [],
     service,
     journal,
     providers,

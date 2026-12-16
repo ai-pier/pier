@@ -1,3 +1,5 @@
+import type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
+export type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
 import { EventSource } from 'eventsource';
 export {
   extractMentionDigest,
@@ -153,6 +155,7 @@ export interface CreateSessionOptions {
   settings?: ReplySettings;
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
+  pluginData?: Record<string, unknown>;
 }
 
 export interface ForkSessionOptions {
@@ -281,6 +284,32 @@ export class PierClient {
       );
     }
     return res;
+  }
+  requestJson<T>(path: string, init: RequestInit = {}) {
+    if (!path.startsWith('/api/')) throw new Error('Expected an API path');
+    return this.request<T>(path, init);
+  }
+  plugins(options: { signal?: AbortSignal } = {}) {
+    return this.request<PierPluginSummary[]>('/api/plugins', options);
+  }
+  pluginAgentTools(access: PierMcpAccess) {
+    return this.request<PluginAgentToolDescriptor[]>(
+      '/api/agent/tools?access=' + encodeURIComponent(access),
+      {},
+    );
+  }
+  listPluginAgentTools(access: PierMcpAccess) {
+    return this.pluginAgentTools(access);
+  }
+  callPluginAgentTool(name: string, args: Record<string, unknown>, access: PierMcpAccess) {
+    return this.request<object>(
+      '/api/agent/tools/' + encodeURIComponent(name) + '?access=' + encodeURIComponent(access),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(args),
+      },
+    );
   }
   private async request<T>(path: string, init: RequestInit, omitAuth = false): Promise<T> {
     return (await this.response(path, init, false, omitAuth)).json() as Promise<T>;
@@ -677,7 +706,7 @@ export class PierClient {
       options && !Array.isArray(options)
         ? (options as CreateSessionOptions)
         : { images: options as readonly ReplyImage[] | undefined, settings: legacySettings };
-    const { images, settings, mentions, pierMcp } = creation;
+    const { images, settings, mentions, pierMcp, pluginData } = creation;
     return this.request<Receipt>('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -690,6 +719,7 @@ export class PierClient {
         ...(settings && { settings }),
         ...(mentions?.length && { mentions }),
         ...(pierMcp && { pierMcp }),
+        pluginData,
       }),
     });
   }
@@ -835,6 +865,7 @@ export class PierClient {
     pierMcp?: PierMcpAccess;
     settings?: ReplySettings;
     mentions?: readonly SessionMention[];
+    pluginData?: Record<string, unknown>;
   }) {
     return this.workspaceTool<Receipt>('workspace_session_create', {
       ...input,
@@ -991,6 +1022,7 @@ export class PierClient {
       delivery?: TurnDelivery;
       settings?: ReplySettings;
       mentions?: readonly SessionMention[];
+      actor?: 'agent';
     } = {},
   ) {
     return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/messages', {
@@ -1000,6 +1032,7 @@ export class PierClient {
       body: JSON.stringify({
         text,
         requestId,
+        ...(options.actor && { actor: options.actor }),
         ...(options.images?.length && { images: options.images }),
         ...(options.settings && { settings: options.settings }),
         ...(options.mentions?.length && { mentions: options.mentions }),

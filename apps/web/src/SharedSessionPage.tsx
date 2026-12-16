@@ -37,7 +37,7 @@ function SubmissionHandoff({
   return children(useSubmissionPreviews(detail));
 }
 
-const expiryFormatter = new Intl.DateTimeFormat('zh-CN', {
+const expiryDateFormat = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric',
   day: 'numeric',
   hour: '2-digit',
@@ -48,7 +48,7 @@ const expiryFormatter = new Intl.DateTimeFormat('zh-CN', {
 function describeExpiry(expiresAt: string | null) {
   if (!expiresAt) return '永久有效';
   const at = new Date(expiresAt);
-  return Number.isNaN(at.getTime()) ? '限时有效' : `${expiryFormatter.format(at)} 到期`;
+  return Number.isNaN(at.getTime()) ? '限时有效' : `${expiryDateFormat.format(at)} 到期`;
 }
 
 function ShareGate({

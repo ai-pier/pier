@@ -1,4 +1,5 @@
 import type { Activity } from '@ai-pier/core';
+import { useLocale, type UiLocale } from './i18n.tsx';
 
 export const activityNames: Record<Activity['state'], string> = {
   running: '执行中',
@@ -10,6 +11,20 @@ export const activityNames: Record<Activity['state'], string> = {
   unknown: '状态未知',
 };
 
+export const activityNamesEn: Record<Activity['state'], string> = {
+  running: 'Running',
+  'waiting-input': 'Needs Input',
+  'waiting-approval': 'Needs Approval',
+  failed: 'Failed',
+  interrupted: 'Interrupted',
+  idle: 'Idle',
+  unknown: 'Unknown',
+};
+
+export function activityLabel(state: Activity['state'], locale: UiLocale = 'zh'): string {
+  return locale === 'en' ? activityNamesEn[state] : activityNames[state];
+}
+
 export function ActivityBadge({
   activity,
   compact = false,
@@ -17,16 +32,14 @@ export function ActivityBadge({
   activity?: Activity;
   compact?: boolean;
 }) {
+  const { locale } = useLocale();
   const state = activity?.state ?? 'unknown';
   if (compact && (state === 'idle' || state === 'unknown')) return null;
+  const label = activityLabel(state, locale);
   return (
-    <span
-      className={'activity activity-' + state}
-      data-activity={state}
-      title={activityNames[state]}
-    >
+    <span className={'activity activity-' + state} data-activity={state} title={label}>
       <i aria-hidden="true" />
-      {activityNames[state]}
+      {label}
     </span>
   );
 }

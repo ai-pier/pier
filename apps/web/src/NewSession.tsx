@@ -1,3 +1,4 @@
+import { PluginSlot, usePlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -36,6 +37,24 @@ import {
 import { pierKeys } from './pier-cache.ts';
 
 const draftKey = 'ai-pier.draft.new-session';
+const lastAgentKey = 'ai-pier.last-agent';
+
+function readLastUsedAgent(): Agent | undefined {
+  try {
+    const value = localStorage.getItem(lastAgentKey)?.trim();
+    return value && agentIdPattern.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveLastUsedAgent(agent: Agent) {
+  try {
+    if (agent && agentIdPattern.test(agent)) localStorage.setItem(lastAgentKey, agent);
+  } catch {
+    /* Ignore restricted storage environments. */
+  }
+}
 
 type CreationPreset = 'standard' | 'mesh';
 
@@ -52,6 +71,7 @@ interface PendingCreation {
   proxyModel?: string;
   pierMcp?: boolean;
   mentions?: SessionMention[];
+  pluginData?: Record<string, unknown>;
 }
 
 function pendingCreation(key: string): PendingCreation | undefined {
@@ -101,10 +121,12 @@ export function NewSession({
   initialCwd,
   initialDeviceId,
   initialAgent,
+  preferredAgent,
   initialText,
   close,
   demo = false,
   initialPreset = 'standard',
+  initialPluginData,
   onCreated,
   onManageProviders,
 }: {
@@ -113,10 +135,12 @@ export function NewSession({
   initialCwd: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
+  preferredAgent?: Agent;
   initialText?: string;
   close(): void;
   demo?: boolean;
   initialPreset?: CreationPreset;
+  initialPluginData?: Record<string, unknown>;
   onCreated?(sessionId: string): void;
   onManageProviders?(): void;
 }) {
@@ -133,6 +157,8 @@ export function NewSession({
   );
   const [providerId, setProviderId] = useState(pending.current?.providerId ?? nativeProviderId);
   const [proxyModel, setProxyModel] = useState(pending.current?.proxyModel ?? '');
+  const [pluginData, setData] = useState(initialPluginData ?? pending.current?.pluginData ?? {});
+  const plugins = usePlugins();
   const [pierMcp, setPierMcp] = useState(
     pending.current?.pierMcp === true || initialPreset !== 'standard',
   );
@@ -172,9 +198,14 @@ export function NewSession({
       ? activeRuntimes.map(({ id }) => id)
       : (remoteAgents ?? [])
     : activeRuntimes.map(({ id }) => id);
+  const rememberedAgent = useMemo(() => (demo ? undefined : readLastUsedAgent()), [demo]);
   const agent = choices.includes(selectedAgent)
     ? selectedAgent
-    : selectedAgent || choices.find((id) => id === 'codex') || choices[0] || '';
+    : selectedAgent ||
+      (preferredAgent && choices.includes(preferredAgent) ? preferredAgent : undefined) ||
+      (rememberedAgent && choices.includes(rememberedAgent) ? rememberedAgent : undefined) ||
+      choices[0] ||
+      '';
   const canCreate = choices.includes(agent);
   const selectedRuntime = activeRuntimes.find(({ id }) => id === agent);
   const supportedWireApis = selectedRuntime?.supportedWireApis;
@@ -244,9 +275,10 @@ export function NewSession({
             currentCwd: cwd.trim(),
             currentDeviceId: deviceId || undefined,
             selectedIds: selectedMentionIds,
+            ranks: plugins.ranks({ pluginData, isEn: false }),
           })
         : [],
-    [mentionRange, sessions, cwd, deviceId, selectedMentionIds],
+    [mentionRange, sessions, cwd, deviceId, selectedMentionIds, plugins, pluginData],
   );
 
   function pickMention(target: Session) {
@@ -291,6 +323,7 @@ export function NewSession({
   function selectRuntime(nextAgent: Agent) {
     if (nextAgent === agent) return;
     setAgent(nextAgent);
+    if (!demo) saveLastUsedAgent(nextAgent);
     setPermissionMode(undefined);
     setModelSettings(undefined);
     setProviderId(nativeProviderId);
@@ -349,6 +382,7 @@ export function NewSession({
           proxyModel,
           pierMcp,
           mentions,
+          pluginData,
         } satisfies PendingCreation),
       );
       const effectiveSettings: ReplySettings | undefined = usingProxy
@@ -369,15 +403,18 @@ export function NewSession({
             requestId: request.current,
             ...(effectiveSettings && { settings: effectiveSettings }),
             ...(mentions.length && { mentions }),
+            pluginData,
           })
         : await client.create(agent, cwd.trim(), text, request.current, {
             images: await encodeImages(photos),
             settings: effectiveSettings,
             ...(mentions.length && { mentions }),
             ...(pierMcp && { pierMcp: 'read-write' }),
+            pluginData,
           });
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
+      if (!demo) saveLastUsedAgent(agent);
       sessionStorage.removeItem(key);
       await discardImages(photos);
       if (effectiveSettings && !usingProxy)
@@ -508,6 +545,26 @@ export function NewSession({
             />
           </div>
 
+          <PluginSlot
+            name="new-session.fields"
+            context={{
+              pluginData,
+              busy,
+              enableMcp() {
+                if (capabilities.data?.pierMcp) setPierMcp(true);
+              },
+              setPluginData(id, value) {
+                setData((prev) => {
+                  const next = { ...prev };
+                  if (value === undefined) delete next[id];
+                  else next[id] = value;
+                  return next;
+                });
+                changed();
+              },
+            }}
+          />
+
           <div className="launch-composer-box" ref={composerBoxRef}>
             {mentions.length > 0 && (
               <SessionMentionChips
@@ -606,6 +663,7 @@ export function NewSession({
                 searchable={mentionButtonOpen && !mentionRange}
                 currentCwd={cwd.trim()}
                 receiverDeviceId={deviceId || undefined}
+                pluginData={pluginData}
                 selectedIds={selectedMentionIds}
                 highlightedIndex={mentionIndex}
                 onHighlightChange={setMentionIndex}

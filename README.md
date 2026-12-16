@@ -11,14 +11,16 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 </p>
 
 <p>
+  <a href="https://ai-pier.github.io/pier/?lang=en"><strong>Docs Portal</strong></a> &nbsp;·&nbsp;
+  <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>Live Demo</strong></a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#core-scenarios--showcase">Core Scenarios</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
-  <a href="./examples/README.md">Examples</a> &nbsp;·&nbsp;
-  <a href="./docs/README.md">Documentation</a>
+  <a href="./examples/README.md">Examples</a>
 </p>
 
 <p>
+  <img src="https://img.shields.io/badge/License-MIT-111827?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12-111827?style=flat-square" alt="Node.js >= 24.12" />
   <img src="https://img.shields.io/badge/Protocol-HTTP%20%7C%20SSE%20%7C%20MCP%20%7C%20WSS-111827?style=flat-square" alt="Open Protocols" />
   <img src="https://img.shields.io/badge/UI%20Packages-React%2019%20%7C%20Vue%203-111827?style=flat-square" alt="React 19 and Vue 3" />
@@ -27,7 +29,7 @@ _Discover, stream, orchestrate, and share native coding-agent sessions across ma
 
 <br />
 
-<img src="./docs/images/showcase-context-handoff.png" alt="AI Pier — Cross-Device @session Context Handoff (Mac Codex @ Linux Devbox Agy)" width="100%" />
+<img src="./docs/images/showcase-context-handoff.en.png" alt="AI Pier — Cross-Device @session Context Handoff (Mac Codex @ Linux Devbox Agy)" width="100%" />
 
 </div>
 
@@ -50,12 +52,12 @@ Most agent tools force you into one proprietary UI or copy transcripts into a si
 
 Don't want to customize? Run or drop in the ready-made experience in minutes. Building your own Agent platform? Take only the primitives and extension hooks you need.
 
-| Adoption Path                                           | Best For                                                                                                         | What You Use                                                                                                                                                                                   |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Out of the Box — Ready-to-Use Workspace**          | Teams & individuals who want immediate multi-device PC + mobile control with zero frontend work                  | `npm i -g @ai-pier/cli` + `pier runtime add codex claude agy-app` + `pier connect` (and one-command pairing `pier connect --hub ... --pair <CODE>`)                                            |
-| **2. Out of the Box — Drop-In UI / Zero-Code Hub**      | Existing React/Vue apps or Go/Python/Java/Serverless platforms adding live session panels fast                   | Drop in `<PierSessionPicker />` + `<PierSessionEmbed />` (`@ai-pier/react` / `@ai-pier/vue`) and optionally deploy `Dockerfile.hub` (HMAC-SHA256 webhook auth/ACL/events)                      |
-| **3. Composable — Custom UI & Orchestrators**           | Platform teams designing bespoke Agent command surfaces, workflows, or headless automations                      | Throw away the built-in Web UI; build directly on HTTP/SSE, `@ai-pier/sdk` (+ `/lifecycle`), 16 stdio MCP tools, `@ai-pier/core/timeline`, or low-level `<MessageFlow />` / `<MessageBlock />` |
-| **4. Composable — Embedded Hub & Pluggable Extensions** | Enterprises integrating SSO, private runtimes, internal proxy gateways, or custom CLI workflows (zero core fork) | Embed `@ai-pier/hub` (`createPierHub`) + `createPierNode`, and mount [`RuntimeExtension`](./docs/runtime-extensions.en.md), [`ProviderExtension`, or `CliExtension`](./docs/extensions.en.md)  |
+| Adoption Path                                           | Best For                                                                                                         | What You Use                                                                                                                                                                                        |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Out of the Box — Ready-to-Use Workspace**          | Teams & individuals who want immediate multi-device PC + mobile control with zero frontend work                  | `npm i -g @ai-pier/cli` + `pier runtime add codex claude agy-app` + `pier connect` (and one-command pairing `pier connect --hub ... --pair <CODE>`)                                                 |
+| **2. Out of the Box — Drop-In UI / Zero-Code Hub**      | Existing React/Vue apps or Go/Python/Java/Serverless platforms adding live session panels fast                   | Drop in `<PierSessionPicker />` + `<PierSessionEmbed />` (`@ai-pier/react` / `@ai-pier/vue`) and optionally deploy `Dockerfile.hub` (HMAC-SHA256 webhook auth/ACL/events)                           |
+| **3. Composable — Custom UI & Orchestrators**           | Platform teams designing bespoke Agent command surfaces, workflows, or headless automations                      | Throw away the built-in Web UI; build directly on HTTP/SSE, `@ai-pier/sdk` (+ `/lifecycle`), 16 core stdio MCP tools, `@ai-pier/core/timeline`, or low-level `<MessageFlow />` / `<MessageBlock />` |
+| **4. Composable — Embedded Hub & Pluggable Extensions** | Enterprises integrating SSO, private runtimes, internal proxy gateways, or custom CLI workflows (zero core fork) | Embed `@ai-pier/hub` (`createPierHub`) + `createPierNode`, and mount [`RuntimeExtension`](./docs/runtime-extensions.en.md), [`ProviderExtension`, or `CliExtension`](./docs/extensions.en.md)       |
 
 ---
 
@@ -73,7 +75,7 @@ The classic everyday multi-device workflow: investigate a bug or inspect logs in
 
 > Powered by: `SessionMention`, `pier send --mention`, `GET /api/sessions/search`, `session_read`, `POST /api/sessions/:id/messages`
 
-<img src="./docs/images/showcase-context-handoff.png" alt="Cross-Device @session Context Handoff — Mac Codex mentioning Linux Devbox Agy App" width="100%" />
+<img src="./docs/images/showcase-context-handoff.en.png" alt="Cross-Device @session Context Handoff — Mac Codex mentioning Linux Devbox Agy App" width="100%" />
 
 ### 2. All-to-All Mesh Collaboration (`Mesh`)
 
@@ -81,7 +83,7 @@ Break session silos across machines and runtimes. Any session — whether Codex 
 
 > Powered by: `sessions_find`, `session_read`, `session_send` (text + cross-device images), `operation_get`
 
-<img src="./docs/images/showcase-mesh.png" alt="All-to-All Mesh Collaboration Canvas" width="100%" />
+<img src="./docs/images/showcase-mesh.en.png" alt="All-to-All Mesh Collaboration Canvas" width="100%" />
 
 ### 3. 1,000+ Session Console & Native Rendering (`Console`)
 
@@ -94,7 +96,7 @@ Designed for high-concurrency workspaces on both desktop and mobile:
 
 > Powered by: `GET /api/sessions` (ETag 304), `GET /api/events` (SSE), `SessionMention`, `POST /api/sessions/:id/shares`, `MessageFlow`
 
-<img src="./docs/images/showcase-console.png" alt="1,000+ Session Console and Native Rendering" width="100%" />
+<img src="./docs/images/showcase-console.en.png" alt="1,000+ Session Console and Native Rendering" width="100%" />
 
 ---
 
@@ -121,7 +123,7 @@ flowchart LR
 
   subgraph Primitives["Open Platform Primitives"]
     HTTP["HTTP / SSE API"]
-    MCP["Stdio MCP Server (16 Tools)"]
+    MCP["Stdio MCP Server (16 Core Tools)"]
     SDK["@ai-pier/sdk + Lifecycle"]
     CLI["pier CLI"]
   end
@@ -142,19 +144,29 @@ flowchart LR
 
 ## Key Capabilities
 
-| Area                                     | Highlights                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Multi-Device Federation & Onboarding** | Pair laptops, workstations, and headless Linux devboxes over certificate-pinned WSS — via one-command background daemon + short pair codes (`pier connect --hub ... --pair <CODE>` / `status` / `disconnect --stop`), direct SSO enrollment (`pier join --hub`), device metadata + offline pruning (`DELETE /api/devices/offline`), or an in-process desktop/IDE collector (`createPierNode`). |
-| **Standalone, Embedded & Webhook Hub**   | Run `@ai-pier/cli` standalone, deploy a zero-code Webhook Managed Hub (`Dockerfile.hub` with HMAC-SHA256 delegated auth/ACL/events + Chrome PNA preflight) for Serverless/Go/Python/Java BFFs, or embed `@ai-pier/hub` (`createPierHub`) in-process with `HubAuthPolicy`, batch status lookup (`POST /api/sessions/status`), passwordless grants (`pier grant`), and `onEvent` hooks.          |
-| **Agent-to-Agent MCP Collaboration**     | Standard stdio MCP server (`pier mcp --access read \| read-write`) exposing 16 tools including `workspace_devices`, `sessions_find`, `session_read`, event-driven `session_wait` (no polling loops), `session_send` (with cross-device `imagePaths` and `mentions`), `session_fork`, `workspace_session_create`, provider management, and `operation_get`.                                     |
-| **First-Class `@session` Mentions**      | Public `SessionMention` primitive across Core, Daemon, HTTP, SDK, MCP, CLI (`--mention <id[:mode]>`), `@ai-pier/react` (`onOpenMention`), and Web UI. Smart defaults keep prompts lean (pure reference on same-device or MCP sessions; concise auto-digest on cross-device non-MCP sessions), while share guests are strictly blocked (`403`).                                                 |
-| **Model Providers & Fork Switching**     | Switch cleanly between native CLI auth and custom/extension proxy API gateways (`openai-responses`, `anthropic-messages`, `openai-chat`) without mutating `~/.codex/config.toml` or `~/.claude/settings.json`. Live upstream `/models` discovery, pre-save connectivity probing, and safe Fork-on-Switch for existing sessions.                                                                |
-| **Single-Session Password Sharing**      | Platform-wide capability across Core, Daemon, CLI (`pier share`), SDK (`createSessionShare` / `loginShare`), and Web UI. `scrypt`-hashed passwords, `read-only` or `reply` grants, TTL, password rotation, instant revoke, path sanitization, and strict default-deny API + SSE isolation.                                                                                                     |
-| **Embeddable React & Vue UI**            | Drop ready-to-use `<PierSessionPicker />` and `<PierSessionEmbed />` (live SSE, composer, approvals, interrupt, token-expiry refresh) from `@ai-pier/react` / `@ai-pier/vue`, compose low-level `<MessageFlow />` (with `onOpenMention`), `<RunningBar />`, `<TurnImages />`, `<CardHost />`, and QuickJS `<HtmlPreview />`, or go headless with `@ai-pier/core/timeline`.                     |
-| **Three Pluggable Extension Contracts**  | Extend without forking via local ESM plugins: [`RuntimeExtension` v1](./docs/runtime-extensions.en.md) for custom runtimes (`runtimes.json`), [`ProviderExtension` v1](./docs/extensions.en.md) for private proxy gateways (`provider-extensions.json` + translator hooks), and [`CliExtension` v1](./docs/extensions.en.md) for custom `pier` subcommands (`cli-extensions.json`).            |
-| **Idempotent & Resilient Delivery**      | Caller-generated UUID `requestId`, per-session SQLite write locks, durable send journal, ETag/revision-validated compact reads, and SSE cursor replay across reconnects and restarts.                                                                                                                                                                                                          |
+| Area                                         | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Multi-Device Federation & Onboarding**     | Pair laptops, workstations, and headless Linux devboxes over certificate-pinned WSS — via one-command background daemon + short pair codes (`pier connect --hub ... --pair <CODE>` / `status` / `disconnect --stop`), direct SSO enrollment (`pier join --hub`), device metadata + offline pruning (`DELETE /api/devices/offline`), or an in-process desktop/IDE collector (`createPierNode`).                                                                           |
+| **Standalone, Embedded & Webhook Hub**       | Run `@ai-pier/cli` standalone, deploy a zero-code Webhook Managed Hub (`Dockerfile.hub` with HMAC-SHA256 delegated auth/ACL/events + Chrome PNA preflight) for Serverless/Go/Python/Java BFFs, or embed `@ai-pier/hub` (`createPierHub`) in-process with `HubAuthPolicy`, batch status lookup (`POST /api/sessions/status`), passwordless grants (`pier grant`), and `onEvent` hooks.                                                                                    |
+| **Agent-to-Agent MCP Collaboration & Skill** | Standard stdio MCP server (`pier mcp --access read \| read-write`) exposing 16 core tools (`workspace_devices`, `sessions_find`, `session_read`, event-driven `session_wait`, `session_send` with cross-device `imagePaths` and `mentions`, `session_fork`, `workspace_session_create`, provider management, and `operation_get`), plus a bundled [`ai-pier` Agent Skill](./skills/ai-pier/SKILL.md) (`pier skill print` / `pier skill install`) for shell-first agents. |
+| **Pluggable Recursive Matters & Memory**     | Optional [`PierPlugin`](./docs/matters.en.md) (`matters.sqlite`, install with `pier plugin add matters`) adding arbitrary-depth Matters side-by-side with standalone sessions, pluggable inherited memory (`MatterMemoryStore`), same-Matter `@mention` priority, and non-blocking multi-coordinator recursive delegation with coalesced callbacks, circuit breakers, human takeover protection, and zero pollution of standalone or `organize` sessions.                |
+| **First-Class `@session` Mentions**          | Public `SessionMention` primitive across Core, Daemon, HTTP, SDK, MCP, CLI (`--mention <id[:mode]>`), `@ai-pier/react` (`onOpenMention`), and Web UI. Smart defaults keep prompts lean (pure reference on same-device or MCP sessions; concise auto-digest on cross-device non-MCP sessions), while share guests are strictly blocked (`403`).                                                                                                                           |
+| **Model Providers & Fork Switching**         | Switch cleanly between native CLI auth and custom/extension proxy API gateways (`openai-responses`, `anthropic-messages`, `openai-chat`) without mutating `~/.codex/config.toml` or `~/.claude/settings.json`. Live upstream `/models` discovery, pre-save connectivity probing, and safe Fork-on-Switch for existing sessions.                                                                                                                                          |
+| **Single-Session Password Sharing**          | Platform-wide capability across Core, Daemon, CLI (`pier share`), SDK (`createSessionShare` / `loginShare`), and Web UI. `scrypt`-hashed passwords, `read-only` or `reply` grants, TTL, password rotation, instant revoke, path sanitization, and strict default-deny API + SSE isolation.                                                                                                                                                                               |
+| **Embeddable React & Vue UI**                | Drop ready-to-use `<PierSessionPicker />` and `<PierSessionEmbed />` (live SSE, composer, approvals, interrupt, token-expiry refresh) from `@ai-pier/react` / `@ai-pier/vue`, compose low-level `<MessageFlow />` (with `onOpenMention`), `<RunningBar />`, `<TurnImages />`, `<CardHost />`, and QuickJS `<HtmlPreview />`, or go headless with `@ai-pier/core/timeline`.                                                                                               |
+| **Plugin and extension contracts**           | Use [PierPlugin v1](./docs/plugins.en.md) for full-stack features. Specific integrations include [`RuntimeExtension` v1](./docs/runtime-extensions.en.md) for custom runtimes (`runtimes.json`), [`ProviderExtension` v1](./docs/extensions.en.md) for private proxy gateways (`provider-extensions.json` + translator hooks), and [`CliExtension` v1](./docs/extensions.en.md) for custom `pier` subcommands (`cli-extensions.json`).                                   |
+| **Idempotent & Resilient Delivery**          | Caller-generated UUID `requestId`, per-session SQLite write locks, durable send journal, ETag/revision-validated compact reads, and SSE cursor replay across reconnects and restarts.                                                                                                                                                                                                                                                                                    |
 
 ---
+
+### Coordinating a Matter
+
+Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` to install `@ai-pier/plugin-matters`. Restart a running background daemon with `pier connect --restart` and start a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](./docs/plugins.en.md).
+
+1. Start with `matter_context` or `pier matter show`. Narrow a large roster with `onlyActive`, `query` and `includeDescendants`. Skip unrelated `fresh`, `done` and `archived` rows. Read only relevant `stale`, `unindexed` or matching sessions via `session_read` or `pier read`. After review or a milestone, share a short summary, tags and work state with other coordinators via `matter_session_note` or `pier matter note`.
+2. **Every independent deliverable must use a formal Pier child via `matter_dispatch` or `pier matter dispatch`.** This includes development, investigation, multi-file edits, long tests and work needing visibility, intervention or acceptance. Never substitute a private runtime subagent (`invoke_subagent`, `Agent`, `spawn_agent`). Users and peers cannot see or take over those runs in the Matter. Reserve them for one-off, read-only lookups within one turn with no deliverable.
+3. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Switch only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Use `session_send` or `pier send --as-agent` for coordinator updates so callbacks stay active.
+4. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
 
 ## Quick Start
 
@@ -265,17 +277,19 @@ See [examples/README.md](./examples/README.md) for how to run each script agains
 
 Full bilingual documentation is indexed in [docs/README.md](./docs/README.md):
 
-| Topic                                    | English                                                                | 简体中文                                                         |
-| ---------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Using the Workspace & Sharing**        | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
-| **Multi-Device Hub & Pairing**           | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
-| **Zero-Server Personal Hub (Tailscale)** | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
-| **CLI, MCP & HTTP API Reference**        | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
-| **Architecture, Lifecycle & Embedding**  | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
-| **Runtime Extensions (Protocol v1)**     | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
-| **Provider & CLI Extensions (Plugins)**  | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
-| **Development, Testing & Packaging**     | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
-| **Package Naming & Scope Boundaries**    | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
+| Topic                                      | English                                                                | 简体中文                                                         |
+| ------------------------------------------ | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Using the Workspace & Sharing**          | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
+| **Recursive Matters, Memory & Delegation** | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
+| **Multi-Device Hub & Pairing**             | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
+| **Zero-Server Personal Hub (Tailscale)**   | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
+| **CLI, MCP & HTTP API Reference**          | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
+| **Agent CLI Skill (`ai-pier`)**            | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
+| **Architecture, Lifecycle & Embedding**    | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
+| **Runtime Extensions (Protocol v1)**       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
+| **Provider & CLI Extensions (Plugins)**    | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
+| **Development, Testing & Packaging**       | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
+| **Package Naming & Scope Boundaries**      | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
 
 ---
 

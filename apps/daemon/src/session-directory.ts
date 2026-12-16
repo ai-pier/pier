@@ -44,7 +44,14 @@ export class SessionDirectory {
   }
 
   async read(minimumRequest = 0) {
-    const { list, revision, observedAt, reconciledAt } = await this.local(minimumRequest);
+    // Publish the same workspace revision as the catalog SSE event. The local
+    // inventory revision remains the device publisher's replication cursor.
+    const {
+      list,
+      directoryRevision: revision,
+      observedAt,
+      reconciledAt,
+    } = await this.local(minimumRequest);
     return { ...this.service.mergeCatalog(list), catalog: { revision, observedAt, reconciledAt } };
   }
 }

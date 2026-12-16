@@ -24,6 +24,7 @@ import {
 import type { PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
+import { useLocale } from './i18n.tsx';
 import { pierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
 
@@ -33,6 +34,27 @@ export interface RuntimeChoice {
   canCreate?: boolean;
   supportedWireApis?: readonly string[];
 }
+
+const effortNamesEn: Record<string, string> = {
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'X-High',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+const knownPermissionLabelsEn: Record<string, string> = {
+  dontAsk: 'Auto Deny',
+  acceptEdits: 'Auto-Accept Edits',
+  plan: 'Plan Mode',
+  bypassPermissions: 'Full Access',
+  'full-access': 'Full Access',
+  'ask-user': 'Ask Approval',
+  'auto-review': 'Auto Review',
+};
 
 const effortNames: Record<string, string> = {
   none: '无',
@@ -215,15 +237,18 @@ export function ExecutionPanel({
     (visibleModelId === 'default' ? '默认模型' : visibleModelId);
   const inheritedEffort = modelValue?.model ? selectedModel?.defaultEffort : nativeEffort;
   const effort = showLastUsed || proxyActive ? undefined : (modelValue?.effort ?? inheritedEffort);
-  const effortLabel = effort ? (effortNames[effort] ?? effort) : undefined;
+  const { isEn } = useLocale();
+  const effortMap = isEn ? effortNamesEn : effortNames;
+  const permMap = isEn ? knownPermissionLabelsEn : knownPermissionLabels;
+  const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
 
   const selectedPermission = permissionsQuery.data?.find((m) => m.id === permissionMode);
   const defaultPermission = permissionsQuery.data?.find((m) => m.isDefault);
   const permissionLabel = showPermissions
     ? (selectedPermission?.label ??
       (permissionMode
-        ? (knownPermissionLabels[permissionMode] ?? permissionMode)
-        : (defaultPermission?.label ?? '默认权限')))
+        ? (permMap[permissionMode] ?? permissionMode)
+        : (defaultPermission?.label ?? (isEn ? 'Default' : '默认权限'))))
     : undefined;
   const isElevatedPermission =
     permissionMode === 'bypassPermissions' ||
@@ -285,8 +310,9 @@ export function ExecutionPanel({
     !!search.trim() &&
     models.some((model) => model.id.toLocaleLowerCase() === search.trim().toLocaleLowerCase());
 
-  const runtimeLabel = agent ? agentName(agent, agentLabel) : '选择运行时';
-  const providerShort = activeProvider.mode === 'native' ? '原生' : activeProvider.label;
+  const runtimeLabel = agent ? agentName(agent, agentLabel) : isEn ? 'Runtime' : '选择运行时';
+  const providerShort =
+    activeProvider.mode === 'native' ? (isEn ? 'Native' : '原生') : activeProvider.label;
   const folderName = cwd ? cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd : undefined;
   const hasAnyOverride = Boolean(modelValue || permissionMode);
 
@@ -355,7 +381,9 @@ export function ExecutionPanel({
               ·
             </span>
             <span className="exec-seg exec-seg-model">
-              <span className="exec-model-name">{modelLabel ?? '默认模型'}</span>
+              <span className="exec-model-name">
+                {modelLabel ?? (isEn ? 'Default Model' : '默认模型')}
+              </span>
               {effortLabel && <span className="exec-effort-tag">{effortLabel}</span>}
             </span>
           </>
@@ -392,9 +420,13 @@ export function ExecutionPanel({
             >
               <div className="exec-panel-head">
                 <div className="exec-panel-head-copy">
-                  <strong>运行配置</strong>
+                  <strong>{isEn ? 'Execution Settings' : '运行配置'}</strong>
                   {showLastUsed && (
-                    <span className="exec-panel-sub">上次使用的模型 · {lastReplyModel}</span>
+                    <span className="exec-panel-sub">
+                      {isEn
+                        ? `Last used · ${lastReplyModel}`
+                        : `上次使用的模型 · ${lastReplyModel}`}
+                    </span>
                   )}
                   {!showLastUsed && folderName && (
                     <span className="exec-panel-sub">
@@ -413,16 +445,22 @@ export function ExecutionPanel({
                         if (permissionMode) onChangePermission?.(undefined);
                       }}
                     >
-                      {mode === 'session' ? '恢复沿用会话设置' : '恢复沿用原生设置'}
+                      {mode === 'session'
+                        ? isEn
+                          ? 'Reset to session defaults'
+                          : '恢复沿用会话设置'
+                        : isEn
+                          ? 'Reset to native defaults'
+                          : '恢复沿用原生设置'}
                     </button>
                   )}
                   <button
                     type="button"
                     className="exec-done-btn"
-                    aria-label="完成配置"
+                    aria-label={isEn ? 'Done' : '完成配置'}
                     onClick={() => setOpen(false)}
                   >
-                    完成
+                    {isEn ? 'Done' : '完成'}
                   </button>
                 </div>
               </div>

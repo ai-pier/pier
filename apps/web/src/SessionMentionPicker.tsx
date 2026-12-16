@@ -1,3 +1,4 @@
+import { usePlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   autoUpdate,
@@ -12,7 +13,8 @@ import {
 } from '@floating-ui/react';
 import { sessionMentionLimits, type Session, type SessionMention } from '@ai-pier/core';
 import { AgentLogo } from './AgentLogo.tsx';
-import { centerDeviceName } from './DeviceBadge.tsx';
+import { centerDeviceLabel, centerDeviceName } from './DeviceBadge.tsx';
+import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { agentName } from './environment.ts';
 import { isRunningSession, projectBasename } from './orchestration.ts';
@@ -93,6 +95,7 @@ export function rankMentionCandidates(
     currentCwd?: string;
     currentDeviceId?: string;
     selectedIds?: ReadonlySet<string>;
+    ranks?: import('@ai-pier/core/plugin').MentionRanks;
   },
 ): Session[] {
   const needle = context.query.trim().toLowerCase();
@@ -103,9 +106,10 @@ export function rankMentionCandidates(
     const title = s.title || '未命名会话';
     const deviceLabel = s.device?.name ?? centerDeviceName;
     const runtimeLabel = agentName(s.agent, s.agentLabel);
+    const label = context.ranks?.get(s.id)?.search ?? '';
 
     if (needle) {
-      const hit = [title, s.cwd, s.id, deviceLabel, runtimeLabel].some((f) =>
+      const hit = [title, s.cwd, s.id, deviceLabel, runtimeLabel, label].some((f) =>
         f.toLowerCase().includes(needle),
       );
       if (!hit) continue;
@@ -118,6 +122,7 @@ export function rankMentionCandidates(
       else if (lowerTitle.includes(needle)) score += 60;
       else score += 20;
     }
+    score += context.ranks?.get(s.id)?.score ?? 0;
     if (context.currentTitle && sharedPrefixLength(context.currentTitle, title) >= 3) {
       score += 65;
     }
@@ -236,6 +241,7 @@ export function SessionMentionPopover({
   currentTitle,
   currentCwd,
   receiverDeviceId,
+  pluginData,
   selectedIds,
   highlightedIndex,
   onHighlightChange,
@@ -252,12 +258,15 @@ export function SessionMentionPopover({
   currentTitle?: string;
   currentCwd?: string;
   receiverDeviceId?: string;
+  pluginData?: Record<string, unknown>;
   selectedIds: ReadonlySet<string>;
   highlightedIndex: number;
   onHighlightChange(next: number): void;
   onPick(session: Session): void;
   onClose(): void;
 }) {
+  const { locale, isEn } = useLocale();
+  const centerLabel = centerDeviceLabel(locale);
   const searchRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [localSearch, setLocalSearch] = useState('');
@@ -273,6 +282,12 @@ export function SessionMentionPopover({
     }
   }, [open, searchable]);
 
+  const plugins = usePlugins();
+  const ranks = useMemo(
+    () => plugins.ranks({ pluginData, excludeSessionId, isEn }),
+    [plugins, pluginData, excludeSessionId, isEn],
+  );
+
   const candidates = useMemo(
     () =>
       rankMentionCandidates(sessions, {
@@ -282,6 +297,7 @@ export function SessionMentionPopover({
         currentCwd,
         currentDeviceId: receiverDeviceId,
         selectedIds,
+        ranks,
       }),
     [
       sessions,
@@ -291,6 +307,7 @@ export function SessionMentionPopover({
       currentCwd,
       receiverDeviceId,
       selectedIds,
+      ranks,
     ],
   );
 
@@ -338,7 +355,7 @@ export function SessionMentionPopover({
         style={floatingStyles}
         className="mention-popover"
         role="listbox"
-        aria-label="提及会话"
+        aria-label={isEn ? 'Mention session' : '提及会话'}
         data-testid="mention-popover"
         onMouseDown={(event) => {
           if (!searchable) event.preventDefault();
@@ -348,12 +365,12 @@ export function SessionMentionPopover({
         <div className="mention-popover-head">
           <span className="mention-popover-title">
             <Icon name="atSign" size={12} />
-            <span>提及会话</span>
+            <span>{isEn ? 'Mention Session' : '提及会话'}</span>
           </span>
           <button
             type="button"
             className="dir-close-btn"
-            aria-label="关闭提及列表"
+            aria-label={isEn ? 'Close mention list' : '关闭提及列表'}
             onClick={onClose}
           >
             <Icon name="close" size={12} />
@@ -367,8 +384,10 @@ export function SessionMentionPopover({
               ref={searchRef}
               type="search"
               value={localSearch}
-              placeholder="搜索会话标题、项目或设备…"
-              aria-label="搜索要提及的会话"
+              placeholder={
+                isEn ? 'Search session title, project, or device…' : '搜索会话标题、项目或设备…'
+              }
+              aria-label={isEn ? 'Search sessions to mention' : '搜索要提及的会话'}
               onChange={(event) => {
                 setLocalSearch(event.target.value);
                 onQueryChange?.(event.target.value);
@@ -397,12 +416,19 @@ export function SessionMentionPopover({
         <div className="mention-popover-list">
           {!candidates.length ? (
             <p className="mention-popover-empty">
-              {effectiveQuery ? `未找到匹配「${effectiveQuery}」的会话` : '暂无可提及的其他会话'}
+              {effectiveQuery
+                ? isEn
+                  ? `No sessions matching "${effectiveQuery}"`
+                  : `未找到匹配「${effectiveQuery}」的会话`
+                : isEn
+                  ? 'No other sessions available to mention'
+                  : '暂无可提及的其他会话'}
             </p>
           ) : (
             candidates.map((session, index) => {
               const isSelected = selectedIds.has(session.id);
               const isHighlighted = index === clampedIndex;
+              const rank = ranks.get(session.id);
               return (
                 <button
                   key={session.id}
@@ -430,12 +456,17 @@ export function SessionMentionPopover({
                   />
                   <span className="mention-option-copy">
                     <span className="mention-option-top">
-                      <strong>{session.title || '未命名会话'}</strong>
+                      <strong>{session.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
+                      {rank?.label && (
+                        <span className="mention-plugin-badge" data-highlight={rank.highlight}>
+                          {rank.label}
+                        </span>
+                      )}
                     </span>
                     <small>
-                      {session.device?.name ?? centerDeviceName}
+                      {session.device?.name ?? centerLabel}
                       {session.cwd ? ` · ${projectBasename(session.cwd)}` : ''}
-                      {session.pierMcp ? ' · 可协作' : ''}
+                      {session.pierMcp ? (isEn ? ' · Collab' : ' · 可协作') : ''}
                     </small>
                   </span>
                   {isSelected && (

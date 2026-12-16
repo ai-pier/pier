@@ -276,6 +276,11 @@ test(
       const replyAuth = await anon.loginShare(replyShare.id, 'alpha-reply-456');
       assert.equal(replyAuth.mode, 'reply');
       const replyGuest = new PierClient({ baseUrl: address, token: replyAuth.token });
+      await expectClientError(
+        replyGuest.send(alphaId, 'Agent flag', randomUUID(), { actor: 'agent' }),
+        403,
+        'forbidden',
+      );
       const guestReqId = randomUUID();
       await replyGuest.send(alphaId, 'guest follow-up question', guestReqId);
       assert.ok(fixture.sent.some((item) => item.text === 'guest follow-up question'));

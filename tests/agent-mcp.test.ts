@@ -73,6 +73,7 @@ test(
       'session_share_revoke',
       'workspace_session_create',
     ]);
+    const nonIdempotentTools = new Set(['session_share_create']);
     assert.deepEqual(tools.map((t) => t.name).sort(), [
       'operation_get',
       'provider_models',
@@ -93,7 +94,7 @@ test(
     ]);
     for (const tool of tools) {
       assert.equal(tool.annotations?.readOnlyHint, !mutatingTools.has(tool.name));
-      assert.equal(tool.annotations?.idempotentHint, tool.name !== 'session_share_create');
+      assert.equal(tool.annotations?.idempotentHint, !nonIdempotentTools.has(tool.name));
     }
     const find = await call('sessions_find', { query: 'MCP', agent: 'claude', limit: 1 });
     const [{ id: sessionId }] = (await service.list()).sessions;

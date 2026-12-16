@@ -55,6 +55,7 @@ export const agentToolInputs = {
   workspace_session_create: collaborativeCreationSchema.extend({
     deviceId: z.string().min(1).max(128),
     mentions: mentionsSchema,
+    pluginData: z.record(z.string(), z.unknown()).optional(),
   }),
   sessions_find: z.strictObject({
     query: z.string().max(512).default(''),
@@ -182,6 +183,15 @@ export const agentToolInputs = {
   operation_get: z.strictObject({ requestId }),
 };
 
+export const readTools = new Set([
+  'workspace_devices',
+  'sessions_find',
+  'session_read',
+  'session_wait',
+  'providers_list',
+  'provider_models',
+  'session_shares_list',
+]);
 export const agentToolCall = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('workspace_devices'), args: agentToolInputs.workspace_devices }),
   z.strictObject({

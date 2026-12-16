@@ -1,4 +1,14 @@
+import {
+  addPluginEntries,
+  removePluginEntry,
+  listPluginEntries,
+  loadServerPlugins,
+} from './plugins.ts';
 import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { text as readText } from 'node:stream/consumers';
@@ -89,7 +99,16 @@ const cliVersion = readCliVersion();
 const program = new Command()
   .name('pier')
   .version(cliVersion, '-v, --version', '输出 Pier CLI 版本号')
-  .description('浏览与续聊本机原生 Agent 会话');
+  .description('浏览、协同与组织跨设备原生 Agent 会话')
+  .addHelpText(
+    'after',
+    [
+      '',
+      'Agent Guide (runtime-agnostic):',
+      '  Run `pier skill print` for the CLI and installed plugin playbooks.',
+      '  Run `pier skill path` for the bundled SKILL.md path, or `pier skill install [--target agents|claude|codex|all]` to install locally.',
+    ].join('\n'),
+  );
 const config = configuration();
 const base = 'http://127.0.0.1:' + config.port;
 const client = () => openLocalPier();
@@ -149,6 +168,7 @@ program
       webhookSecret: config.webhooks.webhookSecret,
     });
     const app = buildServer({
+      plugins,
       service,
       journal,
       providers,
@@ -731,6 +751,7 @@ program
   );
 program
   .command('send <session>')
+  .option('--as-agent', '主控通知，不触发人工接管')
   .description('向指定原会话发送追问（支持 --text 或标准输入）')
   .option('--text <text>', '追问文本（省略时从标准输入读取）')
   .option('--model <model>', '可选本轮模型名称')
@@ -751,6 +772,7 @@ program
         model?: string;
         effort?: string;
         permissionMode?: string;
+        asAgent?: boolean;
         mention: SessionMention[];
         requestId?: string;
       },
@@ -768,6 +790,7 @@ program
       console.error('operationId=' + requestId);
       output(
         await client().send(id, text, requestId, {
+          ...(options.asAgent && { actor: 'agent' }),
           ...(settings && { settings }),
           ...(options.mention.length && { mentions: options.mention }),
         }),
@@ -1215,6 +1238,99 @@ shareCommand
   .action(async (sessionId: string, shareId: string) =>
     output(await client().revokeSessionShare(sessionId, shareId)),
   );
+let plugins: Awaited<ReturnType<typeof loadServerPlugins>> = [];
+const pluginCommand = program.command('plugin').description('管理全栈插件（plugins.json）');
+pluginCommand.command('list').action(async () => output(await listPluginEntries(config.state)));
+async function reportChange(result: unknown) {
+  output(result);
+  if (await isLocalDaemonReachable(config.port))
+    console.error('检测到正在运行的 Pier 服务。执行 pier connect --restart 使插件变更生效。');
+}
+pluginCommand
+  .command('add <targets...>')
+  .option('--options <json>')
+  .option('--registry <url>')
+  .option('--upgrade')
+  .action(
+    async (targets: string[], opts: { options?: string; registry?: string; upgrade?: boolean }) =>
+      reportChange(
+        await addPluginEntries(config.state, targets, {
+          ...opts,
+          options: parseJsonOptions(opts.options),
+        }),
+      ),
+  );
+pluginCommand
+  .command('remove <target>')
+  .action(async (target: string) => reportChange(await removePluginEntry(config.state, target)));
+async function composedSkill() {
+  const parts = [await readFile(resolveBundledSkillPath(), 'utf8')];
+  for (const { skill } of plugins)
+    if (skill) parts.push(typeof skill === 'string' ? skill : await skill());
+  return parts.join('\n');
+}
+function resolveBundledSkillPath(): string {
+  const candidates = [
+    fileURLToPath(new URL('../../../skills/ai-pier/SKILL.md', import.meta.url)),
+    fileURLToPath(new URL('../../skills/ai-pier/SKILL.md', import.meta.url)),
+  ];
+  const found = candidates.find((p) => existsSync(p));
+  if (!found) {
+    throw new Error('未找到内置的 ai-pier SKILL.md，请确认 @ai-pier/cli 安装完整。');
+  }
+  return found;
+}
+const skillCommand = program
+  .command('skill')
+  .description('输出或安装内置的 ai-pier Agent Skill（帮助其他 Agent 零摸索掌握 pier CLI）');
+skillCommand
+  .command('print')
+  .description('输出核心 Skill 和所有已安装插件贡献的章节')
+  .action(async () => {
+    const content = await composedSkill();
+    process.stdout.write(content);
+  });
+skillCommand
+  .command('path')
+  .description('输出内置 ai-pier SKILL.md 绝对路径')
+  .action(() => {
+    output({ path: resolveBundledSkillPath() });
+  });
+skillCommand
+  .command('install')
+  .description('将 ai-pier Skill 安装到本机 Agent Skill 目录')
+  .addOption(
+    new Option('--target <target>', '安装目标目录集合')
+      .choices(['agents', 'claude', 'codex', 'all'])
+      .default('agents'),
+  )
+  .action(async (opts: { target: 'agents' | 'claude' | 'codex' | 'all' }) => {
+    const src = resolveBundledSkillPath();
+    const content = await composedSkill();
+    const home = process.env.HOME || homedir();
+    const targets: string[] =
+      opts.target === 'all'
+        ? [
+            join(home, '.agents/skills/ai-pier/SKILL.md'),
+            join(home, '.claude/skills/ai-pier/SKILL.md'),
+            join(home, '.codex/skills/ai-pier/SKILL.md'),
+          ]
+        : [
+            join(
+              home,
+              opts.target === 'claude'
+                ? '.claude/skills/ai-pier/SKILL.md'
+                : opts.target === 'codex'
+                  ? '.codex/skills/ai-pier/SKILL.md'
+                  : '.agents/skills/ai-pier/SKILL.md',
+            ),
+          ];
+    for (const dest of targets) {
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content);
+    }
+    output({ installed: targets, source: src });
+  });
 program
   .command('doctor')
   .description('检查连接和来源发现，不输出对话内容')
@@ -1236,9 +1352,9 @@ program
     if (list.issues.length) process.exitCode = 1;
   });
 try {
-  const managingCliExtensions = process.argv[2] === 'extension';
-  if (!managingCliExtensions) {
-    await loadCliExtensions(config.state, process.env, {
+  if (!['plugin', 'extension'].includes(process.argv[2])) {
+    plugins = await loadServerPlugins(config.state, process.env);
+    const context = {
       program,
       client,
       config: Object.freeze({
@@ -1248,7 +1364,9 @@ try {
         ...(config.roots && { roots: Object.freeze([...config.roots]) }),
       }),
       output,
-    });
+    };
+    for (const plugin of plugins) await plugin.cli?.({ ...context, env: process.env, options: {} });
+    await loadCliExtensions(config.state, process.env, context);
   }
   await program.parseAsync();
 } catch (err) {

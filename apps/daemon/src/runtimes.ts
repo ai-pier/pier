@@ -18,7 +18,7 @@ import { z } from 'zod';
 
 const execFileAsync = promisify(execFile);
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
-const NPM_SPEC_PATTERN =
+export const NPM_SPEC_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
 
 export const builtinRuntimeAliases: Readonly<Record<string, string>> = {
@@ -115,7 +115,7 @@ export async function importRuntimeExtension(modulePath: string): Promise<Runtim
   return extension;
 }
 
-function splitNpmSpec(spec: string): { name: string; hasVersion: boolean } {
+export function splitNpmSpec(spec: string): { name: string; hasVersion: boolean } {
   if (spec.startsWith('@')) {
     const slash = spec.indexOf('/');
     const at = slash > 0 ? spec.indexOf('@', slash + 1) : -1;
@@ -147,7 +147,7 @@ function pickExportPath(value: unknown): string | undefined {
   return undefined;
 }
 
-async function resolvePackageEntry(pkgDir: string): Promise<string> {
+export async function resolvePackageEntry(pkgDir: string): Promise<string> {
   const pkgJsonPath = join(pkgDir, 'package.json');
   const manifest = JSON.parse(await readFile(pkgJsonPath, 'utf8')) as {
     exports?: unknown;

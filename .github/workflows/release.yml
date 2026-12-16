@@ -1,0 +1,130 @@
+name: Release Packages to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semver version to publish (e.g. 0.9.1, without leading v)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Verify, build, pack, and run npm publish --dry-run without publishing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+            DRY_RUN="${{ inputs.dry_run }}"
+          else
+            RAW="${GITHUB_REF_NAME#v}"
+            DRY_RUN="false"
+          fi
+          if ! [[ "$RAW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version: $RAW" >&2
+            exit 1
+          fi
+          DIST_TAG="latest"
+          if [[ "$RAW" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+          echo "version=$RAW" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure npm supports OIDC Trusted Publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --version
+          node -e '
+            const [maj, min, pat] = require("node:child_process")
+              .execFileSync("npm", ["--version"], { encoding: "utf8" })
+              .trim()
+              .split(".")
+              .map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) process.exit(1);
+          ' || npm install -g npm@latest
+          npm --version
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm build
+      - run: pnpm build:pages
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test
+
+      - name: Pack all 7 distribution tarballs
+        env:
+          PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: pnpm pack:distribution
+
+      - name: Publish packages to npmjs
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          REGISTRY="https://registry.npmjs.org/"
+          PACKAGES=(core sdk hub cli react vue plugin-matters)
+
+          # Use explicit NPM_TOKEN only when provided (e.g. bootstrapping a brand-new package);
+          # otherwise let npm >= 11.5.1 authenticate natively via GitHub OIDC Trusted Publishing.
+          USERCONFIG_ARGS=()
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            TMP_NPMRC="$(mktemp)"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            trap 'rm -f "$TMP_NPMRC"' EXIT
+            USERCONFIG_ARGS=(--userconfig "$TMP_NPMRC")
+          fi
+
+          for pkg in "${PACKAGES[@]}"; do
+            TARBALL="dist/packages/ai-pier-${pkg}-${VERSION}.tgz"
+            if [ ! -f "$TARBALL" ]; then
+              echo "Missing expected tarball: $TARBALL" >&2
+              exit 1
+            fi
+            if npm view "@ai-pier/${pkg}@${VERSION}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "Skipping @ai-pier/${pkg}@${VERSION} (already published)"
+              continue
+            fi
+            ARGS=(publish "$TARBALL" --registry "$REGISTRY" --access public --tag "$DIST_TAG" --provenance)
+            if [ "$DRY_RUN" = "true" ]; then
+              ARGS+=(--dry-run)
+            fi
+            echo "Publishing @ai-pier/${pkg}@${VERSION} (tag=${DIST_TAG}, dry_run=${DRY_RUN})"
+            npm "${USERCONFIG_ARGS[@]}" "${ARGS[@]}"
+          done

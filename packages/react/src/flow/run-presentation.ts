@@ -30,8 +30,18 @@ export function runningBarPresentation(
   return { state, label: runningLabels[state], start: Number.isFinite(start) ? start : undefined };
 }
 
+function isEnglishDocument() {
+  return (
+    typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('en')
+  );
+}
+
 export function workDisclosureLabel(live: boolean, duration?: number, heading?: string) {
   if (heading !== undefined) return heading;
+  if (isEnglishDocument()) {
+    if (live) return 'Working…';
+    return duration === undefined ? 'Work Steps' : 'Worked ' + elapsed(duration);
+  }
   if (live) return '正在工作…';
   return duration === undefined ? '工作过程' : '已工作 ' + elapsed(duration);
 }

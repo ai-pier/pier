@@ -98,6 +98,7 @@ export interface CliExtension {
   register(context: CliExtensionContext): void | Promise<void>;
 }
 
+export * from './plugin.ts';
 export function runtimeStringOptions<K extends string>(
   options: RuntimeContext['options'],
   keys: readonly K[],

@@ -1,3 +1,8 @@
+import { createContext, useContext } from 'react';
+import type { BubblePresentation } from '@ai-pier/core/plugin';
+export const BubbleTransformer = createContext<(text: string) => BubblePresentation>((text) => ({
+  text,
+}));
 import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { parseMentionEnvelope, type Message, type ParsedSessionMention } from '@ai-pier/core';
 import { cardReply } from './rich-content/action.ts';
@@ -126,8 +131,12 @@ export function UserBubble({
     .join('\n');
   const card = cardReply(text);
   const rawBody = card?.text ?? text;
-  const parsed = parseMentionEnvelope(rawBody);
-  const body = parsed.text;
+  const transform = useContext(BubbleTransformer);
+  const transformed = transform(rawBody);
+  const parsed = parseMentionEnvelope(transformed.text);
+  const inner = parsed.text === transformed.text ? undefined : transform(parsed.text);
+  const body = inner?.text ?? parsed.text;
+  const pills = [...(transformed.pills ?? []), ...(inner?.pills ?? [])];
   const mergedMentions: ParsedSessionMention[] = [];
   const seenIds = new Set<string>();
   for (const item of [...parsed.mentions, ...(explicitMentions ?? [])]) {
@@ -224,9 +233,32 @@ export function UserBubble({
         </Disclosure>
       )}
       <div className="flow-user-meta">
+        {pills.map(({ label, title, tone, sessionId }, index) =>
+          sessionId && onOpenMention ? (
+            <button
+              key={index}
+              className="flow-mention-chip is-interactive"
+              title={title}
+              onClick={() => onOpenMention({ sessionId, title: label })}
+            >
+              {label}
+            </button>
+          ) : (
+            <span key={index} data-tone={tone} className="flow-plugin-tag" title={title}>
+              {label}
+            </span>
+          ),
+        )}
         {long && (
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {open ? '收起' : '展开'}
+            {typeof document !== 'undefined' &&
+            document.documentElement.lang.toLowerCase().startsWith('en')
+              ? open
+                ? 'Collapse'
+                : 'Expand'
+              : open
+                ? '收起'
+                : '展开'}
           </button>
         )}
         {first.at && <Stamp at={first.at} pinned={pinnedTime} />}

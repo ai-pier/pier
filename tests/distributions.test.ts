@@ -74,7 +74,7 @@ test(
       join(directory, 'package.json'),
       '{"name":"pier-sdk-consumer","private":true,"type":"module"}\n',
     );
-    const artifacts = ['cli', 'sdk', 'core', 'hub', 'react', 'vue'].map((name) =>
+    const artifacts = ['cli', 'sdk', 'core', 'hub', 'react', 'vue', 'plugin-matters'].map((name) =>
       join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`),
     );
     await exec('npm', ['install', '--no-audit', '--no-fund', '@types/react@^19', ...artifacts]);
@@ -102,12 +102,17 @@ test(
       PierSessionEmbedProps as VueEmbedProps,
       PierSessionPickerProps as VuePickerProps,
     } from '@ai-pier/vue';
+    import { type PierPlugin } from '@ai-pier/core/plugin';
+    import { createMattersPlugin, MattersClient } from '@ai-pier/plugin-matters';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
     const _webhookPolicy: typeof createWebhookHubPolicy = createWebhookHubPolicy;
     const _policyCheck: HubAuthPolicy = { allowedOrigins: ['https://app.example.com'] };
     const client: PierClient = openLocalPier();
+    const plugin:PierPlugin=createMattersPlugin()
+    const pluginOptions:Parameters<typeof createPierHub>[0]={stateDir:'./state',plugins:[plugin]}
+    void [pluginOptions,new MattersClient(client)]
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const _reactEmbedCheck: ReactEmbedProps = { client, sessionId: 'test' };
     const _reactPickerCheck: ReactPickerProps = { client };

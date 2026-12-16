@@ -20,10 +20,11 @@ import {
 } from '@ai-pier/core';
 import { selectConversation } from '@ai-pier/core/agent-view';
 import { PierClient, PierClientError, type PierSubscriptionOptions } from '@ai-pier/sdk';
-import { demoScenarios, type DemoScenarioId } from './demo-scenarios.ts';
+import { getDemoScenario, type DemoScenarioId } from './demo-scenarios.ts';
+import type { UiLocale } from './i18n.tsx';
 import type { MeshEdge } from './orchestration.ts';
 
-const previewHtml = `<style>
+const previewHtmlZh = `<style>
   body{margin:0;padding:16px;font:14px/1.5 Inter,system-ui,sans-serif;color:#0f172a;background:#f8fafc}
   .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:12px}
   .kpi{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px}
@@ -37,7 +38,21 @@ const previewHtml = `<style>
 </div>
 <button onclick="document.getElementById('latency').textContent='74 ms';document.getElementById('throughput').textContent='640 /s';document.getElementById('label').textContent='优化前基线 · P99 路由延迟'">对比优化前基线</button>`;
 
-const actionCard =
+const previewHtmlEn = `<style>
+  body{margin:0;padding:16px;font:14px/1.5 Inter,system-ui,sans-serif;color:#0f172a;background:#f8fafc}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:12px}
+  .kpi{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px}
+  .kpi strong{display:block;font-size:22px;color:#4338ca}
+  .kpi span{font-size:12px;color:#64748b}
+  button{padding:7px 12px;border-radius:8px;border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;font-weight:600;cursor:pointer}
+</style>
+<div class="grid">
+  <div class="kpi"><strong id="latency">42 ms</strong><span id="label">Current Fix · P99 Routing Latency</span></div>
+  <div class="kpi"><strong id="throughput">1,280 /s</strong><span>Concurrent Session Throughput</span></div>
+</div>
+<button onclick="document.getElementById('latency').textContent='74 ms';document.getElementById('throughput').textContent='640 /s';document.getElementById('label').textContent='Pre-Fix Baseline · P99 Routing Latency'">Compare Baseline</button>`;
+
+const actionCardZh =
   '```persona-view\n' +
   JSON.stringify({
     title: '通过互动卡片触发下一步编排',
@@ -60,10 +75,38 @@ const actionCard =
   }) +
   '\n```';
 
-const center = { id: 'demo-center', name: '本机中控', online: true };
-const mac = { id: 'demo-mac', name: 'Mac 工作站', online: true };
-const linux = { id: 'demo-linux', name: 'Linux 开发机', online: true };
-const bench = { id: 'demo-bench', name: '压测节点', online: true };
+const actionCardEn =
+  '```persona-view\n' +
+  JSON.stringify({
+    title: 'Trigger Next Step via Interactive Card',
+    fallback: 'Send the action back to the active session.',
+    sections: [
+      {
+        items: [
+          {
+            type: 'button',
+            title: 'Add Cross-Device Benchmark Notes',
+            action: {
+              id: 'benchmark-note',
+              reply: 'Please add a P99 latency and memory comparison across devices.',
+              confirm: 'Send this action to the showcase session?',
+            },
+          },
+        ],
+      },
+    ],
+  }) +
+  '\n```';
+
+function showcaseDevices(locale: UiLocale) {
+  const isEn = locale === 'en';
+  return {
+    center: { id: 'demo-center', name: isEn ? 'Center Hub' : '本机中控', online: true },
+    mac: { id: 'demo-mac', name: isEn ? 'Mac Workstation' : 'Mac 工作站', online: true },
+    linux: { id: 'demo-linux', name: isEn ? 'Linux Devbox' : 'Linux 开发机', online: true },
+    bench: { id: 'demo-bench', name: isEn ? 'Load-Test Node' : '压测节点', online: true },
+  };
+}
 
 const exampleRuntimes = [
   {
@@ -100,7 +143,7 @@ interface DemoSessionSeed {
   agent: ExampleAgent;
   title: string;
   cwd: string;
-  device?: typeof mac;
+  device?: { id: string; name: string; online: boolean };
   pierMcp?: PierMcpAccess;
   activity?: Activity;
   rich?: boolean;
@@ -108,7 +151,8 @@ interface DemoSessionSeed {
   userAsk?: string;
 }
 
-function makeDetail(seed: DemoSessionSeed): Detail {
+function makeDetail(seed: DemoSessionSeed, locale: UiLocale): Detail {
+  const isEn = locale === 'en';
   const stamp = at(-120_000);
   const turnId = seed.id + '-turn-0';
   const messages: Message[] = seed.rich
@@ -117,24 +161,41 @@ function makeDetail(seed: DemoSessionSeed): Detail {
           id: seed.id + '-ask',
           role: 'user',
           at: stamp,
-          text: seed.userAsk ?? '整理当前多设备协作状态与性能基线，并输出可交互验收看板。',
+          text:
+            seed.userAsk ??
+            (isEn
+              ? 'Summarize cross-device collaboration status and performance baseline with an interactive dashboard.'
+              : '整理当前多设备协作状态与性能基线，并输出可交互验收看板。'),
         },
         {
           id: seed.id + '-reason',
           role: 'assistant',
-          text: '已读取开发机 Agy App 会话上下文（流式帧缓冲未按 chunk flush），开始在 Mac 本地复现并修复。',
+          text: isEn
+            ? 'Pulled root-cause context from Linux Devbox Agy App (stream buffer waited for 64KB before flush). Reproducing and fixing locally on Mac.'
+            : '已读取开发机 Agy App 会话上下文（流式帧缓冲未按 chunk flush），开始在 Mac 本地复现并修复。',
           presentation: { kind: 'reasoning' },
         },
         {
           id: seed.id + '-plan',
           role: 'assistant',
-          text: '跨设备上下文接力修复计划',
+          text: isEn ? 'Cross-Device Context Handoff Fix Plan' : '跨设备上下文接力修复计划',
           presentation: {
             kind: 'plan',
-            steps: [
-              { text: '承接 Linux 开发机 Agy App 定位的根因与堆栈', status: 'completed' },
-              { text: '修复流式 flush 并在压测节点回归 P99 延迟指标', status: 'completed' },
-            ],
+            steps: isEn
+              ? [
+                  {
+                    text: 'Adopt root cause & stack trace from Linux Devbox Agy App session',
+                    status: 'completed',
+                  },
+                  {
+                    text: 'Flush chunks immediately and verify P99 latency on the load-test node',
+                    status: 'completed',
+                  },
+                ]
+              : [
+                  { text: '承接 Linux 开发机 Agy App 定位的根因与堆栈', status: 'completed' },
+                  { text: '修复流式 flush 并在压测节点回归 P99 延迟指标', status: 'completed' },
+                ],
           },
         },
         {
@@ -172,7 +233,7 @@ function makeDetail(seed: DemoSessionSeed): Detail {
           text: '',
           presentation: {
             kind: 'tool',
-            name: '拆分 Stack PR 契约',
+            name: isEn ? 'Update streaming flush contract' : '拆分 Stack PR 契约',
             status: 'completed',
             changes: [
               {
@@ -192,7 +253,7 @@ function makeDetail(seed: DemoSessionSeed): Detail {
             imageSource: 'generated',
             imageKey: 'chart',
             mediaType: 'image/png',
-            name: '多节点吞吐与延迟对比',
+            name: isEn ? 'Multi-Node Throughput & Latency' : '多节点吞吐与延迟对比',
           },
         },
         {
@@ -202,7 +263,9 @@ function makeDetail(seed: DemoSessionSeed): Detail {
           phase: 'final_answer',
           text:
             seed.intro +
-            '\n\n| 设备 | 运行时 | 会话职责 | 指标 |\n| --- | --- | --- | ---: |\n| Mac 工作站 | Codex | 流式输出修复与本地联调 | 60 fps |\n| Linux 开发机 | Agy App | 线上堆栈与根因定位 | P99 42ms |\n| Linux 开发机 | Claude Code | 网关幂等键与大附件分片 | 100% pass |\n| 压测节点 | Agy CLI | 千级会话压测与断线补读 | 1,280 req/s |',
+            (isEn
+              ? '\n\n| Device | Runtime | Session Role | Metric |\n| --- | --- | --- | ---: |\n| Mac Workstation | Codex | Streaming flush fix & local verification | 60 fps |\n| Linux Devbox | Agy App | Production stack trace & root cause | P99 42ms |\n| Linux Devbox | Claude Code | Gateway idempotency & chunked uploads | 100% pass |\n| Load-Test Node | Agy CLI | 1,000+ session load test & SSE resync | 1,280 req/s |'
+              : '\n\n| 设备 | 运行时 | 会话职责 | 指标 |\n| --- | --- | --- | ---: |\n| Mac 工作站 | Codex | 流式输出修复与本地联调 | 60 fps |\n| Linux 开发机 | Agy App | 线上堆栈与根因定位 | P99 42ms |\n| Linux 开发机 | Claude Code | 网关幂等键与大附件分片 | 100% pass |\n| 压测节点 | Agy CLI | 千级会话压测与断线补读 | 1,280 req/s |'),
         },
         {
           id: seed.id + '-viz',
@@ -214,7 +277,9 @@ function makeDetail(seed: DemoSessionSeed): Detail {
             kind: 'visualization',
             htmlKey: 'report',
             mode: 'regular',
-            title: '多端交付验收 · HTML 交互看板',
+            title: isEn
+              ? 'Multi-Device Verification · Interactive HTML Dashboard'
+              : '多端交付验收 · HTML 交互看板',
           },
         },
         {
@@ -226,7 +291,7 @@ function makeDetail(seed: DemoSessionSeed): Detail {
             card: {
               type: 'pier.mission',
               version: 1,
-              summary: '开放底座能力验证通过',
+              summary: isEn ? 'Open Substrate Verification Passed' : '开放底座能力验证通过',
               data: { protocol: 'HTTP + SSE + MCP', ownership: 'native-first' },
             },
           },
@@ -236,7 +301,7 @@ function makeDetail(seed: DemoSessionSeed): Detail {
           sourceMessageId: seed.id + '-summary',
           role: 'assistant',
           phase: 'final_answer',
-          text: actionCard,
+          text: isEn ? actionCardEn : actionCardZh,
         },
       ]
     : [
@@ -244,7 +309,11 @@ function makeDetail(seed: DemoSessionSeed): Detail {
           id: seed.id + '-ask',
           role: 'user',
           at: stamp,
-          text: seed.userAsk ?? `负责「${seed.title}」的上下文沉淀与执行交付。`,
+          text:
+            seed.userAsk ??
+            (isEn
+              ? `Own context and delivery for "${seed.title}".`
+              : `负责「${seed.title}」的上下文沉淀与执行交付。`),
         },
         {
           id: seed.id + '-ans',
@@ -292,115 +361,209 @@ type Subscription = {
   cursor: number;
 };
 
-export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
-  const scenario = demoScenarios[scenarioId];
+export function createExampleSource(
+  scenarioId: DemoScenarioId = 'context',
+  locale: UiLocale = 'zh',
+) {
+  const isEn = locale === 'en';
+  const scenario = getDemoScenario(scenarioId, locale);
+  const { center, mac, linux, bench } = showcaseDevices(locale);
+  const previewHtml = isEn ? previewHtmlEn : previewHtmlZh;
 
   const crossDevicePrompt = formatMentionEnvelope(
-    '按开发机上刚定位的根因，在 Mac 这边直接修一下支付回调流式输出超时，并补充压测对比。',
+    isEn
+      ? 'Fix the payment callback streaming timeout here on Mac using the root cause found on the devbox, and add a latency comparison.'
+      : '按开发机上刚定位的根因，在 Mac 这边直接修一下支付回调流式输出超时，并补充压测对比。',
     [
       {
         sessionId: 'demo-devbox-agy',
-        title: '排查支付回调超时与堆栈定位',
+        title: isEn ? 'Investigate Payment Callback Timeout' : '排查支付回调超时与堆栈定位',
         agent: 'agy-app',
-        deviceName: 'Linux 开发机',
+        deviceName: linux.name,
         cwd: '/workspace/payment-gateway',
         hasSummary: false,
       },
     ],
   );
 
-  const seeds: DemoSessionSeed[] = [
-    // Flagship Mac Codex session referencing Linux Devbox Agy App via @session mention
-    {
-      id: 'demo-mac-codex',
-      agent: 'codex',
-      title: '支付回调流式输出超时修复',
-      cwd: '/Users/dev/payment-gateway',
-      device: mac,
-      pierMcp: 'read-write',
-      rich: true,
-      intro:
-        '**已直接承接 Linux 开发机 Agy App 的排查上下文完成修复。** 未做任何手动复制粘贴，通过跨设备 `@` 引用直接拿到堆栈与根因，已改为按块即时 flush 并通过多端回归验收。',
-      userAsk: crossDevicePrompt,
-    },
-    // Linux Devbox Agy App investigation session (referenced by Mac Codex!)
-    {
-      id: 'demo-devbox-agy',
-      agent: 'agy-app',
-      title: '排查支付回调超时与堆栈定位',
-      cwd: '/workspace/payment-gateway',
-      device: linux,
-      pierMcp: 'read-write',
-      intro:
-        '根因已定位：`stream-writer.ts` 在缓冲阈值达到 64KB 前未触发 `flush()`，导致 SSE 首字节在弱网下超时 8.2s；改为按 chunk 立即 flush 并在响应头关闭代理缓冲即可消除。',
-      userAsk: '在开发机排查线上支付回调流式接口偶尔首字节超时的根因和堆栈。',
-    },
-    // Linux Devbox Claude Code
-    {
-      id: 'demo-devbox-claude',
-      agent: 'claude',
-      title: '网关幂等键与大附件分片改造',
-      cwd: '/workspace/ai-pier-gateway',
-      device: linux,
-      pierMcp: 'read-write',
-      activity: { state: 'running', since: at(-45_000) },
-      intro:
-        '正在落地 WSS 幂等投递与跨设备大附件分片缓存，已通过 18 项边界单测，正在跑弱网重试回归。',
-    },
-    // Mac Agy App
-    {
-      id: 'demo-mac-agy',
-      agent: 'agy-app',
-      title: '移动端注意力分流与筛选交互调优',
-      cwd: '/Users/dev/ai-pier-web',
-      device: mac,
-      pierMcp: 'read-write',
-      activity: { state: 'waiting-approval', since: at(-20_000) },
-      intro:
-        '已完成移动端 390px 触控布局、注意力分流侧栏与跨设备 `@` 提及弹窗交互优化，等待放行合并。',
-    },
-    // Bench Agy CLI
-    {
-      id: 'demo-bench-agy',
-      agent: 'agy',
-      title: '千级会话筛选与 SSE 断线补读压测',
-      cwd: '/workspace/ai-pier-bench',
-      device: bench,
-      pierMcp: 'read-write',
-      intro:
-        '1,005 条并发会话检索均值 11ms，P99 路由延迟从 74ms 降至 42ms，断线后 Last-Event-ID 补读回归通过。',
-    },
-    // Center Reviewer
-    {
-      id: 'demo-mesh-reviewer',
-      agent: 'workflow',
-      title: '跨设备权限与单会话分享安全审校',
-      cwd: '/workspace/ai-pier-security',
-      pierMcp: 'read',
-      intro:
-        '作为独立只读审校会话接入全网上下文（`pierMcp: read`）：已核查 `requestId` 幂等键、单会话分享白名单隔离与路径穿越防护，未发现越权风险。',
-    },
-    // Additional realistic sessions across devices
-    {
-      id: 'demo-devbox-codex-queue',
-      agent: 'codex',
-      title: 'WSS 幂等投递与重试队列单测',
-      cwd: '/workspace/ai-pier-gateway',
-      device: linux,
-      intro: '已完成 `SendJournal` 远程操作幂等键校验与 3 个并发锁边界单测。',
-    },
-    {
-      id: 'demo-mac-claude-ui',
-      agent: 'claude',
-      title: '跨设备截图预览与抽屉交互优化',
-      cwd: '/Users/dev/ai-pier-web',
-      device: mac,
-      intro: '已交付点击 `@` 芯片右侧滑出原位预览抽屉与大图缩放查看器。',
-    },
-  ];
+  const seeds: DemoSessionSeed[] = isEn
+    ? [
+        {
+          id: 'demo-mac-codex',
+          agent: 'codex',
+          title: 'Fix Payment Callback Streaming Timeout',
+          cwd: '/Users/dev/payment-gateway',
+          device: mac,
+          pierMcp: 'read-write',
+          rich: true,
+          intro:
+            '**Fixed using live context from the Linux Devbox Agy App session.** Zero manual copy-paste — pulled the exact stack trace and root cause via cross-device `@mention`, switched to immediate per-chunk flush, and verified regressions across devices.',
+          userAsk: crossDevicePrompt,
+        },
+        {
+          id: 'demo-devbox-agy',
+          agent: 'agy-app',
+          title: 'Investigate Payment Callback Timeout',
+          cwd: '/workspace/payment-gateway',
+          device: linux,
+          pierMcp: 'read-write',
+          intro:
+            'Root cause isolated: `stream-writer.ts` buffered chunks up to 64KB before calling `flush()`, causing an 8.2s TTFB timeout on slow links. Flushing per chunk and disabling upstream proxy buffering resolves it.',
+          userAsk:
+            'Investigate intermittent first-byte timeouts on the payment callback streaming endpoint.',
+        },
+        {
+          id: 'demo-devbox-claude',
+          agent: 'claude',
+          title: 'Gateway Idempotency & Chunked Uploads',
+          cwd: '/workspace/ai-pier-gateway',
+          device: linux,
+          pierMcp: 'read-write',
+          activity: { state: 'running', since: at(-45_000) },
+          intro:
+            'Implementing idempotent WSS delivery and cross-device chunked attachment caching. 18 edge unit tests passing; running flaky-network retry regression.',
+        },
+        {
+          id: 'demo-mac-agy',
+          agent: 'agy-app',
+          title: 'Mobile Triage & Filter UX Polish',
+          cwd: '/Users/dev/ai-pier-web',
+          device: mac,
+          pierMcp: 'read-write',
+          activity: { state: 'waiting-approval', since: at(-20_000) },
+          intro:
+            'Completed 390px touch layout, attention triage sidebar, and cross-device `@mention` popover polish. Waiting for approval to merge.',
+        },
+        {
+          id: 'demo-bench-agy',
+          agent: 'agy',
+          title: '1,000+ Session Load Test & SSE Resync',
+          cwd: '/workspace/ai-pier-bench',
+          device: bench,
+          pierMcp: 'read-write',
+          intro:
+            '1,005 concurrent session filter average: 11 ms. P99 routing latency dropped from 74 ms to 42 ms, and Last-Event-ID disconnect resync passed.',
+        },
+        {
+          id: 'demo-mesh-reviewer',
+          agent: 'workflow',
+          title: 'Cross-Device Auth & Share Isolation Audit',
+          cwd: '/workspace/ai-pier-security',
+          pierMcp: 'read',
+          intro:
+            'Read-only security reviewer (`pierMcp: read`): verified `requestId` idempotency, single-session share allowlist isolation, and path traversal defenses.',
+        },
+        {
+          id: 'demo-devbox-codex-queue',
+          agent: 'codex',
+          title: 'WSS Idempotent Queue & Lock Unit Tests',
+          cwd: '/workspace/ai-pier-gateway',
+          device: linux,
+          intro:
+            'Added `SendJournal` remote operation idempotency checks and 3 concurrent write-lock edge tests.',
+        },
+        {
+          id: 'demo-mac-claude-ui',
+          agent: 'claude',
+          title: 'Cross-Device Screenshot Preview & Drawer',
+          cwd: '/Users/dev/ai-pier-web',
+          device: mac,
+          intro:
+            'Delivered click-to-inspect slide-over drawer for `@mention` chips and zoomable screenshot viewer.',
+        },
+      ]
+    : [
+        // Flagship Mac Codex session referencing Linux Devbox Agy App via @session mention
+        {
+          id: 'demo-mac-codex',
+          agent: 'codex',
+          title: '支付回调流式输出超时修复',
+          cwd: '/Users/dev/payment-gateway',
+          device: mac,
+          pierMcp: 'read-write',
+          rich: true,
+          intro:
+            '**已直接承接 Linux 开发机 Agy App 的排查上下文完成修复。** 未做任何手动复制粘贴，通过跨设备 `@` 引用直接拿到堆栈与根因，已改为按块即时 flush 并通过多端回归验收。',
+          userAsk: crossDevicePrompt,
+        },
+        // Linux Devbox Agy App investigation session (referenced by Mac Codex!)
+        {
+          id: 'demo-devbox-agy',
+          agent: 'agy-app',
+          title: '排查支付回调超时与堆栈定位',
+          cwd: '/workspace/payment-gateway',
+          device: linux,
+          pierMcp: 'read-write',
+          intro:
+            '根因已定位：`stream-writer.ts` 在缓冲阈值达到 64KB 前未触发 `flush()`，导致 SSE 首字节在弱网下超时 8.2s；改为按 chunk 立即 flush 并在响应头关闭代理缓冲即可消除。',
+          userAsk: '在开发机排查线上支付回调流式接口偶尔首字节超时的根因和堆栈。',
+        },
+        // Linux Devbox Claude Code
+        {
+          id: 'demo-devbox-claude',
+          agent: 'claude',
+          title: '网关幂等键与大附件分片改造',
+          cwd: '/workspace/ai-pier-gateway',
+          device: linux,
+          pierMcp: 'read-write',
+          activity: { state: 'running', since: at(-45_000) },
+          intro:
+            '正在落地 WSS 幂等投递与跨设备大附件分片缓存，已通过 18 项边界单测，正在跑弱网重试回归。',
+        },
+        // Mac Agy App
+        {
+          id: 'demo-mac-agy',
+          agent: 'agy-app',
+          title: '移动端注意力分流与筛选交互调优',
+          cwd: '/Users/dev/ai-pier-web',
+          device: mac,
+          pierMcp: 'read-write',
+          activity: { state: 'waiting-approval', since: at(-20_000) },
+          intro:
+            '已完成移动端 390px 触控布局、注意力分流侧栏与跨设备 `@` 提及弹窗交互优化，等待放行合并。',
+        },
+        // Bench Agy CLI
+        {
+          id: 'demo-bench-agy',
+          agent: 'agy',
+          title: '千级会话筛选与 SSE 断线补读压测',
+          cwd: '/workspace/ai-pier-bench',
+          device: bench,
+          pierMcp: 'read-write',
+          intro:
+            '1,005 条并发会话检索均值 11ms，P99 路由延迟从 74ms 降至 42ms，断线后 Last-Event-ID 补读回归通过。',
+        },
+        // Center Reviewer
+        {
+          id: 'demo-mesh-reviewer',
+          agent: 'workflow',
+          title: '跨设备权限与单会话分享安全审校',
+          cwd: '/workspace/ai-pier-security',
+          pierMcp: 'read',
+          intro:
+            '作为独立只读审校会话接入全网上下文（`pierMcp: read`）：已核查 `requestId` 幂等键、单会话分享白名单隔离与路径穿越防护，未发现越权风险。',
+        },
+        // Additional realistic sessions across devices
+        {
+          id: 'demo-devbox-codex-queue',
+          agent: 'codex',
+          title: 'WSS 幂等投递与重试队列单测',
+          cwd: '/workspace/ai-pier-gateway',
+          device: linux,
+          intro: '已完成 `SendJournal` 远程操作幂等键校验与 3 个并发锁边界单测。',
+        },
+        {
+          id: 'demo-mac-claude-ui',
+          agent: 'claude',
+          title: '跨设备截图预览与抽屉交互优化',
+          cwd: '/Users/dev/ai-pier-web',
+          device: mac,
+          intro: '已交付点击 `@` 芯片右侧滑出原位预览抽屉与大图缩放查看器。',
+        },
+      ];
 
   const primarySessionId = 'demo-mac-codex';
-  const records = new Map<string, Detail>(seeds.map((seed) => [seed.id, makeDetail(seed)]));
+  const records = new Map<string, Detail>(seeds.map((seed) => [seed.id, makeDetail(seed, locale)]));
   const revisions = new Map<string, number>();
   const images = new Map<string, Blob>();
   const operations = new Map<string, Operation>();
@@ -410,44 +573,83 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
   let cursor = 0;
   let online = true;
 
-  const initialMeshEdges: MeshEdge[] = [
-    {
-      id: 'edge-1',
-      from: 'demo-mac-codex',
-      to: 'demo-devbox-agy',
-      kind: 'query',
-      label: '在 Mac Codex 中 @ 开发机 Agy App 会话，直接获取超时根因上下文',
-      at: at(-95_000),
-      status: 'done',
-    },
-    {
-      id: 'edge-2',
-      from: 'demo-mesh-reviewer',
-      to: 'demo-devbox-claude',
-      kind: 'review',
-      label: '只读拉取最近 3 轮网关改造上下文，复核幂等键与分片边界',
-      at: at(-65_000),
-      status: 'done',
-    },
-    {
-      id: 'edge-3',
-      from: 'demo-mac-codex',
-      to: 'demo-bench-agy',
-      kind: 'dispatch',
-      label: '触发压测节点复测支付回调 P99 首字节延迟',
-      at: at(-40_000),
-      status: 'active',
-    },
-    {
-      id: 'edge-4',
-      from: 'demo-bench-agy',
-      to: 'demo-mac-agy',
-      kind: 'review',
-      label: '回传 1,005 会话帧率快照与 390px 移动端验收截图',
-      at: at(-18_000),
-      status: 'done',
-    },
-  ];
+  const initialMeshEdges: MeshEdge[] = isEn
+    ? [
+        {
+          id: 'edge-1',
+          from: 'demo-mac-codex',
+          to: 'demo-devbox-agy',
+          kind: 'query',
+          label: 'Mentioned Linux Devbox Agy App inside Mac Codex to pull timeout root cause',
+          at: at(-95_000),
+          status: 'done',
+        },
+        {
+          id: 'edge-2',
+          from: 'demo-mesh-reviewer',
+          to: 'demo-devbox-claude',
+          kind: 'review',
+          label: 'Read-only pull of last 3 gateway turns to audit idempotency & chunk limits',
+          at: at(-65_000),
+          status: 'done',
+        },
+        {
+          id: 'edge-3',
+          from: 'demo-mac-codex',
+          to: 'demo-bench-agy',
+          kind: 'dispatch',
+          label: 'Triggered load-test node to verify payment callback P99 TTFB latency',
+          at: at(-40_000),
+          status: 'active',
+        },
+        {
+          id: 'edge-4',
+          from: 'demo-bench-agy',
+          to: 'demo-mac-agy',
+          kind: 'review',
+          label: 'Returned 1,005-session FPS benchmark & 390px mobile screenshots',
+          at: at(-18_000),
+          status: 'done',
+        },
+      ]
+    : [
+        {
+          id: 'edge-1',
+          from: 'demo-mac-codex',
+          to: 'demo-devbox-agy',
+          kind: 'query',
+          label: '在 Mac Codex 中 @ 开发机 Agy App 会话，直接获取超时根因上下文',
+          at: at(-95_000),
+          status: 'done',
+        },
+        {
+          id: 'edge-2',
+          from: 'demo-mesh-reviewer',
+          to: 'demo-devbox-claude',
+          kind: 'review',
+          label: '只读拉取最近 3 轮网关改造上下文，复核幂等键与分片边界',
+          at: at(-65_000),
+          status: 'done',
+        },
+        {
+          id: 'edge-3',
+          from: 'demo-mac-codex',
+          to: 'demo-bench-agy',
+          kind: 'dispatch',
+          label: '触发压测节点复测支付回调 P99 首字节延迟',
+          at: at(-40_000),
+          status: 'active',
+        },
+        {
+          id: 'edge-4',
+          from: 'demo-bench-agy',
+          to: 'demo-mac-agy',
+          kind: 'review',
+          label: '回传 1,005 会话帧率快照与 390px 移动端验收截图',
+          at: at(-18_000),
+          status: 'done',
+        },
+      ];
 
   function record(id: string) {
     const detail = records.get(id);
@@ -580,7 +782,13 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
             text: '',
             presentation: {
               kind: 'tool',
-              name: approval ? '高风险发布审批' : 'MCP 跨会话协同调度',
+              name: approval
+                ? isEn
+                  ? 'High-Risk Release Approval'
+                  : '高风险发布审批'
+                : isEn
+                  ? 'MCP Cross-Session Dispatch'
+                  : 'MCP 跨会话协同调度',
               status: 'running',
               callId: id,
             },
@@ -594,8 +802,13 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
       timers.set(
         sessionId,
         setTimeout(() => {
-          let answer = `已收到并同步至当前节点：${text.slice(0, 60)}`;
-          if (sessionId === primarySessionId && /根因|压测|验证|修复/.test(text)) {
+          let answer = isEn
+            ? `Received and synced to peer node: ${text.slice(0, 60)}`
+            : `已收到并同步至当前节点：${text.slice(0, 60)}`;
+          if (
+            sessionId === primarySessionId &&
+            /根因|压测|验证|修复|root cause|benchmark|verify|fix/i.test(text)
+          ) {
             answer = scenario.report;
           }
           finish(sessionId, 'completed', answer);
@@ -638,12 +851,21 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
       ctx.fillRect(0, 0, 360, 196);
       ctx.fillStyle = '#0f172a';
       ctx.font = '600 15px Inter, system-ui';
-      ctx.fillText('多节点吞吐与 P99 延迟对比', 20, 30);
+      ctx.fillText(
+        isEn ? 'Multi-Node Throughput & P99 Latency' : '多节点吞吐与 P99 延迟对比',
+        20,
+        30,
+      );
       ctx.font = '12px Inter, system-ui';
-      const rows = [
-        { label: '优化前基线', value: 74, text: '74 ms', color: '#94a3b8' },
-        { label: 'v2.0 多端协同', value: 42, text: '42 ms (-42%)', color: '#4338ca' },
-      ];
+      const rows = isEn
+        ? [
+            { label: 'Pre-Fix Baseline', value: 74, text: '74 ms', color: '#94a3b8' },
+            { label: 'Chunk Flush Fix', value: 42, text: '42 ms (-42%)', color: '#4338ca' },
+          ]
+        : [
+            { label: '优化前基线', value: 74, text: '74 ms', color: '#94a3b8' },
+            { label: 'v2.0 多端协同', value: 42, text: '42 ms (-42%)', color: '#4338ca' },
+          ];
       rows.forEach((row, index) => {
         const y = 64 + 54 * index;
         ctx.fillStyle = '#334155';
@@ -665,31 +887,39 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
     models: [
       {
         id: 'demo-flagship',
-        name: '旗舰推理模型',
+        name: isEn ? 'Flagship Reasoning' : '旗舰推理模型',
         isDefault: true,
         acceptsImages: true,
         defaultEffort: 'high',
         efforts: [
-          { id: 'medium', description: '均衡' },
-          { id: 'high', description: '深入' },
+          { id: 'medium', description: isEn ? 'Balanced' : '均衡' },
+          { id: 'high', description: isEn ? 'Deep' : '深入' },
         ],
       },
       {
         id: 'demo-fast',
-        name: '高速执行模型',
+        name: isEn ? 'Fast Execution' : '高速执行模型',
         acceptsImages: true,
         defaultEffort: 'medium',
-        efforts: [{ id: 'medium', description: '均衡' }],
+        efforts: [{ id: 'medium', description: isEn ? 'Balanced' : '均衡' }],
       },
     ],
   };
 
   const permissionModes = [
-    { id: 'default', label: '请求批准', description: '高风险工具执行前发起 Gate 确认。' },
+    {
+      id: 'default',
+      label: isEn ? 'Ask Approval' : '请求批准',
+      description: isEn
+        ? 'Require confirmation before high-risk tool actions.'
+        : '高风险工具执行前发起 Gate 确认。',
+    },
     {
       id: 'full-access',
-      label: '完全访问',
-      description: '在可信工作区中无需逐项授权。',
+      label: isEn ? 'Full Access' : '完全访问',
+      description: isEn
+        ? 'Run tools autonomously inside trusted workspaces.'
+        : '在可信工作区中无需逐项授权。',
       requiresConfirmation: true,
     },
   ];
@@ -733,7 +963,7 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
       'anthropic-proxy',
       {
         id: 'anthropic-proxy',
-        label: 'Anthropic 代理网关',
+        label: isEn ? 'Anthropic Proxy Gateway' : 'Anthropic 代理网关',
         mode: 'proxy',
         source: 'custom',
         wireApi: 'anthropic-messages',
@@ -748,7 +978,7 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
   function listDemoProviders(wireApi?: string): ProviderProfile[] {
     const native: ProviderProfile = {
       id: 'native',
-      label: '原生（默认）',
+      label: isEn ? 'Native (Default)' : '原生（默认）',
       mode: 'native',
       source: 'native',
       hasCredentials: true,
@@ -1121,7 +1351,7 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
           return json(receipt);
         }
         if (suffix === 'interrupt' && detail.interruptibleTurnId === data().turnId) {
-          finish(id, 'interrupted', '已中断本次示例执行。');
+          finish(id, 'interrupted', isEn ? 'Interrupted showcase turn.' : '已中断本次示例执行。');
           return json({ nativeId: detail.session.nativeId });
         }
         if (suffix === 'approvals/inspect')
@@ -1130,8 +1360,10 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
               ? [
                   {
                     key: 'rollout-gate',
-                    title: '放行灰度发布开关',
-                    description: '确认开启跨设备流式分片并放行 PR #184b 合并？',
+                    title: isEn ? 'Approve Progressive Rollout' : '放行灰度发布开关',
+                    description: isEn
+                      ? 'Confirm enabling cross-device chunked streaming and merging PR #184b?'
+                      : '确认开启跨设备流式分片并放行 PR #184b 合并？',
                     choices: ['accept', 'decline'],
                   },
                 ]
@@ -1142,7 +1374,13 @@ export function createExampleSource(scenarioId: DemoScenarioId = 'context') {
           finish(
             id,
             accepted ? 'completed' : 'interrupted',
-            accepted ? '已批准灰度放行，子任务继续推进。' : '已拒绝本次放行请求。',
+            accepted
+              ? isEn
+                ? 'Rollout approved; continuing execution.'
+                : '已批准灰度放行，子任务继续推进。'
+              : isEn
+                ? 'Approval request declined.'
+                : '已拒绝本次放行请求。',
           );
           return json({});
         }

@@ -1,3 +1,4 @@
+import { usePlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -21,6 +22,7 @@ import { useQuestionCard } from './QuestionCard.tsx';
 import { useDictation } from './useDictation.tsx';
 import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
+import { useLocale } from './i18n.tsx';
 
 import {
   acceptImages,
@@ -100,6 +102,7 @@ export function Composer({
     operationOptions,
   });
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
+  const { isEn } = useLocale();
   const cache = useQueryClient();
   const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
   const draft: ReturnType<typeof loadDraft> = useMemo(() => JSON.parse(snapshot), [snapshot]);
@@ -134,6 +137,7 @@ export function Composer({
     [draft.mentions],
   );
   const hasMentionSupport = !!sessions && sessions.some((s) => s.id !== id);
+  const plugins = usePlugins();
   const inlineCandidates = useMemo(
     () =>
       mentionRange && sessions
@@ -144,6 +148,7 @@ export function Composer({
             currentCwd: detail.session.cwd,
             currentDeviceId: detail.session.device?.id,
             selectedIds: selectedMentionIds,
+            ranks: plugins.ranks({ excludeSessionId: id, isEn }),
           })
         : [],
     [
@@ -154,6 +159,8 @@ export function Composer({
       detail.session.cwd,
       detail.session.device?.id,
       selectedMentionIds,
+      plugins,
+      isEn,
     ],
   );
 
@@ -660,7 +667,7 @@ export function Composer({
                 />
               )}
               <label className="sr-only" htmlFor="reply">
-                回复当前会话
+                {isEn ? 'Reply to session' : '回复当前会话'}
               </label>
               <textarea
                 ref={textareaRef}
@@ -670,16 +677,28 @@ export function Composer({
                   voice.active || awaitingDelivery
                     ? ''
                     : busy
-                      ? '可以先写下一条消息…'
+                      ? isEn
+                        ? 'Draft your next message…'
+                        : '可以先写下一条消息…'
                       : occupied
-                        ? '会话正在使用中，可以先输入草稿…'
+                        ? isEn
+                          ? 'Session is active elsewhere; you can still draft a message…'
+                          : '会话正在使用中，可以先输入草稿…'
                         : queue
-                          ? '给下一轮发送消息…'
+                          ? isEn
+                            ? 'Queue a message for the next turn…'
+                            : '给下一轮发送消息…'
                           : canSteer || detail.session.activity.state === 'running'
-                            ? '给当前轮补充说明…'
+                            ? isEn
+                              ? 'Add steering instructions to the active turn…'
+                              : '给当前轮补充说明…'
                             : hasMentionSupport
-                              ? '今天我们来做些什么？输入 @ 可提及关联会话'
-                              : '今天我们来做些什么？'
+                              ? isEn
+                                ? 'What shall we work on? Type @ to mention any peer session across devices'
+                                : '今天我们来做些什么？输入 @ 可提及关联会话'
+                              : isEn
+                                ? 'What shall we work on?'
+                                : '今天我们来做些什么？'
                 }
                 data-testid="reply-input"
                 value={voice.text}
@@ -787,8 +806,8 @@ export function Composer({
                       <button
                         className="compose-attach"
                         type="button"
-                        aria-label="添加图片"
-                        title="添加图片"
+                        aria-label={isEn ? 'Attach image' : '添加图片'}
+                        title={isEn ? 'Attach image' : '添加图片'}
                         disabled={busy || locked || choosing}
                         onClick={() => fileInput.current?.click()}
                       >
@@ -802,8 +821,8 @@ export function Composer({
                         'compose-attach' + (mentionButtonOpen || mentionRange ? ' is-active' : '')
                       }
                       type="button"
-                      aria-label="提及会话"
-                      title="提及关联会话 (@)"
+                      aria-label={isEn ? 'Mention session' : '提及会话'}
+                      title={isEn ? 'Mention peer session (@)' : '提及关联会话 (@)'}
                       data-testid="compose-mention-btn"
                       disabled={busy || locked}
                       onClick={() => {
@@ -934,8 +953,24 @@ export function Composer({
                     <button
                       type="submit"
                       data-testid="send"
-                      aria-label={pendingFork ? 'Fork 并发送' : '发送'}
-                      title={pendingFork ? '确认 Fork 新会话并发送' : '发送'}
+                      aria-label={
+                        pendingFork
+                          ? isEn
+                            ? 'Fork & Send'
+                            : 'Fork 并发送'
+                          : isEn
+                            ? 'Send'
+                            : '发送'
+                      }
+                      title={
+                        pendingFork
+                          ? isEn
+                            ? 'Confirm fork into new session and send'
+                            : '确认 Fork 新会话并发送'
+                          : isEn
+                            ? 'Send'
+                            : '发送'
+                      }
                       className={pendingFork ? 'send-icon is-fork' : 'send-icon'}
                       disabled={sendDisabled}
                     >

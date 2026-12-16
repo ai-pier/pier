@@ -1,0 +1,536 @@
+import type { UiLocale } from '../i18n.tsx';
+
+export type DocSlug =
+  | 'quick-start'
+  | 'workspace'
+  | 'plugins'
+  | 'matters'
+  | 'multi-device'
+  | 'zero-server-tailscale'
+  | 'api'
+  | 'architecture'
+  | 'runtime-extensions'
+  | 'extensions'
+  | 'hub-platform'
+  | 'development';
+
+export interface DocNavItem {
+  slug: DocSlug;
+  group: 'start' | 'multidevice' | 'customize' | 'platform';
+  title: Record<UiLocale, string>;
+  summary: Record<UiLocale, string>;
+  githubPath: Record<UiLocale, string>;
+}
+
+export const docGroups: Array<{ id: DocNavItem['group']; label: Record<UiLocale, string> }> = [
+  { id: 'start', label: { zh: '快速上手', en: 'Getting Started' } },
+  { id: 'multidevice', label: { zh: '多设备集中与组网', en: 'Multi-Device & Networking' } },
+  { id: 'customize', label: { zh: '自主定制与扩展', en: 'Customization & Extensions' } },
+  { id: 'platform', label: { zh: '平台化集中与工程', en: 'Platform & Engineering' } },
+];
+
+export const docCatalog: readonly DocNavItem[] = [
+  {
+    slug: 'quick-start',
+    group: 'start',
+    title: { zh: '从零安装与代码示例', en: 'Quick Start & Examples' },
+    summary: {
+      zh: '1 分钟单机启动、Node 24 切换、SSH 4477 端口转发与可运行 SDK 示例。',
+      en: '1-minute single-machine setup, Node 24 tips, SSH 4477 forwarding, and SDK scripts.',
+    },
+    githubPath: { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
+  },
+  {
+    slug: 'workspace',
+    group: 'start',
+    title: {
+      zh: '工作台、@ 提及、通道与单会话分享',
+      en: 'Workspace, @Mentions, Providers & Sharing',
+    },
+    summary: {
+      zh: '跨设备 @session 传递上下文、原生 ↔ 代理网关无损 Fork 切换与密码隔离分享。',
+      en: 'Cross-device @session handoff, proxy gateway fork switching, and isolated sharing.',
+    },
+    githubPath: { zh: 'docs/workspace.md', en: 'docs/workspace.en.md' },
+  },
+  {
+    slug: 'plugins',
+    group: 'customize',
+    title: { zh: 'PierPlugin v1 全栈插件开发', en: 'PierPlugin v1 development' },
+    summary: {
+      zh: '按需安装插件，扩展 HTTP、MCP、CLI、Skill 和 Web 插槽。',
+      en: 'Install plugins and contribute HTTP routes, tools, CLI commands, skills and Web slots.',
+    },
+    githubPath: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
+  },
+  {
+    slug: 'matters',
+    group: 'start',
+    title: {
+      zh: '多级事项分组、共享记忆与多主控托管',
+      en: 'Recursive Matters, Memory & Delegation',
+    },
+    summary: {
+      zh: '先筛选会话花名册，再按需深读并回写备注。主控可派发继承配置的子会话并接收验收回调。',
+      en: 'Filter the roster, review progress, share notes and dispatch children with inherited settings and callbacks.',
+    },
+    githubPath: { zh: 'docs/matters.md', en: 'docs/matters.en.md' },
+  },
+  {
+    slug: 'multi-device',
+    group: 'multidevice',
+    title: { zh: '多设备集中聚合与配对', en: 'Multi-Device Hub & Pairing' },
+    summary: {
+      zh: '把 Mac、Linux 开发机通过证书指纹固定 WSS 汇总到同一中心，支持短配对码一条命令入网。',
+      en: 'Pair laptops and Linux devboxes over pinned WSS with one-command short pair codes.',
+    },
+    githubPath: { zh: 'docs/multi-device.md', en: 'docs/multi-device.en.md' },
+  },
+  {
+    slug: 'zero-server-tailscale',
+    group: 'multidevice',
+    title: {
+      zh: '零服务器多机方案（Tailscale Serve）',
+      en: 'Zero-Server Personal Hub (Tailscale)',
+    },
+    summary: {
+      zh: '无需云服务器、公网域名或反代，一条 pier expose tailscale 即可让电脑与手机随时 HTTPS 访问。',
+      en: 'Expose a private trusted HTTPS hub with one command — no cloud server or reverse proxy.',
+    },
+    githubPath: { zh: 'docs/zero-server-tailscale.md', en: 'docs/zero-server-tailscale.en.md' },
+  },
+  {
+    slug: 'api',
+    group: 'customize',
+    title: { zh: 'CLI、MCP（25 工具）与 HTTP/SSE 参考', en: 'CLI, MCP (25 Tools) & HTTP/SSE API' },
+    summary: {
+      zh: '完整的命令行参数、Agent Skill、16 个核心 MCP 工具、插件工具与 REST/SSE 协议契约。',
+      en: 'Complete CLI reference, Agent Skill, 16 core MCP tools, plugin discovery, and HTTP/SSE contracts.',
+    },
+    githubPath: { zh: 'docs/api.md', en: 'docs/api.en.md' },
+  },
+  {
+    slug: 'architecture',
+    group: 'customize',
+    title: { zh: '架构设计、SDK 与 React/Vue 嵌入', en: 'Architecture, SDK & UI Embedding' },
+    summary: {
+      zh: '原生归属边界、事件流重放模型，以及如何把会话流嵌入自有 React/Vue 平台。',
+      en: 'Origin ownership, durable SSE replay, and embedding React 19 / Vue 3 components.',
+    },
+    githubPath: { zh: 'docs/integration.md', en: 'docs/architecture.md' },
+  },
+  {
+    slug: 'runtime-extensions',
+    group: 'customize',
+    title: { zh: '运行时扩展（RuntimeExtension v1）', en: 'Runtime Extensions (Protocol v1)' },
+    summary: {
+      zh: '接入 Codex CLI、Claude Code、Agy CLI/App，或为自有 Agent 编写独立 ESM 适配器。',
+      en: 'Connect Codex, Claude Code, Agy, or write your own ESM runtime adapter without forking.',
+    },
+    githubPath: { zh: 'docs/runtime-extensions.md', en: 'docs/runtime-extensions.en.md' },
+  },
+  {
+    slug: 'extensions',
+    group: 'customize',
+    title: { zh: '代理网关插件与 CLI 扩展指南', en: 'Provider Gateways & CLI Extensions' },
+    summary: {
+      zh: '通过 ProviderExtension v1 隔离私有 API 网关，通过 CliExtension v1 扩展自定义 pier 子命令。',
+      en: 'Mount private proxy API gateways and custom pier subcommands via zero-fork ESM plugins.',
+    },
+    githubPath: { zh: 'docs/extensions.md', en: 'docs/extensions.en.md' },
+  },
+  {
+    slug: 'hub-platform',
+    group: 'platform',
+    title: {
+      zh: '团队与企业平台化集中接入（@ai-pier/hub）',
+      en: 'Platform & Enterprise Hub (@ai-pier/hub)',
+    },
+    summary: {
+      zh: '嵌入式 Node 24 Hub、零代码 Webhook 托管 Hub（Dockerfile.hub）与 SSO 免密入网集成。',
+      en: 'Embed createPierHub in Node 24 or deploy the zero-code Webhook Hub for Go/Python/Java BFFs.',
+    },
+    githubPath: { zh: 'packages/hub/README.md', en: 'packages/hub/README.md' },
+  },
+  {
+    slug: 'development',
+    group: 'platform',
+    title: { zh: '源码开发、测试与离线打包', en: 'Development, Testing & Distribution' },
+    summary: {
+      zh: '本地源码构建、Playwright 端到端测试、双仓联调与跨平台离线安装包构建。',
+      en: 'Local source builds, Playwright E2E verification, and portable tarball packaging.',
+    },
+    githubPath: { zh: 'docs/development.md', en: 'docs/development.en.md' },
+  },
+];
+
+export const docBySlug = new Map<DocSlug, DocNavItem>(docCatalog.map((item) => [item.slug, item]));
+
+/** Map repository markdown filenames to internal docs portal slugs. */
+export const mdFilenameToSlug: Record<string, DocSlug> = {
+  'workspace.md': 'workspace',
+  'workspace.en.md': 'workspace',
+  'plugins.md': 'plugins',
+  'plugins.en.md': 'plugins',
+  'matters.md': 'matters',
+  'matters.en.md': 'matters',
+  'multi-device.md': 'multi-device',
+  'multi-device.en.md': 'multi-device',
+  'zero-server-tailscale.md': 'zero-server-tailscale',
+  'zero-server-tailscale.en.md': 'zero-server-tailscale',
+  'api.md': 'api',
+  'api.en.md': 'api',
+  'architecture.md': 'architecture',
+  'integration.md': 'architecture',
+  'runtime-extensions.md': 'runtime-extensions',
+  'runtime-extensions.en.md': 'runtime-extensions',
+  'extensions.md': 'extensions',
+  'extensions.en.md': 'extensions',
+  'development.md': 'development',
+  'development.en.md': 'development',
+};
+
+export interface QuickStartTab {
+  id: string;
+  label: Record<UiLocale, string>;
+  note: Record<UiLocale, string>;
+  code: Record<UiLocale, string>;
+  docSlug: DocSlug;
+}
+
+export const quickStartTabs: readonly QuickStartTab[] = [
+  {
+    id: 'single',
+    label: { zh: '1. 单机开箱', en: '1. Single Machine' },
+    note: {
+      zh: '需要 Node.js >= 24.12（Node 20/22 可先执行 nvm install 24 && nvm use 24）。无需拉代码或编译。',
+      en: 'Requires Node.js >= 24.12 (switch via nvm install 24 && nvm use 24). Zero repo clone or local build.',
+    },
+    code: {
+      zh: `# 全局安装 Pier CLI 与后台守护进程
+npm install -g @ai-pier/cli
+
+# 一键安装并注册本机 Agent 运行时（无需手改 JSON）
+pier runtime add codex claude agy-app
+
+# 后台启动并自检（SSH 断连不退出）
+pier connect && pier doctor
+
+# 输出 10 分钟一次性本机登录链接
+pier open --print`,
+      en: `# Install Pier CLI & background daemon globally
+npm install -g @ai-pier/cli
+
+# Register native Agent runtimes on this machine (zero JSON editing)
+pier runtime add codex claude agy-app
+
+# Start SSH-safe background daemon and verify health
+pier connect && pier doctor
+
+# Print a 10-minute one-time browser login URL
+pier open --print`,
+    },
+    docSlug: 'quick-start',
+  },
+  {
+    id: 'ssh',
+    label: { zh: '2. SSH 开发机', en: '2. SSH Devbox' },
+    note: {
+      zh: 'Pier 默认安全监听 127.0.0.1:4477。访问远端开发机 Web 控制台前，先将 4477 端口转发到本地。',
+      en: 'Pier binds loopback 127.0.0.1:4477 safely by default. Forward port 4477 before opening the printed URL locally.',
+    },
+    code: {
+      zh: `# 1. 在你的本地电脑终端转发开发机 4477 端口（或在 IDE Remote-SSH 面板转发）
+ssh -N -L 4477:127.0.0.1:4477 <user>@<devbox-host>
+
+# 2. 在远端开发机执行（SSH 下会自动在 stderr 提醒端口转发）
+pier open --print
+
+# 3. 之后新增运行时扩展时，无损重载后台服务（保留既有设备配对）
+pier runtime add claude && pier connect --restart`,
+      en: `# 1. Forward port 4477 from your local machine (or enable in IDE Remote-SSH)
+ssh -N -L 4477:127.0.0.1:4477 <user>@<devbox-host>
+
+# 2. Print the one-time login link on the remote devbox
+pier open --print
+
+# 3. Added a new runtime later? Reload daemon safely without unpairing
+pier runtime add claude && pier connect --restart`,
+    },
+    docSlug: 'workspace',
+  },
+  {
+    id: 'tailscale',
+    label: { zh: '3. Tailscale 零服务器', en: '3. Tailscale Zero-Server' },
+    note: {
+      zh: '个人多机最省心方案：无需云服务器、公网域名或自签证书，电脑与手机安装 Tailscale 即可直连。',
+      en: 'Easiest personal multi-device setup: no cloud VM, reverse proxy, or self-signed TLS certs required.',
+    },
+    code: {
+      zh: `# 在常开中心机（如 Mac mini / Linux 开发机）开启私有 HTTPS 并生成短配对码
+pier expose tailscale
+
+# 在另一台电脑（如笔记本）粘贴上方输出的一行命令入网
+pier connect --hub https://<your-node>.tailnet.ts.net:8443 --pair <CODE>
+
+# 在手机或任意已登 Tailscale 的浏览器打开工作台（无需端口转发）
+pier open --tailscale --print`,
+      en: `# On your always-on Hub (Mac mini / Linux box): expose private HTTPS & print pair command
+pier expose tailscale
+
+# On your laptop or second machine: paste the printed one-line connect command
+pier connect --hub https://<your-node>.tailnet.ts.net:8443 --pair <CODE>
+
+# Open from your phone or laptop browser with zero port forwarding
+pier open --tailscale --print`,
+    },
+    docSlug: 'zero-server-tailscale',
+  },
+  {
+    id: 'multidevice',
+    label: { zh: '4. 多设备集中配对', en: '4. Multi-Device Hub' },
+    note: {
+      zh: '已有企业/自建 HTTPS 入口时，用 10 分钟一次性短配对码（含可选 TLS 证书指纹）把多台设备接入同一汇总中心。',
+      en: 'Already behind an HTTPS proxy? Pair any number of Macs and Linux servers with a 10-minute short code.',
+    },
+    code: {
+      zh: `# 机器 A（汇总中心）：签发一次性短配对码与接入命令
+pier pair-code --origin https://pier.example
+
+# 机器 B（Mac / 另一台 Linux 开发机）：一键后台启动并接入中心
+pier connect --hub https://pier.example --pair <CODE> [--pin <CERT_PIN>]
+
+# 在任意机器核验全工作区设备与会话
+pier workspace-devices
+pier find --workspace "payment"`,
+      en: `# Machine A (Hub): mint a 10-minute short pair code & ready-to-run command
+pier pair-code --origin https://pier.example
+
+# Machine B (Mac / Linux node): start background daemon & pair in one step
+pier connect --hub https://pier.example --pair <CODE> [--pin <CERT_PIN>]
+
+# Inspect all connected devices and search federated sessions
+pier workspace-devices
+pier find --workspace "payment"`,
+    },
+    docSlug: 'multi-device',
+  },
+  {
+    id: 'platform',
+    label: { zh: '5. 平台化与定制开发', en: '5. Custom & Platform Hub' },
+    note: {
+      zh: '所有能力均有 SDK / MCP / React / Vue / Hub 开放接口，既可内嵌 Node 24 服务，也支持零代码 Webhook 托管 Hub。',
+      en: 'Every capability is exposed via SDK, MCP, React/Vue, embedded @ai-pier/hub, or zero-code Webhook Hub.',
+    },
+    code: {
+      zh: `# 方式 A：零代码 Webhook 托管 Hub（对接 Go / Python / Java BFF）
+docker build -f Dockerfile.hub -t ai-pier-hub .
+docker run -p 4477:4477 \\
+  -e PIER_WEBHOOK_AUTH_URL=https://bff.example.com/pier/auth \\
+  -e PIER_WEBHOOK_SECRET=your-hmac-secret ai-pier-hub
+
+# 方式 B：Agent 通过 stdio MCP 自主跨设备协同（16 个工具）
+pier mcp --access read-write
+
+# 方式 C：TypeScript SDK 跨机 @session 传递上下文
+# client.send(macCodexId, '修复超时', requestId, { mentions: [{ sessionId: devboxAgyId }] })`,
+      en: `# Option A: Zero-code Webhook Managed Hub (for Go / Python / Java / Serverless BFFs)
+docker build -f Dockerfile.hub -t ai-pier-hub .
+docker run -p 4477:4477 \\
+  -e PIER_WEBHOOK_AUTH_URL=https://bff.example.com/pier/auth \\
+  -e PIER_WEBHOOK_SECRET=your-hmac-secret ai-pier-hub
+
+# Option B: Standard stdio MCP server for agent-to-agent orchestration (16 tools)
+pier mcp --access read-write
+
+# Option C: TypeScript SDK cross-device @session context handoff
+# client.send(macCodexId, 'Fix timeout', requestId, { mentions: [{ sessionId: devboxAgyId }] })`,
+    },
+    docSlug: 'hub-platform',
+  },
+];
+
+export interface JourneyCard {
+  num: string;
+  slug: DocSlug;
+  tag: Record<UiLocale, string>;
+  title: Record<UiLocale, string>;
+  desc: Record<UiLocale, string>;
+  bullets: Record<UiLocale, string[]>;
+}
+
+export const journeyCards: readonly JourneyCard[] = [
+  {
+    num: '01',
+    slug: 'quick-start',
+    tag: { zh: '开箱即用', en: 'Out of the Box' },
+    title: { zh: '1 分钟零源码启动工作台', en: 'Run in 1 Minute — Zero Clone' },
+    desc: {
+      zh: '全局安装 @ai-pier/cli，一行注册 Codex / Claude Code / Agy，SSH 断连后台常驻，PC 与手机自适应操作。',
+      en: 'Install @ai-pier/cli globally, register Codex / Claude / Agy in one command, and run an SSH-safe background daemon.',
+    },
+    bullets: {
+      zh: [
+        '支持 nvm 切 Node 24 与免装 Node 一键脚本',
+        'SSH 4477 端口转发自动提示',
+        'pier connect --restart 无损重载扩展',
+      ],
+      en: [
+        'Node 24 nvm & zero-Node installer options',
+        'Automatic SSH 4477 port-forwarding hint',
+        'pier connect --restart without unpairing',
+      ],
+    },
+  },
+  {
+    num: '02',
+    slug: 'multi-device',
+    tag: { zh: '多设备集中', en: 'Multi-Device' },
+    title: { zh: 'Mac + 多台 Linux 开发机联邦汇总', en: 'Federate Macs & Linux Devboxes' },
+    desc: {
+      zh: '原生运行时始终保留历史与写入所有权，通过证书指纹固定 WSS 汇总到中心，支持跨设备 @session 提及直供上下文。',
+      en: 'Origin devices keep native ownership while federating over certificate-pinned WSS with cross-device @session mentions.',
+    },
+    bullets: {
+      zh: [
+        '短配对码一条命令入网',
+        '跨设备传图（imagePaths）与远端新建会话',
+        '断线游标重放与幂等投递账本',
+      ],
+      en: [
+        'One-command short pair-code enrollment',
+        'Cross-device screenshots & remote session creation',
+        'SSE cursor replay & idempotent delivery',
+      ],
+    },
+  },
+  {
+    num: '03',
+    slug: 'zero-server-tailscale',
+    tag: { zh: '零服务器', en: 'Tailscale Serve' },
+    title: { zh: '零公网服务器个人多机方案', en: 'Zero-Server Personal Multi-Device' },
+    desc: {
+      zh: '借助 Tailscale Serve 自动签发受信任私有 HTTPS，免买云服务器、免配 Nginx 与自签证书，手机扫码/点链接直连。',
+      en: 'Expose a private trusted HTTPS hub via Tailscale Serve — no cloud server, reverse proxy, or self-signed certs.',
+    },
+    bullets: {
+      zh: [
+        'pier expose tailscale 一键暴露并拼好配对命令',
+        'pier open --tailscale --print 手机免转发直开',
+        'pier expose off 随时精准关闭单一端口',
+      ],
+      en: [
+        'One-command pier expose tailscale + pair code',
+        'Direct phone login via pier open --tailscale',
+        'Safe single-port teardown via pier expose off',
+      ],
+    },
+  },
+  {
+    num: '04',
+    slug: 'architecture',
+    tag: { zh: '自主定制开发', en: 'Build Your Own' },
+    title: { zh: '拆解复用或完全丢弃自带 UI', en: 'Remix Components or Build Custom UI' },
+    desc: {
+      zh: '用 @ai-pier/sdk、16 个 MCP 工具与 @ai-pier/react / @ai-pier/vue 组装自己的指挥台，通过三类 ESM 插件零 Fork 扩展。',
+      en: 'Compose with @ai-pier/sdk, 16 MCP tools, React 19 / Vue 3 components, and three zero-fork ESM plugin contracts.',
+    },
+    bullets: {
+      zh: [
+        'RuntimeExtension v1 接入任意自定义 Agent',
+        'ProviderExtension v1 挂载私有代理网关与 Fork 切换',
+        'CliExtension v1 扩展自定义 pier 子命令',
+      ],
+      en: [
+        'RuntimeExtension v1 for custom Agent runtimes',
+        'ProviderExtension v1 for private proxy gateways',
+        'CliExtension v1 for custom pier subcommands',
+      ],
+    },
+  },
+  {
+    num: '05',
+    slug: 'hub-platform',
+    tag: { zh: '平台化集中', en: 'Team & Enterprise' },
+    title: { zh: '团队/企业级多租户平台化托管', en: 'Centralized Team & Platform Hub' },
+    desc: {
+      zh: '支持 Node 24 进程内嵌 @ai-pier/hub，或用 Dockerfile.hub 启动零代码 Webhook Hub，无缝接入企业 SSO 与权限系统。',
+      en: 'Embed @ai-pier/hub in Node 24 or deploy the zero-code Webhook Managed Hub with your existing SSO & ACL backend.',
+    },
+    bullets: {
+      zh: [
+        'HMAC-SHA256 委托鉴权、ACL 与实时事件推送',
+        '批量状态查询与免密单会话能力凭证（pier grant）',
+        '单会话密码隔离分享与桌面端内嵌采集（createPierNode）',
+      ],
+      en: [
+        'HMAC-SHA256 delegated auth, ACL & webhooks',
+        'Batch status API & scoped capability grants',
+        'Password-protected sharing & in-process createPierNode',
+      ],
+    },
+  },
+];
+
+export const packageMatrix: Array<{
+  pkg: string;
+  role: Record<UiLocale, string>;
+  slug: DocSlug;
+}> = [
+  {
+    pkg: '@ai-pier/cli',
+    role: {
+      zh: '主 CLI、HTTP/SSE/WSS 服务、多设备路由、16 个 MCP 工具与自带样板间',
+      en: 'CLI, Fastify HTTP/SSE/WSS daemon, multi-device router, 16 MCP tools & built-in showcase',
+    },
+    slug: 'api',
+  },
+  {
+    pkg: '@ai-pier/core',
+    role: {
+      zh: '会话模型、时间线归并、@session 提及、单会话分享与 RuntimeExtension v1 契约',
+      en: 'Session protocol, timeline projection, @mentions, sharing & RuntimeExtension v1 contracts',
+    },
+    slug: 'architecture',
+  },
+  {
+    pkg: '@ai-pier/sdk',
+    role: {
+      zh: '类型安全 HTTP/SSE 客户端、TanStack Query 生命周期与本机凭证自动读取',
+      en: 'Typed HTTP/SSE client, framework-agnostic lifecycle & local credential helper',
+    },
+    slug: 'architecture',
+  },
+  {
+    pkg: '@ai-pier/hub',
+    role: {
+      zh: '可嵌入企业后端的多租户 Hub（HubAuthPolicy、Webhook 托管、Capability Grants）',
+      en: 'Embeddable multi-user Hub with pluggable auth policy, webhooks & capability grants',
+    },
+    slug: 'hub-platform',
+  },
+  {
+    pkg: '@ai-pier/react',
+    role: {
+      zh: 'React 19 开箱组件（PierSessionPicker / PierSessionEmbed）与底层消息流、QuickJS 看板',
+      en: 'React 19 presets (PierSessionPicker / PierSessionEmbed), MessageFlow & QuickJS previews',
+    },
+    slug: 'architecture',
+  },
+  {
+    pkg: '@ai-pier/vue',
+    role: {
+      zh: 'Vue 3 对等单文件组件（支持作用域插槽自定义与实时流恢复）',
+      en: 'Vue 3 parity SFC components with scoped-slot customization & live SSE streaming',
+    },
+    slug: 'architecture',
+  },
+  {
+    pkg: '@ai-pier/runtime-*',
+    role: {
+      zh: '独立原生运行时适配器（Codex CLI / Claude Code / Agy CLI / Agy App）',
+      en: 'Pluggable native runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App)',
+    },
+    slug: 'runtime-extensions',
+  },
+];

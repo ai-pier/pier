@@ -212,3 +212,103 @@ test(
     assert.deepEqual(followed, ['bypassPermissions']);
   },
 );
+
+test(
+  'NewSession defaults to the active session runtime and remembers the last-used runtime',
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-default-agent-'));
+    const now = new Date().toISOString();
+    const codexAdapter: Adapter = {
+      agent: 'codex',
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new Error('not_found');
+      },
+      async read() {
+        throw new Error('not_found');
+      },
+      async create() {
+        return { nativeId: 'codex-1' };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const workflowSession: NativeSession = {
+      nativeId: 'wf-active-1',
+      title: 'Active Workflow Thread',
+      cwd: root,
+      updatedAt: now,
+      activity: { state: 'idle' },
+    };
+    const workflowAdapter: Adapter = {
+      agent: 'workflow',
+      async list() {
+        return [workflowSession];
+      },
+      async lookup(id) {
+        if (id !== workflowSession.nativeId) throw new Error('not_found');
+        return workflowSession;
+      },
+      async read(id) {
+        assert.equal(id, workflowSession.nativeId);
+        return {
+          session: workflowSession,
+          access: { mode: 'reply' },
+          messages: [{ id: 'm1', role: 'user', text: 'hello' }],
+        };
+      },
+      async create() {
+        return { nativeId: 'wf-created-2' };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+    const service = new PierService(
+      [
+        { adapter: codexAdapter, source: 'codex-src', label: 'Codex' },
+        { adapter: workflowAdapter, source: 'wf-src', label: 'Workflow Runner' },
+      ],
+      ({ cwd }) => cwd === root,
+    );
+    const journal = new SendJournal(join(root, 'state'));
+    const app = buildServer({
+      service,
+      journal,
+      webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
+    });
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(async () => {
+      await browser.close();
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const page = await browser.newPage();
+    await page.addInitScript(
+      (token) => sessionStorage.setItem('ai-pier.token', token),
+      journal.token,
+    );
+    await page.goto(baseUrl);
+    // 1. Selecting a Workflow Runner session makes NewSession inherit Workflow Runner (not codex)
+    await page.getByTestId('session-row').first().click();
+    await page.getByRole('button', { name: '新建', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '新建会话' });
+    await dialog.getByTestId('new-session-exec-trigger').getByText('Workflow Runner').waitFor();
+    await dialog.getByRole('button', { name: '关闭' }).click();
+
+    // 2. With no session selected, NewSession falls back to the last-used runtime saved in localStorage
+    await page.evaluate(() => localStorage.setItem('ai-pier.last-agent', 'workflow'));
+    await page.goto(baseUrl);
+    await page.getByRole('button', { name: '新建', exact: true }).click();
+    await page
+      .getByRole('dialog', { name: '新建会话' })
+      .getByTestId('new-session-exec-trigger')
+      .getByText('Workflow Runner')
+      .waitFor();
+  },
+);

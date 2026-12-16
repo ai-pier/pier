@@ -1,0 +1,223 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { Ajv } from 'ajv';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import formats from 'ajv-formats';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { PierError, replyImageLimits, type PierMcpAccess } from '@ai-pier/core';
+import {
+  pluginToolNamePattern,
+  type PierPlugin,
+  type PierPluginSummary,
+  type PierPluginServerHost,
+  type PluginAgentToolDescriptor,
+  type PluginAgentToolDefinition,
+} from '@ai-pier/core/plugin';
+import { agentToolInputs, readTools } from './agent-tools.ts';
+import { validatePlugin } from './plugins.ts';
+
+const assetRoot = '/api/plugins/';
+const assetRoutes = ['/plugins/:id/web/entry.js', '/plugins/:id/web/style.css'];
+function signAssetExpiry(key: string, expires: string) {
+  return createHmac('sha256', key)
+    .update('plugin-assets:' + expires)
+    .digest('hex');
+}
+export function authorizedAsset(req: FastifyRequest, key: string) {
+  if (req.method !== 'GET' || !assetRoutes.some((route) => req.routeOptions.url === '/api' + route))
+    return false;
+  const match = /(?:^|;\s*)pier_assets=(\d+)\.([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '');
+  return (
+    !!match &&
+    Number(match[1]) > Date.now() &&
+    timingSafeEqual(Buffer.from(match[2]), Buffer.from(signAssetExpiry(key, match[1])))
+  );
+}
+function mode(access: unknown): PierMcpAccess {
+  if (access === undefined) return 'read-write';
+  if (access === 'read' || access === 'read-write') return access;
+  throw new PierError('invalid_request', 'Invalid tool access', 400);
+}
+
+function checkTool(tool: PluginAgentToolDefinition) {
+  if (
+    typeof tool.name !== 'string' ||
+    !pluginToolNamePattern.test(tool.name) ||
+    typeof tool.handler !== 'function' ||
+    !tool.title ||
+    !tool.description ||
+    !['read', 'read-write'].includes(tool.access) ||
+    tool.inputSchema?.type !== 'object'
+  )
+    throw new Error('Invalid plugin tool definition');
+  const Validator =
+    tool.inputSchema.$schema === 'https://json-schema.org/draft/2020-12/schema' ? Ajv2020 : Ajv;
+  const validator = new Validator({ strictSchema: true, strictTypes: false });
+  formats.default(validator);
+  const validate = validator.compile(tool.inputSchema);
+  if (tool.inputSchema.$async) throw new Error('Asynchronous JSON Schema is not supported');
+  return validate;
+}
+export function pluginServer(plugins: readonly PierPlugin[], token: string) {
+  const summaries: PierPluginSummary[] = [];
+  const assets = new Map<string, NonNullable<PierPlugin['web']>>();
+  const tools = new Map<
+    string,
+    {
+      descriptor: PluginAgentToolDescriptor;
+      handler: PluginAgentToolDefinition['handler'];
+      validate: ReturnType<typeof checkTool>;
+    }
+  >();
+  const closers: Array<{ id: string; close(): void | Promise<void> }> = [];
+  return {
+    async register(
+      api: FastifyInstance,
+      host: Omit<PierPluginServerHost, 'registerAgentTool' | 'options'>,
+      requireAdmin: (req: object) => void,
+      core: (input: unknown, req: FastifyRequest) => Promise<object>,
+    ) {
+      for (const plugin of plugins) {
+        await validatePlugin(plugin);
+        const { id, name, version, description, web } = plugin;
+        if (summaries.some((s) => s.id === id)) throw new Error('Duplicate plugin: ' + id);
+        const base = assetRoot + encodeURIComponent(id) + '/web/';
+        const capabilities = {
+          routes: false,
+          mcpTools: 0,
+          cli: !!plugin.cli,
+          web: !!web,
+          skill: !!plugin.skill,
+        };
+        if (web) assets.set(id, { ...web });
+        summaries.push({
+          id,
+          name,
+          version,
+          description,
+          capabilities,
+          ...(web && {
+            web: {
+              entryUrl: base + 'entry.js',
+              ...(web.cssFile && { cssUrl: base + 'style.css' }),
+            },
+          }),
+        });
+        const handle = await plugin.server?.({
+          ...host,
+          options: Object.freeze({}),
+          registerRoutes(register) {
+            capabilities.routes = true;
+            host.registerRoutes(register);
+          },
+          registerAgentTool(tool) {
+            if (Object.hasOwn(agentToolInputs, tool.name) || tools.has(tool.name))
+              throw new Error('Duplicate tool: ' + tool.name);
+            const validate = checkTool(tool);
+            const { handler, name, title, description, access, inputSchema, annotations } = tool;
+            const descriptor = structuredClone({
+              name,
+              title,
+              description,
+              access,
+              inputSchema,
+              annotations,
+            });
+            tools.set(tool.name, { handler, descriptor, validate });
+            capabilities.mcpTools++;
+          },
+        });
+        if (handle?.close) closers.push({ id, close: handle.close.bind(handle) });
+      }
+      api.get('/plugins', async (req, reply) => {
+        requireAdmin(req);
+        // Browser module and stylesheet requests cannot supply Authorization.
+        if (assets.size) {
+          const expiry = String(Date.now() + 120000);
+          reply.header(
+            'Set-Cookie',
+            'pier_assets=' +
+              expiry +
+              '.' +
+              signAssetExpiry(token, expiry) +
+              '; Path=/api/plugins/; Max-Age=120; HttpOnly; SameSite=Strict' +
+              (req.protocol === 'https' ? '; Secure' : ''),
+          );
+        }
+        return summaries;
+      });
+      for (const [i, path] of assetRoutes.entries()) {
+        api.get<{ Params: { id: string } }>(path, async (req, reply) => {
+          requireAdmin(req);
+          const asset = assets.get(req.params.id);
+          const file = i === 0 ? asset?.entryFile : asset?.cssFile;
+          if (!file) throw new PierError('not_found', 'Plugin asset not registered', 404);
+          return reply
+            .type(i === 0 ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8')
+            .header('Cache-Control', 'no-store')
+            .send(await readFile(file));
+        });
+      }
+      api.get<{ Querystring: { access?: string } }>('/agent/tools', async (req) => {
+        requireAdmin(req);
+        const access = mode(req.query.access);
+        return [...tools.values()]
+          .map((t) => t.descriptor)
+          .filter((t) => access === 'read-write' || t.access === 'read');
+      });
+      api.post<{ Params: { toolName: string }; Querystring: { access?: string } }>(
+        '/agent/tools/:toolName',
+        { bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000 },
+        async (req) => {
+          const name = req.params.toolName;
+          const access = mode(req.query.access);
+          const builtin = Object.hasOwn(agentToolInputs, name);
+          const plugin = tools.get(name);
+          if (!builtin && !plugin) throw new PierError('not_found', 'Tool not registered', 404);
+          if (
+            access === 'read' &&
+            !(builtin ? readTools.has(name) : plugin?.descriptor.access === 'read')
+          )
+            throw new PierError('forbidden', 'Write access required', 403);
+          if (!plugin) return core({ tool: name, args: req.body }, req);
+          requireAdmin(req);
+          if (!plugin.validate(req.body))
+            throw new PierError('invalid_request', 'Invalid tool arguments', 400);
+          try {
+            return await plugin.handler(req.body as Record<string, unknown>, {
+              access,
+              async request({ method, url, payload }) {
+                if (!url.startsWith('/api/') || (access === 'read' && method !== 'GET'))
+                  throw new PierError('forbidden', 'Invalid tool request', 403);
+                const res = await api.inject({
+                  method,
+                  url,
+                  payload,
+                  headers: { authorization: 'Bearer ' + token },
+                });
+                if (res.statusCode >= 400) {
+                  const { error } = res.json();
+                  throw new PierError(error.code, error.message, res.statusCode);
+                }
+                return res.json<object>();
+              },
+            });
+          } catch (e) {
+            if (e instanceof Error && e.name === 'ZodError')
+              throw new PierError('invalid_request', 'Invalid tool arguments', 400);
+            throw e;
+          }
+        },
+      );
+    },
+    async close(api: FastifyInstance) {
+      for (const handle of closers.reverse()) {
+        try {
+          await handle.close();
+        } catch {
+          api.log.warn({ plugin: handle.id }, 'pier.plugin.close_failed');
+        }
+      }
+    },
+  };
+}

@@ -320,7 +320,18 @@ function CardBody({
       <div key={key} data-tone={string(item.tone)}>
         {item.type !== 'button' && <Item item={item} />}
         <button type="button" disabled={disabled} onClick={() => act(action)}>
-          {push ? '查看 · ' + label : action.pop ? '返回' : label}
+          {typeof document !== 'undefined' &&
+          document.documentElement.lang.toLowerCase().startsWith('en')
+            ? push
+              ? 'View · ' + label
+              : action.pop
+                ? 'Back'
+                : label
+            : push
+              ? '查看 · ' + label
+              : action.pop
+                ? '返回'
+                : label}
         </button>
       </div>
     );

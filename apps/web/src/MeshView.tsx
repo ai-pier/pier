@@ -5,8 +5,9 @@ import type { Conversation } from '@ai-pier/core/agent-view';
 import type { PierClient } from '@ai-pier/sdk';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
-import { centerDeviceName } from './DeviceBadge.tsx';
+import { centerDeviceLabel } from './DeviceBadge.tsx';
 import { Icon } from './Icon.tsx';
+import { useLocale } from './i18n.tsx';
 import { SelectMenu } from './SelectMenu.tsx';
 import { agentName, displayTime, problem } from './environment.ts';
 import { pierKeys } from './pier-cache.ts';
@@ -18,14 +19,21 @@ import {
   type MeshEdgeKind,
 } from './orchestration.ts';
 
-const edgeKindLabels: Record<MeshEdgeKind, string> = {
+const edgeKindLabelsZh: Record<MeshEdgeKind, string> = {
   query: '互查',
   dispatch: '派发',
   review: 'Review',
   negotiate: '协商',
 };
 
-const peerTemplates = [
+const edgeKindLabelsEn: Record<MeshEdgeKind, string> = {
+  query: 'Query',
+  dispatch: 'Dispatch',
+  review: 'Review',
+  negotiate: 'Align',
+};
+
+const peerTemplatesZh = [
   {
     kind: 'review' as const,
     label: '交叉 Review',
@@ -43,6 +51,27 @@ const peerTemplates = [
     label: '对齐防冲突',
     build: (source: Session) =>
       `来自「${source.title || source.id}」的横向对齐：请核对共享接口边界，如存在冲突请协商拆分小任务。`,
+  },
+];
+
+const peerTemplatesEn = [
+  {
+    kind: 'review' as const,
+    label: 'Cross Review',
+    build: (source: Session) =>
+      `Use session_read to inspect the last 3 turns of "${source.title || source.id}" (${source.id}), perform a cross-model review, and report risks or improvements.`,
+  },
+  {
+    kind: 'dispatch' as const,
+    label: 'Handoff Verify',
+    build: (source: Session) =>
+      `Read the latest progress from "${source.title || source.id}" (${source.id}), run follow-up verification, and report back a one-line verdict.`,
+  },
+  {
+    kind: 'negotiate' as const,
+    label: 'Align Contract',
+    build: (source: Session) =>
+      `Peer alignment from "${source.title || source.id}": check shared interface boundaries and split tasks if any conflict exists.`,
   },
 ];
 
@@ -74,6 +103,10 @@ export function MeshView({
   onCreateSession(): void;
   demo?: boolean;
 }) {
+  const { locale, isEn } = useLocale();
+  const centerLabel = centerDeviceLabel(locale);
+  const edgeKindLabels = isEn ? edgeKindLabelsEn : edgeKindLabelsZh;
+  const peerTemplates = isEn ? peerTemplatesEn : peerTemplatesZh;
   const cache = useQueryClient();
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState<'active' | 'all'>(demo ? 'all' : 'active');
@@ -107,7 +140,7 @@ export function MeshView({
           s.cwd,
           s.id,
           agentName(s.agent, s.agentLabel),
-          s.device?.name ?? centerDeviceName,
+          s.device?.name ?? centerLabel,
         ].some((f) => f.toLowerCase().includes(needle));
       }
       if (scope === 'active') {
@@ -129,14 +162,14 @@ export function MeshView({
     const map = new Map<string, { id: string; name: string; online: boolean; items: Session[] }>();
     for (const s of visibleSessions) {
       const id = s.device?.id ?? 'center';
-      const name = s.device?.name ?? centerDeviceName;
+      const name = s.device?.name ?? centerLabel;
       const online = s.device ? s.device.online : true;
       const entry = map.get(id);
       if (entry) entry.items.push(s);
       else map.set(id, { id, name, online, items: [s] });
     }
     return [...map.values()];
-  }, [visibleSessions]);
+  }, [visibleSessions, centerLabel]);
 
   // Measure node positions to draw real curved SVG connectors across device columns
   const recomputeEdges = useCallback(() => {
@@ -249,7 +282,9 @@ export function MeshView({
         kind,
         label:
           kind === 'query'
-            ? `读取「${to.title || to.id}」最近 ${result.conversation?.exchanges?.length ?? 0} 轮上下文`
+            ? isEn
+              ? `Read last ${result.conversation?.exchanges?.length ?? 0} turns from "${to.title || to.id}"`
+              : `读取「${to.title || to.id}」最近 ${result.conversation?.exchanges?.length ?? 0} 轮上下文`
             : text.slice(0, 96),
         at: new Date().toISOString(),
         status: kind === 'query' ? 'done' : 'active',
@@ -257,8 +292,12 @@ export function MeshView({
       setMessage('');
       setFeedback(
         kind === 'query'
-          ? `已拉取「${to.title}」上下文摘要。`
-          : `已通过 MCP session_send 向「${to.title}」发送协同指令。`,
+          ? isEn
+            ? `Pulled context digest from "${to.title}".`
+            : `已拉取「${to.title}」上下文摘要。`
+          : isEn
+            ? `Dispatched instruction to "${to.title}" via MCP session_send.`
+            : `已通过 MCP session_send 向「${to.title}」发送协同指令。`,
       );
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
       void cache.invalidateQueries({ queryKey: ['mesh-context', to.id] });
@@ -285,24 +324,33 @@ export function MeshView({
   }, [selectedSession, visibleSessions]);
 
   return (
-    <section className="ops-page" aria-label="全会话网状协作">
+    <section
+      className="ops-page"
+      aria-label={isEn ? 'All-to-All Mesh Collaboration' : '全会话网状协作'}
+    >
       <header className="ops-topbar">
         <div className="ops-topbar-title">
-          <h1>全会话网状协作</h1>
+          <h1>{isEn ? 'Session Mesh' : '全会话网状协作'}</h1>
           <span className="ops-topbar-sub">
-            点击任意节点即时读取上下文，或跨设备发起交叉 Review
+            {isEn
+              ? 'Click any node to pull live session_read context or dispatch cross-device reviews'
+              : '点击任意节点即时读取上下文，或跨设备发起交叉 Review'}
           </span>
         </div>
 
         <div className="ops-topbar-actions">
-          <div className="triage-tabs" role="group" aria-label="网状节点范围">
+          <div
+            className="triage-tabs"
+            role="group"
+            aria-label={isEn ? 'Mesh node scope' : '网状节点范围'}
+          >
             <button
               type="button"
               className="triage-tab"
               aria-pressed={scope === 'active'}
               onClick={() => setScope('active')}
             >
-              协同与活跃
+              {isEn ? 'Active & Collab' : '协同与活跃'}
             </button>
             <button
               type="button"
@@ -310,13 +358,13 @@ export function MeshView({
               aria-pressed={scope === 'all'}
               onClick={() => setScope('all')}
             >
-              全部 ({sessions.length})
+              {isEn ? `All (${sessions.length})` : `全部 (${sessions.length})`}
             </button>
           </div>
           <input
             type="search"
-            aria-label="筛选网状节点"
-            placeholder="筛选节点…"
+            aria-label={isEn ? 'Filter mesh nodes' : '筛选网状节点'}
+            placeholder={isEn ? 'Filter nodes…' : '筛选节点…'}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             style={{
@@ -340,16 +388,18 @@ export function MeshView({
                   from: demoPair.from,
                   to: demoPair.to,
                   kind: 'review',
-                  text: `请读取「${demoPair.from.title}」的最新上下文，发起跨模型交叉 Review 并汇总超集结论。`,
+                  text: isEn
+                    ? `Read the latest context from "${demoPair.from.title}", run a cross-model review, and report a consolidated verdict.`
+                    : `请读取「${demoPair.from.title}」的最新上下文，发起跨模型交叉 Review 并汇总超集结论。`,
                 });
               }}
             >
-              <span>一键演练：跨设备交叉 Review</span>
+              <span>{isEn ? 'Simulate Cross-Device Review' : '一键演练：跨设备交叉 Review'}</span>
             </button>
           )}
           <button type="button" className="btn" onClick={onCreateSession}>
             <Icon name="plus" size={13} />
-            <span>新建节点</span>
+            <span>{isEn ? 'New Node' : '新建节点'}</span>
           </button>
         </div>
       </header>
@@ -397,7 +447,8 @@ export function MeshView({
                   <div className="mesh-col-head">
                     <span>{col.name}</span>
                     <span>
-                      {col.online ? '在线' : '离线'} · {col.items.length}
+                      {col.online ? (isEn ? 'Online' : '在线') : isEn ? 'Offline' : '离线'} ·{' '}
+                      {col.items.length}
                     </span>
                   </div>
                   {col.items.map((session) => {
@@ -429,7 +480,9 @@ export function MeshView({
                             size="sm"
                             decorative
                           />
-                          <strong title={session.title}>{session.title || '未命名会话'}</strong>
+                          <strong title={session.title}>
+                            {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
+                          </strong>
                           <ActivityBadge activity={session.activity} compact />
                         </div>
                         <div className="mesh-node-sub">
@@ -437,7 +490,15 @@ export function MeshView({
                           {session.pierMcp && (
                             <>
                               <span className="meta-sep">·</span>
-                              <span>{session.pierMcp === 'read-write' ? '可协作' : '只读'}</span>
+                              <span>
+                                {session.pierMcp === 'read-write'
+                                  ? isEn
+                                    ? 'Collab'
+                                    : '可协作'
+                                  : isEn
+                                    ? 'Read-Only'
+                                    : '只读'}
+                              </span>
                             </>
                           )}
                           {session.cwd && (
@@ -458,7 +519,10 @@ export function MeshView({
 
         {/* On-Demand Floating Peer Sheet (Only Appears When a Node Is Selected) */}
         {selectedSession && (
-          <aside className="mesh-sheet" aria-label="节点互查与协同面板">
+          <aside
+            className="mesh-sheet"
+            aria-label={isEn ? 'Peer inspector and collaboration sheet' : '节点互查与协同面板'}
+          >
             <div className="mesh-sheet-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                 <AgentLogo
@@ -475,7 +539,7 @@ export function MeshView({
                   }}
                   title={selectedSession.title}
                 >
-                  {selectedSession.title || '未命名会话'}
+                  {selectedSession.title || (isEn ? 'Untitled Session' : '未命名会话')}
                 </strong>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
@@ -484,12 +548,12 @@ export function MeshView({
                   className="quiet-link-btn"
                   onClick={() => onInspectThread(selectedSession.id)}
                 >
-                  看对话
+                  {isEn ? 'Inspect' : '看对话'}
                 </button>
                 <button
                   type="button"
                   className="icon-button"
-                  aria-label="关闭节点面板"
+                  aria-label={isEn ? 'Close peer sheet' : '关闭节点面板'}
                   onClick={() => setSelectedId('')}
                 >
                   <Icon name="close" size={14} />
@@ -502,18 +566,20 @@ export function MeshView({
                 <div
                   style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
                 >
-                  <h4>最近上下文（session_read）</h4>
+                  <h4>{isEn ? 'Recent Context (session_read)' : '最近上下文（session_read）'}</h4>
                   <button
                     type="button"
                     className="quiet-link-btn"
                     style={{ fontSize: 11 }}
                     onClick={() => onOpenInConsole(selectedSession.id)}
                   >
-                    在工作台打开 →
+                    {isEn ? 'Open in Console →' : '在工作台打开 →'}
                   </button>
                 </div>
                 {contextQuery.isPending ? (
-                  <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>读取中…</p>
+                  <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
+                    {isEn ? 'Reading…' : '读取中…'}
+                  </p>
                 ) : contextQuery.error ? (
                   <p role="alert" className="problem" style={{ margin: 0 }}>
                     {problem(contextQuery.error)}
@@ -543,20 +609,27 @@ export function MeshView({
                         '';
                       return (
                         <div className="context-exchange" key={ex.id}>
-                          <strong>{promptText.slice(0, 70) || '指令'}</strong>
-                          <p>{(replyText || '等待回复…').slice(0, 140)}</p>
+                          <strong>{promptText.slice(0, 70) || (isEn ? 'Prompt' : '指令')}</strong>
+                          <p>
+                            {(replyText || (isEn ? 'Waiting for reply…' : '等待回复…')).slice(
+                              0,
+                              140,
+                            )}
+                          </p>
                         </div>
                       );
                     })}
                     {!(contextQuery.data?.conversation?.exchanges?.length ?? 0) && (
-                      <p style={{ margin: 0, color: 'var(--ink-muted)' }}>暂无历史轮次。</p>
+                      <p style={{ margin: 0, color: 'var(--ink-muted)' }}>
+                        {isEn ? 'No previous turns.' : '暂无历史轮次。'}
+                      </p>
                     )}
                   </div>
                 )}
               </div>
 
               <div className="sheet-section">
-                <h4>呼叫或互查其他会话</h4>
+                <h4>{isEn ? 'Call or Query Peer Session' : '呼叫或互查其他会话'}</h4>
                 <form
                   className="mesh-dispatch-form"
                   onSubmit={(e) => {
@@ -573,42 +646,67 @@ export function MeshView({
                 >
                   <SelectMenu
                     variant="field"
-                    ariaLabel="协同目标会话"
+                    ariaLabel={isEn ? 'Target peer session' : '协同目标会话'}
                     value={effectiveTargetId}
                     options={peerCandidates.map((s) => ({
                       value: s.id,
                       label: s.title || s.id,
-                      badge: s.device?.name ?? centerDeviceName,
+                      badge: s.device?.name ?? centerLabel,
                     }))}
                     onChange={(next) => setTargetId(next)}
                   />
 
                   <SelectMenu
                     variant="field"
-                    ariaLabel="协同动作类型"
+                    ariaLabel={isEn ? 'Collaboration action' : '协同动作类型'}
                     value={intent}
-                    options={[
-                      {
-                        value: 'query',
-                        label: '读取上下文（session_read）',
-                        description: '只读拉取目标会话最近轮次',
-                      },
-                      {
-                        value: 'review',
-                        label: '交叉 Review（session_send）',
-                        description: '让目标会话审阅并回报结论',
-                      },
-                      {
-                        value: 'dispatch',
-                        label: '派发协同（session_send）',
-                        description: '交接验证或子任务执行',
-                      },
-                      {
-                        value: 'negotiate',
-                        label: '横向协商（session_send）',
-                        description: '对齐接口边界与变更防冲突',
-                      },
-                    ]}
+                    options={
+                      isEn
+                        ? [
+                            {
+                              value: 'query',
+                              label: 'Read Context (session_read)',
+                              description: 'Pull compact recent turns read-only',
+                            },
+                            {
+                              value: 'review',
+                              label: 'Cross Review (session_send)',
+                              description: 'Ask target session to review and report back',
+                            },
+                            {
+                              value: 'dispatch',
+                              label: 'Handoff Task (session_send)',
+                              description: 'Delegate verification or follow-up work',
+                            },
+                            {
+                              value: 'negotiate',
+                              label: 'Peer Align (session_send)',
+                              description: 'Coordinate interface boundaries and prevent conflicts',
+                            },
+                          ]
+                        : [
+                            {
+                              value: 'query',
+                              label: '读取上下文（session_read）',
+                              description: '只读拉取目标会话最近轮次',
+                            },
+                            {
+                              value: 'review',
+                              label: '交叉 Review（session_send）',
+                              description: '让目标会话审阅并回报结论',
+                            },
+                            {
+                              value: 'dispatch',
+                              label: '派发协同（session_send）',
+                              description: '交接验证或子任务执行',
+                            },
+                            {
+                              value: 'negotiate',
+                              label: '横向协商（session_send）',
+                              description: '对齐接口边界与变更防冲突',
+                            },
+                          ]
+                    }
                     onChange={(next) => setIntent(next as MeshEdgeKind)}
                   />
 
@@ -632,7 +730,9 @@ export function MeshView({
                       <textarea
                         rows={3}
                         value={message}
-                        placeholder="输入要投递的协同消息…"
+                        placeholder={
+                          isEn ? 'Enter message to dispatch to peer…' : '输入要投递的协同消息…'
+                        }
                         onChange={(e) => setMessage(e.target.value)}
                       />
                     </>
@@ -662,10 +762,16 @@ export function MeshView({
                     }
                   >
                     {peerAction.isPending
-                      ? '执行中…'
+                      ? isEn
+                        ? 'Dispatching…'
+                        : '执行中…'
                       : intent === 'query'
-                        ? '读取目标上下文'
-                        : '发送协同指令'}
+                        ? isEn
+                          ? 'Pull Peer Context'
+                          : '读取目标上下文'
+                        : isEn
+                          ? 'Send Instruction'
+                          : '发送协同指令'}
                   </button>
                 </form>
               </div>
@@ -677,12 +783,15 @@ export function MeshView({
         <details className="mesh-feed-bar">
           <summary>
             <span>
-              <strong>协同轨迹</strong> · {edges.length} 条连线
+              <strong>{isEn ? 'Collaboration Trail' : '协同轨迹'}</strong> ·{' '}
+              {isEn ? `${edges.length} edges` : `${edges.length} 条连线`}
               {edges[0]
-                ? ` · 最新：${byId.get(edges[0].from)?.title ?? edges[0].from} → ${byId.get(edges[0].to)?.title ?? edges[0].to}`
+                ? ` · ${isEn ? 'Latest: ' : '最新：'}${byId.get(edges[0].from)?.title ?? edges[0].from} → ${byId.get(edges[0].to)?.title ?? edges[0].to}`
                 : ''}
             </span>
-            <span style={{ color: 'var(--ink-faint)' }}>展开记录 ▾</span>
+            <span style={{ color: 'var(--ink-faint)' }}>
+              {isEn ? 'Expand log ▾' : '展开记录 ▾'}
+            </span>
           </summary>
           <div className="mesh-feed-list">
             {edges.map((edge) => (

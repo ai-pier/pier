@@ -1,0 +1,1107 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PierError } from '@ai-pier/core';
+import {
+  delegationStatuses,
+  matterContextModes,
+  matterLimits,
+  matterMemoryKeyPattern,
+  defaultMatterContextMode,
+  matterSessionWorkStates,
+  type UpdateMatterSessionIndexInput,
+  matterSessionRoles,
+  matterStatuses,
+  type AssignMatterSessionInput,
+  type CreateDelegationInput,
+  type CreateMatterInput,
+  type DelegationStatus,
+  type EffectiveMatterMemory,
+  type InheritedMemoryGroup,
+  type Matter,
+  type MatterContextMode,
+  type MatterDelegation,
+  type MatterEscalation,
+  type MatterMemoryEntry,
+  type MatterPolicy,
+  type MatterSessionBinding,
+  type MatterSessionRole,
+  type MatterStatus,
+  type MatterWorkspaceSnapshot,
+  type UpdateDelegationInput,
+  type UpdateMatterInput,
+  type UpsertMatterMemoryInput,
+} from './model.ts';
+import { requirePrivateStateDirectory } from '@ai-pier/core/local';
+
+export const mattersDatabase = 'matters.sqlite';
+
+/** Pluggable memory persistence contract so external/custom memory backends can replace SQLite. */
+export interface MatterMemoryStore {
+  list(matterId: string): MatterMemoryEntry[];
+  upsert(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry;
+  remove(matterId: string, key: string): boolean;
+  countByMatter(): Record<string, number>;
+}
+
+const activeDelegationSet = new Set<DelegationStatus>([
+  'active',
+  'reviewing',
+  'waiting-approval',
+  'needs-human',
+  'paused-by-human',
+]);
+
+interface MatterRow {
+  id: string;
+  parent_id: string | null;
+  title: string;
+  summary: string;
+  status: string;
+  default_max_auto_rounds: number;
+  auto_wake_supervisors: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface BindingRow {
+  session_id: string;
+  matter_id: string;
+  role: string;
+  context_mode: string;
+  summary: string | null;
+  tags_json: string | null;
+  work_state: MatterSessionBinding['workState'];
+  last_digest: string | null;
+  indexed_session_updated_at: string | null;
+  indexed_at: string | null;
+  indexed_by: string | null;
+  introduced_signature: string | null;
+  introduced_request_id: string | null;
+  joined_at: string;
+  updated_at: string;
+}
+
+interface MemoryRow {
+  id: string;
+  matter_id: string;
+  key: string;
+  title: string;
+  content: string;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+interface DelegationRow {
+  id: string;
+  matter_id: string;
+  supervisor_session_id: string;
+  child_session_id: string;
+  goal: string;
+  acceptance_criteria: string | null;
+  status: string;
+  auto_rounds: number;
+  max_auto_rounds: number;
+  last_child_activity: string | null;
+  last_summary: string | null;
+  escalation_json: string | null;
+  pending_callback: number;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+function clampRounds(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < 0 || value > matterLimits.maxAutoRounds) {
+    throw new PierError(
+      'invalid_request',
+      `自动推进轮次上限必须是 0 到 ${matterLimits.maxAutoRounds} 的整数。`,
+      400,
+    );
+  }
+  return value;
+}
+
+function cleanRequired(value: string, label: string, maxChars: number): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new PierError('invalid_request', `${label}不能为空。`, 400);
+  if (trimmed.length > maxChars) {
+    throw new PierError('invalid_request', `${label}长度不能超过 ${maxChars} 字。`, 400);
+  }
+  return trimmed;
+}
+
+function cleanOptional(value: string | undefined, label: string, maxChars: number): string {
+  const trimmed = (value ?? '').trim();
+  if (trimmed.length > maxChars) {
+    throw new PierError('invalid_request', `${label}长度不能超过 ${maxChars} 字。`, 400);
+  }
+  return trimmed;
+}
+
+function mapMatter(row: MatterRow): Matter {
+  return {
+    id: row.id,
+    parentId: row.parent_id,
+    title: row.title,
+    summary: row.summary,
+    status: (matterStatuses.includes(row.status as MatterStatus)
+      ? row.status
+      : 'active') as MatterStatus,
+    policy: {
+      defaultMaxAutoRounds: row.default_max_auto_rounds,
+      autoWakeSupervisors: row.auto_wake_supervisors === 1,
+    },
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapBinding(row: BindingRow): MatterSessionBinding {
+  return {
+    sessionId: row.session_id,
+    matterId: row.matter_id,
+    role: (matterSessionRoles.includes(row.role as MatterSessionRole)
+      ? row.role
+      : 'member') as MatterSessionRole,
+    contextMode: (matterContextModes.includes(row.context_mode as MatterContextMode)
+      ? row.context_mode
+      : 'organize') as MatterContextMode,
+    ...(row.introduced_signature && { introducedSignature: row.introduced_signature }),
+    workState: row.work_state,
+    ...(row.summary && { summary: row.summary }),
+    ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
+    ...(row.last_digest && { lastDigest: row.last_digest }),
+    ...(row.indexed_session_updated_at && {
+      indexedSessionUpdatedAt: row.indexed_session_updated_at,
+    }),
+    ...(row.indexed_at && { indexedAt: row.indexed_at }),
+    ...(row.indexed_by && { indexedBy: row.indexed_by }),
+    joinedAt: row.joined_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapMemory(row: MemoryRow): MatterMemoryEntry {
+  return {
+    id: row.id,
+    matterId: row.matter_id,
+    key: row.key,
+    title: row.title,
+    content: row.content,
+    ...(row.updated_by && { updatedBy: row.updated_by }),
+    updatedAt: row.updated_at,
+  };
+}
+
+function parseEscalation(raw: string | null): MatterEscalation | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as MatterEscalation;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapDelegation(row: DelegationRow): MatterDelegation {
+  const escalation = parseEscalation(row.escalation_json);
+  return {
+    id: row.id,
+    matterId: row.matter_id,
+    supervisorSessionId: row.supervisor_session_id,
+    childSessionId: row.child_session_id,
+    goal: row.goal,
+    ...(row.acceptance_criteria && { acceptanceCriteria: row.acceptance_criteria }),
+    status: (delegationStatuses.includes(row.status as DelegationStatus)
+      ? row.status
+      : 'active') as DelegationStatus,
+    autoRounds: row.auto_rounds,
+    maxAutoRounds: row.max_auto_rounds,
+    ...(row.last_child_activity && {
+      lastChildActivity: row.last_child_activity as MatterDelegation['lastChildActivity'],
+    }),
+    ...(row.last_summary && { lastSummary: row.last_summary }),
+    ...(escalation && { escalation }),
+    pendingCallback: row.pending_callback === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    ...(row.completed_at && { completedAt: row.completed_at }),
+  };
+}
+
+export class SqliteMatterMemoryStore implements MatterMemoryStore {
+  private readonly db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  list(matterId: string): MatterMemoryEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM matter_memory WHERE matter_id = ? ORDER BY updated_at DESC, key ASC')
+      .all(matterId) as unknown as MemoryRow[];
+    return rows.map(mapMemory);
+  }
+
+  upsert(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry {
+    const key = input.key.trim().toLowerCase();
+    if (!matterMemoryKeyPattern.test(key)) {
+      throw new PierError(
+        'invalid_request',
+        '记忆键仅支持小写字母、数字、点、横线或下划线（1-64 字符）。',
+        400,
+      );
+    }
+    const title = cleanRequired(input.title, '记忆标题', matterLimits.memoryTitleChars);
+    const content = cleanRequired(input.content, '记忆内容', matterLimits.memoryContentChars);
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT id FROM matter_memory WHERE matter_id = ? AND key = ?')
+      .get(matterId, key) as { id: string } | undefined;
+    const id = existing?.id ?? randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO matter_memory(id, matter_id, key, title, content, updated_by, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(matter_id, key) DO UPDATE SET
+           title = excluded.title,
+           content = excluded.content,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+      .run(id, matterId, key, title, content, input.updatedBy?.trim() || null, now);
+    const row = this.db
+      .prepare('SELECT * FROM matter_memory WHERE matter_id = ? AND key = ?')
+      .get(matterId, key) as unknown as MemoryRow;
+    return mapMemory(row);
+  }
+
+  remove(matterId: string, key: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM matter_memory WHERE matter_id = ? AND key = ?')
+      .run(matterId, key.trim().toLowerCase());
+    return Number(res.changes) > 0;
+  }
+
+  countByMatter(): Record<string, number> {
+    const rows = this.db
+      .prepare('SELECT matter_id, COUNT(*) AS cnt FROM matter_memory GROUP BY matter_id')
+      .all() as unknown as Array<{ matter_id: string; cnt: number }>;
+    const counts: Record<string, number> = {};
+    for (const row of rows) counts[row.matter_id] = Number(row.cnt);
+    return counts;
+  }
+}
+
+export class MattersStore {
+  private readonly db: DatabaseSync;
+  readonly memory: MatterMemoryStore;
+  private rev = 1;
+
+  constructor(stateDir: string, customMemoryStore?: MatterMemoryStore) {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    requirePrivateStateDirectory(stateDir);
+    this.db = new DatabaseSync(join(stateDir, mattersDatabase));
+    this.db.exec(`PRAGMA busy_timeout=5000;
+      PRAGMA journal_mode=WAL;
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS matters (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT REFERENCES matters(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+        default_max_auto_rounds INTEGER NOT NULL DEFAULT 3,
+        auto_wake_supervisors INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS matters_parent ON matters(parent_id);
+      CREATE TABLE IF NOT EXISTS matter_sessions (
+        session_id TEXT PRIMARY KEY,
+        matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member','coordinator')),
+        context_mode TEXT NOT NULL DEFAULT 'organize' CHECK(context_mode IN ('organize','collaborate')),
+        introduced_signature TEXT,
+        introduced_request_id TEXT,
+        joined_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS matter_sessions_matter ON matter_sessions(matter_id);
+      CREATE TABLE IF NOT EXISTS matter_memory (
+        id TEXT PRIMARY KEY,
+        matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_by TEXT,
+        updated_at TEXT NOT NULL,
+        UNIQUE(matter_id, key)
+      );
+      CREATE INDEX IF NOT EXISTS matter_memory_matter ON matter_memory(matter_id);
+      CREATE TABLE IF NOT EXISTS matter_delegations (
+        id TEXT PRIMARY KEY,
+        matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+        supervisor_session_id TEXT NOT NULL,
+        child_session_id TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        acceptance_criteria TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','reviewing','waiting-approval','needs-human','paused-by-human','completed','cancelled')),
+        auto_rounds INTEGER NOT NULL DEFAULT 0,
+        max_auto_rounds INTEGER NOT NULL DEFAULT 3,
+        last_child_activity TEXT,
+        last_summary TEXT,
+        escalation_json TEXT,
+        pending_callback INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS matter_delegations_matter ON matter_delegations(matter_id);
+      CREATE INDEX IF NOT EXISTS matter_delegations_supervisor ON matter_delegations(supervisor_session_id);
+      CREATE INDEX IF NOT EXISTS matter_delegations_child ON matter_delegations(child_session_id);`);
+    // Safe migration for pre-existing matters.sqlite databases.
+    const bindingCols = new Set(
+      (
+        this.db.prepare("PRAGMA table_info('matter_sessions')").all() as Array<{ name: string }>
+      ).map((c) => c.name),
+    );
+    const columns = {
+      introduced_signature: 'TEXT',
+      introduced_request_id: 'TEXT',
+      summary: 'TEXT',
+      tags_json: 'TEXT',
+      work_state:
+        "TEXT NOT NULL DEFAULT 'active' CHECK(work_state IN ('active','done','archived'))",
+      last_digest: 'TEXT',
+      indexed_session_updated_at: 'TEXT',
+      indexed_at: 'TEXT',
+      indexed_by: 'TEXT',
+    };
+    for (const [name, type] of Object.entries(columns)) {
+      if (!bindingCols.has(name))
+        this.db.exec(`ALTER TABLE matter_sessions ADD COLUMN ${name} ${type}`);
+    }
+    this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
+  }
+
+  get revision(): number {
+    return this.rev;
+  }
+
+  private touch(): number {
+    this.rev += 1;
+    return this.rev;
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  listMatters(options?: { parentId?: string | null; includeArchived?: boolean }): Matter[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options?.parentId !== undefined) {
+      if (options.parentId === null) clauses.push('parent_id IS NULL');
+      else {
+        clauses.push('parent_id = ?');
+        params.push(options.parentId);
+      }
+    }
+    if (!options?.includeArchived) {
+      clauses.push("status = 'active'");
+    }
+    const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+    const rows = this.db
+      .prepare('SELECT * FROM matters' + where + ' ORDER BY updated_at DESC, created_at ASC')
+      .all(...params) as unknown as MatterRow[];
+    return rows.map(mapMatter);
+  }
+
+  getMatter(id: string): Matter | undefined {
+    const row = this.db.prepare('SELECT * FROM matters WHERE id = ?').get(id) as
+      | MatterRow
+      | undefined;
+    return row ? mapMatter(row) : undefined;
+  }
+
+  requireMatter(id: string): Matter {
+    const matter = this.getMatter(id);
+    if (!matter) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+    return matter;
+  }
+
+  /** Walk root -> ... -> direct parent (excluding the matter itself). */
+  ancestorChain(matterId: string): Matter[] {
+    const chain: Matter[] = [];
+    const seen = new Set<string>([matterId]);
+    let current = this.getMatter(matterId);
+    while (current?.parentId) {
+      if (seen.has(current.parentId)) break;
+      seen.add(current.parentId);
+      const parent = this.getMatter(current.parentId);
+      if (!parent) break;
+      chain.unshift(parent);
+      current = parent;
+    }
+    return chain;
+  }
+
+  /** Return matterId plus all nested descendant matter IDs. */
+  subtreeIds(matterId: string): Set<string> {
+    const result = new Set<string>([matterId]);
+    const queue = [matterId];
+    const childrenStmt = this.db.prepare('SELECT id FROM matters WHERE parent_id = ?');
+    while (queue.length) {
+      const next = queue.shift()!;
+      const rows = childrenStmt.all(next) as unknown as Array<{ id: string }>;
+      for (const row of rows) {
+        if (!result.has(row.id)) {
+          result.add(row.id);
+          queue.push(row.id);
+        }
+      }
+    }
+    return result;
+  }
+
+  private assertValidParent(matterId: string | undefined, parentId: string | null) {
+    if (parentId === null) return;
+    if (matterId && parentId === matterId) {
+      throw new PierError('matter_cycle', '事项不能把自己设为上级事项。', 409);
+    }
+    const parent = this.requireMatter(parentId);
+    const ancestors = this.ancestorChain(parent.id);
+    if (matterId && ancestors.some((a) => a.id === matterId)) {
+      throw new PierError('matter_cycle', '不能将事项移动到自身的子事项下。', 409);
+    }
+    const depth = ancestors.length + 1;
+    if (depth >= matterLimits.maxDepth) {
+      throw new PierError(
+        'matter_depth_limit',
+        `事项嵌套层级不能超过 ${matterLimits.maxDepth} 层。`,
+        400,
+      );
+    }
+  }
+
+  createMatter(input: CreateMatterInput): Matter {
+    const title = cleanRequired(input.title, '事项标题', matterLimits.titleChars);
+    const summary = cleanOptional(input.summary, '事项说明', matterLimits.summaryChars);
+    const parentId = input.parentId ?? null;
+    this.assertValidParent(undefined, parentId);
+    const defaultMaxAutoRounds = clampRounds(
+      input.policy?.defaultMaxAutoRounds,
+      matterLimits.defaultMaxAutoRounds,
+    );
+    const autoWakeSupervisors = input.policy?.autoWakeSupervisors ?? true;
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO matters(id, parent_id, title, summary, status, default_max_auto_rounds, auto_wake_supervisors, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        parentId,
+        title,
+        summary,
+        defaultMaxAutoRounds,
+        autoWakeSupervisors ? 1 : 0,
+        now,
+        now,
+      );
+    this.touch();
+    return this.requireMatter(id);
+  }
+
+  updateMatter(id: string, input: UpdateMatterInput): Matter {
+    const current = this.requireMatter(id);
+    const title =
+      input.title !== undefined
+        ? cleanRequired(input.title, '事项标题', matterLimits.titleChars)
+        : current.title;
+    const summary =
+      input.summary !== undefined
+        ? cleanOptional(input.summary, '事项说明', matterLimits.summaryChars)
+        : current.summary;
+    const parentId = input.parentId !== undefined ? input.parentId : current.parentId;
+    if (parentId !== current.parentId) {
+      this.assertValidParent(id, parentId);
+    }
+    const status = input.status ?? current.status;
+    if (!matterStatuses.includes(status)) {
+      throw new PierError('invalid_request', '事项状态无效。', 400);
+    }
+    const policy: MatterPolicy = {
+      defaultMaxAutoRounds: clampRounds(
+        input.policy?.defaultMaxAutoRounds,
+        current.policy.defaultMaxAutoRounds,
+      ),
+      autoWakeSupervisors: input.policy?.autoWakeSupervisors ?? current.policy.autoWakeSupervisors,
+    };
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE matters
+         SET parent_id = ?, title = ?, summary = ?, status = ?, default_max_auto_rounds = ?, auto_wake_supervisors = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        parentId,
+        title,
+        summary,
+        status,
+        policy.defaultMaxAutoRounds,
+        policy.autoWakeSupervisors ? 1 : 0,
+        now,
+        id,
+      );
+    this.touch();
+    return this.requireMatter(id);
+  }
+
+  deleteMatter(id: string): boolean {
+    const current = this.getMatter(id);
+    if (!current) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Promote direct children up to deleted matter's parent so nested matters aren't orphaned.
+      this.db
+        .prepare('UPDATE matters SET parent_id = ?, updated_at = ? WHERE parent_id = ?')
+        .run(current.parentId, new Date().toISOString(), id);
+      this.db.prepare('DELETE FROM matters WHERE id = ?').run(id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.touch();
+    return true;
+  }
+
+  getBinding(sessionId: string): MatterSessionBinding | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
+      .get(sessionId) as BindingRow | undefined;
+    return row ? mapBinding(row) : undefined;
+  }
+
+  listBindings(matterId?: string): MatterSessionBinding[] {
+    const rows = (matterId
+      ? this.db
+          .prepare(
+            'SELECT * FROM matter_sessions WHERE matter_id = ? ORDER BY role DESC, updated_at DESC',
+          )
+          .all(matterId)
+      : this.db
+          .prepare('SELECT * FROM matter_sessions ORDER BY updated_at DESC')
+          .all()) as unknown as BindingRow[];
+    return rows.map(mapBinding);
+  }
+
+  assignSession(matterId: string, input: AssignMatterSessionInput): MatterSessionBinding {
+    this.requireMatter(matterId);
+    const sessionId = cleanRequired(input.sessionId, '会话 ID', 200);
+    const existing = this.getBinding(sessionId);
+    const role = input.role ?? (existing?.matterId === matterId ? existing.role : 'member');
+    const contextMode = input.contextMode ?? defaultMatterContextMode(role);
+    if (!matterSessionRoles.includes(role)) {
+      throw new PierError('invalid_request', '会话角色无效。', 400);
+    }
+    if (!matterContextModes.includes(contextMode)) {
+      throw new PierError('invalid_request', '上下文协作模式无效。', 400);
+    }
+    const now = new Date().toISOString();
+    const joinedAt = existing?.matterId === matterId ? existing.joinedAt : now;
+    const prevRow = this.db
+      .prepare('SELECT * FROM matter_sessions WHERE session_id = ?')
+      .get(sessionId) as unknown as BindingRow | undefined;
+    const expectedSig = `${matterId}:${role}`;
+    const keepIntro =
+      contextMode === 'collaborate' && prevRow?.introduced_signature === expectedSig;
+    const introducedSignature = keepIntro ? prevRow.introduced_signature : null;
+    const introducedRequestId = keepIntro ? prevRow.introduced_request_id : null;
+    this.db
+      .prepare(
+        `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, introduced_signature, introduced_request_id, joined_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           matter_id = excluded.matter_id,
+           role = excluded.role,
+           context_mode = excluded.context_mode,
+           introduced_signature = excluded.introduced_signature,
+           introduced_request_id = excluded.introduced_request_id,
+           joined_at = excluded.joined_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        sessionId,
+        matterId,
+        role,
+        contextMode,
+        introducedSignature,
+        introducedRequestId,
+        joinedAt,
+        now,
+      );
+    this.db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
+    this.touch();
+    return this.getBinding(sessionId)!;
+  }
+
+  updateSessionIndex(
+    sessionId: string,
+    input: UpdateMatterSessionIndexInput,
+  ): MatterSessionBinding {
+    const binding = this.getBinding(sessionId);
+    if (!binding) throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+    const workState = input.workState === undefined ? binding.workState : input.workState;
+    if (!matterSessionWorkStates.includes(workState))
+      throw new PierError('invalid_request', '会话工作状态无效。', 400);
+    const summary =
+      input.summary === undefined
+        ? binding.summary
+        : cleanOptional(input.summary ?? undefined, '会话摘要', matterLimits.sessionSummaryChars);
+    const indexedBy =
+      input.indexedBy === undefined
+        ? binding.indexedBy
+        : cleanRequired(input.indexedBy, '索引更新者', 200);
+    const watermark =
+      input.indexedSessionUpdatedAt === undefined
+        ? binding.indexedSessionUpdatedAt
+        : cleanRequired(input.indexedSessionUpdatedAt, '会话更新时间', 100);
+    let tags = binding.tags;
+    if (input.tags !== undefined) {
+      if (!Array.isArray(input.tags) || input.tags.length > matterLimits.maxSessionTags)
+        throw new PierError('invalid_request', '会话标签数量超限。', 400);
+      const seen = new Set<string>();
+      tags = [];
+      for (const raw of input.tags) {
+        if (typeof raw !== 'string')
+          throw new PierError('invalid_request', '会话标签格式无效。', 400);
+        const tag = cleanRequired(
+          raw.replace(/\s+/g, ' '),
+          '会话标签',
+          matterLimits.sessionTagChars,
+        );
+        const key = tag.toLowerCase();
+        if (!seen.has(key)) tags.push(tag);
+        seen.add(key);
+      }
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE matter_sessions SET summary=?,tags_json=?,work_state=?,indexed_session_updated_at=?,indexed_at=?,indexed_by=?,updated_at=? WHERE session_id=?',
+      )
+      .run(
+        summary || null,
+        tags ? JSON.stringify(tags) : null,
+        workState,
+        (summary && watermark) || null,
+        now,
+        indexedBy ?? null,
+        now,
+        sessionId,
+      );
+    this.touch();
+    return this.getBinding(sessionId)!;
+  }
+
+  recordSessionDigest(sessionId: string, digest: string) {
+    const result = this.db
+      .prepare('UPDATE matter_sessions SET last_digest=?,updated_at=? WHERE session_id=?')
+      .run(digest.slice(0, matterLimits.sessionDigestChars), new Date().toISOString(), sessionId);
+    if (result.changes) this.touch();
+  }
+
+  getIntroductionState(sessionId: string): { signature?: string; requestId?: string } {
+    const row = this.db
+      .prepare(
+        'SELECT introduced_signature, introduced_request_id FROM matter_sessions WHERE session_id = ?',
+      )
+      .get(sessionId) as
+      | { introduced_signature: string | null; introduced_request_id: string | null }
+      | undefined;
+    return {
+      ...(row?.introduced_signature && { signature: row.introduced_signature }),
+      ...(row?.introduced_request_id && { requestId: row.introduced_request_id }),
+    };
+  }
+
+  markSessionIntroduced(sessionId: string, signature: string, requestId: string): void {
+    const res = this.db
+      .prepare(
+        `UPDATE matter_sessions
+         SET introduced_signature = ?, introduced_request_id = ?, updated_at = ?
+         WHERE session_id = ?`,
+      )
+      .run(signature, requestId, new Date().toISOString(), sessionId);
+    if (Number(res.changes) > 0) this.touch();
+  }
+
+  unassignSession(sessionId: string): boolean {
+    const res = this.db.prepare('DELETE FROM matter_sessions WHERE session_id = ?').run(sessionId);
+    if (Number(res.changes) > 0) {
+      this.touch();
+      return true;
+    }
+    return false;
+  }
+
+  effectiveMemory(matterId: string): EffectiveMatterMemory {
+    this.requireMatter(matterId);
+    const ancestors = this.ancestorChain(matterId);
+    const inherited: InheritedMemoryGroup[] = ancestors
+      .map((ancestor, idx) => ({
+        matterId: ancestor.id,
+        matterTitle: ancestor.title,
+        depth: idx,
+        entries: this.memory.list(ancestor.id),
+      }))
+      .filter((group) => group.entries.length > 0);
+    return {
+      matterId,
+      ancestors: inherited,
+      own: this.memory.list(matterId),
+    };
+  }
+
+  upsertMemory(matterId: string, input: UpsertMatterMemoryInput): MatterMemoryEntry {
+    this.requireMatter(matterId);
+    const entry = this.memory.upsert(matterId, input);
+    this.db
+      .prepare('UPDATE matters SET updated_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), matterId);
+    this.touch();
+    return entry;
+  }
+
+  removeMemory(matterId: string, key: string): boolean {
+    this.requireMatter(matterId);
+    const removed = this.memory.remove(matterId, key);
+    if (removed) {
+      this.db
+        .prepare('UPDATE matters SET updated_at = ? WHERE id = ?')
+        .run(new Date().toISOString(), matterId);
+      this.touch();
+    }
+    return removed;
+  }
+
+  listDelegations(filter?: {
+    matterId?: string;
+    supervisorSessionId?: string;
+    childSessionId?: string;
+    onlyOpen?: boolean;
+    onlyPendingCallbacks?: boolean;
+  }): MatterDelegation[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.matterId) {
+      clauses.push('matter_id = ?');
+      params.push(filter.matterId);
+    }
+    if (filter?.supervisorSessionId) {
+      clauses.push('supervisor_session_id = ?');
+      params.push(filter.supervisorSessionId);
+    }
+    if (filter?.childSessionId) {
+      clauses.push('child_session_id = ?');
+      params.push(filter.childSessionId);
+    }
+    if (filter?.onlyOpen) {
+      clauses.push("status NOT IN ('completed','cancelled')");
+    }
+    if (filter?.onlyPendingCallbacks) {
+      clauses.push('pending_callback = 1');
+    }
+    const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM matter_delegations' + where + ' ORDER BY updated_at DESC, created_at ASC',
+      )
+      .all(...params) as unknown as DelegationRow[];
+    return rows.map(mapDelegation);
+  }
+
+  getDelegation(id: string): MatterDelegation | undefined {
+    const row = this.db.prepare('SELECT * FROM matter_delegations WHERE id = ?').get(id) as
+      | DelegationRow
+      | undefined;
+    return row ? mapDelegation(row) : undefined;
+  }
+
+  requireDelegation(id: string): MatterDelegation {
+    const delegation = this.getDelegation(id);
+    if (!delegation) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+    return delegation;
+  }
+
+  /** Strict DAG cycle check: adding supervisor -> child must not make child reach supervisor. */
+  wouldCreateDelegationCycle(
+    supervisorSessionId: string,
+    childSessionId: string,
+    ignoreDelegationId?: string,
+  ): boolean {
+    if (supervisorSessionId === childSessionId) return true;
+    const open = this.listDelegations({ onlyOpen: true });
+    const childrenOf = new Map<string, string[]>();
+    for (const edge of open) {
+      if (ignoreDelegationId && edge.id === ignoreDelegationId) continue;
+      const list = childrenOf.get(edge.supervisorSessionId);
+      if (list) list.push(edge.childSessionId);
+      else childrenOf.set(edge.supervisorSessionId, [edge.childSessionId]);
+    }
+    // BFS from childSessionId along existing outgoing edges to see if supervisorSessionId is reachable.
+    const visited = new Set<string>([childSessionId]);
+    const queue = [childSessionId];
+    while (queue.length) {
+      const node = queue.shift()!;
+      for (const next of childrenOf.get(node) ?? []) {
+        if (next === supervisorSessionId) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  }
+
+  hasOpenChildDelegations(supervisorSessionId: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM matter_delegations
+         WHERE supervisor_session_id = ?
+           AND (status IN ('active','reviewing','waiting-approval') OR pending_callback = 1)
+         LIMIT 1`,
+      )
+      .get(supervisorSessionId);
+    return Boolean(row);
+  }
+
+  createDelegation(input: CreateDelegationInput): MatterDelegation {
+    const matter = this.requireMatter(input.matterId);
+    const supervisor = cleanRequired(input.supervisorSessionId, '主控会话 ID', 200);
+    const child = cleanRequired(input.childSessionId, '子会话 ID', 200);
+    const goal = cleanRequired(input.goal, '任务目标', matterLimits.goalChars);
+    const acceptanceCriteria = cleanOptional(
+      input.acceptanceCriteria,
+      '验收标准',
+      matterLimits.acceptanceChars,
+    );
+    if (this.wouldCreateDelegationCycle(supervisor, child)) {
+      throw new PierError(
+        'delegation_cycle',
+        '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+        409,
+      );
+    }
+    const maxAutoRounds = clampRounds(input.maxAutoRounds, matter.policy.defaultMaxAutoRounds);
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO matter_delegations(
+          id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
+          status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        matter.id,
+        supervisor,
+        child,
+        goal,
+        acceptanceCriteria || null,
+        maxAutoRounds,
+        now,
+        now,
+      );
+    // Ensure supervisor is marked coordinator in its matter (if unbound, bind to this matter as coordinator).
+    const supBinding = this.getBinding(supervisor);
+    if (!supBinding) {
+      this.assignSession(matter.id, {
+        sessionId: supervisor,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+    } else if (supBinding.role !== 'coordinator') {
+      this.assignSession(supBinding.matterId, {
+        sessionId: supervisor,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+    }
+    // Ensure child is bound to this matter if not already bound to a child/related matter.
+    const childBinding = this.getBinding(child);
+    if (!childBinding) {
+      this.assignSession(matter.id, {
+        sessionId: child,
+        role: 'member',
+        contextMode: 'collaborate',
+      });
+    }
+    this.touch();
+    return this.requireDelegation(id);
+  }
+
+  updateDelegation(id: string, input: UpdateDelegationInput): MatterDelegation {
+    const current = this.requireDelegation(id);
+    const supervisor =
+      input.supervisorSessionId !== undefined
+        ? cleanRequired(input.supervisorSessionId, '主控会话 ID', 200)
+        : current.supervisorSessionId;
+    const status = input.status ?? current.status;
+    if (!delegationStatuses.includes(status)) {
+      throw new PierError('invalid_request', '托管任务状态无效。', 400);
+    }
+    if (
+      activeDelegationSet.has(status) &&
+      (supervisor !== current.supervisorSessionId || !activeDelegationSet.has(current.status)) &&
+      this.wouldCreateDelegationCycle(supervisor, current.childSessionId, id)
+    ) {
+      throw new PierError(
+        'delegation_cycle',
+        '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+        409,
+      );
+    }
+    const goal =
+      input.goal !== undefined
+        ? cleanRequired(input.goal, '任务目标', matterLimits.goalChars)
+        : current.goal;
+    const acceptanceCriteria =
+      input.acceptanceCriteria !== undefined
+        ? cleanOptional(input.acceptanceCriteria, '验收标准', matterLimits.acceptanceChars) || null
+        : (current.acceptanceCriteria ?? null);
+    const maxAutoRounds = clampRounds(input.maxAutoRounds, current.maxAutoRounds);
+    const autoRounds = input.resetAutoRounds ? 0 : current.autoRounds;
+    const lastSummary =
+      input.lastSummary !== undefined
+        ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
+        : (current.lastSummary ?? null);
+    let escalation: MatterEscalation | undefined = current.escalation;
+    if (input.escalation === null) escalation = undefined;
+    else if (input.escalation !== undefined) escalation = input.escalation;
+    const now = new Date().toISOString();
+    const isTerminal = status === 'completed' || status === 'cancelled';
+    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+    const pendingCallback =
+      isTerminal || status === 'paused-by-human' ? 0 : current.pendingCallback ? 1 : 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `UPDATE matter_delegations
+         SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
+             auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, escalation_json = ?,
+             pending_callback = ?, updated_at = ?, completed_at = ?
+         WHERE id = ?`,
+        )
+        .run(
+          supervisor,
+          goal,
+          acceptanceCriteria,
+          status,
+          autoRounds,
+          maxAutoRounds,
+          lastSummary,
+          escalation ? JSON.stringify(escalation) : null,
+          pendingCallback,
+          now,
+          completedAt,
+          id,
+        );
+      if (status === 'completed' && current.status !== 'completed') {
+        const childSessionId = current.childSessionId;
+        if (input.lastSummary && lastSummary) this.recordSessionDigest(childSessionId, lastSummary);
+        if (
+          this.getBinding(childSessionId)?.role === 'member' &&
+          !this.listDelegations({ childSessionId, onlyOpen: true }).length
+        ) {
+          this.updateSessionIndex(childSessionId, { workState: 'done' });
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.touch();
+    return this.requireDelegation(id);
+  }
+
+  /** Internal engine transition update (keeps pendingCallback & lastChildActivity exact). */
+  transitionDelegation(
+    id: string,
+    patch: {
+      status?: DelegationStatus;
+      autoRounds?: number;
+      lastChildActivity?: MatterDelegation['lastChildActivity'];
+      lastSummary?: string;
+      escalation?: MatterEscalation | null;
+      pendingCallback?: boolean;
+    },
+  ): MatterDelegation | undefined {
+    const current = this.getDelegation(id);
+    if (!current) return undefined;
+    const status = patch.status ?? current.status;
+    const autoRounds = patch.autoRounds ?? current.autoRounds;
+    const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
+    const lastSummary =
+      patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
+    let escalation = current.escalation;
+    if (patch.escalation === null) escalation = undefined;
+    else if (patch.escalation !== undefined) escalation = patch.escalation;
+    const pendingCallback =
+      patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
+    const now = new Date().toISOString();
+    const isTerminal = status === 'completed' || status === 'cancelled';
+    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+    this.db
+      .prepare(
+        `UPDATE matter_delegations
+         SET status = ?, auto_rounds = ?, last_child_activity = ?, last_summary = ?,
+             escalation_json = ?, pending_callback = ?, updated_at = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        status,
+        autoRounds,
+        lastChildActivity,
+        lastSummary,
+        escalation ? JSON.stringify(escalation) : null,
+        pendingCallback ? 1 : 0,
+        now,
+        completedAt,
+        id,
+      );
+    this.touch();
+    return this.getDelegation(id);
+  }
+
+  deleteDelegation(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM matter_delegations WHERE id = ?').run(id);
+    if (Number(res.changes) > 0) {
+      this.touch();
+      return true;
+    }
+    return false;
+  }
+
+  workspaceSnapshot(): MatterWorkspaceSnapshot {
+    return {
+      enabled: true,
+      revision: this.rev,
+      matters: this.listMatters({ includeArchived: true }),
+      bindings: this.listBindings(),
+      delegations: this.listDelegations(),
+      memoryCounts: this.memory.countByMatter(),
+    };
+  }
+}
