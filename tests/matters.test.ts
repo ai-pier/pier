@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
+  PierError,
   type ReplySettings,
   type Detail,
   type PermissionMode,
@@ -24,7 +25,9 @@ import {
   type Message,
   type NativeChange,
   type NativeSession,
+  type Session,
 } from '../packages/core/src/index.ts';
+import type { PierPluginServerHost } from '../packages/core/src/runtime.ts';
 import {
   computeMatterSessionIndexStatus,
   matterLimits,
@@ -44,6 +47,7 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createMattersPlugin,
   MattersStore,
+  RecursiveDelegationEngine,
   dispatchTarget,
   type MatterMemoryStore,
 } from '../plugins/matters/src/index.ts';
@@ -3569,5 +3573,664 @@ test(
     await task2Row.getByTestId('session-quick-archive-btn').click();
     await toast.waitFor();
     await waitFor(async () => (await toast.count()) === 0, 11_000, 150);
+  },
+);
+
+test(
+  'Callback race resilience: post-digest supervisor busy check & transient send_in_progress 409 retry without false needs-human',
+  { timeout: 45_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-callback-race-'));
+    const mock = createReactiveMockAdapter(dir);
+    const supRec = mock.addSession('Race Supervisor', { activity: 'idle' });
+
+    let readHook: ((nativeId: string) => Promise<void>) | undefined;
+    let sendHook: ((nativeId: string, text: string) => Promise<void>) | undefined;
+    const baseRead = mock.adapter.read.bind(mock.adapter);
+    const baseSend = mock.adapter.send.bind(mock.adapter);
+    const instrumentedAdapter: Adapter = {
+      ...mock.adapter,
+      async read(nativeId, options) {
+        if (readHook) await readHook(nativeId);
+        return baseRead(nativeId, options);
+      },
+      async send(nativeId, text, images, settings, delivery) {
+        if (sendHook) await sendHook(nativeId, text);
+        return baseSend(nativeId, text, images, settings, delivery);
+      },
+    };
+
+    const service = new PierService([{ adapter: instrumentedAdapter, source: dir }], () => true);
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({
+      service,
+      journal,
+      plugins: [createMattersPlugin({ coalesceMs: 50 })],
+    });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+
+    t.after(async () => {
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const supId = (await client.list()).sessions.find((s) => s.nativeId === supRec.nativeId)!.id;
+    const matter = await matters.createMatter({ title: 'Callback Race Matter' });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: supId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    // 1. Human sends message to supervisor WHILE flushSupervisor is awaiting readDigestSafe ->
+    //    must abort flush without consuming pendingCallback or escalating to needs-human, then deliver ONCE on idle.
+    const dispA = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Run task A',
+      goal: 'Complete task A',
+      requestId: randomUUID(),
+    });
+    const childANative = dispA.receipt.nativeId;
+    const delAId = dispA.delegation!.id;
+
+    let readStartedResolve!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      readStartedResolve = resolve;
+    });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let interceptedRead = false;
+    readHook = async (nativeId) => {
+      if (nativeId === childANative && !interceptedRead) {
+        interceptedRead = true;
+        readStartedResolve();
+        await readGate;
+      }
+    };
+
+    mock.setActivity(childANative, 'idle', { assistantReply: 'Task A completed cleanly.' });
+    await readStarted;
+
+    // Human message starts a supervisor turn mid-digest read
+    await client.send(supId, 'Human question during digest read', randomUUID());
+    releaseRead();
+    readHook = undefined;
+
+    await new Promise((r) => setTimeout(r, 220));
+    const midRaceDelA = (await matters.mattersWorkspace()).delegations.find(
+      (d) => d.id === delAId,
+    )!;
+    assert.equal(midRaceDelA.status, 'reviewing', 'must never escalate to needs-human');
+    assert.equal(midRaceDelA.pendingCallback, true, 'must keep pendingCallback queued');
+    assert.equal(midRaceDelA.autoRounds, 1);
+    assert.equal(supRec.received.length, 1, 'must not interrupt busy supervisor during human turn');
+
+    // Supervisor finishes human turn -> callback delivered automatically and exactly once
+    mock.setActivity(supRec.nativeId, 'idle', { assistantReply: 'Answered human question.' });
+    await waitFor(() => supRec.received.length === 2);
+    const parsedA = parseMatterCallbackEnvelope(supRec.received[1]);
+    assert.equal(parsedA.isCallback, true);
+    assert.equal(parsedA.items.length, 1);
+    assert.equal(parsedA.items[0].delegationId, delAId);
+    assert.match(supRec.received[1], /Task A completed cleanly/);
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(supRec.received.length, 2, 'callback must be delivered exactly once');
+    const afterA = (await matters.mattersWorkspace()).delegations.find((d) => d.id === delAId)!;
+    assert.equal(afterA.status, 'reviewing');
+    assert.equal(afterA.pendingCallback, false);
+    assert.equal(afterA.autoRounds, 1);
+    await matters.updateDelegation(delAId, { status: 'completed' });
+    mock.setActivity(supRec.nativeId, 'idle');
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === supId)?.activity.state === 'idle',
+    );
+
+    // 2. Concurrent send holds SendJournal lock so sendSystemMessage throws real PierError('send_in_progress', ..., 409) ->
+    //    must NOT become needs-human, must restore pendingCallback=true without incrementing autoRounds,
+    //    and must flush immediately once supervisor turns idle.
+    const dispB = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Run task B',
+      goal: 'Complete task B',
+      requestId: randomUUID(),
+    });
+    const childBNative = dispB.receipt.nativeId;
+    const delBId = dispB.delegation!.id;
+
+    let readBStartedResolve!: () => void;
+    const readBStarted = new Promise<void>((resolve) => {
+      readBStartedResolve = resolve;
+    });
+    let releaseReadB!: () => void;
+    const readBGate = new Promise<void>((resolve) => {
+      releaseReadB = resolve;
+    });
+    let interceptedReadB = false;
+    readHook = async (nativeId) => {
+      if (nativeId === childBNative && !interceptedReadB) {
+        interceptedReadB = true;
+        readBStartedResolve();
+        await readBGate;
+      }
+    };
+
+    let concurrentSendEnteredResolve!: () => void;
+    const concurrentSendEntered = new Promise<void>((resolve) => {
+      concurrentSendEnteredResolve = resolve;
+    });
+    let releaseConcurrentSend!: () => void;
+    const concurrentSendGate = new Promise<void>((resolve) => {
+      releaseConcurrentSend = resolve;
+    });
+    let interceptedConcurrentSend = false;
+    sendHook = async (nativeId, text) => {
+      if (
+        nativeId === supRec.nativeId &&
+        text === 'Concurrent agent send holding lock' &&
+        !interceptedConcurrentSend
+      ) {
+        interceptedConcurrentSend = true;
+        concurrentSendEnteredResolve();
+        await concurrentSendGate;
+      }
+    };
+
+    mock.setActivity(childBNative, 'idle', { assistantReply: 'Task B output ready.' });
+    await readBStarted;
+
+    // Acquire the real SendJournal session lock on supervisor via agent tool BEFORE turn.started is emitted
+    const concurrentAgentSend = client.callAgentTool('session_send', {
+      sessionId: supId,
+      text: 'Concurrent agent send holding lock',
+      requestId: randomUUID(),
+    });
+    await concurrentSendEntered;
+
+    // Let flushSupervisor proceed past readDigestSafe and hit real 409 send_in_progress
+    releaseReadB();
+    readHook = undefined;
+
+    await waitFor(async () => {
+      const del = (await matters.mattersWorkspace()).delegations.find((d) => d.id === delBId);
+      return Boolean(del?.lastSummary?.includes('Task B output ready') && del.pendingCallback);
+    });
+    const after409DelB = (await matters.mattersWorkspace()).delegations.find(
+      (d) => d.id === delBId,
+    )!;
+    assert.equal(
+      after409DelB.status,
+      'reviewing',
+      'transient 409 must not escalate to needs-human',
+    );
+    assert.equal(after409DelB.pendingCallback, true, 'transient 409 must restore pendingCallback');
+    assert.equal(after409DelB.autoRounds, 1, 'transient 409 must not increment autoRounds');
+
+    // Release the competing send and finish supervisor turn -> immediate callback delivery
+    releaseConcurrentSend();
+    sendHook = undefined;
+    await concurrentAgentSend;
+    assert.equal(supRec.received.length, 3);
+    mock.setActivity(supRec.nativeId, 'idle', { assistantReply: 'Done handling concurrent send.' });
+
+    await waitFor(() => supRec.received.length === 4);
+    const parsedB = parseMatterCallbackEnvelope(supRec.received[3]);
+    assert.equal(parsedB.isCallback, true);
+    assert.equal(parsedB.items.length, 1);
+    assert.equal(parsedB.items[0].delegationId, delBId);
+    assert.match(supRec.received[3], /Task B output ready/);
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(supRec.received.length, 4, 'callback after 409 recovery must fire exactly once');
+    const finalDelB = (await matters.mattersWorkspace()).delegations.find((d) => d.id === delBId)!;
+    assert.equal(finalDelB.status, 'reviewing');
+    assert.equal(finalDelB.pendingCallback, false);
+    assert.equal(finalDelB.autoRounds, 1);
+
+    // 3. Direct engine check: backoff timer auto-retries send_in_progress without an idle event,
+    //    and degrades to needs-human only after consecutive transient failures exceed the retry cap.
+    const unitDir = await mkdtemp(join(tmpdir(), 'pier-matters-engine-409-'));
+    const unitStore = new MattersStore(unitDir);
+    let sendCalls = 0;
+    let failCount = 2;
+    let unitReadHook: (() => Promise<void>) | undefined;
+    const deliveredCallbacks: string[] = [];
+    const escalatedIds: string[] = [];
+    const now = new Date().toISOString();
+    const fakeSessions: Session[] = [
+      {
+        id: 'sup-unit',
+        nativeId: 'sup-unit',
+        agent: 'codex',
+        cwd: unitDir,
+        title: 'Unit Supervisor',
+        updatedAt: now,
+        activity: { state: 'idle' },
+      },
+      {
+        id: 'child-retry',
+        nativeId: 'child-retry',
+        agent: 'codex',
+        cwd: unitDir,
+        title: 'Retry Child',
+        updatedAt: now,
+        activity: { state: 'idle' },
+      },
+      {
+        id: 'child-cap',
+        nativeId: 'child-cap',
+        agent: 'codex',
+        cwd: unitDir,
+        title: 'Cap Child',
+        updatedAt: now,
+        activity: { state: 'idle' },
+      },
+    ];
+    const unitHost = {
+      stateDir: unitDir,
+      options: {},
+      registerAgentTool() {},
+      registerRoutes() {},
+      getRequestPrincipal: () => undefined,
+      authorizeResource: async () => true,
+      registerAttentionProvider() {},
+      emitPluginEvent(event: { type: string; resourceId?: string }) {
+        if (event.type === 'delegation.escalated' && event.resourceId) {
+          escalatedIds.push(event.resourceId);
+        }
+      },
+      onEvent: () => () => {},
+      onHumanSend: () => () => {},
+      onSessionCreated: () => () => {},
+      registerCreatePromptContributor() {},
+      registerSendPromptContributor() {},
+      notifyWorkspaceChange() {},
+      listSessions: async () => ({ sessions: fakeSessions, revision: 1 }),
+      readSession: async (sessionId: string) => {
+        if (unitReadHook) await unitReadHook();
+        return {
+          session: fakeSessions.find((s) => s.id === sessionId)!,
+          access: { mode: 'reply' as const },
+          messages: [
+            { id: 'm1', role: 'assistant' as const, text: `Digest for ${sessionId}`, at: now },
+          ],
+        };
+      },
+      readSessionConfiguration: async (sessionId: string) => ({
+        session: fakeSessions.find((s) => s.id === sessionId)!,
+      }),
+      creationCapabilities: () => ({ pierMcp: true }),
+      permissionModes: () => [],
+      sendSystemMessage: async (_sessionId: string, text: string, requestId: string) => {
+        sendCalls += 1;
+        if (sendCalls <= failCount) {
+          throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+        }
+        deliveredCallbacks.push(text);
+        return { requestId, status: 'completed' as const, nativeId: 'sup-unit' };
+      },
+      createSession: async () => {
+        throw new Error('unused');
+      },
+      log() {},
+    } as unknown as PierPluginServerHost;
+
+    const unitEngine = new RecursiveDelegationEngine(unitStore, unitHost, {
+      coalesceMs: 10,
+      transientRetryBaseMs: 25,
+      transientRetryMaxMs: 50,
+      transientRetryLimit: 3,
+    });
+    t.after(async () => {
+      unitEngine.close();
+      unitStore.close();
+      await rm(unitDir, { recursive: true, force: true });
+    });
+
+    const unitMatter = unitStore.createMatter({ title: 'Unit Backoff Matter' });
+    const delRetry = unitStore.createDelegation({
+      matterId: unitMatter.id,
+      supervisorSessionId: 'sup-unit',
+      childSessionId: 'child-retry',
+      goal: 'Recover via backoff retry',
+    });
+    unitStore.transitionDelegation(delRetry.id, {
+      status: 'reviewing',
+      autoRounds: 1,
+      lastChildActivity: 'idle',
+      pendingCallback: true,
+    });
+
+    // Pure event race during readDigestSafe: turn.started arrives mid-read -> abort without calling sendSystemMessage
+    unitReadHook = async () => {
+      unitEngine.handleEvent({
+        cursor: 1,
+        agent: 'codex',
+        source: 'native',
+        type: 'turn.started',
+        sessionId: 'sup-unit',
+        turnId: 't-mid-read',
+        observedAt: new Date().toISOString(),
+      });
+    };
+    await unitEngine.flushSupervisor('sup-unit');
+    unitReadHook = undefined;
+    assert.equal(sendCalls, 0, 'post-digest running check must abort before sendSystemMessage');
+    assert.equal(unitStore.getDelegation(delRetry.id)?.status, 'reviewing');
+    assert.equal(unitStore.getDelegation(delRetry.id)?.pendingCallback, true);
+
+    // Supervisor returns idle -> triggers flush, hits 2 transient 409s, auto-recovers via backoff timer
+    unitEngine.handleEvent({
+      cursor: 2,
+      agent: 'codex',
+      source: 'native',
+      type: 'turn.completed',
+      sessionId: 'sup-unit',
+      turnId: 't-mid-read',
+      observedAt: new Date().toISOString(),
+    });
+    await waitFor(() => sendCalls >= 1);
+    assert.equal(unitStore.getDelegation(delRetry.id)?.status, 'reviewing');
+
+    await waitFor(() => deliveredCallbacks.length === 1);
+    assert.equal(sendCalls, 3, '2 transient 409s + 1 successful retry');
+    assert.equal(unitStore.getDelegation(delRetry.id)?.status, 'reviewing');
+    assert.equal(unitStore.getDelegation(delRetry.id)?.autoRounds, 1);
+    assert.equal(unitStore.getDelegation(delRetry.id)?.pendingCallback, false);
+    assert.equal(escalatedIds.length, 0);
+
+    // Exhaust retry limit (transientRetryLimit=3 -> 4th consecutive 409 escalates to needs-human)
+    sendCalls = 0;
+    failCount = 10;
+    unitEngine.handleEvent({
+      cursor: 3,
+      agent: 'codex',
+      source: 'native',
+      type: 'turn.completed',
+      sessionId: 'sup-unit',
+      turnId: 't-idle',
+      observedAt: new Date().toISOString(),
+    });
+    const delCap = unitStore.createDelegation({
+      matterId: unitMatter.id,
+      supervisorSessionId: 'sup-unit',
+      childSessionId: 'child-cap',
+      goal: 'Escalate after exceeding retry cap',
+    });
+    unitStore.transitionDelegation(delCap.id, {
+      status: 'reviewing',
+      autoRounds: 1,
+      lastChildActivity: 'idle',
+      pendingCallback: true,
+    });
+    await unitEngine.flushSupervisor('sup-unit');
+    await waitFor(() => unitStore.getDelegation(delCap.id)?.status === 'needs-human');
+    assert.equal(sendCalls, 4, '3 retries + 4th failure exceeds cap and escalates');
+    assert.equal(unitStore.getDelegation(delCap.id)?.pendingCallback, false);
+    assert.match(unitStore.getDelegation(delCap.id)?.escalation?.reason ?? '', /send_in_progress/);
+    assert.ok(escalatedIds.includes(delCap.id));
+  },
+);
+
+test(
+  'Resuming paused-by-human or needs-human delegation for an already-idle child immediately triggers reviewing & supervisor callback',
+  { timeout: 45_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-resume-idle-'));
+    const mock = createReactiveMockAdapter(dir);
+    const supRec = mock.addSession('Resume Supervisor', { activity: 'idle' });
+    const neverRanRec = mock.addSession('Fresh Idle Child', { activity: 'idle' });
+    const midRec = mock.addSession('Mid Coordinator Child', { activity: 'idle' });
+
+    const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({
+      service,
+      journal,
+      plugins: [createMattersPlugin({ coalesceMs: 50 })],
+    });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+
+    t.after(async () => {
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const sessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => sessions.find((s) => s.nativeId === nativeId)!.id;
+    const supId = byNative(supRec.nativeId);
+    const neverRanId = byNative(neverRanRec.nativeId);
+    const midId = byNative(midRec.nativeId);
+
+    const matter = await matters.createMatter({ title: 'Resume Idle Matter' });
+    const noWakeMatter = await matters.createMatter({
+      title: 'Resume No-Wake Matter',
+      policy: { autoWakeSupervisors: false },
+    });
+    await matters.assignSessionMatter(matter.id, {
+      sessionId: supId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    // 1. paused-by-human -> child finishes while paused -> PATCH status=active immediately enters reviewing & wakes supervisor
+    const dispPaused = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Implement feature P',
+      goal: 'Deliver feature P',
+      requestId: randomUUID(),
+    });
+    const childPausedId = dispPaused.receipt.sessionId!;
+    const childPausedNative = dispPaused.receipt.nativeId;
+    const delPausedId = dispPaused.delegation!.id;
+
+    // Human intervenes -> paused-by-human
+    await client.send(childPausedId, 'Human tweak on feature P', randomUUID());
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delPausedId)?.status,
+      'paused-by-human',
+    );
+
+    // Child completes its turn while paused -> remains paused-by-human, supervisor stays quiet
+    mock.setActivity(childPausedNative, 'idle', {
+      assistantReply: 'Feature P finished after human tweak.',
+    });
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childPausedId)?.activity.state ===
+        'idle',
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(supRec.received.length, 0, 'paused child must not wake supervisor');
+
+    // User clicks 「恢复托管」 (PATCH status=active + resetAutoRounds=true)
+    const resumedPaused = await matters.updateDelegation(delPausedId, {
+      status: 'active',
+      resetAutoRounds: true,
+    });
+    assert.equal(resumedPaused.status, 'reviewing');
+    assert.equal(resumedPaused.autoRounds, 1);
+    assert.equal(resumedPaused.pendingCallback, true);
+    assert.equal(resumedPaused.lastChildActivity, 'idle');
+
+    await waitFor(() => supRec.received.length === 1);
+    const parsedPaused = parseMatterCallbackEnvelope(supRec.received[0]);
+    assert.equal(parsedPaused.isCallback, true);
+    assert.equal(parsedPaused.items[0].delegationId, delPausedId);
+    assert.match(supRec.received[0], /Feature P finished after human tweak/);
+
+    await matters.updateDelegation(delPausedId, { status: 'completed' });
+    mock.setActivity(supRec.nativeId, 'idle');
+
+    // 2. needs-human (circuit breaker after child idle) -> PATCH status=active immediately enters reviewing & wakes supervisor
+    const dispNeeds = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Implement feature N',
+      goal: 'Deliver feature N',
+      maxAutoRounds: 1,
+      requestId: randomUUID(),
+    });
+    const childNeedsNative = dispNeeds.receipt.nativeId;
+    const delNeedsId = dispNeeds.delegation!.id;
+
+    // Round 1 completes -> wakes supervisor
+    mock.setActivity(childNeedsNative, 'idle', { assistantReply: 'Feature N attempt 1.' });
+    await waitFor(() => supRec.received.length === 2);
+    // Round 2 runs and finishes -> hits maxAutoRounds (1/1) -> needs-human with lastChildActivity='idle'
+    mock.setActivity(childNeedsNative, 'running');
+    mock.setActivity(supRec.nativeId, 'idle');
+    mock.setActivity(childNeedsNative, 'idle', {
+      assistantReply: 'Feature N attempt 2 ready for review.',
+    });
+    await waitFor(
+      async () =>
+        (await matters.mattersWorkspace()).delegations.find((d) => d.id === delNeedsId)?.status ===
+        'needs-human',
+    );
+
+    // User clicks 「恢复托管」 via PATCH status=active + resetAutoRounds=true
+    const resumedNeeds = await matters.updateDelegation(delNeedsId, {
+      status: 'active',
+      resetAutoRounds: true,
+      escalation: null,
+    });
+    assert.equal(resumedNeeds.status, 'reviewing');
+    assert.equal(resumedNeeds.autoRounds, 1);
+    assert.equal(resumedNeeds.pendingCallback, true);
+    assert.equal(resumedNeeds.lastChildActivity, 'idle');
+
+    await waitFor(() => supRec.received.length === 3);
+    const parsedNeeds = parseMatterCallbackEnvelope(supRec.received[2]);
+    assert.equal(parsedNeeds.isCallback, true);
+    assert.equal(parsedNeeds.items[0].delegationId, delNeedsId);
+    assert.match(supRec.received[2], /Feature N attempt 2 ready for review/);
+
+    await matters.updateDelegation(delNeedsId, { status: 'completed' });
+    mock.setActivity(supRec.nativeId, 'idle');
+
+    // 3. Running child resumed from paused-by-human stays active until it naturally finishes
+    const dispRunning = await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Implement feature R',
+      goal: 'Deliver feature R',
+      requestId: randomUUID(),
+    });
+    const childRunningId = dispRunning.receipt.sessionId!;
+    const childRunningNative = dispRunning.receipt.nativeId;
+    const delRunningId = dispRunning.delegation!.id;
+
+    await client.send(childRunningId, 'Human guidance while running', randomUUID());
+    const resumedRunning = await matters.updateDelegation(delRunningId, {
+      status: 'active',
+      resetAutoRounds: true,
+    });
+    assert.equal(resumedRunning.status, 'active');
+    assert.equal(resumedRunning.lastChildActivity, 'running');
+    assert.equal(resumedRunning.pendingCallback, false);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      supRec.received.length,
+      3,
+      'still-running child must not prematurely wake supervisor',
+    );
+
+    mock.setActivity(childRunningNative, 'idle', { assistantReply: 'Feature R completed later.' });
+    await waitFor(() => supRec.received.length === 4);
+    assert.match(supRec.received[3], /Feature R completed later/);
+    await matters.updateDelegation(delRunningId, { status: 'completed' });
+    mock.setActivity(supRec.nativeId, 'idle');
+
+    // 4. autoWakeSupervisors=false -> resuming already-idle child transitions to reviewing with pendingCallback=false
+    const dispNoWake = await matters.dispatchMatterSession({
+      matterId: noWakeMatter.id,
+      supervisorSessionId: supId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Manual review task',
+      goal: 'Deliver manual review task',
+      requestId: randomUUID(),
+    });
+    const childNoWakeId = dispNoWake.receipt.sessionId!;
+    const childNoWakeNative = dispNoWake.receipt.nativeId;
+    const delNoWakeId = dispNoWake.delegation!.id;
+    await client.send(childNoWakeId, 'Human pause on no-wake task', randomUUID());
+    mock.setActivity(childNoWakeNative, 'idle', { assistantReply: 'No-wake task done.' });
+    await waitFor(
+      async () =>
+        (await client.list()).sessions.find((s) => s.id === childNoWakeId)?.activity.state ===
+        'idle',
+    );
+    const resumedNoWake = await matters.updateDelegation(delNoWakeId, {
+      status: 'active',
+      resetAutoRounds: true,
+    });
+    assert.equal(resumedNoWake.status, 'reviewing');
+    assert.equal(resumedNoWake.pendingCallback, false);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(supRec.received.length, 4, 'autoWakeSupervisors=false must not wake supervisor');
+
+    // 5. Guardrails: freshly created never-run delegation & middle-layer coordinator with open child stay active
+    const delNeverRan = await matters.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      childSessionId: neverRanId,
+      goal: 'Empty unstarted task',
+    });
+    await matters.escalateDelegation(delNeverRan.id, { reason: 'Escalated before starting' });
+    const resumedNeverRan = await matters.updateDelegation(delNeverRan.id, {
+      status: 'active',
+      resetAutoRounds: true,
+    });
+    assert.equal(resumedNeverRan.status, 'active');
+    assert.equal(resumedNeverRan.pendingCallback, false);
+
+    const delMid = await matters.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      childSessionId: midId,
+      goal: 'Mid coordinator with open child',
+    });
+    mock.setActivity(midRec.nativeId, 'running');
+    mock.setActivity(midRec.nativeId, 'idle', { assistantReply: 'Mid waiting on grandchild.' });
+    await waitFor(() => supRec.received.length === 5);
+    await matters.escalateDelegation(delMid.id, { reason: 'Mid needs check' });
+    // Dispatch an open grandchild under mid before resuming mid
+    await matters.dispatchMatterSession({
+      matterId: matter.id,
+      supervisorSessionId: midId,
+      agent: 'codex',
+      cwd: dir,
+      text: 'Grandchild work',
+      goal: 'Finish grandchild',
+      requestId: randomUUID(),
+    });
+    const resumedMid = await matters.updateDelegation(delMid.id, {
+      status: 'active',
+      resetAutoRounds: true,
+    });
+    assert.equal(resumedMid.status, 'active');
+    assert.equal(resumedMid.pendingCallback, false);
   },
 );

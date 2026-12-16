@@ -1538,7 +1538,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             async (req) => {
               const previous = store.requireDelegation(req.params.delegationId);
               await assertMatterAccess(req, 'write', store.requireMatter(previous.matterId));
-              const delegation = store.updateDelegation(req.params.delegationId, req.body);
+              let delegation = store.updateDelegation(req.params.delegationId, req.body);
+              if (previous.status !== 'active' && delegation.status === 'active') {
+                delegation = await engine.observeDelegationResumed(previous, delegation);
+              }
               if (delegation.status !== previous.status) {
                 if (delegation.status === 'needs-human') {
                   emitDelegationTransitionEvent('delegation.escalated', delegation);

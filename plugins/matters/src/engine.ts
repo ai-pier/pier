@@ -16,6 +16,25 @@ import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStore } from './store.ts';
 
 const DIGEST_READ_TIMEOUT_MS = 4500;
+const HUMAN_SEND_BUSY_GRACE_MS = 1200;
+const TRANSIENT_WAKE_RETRY_LIMIT = 10;
+const TRANSIENT_WAKE_BASE_DELAY_MS = 1500;
+const TRANSIENT_WAKE_MAX_DELAY_MS = 3000;
+const TRANSIENT_WAKE_STEP_MS = 250;
+
+function isTransientSupervisorBusyError(error: unknown): boolean {
+  return error instanceof PierError && (error.code === 'send_in_progress' || error.status === 409);
+}
+
+function isCallbackPendingStatus(status: MatterDelegation['status']): boolean {
+  return status === 'reviewing' || status === 'waiting-approval';
+}
+
+function isTerminalActivityState(
+  state: Activity['state'] | undefined,
+): state is 'idle' | 'failed' | 'interrupted' {
+  return state === 'idle' || state === 'failed' || state === 'interrupted';
+}
 
 function eventActivityState(event: PierEvent): Activity['state'] | undefined {
   if (
@@ -43,16 +62,52 @@ export class RecursiveDelegationEngine {
   private readonly store: MattersStore;
   private readonly host: PierPluginServerHost;
   private readonly coalesceMs: number;
+  private readonly transientRetryBaseMs: number;
+  private readonly transientRetryMaxMs: number;
+  private readonly transientRetryLimit: number;
   private readonly activityBySession = new Map<string, Activity['state']>();
-  private readonly flushTimers = new Map<string, NodeJS.Timeout>();
+  private readonly sessionEventSeq = new Map<string, number>();
+  private readonly flushTimers = new Map<string, { timer: NodeJS.Timeout; dueAt: number }>();
   private readonly flushing = new Set<string>();
   private readonly reviewCallbackDelivered = new Map<string, Set<string>>();
+  private readonly transientWakeFailures = new Map<string, number>();
+  private readonly humanSendPendingSince = new Map<string, number>();
   private closed = false;
 
-  constructor(store: MattersStore, host: PierPluginServerHost, options?: { coalesceMs?: number }) {
+  constructor(
+    store: MattersStore,
+    host: PierPluginServerHost,
+    options?: {
+      coalesceMs?: number;
+      transientRetryBaseMs?: number;
+      transientRetryMaxMs?: number;
+      transientRetryLimit?: number;
+    },
+  ) {
     this.store = store;
     this.host = host;
     this.coalesceMs = options?.coalesceMs ?? 800;
+    this.transientRetryBaseMs = options?.transientRetryBaseMs ?? TRANSIENT_WAKE_BASE_DELAY_MS;
+    this.transientRetryMaxMs = Math.max(
+      this.transientRetryBaseMs,
+      options?.transientRetryMaxMs ?? TRANSIENT_WAKE_MAX_DELAY_MS,
+    );
+    this.transientRetryLimit = options?.transientRetryLimit ?? TRANSIENT_WAKE_RETRY_LIMIT;
+  }
+
+  private bumpSessionEventSeq(sessionId: string) {
+    this.sessionEventSeq.set(sessionId, (this.sessionEventSeq.get(sessionId) ?? 0) + 1);
+  }
+
+  private humanSendGraceRemainingMs(sessionId: string): number {
+    const since = this.humanSendPendingSince.get(sessionId);
+    if (since === undefined) return 0;
+    const remaining = HUMAN_SEND_BUSY_GRACE_MS - (Date.now() - since);
+    if (remaining <= 0) {
+      this.humanSendPendingSince.delete(sessionId);
+      return 0;
+    }
+    return remaining;
   }
 
   private emitDelegationEscalated(delegation: MatterDelegation) {
@@ -98,14 +153,18 @@ export class RecursiveDelegationEngine {
 
   close() {
     this.closed = true;
-    for (const timer of this.flushTimers.values()) clearTimeout(timer);
+    for (const entry of this.flushTimers.values()) clearTimeout(entry.timer);
     this.flushTimers.clear();
     this.reviewCallbackDelivered.clear();
+    this.transientWakeFailures.clear();
+    this.humanSendPendingSince.clear();
+    this.sessionEventSeq.clear();
   }
 
   /** Called right after dispatching a fresh child session so its first idle transition triggers review. */
   markChildRunning(delegationId: string, childSessionId: string) {
     this.activityBySession.set(childSessionId, 'running');
+    this.bumpSessionEventSeq(childSessionId);
     this.store.transitionDelegation(delegationId, {
       status: 'active',
       lastChildActivity: 'running',
@@ -124,8 +183,111 @@ export class RecursiveDelegationEngine {
     }
   }
 
+  /** Reconcile child session activity when a paused or escalated delegation is resumed to active. */
+  async observeDelegationResumed(
+    previous: MatterDelegation,
+    current: MatterDelegation,
+  ): Promise<MatterDelegation> {
+    if (this.closed || previous.status === 'active' || current.status !== 'active') {
+      return current;
+    }
+    if (this.store.hasOpenChildDelegations(current.childSessionId)) {
+      return current;
+    }
+
+    const seqBeforeList = this.sessionEventSeq.get(current.childSessionId) ?? 0;
+    let liveChild: Session | undefined;
+    try {
+      const list = await this.host.listSessions();
+      liveChild = list.sessions.find((s) => s.id === current.childSessionId);
+    } catch (error) {
+      this.host.log('warn', 'pier.matters.catalog_unavailable', {
+        sessionId: current.childSessionId,
+        code: error instanceof PierError ? error.code : 'catalog_failed',
+      });
+    }
+    if (this.closed) return this.store.getDelegation(current.id) ?? current;
+
+    const latest = this.store.getDelegation(current.id);
+    if (!latest || latest.status !== 'active') {
+      return latest ?? current;
+    }
+    if (this.store.hasOpenChildDelegations(latest.childSessionId)) {
+      return latest;
+    }
+
+    const seqAfterList = this.sessionEventSeq.get(latest.childSessionId) ?? 0;
+    const cachedState = this.activityBySession.get(latest.childSessionId);
+    const liveState = liveChild?.activity.state;
+    const childState =
+      seqAfterList !== seqBeforeList
+        ? cachedState
+        : liveState && liveState !== 'unknown'
+          ? liveState
+          : cachedState;
+
+    if (childState === 'running' || childState === 'waiting-approval') {
+      if (seqAfterList === seqBeforeList) {
+        this.activityBySession.set(latest.childSessionId, childState);
+      }
+      const nextStatus = childState === 'waiting-approval' ? 'waiting-approval' : 'active';
+      if (latest.status !== nextStatus || latest.lastChildActivity !== childState) {
+        return (
+          this.store.transitionDelegation(latest.id, {
+            status: nextStatus,
+            lastChildActivity: childState,
+          }) ?? latest
+        );
+      }
+      return latest;
+    }
+
+    if (isTerminalActivityState(childState)) {
+      if (seqAfterList === seqBeforeList) {
+        this.activityBySession.set(latest.childSessionId, childState);
+      }
+      const resumedFromSuspension =
+        previous.status === 'paused-by-human' ||
+        previous.status === 'needs-human' ||
+        previous.status === 'waiting-approval';
+      const hadChildWork =
+        previous.lastChildActivity !== undefined ||
+        latest.lastChildActivity !== undefined ||
+        previous.autoRounds > 0;
+      if (!resumedFromSuspension || !hadChildWork) {
+        return latest;
+      }
+
+      const matter = this.store.getMatter(latest.matterId);
+      const autoWake = matter?.policy.autoWakeSupervisors ?? true;
+      if (autoWake && latest.autoRounds < latest.maxAutoRounds) {
+        const updated = this.store.transitionDelegation(latest.id, {
+          status: 'reviewing',
+          autoRounds: latest.autoRounds + 1,
+          lastChildActivity: childState,
+          pendingCallback: true,
+        });
+        if (updated) {
+          this.scheduleFlush(updated.supervisorSessionId);
+          return updated;
+        }
+        return latest;
+      }
+      return (
+        this.store.transitionDelegation(latest.id, {
+          status: 'reviewing',
+          lastChildActivity: childState,
+          pendingCallback: false,
+        }) ?? latest
+      );
+    }
+
+    return latest;
+  }
+
   handleHumanSend(sessionId: string) {
     if (this.closed) return;
+    this.humanSendPendingSince.set(sessionId, Date.now());
     const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
     let changed = false;
     for (const delegation of incoming) {
@@ -165,8 +327,10 @@ export class RecursiveDelegationEngine {
     const sessionId = event.sessionId;
     const prevState = this.activityBySession.get(sessionId);
     this.activityBySession.set(sessionId, nextState);
+    this.bumpSessionEventSeq(sessionId);
 
     if (nextState === 'waiting-approval') {
+      this.humanSendPendingSince.delete(sessionId);
       const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
       let changed = false;
       for (const delegation of incoming) {
@@ -180,6 +344,11 @@ export class RecursiveDelegationEngine {
           });
           if (pendingCallback) this.scheduleFlush(delegation.supervisorSessionId);
           changed = true;
+        } else if (delegation.lastChildActivity !== 'waiting-approval') {
+          this.store.transitionDelegation(delegation.id, {
+            lastChildActivity: 'waiting-approval',
+          });
+          changed = true;
         }
       }
       if (changed) this.host.notifyWorkspaceChange();
@@ -187,6 +356,7 @@ export class RecursiveDelegationEngine {
     }
 
     if (nextState === 'running') {
+      this.humanSendPendingSince.delete(sessionId);
       const incoming = this.store.listDelegations({ childSessionId: sessionId, onlyOpen: true });
       let changed = false;
       for (const delegation of incoming) {
@@ -197,7 +367,7 @@ export class RecursiveDelegationEngine {
             pendingCallback: false,
           });
           changed = true;
-        } else if (delegation.status === 'active' && delegation.lastChildActivity !== 'running') {
+        } else if (delegation.lastChildActivity !== 'running') {
           this.store.transitionDelegation(delegation.id, { lastChildActivity: 'running' });
           changed = true;
         }
@@ -207,6 +377,9 @@ export class RecursiveDelegationEngine {
     }
 
     if (nextState === 'idle' || nextState === 'failed' || nextState === 'interrupted') {
+      if (prevState === 'running' || prevState === 'waiting-approval') {
+        this.humanSendPendingSince.delete(sessionId);
+      }
       // 1a. If this supervisor just finished a review turn after receiving reviewing callbacks,
       //     smoothly settle any still-reviewing delegations that were neither re-dispatched nor escalated.
       if (nextState === 'idle') {
@@ -262,6 +435,7 @@ export class RecursiveDelegationEngine {
 
       // 1b. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
       if (nextState === 'idle') {
+        this.transientWakeFailures.delete(sessionId);
         const queued = this.store.listDelegations({
           supervisorSessionId: sessionId,
           onlyPendingCallbacks: true,
@@ -285,6 +459,16 @@ export class RecursiveDelegationEngine {
 
       let changed = false;
       for (const delegation of incoming) {
+        if (delegation.status === 'paused-by-human' || delegation.status === 'needs-human') {
+          if (
+            (sawWork || delegation.lastChildActivity === 'running') &&
+            delegation.lastChildActivity !== nextState
+          ) {
+            this.store.transitionDelegation(delegation.id, { lastChildActivity: nextState });
+            changed = true;
+          }
+          continue;
+        }
         if (delegation.status !== 'active' && delegation.status !== 'waiting-approval') continue;
         if (!sawWork && delegation.lastChildActivity !== 'running') continue;
 
@@ -387,15 +571,22 @@ export class RecursiveDelegationEngine {
     return updated;
   }
 
-  scheduleFlush(supervisorSessionId: string) {
+  scheduleFlush(supervisorSessionId: string, delayMs = this.coalesceMs) {
     if (this.closed) return;
-    if (this.flushTimers.has(supervisorSessionId)) return;
+    const normalizedDelay = Math.max(0, delayMs);
+    const dueAt = Date.now() + normalizedDelay;
+    const existing = this.flushTimers.get(supervisorSessionId);
+    if (existing) {
+      if (existing.dueAt <= dueAt) return;
+      clearTimeout(existing.timer);
+      this.flushTimers.delete(supervisorSessionId);
+    }
     const timer = setTimeout(() => {
       this.flushTimers.delete(supervisorSessionId);
       void this.flushSupervisor(supervisorSessionId);
-    }, this.coalesceMs);
+    }, normalizedDelay);
     timer.unref();
-    this.flushTimers.set(supervisorSessionId, timer);
+    this.flushTimers.set(supervisorSessionId, { timer, dueAt });
   }
 
   private async readDigestSafe(sessionId: string): Promise<string | undefined> {
@@ -430,6 +621,7 @@ export class RecursiveDelegationEngine {
 
     this.flushing.add(supervisorSessionId);
     try {
+      const seqBeforeList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
       let sessionsById: Map<string, Session>;
       try {
         const list = await this.host.listSessions();
@@ -444,11 +636,25 @@ export class RecursiveDelegationEngine {
       if (this.closed) return;
 
       const liveSupervisor = sessionsById.get(supervisorSessionId);
+      const seqAfterList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
       const cachedState = this.activityBySession.get(supervisorSessionId);
       const liveState = liveSupervisor?.activity.state;
-      const supervisorState = liveState && liveState !== 'unknown' ? liveState : cachedState;
+      const supervisorState =
+        seqAfterList !== seqBeforeList
+          ? cachedState
+          : liveState && liveState !== 'unknown'
+            ? liveState
+            : cachedState;
+      if (seqAfterList === seqBeforeList && liveState && liveState !== 'unknown') {
+        this.activityBySession.set(supervisorSessionId, liveState);
+      }
       // Never interrupt a supervisor that is currently running or awaiting approval (e.g. chatting with human).
       if (supervisorState === 'running' || supervisorState === 'waiting-approval') {
+        return;
+      }
+      const humanGraceBefore = this.humanSendGraceRemainingMs(supervisorSessionId);
+      if (humanGraceBefore > 0) {
+        this.scheduleFlush(supervisorSessionId, humanGraceBefore);
         return;
       }
 
@@ -461,6 +667,16 @@ export class RecursiveDelegationEngine {
 
       const digests = await Promise.all(batch.map((d) => this.readDigestSafe(d.childSessionId)));
       if (this.closed) return;
+      // Re-check supervisor activity after async digest reads in case a user sent a message during the reads.
+      const postDigestState = this.activityBySession.get(supervisorSessionId);
+      if (postDigestState === 'running' || postDigestState === 'waiting-approval') {
+        return;
+      }
+      const humanGraceAfter = this.humanSendGraceRemainingMs(supervisorSessionId);
+      if (humanGraceAfter > 0) {
+        this.scheduleFlush(supervisorSessionId, humanGraceAfter);
+        return;
+      }
       // A human may have intervened or accepted the task during the native reads.
       // Consume only the still-pending events before sending the coalesced callback.
       const items: MatterCallbackEventItem[] = [];
@@ -495,7 +711,9 @@ export class RecursiveDelegationEngine {
       const callbackText = formatMatterCallbackEnvelope(items);
       try {
         await this.host.sendSystemMessage(supervisorSessionId, callbackText, randomUUID());
+        this.transientWakeFailures.delete(supervisorSessionId);
         this.activityBySession.set(supervisorSessionId, 'running');
+        this.bumpSessionEventSeq(supervisorSessionId);
         const reviewingIds = items
           .filter((item) => item.status === 'reviewing')
           .map((item) => item.delegationId);
@@ -511,12 +729,60 @@ export class RecursiveDelegationEngine {
         });
       } catch (error) {
         const code = error instanceof PierError ? error.code : 'send_failed';
+        if (isTransientSupervisorBusyError(error)) {
+          const attempts = (this.transientWakeFailures.get(supervisorSessionId) ?? 0) + 1;
+          if (attempts <= this.transientRetryLimit) {
+            let restoredAny = false;
+            for (const item of items) {
+              const latest = this.store.getDelegation(item.delegationId);
+              if (
+                !latest ||
+                latest.supervisorSessionId !== supervisorSessionId ||
+                !isCallbackPendingStatus(latest.status)
+              ) {
+                continue;
+              }
+              this.store.transitionDelegation(latest.id, { pendingCallback: true });
+              restoredAny = true;
+            }
+            if (restoredAny) {
+              const retryDelayMs = Math.min(
+                this.transientRetryMaxMs,
+                this.transientRetryBaseMs + (attempts - 1) * TRANSIENT_WAKE_STEP_MS,
+              );
+              this.transientWakeFailures.set(supervisorSessionId, attempts);
+              this.host.log('warn', 'pier.matters.supervisor_wake_deferred', {
+                supervisorSessionId,
+                code,
+                attempt: attempts,
+                retryDelayMs,
+                delegationCount: items.length,
+              });
+              this.scheduleFlush(supervisorSessionId, retryDelayMs);
+            } else {
+              this.transientWakeFailures.delete(supervisorSessionId);
+            }
+            this.host.notifyWorkspaceChange();
+            return;
+          }
+          this.transientWakeFailures.delete(supervisorSessionId);
+        } else {
+          this.transientWakeFailures.delete(supervisorSessionId);
+        }
         this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
           supervisorSessionId,
           code,
         });
         for (const item of items) {
-          const escalated = this.store.transitionDelegation(item.delegationId, {
+          const latest = this.store.getDelegation(item.delegationId);
+          if (
+            !latest ||
+            latest.supervisorSessionId !== supervisorSessionId ||
+            !isCallbackPendingStatus(latest.status)
+          ) {
+            continue;
+          }
+          const escalated = this.store.transitionDelegation(latest.id, {
             status: 'needs-human',
             pendingCallback: false,
             escalation: {
