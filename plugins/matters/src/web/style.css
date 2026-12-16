@@ -2598,3 +2598,38 @@
     flex-direction: row;
   }
 }
+
+.thread-head-actions .matter-thread-pill {
+  max-width: 148px;
+  height: 26px;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+@container thread-head (max-width: 720px) {
+  .thread-head-actions .matter-thread-pill {
+    max-width: 112px;
+  }
+}
+
+@container thread-head (max-width: 560px) {
+  .thread-head-actions .matter-thread-pill {
+    max-width: 84px;
+    padding: 0 6px;
+  }
+  .thread-head-actions .matter-thread-pill em {
+    display: none;
+  }
+}
+
+@container thread-head (max-width: 440px) {
+  .thread-head-actions .matter-thread-pill {
+    max-width: 68px;
+  }
+}
+
+@media (max-width: 760px) {
+  .thread-head-actions .matter-thread-pill {
+    max-width: 110px;
+  }
+}

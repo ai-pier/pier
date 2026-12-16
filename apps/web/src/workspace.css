@@ -1909,28 +1909,9 @@
   flex-shrink: 0;
 }
 
-.thread-head-actions .matter-thread-pill {
-  max-width: 148px;
-  height: 26px;
-  flex-shrink: 1;
-  min-width: 0;
-}
-
-.thread-head-actions .pier-usage-badge {
-  height: 26px;
-  flex-shrink: 0;
-}
-
 @container thread-head (max-width: 720px) {
   .thread-head-identity .device-badge:not([data-remote]),
   .thread-head-identity .meta-sep-local-device {
-    display: none;
-  }
-  .thread-head-actions .matter-thread-pill {
-    max-width: 112px;
-  }
-  .thread-head-actions .pier-usage-badge-sep,
-  .thread-head-actions .pier-usage-badge-hit {
     display: none;
   }
 }
@@ -1953,16 +1934,6 @@
   .thread-head-actions .thread-action-mesh {
     display: none;
   }
-  .thread-head-actions .matter-thread-pill {
-    max-width: 84px;
-    padding: 0 6px;
-  }
-  .thread-head-actions .matter-thread-pill em {
-    display: none;
-  }
-  .thread-head-actions .pier-usage-badge {
-    padding: 0 6px;
-  }
 }
 
 @container thread-head (max-width: 440px) {
@@ -1971,9 +1942,6 @@
   }
   .thread-head-actions .pier-sp-tools-label {
     display: none;
-  }
-  .thread-head-actions .matter-thread-pill {
-    max-width: 68px;
   }
 }
 
@@ -6458,9 +6426,6 @@
   }
   .thread-head-actions .pier-sp-tools-label {
     display: inline;
-  }
-  .thread-head-actions .matter-thread-pill {
-    max-width: 110px;
   }
   .thread-head-actions .icon-button {
     width: 28px;
