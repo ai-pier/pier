@@ -13,6 +13,7 @@ import {
   type NativeChange,
   type Operation,
   type PermissionMode,
+  type ProviderDefaults,
   type ProviderProfile,
   type ProviderWireApi,
   type Receipt,
@@ -302,6 +303,37 @@ export class FederatedService extends PierService {
       ];
     }
     return this.hub.call<ProviderProfile[]>(deviceId, 'providers', wireApi ? { wireApi } : {});
+  }
+  async remoteProviderDefaults(deviceId: string): Promise<ProviderDefaults> {
+    if (!this.hub.store.get(deviceId))
+      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(deviceId) || !this.hub.supportsCreationControls(deviceId)) {
+      return {};
+    }
+    try {
+      return await this.hub.call<ProviderDefaults>(deviceId, 'providerDefaults', {});
+    } catch (error) {
+      if (error instanceof PierError && error.status === 502) return {};
+      throw error;
+    }
+  }
+  async remoteSetProviderDefault(
+    deviceId: string,
+    wireApi: ProviderWireApi,
+    providerId: string | null,
+  ): Promise<ProviderDefaults> {
+    if (!this.hub.store.get(deviceId))
+      throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
+    if (!this.hub.online(deviceId))
+      throw new PierError('device_offline', '设备未连接，无法设置默认模型通道。', 503);
+    if (!this.hub.supportsCreationControls(deviceId)) {
+      throw new PierError(
+        'node_upgrade_required',
+        '目标远程节点版本较低，升级该设备上的 Pier 后即可设置默认模型通道。',
+        409,
+      );
+    }
+    return this.hub.call<ProviderDefaults>(deviceId, 'setProviderDefault', { wireApi, providerId });
   }
   async remoteProviderModels(
     deviceId: string,

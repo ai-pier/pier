@@ -917,6 +917,9 @@ export type ProviderWireApi = (typeof providerWireApis)[number];
 export const providerIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const nativeProviderId = 'native';
 
+/** Mapping from protocol wireApi to default proxy provider ID (absent means native). */
+export type ProviderDefaults = Partial<Record<ProviderWireApi, string>>;
+
 /** Public model gateway profile metadata (never exposes secret API keys). */
 export interface ProviderProfile {
   id: string;
@@ -933,6 +936,8 @@ export interface ProviderProfile {
   apiKeyEnv?: string;
   agents?: readonly Agent[];
   hasCredentials: boolean;
+  /** Whether this proxy gateway is currently the default provider for its wireApi. */
+  isDefault?: boolean;
 }
 
 export interface UpsertProviderInput {

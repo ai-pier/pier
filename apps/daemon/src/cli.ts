@@ -26,6 +26,7 @@ import { conversationLimits } from '@ai-pier/core/agent-view';
 import { isPierPluginCliError, PierPluginCliError, type PierPlugin } from '@ai-pier/core/plugin';
 import {
   agentIdPattern,
+  nativeProviderId,
   pierMcpAccessModes,
   providerIdPattern,
   providerWireApis,
@@ -33,6 +34,7 @@ import {
   sessionWaitTargets,
   shareModes,
   type PierMcpAccess,
+  type ProviderDefaults,
   type ProviderWireApi,
   type ReplySettings,
   type SessionMention,
@@ -912,6 +914,7 @@ providerCommand
   .option('--api-key-env <env>', '从本机环境变量读取 API Key')
   .option('--api-key <key>', '直接写入本机 0600 配置文件的 API Key')
   .option('--verify', '保存前先向上游网关验证连通性、鉴权与 /models')
+  .option('--default', '保存后同时设为该协议的默认网关')
   .option(
     '--header <name:value>',
     '非敏感自定义请求头（可重复指定）',
@@ -930,6 +933,7 @@ providerCommand
         apiKeyEnv?: string;
         apiKey?: string;
         verify?: boolean;
+        default?: boolean;
         header: string[];
       },
     ) => {
@@ -939,8 +943,9 @@ providerCommand
         ?.split(',')
         .map((m) => m.trim())
         .filter(Boolean);
+      const api = client();
       if (opts.verify) {
-        const probe = await client().probeProviderDraft({
+        const probe = await api.probeProviderDraft({
           wireApi: opts.wireApi,
           baseUrl: opts.baseUrl,
           ...(Object.keys(publicHeaders).length && { publicHeaders }),
@@ -952,19 +957,106 @@ providerCommand
           throw new Error(`网关验证失败：${probe.error ?? '无法连接上游网关'}`);
         }
       }
-      output(
-        await client().upsertProvider({
-          id,
-          label: opts.label,
-          wireApi: opts.wireApi,
-          baseUrl: opts.baseUrl,
-          ...(opts.model && { defaultModel: opts.model }),
-          ...(models?.length && { models }),
-          ...(Object.keys(publicHeaders).length && { publicHeaders }),
-          ...(opts.apiKeyEnv && { apiKeyEnv: opts.apiKeyEnv }),
-          ...(opts.apiKey !== undefined && { apiKey: opts.apiKey }),
-        }),
-      );
+      const saved = await api.upsertProvider({
+        id,
+        label: opts.label,
+        wireApi: opts.wireApi,
+        baseUrl: opts.baseUrl,
+        ...(opts.model && { defaultModel: opts.model }),
+        ...(models?.length && { models }),
+        ...(Object.keys(publicHeaders).length && { publicHeaders }),
+        ...(opts.apiKeyEnv && { apiKeyEnv: opts.apiKeyEnv }),
+        ...(opts.apiKey !== undefined && { apiKey: opts.apiKey }),
+      });
+      if (opts.default) {
+        await api.setProviderDefault(opts.wireApi, saved.id);
+        output({ ...saved, isDefault: true });
+        return;
+      }
+      output(saved);
+    },
+  );
+providerCommand
+  .command('default [providerId]')
+  .description('查看、设置或清除各协议的默认模型网关（新建会话自动生效）')
+  .option('--clear [wireApi]', '清除指定协议（或全部协议）的默认网关，恢复走原生')
+  .option('--device <deviceId>', '可选：操作指定配对远程设备')
+  .option('--json', '以 JSON 格式输出')
+  .action(
+    async (
+      providerId: string | undefined,
+      opts: { clear?: boolean | string; device?: string; json?: boolean },
+    ) => {
+      const api = client();
+      const deviceId = opts.device;
+      if (providerId && opts.clear !== undefined) {
+        throw new InvalidArgumentError('不能同时指定通道 ID 和 --clear');
+      }
+
+      const printDefaults = (
+        defaults: ProviderDefaults,
+        labelById?: ReadonlyMap<string, string>,
+      ) => {
+        if (opts.json) {
+          output({ defaults });
+          return;
+        }
+        for (const wireApi of providerWireApis) {
+          const current = defaults[wireApi];
+          if (current) {
+            const label = labelById?.get(current);
+            console.log(`${wireApi}: ${current}${label ? ` (${label})` : ''}`);
+          } else {
+            console.log(`${wireApi}: ${nativeProviderId} (原生默认)`);
+          }
+        }
+      };
+
+      if (opts.clear !== undefined) {
+        let defaults: ProviderDefaults;
+        if (typeof opts.clear === 'string') {
+          const wireApi = opts.clear.trim() as ProviderWireApi;
+          if (!providerWireApis.includes(wireApi)) {
+            throw new InvalidArgumentError(
+              `无效的协议类型「${opts.clear}」，可选：${providerWireApis.join(', ')}`,
+            );
+          }
+          ({ defaults } = await api.setProviderDefault(wireApi, null, { deviceId }));
+        } else {
+          ({ defaults } = await api.providerDefaults({ deviceId }));
+          for (const wireApi of providerWireApis) {
+            if (defaults[wireApi]) {
+              ({ defaults } = await api.setProviderDefault(wireApi, null, { deviceId }));
+            }
+          }
+        }
+        printDefaults(defaults);
+        return;
+      }
+
+      if (providerId) {
+        const normalizedId = providerId.trim().toLowerCase();
+        if (!providerIdPattern.test(normalizedId)) {
+          throw new InvalidArgumentError('无效的通道 ID');
+        }
+        if (normalizedId === nativeProviderId) {
+          throw new InvalidArgumentError('恢复原生默认请使用 --clear [wireApi]');
+        }
+        const profiles = await api.providers({ deviceId });
+        const target = profiles.find((p) => p.id === normalizedId);
+        if (!target || target.mode !== 'proxy' || !target.wireApi) {
+          throw new Error(`未找到代理模型通道「${normalizedId}」。`);
+        }
+        const { defaults } = await api.setProviderDefault(target.wireApi, target.id, { deviceId });
+        printDefaults(defaults, new Map(profiles.map((p) => [p.id, p.label])));
+        return;
+      }
+
+      const [{ defaults }, profiles] = await Promise.all([
+        api.providerDefaults({ deviceId }),
+        api.providers({ deviceId }),
+      ]);
+      printDefaults(defaults, new Map(profiles.map((p) => [p.id, p.label])));
     },
   );
 providerCommand

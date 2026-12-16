@@ -186,6 +186,21 @@ const providerIdParams = {
   required: ['providerId'],
   properties: { providerId: { type: 'string', pattern: providerIdPattern.source } },
 };
+const providerWireApiParams = {
+  type: 'object',
+  required: ['wireApi'],
+  properties: { wireApi: { enum: [...providerWireApis] } },
+};
+const setProviderDefaultSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['providerId'],
+  properties: {
+    providerId: {
+      anyOf: [{ type: 'null' }, { type: 'string', pattern: providerIdPattern.source }],
+    },
+  },
+};
 const upsertProviderSchema = {
   type: 'object',
   additionalProperties: false,
@@ -1350,7 +1365,14 @@ export function buildServer({
               pierMcp: input.pierMcp ?? 'read-write',
             });
           })()
-        : await createNativeSession(service, journal, events, creationPayload);
+        : await createNativeSession(
+            service,
+            journal,
+            events,
+            creationPayload,
+            undefined,
+            providerStore,
+          );
       if (receipt.sessionId) {
         if (isTargetRemote && input.settings?.permissionMode) {
           journal.rememberSessionPermissionMode(receipt.sessionId, input.settings.permissionMode);
@@ -2581,6 +2603,68 @@ export function buildServer({
           });
         },
       );
+      api.get<{ Querystring: { deviceId?: string } }>(
+        '/providers/defaults',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return { defaults: await service.remoteProviderDefaults(req.query.deviceId!) };
+          }
+          return { defaults: providerStore.getDefaults() };
+        },
+      );
+      api.put<{
+        Params: { wireApi: ProviderWireApi };
+        Querystring: { deviceId?: string };
+        Body: { providerId: string | null };
+      }>(
+        '/providers/defaults/:wireApi',
+        {
+          bodyLimit: 4 * 1024,
+          schema: {
+            params: providerWireApiParams,
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+              },
+            },
+            body: setProviderDefaultSchema,
+          },
+        },
+        async (req) => {
+          requireAdmin(req);
+          if (isRemoteDevice(req.query.deviceId)) {
+            assertDeviceOwner(req, req.query.deviceId!);
+            if (!(service instanceof FederatedService))
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            return {
+              defaults: await service.remoteSetProviderDefault(
+                req.query.deviceId!,
+                req.params.wireApi,
+                req.body.providerId,
+              ),
+            };
+          }
+          return {
+            defaults: providerStore.setDefaultForWireApi(req.params.wireApi, req.body.providerId),
+          };
+        },
+      );
       api.post<{ Body: ProbeProviderDraftInput }>(
         '/providers/probe',
         {
@@ -3088,7 +3172,14 @@ export function buildServer({
           : await (async () => {
               if (hub?.store.operationRoute(effectiveCreation.requestId))
                 throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
-              return createNativeSession(service, journal, events, effectiveCreation);
+              return createNativeSession(
+                service,
+                journal,
+                events,
+                effectiveCreation,
+                undefined,
+                providerStore,
+              );
             })();
         if (receipt.sessionId) {
           if (isTargetRemote && effectiveCreation.settings?.permissionMode) {
@@ -3417,11 +3508,18 @@ export function buildServer({
             pluginData,
             req,
           );
-          const receipt = await createNativeSession(service, journal, events, {
-            ...rest,
-            ...(effectiveSettings && { settings: effectiveSettings }),
-            text: contributedText,
-          });
+          const receipt = await createNativeSession(
+            service,
+            journal,
+            events,
+            {
+              ...rest,
+              ...(effectiveSettings && { settings: effectiveSettings }),
+              text: contributedText,
+            },
+            undefined,
+            providerStore,
+          );
           if (receipt.sessionId) {
             if (effectiveMaxMode) {
               journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);

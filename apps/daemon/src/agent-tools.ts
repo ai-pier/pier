@@ -162,6 +162,12 @@ export const agentToolInputs = {
     apiKey: z.string().max(4096).optional(),
     agents: z.array(z.string().regex(agentIdPattern)).max(32).optional(),
     verify: z.boolean().default(true),
+    setDefault: z
+      .boolean()
+      .optional()
+      .describe(
+        '可选：为 true 时同时将该通道设为对应 wireApi 协议的默认网关；为 false 时若该通道当前为默认则取消并恢复原生。',
+      ),
   }),
   provider_remove: z.strictObject({
     providerId,
@@ -297,7 +303,7 @@ export function createAgentToolExecutor(
       const ifRevision = 'ifRevision' in call.args ? call.args.ifRevision : undefined;
 
       if (call.tool === 'provider_upsert') {
-        const { id, verify, ...body } = call.args;
+        const { id, verify, setDefault, ...body } = call.args;
         if (verify) {
           const probeRes = await callInternal<{ ok: boolean; error?: string }>({
             method: 'POST',
@@ -319,12 +325,52 @@ export function createAgentToolExecutor(
             );
           }
         }
-        const saved = await callInternal<object>({
+        const saved = await callInternal<Record<string, unknown>>({
           method: 'PUT',
           url: '/api/providers/' + encodeURIComponent(id),
           payload: body,
         });
-        return { provider: saved.data, verified: verify };
+        let provider = saved.data;
+        let defaults: Record<string, string> | undefined;
+        if (setDefault === true) {
+          const updated = await callInternal<{ defaults: Record<string, string> }>({
+            method: 'PUT',
+            url: '/api/providers/defaults/' + encodeURIComponent(body.wireApi),
+            payload: { providerId: id },
+          });
+          defaults = updated.data.defaults;
+          provider = { ...provider, isDefault: true };
+        } else if (setDefault === false && provider.isDefault === true) {
+          const updated = await callInternal<{ defaults: Record<string, string> }>({
+            method: 'PUT',
+            url: '/api/providers/defaults/' + encodeURIComponent(body.wireApi),
+            payload: { providerId: null },
+          });
+          defaults = updated.data.defaults;
+          provider = { ...provider, isDefault: false };
+        }
+        return {
+          provider,
+          verified: verify,
+          ...(defaults !== undefined && { defaults }),
+        };
+      }
+
+      if (call.tool === 'providers_list') {
+        const params = new URLSearchParams();
+        if (call.args.agent) params.set('agent', call.args.agent);
+        if (call.args.wireApi) params.set('wireApi', call.args.wireApi);
+        const [listRes, defaultsRes] = await Promise.all([
+          callInternal<unknown[]>({
+            method: 'GET',
+            url: '/api/providers' + (params.size ? '?' + params : ''),
+          }),
+          callInternal<{ defaults: Record<string, string> }>({
+            method: 'GET',
+            url: '/api/providers/defaults',
+          }),
+        ]);
+        return { providers: listRes.data, defaults: defaultsRes.data.defaults };
       }
 
       if (call.tool === 'session_share_create') {
@@ -426,16 +472,6 @@ export function createAgentToolExecutor(
           };
           break;
         }
-        case 'providers_list': {
-          const params = new URLSearchParams();
-          if (call.args.agent) params.set('agent', call.args.agent);
-          if (call.args.wireApi) params.set('wireApi', call.args.wireApi);
-          request = {
-            method: 'GET',
-            url: '/api/providers' + (params.size ? '?' + params : ''),
-          };
-          break;
-        }
         case 'provider_models': {
           const query = call.args.refresh ? '?refresh=1' : '';
           request = {
@@ -515,9 +551,6 @@ export function createAgentToolExecutor(
           requestId: call.args.requestId,
           receipt: res.data,
         };
-      }
-      if (call.tool === 'providers_list') {
-        return { providers: res.data };
       }
       if (call.tool === 'session_shares_list') {
         return { shares: res.data };

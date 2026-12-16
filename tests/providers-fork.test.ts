@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile as execFileCallback } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,10 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { loadProviderExtensions } from '../apps/daemon/src/provider-extensions.ts';
+import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { DeviceNode } from '../apps/daemon/src/device-node.ts';
+import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import {
@@ -150,6 +154,11 @@ function createProviderFixture(
     supportedWireApis: ['openai-responses'],
     forkRequiresPrompt: false,
     sessionProvider: (nativeId) => codexProviders.assigned(nativeId),
+    createModels: async () => ({
+      controls: { model: true, effort: false },
+      current: { model: 'native-codex-default' },
+      models: [{ id: 'native-codex-default', name: 'Native Codex', efforts: [], isDefault: true }],
+    }),
     list: async () => [...codexSessions.values()],
     lookup: async (nativeId) => {
       const found = codexSessions.get(nativeId);
@@ -230,6 +239,13 @@ function createProviderFixture(
     supportedWireApis: ['anthropic-messages'],
     forkRequiresPrompt: true,
     sessionProvider: (nativeId) => claudeProviders.assigned(nativeId),
+    createModels: async () => ({
+      controls: { model: true, effort: false },
+      current: { model: 'native-claude-default' },
+      models: [
+        { id: 'native-claude-default', name: 'Native Claude', efforts: [], isDefault: true },
+      ],
+    }),
     list: async () => [...claudeSessions.values()],
     lookup: async (nativeId) => {
       const found = claudeSessions.get(nativeId);
@@ -1110,6 +1126,609 @@ test('Agent-First CLI parity, pluggable CLI extensions, and full MCP toolset', a
     await app.close();
     await gateway.close();
     await rm(stateDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('ProviderStore persists per-wireApi defaults in 0600 provider-defaults.json without altering providers.json', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-provider-defaults-store-'));
+  const gateway = await startMockGateway();
+  try {
+    const store = new ProviderStore(dir, {});
+    store.registerExtension('sample-ext', {
+      providers: [
+        {
+          id: 'ext-codex-gw',
+          label: 'Ext Codex GW',
+          wireApi: 'openai-responses',
+          baseUrl: gateway.baseUrl,
+        },
+      ],
+    });
+    store.upsert({
+      id: 'custom-codex',
+      label: 'Custom Codex',
+      wireApi: 'openai-responses',
+      baseUrl: gateway.baseUrl,
+    });
+    store.upsert({
+      id: 'custom-claude',
+      label: 'Custom Claude',
+      wireApi: 'anthropic-messages',
+      baseUrl: gateway.baseUrl.replace(/\/v1$/, ''),
+    });
+
+    // providers.json stays a plain JSON array for 100% backward compatibility
+    const rawProviders = JSON.parse(await readFile(store.file, 'utf8'));
+    assert.equal(Array.isArray(rawProviders), true);
+    assert.deepEqual(store.getDefaults(), {});
+
+    // Set default for custom provider and extension provider
+    assert.deepEqual(store.setDefault('custom-codex'), { 'openai-responses': 'custom-codex' });
+    assert.equal((await stat(store.defaultsFile)).mode & 0o777, 0o600);
+    assert.deepEqual(store.setDefault('custom-claude'), {
+      'openai-responses': 'custom-codex',
+      'anthropic-messages': 'custom-claude',
+    });
+    assert.equal(store.get('custom-codex')?.isDefault, true);
+    assert.equal(store.get('ext-codex-gw')?.isDefault, false);
+    assert.equal(store.get('native')?.isDefault, undefined);
+
+    // Extension provider can also be promoted to default
+    assert.deepEqual(store.setDefault('ext-codex-gw'), {
+      'openai-responses': 'ext-codex-gw',
+      'anthropic-messages': 'custom-claude',
+    });
+    const profiles = store.list();
+    assert.equal(profiles.find((p) => p.id === 'ext-codex-gw')?.isDefault, true);
+    assert.equal(profiles.find((p) => p.id === 'custom-codex')?.isDefault, false);
+    assert.equal(profiles.find((p) => p.id === 'custom-claude')?.isDefault, true);
+
+    // Wire-API mismatch is rejected with 409
+    assert.throws(
+      () => store.setDefaultForWireApi('anthropic-messages', 'custom-codex'),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'provider_wire_mismatch' && err.status === 409,
+    );
+
+    // defaultForWireApis respects declared order
+    assert.equal(
+      store.defaultForWireApis(['openai-chat', 'anthropic-messages', 'openai-responses']),
+      'custom-claude',
+    );
+    assert.equal(store.defaultForWireApis(['openai-responses']), 'ext-codex-gw');
+    assert.equal(store.defaultForWireApis(['openai-chat']), undefined);
+
+    // Persists across reload; stale extension entry filtered when extension isn't registered
+    const reloaded = new ProviderStore(dir, {});
+    assert.deepEqual(reloaded.getDefaults(), { 'anthropic-messages': 'custom-claude' });
+
+    // Removing a provider automatically cleans up provider-defaults.json
+    assert.equal(store.remove('custom-claude'), true);
+    assert.deepEqual(store.getDefaults(), { 'openai-responses': 'ext-codex-gw' });
+    const rawDefaultsAfterRemove = JSON.parse(await readFile(store.defaultsFile, 'utf8'));
+    assert.equal('anthropic-messages' in rawDefaultsAfterRemove, false);
+
+    // Changing wireApi on upsert prunes stale default mapping
+    store.setDefault('custom-codex');
+    assert.equal(store.getDefaults()['openai-responses'], 'custom-codex');
+    store.upsert({
+      id: 'custom-codex',
+      label: 'Custom Codex Switched',
+      wireApi: 'anthropic-messages',
+      baseUrl: gateway.baseUrl.replace(/\/v1$/, ''),
+    });
+    assert.deepEqual(store.getDefaults(), {});
+
+    // Clearing with 'native' or null restores native cleanly
+    store.setDefault('custom-codex');
+    assert.deepEqual(store.setDefaultForWireApi('anthropic-messages', 'native'), {});
+    store.setDefault('custom-codex');
+    assert.deepEqual(store.setDefaultForWireApi('anthropic-messages', null), {});
+  } finally {
+    await gateway.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Default provider per wireApi E2E: auto-default on create, native override, zero hijacking, remote node, CLI, MCP, and Playwright 1440px+390px light/dark UI', async () => {
+  const hubDir = await mkdtemp(join(tmpdir(), 'pier-default-hub-'));
+  const nodeDir = await mkdtemp(join(tmpdir(), 'pier-default-node-'));
+  const projectDir = await mkdtemp(join(tmpdir(), 'pier-default-proj-'));
+  const gateway = await startMockGateway();
+  const rootGatewayUrl = gateway.baseUrl.replace(/\/v1$/, '');
+
+  const hubJournal = new SendJournal(hubDir);
+  const hubProviders = new ProviderStore(hubDir, process.env);
+  const hubDevices = new DevicesStore(hubDir, 'Hub Machine');
+  const hub = new DeviceHub(hubDevices);
+  const hubFixture = createProviderFixture(
+    projectDir,
+    hubProviders.forSource(hubJournal.sessionProviders('codex.000000000000000000000001')),
+    hubProviders.forSource(hubJournal.sessionProviders('claude.000000000000000000000002')),
+  );
+  const hubService = new FederatedService(hubFixture.bindings, () => true, hub, hubJournal);
+  const hubNode = new DeviceNode(hubDevices, hubService, hubJournal, hubProviders);
+  const hubApp = buildServer({
+    service: hubService,
+    journal: hubJournal,
+    providers: hubProviders,
+    hub,
+    node: hubNode,
+    webRoot,
+  });
+
+  const nodeJournal = new SendJournal(nodeDir);
+  const nodeProviders = new ProviderStore(nodeDir, process.env);
+  const nodeDevices = new DevicesStore(nodeDir, 'Remote Devbox');
+  const nodeHub = new DeviceHub(nodeDevices);
+  const nodeFixture = createProviderFixture(
+    projectDir,
+    nodeProviders.forSource(nodeJournal.sessionProviders('codex.000000000000000000000001')),
+    nodeProviders.forSource(nodeJournal.sessionProviders('claude.000000000000000000000002')),
+  );
+  const nodeService = new FederatedService(nodeFixture.bindings, () => true, nodeHub, nodeJournal);
+  const remoteNode = new DeviceNode(nodeDevices, nodeService, nodeJournal, nodeProviders);
+  const nodeApp = buildServer({
+    service: nodeService,
+    journal: nodeJournal,
+    providers: nodeProviders,
+    hub: nodeHub,
+    node: remoteNode,
+    webRoot,
+  });
+
+  try {
+    // Register an extension provider on Hub so UI star toggle on extension provider is also verified
+    hubProviders.registerExtension('ext-pack', {
+      providers: [
+        {
+          id: 'ext-responses-gw',
+          label: '扩展默认候选网关',
+          wireApi: 'openai-responses',
+          baseUrl: gateway.baseUrl,
+          resolveCredentials: async () => ({ apiKey: 'ext-token' }),
+          listModels: async () => [{ id: 'ext-gpt-5', name: 'Ext GPT 5' }],
+        },
+      ],
+    });
+
+    const hubUrl = await hubApp.listen({ host: '127.0.0.1', port: 0 });
+    const nodeUrl = await nodeApp.listen({ host: '127.0.0.1', port: 0 });
+    await hubNode.start();
+    await remoteNode.start();
+
+    const hubPort = new URL(hubUrl).port;
+    const owner = new PierClient({ baseUrl: hubUrl, token: hubJournal.token });
+    const remoteOwner = new PierClient({ baseUrl: nodeUrl, token: nodeJournal.token });
+
+    // Pair remote DeviceNode with Hub
+    const inviteRes = await owner.deviceInvitation(hubUrl);
+    await remoteOwner.joinDevice(inviteRes.link);
+    for (let i = 0; i < 60 && !hub.online(nodeDevices.id); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(hub.online(nodeDevices.id), true);
+
+    // Seed remote provider and configure remote default via Hub ?deviceId=...
+    await remoteOwner.upsertProvider({
+      id: 'remote-codex-gw',
+      label: 'Remote Codex GW',
+      wireApi: 'openai-responses',
+      baseUrl: gateway.baseUrl,
+      apiKey: 'valid-token',
+    });
+    const remoteSet = await owner.setProviderDefault('openai-responses', 'remote-codex-gw', {
+      deviceId: nodeDevices.id,
+    });
+    assert.deepEqual(remoteSet.defaults, { 'openai-responses': 'remote-codex-gw' });
+    assert.deepEqual((await owner.providerDefaults({ deviceId: nodeDevices.id })).defaults, {
+      'openai-responses': 'remote-codex-gw',
+    });
+
+    // Remote create omitting provider -> auto-uses remote default gateway
+    const remoteDefaultReceipt = await owner.createWorkspaceSession({
+      deviceId: nodeDevices.id,
+      agent: 'codex',
+      cwd: projectDir,
+      text: '远端新建会话自动命中默认通道',
+      requestId: randomUUID(),
+    });
+    assert.ok(remoteDefaultReceipt.sessionId);
+    assert.equal((await owner.read(remoteDefaultReceipt.sessionId)).provider, 'remote-codex-gw');
+
+    // Remote create explicitly passing provider: 'native' -> stays native!
+    const remoteNativeReceipt = await owner.createWorkspaceSession({
+      deviceId: nodeDevices.id,
+      agent: 'codex',
+      cwd: projectDir,
+      text: '远端新建会话显式走原生',
+      requestId: randomUUID(),
+      settings: { provider: 'native' },
+    });
+    assert.ok(remoteNativeReceipt.sessionId);
+    assert.equal((await owner.read(remoteNativeReceipt.sessionId)).provider, undefined);
+
+    // Local CLI: add + default + clear + verify defaults
+    const cliEnv = { ...process.env, PIER_PORT: hubPort, PIER_STATE_DIR: hubDir };
+    await execFile(
+      process.execPath,
+      [
+        cliEntry,
+        'provider',
+        'add',
+        'cli-default-codex',
+        '--label',
+        'CLI Default Codex',
+        '--wire-api',
+        'openai-responses',
+        '--base-url',
+        gateway.baseUrl,
+        '--api-key',
+        'valid-token',
+        '--default',
+      ],
+      { env: cliEnv },
+    );
+    const { stdout: defJson1 } = await execFile(
+      process.execPath,
+      [cliEntry, 'provider', 'default', '--json'],
+      { env: cliEnv },
+    );
+    assert.deepEqual(JSON.parse(defJson1).defaults, { 'openai-responses': 'cli-default-codex' });
+
+    const { stdout: defHuman } = await execFile(
+      process.execPath,
+      [cliEntry, 'provider', 'default'],
+      {
+        env: cliEnv,
+      },
+    );
+    assert.match(defHuman, /openai-responses: cli-default-codex/);
+    assert.match(defHuman, /anthropic-messages: native/);
+
+    // Local POST /api/sessions omitting provider -> auto-uses cli-default-codex
+    const localAutoReceipt = await owner.create(
+      'codex',
+      projectDir,
+      '本机新建省略 provider 应走默认代理',
+      randomUUID(),
+    );
+    assert.ok(localAutoReceipt.sessionId);
+    assert.equal((await owner.read(localAutoReceipt.sessionId)).provider, 'cli-default-codex');
+
+    // Local POST /api/sessions explicitly passing provider: 'native' -> forces native
+    const localExplicitNative = await owner.create(
+      'codex',
+      projectDir,
+      '本机新建显式 native 绝不被默认代理覆盖',
+      randomUUID(),
+      { settings: { provider: 'native' } },
+    );
+    assert.ok(localExplicitNative.sessionId);
+    assert.equal((await owner.read(localExplicitNative.sessionId)).provider, undefined);
+
+    // Existing native session follow-up message MUST NOT be hijacked to default proxy!
+    const existingList = await owner.list();
+    const existingNativeCodex = existingList.sessions.find(
+      (s) => !s.device && s.nativeId === 'codex-native-1',
+    )!;
+    assert.equal(existingNativeCodex.provider, undefined);
+    await owner.send(existingNativeCodex.id, '续聊已有原生会话，绝不能改道默认代理', randomUUID());
+    const afterNativeSend = await owner.read(existingNativeCodex.id);
+    assert.equal(afterNativeSend.provider, undefined);
+    assert.equal(afterNativeSend.session.provider, undefined);
+
+    // Share guest cannot read or mutate /api/providers/defaults
+    const share = await owner.createSessionShare(localAutoReceipt.sessionId, {
+      password: 'share-pass-defaults',
+      mode: 'reply',
+    });
+    const guestLogin = await new PierClient({ baseUrl: hubUrl }).loginShare(
+      share.id,
+      'share-pass-defaults',
+    );
+    const guest = new PierClient({ baseUrl: hubUrl, token: guestLogin.token });
+    await expectClientError(guest.providerDefaults(), 403, 'share_scope_denied');
+    await expectClientError(
+      guest.setProviderDefault('openai-responses', null),
+      403,
+      'share_scope_denied',
+    );
+
+    // CLI provider default <providerId> and --clear
+    const { stdout: setExtOut } = await execFile(
+      process.execPath,
+      [cliEntry, 'provider', 'default', 'ext-responses-gw', '--json'],
+      { env: cliEnv },
+    );
+    assert.deepEqual(JSON.parse(setExtOut).defaults, { 'openai-responses': 'ext-responses-gw' });
+    const { stdout: clearWireOut } = await execFile(
+      process.execPath,
+      [cliEntry, 'provider', 'default', '--clear', 'openai-responses', '--json'],
+      { env: cliEnv },
+    );
+    assert.deepEqual(JSON.parse(clearWireOut).defaults, {});
+
+    // MCP providers_list includes isDefault + defaults, and provider_upsert supports setDefault
+    const rwTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [cliEntry, 'mcp', '--access', 'read-write'],
+      env: cliEnv,
+      stderr: 'pipe',
+    });
+    const rwMcp = new Client({ name: 'test-default-mcp', version: '1' });
+    await rwMcp.connect(rwTransport);
+    try {
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const res = await rwMcp.request(
+          { method: 'tools/call', params: { name, arguments: args } },
+          CallToolResultSchema,
+        );
+        return { isError: !!res.isError, data: res.structuredContent as Record<string, any> };
+      };
+      const up = await call('provider_upsert', {
+        id: 'mcp-default-gw',
+        label: 'MCP Default GW',
+        wireApi: 'openai-responses',
+        baseUrl: gateway.baseUrl,
+        apiKey: 'valid-token',
+        setDefault: true,
+      });
+      assert.equal(up.isError, false);
+      assert.equal(up.data.provider.isDefault, true);
+      assert.deepEqual(up.data.defaults, { 'openai-responses': 'mcp-default-gw' });
+
+      const listed = await call('providers_list', {});
+      assert.equal(listed.isError, false);
+      assert.deepEqual(listed.data.defaults, { 'openai-responses': 'mcp-default-gw' });
+      assert.equal(
+        listed.data.providers.find((p: { id: string }) => p.id === 'mcp-default-gw')?.isDefault,
+        true,
+      );
+
+      const unset = await call('provider_upsert', {
+        id: 'mcp-default-gw',
+        label: 'MCP Default GW',
+        wireApi: 'openai-responses',
+        baseUrl: gateway.baseUrl,
+        apiKey: 'valid-token',
+        setDefault: false,
+      });
+      assert.equal(unset.isError, false);
+      assert.equal(unset.data.provider.isDefault, false);
+      assert.deepEqual(unset.data.defaults, {});
+    } finally {
+      await rwMcp.close();
+    }
+
+    // Playwright Real Browser E2E: Desktop 1440px + Mobile 390px, Light & Dark themes
+    const screenshotDir = process.env.PIER_VERIFY_SCREENSHOT_DIR;
+    const browser = await chromium.launch();
+    try {
+      const assertNoHorizontalOverflow = async (page: import('playwright').Page, label: string) => {
+        const metrics = await page.evaluate(() => ({
+          docScrollW: document.documentElement.scrollWidth,
+          docClientW: document.documentElement.clientWidth,
+        }));
+        assert.ok(
+          metrics.docScrollW <= metrics.docClientW + 1,
+          `${label}: horizontal overflow ${metrics.docScrollW} > ${metrics.docClientW}`,
+        );
+      };
+      const maybeShot = async (page: import('playwright').Page, name: string) => {
+        if (screenshotDir) {
+          await page.screenshot({ path: join(screenshotDir, name) });
+        }
+      };
+
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      const failedApiResponses: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      page.on('response', (res) => {
+        const pathname = new URL(res.url()).pathname;
+        if (
+          res.status() >= 400 &&
+          pathname.startsWith('/api/') &&
+          pathname !== '/api/access/local'
+        ) {
+          failedApiResponses.push(`${res.status()} ${res.url()}`);
+        }
+      });
+
+      const invite = hubJournal.issueAccessLink();
+      await page.goto(`${hubUrl}/#invite=${invite}`);
+      await page.getByTestId('nav-providers-btn').waitFor();
+
+      // 1. Open ProvidersDialog -> star toggle on extension provider -> verify persistence -> unset
+      await page.getByTestId('nav-providers-btn').click();
+      await page.getByTestId('providers-dialog').waitFor();
+      const extStarBtn = page.getByTestId('provider-default-btn-ext-responses-gw');
+      await extStarBtn.click();
+      await page.getByTestId('provider-default-badge-ext-responses-gw').waitFor();
+      assert.equal(await extStarBtn.getAttribute('aria-pressed'), 'true');
+      assert.deepEqual((await owner.providerDefaults()).defaults, {
+        'openai-responses': 'ext-responses-gw',
+      });
+      await extStarBtn.click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-testid="provider-default-btn-ext-responses-gw"]')
+            ?.getAttribute('aria-pressed') === 'false',
+      );
+      assert.deepEqual((await owner.providerDefaults()).defaults, {});
+
+      // 2. Switch to Dual-Protocol Quick Add -> verify 4 open-source templates -> probe -> create both as default
+      await page.getByTestId('provider-mode-dual').click();
+      await page.getByTestId('provider-dual-panel').waitFor();
+      await page.getByTestId('dual-template-cliproxyapi').click();
+      assert.equal(
+        await page.getByTestId('dual-baseurl-input').inputValue(),
+        'http://127.0.0.1:8317',
+      );
+      await page.getByTestId('dual-template-litellm').click();
+      assert.equal(
+        await page.getByTestId('dual-baseurl-input').inputValue(),
+        'http://127.0.0.1:4000',
+      );
+      await page.getByTestId('dual-template-custom').click();
+      assert.equal(await page.getByTestId('dual-baseurl-input').inputValue(), '');
+      await page.getByTestId('dual-template-magpie').click();
+      assert.equal(
+        await page.getByTestId('dual-baseurl-input').inputValue(),
+        'http://127.0.0.1:3425',
+      );
+
+      // Point Magpie preset at live mock gateway root URL (without /v1) to verify auto-/v1 normalization
+      await page.getByTestId('dual-baseurl-input').fill(rootGatewayUrl);
+      await page.getByTestId('dual-apikey-input').fill('valid-token');
+      await page.getByTestId('dual-probe-btn').click();
+      await page.getByTestId('dual-probe-codex').waitFor();
+      await page.getByTestId('dual-probe-claude').waitFor();
+      assert.match((await page.getByTestId('dual-probe-codex').textContent()) ?? '', /正常/);
+      assert.match((await page.getByTestId('dual-probe-claude').textContent()) ?? '', /正常/);
+
+      await page.getByTestId('dual-save-btn').click();
+      await page.getByTestId('provider-default-badge-magpie-codex').waitFor();
+      await page.getByTestId('provider-default-badge-magpie-claude').waitFor();
+
+      // Verify normalized URLs & persisted defaults via API
+      const afterDualProfiles = await owner.providers();
+      const magpieCodex = afterDualProfiles.find((p) => p.id === 'magpie-codex');
+      const magpieClaude = afterDualProfiles.find((p) => p.id === 'magpie-claude');
+      assert.equal(magpieCodex?.baseUrl, `${rootGatewayUrl}/v1`);
+      assert.equal(magpieCodex?.wireApi, 'openai-responses');
+      assert.equal(magpieCodex?.isDefault, true);
+      assert.equal(magpieClaude?.baseUrl, rootGatewayUrl);
+      assert.equal(magpieClaude?.wireApi, 'anthropic-messages');
+      assert.equal(magpieClaude?.isDefault, true);
+
+      // Desktop 1440px Light + Dark visual checks on ProvidersDialog (Dual form + Starred Default Cards)
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+      await assertNoHorizontalOverflow(page, 'desktop-1440-light-providers');
+      await maybeShot(page, '01-desktop-1440-light-providers-dual.png');
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+      await assertNoHorizontalOverflow(page, 'desktop-1440-dark-providers');
+      await maybeShot(page, '02-desktop-1440-dark-providers-dual.png');
+      // Scroll dialog to inspect starred default gateway cards in dark + light
+      await page.getByTestId('provider-item-magpie-claude').scrollIntoViewIfNeeded();
+      await maybeShot(page, '02b-desktop-1440-dark-providers-cards.png');
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+      await maybeShot(page, '01b-desktop-1440-light-providers-cards.png');
+
+      // Mobile 390px Light + Dark visual checks on ProvidersDialog
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => {
+        document.documentElement.setAttribute('data-theme', 'light');
+        document.querySelector('[data-testid="providers-dialog"]')?.scrollTo(0, 0);
+      });
+      await assertNoHorizontalOverflow(page, 'mobile-390-light-providers');
+      await maybeShot(page, '03-mobile-390-light-providers-dual.png');
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+      await assertNoHorizontalOverflow(page, 'mobile-390-dark-providers');
+      await maybeShot(page, '04-mobile-390-dark-providers-dual.png');
+      await page.getByTestId('provider-item-magpie-codex').scrollIntoViewIfNeeded();
+      await maybeShot(page, '04b-mobile-390-dark-providers-cards.png');
+
+      // Close ProvidersDialog and switch back to Desktop 1440px
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+      await page.getByTestId('providers-dialog').getByRole('button', { name: '关闭' }).click();
+
+      // 3. Open NewSession -> auto-preselects magpie-codex (Codex) -> switch to Claude -> auto-preselects magpie-claude
+      await page.getByRole('button', { name: '新建', exact: true }).click();
+      const newSessionDialog = page.getByRole('dialog', { name: '新建会话' });
+      await newSessionDialog.waitFor();
+      await page.waitForFunction(() => {
+        const text =
+          document.querySelector('[data-testid="new-session-exec-trigger"]')?.textContent ?? '';
+        return text.includes('Magpie · Codex') || text.includes('Magpie · Claude');
+      });
+
+      await newSessionDialog.getByTestId('new-session-exec-trigger').click();
+      await page.getByTestId('exec-runtime-codex').click();
+      await page.getByTestId('exec-provider-default-magpie-codex').waitFor();
+      assert.equal(
+        await page.getByTestId('provider-option-magpie-codex').getAttribute('aria-checked'),
+        'true',
+      );
+      await page.getByRole('button', { name: 'Proxy GPT 5.4' }).waitFor();
+      await maybeShot(page, '05-desktop-1440-light-newsession-default.png');
+
+      // Switch runtime to Claude -> auto-preselects magpie-claude without manual provider touch
+      await page.getByTestId('exec-runtime-claude').click();
+      await page.getByTestId('exec-provider-default-magpie-claude').waitFor();
+      assert.equal(
+        await page.getByTestId('provider-option-magpie-claude').getAttribute('aria-checked'),
+        'true',
+      );
+      await page.getByRole('button', { name: 'Proxy Claude 4.5' }).waitFor();
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+      await page.waitForTimeout(250);
+      await maybeShot(page, '06-desktop-1440-dark-newsession-claude-default.png');
+
+      // Mobile 390px Dark check on NewSession
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(150);
+      await assertNoHorizontalOverflow(page, 'mobile-390-dark-newsession');
+      await maybeShot(page, '07-mobile-390-dark-newsession-default.png');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+
+      // Close execution panel and create Claude session using auto-selected default magpie-claude
+      await page.getByRole('button', { name: '完成配置' }).click();
+      const dirInput = newSessionDialog.locator('input[aria-label="本机工作目录"]');
+      await dirInput.fill(projectDir);
+      await dirInput.press('Escape');
+      await newSessionDialog.getByLabel('首条消息').fill('UI 默认双协议网关新建 Claude 会话验证');
+      await newSessionDialog.getByRole('button', { name: '创建并发送' }).click();
+      await page.getByTestId('thread-provider-badge').waitFor();
+      assert.equal(
+        await page.getByTestId('thread-provider-badge').textContent(),
+        'Magpie · Claude',
+      );
+
+      // Open NewSession again -> explicitly switch back to Native -> submit -> verify created session is Native!
+      await page.getByRole('button', { name: '新建', exact: true }).click();
+      await newSessionDialog.waitFor();
+      await newSessionDialog.getByTestId('new-session-exec-trigger').click();
+      await page.getByTestId('exec-runtime-codex').click();
+      await page.getByTestId('provider-option-native').click();
+      assert.equal(
+        await page.getByTestId('provider-option-native').getAttribute('aria-checked'),
+        'true',
+      );
+      await page.getByRole('button', { name: '完成配置' }).click();
+      const dirInput2 = newSessionDialog.locator('input[aria-label="本机工作目录"]');
+      await dirInput2.fill(projectDir);
+      await dirInput2.press('Escape');
+      await newSessionDialog.getByLabel('首条消息').fill('UI 手动切回原生新建 Codex 会话');
+      await newSessionDialog.getByRole('button', { name: '创建并发送' }).click();
+
+      // Wait for navigation to the newly created native Codex session and confirm NO proxy badge
+      await page.waitForFunction(() => location.hash.includes('codex-created-'));
+      await page.getByTestId('thread-title').waitFor();
+      assert.equal(
+        await page.getByTestId('thread-title').textContent(),
+        'UI 手动切回原生新建 Codex 会话',
+      );
+      assert.equal(await page.getByTestId('thread-provider-badge').count(), 0);
+
+      assert.deepEqual(pageErrors, [], 'unexpected browser page errors');
+      assert.deepEqual(failedApiResponses, [], 'unexpected failed /api/ responses');
+      await context.close();
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await nodeApp.close();
+    await hubApp.close();
+    await gateway.close();
+    await rm(hubDir, { recursive: true, force: true });
+    await rm(nodeDir, { recursive: true, force: true });
     await rm(projectDir, { recursive: true, force: true });
   }
 });

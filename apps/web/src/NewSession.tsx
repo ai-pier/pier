@@ -185,6 +185,7 @@ export function NewSession({
     pending.current?.modelSettings,
   );
   const [providerId, setProviderId] = useState(pending.current?.providerId ?? nativeProviderId);
+  const [providerTouched, setProviderTouched] = useState(Boolean(pending.current?.providerId));
   const [proxyModel, setProxyModel] = useState(pending.current?.proxyModel ?? '');
   const [pluginData, setData] = useState(initialPluginData ?? pending.current?.pluginData ?? {});
   const plugins = usePlugins();
@@ -245,9 +246,22 @@ export function NewSession({
           (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi)),
       )
     : [];
-  const activeProviderId = compatibleProviders.some((p) => p.id === providerId)
+  const defaultCompatibleProvider = useMemo(() => {
+    if (!supportedWireApis?.length) return undefined;
+    for (const wireApi of supportedWireApis) {
+      const match = compatibleProviders.find(
+        (p) => p.mode === 'proxy' && p.wireApi === wireApi && p.isDefault,
+      );
+      if (match) return match;
+    }
+    return undefined;
+  }, [compatibleProviders, supportedWireApis]);
+  const preferredProviderId = providerTouched
     ? providerId
-    : nativeProviderId;
+    : (defaultCompatibleProvider?.id ?? nativeProviderId);
+  const activeProviderId = compatibleProviders.some((p) => p.id === preferredProviderId)
+    ? preferredProviderId
+    : (defaultCompatibleProvider?.id ?? nativeProviderId);
   const activeProvider = compatibleProviders.find((p) => p.id === activeProviderId);
   const usingProxy = activeProvider?.mode === 'proxy';
   const runtimeOptions: RuntimeChoice[] = activeRuntimes.length
@@ -378,7 +392,9 @@ export function NewSession({
     setPermissionMode(undefined);
     setPermissionTouched(false);
     setModelSettings(undefined);
-    setProviderId(nativeProviderId);
+    if (!providerTouched) {
+      setProviderId(nativeProviderId);
+    }
     setProxyModel('');
     setPierMcp(false);
     changed();
@@ -437,15 +453,17 @@ export function NewSession({
           pluginData,
         } satisfies PendingCreation),
       );
+      const explicitNative = !usingProxy && Boolean(defaultCompatibleProvider);
       const effectiveSettings: ReplySettings | undefined = usingProxy
         ? {
             provider: activeProviderId,
             ...(proxyModel.trim() && { model: proxyModel.trim() }),
             ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
           }
-        : effectivePermissionMode || modelSettings
+        : explicitNative || effectivePermissionMode || modelSettings
           ? {
               ...modelSettings,
+              ...(explicitNative && { provider: nativeProviderId }),
               ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
             }
           : undefined;
@@ -476,11 +494,15 @@ export function NewSession({
       }
       sessionStorage.removeItem(key);
       await discardImages(photos);
-      if (effectiveSettings && !usingProxy)
-        saveDraft(receipt.sessionId, {
-          text: '',
-          settings: effectiveSettings,
-        });
+      if (effectiveSettings && !usingProxy) {
+        const { provider: _omitProvider, ...replyDraftSettings } = effectiveSettings;
+        if (Object.keys(replyDraftSettings).length > 0) {
+          saveDraft(receipt.sessionId, {
+            text: '',
+            settings: replyDraftSettings,
+          });
+        }
+      }
       onCreated?.(receipt.sessionId);
       navigate(receipt.sessionId);
       close();
@@ -581,7 +603,9 @@ export function NewSession({
                   setPermissionMode(undefined);
                   setPermissionTouched(false);
                   setModelSettings(undefined);
-                  setProviderId(nativeProviderId);
+                  if (!providerTouched) {
+                    setProviderId(nativeProviderId);
+                  }
                   setProxyModel('');
                   setAgent('');
                   changed();
@@ -835,6 +859,7 @@ export function NewSession({
                     supportedWireApis?.length
                       ? (profile) => {
                           setProviderId(profile.id);
+                          setProviderTouched(true);
                           setProxyModel(
                             profile.mode === 'proxy' ? (profile.defaultModel ?? '') : '',
                           );

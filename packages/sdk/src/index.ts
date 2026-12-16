@@ -78,6 +78,7 @@ import type {
   LiveConversation,
   Operation,
   ProbeProviderDraftInput,
+  ProviderDefaults,
   ProviderProbeResult,
   ProviderProfile,
   ProviderWireApi,
@@ -150,6 +151,7 @@ export type {
   TurnDelivery,
   PermissionMode,
   ProviderWireApi,
+  ProviderDefaults,
   ProviderProfile,
   UpsertProviderInput,
   ProbeProviderDraftInput,
@@ -854,6 +856,28 @@ export class PierClient {
     return this.request<ProviderProfile[]>('/api/providers' + (query.size ? '?' + query : ''), {
       signal: options.signal,
     });
+  }
+  providerDefaults(options: { deviceId?: string; signal?: AbortSignal } = {}) {
+    const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
+    return this.request<{ defaults: ProviderDefaults }>('/api/providers/defaults' + query, {
+      signal: options.signal,
+    });
+  }
+  setProviderDefault(
+    wireApi: ProviderWireApi,
+    providerId: string | null,
+    options: { deviceId?: string; signal?: AbortSignal } = {},
+  ) {
+    const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
+    return this.request<{ defaults: ProviderDefaults }>(
+      '/api/providers/defaults/' + encodeURIComponent(wireApi) + query,
+      {
+        signal: options.signal,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId }),
+      },
+    );
   }
   upsertProvider(input: UpsertProviderInput, options: { signal?: AbortSignal } = {}) {
     const { id, ...body } = input;

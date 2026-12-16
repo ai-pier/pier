@@ -133,6 +133,7 @@ export function PierNewSessionDialog({
   const [cwd, setCwd] = useState(initialCwd);
   const [text, setText] = useState(initialText);
   const [providerId, setProviderId] = useState(sourceSettings?.provider ?? nativeProviderId);
+  const [providerTouched, setProviderTouched] = useState(Boolean(sourceSettings?.provider));
   const [model, setModel] = useState(sourceSettings?.model ?? '');
   const [effort, setEffort] = useState(sourceSettings?.effort ?? '');
   const [permissionMode, setPermissionMode] = useState<string | undefined>(undefined);
@@ -278,9 +279,24 @@ export function PierNewSessionDialog({
     );
   }, [providers, selectedRuntime?.supportedWireApis]);
 
-  const activeProviderId = compatibleProviders.some((p) => p.id === providerId)
+  const defaultCompatibleProvider = useMemo(() => {
+    const supportedWireApis = selectedRuntime?.supportedWireApis;
+    if (!supportedWireApis?.length) return undefined;
+    for (const wireApi of supportedWireApis) {
+      const match = compatibleProviders.find(
+        (p) => p.mode === 'proxy' && p.wireApi === wireApi && p.isDefault,
+      );
+      if (match) return match;
+    }
+    return undefined;
+  }, [compatibleProviders, selectedRuntime?.supportedWireApis]);
+
+  const preferredProviderId = providerTouched
     ? providerId
-    : nativeProviderId;
+    : (defaultCompatibleProvider?.id ?? nativeProviderId);
+  const activeProviderId = compatibleProviders.some((p) => p.id === preferredProviderId)
+    ? preferredProviderId
+    : (defaultCompatibleProvider?.id ?? nativeProviderId);
   const activeProvider = compatibleProviders.find((p) => p.id === activeProviderId);
   const usingProxy = activeProvider?.mode === 'proxy';
 
@@ -291,6 +307,7 @@ export function PierNewSessionDialog({
       (!sourceAgent || sourceAgent === agent) && (sourceDeviceId ?? '') === (deviceId || '');
     if (!sameTarget) {
       setProviderId(nativeProviderId);
+      setProviderTouched(false);
       setModel('');
       setEffort('');
     }
@@ -379,8 +396,13 @@ export function PierNewSessionDialog({
     setSubmitting(true);
     setError('');
     try {
+      const explicitNative = !usingProxy && Boolean(defaultCompatibleProvider);
       const settings = compactReplySettings({
-        ...(usingProxy && { provider: activeProviderId }),
+        ...(usingProxy
+          ? { provider: activeProviderId }
+          : explicitNative
+            ? { provider: nativeProviderId }
+            : {}),
         ...(model.trim() && { model: model.trim() }),
         ...(!usingProxy && effort && { effort }),
         ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
@@ -479,7 +501,7 @@ export function PierNewSessionDialog({
                   setPendingPermission(null);
                   setModel('');
                   setEffort('');
-                  setProviderId(nativeProviderId);
+                  if (!providerTouched) setProviderId(nativeProviderId);
                   setRequestId(makeUuid());
                 }}
               >
@@ -515,7 +537,7 @@ export function PierNewSessionDialog({
                 setPendingPermission(null);
                 setModel('');
                 setEffort('');
-                setProviderId(nativeProviderId);
+                if (!providerTouched) setProviderId(nativeProviderId);
                 setRequestId(makeUuid());
               }}
             >
@@ -563,6 +585,7 @@ export function PierNewSessionDialog({
                   const nextId = e.target.value;
                   const nextProvider = compatibleProviders.find((p) => p.id === nextId);
                   setProviderId(nextId);
+                  setProviderTouched(true);
                   setModel(nextProvider?.mode === 'proxy' ? (nextProvider.defaultModel ?? '') : '');
                   setEffort('');
                   setRequestId(makeUuid());
@@ -570,7 +593,17 @@ export function PierNewSessionDialog({
               >
                 {compatibleProviders.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.mode === 'native' ? (isEn ? 'Native (Default)' : '原生（默认）') : p.label}
+                    {p.mode === 'native'
+                      ? defaultCompatibleProvider
+                        ? isEn
+                          ? 'Native'
+                          : '原生'
+                        : isEn
+                          ? 'Native (Default)'
+                          : '原生（默认）'
+                      : p.isDefault
+                        ? `${p.label}${isEn ? ' (Default)' : '（默认）'}`
+                        : p.label}
                   </option>
                 ))}
               </select>

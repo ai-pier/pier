@@ -10,7 +10,9 @@ import {
   type EventKind,
   type Message,
   type Operation,
+  type ProviderDefaults,
   type ProviderProfile,
+  type ProviderWireApi,
   type ReplyImage,
   type ReplySettings,
   type RuntimeSource,
@@ -975,6 +977,8 @@ export function createExampleSource(
     ],
   ]);
 
+  const demoProviderDefaults: ProviderDefaults = {};
+
   function listDemoProviders(wireApi?: string): ProviderProfile[] {
     const native: ProviderProfile = {
       id: 'native',
@@ -983,7 +987,12 @@ export function createExampleSource(
       source: 'native',
       hasCredentials: true,
     };
-    const proxies = [...demoProviders.values()].filter((p) => !wireApi || p.wireApi === wireApi);
+    const proxies = [...demoProviders.values()]
+      .filter((p) => !wireApi || p.wireApi === wireApi)
+      .map((p) => ({
+        ...p,
+        isDefault: Boolean(p.wireApi && demoProviderDefaults[p.wireApi] === p.id),
+      }));
     return [native, ...proxies];
   }
 
@@ -1123,6 +1132,19 @@ export function createExampleSource(
         });
       if (path === '/api/providers' && method === 'GET')
         return json(listDemoProviders(url.searchParams.get('wireApi') ?? undefined));
+      if (path === '/api/providers/defaults' && method === 'GET')
+        return json({ defaults: { ...demoProviderDefaults } });
+      const defaultMatch = /^\/api\/providers\/defaults\/([^/]+)$/.exec(path);
+      if (defaultMatch && method === 'PUT') {
+        const wireApi = decodeURIComponent(defaultMatch[1]) as ProviderWireApi;
+        const body = data() as { providerId: string | null };
+        if (!body.providerId || body.providerId === 'native') {
+          delete demoProviderDefaults[wireApi];
+        } else {
+          demoProviderDefaults[wireApi] = body.providerId;
+        }
+        return json({ defaults: { ...demoProviderDefaults } });
+      }
       if (path === '/api/providers/probe' && method === 'POST') {
         const body = data() as { wireApi?: string; baseUrl?: string };
         return json({
@@ -1173,6 +1195,9 @@ export function createExampleSource(
         }
         if (method === 'DELETE' && !action) {
           demoProviders.delete(providerId);
+          for (const key of Object.keys(demoProviderDefaults) as ProviderWireApi[]) {
+            if (demoProviderDefaults[key] === providerId) delete demoProviderDefaults[key];
+          }
           return json({ ok: true });
         }
         if (method === 'POST' && action === 'probe') {

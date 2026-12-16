@@ -86,7 +86,7 @@ const knownPermissionLabels: Record<string, string> = {
 function wireLabel(wireApi?: string) {
   if (wireApi === 'openai-responses') return 'Responses';
   if (wireApi === 'anthropic-messages') return 'Messages';
-  if (wireApi === 'openai-chat-completions') return 'Chat';
+  if (wireApi === 'openai-chat' || wireApi === 'openai-chat-completions') return 'Chat';
   return wireApi ?? '';
 }
 
@@ -591,50 +591,78 @@ export function ExecutionPanel({
                           role="radiogroup"
                           aria-label="模型通道选项"
                         >
-                          {providers.map((profile) => {
-                            const checked = providerId === profile.id;
-                            const isCurrent = currentProviderId === profile.id;
-                            const isProxyProfile = profile.mode === 'proxy';
-                            return (
-                              <button
-                                key={profile.id}
-                                type="button"
-                                role="menuitemradio"
-                                aria-checked={checked}
-                                data-testid={`provider-option-${profile.id}`}
-                                className={'exec-item is-compact' + (checked ? ' is-active' : '')}
-                                onClick={() => {
-                                  if (mode === 'session') setOpen(false);
-                                  onSelectProvider?.(profile);
-                                }}
-                              >
-                                <span className="exec-item-copy">
-                                  <span className="exec-item-row">
-                                    {isProxyProfile && (
-                                      <span className="ctrl-dot is-proxy" aria-hidden="true" />
-                                    )}
-                                    <strong>
-                                      {isProxyProfile ? profile.label : '原生（默认）'}
-                                    </strong>
-                                    {profile.wireApi && (
-                                      <span className="ctrl-micro-tag">
-                                        {wireLabel(profile.wireApi)}
-                                      </span>
-                                    )}
-                                    {isCurrent && forkArmed && (
-                                      <span className="ctrl-micro-tag">原会话</span>
+                          {(() => {
+                            const hasProxyDefault = providers.some(
+                              (p) => p.mode === 'proxy' && p.isDefault,
+                            );
+                            const orderedProviders = hasProxyDefault
+                              ? [
+                                  ...providers.filter((p) => p.mode === 'proxy' && p.isDefault),
+                                  ...providers.filter((p) => p.mode === 'native'),
+                                  ...providers.filter((p) => p.mode === 'proxy' && !p.isDefault),
+                                ]
+                              : providers;
+                            return orderedProviders.map((profile) => {
+                              const checked = providerId === profile.id;
+                              const isCurrent = currentProviderId === profile.id;
+                              const isProxyProfile = profile.mode === 'proxy';
+                              return (
+                                <button
+                                  key={profile.id}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={checked}
+                                  data-testid={`provider-option-${profile.id}`}
+                                  className={'exec-item is-compact' + (checked ? ' is-active' : '')}
+                                  onClick={() => {
+                                    if (mode === 'session') setOpen(false);
+                                    onSelectProvider?.(profile);
+                                  }}
+                                >
+                                  <span className="exec-item-copy">
+                                    <span className="exec-item-row">
+                                      {isProxyProfile && (
+                                        <span className="ctrl-dot is-proxy" aria-hidden="true" />
+                                      )}
+                                      <strong>
+                                        {isProxyProfile
+                                          ? profile.label
+                                          : hasProxyDefault
+                                            ? isEn
+                                              ? 'Native'
+                                              : '原生'
+                                            : isEn
+                                              ? 'Native (Default)'
+                                              : '原生（默认）'}
+                                      </strong>
+                                      {isProxyProfile && profile.isDefault && (
+                                        <span
+                                          className="ctrl-micro-tag is-default"
+                                          data-testid={`exec-provider-default-${profile.id}`}
+                                        >
+                                          {isEn ? 'Default' : '默认'}
+                                        </span>
+                                      )}
+                                      {profile.wireApi && (
+                                        <span className="ctrl-micro-tag">
+                                          {wireLabel(profile.wireApi)}
+                                        </span>
+                                      )}
+                                      {isCurrent && forkArmed && (
+                                        <span className="ctrl-micro-tag">原会话</span>
+                                      )}
+                                    </span>
+                                    {isProxyProfile && profile.baseUrl && (
+                                      <small className="ctrl-mono-sub">
+                                        {hostFromUrl(profile.baseUrl)}
+                                      </small>
                                     )}
                                   </span>
-                                  {isProxyProfile && profile.baseUrl && (
-                                    <small className="ctrl-mono-sub">
-                                      {hostFromUrl(profile.baseUrl)}
-                                    </small>
-                                  )}
-                                </span>
-                                {checked && <Icon name="check" size={14} />}
-                              </button>
-                            );
-                          })}
+                                  {checked && <Icon name="check" size={14} />}
+                                </button>
+                              );
+                            });
+                          })()}
                         </div>
                       </div>
                     )}

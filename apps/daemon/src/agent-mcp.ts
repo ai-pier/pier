@@ -269,7 +269,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     {
       title: '列出可用模型通道与代理网关',
       description:
-        '列出内置原生通道、已安装插件扩展通道及本机自定义代理 API 网关（绝不返回明文 API Key）。可按 agent 或 wireApi 过滤。',
+        '列出内置原生通道、已安装插件扩展通道及本机自定义代理 API 网关（含每项的 isDefault 标记及各协议 defaults 默认映射，绝不返回明文 API Key）。可按 agent 或 wireApi 过滤。',
       inputSchema: agentToolInputs.providers_list,
       annotations: readOnly,
     },
@@ -391,7 +391,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     {
       title: '新增或更新自定义代理模型通道',
       description:
-        '新增或更新自定义代理 API 网关配置（默认 verify: true 先向上游验证连通性与鉴权，通过后写入本机 0600 providers.json，绝不修改原生 CLI 配置；推荐使用 apiKeyEnv 引用环境变量）。扩展托管通道不可覆盖。',
+        '新增或更新自定义代理 API 网关配置（默认 verify: true 先向上游验证连通性与鉴权，通过后写入本机 0600 providers.json，绝不修改原生 CLI 配置；推荐使用 apiKeyEnv 引用环境变量；可选传 setDefault: true 同时设为该协议默认网关）。扩展托管通道不可覆盖。',
       inputSchema: agentToolInputs.provider_upsert,
       annotations: {
         readOnlyHint: false,

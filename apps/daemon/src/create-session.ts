@@ -4,6 +4,7 @@ import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import type { SendJournal } from './journal.ts';
 import type { EventStore } from './event-store.ts';
+import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
 import { settingsSchema } from './device-wire.ts';
 
@@ -32,17 +33,26 @@ export async function createNativeSession(
   events: EventStore,
   request: CreateSession,
   expectedSession?: string,
+  providers?: ProviderStore,
 ) {
   const { agent, cwd, text, requestId, images, settings, pierMcp } = request;
   if (!text.trim() && !images?.length)
     throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+  let effectiveSettings = settings;
+  if (effectiveSettings?.provider === undefined && providers) {
+    const runtime = service.runtimeSources().find((rt) => rt.id === agent && rt.canCreate);
+    const defaultProvider = providers.defaultForWireApis(runtime?.supportedWireApis);
+    if (defaultProvider) {
+      effectiveSettings = { ...effectiveSettings, provider: defaultProvider };
+    }
+  }
   const prepared = await service.prepareCreate(
     agent,
     cwd,
     requestId,
     text,
     images,
-    settings,
+    effectiveSettings,
     pierMcp,
   );
   if (expectedSession && prepared.session !== expectedSession)
@@ -59,7 +69,7 @@ export async function createNativeSession(
       cwd: prepared.cwd,
       kind: 'message',
       images: images?.length ? await validateReplyImages(images) : undefined,
-      settings,
+      settings: effectiveSettings,
       creation: true,
       pierMcp,
     },

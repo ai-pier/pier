@@ -601,6 +601,7 @@ export class DeviceNode {
           this.events,
           creation,
           expectedSession,
+          this.providers,
         );
       },
     );
@@ -691,6 +692,24 @@ export class DeviceNode {
                 hasCredentials: true,
               },
             ],
+    );
+    serve('providerDefaults', z.object({}).strict(), async () =>
+      this.providers ? this.providers.getDefaults() : {},
+    );
+    serve(
+      'setProviderDefault',
+      z
+        .object({
+          wireApi: z.enum(providerWireApis),
+          providerId: z.string().regex(providerIdPattern).nullable(),
+        })
+        .strict(),
+      async (p) => {
+        if (!this.providers) {
+          throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
+        }
+        return this.providers.setDefaultForWireApi(p.wireApi, p.providerId);
+      },
     );
     serve(
       'providerModels',

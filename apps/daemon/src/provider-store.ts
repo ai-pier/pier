@@ -11,6 +11,7 @@ import {
   providerWireApis,
   type Agent,
   type ProbeProviderDraftInput,
+  type ProviderDefaults,
   type ProviderProbeResult,
   type ProviderProfile,
   type ProviderTranslator,
@@ -203,6 +204,7 @@ interface RegisteredExtensionProvider {
 
 export class ProviderStore {
   readonly file: string;
+  readonly defaultsFile: string;
   private readonly env: Readonly<NodeJS.ProcessEnv>;
   private readonly translators: ProviderTranslator[] = [];
   private readonly extensionProviders = new Map<string, RegisteredExtensionProvider>();
@@ -217,6 +219,7 @@ export class ProviderStore {
     if (configured && !isAbsolute(configured))
       throw new Error('PIER_PROVIDERS_CONFIG must be an absolute path');
     this.file = configured ?? join(stateDir, 'providers.json');
+    this.defaultsFile = join(dirname(this.file), 'provider-defaults.json');
     this.env = env;
   }
 
@@ -283,6 +286,142 @@ export class ProviderStore {
     renameSync(temp, this.file);
   }
 
+  private readRawDefaults(): ProviderDefaults {
+    if (!existsSync(this.defaultsFile)) return {};
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(this.defaultsFile, 'utf8'));
+    } catch {
+      return {};
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: ProviderDefaults = {};
+    for (const wireApi of providerWireApis) {
+      const value = (raw as Record<string, unknown>)[wireApi];
+      if (typeof value !== 'string') continue;
+      const id = value.trim().toLowerCase();
+      if (providerIdPattern.test(id) && id !== nativeProviderId) {
+        out[wireApi] = id;
+      }
+    }
+    return out;
+  }
+
+  private writeDefaults(defaults: ProviderDefaults) {
+    mkdirSync(dirname(this.defaultsFile), { recursive: true, mode: 0o700 });
+    const temp = this.defaultsFile + '.' + randomBytes(6).toString('hex') + '.tmp';
+    writeFileSync(temp, JSON.stringify(defaults, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(temp, 0o600);
+    renameSync(temp, this.defaultsFile);
+  }
+
+  private activeProxyMap(): Map<string, StoredProvider> {
+    const map = new Map<string, StoredProvider>();
+    for (const entry of this.readAll()) {
+      map.set(entry.id, entry);
+    }
+    for (const [id, ext] of this.extensionProviders) {
+      map.set(id, ext.normalized);
+    }
+    return map;
+  }
+
+  private findProxyEntry(id: string): StoredProvider | undefined {
+    const ext = this.extensionProviders.get(id);
+    if (ext) return ext.normalized;
+    return this.readAll().find((item) => item.id === id);
+  }
+
+  private pruneDefaultsForProvider(providerId: string, keepWireApi?: ProviderWireApi) {
+    if (!existsSync(this.defaultsFile)) return;
+    const raw = this.readRawDefaults();
+    let changed = false;
+    for (const wireApi of providerWireApis) {
+      if (raw[wireApi] === providerId && wireApi !== keepWireApi) {
+        delete raw[wireApi];
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.writeDefaults(raw);
+    }
+  }
+
+  getDefaults(): ProviderDefaults {
+    const raw = this.readRawDefaults();
+    const active = this.activeProxyMap();
+    const valid: ProviderDefaults = {};
+    for (const wireApi of providerWireApis) {
+      const id = raw[wireApi];
+      if (!id) continue;
+      const entry = active.get(id);
+      if (entry && entry.wireApi === wireApi) {
+        valid[wireApi] = id;
+      }
+    }
+    return valid;
+  }
+
+  setDefault(providerId: string): ProviderDefaults {
+    const id = providerId.trim().toLowerCase();
+    if (!providerIdPattern.test(id) || id === nativeProviderId) {
+      throw new PierError(
+        'invalid_provider',
+        '请指定有效的代理模型通道 ID（恢复原生请清除对应协议的默认设置）。',
+        400,
+      );
+    }
+    const entry = this.findProxyEntry(id);
+    if (!entry) {
+      throw new PierError('provider_not_found', `未找到模型通道「${id}」。`, 404);
+    }
+    return this.setDefaultForWireApi(entry.wireApi, entry.id);
+  }
+
+  setDefaultForWireApi(wireApi: ProviderWireApi, providerId: string | null): ProviderDefaults {
+    if (!providerWireApis.includes(wireApi)) {
+      throw new PierError('invalid_provider', '不支持的协议类型。', 400);
+    }
+    const next = this.getDefaults();
+    if (
+      providerId === null ||
+      providerId.trim() === '' ||
+      providerId.trim().toLowerCase() === nativeProviderId
+    ) {
+      delete next[wireApi];
+      this.writeDefaults(next);
+      return next;
+    }
+    const id = providerId.trim().toLowerCase();
+    if (!providerIdPattern.test(id)) {
+      throw new PierError('invalid_provider', '通道 ID 格式无效。', 400);
+    }
+    const entry = this.findProxyEntry(id);
+    if (!entry) {
+      throw new PierError('provider_not_found', `未找到模型通道「${id}」。`, 404);
+    }
+    if (entry.wireApi !== wireApi) {
+      throw new PierError(
+        'provider_wire_mismatch',
+        `通道「${entry.label}」使用 ${entry.wireApi} 协议，无法设为 ${wireApi} 协议的默认网关。`,
+        409,
+      );
+    }
+    next[wireApi] = entry.id;
+    this.writeDefaults(next);
+    return next;
+  }
+
+  defaultForWireApis(supportedWireApis?: readonly ProviderWireApi[]): string | undefined {
+    if (!supportedWireApis?.length) return undefined;
+    const defaults = this.getDefaults();
+    for (const wireApi of supportedWireApis) {
+      const id = defaults[wireApi];
+      if (id) return id;
+    }
+    return undefined;
+  }
+
   private resolveSecret(entry: StoredProvider): string | undefined {
     if (entry.apiKey) return entry.apiKey;
     if (entry.apiKeyEnv) {
@@ -297,6 +436,7 @@ export class ProviderStore {
     meta: { source: 'custom' | 'extension'; extensionId?: string; hasCredentials?: boolean } = {
       source: 'custom',
     },
+    defaults: ProviderDefaults = {},
   ): ProviderProfile {
     return {
       id: entry.id,
@@ -312,6 +452,7 @@ export class ProviderStore {
       ...(entry.apiKeyEnv && { apiKeyEnv: entry.apiKeyEnv }),
       ...(entry.agents?.length && { agents: entry.agents }),
       hasCredentials: meta.hasCredentials ?? !!this.resolveSecret(entry),
+      isDefault: defaults[entry.wireApi] === entry.id,
     };
   }
 
@@ -333,35 +474,45 @@ export class ProviderStore {
   }
 
   list(filter?: { agent?: Agent; wireApis?: readonly ProviderWireApi[] }): ProviderProfile[] {
+    const defaults = this.getDefaults();
     const extProfiles = [...this.extensionProviders.values()]
       .filter(({ normalized }) => this.matchesFilter(normalized, filter))
       .map(({ extensionId, normalized, definition }) =>
-        this.toPublic(normalized, {
-          source: 'extension',
-          extensionId,
-          hasCredentials: typeof definition.resolveCredentials === 'function',
-        }),
+        this.toPublic(
+          normalized,
+          {
+            source: 'extension',
+            extensionId,
+            hasCredentials: typeof definition.resolveCredentials === 'function',
+          },
+          defaults,
+        ),
       );
     const customProfiles = this.readAll()
       .filter(
         (entry) => !this.extensionProviders.has(entry.id) && this.matchesFilter(entry, filter),
       )
-      .map((entry) => this.toPublic(entry, { source: 'custom' }));
+      .map((entry) => this.toPublic(entry, { source: 'custom' }, defaults));
     return [nativeProfile, ...extProfiles, ...customProfiles];
   }
 
   get(id: string): ProviderProfile | undefined {
     if (id === nativeProviderId) return nativeProfile;
+    const defaults = this.getDefaults();
     const ext = this.extensionProviders.get(id);
     if (ext) {
-      return this.toPublic(ext.normalized, {
-        source: 'extension',
-        extensionId: ext.extensionId,
-        hasCredentials: typeof ext.definition.resolveCredentials === 'function',
-      });
+      return this.toPublic(
+        ext.normalized,
+        {
+          source: 'extension',
+          extensionId: ext.extensionId,
+          hasCredentials: typeof ext.definition.resolveCredentials === 'function',
+        },
+        defaults,
+      );
     }
     const found = this.readAll().find((item) => item.id === id);
-    return found ? this.toPublic(found, { source: 'custom' }) : undefined;
+    return found ? this.toPublic(found, { source: 'custom' }, defaults) : undefined;
   }
 
   upsert(input: UpsertProviderInput): ProviderProfile {
@@ -382,8 +533,9 @@ export class ProviderStore {
     if (existingIndex >= 0) entries[existingIndex] = normalized;
     else entries.push(normalized);
     this.writeAll(entries);
+    this.pruneDefaultsForProvider(id, normalized.wireApi);
     this.modelCache.delete(id);
-    return this.toPublic(normalized, { source: 'custom' });
+    return this.toPublic(normalized, { source: 'custom' }, this.getDefaults());
   }
 
   remove(id: string): boolean {
@@ -399,6 +551,7 @@ export class ProviderStore {
     const next = entries.filter((item) => item.id !== id);
     if (next.length === entries.length) return false;
     this.writeAll(next);
+    this.pruneDefaultsForProvider(id);
     this.modelCache.delete(id);
     return true;
   }
@@ -409,6 +562,7 @@ export class ProviderStore {
     apiKey?: string;
     extension?: RegisteredExtensionProvider;
   }> {
+    const defaults = this.getDefaults();
     const ext = this.extensionProviders.get(providerId);
     if (ext) {
       const dynamic = await ext.definition.resolveCredentials?.();
@@ -426,11 +580,15 @@ export class ProviderStore {
       };
       return {
         entry,
-        profile: this.toPublic(entry, {
-          source: 'extension',
-          extensionId: ext.extensionId,
-          hasCredentials: Boolean(apiKey || ext.definition.resolveCredentials),
-        }),
+        profile: this.toPublic(
+          entry,
+          {
+            source: 'extension',
+            extensionId: ext.extensionId,
+            hasCredentials: Boolean(apiKey || ext.definition.resolveCredentials),
+          },
+          defaults,
+        ),
         ...(apiKey && { apiKey }),
         extension: ext,
       };
@@ -440,7 +598,11 @@ export class ProviderStore {
     const apiKey = this.resolveSecret(found);
     return {
       entry: found,
-      profile: this.toPublic(found, { source: 'custom', hasCredentials: Boolean(apiKey) }),
+      profile: this.toPublic(
+        found,
+        { source: 'custom', hasCredentials: Boolean(apiKey) },
+        defaults,
+      ),
       ...(apiKey && { apiKey }),
     };
   }
