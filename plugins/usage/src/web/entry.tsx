@@ -24,13 +24,14 @@ export function register(host: PierWebPluginHost) {
     requestJson: <T,>(path: string, init?: RequestInit) => host.request<T>(path, init),
   };
 
-  // 1. Primary navigation full-screen workspace dashboard view
+  // 1. Primary navigation full-screen workspace dashboard view (grouped in secondary "More" menu)
   const unregisterView = host.registerWorkspaceView({
     id: 'dashboard',
     title: { zh: '用量', en: 'Usage' },
     description: { zh: '多通道 Token 用量看板', en: 'Multi-channel token usage dashboard' },
     icon: 'barChart',
     order: 30,
+    placement: 'secondary',
     mount(container, initialCtx) {
       const root = createRoot(container, {
         onUncaughtError: () => console.error('Pier usage dashboard render failed'),

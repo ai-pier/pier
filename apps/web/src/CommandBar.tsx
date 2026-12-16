@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
 import { BrandMark } from './AgentLogo.tsx';
@@ -12,6 +12,8 @@ import {
   type useSendMode,
   type ThemeMode,
 } from './orchestration.ts';
+
+const MAX_PRIMARY_PLUGIN_VIEWS = 3;
 
 function localizedText(value: string | { zh: string; en: string }, isEn: boolean): string {
   return typeof value === 'string' ? value : isEn ? value.en : value.zh;
@@ -51,27 +53,109 @@ export function CommandBar({
   );
   const hasRunning = sessions.some(isRunningSession);
   const pluginViews = plugins.listWorkspaceViews();
+  const { primaryPluginViews, secondaryPluginViews } = useMemo(() => {
+    const primaryCandidates = pluginViews.filter((entry) => entry.view.placement !== 'secondary');
+    return {
+      primaryPluginViews: primaryCandidates.slice(0, MAX_PRIMARY_PLUGIN_VIEWS),
+      secondaryPluginViews: [
+        ...primaryCandidates.slice(MAX_PRIMARY_PLUGIN_VIEWS),
+        ...pluginViews.filter((entry) => entry.view.placement === 'secondary'),
+      ],
+    };
+  }, [pluginViews]);
+  const isSecondaryViewActive = secondaryPluginViews.some((entry) => entry.key === view);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [moreStyle, setMoreStyle] = useState<CSSProperties | undefined>(undefined);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const settings = useRef<HTMLDialogElement>(null);
   const palette = useRef<HTMLDialogElement>(null);
   const paletteInput = useRef<HTMLInputElement>(null);
   const registeredCommands = plugins.getRegisteredCommands();
-  const hasCommands = registeredCommands.length > 0;
+  const paletteCommands = useMemo<readonly PierRegisteredCommand[]>(() => {
+    if (!secondaryPluginViews.length) return registeredCommands;
+    const existingKeys = new Set(registeredCommands.map((cmd) => cmd.key));
+    const viewCommands: PierRegisteredCommand[] = [];
+    for (const entry of secondaryPluginViews) {
+      const key = `${entry.pluginId}:open-workspace-view:${entry.view.id}`;
+      if (existingKeys.has(key)) continue;
+      const title = localizedText(entry.view.title, isEn);
+      const desc = entry.view.description ? localizedText(entry.view.description, isEn) : undefined;
+      viewCommands.push({
+        id: `open-workspace-view:${entry.view.id}`,
+        key,
+        pluginId: entry.pluginId,
+        title,
+        subtitle: desc && desc !== title ? desc : undefined,
+        group: isEn ? 'Views' : '工作区',
+        run: () => onChangeView(entry.key),
+      });
+    }
+    return [...registeredCommands, ...viewCommands];
+  }, [registeredCommands, secondaryPluginViews, isEn, onChangeView]);
+  const hasCommands = paletteCommands.length > 0;
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const filteredCommands = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
-    if (!q) return registeredCommands;
-    return registeredCommands.filter(
+    if (!q) return paletteCommands;
+    return paletteCommands.filter(
       (cmd) =>
         cmd.title.toLowerCase().includes(q) ||
         (cmd.subtitle?.toLowerCase().includes(q) ?? false) ||
         (cmd.group?.toLowerCase().includes(q) ?? false) ||
-        cmd.id.toLowerCase().includes(q),
+        cmd.id.toLowerCase().includes(q) ||
+        cmd.pluginId.toLowerCase().includes(q),
     );
-  }, [registeredCommands, paletteQuery]);
+  }, [paletteCommands, paletteQuery]);
+
+  useEffect(() => {
+    if (!secondaryPluginViews.length && moreOpen) setMoreOpen(false);
+  }, [secondaryPluginViews.length, moreOpen]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!moreBtnRef.current?.contains(target) && !moreMenuRef.current?.contains(target)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMoreOpen(false);
+        moreBtnRef.current?.focus();
+      }
+    };
+    const onResize = () => setMoreOpen(false);
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [moreOpen]);
+
+  useLayoutEffect(() => {
+    if (!moreOpen || !moreBtnRef.current || typeof window === 'undefined') return;
+    const rect = moreBtnRef.current.getBoundingClientRect();
+    const isMobile = window.innerWidth <= 760;
+    if (isMobile) {
+      const menuWidth = Math.min(220, window.innerWidth - 16);
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
+      setMoreStyle({ top: `${Math.round(rect.bottom + 6)}px`, left: `${Math.round(left)}px` });
+    } else {
+      const bottom = Math.max(12, window.innerHeight - rect.bottom);
+      setMoreStyle({ left: `${Math.round(rect.right + 8)}px`, bottom: `${Math.round(bottom)}px` });
+    }
+  }, [moreOpen]);
 
   const openPalette = () => {
+    setMoreOpen(false);
     setPaletteQuery('');
     setPaletteIndex(0);
     if (palette.current && !palette.current.open) {
@@ -90,12 +174,12 @@ export function CommandBar({
     if (!hasCommands) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
-      if (
+      const isPaletteShortcut =
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
-        event.shiftKey &&
-        event.key.toLowerCase() === 'p'
-      ) {
+        ((event.shiftKey && event.key.toLowerCase() === 'p') ||
+          (!event.shiftKey && event.key.toLowerCase() === 'k'));
+      if (isPaletteShortcut) {
         event.preventDefault();
         if (palette.current?.open) {
           palette.current.close();
@@ -138,20 +222,22 @@ export function CommandBar({
           )}
         </button>
 
-        <button
-          type="button"
-          role="tab"
-          className="rail-btn"
-          aria-selected={view === 'mesh'}
-          aria-label={isEn ? 'Mesh Collaboration' : '网状协作'}
-          title={isEn ? 'All-to-All Mesh Collaboration' : '全会话网状协作（Mesh）'}
-          onClick={() => onChangeView('mesh')}
-        >
-          <Icon name="network" size={16} />
-          <span className="rail-label">{isEn ? 'Mesh' : '协作网'}</span>
-        </button>
+        {demo && (
+          <button
+            type="button"
+            role="tab"
+            className="rail-btn"
+            aria-selected={view === 'mesh'}
+            aria-label={isEn ? 'Mesh Collaboration' : '网状协作'}
+            title={isEn ? 'All-to-All Mesh Collaboration' : '全会话网状协作（Mesh）'}
+            onClick={() => onChangeView('mesh')}
+          >
+            <Icon name="network" size={16} />
+            <span className="rail-label">{isEn ? 'Mesh' : '协作网'}</span>
+          </button>
+        )}
 
-        {pluginViews.map((entry) => {
+        {primaryPluginViews.map((entry) => {
           const title = localizedText(entry.view.title, isEn);
           const desc = entry.view.description ? localizedText(entry.view.description, isEn) : title;
           const iconName = hasIconName(entry.view.icon) ? entry.view.icon : 'layers';
@@ -300,7 +386,26 @@ export function CommandBar({
         </dialog>
       )}
 
-      <div className="nav-rail-group">
+      <div className="nav-rail-group nav-rail-utilities">
+        {secondaryPluginViews.length > 0 && (
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={'rail-btn' + (isSecondaryViewActive || moreOpen ? ' is-active' : '')}
+            onClick={() => setMoreOpen((prev) => !prev)}
+            aria-label={isEn ? 'More views' : '更多视图'}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            title={isEn ? 'More workspace views' : '更多工作区视图'}
+            data-testid="nav-more-views-trigger"
+            data-active={isSecondaryViewActive ? 'true' : undefined}
+          >
+            <Icon name="more" size={16} />
+            <span className="rail-label">{isEn ? 'More' : '更多'}</span>
+            {isSecondaryViewActive && <span className="rail-btn-dot is-live" />}
+          </button>
+        )}
+
         {hasCommands && (
           <button
             type="button"
@@ -308,7 +413,7 @@ export function CommandBar({
             onClick={openPalette}
             aria-label={isEn ? 'Command Palette' : '命令面板'}
             aria-haspopup="dialog"
-            title={isEn ? 'Commands (Mod+Shift+P)' : '命令面板（Mod+Shift+P）'}
+            title={isEn ? 'Commands (⌘K / Mod+Shift+P)' : '命令面板（⌘K / Mod+Shift+P）'}
             data-testid="command-palette-trigger"
           >
             <Icon name="search" size={16} />
@@ -339,20 +444,22 @@ export function CommandBar({
           <span className="rail-label">{isEn ? 'Devices' : '设备'}</span>
         </button>
 
-        <button
-          type="button"
-          className="rail-btn"
-          onClick={onOpenProtocol}
-          aria-label={isEn ? 'Open Substrate' : '开放底座'}
-          title={
-            isEn
-              ? 'Inspect open HTTP/SSE, SDK, and MCP primitives'
-              : '查看底层开放协议、SDK 与 MCP 原语'
-          }
-        >
-          <Icon name="code" size={16} />
-          <span className="rail-label">{isEn ? 'API' : '底座'}</span>
-        </button>
+        {demo && (
+          <button
+            type="button"
+            className="rail-btn"
+            onClick={onOpenProtocol}
+            aria-label={isEn ? 'Open Substrate' : '开放底座'}
+            title={
+              isEn
+                ? 'Inspect open HTTP/SSE, SDK, and MCP primitives'
+                : '查看底层开放协议、SDK 与 MCP 原语'
+            }
+          >
+            <Icon name="code" size={16} />
+            <span className="rail-label">{isEn ? 'API' : '底座'}</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -395,50 +502,89 @@ export function CommandBar({
           </span>
         </button>
 
-        <span className="rail-divider" aria-hidden="true" />
+        {demo && (
+          <>
+            <span className="rail-divider" aria-hidden="true" />
 
-        {isStandaloneShowcase() ? (
-          <a
-            className="rail-btn"
-            href="https://github.com/ai-pier/pier"
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={isEn ? 'GitHub Repository' : 'GitHub 仓库'}
-            title={isEn ? 'View source code & docs on GitHub' : '前往 GitHub 查看源码与文档'}
-          >
-            <Icon name="arrowRight" size={16} />
-            <span className="rail-label">GitHub</span>
-          </a>
-        ) : (
-          <a
-            className="rail-btn"
-            href={demo ? '/' : '/examples/'}
-            aria-label={
-              demo
-                ? isEn
-                  ? 'Return to Live Workspace'
-                  : '返回真实工作区'
-                : isEn
-                  ? 'Interactive Showcase'
-                  : '能力样板间'
-            }
-            title={
-              demo
-                ? isEn
-                  ? 'Switch back to your live multi-device workspace'
-                  : '切回真实多设备工作区'
-                : isEn
-                  ? 'Open zero-dependency interactive showcase'
-                  : '打开零依赖能力样板间'
-            }
-          >
-            <Icon name={demo ? 'arrowRight' : 'sparkles'} size={16} />
-            <span className="rail-label">
-              {demo ? (isEn ? 'Live' : '真实台') : isEn ? 'Demo' : '样板间'}
-            </span>
-          </a>
+            {isStandaloneShowcase() ? (
+              <a
+                className="rail-btn"
+                href="https://github.com/ai-pier/pier"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={isEn ? 'GitHub Repository' : 'GitHub 仓库'}
+                title={isEn ? 'View source code & docs on GitHub' : '前往 GitHub 查看源码与文档'}
+              >
+                <Icon name="arrowRight" size={16} />
+                <span className="rail-label">GitHub</span>
+              </a>
+            ) : (
+              <a
+                className="rail-btn"
+                href="/"
+                aria-label={isEn ? 'Return to Live Workspace' : '返回真实工作区'}
+                title={
+                  isEn ? 'Switch back to your live multi-device workspace' : '切回真实多设备工作区'
+                }
+              >
+                <Icon name="arrowRight" size={16} />
+                <span className="rail-label">{isEn ? 'Live' : '真实台'}</span>
+              </a>
+            )}
+          </>
         )}
       </div>
+
+      {moreOpen && secondaryPluginViews.length > 0 && (
+        <div
+          ref={moreMenuRef}
+          className="nav-more-popover"
+          role="menu"
+          aria-label={isEn ? 'More workspace views' : '更多工作区视图'}
+          data-testid="nav-more-views-menu"
+          style={moreStyle}
+        >
+          <div className="nav-more-header">
+            <span>{isEn ? 'More Views' : '更多视图'}</span>
+            <kbd className="nav-more-kbd">⌘K</kbd>
+          </div>
+          <div className="nav-more-list">
+            {secondaryPluginViews.map((entry) => {
+              const title = localizedText(entry.view.title, isEn);
+              const desc = entry.view.description
+                ? localizedText(entry.view.description, isEn)
+                : title;
+              const iconName = hasIconName(entry.view.icon) ? entry.view.icon : 'layers';
+              const active = view === entry.key;
+              return (
+                <button
+                  key={entry.key}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  className={'nav-more-item' + (active ? ' is-active' : '')}
+                  data-plugin={entry.pluginId}
+                  data-workspace-view-tab={entry.view.id}
+                  title={desc}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onChangeView(entry.key);
+                  }}
+                >
+                  <span className="nav-more-item-icon">
+                    <Icon name={iconName} size={15} />
+                  </span>
+                  <span className="nav-more-item-copy">
+                    <span className="nav-more-item-title">{title}</span>
+                    {desc && desc !== title && <span className="nav-more-item-desc">{desc}</span>}
+                  </span>
+                  {active && <span className="nav-more-item-dot" aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </nav>
   );
 }

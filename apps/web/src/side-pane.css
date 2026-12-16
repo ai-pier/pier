@@ -17,10 +17,45 @@
   }
 }
 
-@media (min-width: 1024px) and (max-width: 1240px) {
+@media (min-width: 1024px) and (max-width: 1360px) {
   .shell.has-side-pane .sidebar {
-    width: 256px;
+    width: 248px;
   }
+}
+
+@media (min-width: 1361px) and (max-width: 1560px) {
+  .shell.has-side-pane .sidebar {
+    width: 264px;
+  }
+}
+
+.shell.has-side-pane .transcript {
+  padding: 20px clamp(14px, 2.4vw, 28px) 26px;
+}
+
+.shell-workspace > .pier-side-pane.is-docked:not(.is-resizing) {
+  transition: width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell-workspace > .pier-side-pane.is-docked:not(.is-resizing) {
+    transition: none;
+  }
+}
+
+/* One-click wide / expanded mode (~60% split) keeps the conversation visible alongside code/diff/screen */
+.shell-workspace > .pier-side-pane.is-docked.is-maximized {
+  position: relative;
+  inset: auto;
+  width: clamp(380px, 60%, calc(100% - 320px)) !important;
+  border-left: 1px solid var(--sp-border);
+  z-index: 10;
+}
+
+/* Preserve full model name inside composer pill when right pane is expanded to 60% wide mode */
+.shell-workspace:has(> .pier-side-pane.is-docked.is-maximized) .exec-seg-perm,
+.shell-workspace:has(> .pier-side-pane.is-docked.is-maximized) .exec-dot-sep:has(+ .exec-seg-perm) {
+  display: none;
 }
 
 /* Keep peer session thread compact and clean when docked inside PierSidePane */
@@ -67,10 +102,11 @@
   background: var(--bg-canvas);
 }
 
-.pier-sp-plugin-launch {
+.pier-sp-plugin-launch,
+.pier-sp-tools-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: 26px;
   padding: 0 8px;
   border-radius: var(--radius-sm);
@@ -78,12 +114,173 @@
   background: var(--bg-subtle);
   color: var(--ink-secondary);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 550;
+  line-height: 1;
   white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
 }
 
-.pier-sp-plugin-launch:hover {
+.pier-sp-plugin-launch:hover,
+.pier-sp-tools-trigger:hover {
   background: var(--bg-hover);
   color: var(--ink-primary);
   border-color: var(--border-strong);
+}
+
+.pier-sp-plugin-launch.is-open,
+.pier-sp-tools-trigger.has-open,
+.pier-sp-tools-trigger.is-open {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+.pier-sp-tools-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.pier-sp-tools-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--dot-running) 16%, transparent);
+  color: var(--tone-running);
+  font-size: 10px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.pier-sp-tools-chevron {
+  color: var(--ink-muted);
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.pier-sp-tools-trigger.is-open .pier-sp-tools-chevron {
+  transform: rotate(180deg);
+  color: var(--ink-primary);
+}
+
+.pier-sp-tools-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  min-width: 184px;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-md);
+  color: var(--ink-primary);
+}
+
+.pier-sp-tools-popover.is-align-left {
+  right: auto;
+  left: 0;
+}
+
+.pier-sp-tools-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 6px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.pier-sp-tools-header-meta {
+  font-variant-numeric: tabular-nums;
+  color: var(--tone-running);
+  font-weight: 550;
+}
+
+.pier-sp-tools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pier-sp-tools-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.pier-sp-tools-item:hover {
+  background: var(--bg-hover);
+}
+
+.pier-sp-tools-item.is-active {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+
+.pier-sp-tools-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.pier-sp-tools-item:hover .pier-sp-tools-item-icon,
+.pier-sp-tools-item.is-open .pier-sp-tools-item-icon {
+  color: var(--ink-primary);
+}
+
+.pier-sp-tools-item.is-active .pier-sp-tools-item-icon {
+  background: var(--bg-elevated);
+}
+
+.pier-sp-tools-item-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pier-sp-open-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dot-running);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dot-running) 22%, transparent);
+  flex-shrink: 0;
 }

@@ -111,6 +111,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 function runtime(initialApi?: PierClient) {
   let version = 0;
+  let sidePaneRegistrationVersion = 0;
   let sidePaneSequence = 0;
   let workspaceViewSequence = 0;
   const views = new Set<() => void>();
@@ -262,6 +263,7 @@ function runtime(initialApi?: PierClient) {
             openNewSession: (opts) => actions.openNewSession(opts),
             refreshCatalog: () => actions.refreshCatalog(),
             invalidate,
+            invalidateSidePaneTabs: invalidate,
             registerSlot(name, mount) {
               if ([...slots].some((s) => s.id === id && s.name === name))
                 throw new Error('Duplicate plugin slot');
@@ -274,12 +276,24 @@ function runtime(initialApi?: PierClient) {
               if ([...sidePaneTabs].some((entry) => entry.key === key)) {
                 throw new Error('Duplicate plugin side pane tab');
               }
-              return add(sidePaneTabs, {
+              if (signal.aborted) throw new Error('Workspace closed');
+              const entry: RegisteredSidePaneTab = {
                 key,
                 pluginId: id,
                 tab: { ...tab, id: tabId },
                 sequence: ++sidePaneSequence,
-              });
+              };
+              sidePaneTabs.add(entry);
+              sidePaneRegistrationVersion++;
+              const remove = () => {
+                if (!sidePaneTabs.delete(entry)) return;
+                sidePaneRegistrationVersion++;
+                cleanup.delete(remove);
+                invalidate();
+              };
+              cleanup.add(remove);
+              invalidate();
+              return remove;
             },
             openSidePaneTab(tabId) {
               const direct = [...sidePaneTabs].find(
@@ -410,6 +424,8 @@ function runtime(initialApi?: PierClient) {
     getSidePaneTab(key: string): RegisteredSidePaneTab | undefined {
       return [...sidePaneTabs].find((entry) => entry.key === key || entry.tab.id === key);
     },
+    getSidePaneRegistrationVersion: () => sidePaneRegistrationVersion,
+    invalidateSidePaneTabs: invalidate,
     subscribe: (fn: () => void) => {
       views.add(fn);
       return () => {
@@ -534,6 +550,36 @@ export function usePlugins() {
   const host = useContext(Context);
   const version = useSyncExternalStore(host.subscribe, host.snapshot);
   return useMemo(() => ({ ...host, version }), [host, version]);
+}
+export function useVisibleSidePaneTabs(
+  ctx: PierSidePaneVisibilityContext,
+): RegisteredSidePaneTab[] {
+  const host = useContext(Context);
+  const version = useSyncExternalStore(host.subscribe, host.snapshot);
+  const registrationVersion = host.getSidePaneRegistrationVersion();
+  const ctxRef = useRef(ctx);
+  ctxRef.current = ctx;
+
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+    const currentCtx = ctxRef.current;
+    for (const entry of host.sidePaneTabs) {
+      const watch = entry.tab.watchVisibility;
+      if (!watch) continue;
+      const dispose = safely(entry.pluginId, () => watch(currentCtx, host.invalidateSidePaneTabs));
+      if (typeof dispose === 'function') {
+        cleanups.push(() => safely(entry.pluginId, dispose));
+      }
+    }
+    return () => {
+      for (const dispose of cleanups) dispose();
+    };
+  }, [host, registrationVersion, ctx.sessionId, ctx.deviceId, ctx.cwd]);
+
+  return useMemo(
+    () => host.visibleSidePaneTabs(ctx),
+    [host, version, ctx.sessionId, ctx.deviceId, ctx.cwd, ctx.locale, ctx.theme],
+  );
 }
 function Mount({ slot, context }: { slot: Slot; context: unknown }) {
   const node = useRef<HTMLDivElement>(null);

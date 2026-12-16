@@ -358,7 +358,8 @@ function SessionThreadPane({
 
 function initialView(demo?: DemoSource): string {
   const param = new URLSearchParams(location.search).get('view');
-  if (param === 'console' || param === 'mesh') return param;
+  if (param === 'console') return 'console';
+  if (demo && param === 'mesh') return 'mesh';
   if (!demo && param && /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/.test(param)) {
     return param;
   }
@@ -832,10 +833,11 @@ function Workspace({
 
   const selectView = useCallback(
     (next: string) => {
-      setView(next);
+      const target = !demo && next === 'mesh' ? 'console' : next;
+      setView(target);
       if (demo) {
         const url = new URL(location.href);
-        url.searchParams.set('view', next);
+        url.searchParams.set('view', target);
         history.replaceState(null, '', url);
       }
     },
@@ -884,7 +886,7 @@ function Workspace({
           disconnected={disconnected}
           onRefresh={refresh}
           demo={demo}
-          onOpenMesh={openInMesh}
+          onOpenMesh={demo ? openInMesh : undefined}
           onShare={demo ? undefined : setShareTarget}
           onManageProviders={() => setShowProviders(true)}
           onPreviewSession={openSessionSideTab}
@@ -1003,7 +1005,7 @@ function Workspace({
                   disconnected={disconnected}
                   onRefresh={refresh}
                   demo={demo}
-                  onOpenMesh={openInMesh}
+                  onOpenMesh={demo ? openInMesh : undefined}
                   onShare={demo ? undefined : setShareTarget}
                   onManageProviders={() => setShowProviders(true)}
                   onPreviewSession={openSessionSideTab}
@@ -1016,6 +1018,8 @@ function Workspace({
                       session={selectedSession}
                       locale={locale}
                       theme={theme}
+                      openEntries={sidePaneEntries}
+                      activeTabId={activeSideTabId}
                       onOpenPluginTab={openPluginSideTab}
                     />
                   }
@@ -1030,7 +1034,7 @@ function Workspace({
             </div>
           )}
 
-          {view === 'mesh' && (
+          {demo && view === 'mesh' && (
             <div className="shell-workspace">
               <MeshView
                 client={api}

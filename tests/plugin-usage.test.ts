@@ -1428,11 +1428,17 @@ test(
     await page.waitForSelector('[data-testid="pier-usage-sidepane"]', { timeout: 10_000 });
     assert.ok(await page.locator('[data-testid="usage-sidepane-7d"]').isVisible());
 
-    // Open full-screen Usage workspace view from primary nav rail
-    const navTab = page.locator('[data-workspace-view-tab="dashboard"]');
+    // Open full-screen Usage workspace view from secondary "More" menu in nav rail
+    const moreTrigger = page.locator('[data-testid="nav-more-views-trigger"]');
+    await moreTrigger.waitFor({ state: 'visible', timeout: 10_000 });
+    await moreTrigger.click();
+    const navTab = page.locator(
+      '[data-testid="nav-more-views-menu"] [data-workspace-view-tab="dashboard"]',
+    );
     await navTab.waitFor({ state: 'visible', timeout: 10_000 });
     await navTab.click();
     await page.waitForSelector('[data-testid="pier-usage-dashboard"]', { timeout: 10_000 });
+    assert.equal(await moreTrigger.getAttribute('data-active'), 'true');
     await page.waitForSelector('[data-testid="kpi-total-tokens"]', { timeout: 10_000 });
     await page.waitForSelector('[data-testid="usage-heatmap-card"] svg', { timeout: 10_000 });
     await page.waitForSelector('[data-testid="usage-ranking-card"] tbody tr', { timeout: 10_000 });
@@ -2335,8 +2341,13 @@ test(
       }, cfg.theme);
 
       await page.goto(`${hubUrl}/#token=${encodeURIComponent(hub.masterToken)}`);
-      // Open Usage workspace view (works on both desktop rail and mobile view switcher)
-      const navTab = page.locator('[data-workspace-view-tab="dashboard"]').first();
+      // Open Usage workspace view via secondary "More" menu (works on both desktop rail and mobile top bar)
+      const moreTrigger = page.locator('[data-testid="nav-more-views-trigger"]');
+      await moreTrigger.waitFor({ state: 'visible', timeout: 15_000 });
+      await moreTrigger.click();
+      const navTab = page
+        .locator('[data-testid="nav-more-views-menu"] [data-workspace-view-tab="dashboard"]')
+        .first();
       await navTab.waitFor({ state: 'visible', timeout: 15_000 });
       await navTab.click();
       await page.waitForSelector('[data-testid="pier-usage-dashboard"]', { timeout: 15_000 });

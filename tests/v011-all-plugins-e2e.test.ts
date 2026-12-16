@@ -749,8 +749,8 @@ test(
     ];
     const sidePaneOrder = ['terminal', 'preview', 'files', 'git', 'screen'] as const;
     const workspaceViews = [
-      { pluginId: 'usage', viewId: 'dashboard' },
-      { pluginId: 'cron', viewId: 'automations' },
+      { pluginId: 'cron', viewId: 'automations', secondary: false },
+      { pluginId: 'usage', viewId: 'dashboard', secondary: true },
     ] as const;
 
     const quadrantMetrics: Array<{
@@ -840,15 +840,29 @@ test(
         );
         await assertNoHorizontalOverflow('matters-sidebar');
 
-        // Wait for both WorkspaceView nav tabs to mount (plugins import asynchronously in parallel).
+        // Wait for primary WorkspaceView (cron) on the main rail and secondary "More" menu trigger (usage).
         await Promise.all([
-          page.waitForSelector('[data-plugin="usage"][data-workspace-view-tab="dashboard"]', {
-            timeout: 15_000,
-          }),
-          page.waitForSelector('[data-plugin="cron"][data-workspace-view-tab="automations"]', {
+          page.waitForSelector(
+            '.nav-rail-group[role="tablist"] [data-plugin="cron"][data-workspace-view-tab="automations"]',
+            { timeout: 15_000 },
+          ),
+          page.waitForSelector('[data-testid="nav-more-views-trigger"]', {
             timeout: 15_000,
           }),
         ]);
+        // Confirm secondary Usage view does not crowd the primary top tab strip.
+        assert.equal(
+          await page.locator('.nav-rail-group[role="tablist"] [data-plugin="usage"]').count(),
+          0,
+          `[${q.name}] Secondary usage view must not occupy primary top nav strip`,
+        );
+        // Open "More" menu once to inspect secondary view registration without conflicts, then close it.
+        const moreViewsBtn = page.locator('[data-testid="nav-more-views-trigger"]');
+        await moreViewsBtn.click();
+        await page.waitForSelector(
+          '[data-testid="nav-more-views-menu"] [data-plugin="usage"][data-workspace-view-tab="dashboard"]',
+          { timeout: 10_000 },
+        );
         const viewTabIds = await page.evaluate(() =>
           [...document.querySelectorAll<HTMLElement>('[data-workspace-view-tab]')].map(
             (el) => `${el.dataset.plugin}:${el.dataset.workspaceViewTab}`,
@@ -861,31 +875,112 @@ test(
         );
         assert.ok(
           viewTabIds.includes('usage:dashboard'),
-          `[${q.name}] Missing usage workspace view`,
+          `[${q.name}] Missing usage workspace view in More menu`,
         );
         assert.ok(
           viewTabIds.includes('cron:automations'),
-          `[${q.name}] Missing cron workspace view`,
+          `[${q.name}] Missing cron workspace view in primary nav`,
         );
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('[data-testid="nav-more-views-menu"]', {
+          state: 'hidden',
+          timeout: 5_000,
+        });
 
-        // Select the local session inside the Matters sidebar to activate all 5 SidePane triggers.
+        // Select the local session inside the Matters sidebar to activate the collapsed Tools menu for all 5 SidePane plugins.
         const sessionBtn = page
           .locator(`[data-testid="session-row"][data-session-id="${localSessionId}"]`)
           .first();
         await sessionBtn.click();
+        const toolsTrigger = page.locator('[data-testid="plugin-sidepane-tools-trigger"]');
+        await toolsTrigger.waitFor({ timeout: 15_000 });
+
+        // Verify ThreadHeader layout health: title visible, actions within bounds, desktop back button hidden, nav-rail bottom clearance.
+        const headerMetrics = await page.evaluate(() => {
+          const head = document.querySelector<HTMLElement>('.thread-head');
+          const title = document.querySelector<HTMLElement>('[data-testid="thread-title"]');
+          const actions = document.querySelector<HTMLElement>('.thread-head-actions');
+          const back = document.querySelector<HTMLElement>('.thread-head .back');
+          const navBtns = [...document.querySelectorAll<HTMLElement>('.nav-rail .rail-btn')];
+          const lastNavBtn = navBtns[navBtns.length - 1];
+          const headRect = head?.getBoundingClientRect();
+          const titleRect = title?.getBoundingClientRect();
+          const actionsRect = actions?.getBoundingClientRect();
+          const lastNavRect = lastNavBtn?.getBoundingClientRect();
+          return {
+            headRight: headRect?.right ?? 0,
+            titleWidth: titleRect?.width ?? 0,
+            titleRight: titleRect?.right ?? 0,
+            actionsLeft: actionsRect?.left ?? 0,
+            actionsRight: actionsRect?.right ?? 0,
+            backDisplay: back ? getComputedStyle(back).display : 'none',
+            navBottomGap: lastNavRect ? window.innerHeight - lastNavRect.bottom : 0,
+            navMeshCount: document.querySelectorAll(
+              '.nav-rail [aria-label="网状协作"], .nav-rail [aria-label="Mesh Collaboration"]',
+            ).length,
+            navDemoShowcaseCount: document.querySelectorAll(
+              '.nav-rail [aria-label="开放底座"], .nav-rail [aria-label="Open Substrate"], .nav-rail [aria-label="能力样板间"], .nav-rail [aria-label="Interactive Showcase"]',
+            ).length,
+            headerMeshCount: document.querySelectorAll('.thread-head .thread-action-mesh').length,
+          };
+        });
+        assert.equal(
+          headerMetrics.navMeshCount,
+          0,
+          `[${q.name}] Real workspace nav rail must not show Mesh tab`,
+        );
+        assert.equal(
+          headerMetrics.navDemoShowcaseCount,
+          0,
+          `[${q.name}] Real workspace nav rail must not show Demo/Protocol showcase buttons`,
+        );
+        assert.equal(
+          headerMetrics.headerMeshCount,
+          0,
+          `[${q.name}] Real workspace thread header must not show Mesh action button`,
+        );
+        assert.ok(
+          headerMetrics.titleWidth >= 80,
+          `[${q.name}] Thread title crushed (${headerMetrics.titleWidth}px)`,
+        );
+        assert.ok(
+          headerMetrics.actionsRight <= headerMetrics.headRight + 1,
+          `[${q.name}] Thread header actions clipped past right edge (${headerMetrics.actionsRight} > ${headerMetrics.headRight})`,
+        );
+        if (!q.mobile) {
+          assert.equal(
+            headerMetrics.backDisplay,
+            'none',
+            `[${q.name}] Desktop back arrow must be hidden`,
+          );
+          assert.ok(
+            headerMetrics.titleRight <= headerMetrics.actionsLeft + 2,
+            `[${q.name}] Title overlaps header actions (${headerMetrics.titleRight} > ${headerMetrics.actionsLeft})`,
+          );
+          assert.ok(
+            headerMetrics.navBottomGap >= 8,
+            `[${q.name}] Far-left nav rail bottom item too close to viewport edge (${headerMetrics.navBottomGap}px)`,
+          );
+        }
+
+        // Open Tools dropdown and verify all 5 right SidePane plugins (including dynamically probed Git) register with zero conflicts.
+        await toolsTrigger.click();
+        await page.waitForSelector('[data-testid="plugin-sidepane-tools-menu"]', {
+          timeout: 10_000,
+        });
         await Promise.all(
           sidePaneOrder.map((tabId) =>
             page.waitForSelector(
-              `[data-testid="plugin-sidepane-trigger"][data-sidepane-tab="${tabId}"]`,
+              `[data-testid="plugin-sidepane-tools-menu"] [data-testid="plugin-sidepane-trigger"][data-sidepane-tab="${tabId}"]`,
               { timeout: 15_000 },
             ),
           ),
         );
-
-        // Verify all 5 right SidePane tab IDs registered with zero conflicts.
         const sidePaneTabIds = await page.evaluate(() =>
           [
-            ...document.querySelectorAll<HTMLElement>('[data-testid="plugin-sidepane-trigger"]'),
+            ...document.querySelectorAll<HTMLElement>(
+              '[data-testid="plugin-sidepane-tools-menu"] [data-testid="plugin-sidepane-trigger"]',
+            ),
           ].map((el) => el.dataset.sidepaneTab ?? ''),
         );
         assert.equal(
@@ -901,7 +996,7 @@ test(
         }
         await assertNoHorizontalOverflow('session-selected');
 
-        // Sequentially open/switch all 5 SidePane tabs: terminal, preview, files, git, screen.
+        // Sequentially open/switch all 5 SidePane tabs via Tools dropdown: terminal, preview, files, git, screen.
         for (const tabId of sidePaneOrder) {
           if (q.mobile) {
             const paneVisible = await page
@@ -921,8 +1016,18 @@ test(
               });
             }
           }
+          const menuVisible = await page
+            .locator('[data-testid="plugin-sidepane-tools-menu"]')
+            .isVisible()
+            .catch(() => false);
+          if (!menuVisible) {
+            await toolsTrigger.click();
+            await page.waitForSelector('[data-testid="plugin-sidepane-tools-menu"]', {
+              timeout: 10_000,
+            });
+          }
           const trigger = page.locator(
-            `[data-testid="plugin-sidepane-trigger"][data-sidepane-tab="${tabId}"]`,
+            `[data-testid="plugin-sidepane-tools-menu"] [data-testid="plugin-sidepane-trigger"][data-sidepane-tab="${tabId}"]`,
           );
           await trigger.click();
           await page.waitForSelector(`[data-testid="pier-side-pane"] [data-plugin="${tabId}"]`, {
@@ -931,6 +1036,37 @@ test(
           // Wait briefly for plugin mount queries to settle.
           await delay(300);
           await assertNoHorizontalOverflow(`sidepane-${tabId}`);
+        }
+
+        // On desktop, verify balanced split-pane proportions (center thread >= 460px) and open-tool badge count.
+        if (!q.mobile) {
+          const splitMetrics = await page.evaluate(() => {
+            const thread = document.querySelector<HTMLElement>('.shell-workspace > main.thread');
+            const pane = document.querySelector<HTMLElement>('[data-testid="pier-side-pane"]');
+            const title = document.querySelector<HTMLElement>('[data-testid="thread-title"]');
+            const badge = document.querySelector<HTMLElement>(
+              '[data-testid="plugin-sidepane-tools-count"]',
+            );
+            return {
+              threadWidth: thread?.getBoundingClientRect().width ?? 0,
+              paneWidth: pane?.getBoundingClientRect().width ?? 0,
+              titleWidth: title?.getBoundingClientRect().width ?? 0,
+              badgeText: badge?.textContent?.trim() ?? '',
+            };
+          });
+          assert.ok(
+            splitMetrics.threadWidth >= 460,
+            `[${q.name}] Center thread too narrow with side pane open (${splitMetrics.threadWidth}px)`,
+          );
+          assert.ok(
+            splitMetrics.paneWidth >= 340 && splitMetrics.paneWidth <= 540,
+            `[${q.name}] Default side pane width out of balanced range (${splitMetrics.paneWidth}px)`,
+          );
+          assert.ok(
+            splitMetrics.titleWidth >= 80,
+            `[${q.name}] Thread title crushed when side pane open (${splitMetrics.titleWidth}px)`,
+          );
+          assert.equal(splitMetrics.badgeText, '5', `[${q.name}] Expected Tools open badge = 5`);
         }
 
         // Verify tab switching inside PierSidePane without closing (switch back to files & git).
@@ -951,15 +1087,34 @@ test(
           await closePaneBtn.click();
         }
 
-        // Switch through both WorkspaceViews: usage (dashboard) and cron (automations).
+        // Switch through both WorkspaceViews: primary cron (automations) and secondary usage (dashboard via More menu + verify active state).
         for (const vw of workspaceViews) {
-          await page
-            .locator(`[data-plugin="${vw.pluginId}"][data-workspace-view-tab="${vw.viewId}"]`)
-            .click();
-          await page.waitForSelector(
-            `[data-plugin="${vw.pluginId}"][data-workspace-view="${vw.viewId}"]`,
-            { timeout: 15_000 },
-          );
+          if (vw.secondary) {
+            await moreViewsBtn.click();
+            await page.waitForSelector('[data-testid="nav-more-views-menu"]', { timeout: 10_000 });
+            await page
+              .locator(
+                `[data-testid="nav-more-views-menu"] [data-plugin="${vw.pluginId}"][data-workspace-view-tab="${vw.viewId}"]`,
+              )
+              .click();
+            await page.waitForSelector(
+              `[data-plugin="${vw.pluginId}"][data-workspace-view="${vw.viewId}"]`,
+              { timeout: 15_000 },
+            );
+            assert.equal(
+              await moreViewsBtn.getAttribute('data-active'),
+              'true',
+              `[${q.name}] More trigger must show active state when secondary view "${vw.viewId}" is open`,
+            );
+          } else {
+            await page
+              .locator(`[data-plugin="${vw.pluginId}"][data-workspace-view-tab="${vw.viewId}"]`)
+              .click();
+            await page.waitForSelector(
+              `[data-plugin="${vw.pluginId}"][data-workspace-view="${vw.viewId}"]`,
+              { timeout: 15_000 },
+            );
+          }
           if (vw.pluginId === 'cron') {
             await page.waitForFunction(
               () =>
@@ -973,6 +1128,23 @@ test(
           await delay(300);
           await assertNoHorizontalOverflow(`workspace-view-${vw.pluginId}`);
         }
+
+        // Verify secondary Usage view is also auto-registered in the ⌘K Command Palette and opens via search.
+        await page.locator('.nav-rail-group [role="tab"]').first().click();
+        await delay(150);
+        await page.locator('[data-testid="command-palette-trigger"]').click();
+        await page.waitForSelector('[data-testid="command-palette-dialog"][open]', {
+          timeout: 10_000,
+        });
+        await page.fill('[data-testid="command-palette-search"]', '用量');
+        const usageCmd = page.locator(
+          '[data-testid="plugin-command-item"][data-plugin="usage"][data-command-id="open-workspace-view:dashboard"]',
+        );
+        await usageCmd.waitFor({ state: 'visible', timeout: 5_000 });
+        await usageCmd.click();
+        await page.waitForSelector('[data-plugin="usage"][data-workspace-view="dashboard"]', {
+          timeout: 15_000,
+        });
 
         // Return cleanly to Console view and confirm Matters sidebar still healthy.
         await page.locator('.nav-rail-group [role="tab"]').first().click();

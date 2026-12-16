@@ -442,7 +442,10 @@ export function ThreadHeader({
           <div className="thread-head-identity">
             <AgentLogo agent={session.agent} label={session.agentLabel} size="sm" />
             <div className="thread-head-copy">
-              <h2 data-testid="thread-title" title={session.title}>
+              <h2
+                data-testid="thread-title"
+                title={session.title || (isEn ? 'Untitled Session' : '未命名会话')}
+              >
                 {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
               </h2>
               <span className="thread-head-meta">

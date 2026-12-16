@@ -1034,3 +1034,173 @@ test(
     assert.deepEqual(consoleErrors, []);
   },
 );
+
+test(
+  'Playwright E2E: Git side pane trigger hides on non-Git directory and appears on Git repo with TTL cache',
+  { timeout: 120_000 },
+  async (t: TestContext) => {
+    const work = await mkdtemp(join(tmpdir(), 'pier-git-visibility-'));
+    t.after(() => rm(work, { recursive: true, force: true }));
+
+    const stateDir = join(work, 'state');
+    const repoDir = join(work, 'git-repo');
+    const plainDir = join(work, 'plain-dir');
+    const runtimeEntry = join(work, 'fixture-multi-runtime.mjs');
+    const runtimeConfig = join(work, 'runtimes.json');
+
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await mkdir(plainDir, { recursive: true });
+    const repoRoot = await initTempGitRepo(repoDir);
+    const plainRoot = await realpath(plainDir);
+
+    await writeFile(
+      runtimeEntry,
+      `
+export default {
+  protocolVersion: 1,
+  id: 'fixture-git-vis',
+  label: 'Fixture Visibility Runtime',
+  create() {
+    const now = Date.now();
+    const sessions = [
+      {
+        nativeId: 'non-git-session',
+        title: '普通非 Git 目录会话',
+        cwd: ${JSON.stringify(plainRoot)},
+        updatedAt: new Date(now).toISOString(),
+        activity: { state: 'idle' },
+      },
+      {
+        nativeId: 'real-git-session',
+        title: '真实 Git 仓库会话',
+        cwd: ${JSON.stringify(repoRoot)},
+        updatedAt: new Date(now - 10_000).toISOString(),
+        activity: { state: 'idle' },
+      },
+    ];
+    return {
+      source: ${JSON.stringify(work)},
+      adapter: {
+        agent: 'fixture-git-vis',
+        async list() {
+          return sessions;
+        },
+        async lookup(id) {
+          const hit = sessions.find((s) => s.nativeId === id);
+          if (!hit) throw new Error('missing session');
+          return hit;
+        },
+        async read(id) {
+          const hit = sessions.find((s) => s.nativeId === id);
+          if (!hit) throw new Error('missing session');
+          return {
+            session: hit,
+            access: { mode: 'reply' },
+            messages: [
+              { id: id + '-m1', turnId: id + '-t1', role: 'assistant', text: 'Ready in ' + hit.cwd },
+            ],
+          };
+        },
+        async send(id) {
+          return { nativeId: id };
+        },
+      },
+    };
+  },
+};
+`,
+    );
+    await writeFile(runtimeConfig, JSON.stringify([{ module: runtimeEntry }]));
+
+    const port = await freePort();
+    const { baseUrl, token } = await spawnPierServe(t, {
+      stateDir,
+      port,
+      env: {
+        PIER_RUNTIME_CONFIG: runtimeConfig,
+        PIER_PLUGINS: gitPluginEntry,
+      },
+    });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const statusRequests: Array<{ sessionId: string; status: number }> = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('response', (res) => {
+      try {
+        const url = new URL(res.url());
+        if (url.pathname === '/api/plugins/git/status') {
+          statusRequests.push({
+            sessionId: url.searchParams.get('sessionId') ?? '',
+            status: res.status(),
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    });
+
+    await page.goto(baseUrl + '/#token=' + encodeURIComponent(token));
+    await page.waitForSelector('[data-testid="reply-input"]');
+
+    // 1. Default selected session is the non-Git directory -> probe settles to 200 { isGitRepo: false } and Git trigger stays hidden!
+    await page.getByTestId('thread-title').getByText('普通非 Git 目录会话').waitFor();
+    await waitFor(() => statusRequests.length >= 1, 'initial non-git status probe completed');
+    await delay(200);
+    assert.equal(statusRequests[0]?.status, 200);
+    assert.equal(
+      await page.locator('[data-testid="plugin-sidepane-trigger"][data-plugin="git"]').count(),
+      0,
+      'Git button must remain hidden on a non-Git directory',
+    );
+
+    // 2. Switch to the real Git repo session -> Git trigger smoothly appears!
+    await page.locator('.session-row', { hasText: '真实 Git 仓库会话' }).click();
+    await page.getByTestId('thread-title').getByText('真实 Git 仓库会话').waitFor();
+    await page.waitForSelector('[data-testid="plugin-sidepane-trigger"][data-plugin="git"]', {
+      timeout: 10_000,
+    });
+    const probeCountAfterRepo = statusRequests.length;
+    assert.ok(probeCountAfterRepo >= 2, 'expected probe for Git repo session');
+
+    // 3. Switch back to non-Git session -> Git button disappears immediately with zero extra probe requests (TTL cache hit)!
+    await page.locator('.session-row', { hasText: '普通非 Git 目录会话' }).click();
+    await page.getByTestId('thread-title').getByText('普通非 Git 目录会话').waitFor();
+    await delay(200);
+    assert.equal(
+      await page.locator('[data-testid="plugin-sidepane-trigger"][data-plugin="git"]').count(),
+      0,
+      'Git button must hide again on non-Git session',
+    );
+    assert.equal(
+      statusRequests.length,
+      probeCountAfterRepo,
+      'Cached non-Git directory should not re-trigger /api/plugins/git/status within TTL',
+    );
+
+    // 4. Switch back to Git repo session -> Git button reappears immediately from TTL cache without extra probe!
+    await page.locator('.session-row', { hasText: '真实 Git 仓库会话' }).click();
+    await page.getByTestId('thread-title').getByText('真实 Git 仓库会话').waitFor();
+    await page.waitForSelector('[data-testid="plugin-sidepane-trigger"][data-plugin="git"]', {
+      timeout: 5_000,
+    });
+    await delay(150);
+    assert.equal(
+      statusRequests.length,
+      probeCountAfterRepo,
+      'Cached Git repo directory should not re-trigger /api/plugins/git/status within TTL',
+    );
+
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  },
+);

@@ -181,7 +181,13 @@ function CommentCueIcon() {
   );
 }
 
-export function GitPane({ ctx }: { ctx: PierSidePaneContext }) {
+export function GitPane({
+  ctx,
+  onRepoStatus,
+}: {
+  ctx: PierSidePaneContext;
+  onRepoStatus?: (info: { deviceId?: string; cwd?: string; isGitRepo: boolean }) => void;
+}) {
   const isEn = ctx.locale === 'en';
   const sessionId = ctx.sessionId;
 
@@ -222,6 +228,8 @@ export function GitPane({ ctx }: { ctx: PierSidePaneContext }) {
   const commentInputRef = useRef<HTMLTextAreaElement | null>(null);
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
+  const onRepoStatusRef = useRef(onRepoStatus);
+  onRepoStatusRef.current = onRepoStatus;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -293,6 +301,11 @@ export function GitPane({ ctx }: { ctx: PierSidePaneContext }) {
         );
         if (ctrl.signal.aborted) return;
         setStatus(data);
+        onRepoStatusRef.current?.({
+          deviceId: ctxRef.current.deviceId,
+          cwd: ctxRef.current.cwd ?? data.cwd,
+          isGitRepo: Boolean(data.isGitRepo),
+        });
         setSelection((prev) => {
           if (opts.preserveCommitSelection && prev?.kind === 'commit') return prev;
           return pickInitialSelection(data, prev);

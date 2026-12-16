@@ -722,6 +722,11 @@ export interface PierSidePaneTabRegistration {
   order?: number;
   keepMounted?: boolean;
   isVisible?(ctx: PierSidePaneVisibilityContext): boolean;
+  /**
+   * Optional reactive visibility watcher invoked when the active visibility context changes.
+   * Call `notify()` when asynchronous capability probes resolve so the host re-evaluates `isVisible(ctx)`.
+   */
+  watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
   mount(container: HTMLElement, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
 export interface PierWorkspaceViewContext {
@@ -744,6 +749,12 @@ export interface PierWorkspaceViewRegistration {
   description?: string | { zh: string; en: string };
   icon?: string;
   order?: number;
+  /**
+   * Optional placement hint in the primary navigation rail.
+   * `'primary'` (default) shows directly in the top primary view strip;
+   * `'secondary'` groups lower-frequency views into the rail's overflow "More" menu and command palette.
+   */
+  placement?: 'primary' | 'secondary';
   keepMounted?: boolean;
   mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
@@ -810,6 +821,8 @@ export interface PierWebPluginHost {
   }): void;
   refreshCatalog(): void;
   invalidate(): void;
+  /** Re-evaluate registered side-pane tab visibility and metadata (e.g. after async context probes settle). */
+  invalidateSidePaneTabs(): void;
   registerSlot<K extends PierWebSlot>(
     name: K,
     mount: PierWebMount<PierWebSlotContexts[K]>,
