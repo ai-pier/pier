@@ -12,18 +12,29 @@ export function registerCli(ctx: PierPluginCliContext) {
 
   const previewCommand = program
     .command('preview')
-    .description('安全预览本机回环 Dev Server（无头浏览器远程视口与只读安全沙箱）');
+    .description('安全预览本机或远端配对设备的回环 Dev Server（无头浏览器远程视口与安全沙箱）');
+
+  previewCommand
+    .command('devices')
+    .description('列出支持跨设备预览的本机与远端配对设备')
+    .action(async () => {
+      output(await client().devices());
+    });
 
   previewCommand
     .command('targets')
-    .description('探测本机当前监听中的本地开发服务端口与活跃预览会话')
-    .action(async () => {
-      output(await client().targets());
+    .description('探测本机或指定远端设备当前监听中的本地开发服务端口与活跃预览会话')
+    .option('--device <deviceId>', '指定目标设备 ID（默认本机 Hub）')
+    .action(async (opts: { device?: string }) => {
+      output(await client().targets({ ...(opts.device ? { deviceId: opts.device } : {}) }));
     });
 
   previewCommand
     .command('open <target>')
-    .description('打开本机回环预览会话（如 5173、localhost:3000 或 http://127.0.0.1:5173/app）')
+    .description(
+      '打开本机或远端设备回环预览会话（如 5173、localhost:3000 或 http://127.0.0.1:5173/app）',
+    )
+    .option('--device <deviceId>', '指定目标设备 ID（默认本机 Hub）')
     .option('--path <path>', '附加相对路径（仅在传纯端口时生效）')
     .addOption(
       new Option('--viewport <viewport>', '初始视口规格')
@@ -40,6 +51,7 @@ export function registerCli(ctx: PierPluginCliContext) {
       async (
         target: string,
         opts: {
+          device?: string;
           path?: string;
           viewport: PreviewViewportMode;
           mode: PreviewRequestedMode;
@@ -49,6 +61,7 @@ export function registerCli(ctx: PierPluginCliContext) {
         const trimmed = target.trim();
         const purePort = /^:?(\d{1,5})$/.exec(trimmed);
         const session = await client().createSession({
+          ...(opts.device ? { deviceId: opts.device } : {}),
           ...(purePort
             ? { port: Number(purePort[1]), ...(opts.path && { path: opts.path }) }
             : { url: trimmed }),
@@ -80,8 +93,9 @@ export function registerCli(ctx: PierPluginCliContext) {
   previewCommand
     .command('sessions')
     .description('列出当前活跃的预览会话')
-    .action(async () => {
-      output(await client().listSessions());
+    .option('--device <deviceId>', '按设备 ID 过滤')
+    .action(async (opts: { device?: string }) => {
+      output(await client().listSessions({ ...(opts.device ? { deviceId: opts.device } : {}) }));
     });
 
   previewCommand
@@ -95,6 +109,8 @@ export function registerCli(ctx: PierPluginCliContext) {
         await writeFile(opts.out, Buffer.from(snap.base64, 'base64'));
         output({
           sessionId: snap.sessionId,
+          deviceId: snap.deviceId,
+          deviceName: snap.deviceName,
           mode: snap.mode,
           url: snap.url,
           title: snap.title,

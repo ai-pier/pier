@@ -11,14 +11,20 @@ import {
 } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PierSidePaneContext, PierWebPluginHost } from '@ai-pier/core/plugin';
-import type {
-  PreviewFrameResponse,
-  PreviewInteractInput,
-  PreviewSessionSummary,
-  PreviewSnapshotResponse,
-  PreviewTarget,
-  PreviewTargetsResponse,
-  PreviewViewportMode,
+import {
+  formatPickedElementMarkdown,
+  formatSnapshotComposerMarkdown,
+  type PreviewDeviceSummary,
+  type PreviewDevicesResponse,
+  type PreviewFrameResponse,
+  type PreviewInteractInput,
+  type PreviewPickedElement,
+  type PreviewSessionSummary,
+  type PreviewSnapshotResponse,
+  type PreviewStreamTicketResponse,
+  type PreviewTarget,
+  type PreviewTargetsResponse,
+  type PreviewViewportMode,
 } from '../model.ts';
 
 function isDocumentEnglish(): boolean {
@@ -173,6 +179,45 @@ function IconCamera() {
   );
 }
 
+function IconCrosshair() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="7" />
+      <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+    </svg>
+  );
+}
+
+function IconAttach() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="17 8 12 3 7 8" />
+      <line x1="12" y1="3" x2="12" y2="15" />
+    </svg>
+  );
+}
+
 function IconConsole() {
   return (
     <svg
@@ -247,14 +292,29 @@ function IconClose() {
   );
 }
 
+interface PreviewCommandBridge {
+  canAttachScreenshot(): boolean;
+  canPickElement(): boolean;
+  attachScreenshot(): Promise<void>;
+  togglePickElement(): void;
+}
+
 interface PreviewAppProps {
   ctx: PierSidePaneContext;
   onSessionChange(sessionId: string | null): void;
+  commandBridge: { current: PreviewCommandBridge };
 }
 
-function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
+function PreviewWorkbench({ ctx, onSessionChange, commandBridge }: PreviewAppProps) {
   const isEn = ctx.locale === 'en';
+  const ctxRef = useRef(ctx);
+  ctxRef.current = ctx;
   const request = ctx.client.request;
+
+  const [devices, setDevices] = useState<PreviewDeviceSummary[]>([]);
+  const [localDeviceId, setLocalDeviceId] = useState<string>('');
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(ctx.deviceId ?? '');
+  const manualDeviceOverrideRef = useRef(false);
 
   const [targetsState, setTargetsState] = useState<PreviewTargetsResponse | null>(null);
   const [targetsLoading, setTargetsLoading] = useState(false);
@@ -269,12 +329,22 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<PreviewSnapshotResponse | null>(null);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const [attachBusy, setAttachBusy] = useState(false);
+  const [pickMode, setPickMode] = useState(false);
+  const [hoveredEl, setHoveredEl] = useState<PreviewPickedElement | null>(null);
+  const [pickBusy, setPickBusy] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
   const [feedback, setFeedback] = useState<string>('');
   const [clickPulse, setClickPulse] = useState<{ x: number; y: number; key: number } | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const inFlightRef = useRef(false);
+  const inspectInFlightRef = useRef(false);
+  const lastInspectAtRef = useRef(0);
+  const inspectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHoverRef = useRef<{ x: number; y: number } | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
   const wheelBufferRef = useRef<{
     dx: number;
     dy: number;
@@ -287,7 +357,7 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
   const showFeedback = useCallback((msg: string) => {
     setFeedback(msg);
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
-    feedbackTimerRef.current = setTimeout(() => setFeedback(''), 2400);
+    feedbackTimerRef.current = setTimeout(() => setFeedback(''), 2600);
   }, []);
 
   useEffect(() => {
@@ -298,24 +368,80 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
     return () => {
       if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
       if (wheelBufferRef.current.timer) clearTimeout(wheelBufferRef.current.timer);
+      if (inspectTimerRef.current) clearTimeout(inspectTimerRef.current);
     };
   }, []);
 
-  const refreshTargets = useCallback(async () => {
-    setTargetsLoading(true);
-    try {
-      const data = await request<PreviewTargetsResponse>('/api/plugins/preview/targets');
-      setTargetsState(data);
-    } catch (err) {
-      setError(getErrorInfo(err));
-    } finally {
-      setTargetsLoading(false);
+  // Follow active session's deviceId automatically when no preview session is open and user didn't override.
+  useEffect(() => {
+    if (sessionId || manualDeviceOverrideRef.current) return;
+    if (ctx.deviceId) {
+      setSelectedDeviceId(ctx.deviceId);
+    } else if (localDeviceId) {
+      setSelectedDeviceId(localDeviceId);
     }
-  }, [request]);
+  }, [ctx.deviceId, localDeviceId, sessionId]);
+
+  // Cancel pick mode on Escape key globally while panel is active.
+  useEffect(() => {
+    if (!pickMode) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPickMode(false);
+        setHoveredEl(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pickMode]);
+
+  const effectiveDeviceId = selectedDeviceId || ctx.deviceId || localDeviceId || '';
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      const res = await request<PreviewDevicesResponse>('/api/plugins/preview/devices');
+      setDevices(res.devices);
+      setLocalDeviceId(res.localDeviceId);
+      setSelectedDeviceId((prev) => {
+        if (prev && res.devices.some((d) => d.id === prev)) return prev;
+        if (ctx.deviceId && res.devices.some((d) => d.id === ctx.deviceId)) return ctx.deviceId;
+        return res.localDeviceId || res.devices[0]?.id || '';
+      });
+    } catch {
+      /* targets endpoint will surface auth/access errors */
+    }
+  }, [request, ctx.deviceId]);
 
   useEffect(() => {
-    void refreshTargets();
-  }, [refreshTargets]);
+    void refreshDevices();
+  }, [refreshDevices]);
+
+  const refreshTargets = useCallback(
+    async (explicitDeviceId?: string) => {
+      const targetDev = explicitDeviceId ?? effectiveDeviceId;
+      setTargetsLoading(true);
+      try {
+        const query = targetDev ? '?deviceId=' + encodeURIComponent(targetDev) : '';
+        const data = await request<PreviewTargetsResponse>('/api/plugins/preview/targets' + query);
+        setTargetsState(data);
+        if (data.devices) {
+          setDevices(data.devices);
+          const local = data.devices.find((d) => d.local);
+          if (local) setLocalDeviceId(local.id);
+        }
+        setError(null);
+      } catch (err) {
+        setError(getErrorInfo(err));
+      } finally {
+        setTargetsLoading(false);
+      }
+    },
+    [request, effectiveDeviceId],
+  );
+
+  useEffect(() => {
+    void refreshTargets(effectiveDeviceId || undefined);
+  }, [refreshTargets, effectiveDeviceId]);
 
   const fetchFrame = useCallback(
     async (id: string, silent = false) => {
@@ -336,9 +462,11 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
         setError(null);
       } catch (err) {
         const info = getErrorInfo(err);
-        if (info.status === 404) {
+        if (info.status === 404 || info.status === 503) {
           setSessionId(null);
           setFrame(null);
+          setPickMode(false);
+          setHoveredEl(null);
         }
         setError(info);
       } finally {
@@ -349,15 +477,133 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
     [request],
   );
 
-  // Periodic live refresh when tab is active and in headless mode
+  // Live frame streaming via WebSocket bridged to `openDeviceStream('frames')`, with graceful
+  // polling fallback if WS is unavailable. Automatically disconnects when tab is backgrounded.
   useEffect(() => {
-    if (!sessionId || !ctx.isActive || frame?.mode === 'sandbox') return;
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void fetchFrame(sessionId, true);
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [sessionId, ctx.isActive, frame?.mode, fetchFrame]);
+    if (!sessionId || !ctx.isActive || frame?.mode === 'sandbox') {
+      setWsConnected(false);
+      return;
+    }
+    let cancelled = false;
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+
+    const startPollingFallback = () => {
+      if (cancelled || fallbackTimer) return;
+      fallbackTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void fetchFrame(sessionId, true);
+      }, 1500);
+    };
+
+    const connectStream = async () => {
+      try {
+        const ticket = await request<PreviewStreamTicketResponse>(
+          `/api/plugins/preview/sessions/${encodeURIComponent(sessionId)}/stream-ticket`,
+          { method: 'POST' },
+        );
+        if (cancelled) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const url = `${proto}//${window.location.host}${ticket.wsPath}?ticket=${encodeURIComponent(ticket.ticket)}`;
+        const ws = new WebSocket(url);
+        wsRef.current = ws;
+
+        ws.addEventListener('open', () => {
+          if (cancelled) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+        });
+
+        ws.addEventListener('message', (event) => {
+          if (cancelled || typeof event.data !== 'string') return;
+          try {
+            const msg = JSON.parse(event.data) as {
+              type?: string;
+              frame?: PreviewFrameResponse;
+              reason?: string;
+              code?: string;
+              message?: string;
+            };
+            if (msg.type === 'frame' && msg.frame) {
+              const next = msg.frame;
+              setFrame(next);
+              setViewport(next.viewport);
+              setAddressInput((prev) =>
+                document.activeElement?.getAttribute('data-testid') === 'preview-address-input'
+                  ? prev
+                  : next.url,
+              );
+            } else if (msg.type === 'closed') {
+              setWsConnected(false);
+              if (
+                msg.reason === 'device_disconnected' ||
+                msg.reason === 'device offline' ||
+                msg.code === 'preview_session_not_found'
+              ) {
+                setSessionId(null);
+                setFrame(null);
+                setPickMode(false);
+                setHoveredEl(null);
+                setError({
+                  code: msg.code || 'device_offline',
+                  status: 503,
+                  message: isEn
+                    ? 'Remote device disconnected; preview session was cleaned up.'
+                    : '远端设备连接已断开，已自动清理预览会话。',
+                });
+              }
+            }
+          } catch {
+            /* ignore malformed ws frame */
+          }
+        });
+
+        ws.addEventListener('close', (ev) => {
+          if (wsRef.current === ws) wsRef.current = null;
+          setWsConnected(false);
+          if (cancelled) return;
+          if (ev.code === 4001) {
+            setSessionId(null);
+            setFrame(null);
+            setPickMode(false);
+            setHoveredEl(null);
+            setError({
+              code: 'device_offline',
+              status: 503,
+              message: isEn
+                ? 'Remote device went offline; preview session closed.'
+                : '远端设备已离线，预览会话已清理。',
+            });
+            return;
+          }
+          startPollingFallback();
+        });
+
+        ws.addEventListener('error', () => {
+          if (!cancelled) startPollingFallback();
+        });
+      } catch {
+        startPollingFallback();
+      }
+    };
+
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      setWsConnected(false);
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      const sock = wsRef.current;
+      wsRef.current = null;
+      if (
+        sock &&
+        (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)
+      ) {
+        sock.close(1000, 'tab inactive or unmounted');
+      }
+    };
+  }, [sessionId, ctx.isActive, frame?.mode, request, fetchFrame, isEn]);
 
   // Refresh once when tab becomes active again after being backgrounded
   const wasActiveRef = useRef(ctx.isActive);
@@ -412,20 +658,61 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
         const created = await request<PreviewSessionSummary>('/api/plugins/preview/sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: trimmed, viewport: nextViewport }),
+          body: JSON.stringify({
+            ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
+            url: trimmed,
+            viewport: nextViewport,
+          }),
         });
         setSessionId(created.id);
         setViewport(created.viewport);
         setAddressInput(created.url);
         inFlightRef.current = false;
         await fetchFrame(created.id, false);
-        void refreshTargets();
+        void refreshTargets(effectiveDeviceId || undefined);
       } catch (err) {
         setError(getErrorInfo(err));
         setBusy(false);
       }
     },
-    [viewport, sessionId, sendInteract, request, fetchFrame, refreshTargets],
+    [viewport, sessionId, effectiveDeviceId, sendInteract, request, fetchFrame, refreshTargets],
+  );
+
+  const handleCloseSession = useCallback(async () => {
+    const id = sessionId;
+    setSessionId(null);
+    setFrame(null);
+    setSnapshot(null);
+    setPickMode(false);
+    setHoveredEl(null);
+    setError(null);
+    if (id) {
+      await request(`/api/plugins/preview/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+      void refreshTargets(effectiveDeviceId || undefined);
+    }
+  }, [sessionId, effectiveDeviceId, request, refreshTargets]);
+
+  const handleDeviceChange = useCallback(
+    async (nextDeviceId: string) => {
+      manualDeviceOverrideRef.current = true;
+      if (sessionId) {
+        const closing = sessionId;
+        setSessionId(null);
+        setFrame(null);
+        setSnapshot(null);
+        setPickMode(false);
+        setHoveredEl(null);
+        await request(`/api/plugins/preview/sessions/${encodeURIComponent(closing)}`, {
+          method: 'DELETE',
+        }).catch(() => {});
+      }
+      setSelectedDeviceId(nextDeviceId);
+      setError(null);
+      await refreshTargets(nextDeviceId || undefined);
+    },
+    [sessionId, request, refreshTargets],
   );
 
   const handleAddressSubmit = useCallback(
@@ -439,11 +726,119 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
   const handleViewportChange = useCallback(
     (nextViewport: PreviewViewportMode) => {
       setViewport(nextViewport);
+      setHoveredEl(null);
       if (sessionId) {
         void sendInteract({ type: 'viewport', viewport: nextViewport });
       }
     },
     [sessionId, sendInteract],
+  );
+
+  const runInspect = useCallback(
+    async (x: number, y: number): Promise<PreviewPickedElement | null> => {
+      if (!sessionId) return null;
+      return request<PreviewPickedElement>(
+        `/api/plugins/preview/sessions/${encodeURIComponent(sessionId)}/inspect`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ x, y }),
+        },
+      );
+    },
+    [request, sessionId],
+  );
+
+  const scheduleHoverInspect = useCallback(
+    (x: number, y: number) => {
+      pendingHoverRef.current = { x, y };
+      const execute = async () => {
+        if (inspectInFlightRef.current || !pendingHoverRef.current) return;
+        const coords = pendingHoverRef.current;
+        pendingHoverRef.current = null;
+        inspectInFlightRef.current = true;
+        lastInspectAtRef.current = Date.now();
+        try {
+          const hit = await runInspect(coords.x, coords.y);
+          if (hit?.found) {
+            setHoveredEl(hit);
+          } else {
+            setHoveredEl(null);
+          }
+        } catch {
+          /* ignore transient hover errors */
+        } finally {
+          inspectInFlightRef.current = false;
+          if (pendingHoverRef.current) {
+            inspectTimerRef.current = setTimeout(() => {
+              void execute();
+            }, 90);
+          }
+        }
+      };
+
+      const elapsed = Date.now() - lastInspectAtRef.current;
+      if (elapsed >= 110 && !inspectInFlightRef.current) {
+        void execute();
+      } else if (!inspectTimerRef.current) {
+        inspectTimerRef.current = setTimeout(
+          () => {
+            inspectTimerRef.current = null;
+            void execute();
+          },
+          Math.max(40, 110 - elapsed),
+        );
+      }
+    },
+    [runInspect],
+  );
+
+  const handleCanvasMouseMove = useCallback(
+    (event: MouseEvent<HTMLImageElement>) => {
+      if (!pickMode || !sessionId || frame?.mode !== 'headless') return;
+      const img = imgRef.current;
+      if (!img) return;
+      const rect = img.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+      scheduleHoverInspect(x, y);
+    },
+    [pickMode, sessionId, frame?.mode, scheduleHoverInspect],
+  );
+
+  const handleCanvasMouseLeave = useCallback(() => {
+    pendingHoverRef.current = null;
+    if (pickMode) setHoveredEl(null);
+  }, [pickMode]);
+
+  const handlePickElementClick = useCallback(
+    async (x: number, y: number) => {
+      if (!sessionId || pickBusy) return;
+      setPickBusy(true);
+      try {
+        const hit = await runInspect(x, y);
+        if (!hit || !hit.found) {
+          showFeedback(isEn ? 'No element detected at that point' : '未在该位置定位到页面元素');
+          return;
+        }
+        const markdown = formatPickedElementMarkdown(hit);
+        await ctxRef.current.appendComposerContext({ markdown, focus: true });
+        setPickMode(false);
+        setHoveredEl(null);
+        const label = hit.selector || `<${hit.tag ?? 'element'}>`;
+        showFeedback(
+          isEn
+            ? `Added ${label} to composer draft`
+            : `已将元素 ${label} 回填至输入框草稿（未发送）`,
+        );
+      } catch (err) {
+        setError(getErrorInfo(err));
+      } finally {
+        setPickBusy(false);
+      }
+    },
+    [sessionId, pickBusy, runInspect, showFeedback, isEn],
   );
 
   const handleCanvasClick = useCallback(
@@ -455,6 +850,14 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
       if (rect.width <= 0 || rect.height <= 0) return;
       const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
       const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+
+      if (pickMode) {
+        event.preventDefault();
+        event.stopPropagation();
+        void handlePickElementClick(x, y);
+        return;
+      }
+
       stageRef.current?.focus({ preventScroll: true });
       setClickPulse({ x, y, key: Date.now() });
       void sendInteract({
@@ -465,7 +868,7 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
         clickCount: event.detail >= 2 ? 2 : 1,
       });
     },
-    [sessionId, frame?.mode, sendInteract],
+    [sessionId, frame?.mode, pickMode, handlePickElementClick, sendInteract],
   );
 
   const handleCanvasWheel = useCallback(
@@ -497,7 +900,7 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
 
   const handleCanvasKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
-      if (!sessionId || frame?.mode !== 'headless') return;
+      if (!sessionId || frame?.mode !== 'headless' || pickMode) return;
       if (
         event.key === 'Shift' ||
         event.key === 'Control' ||
@@ -523,8 +926,61 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
       event.preventDefault();
       void sendInteract({ type: 'key', key: combo });
     },
-    [sessionId, frame?.mode, sendInteract],
+    [sessionId, frame?.mode, pickMode, sendInteract],
   );
+
+  const attachSnapshotToComposer = useCallback(
+    async (snap: PreviewSnapshotResponse) => {
+      const markdown = formatSnapshotComposerMarkdown({
+        title: snap.title,
+        url: snap.url,
+        viewport: snap.viewport,
+        width: snap.width,
+        height: snap.height,
+        consoleErrorCount: snap.consoleErrorCount,
+        deviceName: snap.deviceName,
+      });
+      await ctxRef.current.appendComposerContext({
+        markdown,
+        ...(snap.dataUrl
+          ? {
+              images: [
+                {
+                  name: `preview-${snap.viewport}.png`,
+                  mimeType: 'image/png',
+                  dataUrl: snap.dataUrl,
+                },
+              ],
+            }
+          : {}),
+        focus: true,
+      });
+      showFeedback(
+        isEn ? 'Screenshot attached to composer draft' : '已将预览截图附到对话草稿（未发送）',
+      );
+    },
+    [showFeedback, isEn],
+  );
+
+  const handleSendScreenshotToComposer = useCallback(async () => {
+    if (!sessionId || attachBusy) return;
+    setAttachBusy(true);
+    try {
+      const snap = await request<PreviewSnapshotResponse>(
+        `/api/plugins/preview/sessions/${encodeURIComponent(sessionId)}/snapshot`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+      );
+      await attachSnapshotToComposer(snap);
+    } catch (err) {
+      setError(getErrorInfo(err));
+    } finally {
+      setAttachBusy(false);
+    }
+  }, [sessionId, attachBusy, request, attachSnapshotToComposer]);
 
   const handleSnapshot = useCallback(async () => {
     if (!sessionId || snapshotBusy) return;
@@ -575,19 +1031,19 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
     }
   }, [snapshot, showFeedback, isEn]);
 
-  const handleCloseSession = useCallback(async () => {
-    const id = sessionId;
-    setSessionId(null);
-    setFrame(null);
-    setSnapshot(null);
-    setError(null);
-    if (id) {
-      await request(`/api/plugins/preview/sessions/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-      }).catch(() => {});
-      void refreshTargets();
-    }
-  }, [sessionId, request, refreshTargets]);
+  // Keep command bridge synced without re-registering commands on every render.
+  commandBridge.current = {
+    canAttachScreenshot: () => Boolean(sessionId && ctxRef.current.sessionId),
+    canPickElement: () =>
+      Boolean(sessionId && frame?.mode === 'headless' && ctxRef.current.sessionId),
+    attachScreenshot: () => handleSendScreenshotToComposer(),
+    togglePickElement: () => {
+      setPickMode((prev) => {
+        if (prev) setHoveredEl(null);
+        return !prev;
+      });
+    },
+  };
 
   const detectedTargets = useMemo<PreviewTarget[]>(
     () => targetsState?.targets ?? [],
@@ -604,9 +1060,29 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
     }
   }, [frame?.url, detectedTargets]);
 
+  const activeDevice = useMemo(
+    () => devices.find((d) => d.id === effectiveDeviceId),
+    [devices, effectiveDeviceId],
+  );
+  const activeDeviceLabel =
+    frame?.deviceName ||
+    activeDevice?.name ||
+    targetsState?.deviceName ||
+    (isEn ? 'Local Hub' : '本机');
+  const isRemoteDevice = activeDevice ? !activeDevice.local : frame?.local === false;
+
   const consoleErrorCount = frame?.consoleErrorCount ?? 0;
   const consoleEntries = frame?.consoleErrors ?? [];
   const activeMode = frame?.mode ?? targetsState?.mode ?? 'headless';
+  const canPickElement = Boolean(sessionId && frame?.mode === 'headless' && ctx.sessionId);
+  const canSendScreenshot = Boolean(sessionId && ctx.sessionId);
+
+  const highlightRect = hoveredEl?.found ? hoveredEl.rect : undefined;
+  const highlightLabel = hoveredEl?.found
+    ? `${hoveredEl.selector || `<${hoveredEl.tag ?? 'el'}>`}${
+        highlightRect ? ` · ${highlightRect.width}×${highlightRect.height}` : ''
+      }`
+    : '';
 
   return (
     <div
@@ -614,6 +1090,8 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
       data-testid="preview-workbench"
       data-preview-theme={ctx.theme}
       data-preview-mode={activeMode}
+      data-preview-stream={wsConnected ? 'ws' : 'poll'}
+      data-preview-device={effectiveDeviceId}
     >
       {/* Compact Two-Row Browser Chrome */}
       <header className="pv-toolbar">
@@ -663,8 +1141,8 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               title={
                 activeMode === 'headless'
                   ? isEn
-                    ? 'Headless Chromium viewport'
-                    : '无头浏览器远程视口'
+                    ? `Headless viewport (${activeDeviceLabel})`
+                    : `无头浏览器远程视口（${activeDeviceLabel}）`
                   : isEn
                     ? 'Isolated read-only sandbox'
                     : '隔离只读沙箱模式'
@@ -695,46 +1173,85 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
         </div>
 
         <div className="pv-row pv-row-controls">
-          <div className="pv-target-picker">
-            <select
-              className="pv-target-select"
-              data-testid="preview-target-select"
-              aria-label={isEn ? 'Detected local dev servers' : '探测到的本地开发端口'}
-              value={selectedTargetUrl}
-              onChange={(e) => {
-                const val = e.target.value;
-                if (val) {
-                  setAddressInput(val);
-                  void openTarget(val);
-                }
-              }}
-            >
-              <option value="">
-                {detectedTargets.length
-                  ? isEn
-                    ? `Ports (${detectedTargets.length})`
-                    : `本地端口 (${detectedTargets.length})`
-                  : isEn
-                    ? 'No local ports'
-                    : '未探测到端口'}
-              </option>
-              {detectedTargets.map((target) => (
-                <option key={target.port} value={target.url}>
-                  :{target.port} · {target.label.replace(` · :${target.port}`, '')}
+          <div className="pv-pickers">
+            {devices.length > 0 && (
+              <select
+                className="pv-device-select"
+                data-testid="preview-device-select"
+                aria-label={isEn ? 'Target device' : '目标设备'}
+                value={effectiveDeviceId}
+                onChange={(e) => void handleDeviceChange(e.target.value)}
+              >
+                {devices.map((dev) => {
+                  const tag = dev.local
+                    ? isEn
+                      ? 'Local'
+                      : '本机'
+                    : !dev.online
+                      ? isEn
+                        ? 'Offline'
+                        : '离线'
+                      : !dev.previewSupported
+                        ? isEn
+                          ? 'No Plugin'
+                          : '未装插件'
+                        : isEn
+                          ? 'Remote'
+                          : '远端';
+                  return (
+                    <option
+                      key={dev.id}
+                      value={dev.id}
+                      disabled={!dev.online || !dev.previewSupported}
+                    >
+                      {dev.name} ({tag})
+                    </option>
+                  );
+                })}
+              </select>
+            )}
+
+            <div className="pv-target-picker">
+              <select
+                className="pv-target-select"
+                data-testid="preview-target-select"
+                aria-label={isEn ? 'Detected dev servers' : '探测到的开发端口'}
+                value={selectedTargetUrl}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val) {
+                    setAddressInput(val);
+                    void openTarget(val);
+                  }
+                }}
+              >
+                <option value="">
+                  {detectedTargets.length
+                    ? isEn
+                      ? `Ports (${detectedTargets.length})`
+                      : `端口 (${detectedTargets.length})`
+                    : isEn
+                      ? 'No ports'
+                      : '无端口'}
                 </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="pv-icon-btn pv-icon-btn-sm"
-              data-testid="preview-refresh-targets"
-              disabled={targetsLoading}
-              title={isEn ? 'Rescan localhost ports' : '重新探测本机端口'}
-              aria-label={isEn ? 'Rescan localhost ports' : '重新探测本机端口'}
-              onClick={() => void refreshTargets()}
-            >
-              <IconReload spinning={targetsLoading} />
-            </button>
+                {detectedTargets.map((target) => (
+                  <option key={target.port} value={target.url}>
+                    :{target.port} · {target.label.replace(` · :${target.port}`, '')}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="pv-icon-btn pv-icon-btn-sm"
+                data-testid="preview-refresh-targets"
+                disabled={targetsLoading}
+                title={isEn ? 'Rescan device loopback ports' : '重新探测目标设备端口'}
+                aria-label={isEn ? 'Rescan device loopback ports' : '重新探测目标设备端口'}
+                onClick={() => void refreshTargets(effectiveDeviceId || undefined)}
+              >
+                <IconReload spinning={targetsLoading} />
+              </button>
+            </div>
           </div>
 
           <div className="pv-controls-right">
@@ -765,6 +1282,60 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
 
             <button
               type="button"
+              className={'pv-pill-btn pv-pick-btn' + (pickMode ? ' is-active' : '')}
+              data-testid="preview-pick-element-btn"
+              aria-pressed={pickMode}
+              disabled={!canPickElement || pickBusy}
+              title={
+                canPickElement
+                  ? isEn
+                    ? 'Pick element and append CSS selector to composer draft'
+                    : '选元素并提取选择器与位置回填至输入框（不发送）'
+                  : isEn
+                    ? 'Pick Element requires an active headless preview and session'
+                    : '选元素需要开启无头预览并处于对话会话中'
+              }
+              onClick={() => {
+                setPickMode((prev) => {
+                  if (prev) setHoveredEl(null);
+                  return !prev;
+                });
+              }}
+            >
+              <IconCrosshair />
+              <span className="pv-btn-label">{isEn ? 'Pick' : '选元素'}</span>
+            </button>
+
+            <button
+              type="button"
+              className="pv-pill-btn pv-attach-btn"
+              data-testid="preview-send-screenshot-btn"
+              disabled={!canSendScreenshot || attachBusy}
+              title={
+                isEn
+                  ? 'Capture current viewport and attach PNG + URL to composer draft'
+                  : '截取当前预览画布并附到对话草稿（不自动发送）'
+              }
+              onClick={() => void handleSendScreenshotToComposer()}
+            >
+              <IconAttach />
+              <span className="pv-btn-label">{isEn ? 'Attach' : '附到对话'}</span>
+            </button>
+
+            <button
+              type="button"
+              className="pv-pill-btn pv-snapshot-btn"
+              data-testid="preview-snapshot-btn"
+              disabled={!sessionId || snapshotBusy}
+              title={isEn ? 'Capture PNG snapshot card' : '捕获当前视口截图'}
+              onClick={() => void handleSnapshot()}
+            >
+              <IconCamera />
+              <span className="pv-btn-label">{isEn ? 'Snap' : '截图'}</span>
+            </button>
+
+            <button
+              type="button"
               className={
                 'pv-pill-btn pv-console-pill' +
                 (consoleErrorCount > 0 ? ' is-danger' : '') +
@@ -778,23 +1349,33 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               <IconConsole />
               <span className="pv-num">{consoleErrorCount}</span>
             </button>
-
-            <button
-              type="button"
-              className="pv-pill-btn pv-snapshot-btn"
-              data-testid="preview-snapshot-btn"
-              disabled={!sessionId || snapshotBusy}
-              title={isEn ? 'Capture PNG snapshot' : '捕获当前视口截图'}
-              onClick={() => void handleSnapshot()}
-            >
-              <IconCamera />
-              <span className="pv-btn-label">{isEn ? 'Snap' : '截图'}</span>
-            </button>
           </div>
         </div>
 
         {busy && <div className="pv-loading-bar" aria-hidden="true" />}
       </header>
+
+      {/* Pick Element Active Hint Strip */}
+      {pickMode && (
+        <div className="pv-pick-banner" role="status" data-testid="preview-pick-banner">
+          <span>
+            {isEn
+              ? 'Hover to inspect an element, click to insert its CSS selector into the composer draft (Esc to cancel).'
+              : '悬停高亮目标元素，点击将 CSS 选择器与位置回填至输入框草稿（按 Esc 退出）。'}
+          </span>
+          <button
+            type="button"
+            className="pv-link-btn"
+            data-testid="preview-pick-cancel"
+            onClick={() => {
+              setPickMode(false);
+              setHoveredEl(null);
+            }}
+          >
+            {isEn ? 'Cancel' : '取消'}
+          </button>
+        </div>
+      )}
 
       {/* Feedback Toast Strip */}
       {feedback && (
@@ -841,7 +1422,7 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
           <span>
             {isEn
               ? 'Read-only isolated sandbox fallback (Headless Chromium unavailable).'
-              : '只读安全沙箱兜底模式（宿主机未启用无头浏览器，已完全隔离脚本与同源 Cookie）。'}
+              : '只读安全沙箱兜底模式（目标设备未启用无头浏览器，已完全隔离脚本与同源 Cookie）。'}
           </span>
         </div>
       )}
@@ -854,14 +1435,24 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               <span className="pv-empty-icon">
                 <IconGlobe />
               </span>
-              <div>
+              <div className="pv-empty-copy">
                 <h3 className="pv-empty-title">
-                  {isEn ? 'Local Dev Preview' : '本机开发服务预览'}
+                  {isRemoteDevice
+                    ? isEn
+                      ? `Remote Dev Preview · ${activeDeviceLabel}`
+                      : `跨设备开发预览 · ${activeDeviceLabel}`
+                    : isEn
+                      ? 'Local Dev Preview'
+                      : '本机开发服务预览'}
                 </h3>
                 <p className="pv-empty-sub">
-                  {isEn
-                    ? 'Loopback-only isolated preview (127.0.0.1 / localhost) with remote click, scroll, keyboard & PNG snapshot.'
-                    : '仅限本机回环地址（127.0.0.1 / localhost），支持无头远程交互、桌面/手机视口切换与一键截图。'}
+                  {isRemoteDevice
+                    ? isEn
+                      ? 'Tunneling loopback dev servers over Pier device streams — no public port or manual SSH tunnel required.'
+                      : '通过 Pier 跨设备隧道安全预览远端回环服务，无需暴露公网端口或手工 SSH 隧道。'
+                    : isEn
+                      ? 'Loopback-only isolated preview (127.0.0.1 / localhost) with remote interaction, element picker & composer screenshot.'
+                      : '仅限回环地址（127.0.0.1 / localhost），支持远程交互、选元素与截图一键回填草稿。'}
                 </p>
               </div>
             </div>
@@ -879,19 +1470,27 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
                     ? 'Sandbox fallback mode (Chromium not detected)'
                     : '沙箱兜底模式（未检测到 Chromium）'
                   : isEn
-                    ? 'Headless Chromium engine ready'
-                    : '无头浏览器远程视口已就绪'}
+                    ? `Headless Chromium ready · ${activeDeviceLabel}`
+                    : `无头浏览器远程视口已就绪 · ${activeDeviceLabel}`}
               </span>
             </div>
 
             <div className="pv-targets-section">
               <div className="pv-targets-header">
-                <span>{isEn ? 'Detected local servers' : '探测到的本机开发服务'}</span>
+                <span>
+                  {isRemoteDevice
+                    ? isEn
+                      ? `Detected servers on ${activeDeviceLabel}`
+                      : `探测到的远端开发服务（${activeDeviceLabel}）`
+                    : isEn
+                      ? 'Detected local servers'
+                      : '探测到的本机开发服务'}
+                </span>
                 <button
                   type="button"
                   className="pv-link-btn"
                   disabled={targetsLoading}
-                  onClick={() => void refreshTargets()}
+                  onClick={() => void refreshTargets(effectiveDeviceId || undefined)}
                 >
                   {targetsLoading ? (isEn ? 'Scanning…' : '探测中…') : isEn ? 'Rescan' : '重新扫描'}
                 </button>
@@ -927,8 +1526,8 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               ) : (
                 <div className="pv-no-targets">
                   {isEn
-                    ? 'No HTTP dev server detected yet. Enter a local port or URL above (e.g. localhost:5173).'
-                    : '暂未探测到本机 HTTP 开发服务，可直接在上方地址栏输入端口号或地址（如 localhost:5173）。'}
+                    ? 'No HTTP dev server detected yet. Enter a loopback port or URL above (e.g. localhost:5173).'
+                    : '暂未探测到 HTTP 开发服务，可直接在上方地址栏输入端口号或地址（如 localhost:5173）。'}
                 </div>
               )}
             </div>
@@ -943,6 +1542,22 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               title={frame.title || frame.url}
               srcDoc={frame.sandbox.html}
             />
+            <div className="pv-stage-footer">
+              <span className="pv-stage-device" title={activeDeviceLabel}>
+                {activeDeviceLabel}
+              </span>
+              <span className="pv-stage-title" title={frame.title || frame.url}>
+                {frame.title || frame.url}
+              </span>
+              <button
+                type="button"
+                className="pv-link-btn"
+                data-testid="preview-close-session"
+                onClick={() => void handleCloseSession()}
+              >
+                {isEn ? 'Disconnect' : '关闭页面'}
+              </button>
+            </div>
           </div>
         ) : (
           <div
@@ -950,6 +1565,7 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
             className={'pv-viewport-shell is-' + viewport}
             data-testid="preview-canvas"
             data-viewport={viewport}
+            data-pick-mode={pickMode ? 'true' : 'false'}
             tabIndex={0}
             aria-label={isEn ? 'Interactive remote browser viewport' : '远程交互预览画布'}
             onWheel={handleCanvasWheel}
@@ -959,15 +1575,34 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               {frame.imageDataUrl && (
                 <img
                   ref={imgRef}
-                  className="pv-frame-img"
+                  className={'pv-frame-img' + (pickMode ? ' is-picking' : '')}
                   data-testid="preview-frame-img"
                   src={frame.imageDataUrl}
                   alt={frame.title || frame.url}
                   draggable={false}
+                  onMouseMove={handleCanvasMouseMove}
+                  onMouseLeave={handleCanvasMouseLeave}
                   onClick={handleCanvasClick}
                 />
               )}
-              {clickPulse && (
+              {pickMode && highlightRect && (
+                <div
+                  className="pv-pick-highlight"
+                  data-testid="preview-pick-highlight"
+                  style={{
+                    left: `${(highlightRect.nx * 100).toFixed(2)}%`,
+                    top: `${(highlightRect.ny * 100).toFixed(2)}%`,
+                    width: `${(highlightRect.nw * 100).toFixed(2)}%`,
+                    height: `${(highlightRect.nh * 100).toFixed(2)}%`,
+                  }}
+                  aria-hidden="true"
+                >
+                  <span className={'pv-pick-tag' + (highlightRect.ny < 0.08 ? ' is-inside' : '')}>
+                    {highlightLabel}
+                  </span>
+                </div>
+              )}
+              {clickPulse && !pickMode && (
                 <span
                   key={clickPulse.key}
                   className="pv-click-pulse"
@@ -980,6 +1615,13 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
               )}
             </div>
             <div className="pv-stage-footer">
+              <span
+                className={'pv-stage-device' + (isRemoteDevice ? ' is-remote' : '')}
+                data-testid="preview-stage-device"
+                title={activeDeviceLabel}
+              >
+                {activeDeviceLabel}
+              </span>
               <span className="pv-stage-title" title={frame.title || frame.url}>
                 {frame.title || frame.url}
               </span>
@@ -1032,6 +1674,16 @@ function PreviewWorkbench({ ctx, onSessionChange }: PreviewAppProps) {
                 {snapshot.url}
               </div>
               <div className="pv-snapshot-actions">
+                {ctx.sessionId && (
+                  <button
+                    type="button"
+                    className="pv-action-chip is-primary"
+                    data-testid="preview-snapshot-to-composer"
+                    onClick={() => void attachSnapshotToComposer(snapshot)}
+                  >
+                    {isEn ? 'Attach to Composer' : '附到对话'}
+                  </button>
+                )}
                 {snapshot.dataUrl && (
                   <button
                     type="button"
@@ -1125,6 +1777,45 @@ export function register(host: PierWebPluginHost) {
       let root: Root | null = createRoot(container);
       let activeSessionId: string | null = null;
       let latestCtx = initialCtx;
+      const commandBridge: { current: PreviewCommandBridge } = {
+        current: {
+          canAttachScreenshot: () => false,
+          canPickElement: () => false,
+          attachScreenshot: async () => {},
+          togglePickElement: () => {},
+        },
+      };
+
+      const isInitialEn = initialCtx.locale === 'en';
+      const offCommands: Array<() => void> = [];
+      if (typeof initialCtx.registerCommand === 'function') {
+        offCommands.push(
+          initialCtx.registerCommand({
+            id: 'attach-screenshot',
+            title: isInitialEn
+              ? 'Preview: Attach Screenshot to Composer'
+              : '预览：将当前截图附到对话草稿',
+            subtitle: isInitialEn
+              ? 'Capture active preview viewport and attach PNG + URL to draft'
+              : '截取当前预览画布与 URL/视口信息，安全回填草稿（不发送）',
+            group: isInitialEn ? 'Preview' : '浏览器预览',
+            when: () => commandBridge.current.canAttachScreenshot(),
+            run: () => commandBridge.current.attachScreenshot(),
+          }),
+        );
+        offCommands.push(
+          initialCtx.registerCommand({
+            id: 'toggle-pick-element',
+            title: isInitialEn ? 'Preview: Pick Element for Composer' : '预览：选元素回填输入框',
+            subtitle: isInitialEn
+              ? 'Hover and click an element in preview to copy its CSS selector to draft'
+              : '悬停高亮页面元素并点击提取 CSS 选择器与位置回填草稿',
+            group: isInitialEn ? 'Preview' : '浏览器预览',
+            when: () => commandBridge.current.canPickElement(),
+            run: () => commandBridge.current.togglePickElement(),
+          }),
+        );
+      }
 
       const handleSessionChange = (id: string | null) => {
         activeSessionId = id;
@@ -1132,7 +1823,13 @@ export function register(host: PierWebPluginHost) {
 
       const render = (ctx: PierSidePaneContext) => {
         latestCtx = ctx;
-        root?.render(<PreviewWorkbench ctx={ctx} onSessionChange={handleSessionChange} />);
+        root?.render(
+          <PreviewWorkbench
+            ctx={ctx}
+            onSessionChange={handleSessionChange}
+            commandBridge={commandBridge}
+          />,
+        );
       };
 
       render(initialCtx);
@@ -1142,6 +1839,14 @@ export function register(host: PierWebPluginHost) {
           render(nextCtx);
         },
         dispose() {
+          for (const off of offCommands) {
+            try {
+              off();
+            } catch {
+              /* ignore */
+            }
+          }
+          offCommands.length = 0;
           const closingId = activeSessionId;
           activeSessionId = null;
           if (closingId) {

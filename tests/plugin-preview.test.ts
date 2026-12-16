@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
+import { createRequire } from 'node:module';
+import { createServer as createNetServer } from 'node:net';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -15,6 +17,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
 import {
   createPreviewPlugin,
@@ -23,10 +26,138 @@ import {
   PreviewEngine,
   resolvePreviewTargetInput,
   validatePreviewUrl,
+  type PreviewFrameResponse,
 } from '../plugins/preview/src/index.ts';
 
 const run = promisify(execFile);
 const cli = resolve('apps/daemon/src/cli.ts');
+const daemonRequire = createRequire(new URL('../apps/daemon/package.json', import.meta.url));
+const WsClient = daemonRequire('ws') as new (
+  address: string,
+  options?: { headers?: Record<string, string> },
+) => WsSocketLike;
+
+interface WsSocketLike {
+  readyState: number;
+  send(data: string | Buffer): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+  on(event: string, listener: (...args: any[]) => void): this;
+  once(event: string, listener: (...args: any[]) => void): this;
+}
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolvePort(port)));
+    });
+  });
+}
+
+async function waitFor(check: () => Promise<boolean> | boolean, label: string, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(50);
+  }
+  throw new Error('Timeout waiting for: ' + label);
+}
+
+async function stopChild(child: ChildProcess | undefined) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill('SIGTERM');
+  const exited = await Promise.race([
+    new Promise<boolean>((resolveExit) => child.once('exit', () => resolveExit(true))),
+    delay(5_000).then(() => false),
+  ]);
+  if (!exited && child.exitCode === null) {
+    child.kill('SIGKILL');
+    await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
+  }
+}
+
+async function spawnPierServe(
+  t: TestContext,
+  options: { stateDir: string; port: number; env?: Record<string, string> },
+): Promise<{ child: ChildProcess; baseUrl: string; token: string }> {
+  const stderrChunks: string[] = [];
+  const child = spawn(process.execPath, [cli, 'serve'], {
+    env: {
+      ...process.env,
+      PIER_STATE_DIR: options.stateDir,
+      PIER_PORT: String(options.port),
+      PIER_HOST: '127.0.0.1',
+      ...(options.env ?? {}),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk.toString('utf8')));
+  t.after(async () => {
+    await stopChild(child);
+  });
+  const baseUrl = `http://127.0.0.1:${options.port}`;
+  await waitFor(
+    async () => {
+      if (child.exitCode !== null) {
+        throw new Error(
+          `pier serve exited early (${child.exitCode}): ${stderrChunks.join('').slice(-1500)}`,
+        );
+      }
+      try {
+        const res = await fetch(baseUrl + '/readyz');
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    `pier serve ready on ${baseUrl}`,
+    20_000,
+  );
+  const journal = new SendJournal(options.stateDir);
+  const token = journal.token;
+  journal.close();
+  return { child, baseUrl, token };
+}
+
+function connectWsExpectStatus(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<{ status: number }> {
+  return new Promise((resolveStatus, reject) => {
+    const ws = new WsClient(url, { headers });
+    ws.once('open', () => {
+      ws.close();
+      reject(new Error(`Expected HTTP rejection for ${url}, but WebSocket upgraded (101)`));
+    });
+    ws.once('unexpected-response', (_req, res: { statusCode?: number; resume(): void }) => {
+      res.resume();
+      ws.terminate();
+      resolveStatus({ status: res.statusCode ?? 0 });
+    });
+    ws.once('error', () => {
+      /* unexpected-response handles rejection status */
+    });
+  });
+}
+
+function connectWsOpen(url: string, headers?: Record<string, string>): Promise<WsSocketLike> {
+  return new Promise((resolveWs, reject) => {
+    const ws = new WsClient(url, { headers });
+    ws.once('open', () => resolveWs(ws));
+    ws.once('unexpected-response', (_req, res: { statusCode?: number; resume(): void }) => {
+      const code = res.statusCode ?? 0;
+      res.resume();
+      ws.terminate();
+      reject(new Error(`Unexpected HTTP status ${code} for ${url}`));
+    });
+    ws.once('error', reject);
+  });
+}
 
 async function startSampleDevServer(t: TestContext) {
   let buttonClicks = 0;
@@ -54,6 +185,11 @@ async function startSampleDevServer(t: TestContext) {
     if (reqUrl.pathname === '/redirect-ssrf') {
       res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
       res.end();
+      return;
+    }
+    if (reqUrl.pathname === '/oversized') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('A'.repeat(2_500_000));
       return;
     }
     if (reqUrl.pathname === '/details') {
@@ -177,6 +313,43 @@ async function listChromiumPids(): Promise<Set<number>> {
     return pids;
   } catch {
     return new Set<number>();
+  }
+}
+
+async function listDescendantChromiumPids(rootPid: number): Promise<number[]> {
+  try {
+    const { stdout } = await run('ps', ['-eo', 'pid=,ppid=,args=']);
+    const childrenByParent = new Map<number, Array<{ pid: number; args: string }>>();
+    for (const line of stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const ppid = Number(match[2]);
+      const args = match[3];
+      let list = childrenByParent.get(ppid);
+      if (!list) {
+        list = [];
+        childrenByParent.set(ppid, list);
+      }
+      list.push({ pid, args });
+    }
+    const found: number[] = [];
+    const queue = [rootPid];
+    const seen = new Set<number>([rootPid]);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const child of childrenByParent.get(cur) ?? []) {
+        if (seen.has(child.pid)) continue;
+        seen.add(child.pid);
+        queue.push(child.pid);
+        if (/(?:chrome-headless-shell|chromium|chrome)\b/i.test(child.args)) {
+          found.push(child.pid);
+        }
+      }
+    }
+    return found;
+  } catch {
+    return [];
   }
 }
 
@@ -420,6 +593,14 @@ test(
     const duringPids = await listChromiumPids();
     const spawnedPids = [...duringPids].filter((pid) => !beforePids.has(pid));
     assert.ok(spawnedPids.length > 0, 'expected headless Chromium child process(es) to spawn');
+
+    // Verify element inspection extracts exact CSS selector, tag, text & bounding rect
+    const picked = await engine.inspectElement(session.id, { x: 0.5, y: 0.24 });
+    assert.equal(picked.found, true);
+    assert.equal(picked.tag, 'button');
+    assert.equal(picked.selector, '#count-btn');
+    assert.ok(picked.text?.includes('Clicks: 0'));
+    assert.ok(picked.rect && picked.rect.width > 100 && picked.rect.height > 40);
 
     // Open /console-error to verify console error counter
     const errFrame = await engine.interact(
@@ -698,5 +879,516 @@ test(
     }
     assert.equal(remaining, 0, 'closing Browser tab should destroy active preview session');
     assert.deepEqual(consoleErrors, [], 'Pier Web UI should have zero page errors');
+  },
+);
+
+test(
+  'Real dual-process Hub + remote DeviceNode: cross-device preview proxy RPC, SSRF & 2MiB cap, openDeviceStream frames, ACL isolation, and instant disconnect teardown (0 leaks)',
+  { timeout: 120_000 },
+  async (t) => {
+    const sample = await startSampleDevServer(t);
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-preview-xdev-'));
+    const hubStateDir = join(workDir, 'hub-state');
+    const nodeStateDir = join(workDir, 'node-state');
+    await mkdir(hubStateDir, { recursive: true, mode: 0o700 });
+    await mkdir(nodeStateDir, { recursive: true, mode: 0o700 });
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    const hub = createPierHub({
+      stateDir: hubStateDir,
+      name: 'Preview Hub',
+      plugins: [createPreviewPlugin()],
+      policy: {
+        resolvePrincipal(req) {
+          const user = req.headers['x-test-user'];
+          if (typeof user === 'string' && user.trim()) {
+            return { id: user.trim(), role: 'user' as const };
+          }
+          return undefined;
+        },
+        authorizeResource() {
+          return false;
+        },
+      },
+    });
+    t.after(() => hub.close());
+    const hubUrl = await hub.listen();
+    const hubApi = new PierClient({ baseUrl: hubUrl, token: hub.masterToken });
+    const preview = new PreviewClient(hubApi);
+
+    // Spawn a REAL remote DeviceNode (`pier serve`) with @ai-pier/plugin-preview loaded via plugins.json
+    const nodePort = await freePort();
+    await writeFile(
+      join(nodeStateDir, 'plugins.json'),
+      JSON.stringify([{ id: 'preview', module: resolve('plugins/preview/src/index.ts') }]),
+    );
+    const remoteProc = await spawnPierServe(t, {
+      stateDir: nodeStateDir,
+      port: nodePort,
+    });
+    const nodeLocalApi = new PierClient({ baseUrl: remoteProc.baseUrl, token: remoteProc.token });
+    const pairAlice = hub.issuePairCode({ ownerId: 'alice', origin: hubUrl });
+    await nodeLocalApi.pairDeviceWithCode({
+      origin: hubUrl,
+      code: pairAlice.code,
+      name: 'Remote DevBox',
+    });
+    const remoteDeviceId = (await nodeLocalApi.devices()).id;
+    await waitFor(() => hub.hub.online(remoteDeviceId), 'remote DeviceNode online');
+
+    // 1. Verify /devices exposes both Hub and paired remote DeviceNode with preview & stream support
+    const devRes = await preview.devices();
+    assert.equal(devRes.localDeviceId, hub.hubId);
+    const remoteDev = devRes.devices.find((d) => d.id === remoteDeviceId);
+    assert.ok(remoteDev && !remoteDev.local && remoteDev.online);
+    assert.equal(remoteDev.name, 'Remote DevBox');
+    assert.equal(remoteDev.previewSupported, true);
+    assert.equal(remoteDev.streamsSupported, true);
+
+    // 2. Verify cross-device target discovery excludes remote DeviceNode's own PIER_PORT and finds sample dev server
+    const remoteTargets = await preview.targets({ deviceId: remoteDeviceId });
+    assert.equal(remoteTargets.deviceId, remoteDeviceId);
+    assert.equal(remoteTargets.deviceName, 'Remote DevBox');
+    assert.equal(remoteTargets.local, false);
+    assert.ok(
+      remoteTargets.excludedPorts.includes(nodePort),
+      'remote node must exclude its own PIER_PORT',
+    );
+    assert.ok(remoteTargets.targets.some((item) => item.port === sample.port));
+
+    // 3. Verify controlled loopback HTTP proxy RPC across Hub -> remote DeviceNode
+    const proxiedOk = await preview.proxy({
+      deviceId: remoteDeviceId,
+      port: sample.port,
+      path: '/',
+    });
+    assert.equal(proxiedOk.status, 200);
+    assert.equal(proxiedOk.deviceId, remoteDeviceId);
+    assert.equal(proxiedOk.truncated, false);
+    const proxiedHtml = Buffer.from(proxiedOk.bodyBase64, 'base64').toString('utf8');
+    assert.ok(proxiedHtml.includes('Sample Dev App'));
+
+    // 4. Verify remote proxy SSRF blocks (external, metadata, private, scheme, remote self-port, 302 redirect)
+    for (const bad of [
+      { deviceId: remoteDeviceId, url: 'http://169.254.169.254/latest/meta-data/' },
+      { deviceId: remoteDeviceId, url: 'http://10.0.0.1:8080/' },
+      { deviceId: remoteDeviceId, url: 'http://192.168.1.1:3000/' },
+      { deviceId: remoteDeviceId, url: 'http://example.com:8080/' },
+      { deviceId: remoteDeviceId, url: 'file:///etc/passwd' },
+      { deviceId: remoteDeviceId, url: 'javascript:alert(1)' },
+      { deviceId: remoteDeviceId, port: nodePort },
+      { deviceId: remoteDeviceId, url: `http://127.0.0.1:${sample.port}/redirect-ssrf` },
+    ]) {
+      await assert.rejects(() => preview.proxy(bad), {
+        status: 403,
+        code: 'preview_target_forbidden',
+      });
+    }
+
+    // 5. Verify proxy response size cap (2 MiB hard limit -> 413, and truncate mode works cleanly)
+    await assert.rejects(
+      () => preview.proxy({ deviceId: remoteDeviceId, port: sample.port, path: '/oversized' }),
+      { status: 413, code: 'preview_response_too_large' },
+    );
+    const truncatedRes = await preview.proxy({
+      deviceId: remoteDeviceId,
+      port: sample.port,
+      path: '/oversized',
+      maxBytes: 1024,
+      overflowMode: 'truncate',
+    });
+    assert.equal(truncatedRes.status, 200);
+    assert.equal(truncatedRes.truncated, true);
+    assert.equal(truncatedRes.byteLength, 1024);
+
+    // 6. Multi-tenant ACL & Share token isolation on cross-device endpoints
+    const aliceDevicesRes = await fetch(hubUrl + '/api/plugins/preview/devices', {
+      headers: { 'x-test-user': 'alice' },
+    });
+    assert.equal(aliceDevicesRes.status, 200);
+    const aliceDevices = (await aliceDevicesRes.json()) as { devices: Array<{ id: string }> };
+    assert.deepEqual(
+      aliceDevices.devices.map((d) => d.id),
+      [remoteDeviceId],
+    );
+    const aliceOwnProxy = await fetch(hubUrl + '/api/plugins/preview/proxy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-user': 'alice' },
+      body: JSON.stringify({ deviceId: remoteDeviceId, port: sample.port }),
+    });
+    assert.equal(aliceOwnProxy.status, 200);
+    const aliceHubProxy = await fetch(hubUrl + '/api/plugins/preview/proxy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-user': 'alice' },
+      body: JSON.stringify({ deviceId: hub.hubId, port: sample.port }),
+    });
+    assert.equal(aliceHubProxy.status, 403);
+    const bobProxy = await fetch(hubUrl + '/api/plugins/preview/proxy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-user': 'bob' },
+      body: JSON.stringify({ deviceId: remoteDeviceId, port: sample.port }),
+    });
+    assert.equal(bobProxy.status, 403);
+
+    const shareGrant = hub.issueSessionGrant('fixture');
+    const shareProxy = await fetch(hubUrl + '/api/plugins/preview/proxy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + shareGrant.token },
+      body: JSON.stringify({ deviceId: remoteDeviceId, port: sample.port }),
+    });
+    assert.equal(shareProxy.status, 403);
+
+    // 7. Cross-device headless preview session + openDeviceStream('frames') WS tunnel + Pick Element inspect + Click + Snapshot
+    const remoteNodePid = remoteProc.child.pid!;
+    assert.deepEqual(
+      await listDescendantChromiumPids(remoteNodePid),
+      [],
+      'remote node should start with 0 Chromium processes',
+    );
+    const remoteSession = await preview.createSession({
+      deviceId: remoteDeviceId,
+      port: sample.port,
+      viewport: 'desktop',
+    });
+    assert.equal(remoteSession.deviceId, remoteDeviceId);
+    assert.equal(remoteSession.deviceName, 'Remote DevBox');
+    assert.equal(remoteSession.local, false);
+    assert.equal(remoteSession.title, 'Sample Dev App');
+    const duringRemotePids = await listDescendantChromiumPids(remoteNodePid);
+    assert.ok(
+      duringRemotePids.length > 0,
+      'expected headless Chromium process(es) spawned under remote DeviceNode',
+    );
+
+    // Connect live WS frame stream powered by `openDeviceStream('frames')`
+    const ticket = await preview.issueStreamTicket(remoteSession.id);
+    const wsUrl = hubUrl.replace(/^http/, 'ws') + ticket.wsPath + '?ticket=' + ticket.ticket;
+    // Origin check blocks evil origin without burning ticket
+    const evilRes = await connectWsExpectStatus(wsUrl, { Origin: 'https://evil.example' });
+    assert.equal(evilRes.status, 403);
+
+    const frameStartMs = performance.now();
+    const ws = await connectWsOpen(wsUrl, { Origin: hubUrl });
+    const firstFrameMsg = await new Promise<{ type: string; frame?: PreviewFrameResponse }>(
+      (resolveMsg, rejectMsg) => {
+        ws.once('message', (raw) => resolveMsg(JSON.parse(raw.toString('utf8'))));
+        ws.once('error', rejectMsg);
+      },
+    );
+    const firstFrameRttMs = performance.now() - frameStartMs;
+    assert.equal(firstFrameMsg.type, 'frame');
+    assert.equal(firstFrameMsg.frame?.deviceId, remoteDeviceId);
+    assert.ok(firstFrameMsg.frame?.imageDataUrl?.startsWith('data:image/jpeg;base64,'));
+    t.diagnostic(`[perf] remote preview WS first-frame RTT: ${firstFrameRttMs.toFixed(1)}ms`);
+
+    // Replaying the exact same one-time ticket MUST be rejected with 401
+    const replayRes = await connectWsExpectStatus(wsUrl, { Origin: hubUrl });
+    assert.equal(replayRes.status, 401);
+
+    // Cross-device element inspection (`session.inspect`)
+    const picked = await preview.inspect(remoteSession.id, { x: 0.5, y: 0.24 });
+    assert.equal(picked.found, true);
+    assert.equal(picked.tag, 'button');
+    assert.equal(picked.selector, '#count-btn');
+    assert.equal(picked.deviceId, remoteDeviceId);
+    assert.equal(picked.deviceName, 'Remote DevBox');
+
+    // Cross-device click interaction
+    const clickedFrame = await preview.interact(remoteSession.id, {
+      type: 'click',
+      x: 0.5,
+      y: 0.24,
+    });
+    assert.equal(clickedFrame.title, 'Sample Dev App (1)');
+    assert.equal(sample.getClicks(), 1);
+
+    // Cross-device PNG snapshot
+    const remoteSnap = await preview.snapshot(remoteSession.id);
+    assert.equal(remoteSnap.deviceId, remoteDeviceId);
+    assert.equal(remoteSnap.deviceName, 'Remote DevBox');
+    assert.ok(
+      remoteSnap.base64 &&
+        Buffer.from(remoteSnap.base64, 'base64')
+          .subarray(0, 4)
+          .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])),
+    );
+
+    // Close preview session gracefully -> verify 0 residual Chromium processes & 0 active streams
+    ws.close();
+    const closedRes = await preview.closeSession(remoteSession.id);
+    assert.equal(closedRes.deleted, true);
+    assert.equal(closedRes.activeSessions, 0);
+    await waitFor(
+      () => hub.hub.activeStreamCount(remoteDeviceId) === 0,
+      'all remote device streams closed after graceful preview close',
+    );
+    await waitFor(
+      async () => (await listDescendantChromiumPids(remoteNodePid)).length === 0,
+      'remote DeviceNode cleaned up all Chromium descendant processes after closeSession',
+      5_000,
+    );
+    assert.deepEqual(await listDescendantChromiumPids(remoteNodePid), []);
+
+    // 8. Verify instant cascade cleanup when remote DeviceNode disconnects abruptly (SIGKILL)
+    const remoteSession2 = await preview.createSession({
+      deviceId: remoteDeviceId,
+      port: sample.port,
+      viewport: 'desktop',
+    });
+    const ticket2 = await preview.issueStreamTicket(remoteSession2.id);
+    const ws2 = await connectWsOpen(
+      hubUrl.replace(/^http/, 'ws') + ticket2.wsPath + '?ticket=' + ticket2.ticket,
+      { Origin: hubUrl },
+    );
+    const ws2ClosedAt = new Promise<number>((resolveClose) =>
+      ws2.once('close', () => resolveClose(performance.now())),
+    );
+    assert.equal((await preview.listSessions()).sessions.length, 1);
+
+    const killStart = performance.now();
+    remoteProc.child.kill('SIGKILL');
+    const wsCloseMs = (await ws2ClosedAt) - killStart;
+    assert.ok(
+      wsCloseMs < 2000,
+      `Remote disconnect WS teardown too slow: ${wsCloseMs.toFixed(1)}ms`,
+    );
+    await waitFor(
+      async () => (await preview.listSessions()).sessions.length === 0,
+      'Hub evicted remote sessions on disconnect',
+      3000,
+    );
+    assert.equal(hub.hub.activeStreamCount(remoteDeviceId), 0);
+    t.diagnostic(
+      `[leak-check] remote preview SIGKILL teardown: wsClose=${wsCloseMs.toFixed(1)}ms activeSessions=0 activeStreams=0`,
+    );
+  },
+);
+
+test(
+  'Real Playwright E2E: Pick Element & Send Screenshot appendComposerContext (send=0) + Desktop 1440x900 & Mobile 390x844 Light/Dark layout verification',
+  { timeout: 120_000 },
+  async (t) => {
+    const sample = await startSampleDevServer(t);
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-preview-composer-e2e-'));
+    const stateDir = join(workDir, 'state');
+    const projectDir = join(workDir, 'project');
+    await mkdir(projectDir, { recursive: true });
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    let sendCount = 0;
+    const nativeId = 'preview-composer-session';
+    const stubSession: NativeSession = {
+      nativeId,
+      title: 'UI Preview & Composer Bridge',
+      cwd: projectDir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    };
+    const stubAdapter: Adapter = {
+      agent: 'codex',
+      supportsImageInput: true,
+      async list() {
+        return [stubSession];
+      },
+      async lookup() {
+        return stubSession;
+      },
+      async read(id) {
+        assert.equal(id, nativeId);
+        return {
+          session: stubSession,
+          access: { mode: 'reply' },
+          messages: [
+            {
+              id: 'm1',
+              turnId: 't1',
+              role: 'assistant',
+              text: 'Dev server is live. Use Browser side pane to pick elements or attach a screenshot to the composer draft.',
+            },
+          ],
+        };
+      },
+      async send() {
+        sendCount += 1;
+        return { nativeId };
+      },
+    };
+
+    const hub = createPierHub({
+      stateDir,
+      name: 'Local DevBox',
+      bindings: [{ source: 'preview-composer', adapter: stubAdapter }],
+      plugins: [createPreviewPlugin()],
+      webRoot: resolve('apps/web/dist'),
+    });
+    t.after(() => hub.close());
+    const baseUrl = await hub.listen();
+
+    const screenshotDir = process.env.PIER_PREVIEW_SCREENSHOT_DIR;
+    if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(baseUrl + '/#token=' + encodeURIComponent(hub.masterToken));
+    await page.getByText('UI Preview & Composer Bridge').first().click();
+    await page.waitForSelector('[data-testid="reply-input"]');
+
+    // Open Browser SidePane
+    const trigger = page.locator('[data-testid="plugin-sidepane-trigger"][data-plugin="preview"]');
+    await trigger.waitFor();
+    await trigger.click();
+
+    const workbench = page.getByTestId('preview-workbench');
+    await workbench.waitFor();
+    await workbench.getByTestId('preview-device-select').waitFor();
+
+    // Open sample dev server
+    const openPortBtn = workbench.getByTestId(`preview-open-port-${sample.port}`);
+    await openPortBtn.waitFor({ timeout: 10_000 });
+    await openPortBtn.click();
+
+    const frameImg = workbench.getByTestId('preview-frame-img');
+    await frameImg.waitFor({ timeout: 15_000 });
+    await workbench.getByText('Sample Dev App').waitFor();
+
+    // 1. Test Pick Element: activate pick mode, hover to see highlight overlay, click to append selector to Composer!
+    await workbench.getByTestId('preview-pick-element-btn').click();
+    await workbench.getByTestId('preview-pick-banner').waitFor();
+
+    const imgBox = await frameImg.boundingBox();
+    assert.ok(imgBox && imgBox.width > 200 && imgBox.height > 100);
+    const btnX = imgBox.x + imgBox.width * 0.5;
+    const btnY = imgBox.y + imgBox.height * 0.24;
+
+    await page.mouse.move(btnX, btnY);
+    const highlight = workbench.getByTestId('preview-pick-highlight');
+    await highlight.waitFor({ timeout: 10_000 });
+    assert.ok((await highlight.textContent())?.includes('#count-btn'));
+
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'desktop-light-pick-hover.png') });
+    }
+
+    await page.mouse.click(btnX, btnY);
+    const textarea = page.locator('[data-testid="reply-input"]');
+    await waitFor(
+      async () => (await textarea.inputValue()).includes('#count-btn'),
+      'composer received picked element selector',
+      10_000,
+    );
+    const draftAfterPick = await textarea.inputValue();
+    assert.ok(draftAfterPick.includes('<button>'), 'picked markdown includes element tag');
+    assert.ok(draftAfterPick.includes('#count-btn'), 'picked markdown includes CSS selector');
+    assert.ok(draftAfterPick.includes('Clicks: 0'), 'picked markdown includes text snippet');
+    assert.ok(draftAfterPick.includes('Position:'), 'picked markdown includes bounding rect');
+    assert.equal(sample.getClicks(), 0, 'clicking in Pick Mode must NOT trigger page click');
+    assert.equal(sendCount, 0, 'Pick Element must NEVER auto-send');
+
+    // 2. Test Send Screenshot to Composer: click attach button -> verifies PNG attachment + markdown + send === 0!
+    await workbench.getByTestId('preview-send-screenshot-btn').click();
+    await page.waitForSelector('.draft-photos img', { timeout: 10_000 });
+    assert.equal(await page.locator('.draft-photos img').count(), 1);
+    const draftAfterShot = await textarea.inputValue();
+    assert.ok(draftAfterShot.includes('Preview Screenshot'));
+    assert.ok(draftAfterShot.includes(`127.0.0.1:${sample.port}`));
+    const isFocused = await page.evaluate(
+      () => document.activeElement?.getAttribute('data-testid') === 'reply-input',
+    );
+    assert.equal(isFocused, true, 'Composer textarea must be focused after appendComposerContext');
+    assert.equal(sendCount, 0, 'Send Screenshot must NEVER auto-send');
+
+    // Verify no horizontal overflow in Preview workbench on Desktop 1440x900
+    const desktopOverflow = await workbench.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    assert.ok(
+      desktopOverflow.scrollWidth <= desktopOverflow.clientWidth + 1,
+      `Desktop preview overflow: ${desktopOverflow.scrollWidth} > ${desktopOverflow.clientWidth}`,
+    );
+
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'desktop-light-composer.png') });
+    }
+
+    // 3. Toggle Dark Theme via real UI button while session is active, wait for CSS transitions, and capture Desktop 1440x900 Dark
+    const themeToggle = page.locator(
+      'button.rail-btn[aria-label*="深色"], button.rail-btn[aria-label*="dark" i]',
+    );
+    assert.ok((await themeToggle.count()) > 0, 'theme toggle button must be available');
+    await themeToggle.first().click();
+    await waitFor(
+      async () => (await workbench.getAttribute('data-preview-theme')) === 'dark',
+      'preview switched to dark theme',
+      5_000,
+    );
+    await delay(250);
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'desktop-dark-composer.png') });
+    }
+
+    // 4. Switch to Mobile 390x844 Dark, ensure preview page is open, and verify zero horizontal overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    await delay(250);
+    if ((await workbench.getByTestId('preview-frame-img').count()) === 0) {
+      const mobileOpenBtn = workbench.getByTestId(`preview-open-port-${sample.port}`);
+      await mobileOpenBtn.waitFor({ timeout: 10_000 });
+      await mobileOpenBtn.click();
+      await workbench.getByTestId('preview-frame-img').waitFor({ timeout: 15_000 });
+    }
+    const mobileDarkOverflow = await workbench.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    assert.ok(
+      mobileDarkOverflow.scrollWidth <= mobileDarkOverflow.clientWidth + 1,
+      `Mobile dark preview overflow: ${mobileDarkOverflow.scrollWidth} > ${mobileDarkOverflow.clientWidth}`,
+    );
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'mobile-dark-preview.png') });
+    }
+
+    // 5. Return to Desktop to toggle Light Theme cleanly, then capture Mobile 390x844 Light with active preview
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await delay(200);
+    const lightToggle = page.locator(
+      'button.rail-btn[aria-label*="浅色"], button.rail-btn[aria-label*="light" i]',
+    );
+    assert.ok((await lightToggle.count()) > 0, 'light theme toggle button must be available');
+    await lightToggle.first().click();
+    await waitFor(
+      async () => (await workbench.getAttribute('data-preview-theme')) === 'light',
+      'preview switched back to light theme',
+      5_000,
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await delay(250);
+    if ((await workbench.getByTestId('preview-frame-img').count()) === 0) {
+      const mobileOpenBtn = workbench.getByTestId(`preview-open-port-${sample.port}`);
+      await mobileOpenBtn.waitFor({ timeout: 10_000 });
+      await mobileOpenBtn.click();
+      await workbench.getByTestId('preview-frame-img').waitFor({ timeout: 15_000 });
+    }
+    const mobileLightOverflow = await workbench.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    assert.ok(
+      mobileLightOverflow.scrollWidth <= mobileLightOverflow.clientWidth + 1,
+      `Mobile light preview overflow: ${mobileLightOverflow.scrollWidth} > ${mobileLightOverflow.clientWidth}`,
+    );
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, 'mobile-light-preview.png') });
+    }
+
+    assert.equal(sendCount, 0, 'Zero messages may ever be auto-sent');
+    assert.deepEqual(pageErrors, [], 'Zero browser page errors allowed');
   },
 );

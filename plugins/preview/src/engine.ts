@@ -12,6 +12,7 @@ import {
   type PreviewConsoleEntry,
   type PreviewFrameResponse,
   type PreviewInteractInput,
+  type PreviewPickedElement,
   type PreviewRenderMode,
   type PreviewSandboxPayload,
   type PreviewSessionSummary,
@@ -53,7 +54,7 @@ interface PlaywrightPage {
     quality?: number;
     fullPage?: boolean;
   }): Promise<Buffer>;
-  evaluate<T>(fn: () => T): Promise<T>;
+  evaluate<T, Arg = undefined>(fn: (arg: Arg) => T, arg?: Arg): Promise<T>;
   on(event: string, listener: (...args: unknown[]) => void): void;
   close(): Promise<void>;
   mouse: PlaywrightMouse;
@@ -1153,6 +1154,189 @@ export class PreviewEngine {
           viewport: session.viewport,
           consoleErrorCount: session.consoleErrorCount,
         }),
+      };
+    });
+  }
+
+  async inspectElement(
+    id: string,
+    coords: { x: number; y: number },
+  ): Promise<PreviewPickedElement> {
+    const session = this.requireSession(id);
+    if (
+      !Number.isFinite(coords.x) ||
+      !Number.isFinite(coords.y) ||
+      coords.x < 0 ||
+      coords.x > 1 ||
+      coords.y < 0 ||
+      coords.y > 1
+    ) {
+      throw new PierError('invalid_request', '元素坐标必须为 [0, 1] 归一化坐标。', 400);
+    }
+    return this.enqueue(session, async () => {
+      session.lastActiveAt = Date.now();
+      session.updatedAt = new Date().toISOString();
+      if (session.mode === 'sandbox' || !session.page) {
+        return {
+          found: false,
+          viewportWidth: session.width,
+          viewportHeight: session.height,
+          url: session.url,
+          title: session.title,
+          unsupportedReason: 'sandbox',
+        };
+      }
+      await this.refreshHeadlessMetadata(session);
+      const px = Math.max(0, Math.min(session.width - 1, Math.round(coords.x * session.width)));
+      const py = Math.max(0, Math.min(session.height - 1, Math.round(coords.y * session.height)));
+
+      const hit = await session.page.evaluate(
+        ({ x, y, vw, vh }: { x: number; y: number; vw: number; vh: number }) => {
+          const doc = globalThis.document;
+          if (!doc) return null;
+          let el = doc.elementFromPoint(x, y) as Element | null;
+          let depth = 0;
+          while (el && el.shadowRoot && depth < 6) {
+            const inner = el.shadowRoot.elementFromPoint(x, y) as Element | null;
+            if (!inner || inner === el) break;
+            el = inner;
+            depth++;
+          }
+          if (!el) return null;
+
+          const cssEsc = (value: string): string => {
+            if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+              return CSS.escape(value);
+            }
+            return value.replace(/[^a-zA-Z0-9_-]/g, (ch) => '\\' + ch);
+          };
+
+          const isUnique = (selector: string): boolean => {
+            try {
+              return doc.querySelectorAll(selector).length === 1;
+            } catch {
+              return false;
+            }
+          };
+
+          const buildSelector = (target: Element): string => {
+            const rawId = target.getAttribute('id')?.trim();
+            if (rawId) {
+              const idSel = '#' + cssEsc(rawId);
+              if (isUnique(idSel)) return idSel;
+            }
+            const rawTestId = target.getAttribute('data-testid')?.trim();
+            if (rawTestId) {
+              const escaped = rawTestId.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+              const tidSel = `[data-testid="${escaped}"]`;
+              if (isUnique(tidSel)) return tidSel;
+            }
+            const parts: string[] = [];
+            let cur: Element | null = target;
+            for (let level = 0; cur && level < 5; level++) {
+              const tag = cur.tagName.toLowerCase();
+              if (tag === 'html') break;
+              const curId = cur.getAttribute('id')?.trim();
+              if (curId) {
+                const idPart = '#' + cssEsc(curId);
+                parts.unshift(idPart);
+                if (isUnique(parts.join(' > '))) return parts.join(' > ');
+                break;
+              }
+              const classes = Array.from(cur.classList ?? [])
+                .map((c) => c.trim())
+                .filter((c) => c.length > 0 && c.length <= 40 && !/^\d/.test(c))
+                .slice(0, 2);
+              let part = tag + (classes.length ? '.' + classes.map(cssEsc).join('.') : '');
+              const parentEl: Element | null = cur.parentElement;
+              if (parentEl) {
+                const siblings = Array.from(parentEl.children).filter(
+                  (sib: Element) => sib.tagName === cur!.tagName,
+                );
+                if (siblings.length > 1) {
+                  const idx = siblings.indexOf(cur) + 1;
+                  if (idx > 0) part += `:nth-of-type(${idx})`;
+                }
+              }
+              parts.unshift(part);
+              const joined = parts.join(' > ');
+              if (isUnique(joined)) return joined;
+              if (tag === 'body') break;
+              cur = parentEl;
+            }
+            return parts.join(' > ') || target.tagName.toLowerCase();
+          };
+
+          const rect = el.getBoundingClientRect();
+          const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+          const left = clamp(rect.left, 0, vw);
+          const top = clamp(rect.top, 0, vh);
+          const right = clamp(rect.right, left, vw);
+          const bottom = clamp(rect.bottom, top, vh);
+          const w = Math.max(0, right - left);
+          const h = Math.max(0, bottom - top);
+
+          const htmlEl = el as HTMLElement & {
+            value?: string;
+            placeholder?: string;
+            alt?: string;
+          };
+          const rawText =
+            (typeof htmlEl.innerText === 'string' && htmlEl.innerText.trim()) ||
+            (typeof el.textContent === 'string' && el.textContent.trim()) ||
+            el.getAttribute('aria-label') ||
+            htmlEl.placeholder ||
+            htmlEl.alt ||
+            (typeof htmlEl.value === 'string' ? htmlEl.value : '') ||
+            '';
+          const text = rawText.replace(/\s+/g, ' ').trim().slice(0, 160);
+          const classes = Array.from(el.classList ?? [])
+            .map((c) => c.trim())
+            .filter(Boolean)
+            .slice(0, 6);
+
+          return {
+            tag: el.tagName.toLowerCase(),
+            id: el.getAttribute('id')?.trim() || undefined,
+            classes,
+            selector: buildSelector(el),
+            text: text || undefined,
+            role: el.getAttribute('role')?.trim() || undefined,
+            ariaLabel: el.getAttribute('aria-label')?.trim() || undefined,
+            href: el.getAttribute('href')?.trim() || undefined,
+            name: el.getAttribute('name')?.trim() || undefined,
+            testId: el.getAttribute('data-testid')?.trim() || undefined,
+            rect: {
+              x: Math.round(rect.left),
+              y: Math.round(rect.top),
+              width: Math.round(rect.width),
+              height: Math.round(rect.height),
+              nx: vw > 0 ? left / vw : 0,
+              ny: vh > 0 ? top / vh : 0,
+              nw: vw > 0 ? w / vw : 0,
+              nh: vh > 0 ? h / vh : 0,
+            },
+          };
+        },
+        { x: px, y: py, vw: session.width, vh: session.height },
+      );
+
+      if (!hit) {
+        return {
+          found: false,
+          viewportWidth: session.width,
+          viewportHeight: session.height,
+          url: session.url,
+          title: session.title,
+        };
+      }
+      return {
+        found: true,
+        ...hit,
+        viewportWidth: session.width,
+        viewportHeight: session.height,
+        url: session.url,
+        title: session.title,
       };
     });
   }

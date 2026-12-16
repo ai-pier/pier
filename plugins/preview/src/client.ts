@@ -2,10 +2,15 @@ import type { PierClient } from '@ai-pier/sdk';
 import type {
   CreatePreviewSessionInput,
   DeletePreviewSessionResponse,
+  PreviewDevicesResponse,
   PreviewFrameResponse,
   PreviewInteractInput,
+  PreviewPickedElement,
+  PreviewProxyHttpInput,
+  PreviewProxyHttpResponse,
   PreviewSessionSummary,
   PreviewSnapshotResponse,
+  PreviewStreamTicketResponse,
   PreviewTargetsResponse,
 } from './model.ts';
 
@@ -20,17 +25,42 @@ export class PreviewClient {
     this.requester = client;
   }
 
-  targets(options: { signal?: AbortSignal } = {}): Promise<PreviewTargetsResponse> {
-    return this.requester.requestJson<PreviewTargetsResponse>('/api/plugins/preview/targets', {
+  devices(options: { signal?: AbortSignal } = {}): Promise<PreviewDevicesResponse> {
+    return this.requester.requestJson<PreviewDevicesResponse>('/api/plugins/preview/devices', {
       signal: options.signal,
     });
   }
 
-  listSessions(options: { signal?: AbortSignal } = {}): Promise<{
+  targets(
+    options: { deviceId?: string; signal?: AbortSignal } = {},
+  ): Promise<PreviewTargetsResponse> {
+    const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
+    return this.requester.requestJson<PreviewTargetsResponse>(
+      '/api/plugins/preview/targets' + query,
+      {
+        signal: options.signal,
+      },
+    );
+  }
+
+  proxy(
+    input: PreviewProxyHttpInput,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<PreviewProxyHttpResponse> {
+    return this.requester.requestJson<PreviewProxyHttpResponse>('/api/plugins/preview/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+      signal: options.signal,
+    });
+  }
+
+  listSessions(options: { deviceId?: string; signal?: AbortSignal } = {}): Promise<{
     sessions: PreviewSessionSummary[];
   }> {
+    const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
     return this.requester.requestJson<{ sessions: PreviewSessionSummary[] }>(
-      '/api/plugins/preview/sessions',
+      '/api/plugins/preview/sessions' + query,
       { signal: options.signal },
     );
   }
@@ -68,6 +98,16 @@ export class PreviewClient {
     );
   }
 
+  issueStreamTicket(
+    sessionId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<PreviewStreamTicketResponse> {
+    return this.requester.requestJson<PreviewStreamTicketResponse>(
+      '/api/plugins/preview/sessions/' + encodeURIComponent(sessionId) + '/stream-ticket',
+      { method: 'POST', signal: options.signal },
+    );
+  }
+
   interact(
     sessionId: string,
     input: PreviewInteractInput,
@@ -79,6 +119,22 @@ export class PreviewClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input),
+        signal: options.signal,
+      },
+    );
+  }
+
+  inspect(
+    sessionId: string,
+    coords: { x: number; y: number },
+    options: { signal?: AbortSignal } = {},
+  ): Promise<PreviewPickedElement> {
+    return this.requester.requestJson<PreviewPickedElement>(
+      '/api/plugins/preview/sessions/' + encodeURIComponent(sessionId) + '/inspect',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(coords),
         signal: options.signal,
       },
     );
