@@ -24,11 +24,7 @@ import { DraftPhoto } from './DraftPhoto.tsx';
 import { DeviceBadge } from './DeviceBadge.tsx';
 import { CollaborationBadge } from './CollaborationBadge.tsx';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
-import {
-  nearTranscriptEnd,
-  restoreTranscriptPosition,
-  visibleAnchor,
-} from './transcript-viewport.ts';
+import { createTranscriptAutoLoadGuard, nearTranscriptEnd } from './transcript-viewport.ts';
 import { isDismissibleAttention } from './orchestration.ts';
 
 export function userPrompts(
@@ -87,39 +83,104 @@ export function Transcript({
   const { isEn } = useLocale();
   const { messages, session } = detail;
   const { pending: submissions, imagePreviews } = submissionView;
+  const [trackedSessionId, setTrackedSessionId] = useState(session.id);
   const [firstId, setFirstId] = useState<string | undefined>(
     () => messages[Math.max(0, messages.length - pageSize)]?.id,
   );
+  const [showLatest, setShowLatest] = useState(false);
+  const [scrollable, setScrollable] = useState(false);
+
+  if (trackedSessionId !== session.id) {
+    setTrackedSessionId(session.id);
+    setFirstId(messages[Math.max(0, messages.length - pageSize)]?.id);
+    setShowLatest(false);
+    setScrollable(false);
+  }
+
   const start = exchangeStartAt(
     messages,
     messages.findIndex((message) => message.id === firstId),
   );
+  const hasEarlier = start > 0 || !!earlier;
+  const earlierLoading = start === 0 && Boolean(earlier?.loading);
+  const earlierError = start === 0 ? earlier?.error : undefined;
+
   const viewport = useRef<HTMLDivElement>(null);
   const reading = useRef<HTMLDivElement>(null);
-  const anchor = useRef<ReturnType<typeof visibleAnchor>>(undefined);
-  const follow = useRef(true);
-  const [showLatest, setShowLatest] = useState(false);
+  const guard = useRef<ReturnType<typeof createTranscriptAutoLoadGuard>>(undefined);
+  guard.current ??= createTranscriptAutoLoadGuard();
+  const prevStart = useRef(start);
+  const prevFirstMessageId = useRef<string | undefined>(messages[0]?.id);
+  const prevMessageCount = useRef(messages.length);
+  const handledJump = useRef<Jump>(undefined);
 
-  const maintainPosition = useCallback(() => {
-    if (viewport.current)
-      restoreTranscriptPosition(viewport.current, follow.current, anchor.current);
+  useLayoutEffect(() => {
+    const controller = guard.current!;
+    controller.reset();
+    prevStart.current = start;
+    prevFirstMessageId.current = messages[0]?.id;
+    prevMessageCount.current = messages.length;
+    handledJump.current = undefined;
+    return () => controller.dispose();
+  }, [session.id]);
+
+  const updateViewportIndicators = useCallback((nextScrollable: boolean) => {
+    setScrollable((prev) => (prev === nextScrollable ? prev : nextScrollable));
+    const el = viewport.current;
+    const nextShowLatest = Boolean(
+      el && nextScrollable && !guard.current!.isFollowing() && !nearTranscriptEnd(el),
+    );
+    setShowLatest((prev) => (prev === nextShowLatest ? prev : nextShowLatest));
   }, []);
-  useLayoutEffect(maintainPosition, [messages, start, submissions.length, maintainPosition]);
+
+  useLayoutEffect(() => {
+    const firstMessageId = messages[0]?.id;
+    const contentPrepended =
+      start < prevStart.current ||
+      (prevFirstMessageId.current !== undefined &&
+        firstMessageId !== undefined &&
+        firstMessageId !== prevFirstMessageId.current &&
+        messages.length > prevMessageCount.current);
+    prevStart.current = start;
+    prevFirstMessageId.current = firstMessageId;
+    prevMessageCount.current = messages.length;
+
+    const nextScrollable = guard.current!.syncLayout(viewport.current, {
+      loading: earlierLoading,
+      hasError: Boolean(earlierError),
+      hasMessages: messages.length > 0,
+      contentPrepended,
+    });
+    updateViewportIndicators(nextScrollable);
+  }, [
+    session.id,
+    messages,
+    start,
+    submissions.length,
+    hasEarlier,
+    earlierLoading,
+    earlierError,
+    updateViewportIndicators,
+  ]);
+
+  const hasMessagesRef = useRef(messages.length > 0);
+  hasMessagesRef.current = messages.length > 0;
+
   useLayoutEffect(() => {
     if (!reading.current || !viewport.current) return;
-    const observer = new ResizeObserver(maintainPosition);
+    const observer = new ResizeObserver(() => {
+      const nextScrollable = guard.current!.syncResize(viewport.current, hasMessagesRef.current);
+      updateViewportIndicators(nextScrollable);
+    });
     observer.observe(reading.current);
     observer.observe(viewport.current);
     return () => observer.disconnect();
-  }, [maintainPosition]);
+  }, [session.id, updateViewportIndicators]);
 
-  const handledJump = useRef<Jump>(undefined);
   useLayoutEffect(() => {
     if (!jump || jump === handledJump.current) return;
     const index = messages.findIndex((m) => m.id === jump.messageId);
     if (index < 0) return;
-    follow.current = false;
-    anchor.current = undefined;
     if (index < start) {
       setFirstId(messages[exchangeStartAt(messages, index)].id);
       return;
@@ -127,12 +188,30 @@ export function Transcript({
     const target = viewport.current?.querySelector<HTMLElement>(
       `[data-message-id="${CSS.escape(jump.messageId)}"]`,
     );
-    if (target) {
+    if (target && viewport.current) {
       handledJump.current = jump;
       target.scrollIntoView({ block: 'start' });
-      anchor.current = visibleAnchor(viewport.current!);
+      guard.current!.markProgrammaticJump(viewport.current);
+      setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
     }
-  }, [jump, start]);
+  }, [jump, start, messages]);
+
+  const triggerEarlier = useCallback(
+    (manual: boolean) => {
+      if (manual) {
+        guard.current!.prepareManualLoad(viewport.current);
+      }
+      if (start > 0) {
+        setFirstId(messages[Math.max(0, start - pageSize)].id);
+        return;
+      }
+      if (earlier && !earlier.loading) {
+        setFirstId(undefined);
+        earlier.load();
+      }
+    },
+    [earlier, messages, start],
+  );
 
   return (
     <div className="transcript-shell">
@@ -143,44 +222,81 @@ export function Transcript({
         aria-label={isEn ? 'Conversation transcript' : '对话记录'}
         onScroll={(event) => {
           const el = event.currentTarget;
-          follow.current = nearTranscriptEnd(el);
-          anchor.current = follow.current ? undefined : visibleAnchor(el);
-          setShowLatest(!follow.current);
+          const result = guard.current!.handleScroll(el, {
+            hasEarlier,
+            loading: earlierLoading,
+            hasError: Boolean(earlierError),
+            hasMessages: messages.length > 0,
+          });
+          setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
+          const nextShowLatest = result.scrollable && !result.follow;
+          setShowLatest((prev) => (prev === nextShowLatest ? prev : nextShowLatest));
+          if (result.shouldLoad) triggerEarlier(false);
+        }}
+        onWheel={(event) => {
+          const el = event.currentTarget;
+          if (
+            guard.current!.handleWheel(el, event.deltaY, {
+              hasEarlier,
+              loading: earlierLoading,
+              hasError: Boolean(earlierError),
+              hasMessages: messages.length > 0,
+            })
+          ) {
+            triggerEarlier(false);
+          }
         }}
       >
         <div ref={reading} className="reading">
-          {start > 0 && (
-            <button
-              type="button"
-              className="more"
-              onClick={() => {
-                if (viewport.current) anchor.current = visibleAnchor(viewport.current);
-                follow.current = false;
-                setFirstId(messages[Math.max(0, start - pageSize)].id);
-              }}
+          {hasEarlier && (
+            <div
+              className="transcript-history"
+              data-testid="transcript-history"
+              data-state={
+                earlierLoading ? 'loading' : earlierError ? 'error' : scrollable ? 'auto' : 'manual'
+              }
             >
-              查看更早的 {Math.min(pageSize, start)} 条
-            </button>
-          )}
-          {start === 0 && earlier && (
-            <div>
-              <button
-                type="button"
-                className="more"
-                disabled={earlier.loading}
-                onClick={() => {
-                  if (viewport.current) anchor.current = visibleAnchor(viewport.current);
-                  follow.current = false;
-                  setFirstId(undefined);
-                  earlier.load();
-                }}
-              >
-                {earlier.loading ? '正在读取更早的消息…' : '查看更早的消息'}
-              </button>
-              {earlier.error && (
-                <p className="problem" role="alert">
-                  {earlier.error}
-                </p>
+              {earlierLoading ? (
+                <div className="transcript-history-status" role="status" aria-live="polite">
+                  <span className="transcript-history-spinner" aria-hidden="true" />
+                  <span>{isEn ? 'Loading earlier messages…' : '正在读取更早的消息…'}</span>
+                </div>
+              ) : earlierError ? (
+                <div className="transcript-history-error" role="alert">
+                  <span className="transcript-history-error-text">{earlierError}</span>
+                  <button
+                    type="button"
+                    className="transcript-history-retry"
+                    data-testid="transcript-history-retry"
+                    onClick={() => triggerEarlier(true)}
+                  >
+                    {isEn ? 'Retry' : '重试'}
+                  </button>
+                </div>
+              ) : !scrollable ? (
+                <button
+                  type="button"
+                  className="transcript-history-btn is-fallback"
+                  data-testid="transcript-history-trigger"
+                  onClick={() => triggerEarlier(true)}
+                >
+                  {start > 0
+                    ? isEn
+                      ? `Load ${Math.min(pageSize, start)} earlier messages`
+                      : `查看更早的 ${Math.min(pageSize, start)} 条`
+                    : isEn
+                      ? 'Load earlier messages'
+                      : '查看更早的消息'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="transcript-history-btn is-subtle"
+                  data-testid="transcript-history-trigger"
+                  onClick={() => triggerEarlier(true)}
+                >
+                  {isEn ? 'Scroll up for earlier messages' : '向上滚动加载更早消息'}
+                </button>
               )}
             </div>
           )}
@@ -240,10 +356,8 @@ export function Transcript({
           className="jump-latest"
           type="button"
           onClick={() => {
-            follow.current = true;
-            anchor.current = undefined;
+            guard.current!.jumpToLatest(viewport.current);
             setShowLatest(false);
-            maintainPosition();
           }}
         >
           ↓ {isEn ? 'Jump to latest' : '回到最新'}

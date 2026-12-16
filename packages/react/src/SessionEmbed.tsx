@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   Approval,
   Decision,
@@ -12,8 +12,10 @@ import type {
   Session,
   SessionList,
   SessionMention,
+  TranscriptPage,
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
+import { advanceTranscript, prependTranscript } from '@ai-pier/core/timeline';
 import { PierClient, PierClientError, type SharedEventStream } from '@ai-pier/sdk';
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
 import { RunningBar } from './RunningBar.tsx';
@@ -52,7 +54,10 @@ export type PierSessionEmbedClient = Pick<
   | 'html'
 > &
   Partial<
-    Pick<PierClient, 'list' | 'replyModels' | 'sessionPermissionModes' | 'permissionModes'>
+    Pick<
+      PierClient,
+      'readHistory' | 'list' | 'replyModels' | 'sessionPermissionModes' | 'permissionModes'
+    >
   > & {
     /** Optional structural alias for `list()` used by custom client wrappers. */
     sessions?: (options?: { signal?: AbortSignal }) => Promise<SessionList | Session[]>;
@@ -98,6 +103,320 @@ export interface PierSessionEmbedProps {
   /** Fired on read/send/SSE errors. */
   onError?: (error: Error) => void;
   className?: string;
+}
+
+const EMBED_AUTO_LOAD_THRESHOLD_PX = 240;
+const EMBED_NEAR_END_PX = 32;
+const EMBED_SCROLLABLE_MIN_OVERFLOW_PX = 48;
+const EMBED_WHEEL_EDGE_COOLDOWN_MS = 400;
+
+interface EmbedTranscriptAnchor {
+  element?: HTMLElement;
+  id?: string;
+  offset: number;
+  scrollHeight: number;
+  scrollTop: number;
+}
+
+function embedNearEnd(viewport: HTMLElement): boolean {
+  return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < EMBED_NEAR_END_PX;
+}
+
+function embedIsScrollable(viewport: HTMLElement): boolean {
+  return viewport.scrollHeight - viewport.clientHeight > EMBED_SCROLLABLE_MIN_OVERFLOW_PX;
+}
+
+function embedVisibleAnchor(viewport: HTMLElement): EmbedTranscriptAnchor | undefined {
+  const edge = viewport.getBoundingClientRect().top;
+  let anchor: { element: HTMLElement; id: string; offset: number } | undefined;
+  for (const element of viewport.querySelectorAll<HTMLElement>('[data-message-id]')) {
+    const rect = element.getBoundingClientRect();
+    if (!rect.height || rect.bottom <= edge) continue;
+    const current = { element, id: element.dataset.messageId!, offset: rect.top - edge };
+    if (rect.top > edge) {
+      const picked = anchor ?? current;
+      return {
+        ...picked,
+        scrollHeight: viewport.scrollHeight,
+        scrollTop: viewport.scrollTop,
+      };
+    }
+    anchor = current;
+  }
+  if (anchor) {
+    return {
+      ...anchor,
+      scrollHeight: viewport.scrollHeight,
+      scrollTop: viewport.scrollTop,
+    };
+  }
+  if (viewport.scrollHeight > 0) {
+    return {
+      offset: 0,
+      scrollHeight: viewport.scrollHeight,
+      scrollTop: viewport.scrollTop,
+    };
+  }
+  return undefined;
+}
+
+function embedRestorePosition(
+  viewport: HTMLElement,
+  follow: boolean,
+  anchor: EmbedTranscriptAnchor | undefined,
+): boolean {
+  const before = viewport.scrollTop;
+  if (follow) {
+    const target = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (Math.abs(target - before) >= 0.5) {
+      viewport.scrollTop = viewport.scrollHeight;
+      return viewport.scrollTop !== before;
+    }
+    return false;
+  }
+  if (!anchor) return false;
+  let current: HTMLElement | null = null;
+  if (anchor.element && viewport.contains(anchor.element)) {
+    current = anchor.element;
+  } else if (anchor.id) {
+    current = viewport.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(anchor.id)}"]`);
+  }
+  if (current) {
+    const top = current.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+    const delta = top - anchor.offset;
+    if (Math.abs(delta) >= 0.5) {
+      viewport.scrollTop = before + delta;
+      return viewport.scrollTop !== before;
+    }
+    return false;
+  }
+  const heightDelta = viewport.scrollHeight - anchor.scrollHeight;
+  if (Math.abs(heightDelta) >= 0.5) {
+    viewport.scrollTop = Math.max(0, anchor.scrollTop + heightDelta);
+    return viewport.scrollTop !== before;
+  }
+  return false;
+}
+
+function createEmbedAutoLoadGuard() {
+  let follow = true;
+  let anchor: EmbedTranscriptAnchor | undefined;
+  let initialPositioned = false;
+  let lastScrollTop: number | undefined;
+  let awaitingStart = false;
+  let settling = false;
+  let prevLoading = false;
+  let prevHasError = false;
+  let errorPaused = false;
+  let lastSettledAt = 0;
+  let settleRaf = 0;
+  let awaitingRaf1 = 0;
+  let awaitingRaf2 = 0;
+
+  function cancelFrames() {
+    if (settleRaf) {
+      cancelAnimationFrame(settleRaf);
+      settleRaf = 0;
+    }
+    if (awaitingRaf1) {
+      cancelAnimationFrame(awaitingRaf1);
+      awaitingRaf1 = 0;
+    }
+    if (awaitingRaf2) {
+      cancelAnimationFrame(awaitingRaf2);
+      awaitingRaf2 = 0;
+    }
+  }
+
+  function clearAwaitingStart() {
+    awaitingStart = false;
+    if (awaitingRaf1) {
+      cancelAnimationFrame(awaitingRaf1);
+      awaitingRaf1 = 0;
+    }
+    if (awaitingRaf2) {
+      cancelAnimationFrame(awaitingRaf2);
+      awaitingRaf2 = 0;
+    }
+  }
+
+  function armAwaitingStart() {
+    clearAwaitingStart();
+    awaitingStart = true;
+    awaitingRaf1 = requestAnimationFrame(() => {
+      awaitingRaf1 = 0;
+      awaitingRaf2 = requestAnimationFrame(() => {
+        awaitingRaf2 = 0;
+        awaitingStart = false;
+      });
+    });
+  }
+
+  function scheduleSettle(viewport: HTMLElement | null) {
+    if (settleRaf) cancelAnimationFrame(settleRaf);
+    settling = true;
+    settleRaf = requestAnimationFrame(() => {
+      settleRaf = 0;
+      settling = false;
+      lastSettledAt = performance.now();
+      if (viewport) {
+        lastScrollTop = viewport.scrollTop;
+      }
+    });
+  }
+
+  function reset() {
+    cancelFrames();
+    follow = true;
+    anchor = undefined;
+    initialPositioned = false;
+    lastScrollTop = undefined;
+    awaitingStart = false;
+    settling = false;
+    prevLoading = false;
+    prevHasError = false;
+    errorPaused = false;
+    lastSettledAt = 0;
+  }
+
+  function syncLayout(
+    viewport: HTMLElement | null,
+    ctx: { loading: boolean; hasError: boolean; hasMessages: boolean; contentPrepended?: boolean },
+  ): boolean {
+    if (ctx.loading) {
+      clearAwaitingStart();
+      errorPaused = false;
+    } else if (prevLoading && !ctx.loading) {
+      clearAwaitingStart();
+      if (ctx.hasError) errorPaused = true;
+      scheduleSettle(viewport);
+    } else if (!prevHasError && ctx.hasError) {
+      clearAwaitingStart();
+      errorPaused = true;
+    } else if (!ctx.hasError) {
+      errorPaused = false;
+    }
+    prevLoading = ctx.loading;
+    prevHasError = ctx.hasError;
+
+    if (ctx.contentPrepended) {
+      clearAwaitingStart();
+      scheduleSettle(viewport);
+    }
+
+    if (!viewport) return false;
+    const moved = embedRestorePosition(viewport, follow, anchor);
+    if (moved || follow || lastScrollTop === undefined) {
+      lastScrollTop = viewport.scrollTop;
+    }
+    if (!initialPositioned && ctx.hasMessages && viewport.clientHeight > 0) {
+      initialPositioned = true;
+      lastScrollTop = viewport.scrollTop;
+    }
+    return embedIsScrollable(viewport);
+  }
+
+  function syncResize(viewport: HTMLElement | null, hasMessages: boolean): boolean {
+    if (!viewport) return false;
+    const moved = embedRestorePosition(viewport, follow, anchor);
+    if (moved || follow || lastScrollTop === undefined) {
+      lastScrollTop = viewport.scrollTop;
+    }
+    if (!initialPositioned && hasMessages && viewport.clientHeight > 0) {
+      initialPositioned = true;
+      lastScrollTop = viewport.scrollTop;
+    }
+    return embedIsScrollable(viewport);
+  }
+
+  function handleScroll(
+    viewport: HTMLElement,
+    ctx: { hasEarlier: boolean; loading: boolean; hasError: boolean; hasMessages: boolean },
+  ): { scrollable: boolean; shouldLoad: boolean } {
+    const currentTop = viewport.scrollTop;
+    const prevTop = lastScrollTop;
+    lastScrollTop = currentTop;
+
+    const scrollable = embedIsScrollable(viewport);
+    const atEnd = embedNearEnd(viewport);
+    const movedUp = prevTop !== undefined && currentTop < prevTop - 0.5;
+    if (atEnd) {
+      follow = true;
+    } else if (movedUp) {
+      follow = false;
+    }
+    anchor = follow ? undefined : embedVisibleAnchor(viewport);
+
+    if (errorPaused && currentTop > EMBED_AUTO_LOAD_THRESHOLD_PX) {
+      errorPaused = false;
+    }
+
+    const shouldLoad =
+      initialPositioned &&
+      ctx.hasMessages &&
+      ctx.hasEarlier &&
+      !ctx.loading &&
+      !awaitingStart &&
+      !settling &&
+      !errorPaused &&
+      !follow &&
+      scrollable &&
+      movedUp &&
+      currentTop <= EMBED_AUTO_LOAD_THRESHOLD_PX;
+
+    if (shouldLoad) {
+      anchor = embedVisibleAnchor(viewport);
+      follow = false;
+      armAwaitingStart();
+    }
+
+    return { scrollable, shouldLoad };
+  }
+
+  function handleWheel(
+    viewport: HTMLElement,
+    deltaY: number,
+    ctx: { hasEarlier: boolean; loading: boolean; hasError: boolean; hasMessages: boolean },
+  ): boolean {
+    if (deltaY >= 0 || viewport.scrollTop > 2) return false;
+    if (
+      !initialPositioned ||
+      !ctx.hasMessages ||
+      !ctx.hasEarlier ||
+      ctx.loading ||
+      awaitingStart ||
+      settling ||
+      errorPaused
+    ) {
+      return false;
+    }
+    if (performance.now() - lastSettledAt < EMBED_WHEEL_EDGE_COOLDOWN_MS) return false;
+    anchor = embedVisibleAnchor(viewport);
+    follow = false;
+    lastScrollTop = viewport.scrollTop;
+    armAwaitingStart();
+    return true;
+  }
+
+  function prepareManualLoad(viewport: HTMLElement | null) {
+    errorPaused = false;
+    follow = false;
+    anchor = viewport ? embedVisibleAnchor(viewport) : undefined;
+    if (viewport) {
+      lastScrollTop = viewport.scrollTop;
+    }
+    armAwaitingStart();
+  }
+
+  return {
+    reset,
+    dispose: cancelFrames,
+    syncLayout,
+    syncResize,
+    handleScroll,
+    handleWheel,
+    prepareManualLoad,
+  };
 }
 
 function activityLabel(state: string | undefined, locale: PierLocale): string {
@@ -167,6 +486,10 @@ export function PierSessionEmbed({
   );
 
   const [detail, setDetail] = useState<Detail | null>(null);
+  const [historyPage, setHistoryPage] = useState<TranscriptPage | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [scrollable, setScrollable] = useState(false);
   const [live, setLive] = useState<LiveConversation | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [loading, setLoading] = useState(true);
@@ -175,6 +498,19 @@ export function PierSessionEmbed({
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [decidingKey, setDecidingKey] = useState('');
+
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const readingRef = useRef<HTMLDivElement>(null);
+  const scrollGuardRef = useRef<ReturnType<typeof createEmbedAutoLoadGuard> | undefined>(undefined);
+  scrollGuardRef.current ??= createEmbedAutoLoadGuard();
+  const historyPageRef = useRef<TranscriptPage | null>(null);
+  const historyPendingRef = useRef<{ sessionId: string; before: string } | null>(null);
+  const detailSessionRef = useRef<string | null>(null);
+  const activeLoadSeqRef = useRef(0);
+  const prevFirstMessageIdRef = useRef<string | undefined>(undefined);
+  const prevMessageCountRef = useRef(0);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   // Progressive composer state (only active when the corresponding flag is true).
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -243,30 +579,94 @@ export function PierSessionEmbed({
 
   const loadDetail = useCallback(
     async (silent = false) => {
+      const reqSeq = ++activeLoadSeqRef.current;
       if (!silent) setLoading(true);
       setError('');
       try {
         const next = await client.read(sessionId, { recentTurns, toolBodies: 'on-demand' });
+        if (activeLoadSeqRef.current !== reqSeq) return;
+        const sameSession =
+          detailSessionRef.current === next.session.id && historyPageRef.current !== null;
+        const nextPage = sameSession ? advanceTranscript(historyPageRef.current!, next) : next;
+        const sameBoundary =
+          sameSession && nextPage.history?.before === historyPageRef.current?.history?.before;
+        detailSessionRef.current = next.session.id;
+        historyPageRef.current = nextPage;
+        if (!sameBoundary) {
+          historyPendingRef.current = null;
+          setLoadingEarlier(false);
+          setHistoryError('');
+        }
         setDetail(next);
+        setHistoryPage(nextPage);
         if (next.session.activity.state === 'waiting-approval' && next.canReview) {
           const list = await client.approvals(sessionId).catch(() => []);
+          if (activeLoadSeqRef.current !== reqSeq) return;
           setApprovals(list);
         } else {
           setApprovals([]);
         }
       } catch (cause) {
+        if (activeLoadSeqRef.current !== reqSeq) return;
         if (await handleAuthError(cause)) return;
         const err =
           cause instanceof Error
             ? cause
             : new Error(isEn ? 'Failed to load session' : '读取会话失败');
         setError(err.message);
-        onError?.(err);
+        onErrorRef.current?.(err);
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && activeLoadSeqRef.current === reqSeq) setLoading(false);
       }
     },
-    [client, sessionId, recentTurns, handleAuthError, onError, isEn],
+    [client, sessionId, recentTurns, handleAuthError, isEn],
+  );
+
+  const loadEarlier = useCallback(
+    async (manual: boolean) => {
+      const readHistory = client.readHistory?.bind(client);
+      const currentPage = historyPageRef.current;
+      const before = currentPage?.history?.before;
+      if (!readHistory || !currentPage || !before || historyPendingRef.current) return;
+      if (detailSessionRef.current !== sessionId) return;
+      if (manual) {
+        scrollGuardRef.current!.prepareManualLoad(bodyRef.current);
+      }
+      const request = { sessionId, before };
+      historyPendingRef.current = request;
+      setLoadingEarlier(true);
+      setHistoryError('');
+      try {
+        const older = await readHistory(sessionId, {
+          before,
+          turns: recentTurns,
+          toolBodies: 'on-demand',
+        });
+        if (historyPendingRef.current !== request) return;
+        if (older.sessionId !== sessionId) {
+          throw new Error(isEn ? 'History belongs to another session.' : '历史记录来自其他会话。');
+        }
+        const latestPage = historyPageRef.current;
+        if (!latestPage) return;
+        const merged = prependTranscript(latestPage, before, older);
+        historyPageRef.current = merged;
+        historyPendingRef.current = null;
+        setHistoryPage(merged);
+        setLoadingEarlier(false);
+      } catch (cause) {
+        if (historyPendingRef.current !== request) return;
+        historyPendingRef.current = null;
+        setLoadingEarlier(false);
+        if (await handleAuthError(cause)) return;
+        const err =
+          cause instanceof Error
+            ? cause
+            : new Error(isEn ? 'Failed to load earlier messages' : '读取更早消息失败');
+        setHistoryError(err.message);
+        onErrorRef.current?.(err);
+      }
+    },
+    [client, sessionId, recentTurns, handleAuthError, isEn],
   );
 
   const loadWorkspaceSessions = useCallback(async () => {
@@ -285,8 +685,27 @@ export function PierSessionEmbed({
     }
   }, [client, enableMentions]);
 
+  useLayoutEffect(() => {
+    const guard = scrollGuardRef.current!;
+    guard.reset();
+    prevFirstMessageIdRef.current = undefined;
+    prevMessageCountRef.current = 0;
+    setScrollable(false);
+    return () => guard.dispose();
+  }, [sessionId]);
+
   useEffect(() => {
+    scrollGuardRef.current!.reset();
+    historyPageRef.current = null;
+    historyPendingRef.current = null;
+    detailSessionRef.current = null;
+    prevFirstMessageIdRef.current = undefined;
+    prevMessageCountRef.current = 0;
     setDetail(null);
+    setHistoryPage(null);
+    setLoadingEarlier(false);
+    setHistoryError('');
+    setScrollable(false);
     setLive(null);
     setApprovals([]);
     void loadDetail(false);
@@ -404,10 +823,56 @@ export function PierSessionEmbed({
     isEn,
   ]);
 
-  const projectedMessages = useMemo(() => {
-    if (!detail) return [];
-    return applyLiveConversation(detail, live ?? undefined).messages;
-  }, [detail, live]);
+  const projected = useMemo(() => {
+    if (!detail) return null;
+    const source = historyPage
+      ? {
+          ...detail,
+          messages: historyPage.messages,
+          turns: historyPage.turns,
+        }
+      : detail;
+    return applyLiveConversation(source, live ?? undefined);
+  }, [detail, historyPage, live]);
+  const projectedMessages = projected?.messages ?? [];
+  const projectedTurns = projected?.turns ?? detail?.turns;
+  const hasEarlier = Boolean(client.readHistory && historyPage?.history?.before);
+  const hasMessagesRef = useRef(projectedMessages.length > 0);
+  hasMessagesRef.current = projectedMessages.length > 0;
+
+  useLayoutEffect(() => {
+    const firstId = projectedMessages[0]?.id;
+    const contentPrepended =
+      prevFirstMessageIdRef.current !== undefined &&
+      firstId !== undefined &&
+      firstId !== prevFirstMessageIdRef.current &&
+      projectedMessages.length > prevMessageCountRef.current;
+    prevFirstMessageIdRef.current = firstId;
+    prevMessageCountRef.current = projectedMessages.length;
+
+    const nextScrollable = scrollGuardRef.current!.syncLayout(bodyRef.current, {
+      loading: loadingEarlier,
+      hasError: Boolean(historyError),
+      hasMessages: projectedMessages.length > 0,
+      contentPrepended,
+    });
+    setScrollable((prev) => (prev === nextScrollable ? prev : nextScrollable));
+  }, [sessionId, projectedMessages, hasEarlier, loadingEarlier, historyError]);
+
+  const hasDetail = Boolean(detail);
+  useLayoutEffect(() => {
+    if (!hasDetail || !bodyRef.current || !readingRef.current) return;
+    const observer = new ResizeObserver(() => {
+      const nextScrollable = scrollGuardRef.current!.syncResize(
+        bodyRef.current,
+        hasMessagesRef.current,
+      );
+      setScrollable((prev) => (prev === nextScrollable ? prev : nextScrollable));
+    });
+    observer.observe(bodyRef.current);
+    observer.observe(readingRef.current);
+    return () => observer.disconnect();
+  }, [sessionId, hasDetail]);
 
   const canReply = mode !== 'read-only' && detail?.access.mode === 'reply';
   const isRunning = detail?.session.activity.state === 'running';
@@ -622,18 +1087,98 @@ export function PierSessionEmbed({
         </div>
       )}
 
-      <div className="dlg-embed-body">
+      <div
+        ref={bodyRef}
+        className="dlg-embed-body"
+        data-testid="pier-embed-body"
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          const result = scrollGuardRef.current!.handleScroll(el, {
+            hasEarlier,
+            loading: loadingEarlier,
+            hasError: Boolean(historyError),
+            hasMessages: projectedMessages.length > 0,
+          });
+          setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
+          if (result.shouldLoad) void loadEarlier(false);
+        }}
+        onWheel={(event) => {
+          const el = event.currentTarget;
+          if (
+            scrollGuardRef.current!.handleWheel(el, event.deltaY, {
+              hasEarlier,
+              loading: loadingEarlier,
+              hasError: Boolean(historyError),
+              hasMessages: projectedMessages.length > 0,
+            })
+          ) {
+            void loadEarlier(false);
+          }
+        }}
+      >
         {loading && !detail ? (
           <div className="dlg-embed-loading">
             {isEn ? 'Loading session transcript…' : '正在加载会话内容…'}
           </div>
         ) : detail ? (
-          <>
+          <div ref={readingRef} className="dlg-embed-reading">
+            {hasEarlier && (
+              <div
+                className="dlg-embed-history"
+                data-testid="pier-embed-history"
+                data-state={
+                  loadingEarlier
+                    ? 'loading'
+                    : historyError
+                      ? 'error'
+                      : scrollable
+                        ? 'auto'
+                        : 'manual'
+                }
+              >
+                {loadingEarlier ? (
+                  <div className="dlg-embed-history-status" role="status" aria-live="polite">
+                    <span className="dlg-embed-history-spinner" aria-hidden="true" />
+                    <span>{isEn ? 'Loading earlier messages…' : '正在读取更早的消息…'}</span>
+                  </div>
+                ) : historyError ? (
+                  <div className="dlg-embed-history-error" role="alert">
+                    <span className="dlg-embed-history-error-text">{historyError}</span>
+                    <button
+                      type="button"
+                      className="dlg-embed-history-retry"
+                      data-testid="pier-embed-history-retry"
+                      onClick={() => void loadEarlier(true)}
+                    >
+                      {isEn ? 'Retry' : '重试'}
+                    </button>
+                  </div>
+                ) : !scrollable ? (
+                  <button
+                    type="button"
+                    className="dlg-embed-history-btn is-fallback"
+                    data-testid="pier-embed-history-trigger"
+                    onClick={() => void loadEarlier(true)}
+                  >
+                    {isEn ? 'Load earlier messages' : '查看更早的消息'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="dlg-embed-history-btn is-subtle"
+                    data-testid="pier-embed-history-trigger"
+                    onClick={() => void loadEarlier(true)}
+                  >
+                    {isEn ? 'Scroll up for earlier messages' : '向上滚动加载更早消息'}
+                  </button>
+                )}
+              </div>
+            )}
             <MessageFlow
               sessionId={detail.session.id}
               agent={detail.session.agent}
               messages={projectedMessages}
-              turns={detail.turns}
+              turns={projectedTurns}
               active={isRunning}
               client={client}
               toolBodyLoader={client}
@@ -641,8 +1186,8 @@ export function PierSessionEmbed({
               renderers={renderers}
               onOpenMention={onOpenMention}
             />
-            <RunningBar activity={detail.session.activity} turns={detail.turns} />
-          </>
+            <RunningBar activity={detail.session.activity} turns={projectedTurns} />
+          </div>
         ) : null}
       </div>
 

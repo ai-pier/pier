@@ -29,11 +29,7 @@ import {
   readToken,
   sessionInUrl,
 } from './environment.ts';
-import {
-  nearTranscriptEnd,
-  restoreTranscriptPosition,
-  visibleAnchor,
-} from './transcript-viewport.ts';
+import { createTranscriptAutoLoadGuard, nearTranscriptEnd } from './transcript-viewport.ts';
 
 function header(title: string, sessionId?: string, source?: string) {
   const href = sessionId ? '/#' + new URLSearchParams({ session: sessionId }) : '/';
@@ -115,41 +111,115 @@ const Session = defineComponent({
     const viewport = shallowRef<HTMLElement>();
     const reading = shallowRef<HTMLElement>();
     const following = ref(true);
-    let anchor: ReturnType<typeof visibleAnchor>;
-    function maintainPosition() {
-      if (viewport.value) restoreTranscriptPosition(viewport.value, following.value, anchor);
+    const scrollable = ref(false);
+    const guard = createTranscriptAutoLoadGuard();
+    onBeforeUnmount(() => guard.dispose());
+
+    let prevFirstMessageId: string | undefined;
+    let prevMessageCount = 0;
+
+    function isDeviceCurrentlyOffline() {
+      return isDeviceOffline(detail.error.value) || isDeviceOffline(live.error.value);
     }
-    watch(transcript, maintainPosition, { flush: 'post' });
+
+    function updateIndicators(nextScrollable: boolean) {
+      if (scrollable.value !== nextScrollable) scrollable.value = nextScrollable;
+      const el = viewport.value;
+      const nextFollow = !el || !nextScrollable || guard.isFollowing() || nearTranscriptEnd(el);
+      if (following.value !== nextFollow) following.value = nextFollow;
+    }
+
+    function syncLayout() {
+      const messages = transcript.value?.messages ?? [];
+      const firstId = messages[0]?.id;
+      const contentPrepended =
+        prevFirstMessageId !== undefined &&
+        firstId !== undefined &&
+        firstId !== prevFirstMessageId &&
+        messages.length > prevMessageCount;
+      prevFirstMessageId = firstId;
+      prevMessageCount = messages.length;
+
+      const nextScrollable = guard.syncLayout(viewport.value ?? null, {
+        loading: historySnapshot.value.loadingEarlier,
+        hasError: Boolean(historySnapshot.value.error),
+        hasMessages: messages.length > 0,
+        contentPrepended,
+      });
+      updateIndicators(nextScrollable);
+    }
+
+    watch(
+      [
+        transcript,
+        () => Boolean(historySnapshot.value.page?.history?.before),
+        () => historySnapshot.value.loadingEarlier,
+        () => historySnapshot.value.error,
+      ],
+      syncLayout,
+      { flush: 'post' },
+    );
     watch(
       [viewport, reading],
       ([element, content], _, onCleanup) => {
         if (!element || !content) return;
-        const observer = new ResizeObserver(maintainPosition);
+        const observer = new ResizeObserver(() => {
+          const nextScrollable = guard.syncResize(
+            viewport.value ?? null,
+            Boolean(transcript.value?.messages.length),
+          );
+          updateIndicators(nextScrollable);
+        });
         observer.observe(element);
         observer.observe(content);
         onCleanup(() => observer.disconnect());
-        maintainPosition();
+        syncLayout();
       },
       { flush: 'post' },
     );
+
+    function currentAutoLoadContext() {
+      const { page, loadingEarlier, error: historyError } = historySnapshot.value;
+      return {
+        hasEarlier: !isDeviceCurrentlyOffline() && Boolean(page?.history?.before),
+        loading: loadingEarlier,
+        hasError: Boolean(historyError),
+        hasMessages: Boolean(transcript.value?.messages.length),
+      };
+    }
+
+    function triggerEarlier(manual: boolean) {
+      if (isDeviceCurrentlyOffline() || !historySnapshot.value.page?.history?.before) return;
+      if (historySnapshot.value.loadingEarlier) return;
+      if (manual) {
+        guard.prepareManualLoad(viewport.value ?? null);
+      }
+      void history.loadEarlier();
+    }
+
     function scrolled() {
       if (!viewport.value) return;
-      following.value = nearTranscriptEnd(viewport.value);
-      anchor = following.value ? undefined : visibleAnchor(viewport.value);
+      const result = guard.handleScroll(viewport.value, currentAutoLoadContext());
+      scrollable.value = result.scrollable;
+      following.value = !result.scrollable || result.follow;
+      if (result.shouldLoad) triggerEarlier(false);
     }
-    function loadEarlier() {
-      if (viewport.value) anchor = visibleAnchor(viewport.value);
-      following.value = false;
-      void history.loadEarlier();
+
+    function wheeled(event: WheelEvent) {
+      if (!viewport.value) return;
+      if (guard.handleWheel(viewport.value, event.deltaY, currentAutoLoadContext())) {
+        triggerEarlier(false);
+      }
     }
 
     return () => {
       const err = detail.error.value ?? live.error.value;
       const data = transcript.value;
       const session = data?.session;
-      const deviceOffline =
-        isDeviceOffline(detail.error.value) || isDeviceOffline(live.error.value);
+      const deviceOffline = isDeviceCurrentlyOffline();
       const { page, loadingEarlier, error: historyError } = historySnapshot.value;
+      const hasEarlier = !deviceOffline && Boolean(page?.history?.before);
+      const historyErrorText = historyError ? problem(historyError) : '';
       return h('main', { class: 'vue-preview vue-preview--session' }, [
         header(
           session?.title || '会话详情',
@@ -169,24 +239,88 @@ const Session = defineComponent({
                 {
                   class: 'vue-preview-body',
                   'aria-label': '会话记录',
+                  'data-testid': 'vue-preview-transcript',
                   ref: viewport,
                   onScroll: scrolled,
+                  onWheel: wheeled,
                 },
                 [
                   h('div', { class: 'vue-preview-reading', ref: reading }, [
-                    !deviceOffline &&
-                      page?.history?.before &&
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          class: 'vue-preview-history',
-                          disabled: loadingEarlier,
-                          onClick: loadEarlier,
-                        },
-                        loadingEarlier ? '正在读取更早的消息…' : '查看更早的消息',
-                      ),
-                    historyError ? notice(problem(historyError), 'alert') : null,
+                    hasEarlier
+                      ? h(
+                          'div',
+                          {
+                            class: 'vue-preview-history-bar',
+                            'data-testid': 'transcript-history',
+                            'data-state': loadingEarlier
+                              ? 'loading'
+                              : historyErrorText
+                                ? 'error'
+                                : scrollable.value
+                                  ? 'auto'
+                                  : 'manual',
+                          },
+                          loadingEarlier
+                            ? [
+                                h(
+                                  'div',
+                                  {
+                                    class: 'vue-preview-history-status',
+                                    role: 'status',
+                                    'aria-live': 'polite',
+                                  },
+                                  [
+                                    h('span', {
+                                      class: 'vue-preview-history-spinner',
+                                      'aria-hidden': 'true',
+                                    }),
+                                    h('span', '正在读取更早的消息…'),
+                                  ],
+                                ),
+                              ]
+                            : historyErrorText
+                              ? [
+                                  h('div', { class: 'vue-preview-history-error', role: 'alert' }, [
+                                    h('span', historyErrorText),
+                                    h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        class: 'vue-preview-history-retry',
+                                        'data-testid': 'transcript-history-retry',
+                                        onClick: () => triggerEarlier(true),
+                                      },
+                                      '重试',
+                                    ),
+                                  ]),
+                                ]
+                              : !scrollable.value
+                                ? [
+                                    h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        class: 'vue-preview-history is-fallback',
+                                        'data-testid': 'transcript-history-trigger',
+                                        onClick: () => triggerEarlier(true),
+                                      },
+                                      '查看更早的消息',
+                                    ),
+                                  ]
+                                : [
+                                    h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        class: 'vue-preview-history is-subtle',
+                                        'data-testid': 'transcript-history-trigger',
+                                        onClick: () => triggerEarlier(true),
+                                      },
+                                      '向上滚动加载更早消息',
+                                    ),
+                                  ],
+                        )
+                      : null,
                     data.messages.length
                       ? h(MessageFlow, {
                           sessionId: session.id,
@@ -210,9 +344,8 @@ const Session = defineComponent({
                       type: 'button',
                       class: 'vue-preview-history',
                       onClick: () => {
+                        guard.jumpToLatest(viewport.value ?? null);
                         following.value = true;
-                        anchor = undefined;
-                        maintainPosition();
                       },
                     },
                     '回到最新消息',
