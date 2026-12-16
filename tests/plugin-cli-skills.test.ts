@@ -897,3 +897,94 @@ export default {
   assert.equal(escapeRes.exitCode, 1);
   assert.match(escapeRes.stderr, /Invalid plugin ID/);
 });
+
+test('plugin add strictly rejects invalid skills body/node hook and records hasNode for restartRequired', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-strict-add-'));
+  const stateDir = join(root, 'state');
+  const homeDir = join(root, 'home');
+  await mkdir(homeDir, { recursive: true });
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PIER_STATE_DIR: stateDir,
+  };
+  delete env.PIER_PLUGINS_CONFIG;
+  delete env.PIER_PLUGINS;
+
+  const badBodyPlugin = join(root, 'bad-body.mjs');
+  await writeFile(
+    badBodyPlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'bad-body',
+  name: 'Bad Body',
+  skills: [{ name: 'bad-body-skill', description: 'Invalid body type', body: 123 }],
+};\n`,
+  );
+  const badBodyRes = await runCli(['plugin', 'add', badBodyPlugin], env);
+  assert.notEqual(badBodyRes.exitCode, 0);
+  assert.match(badBodyRes.stderr, /Invalid plugin skill bundle body/);
+
+  const badAsyncBodyPlugin = join(root, 'bad-async-body.mjs');
+  await writeFile(
+    badAsyncBodyPlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'bad-async-body',
+  name: 'Bad Async Body',
+  skills: () => [{ name: 'async-skill', description: 'Non-string resolved body', body: () => null }],
+};\n`,
+  );
+  const badAsyncRes = await runCli(['plugin', 'add', badAsyncBodyPlugin], env);
+  assert.notEqual(badAsyncRes.exitCode, 0);
+  assert.match(badAsyncRes.stderr, /must resolve to a string/);
+
+  const badNodePlugin = join(root, 'bad-node-hook.mjs');
+  await writeFile(
+    badNodePlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'bad-node-hook',
+  name: 'Bad Node Hook',
+  node: 'not-a-function',
+};\n`,
+  );
+  const badNodeRes = await runCli(['plugin', 'add', badNodePlugin], env);
+  assert.notEqual(badNodeRes.exitCode, 0);
+  assert.match(badNodeRes.stderr, /Invalid PierPlugin v1 export/);
+
+  // Nothing invalid should have been persisted to plugins.json.
+  assert.equal(existsSync(join(stateDir, 'plugins.json')), false);
+
+  // A node()-only plugin persists hasNode: true and sets restartRequired: true on add and remove.
+  const nodeOnlyPlugin = join(root, 'node-only.mjs');
+  await writeFile(
+    nodeOnlyPlugin,
+    `export default {
+  protocolVersion: 1,
+  id: 'node-only-demo',
+  name: 'Node Only Demo',
+  node(host) {
+    host.registerMethod('ping', () => ({ ok: true }));
+  },
+};\n`,
+  );
+  const addNodeRes = await runCli(['plugin', 'add', nodeOnlyPlugin], env);
+  assert.equal(addNodeRes.exitCode, 0, addNodeRes.stderr);
+  const addNodeJson = JSON.parse(addNodeRes.stdout) as {
+    restartRequired: boolean;
+    added: Array<{ id: string; hasServer: boolean; hasWeb: boolean; hasNode: boolean }>;
+  };
+  assert.equal(addNodeJson.restartRequired, true);
+  assert.equal(addNodeJson.added[0].hasServer, false);
+  assert.equal(addNodeJson.added[0].hasWeb, false);
+  assert.equal(addNodeJson.added[0].hasNode, true);
+
+  const rmNodeRes = await runCli(['plugin', 'remove', 'node-only-demo'], env);
+  assert.equal(rmNodeRes.exitCode, 0, rmNodeRes.stderr);
+  assert.equal(JSON.parse(rmNodeRes.stdout).restartRequired, true);
+});

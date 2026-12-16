@@ -33,7 +33,7 @@ import {
 } from '@ai-pier/core/plugin';
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
-import { validatePlugin } from './plugins.ts';
+import { formatPluginRemediationHint, validatePlugin, type PluginLoadFailure } from './plugins.ts';
 
 const assetRoot = '/api/plugins/';
 const assetRoutes = ['/plugins/:id/web/entry.js', '/plugins/:id/web/style.css'];
@@ -136,10 +136,12 @@ export interface PluginHostBindings {
     headers: Record<string, string>;
     cleanup?: () => void;
   };
+  beginPluginRegistration?(pluginId: string): () => void;
 }
 
 export function pluginServer(plugins: readonly PierPlugin[], token: string) {
   const summaries: PierPluginSummary[] = [];
+  const failuresList: PluginLoadFailure[] = [];
   const assets = new Map<string, NonNullable<PierPlugin['web']>>();
   const userEnabledPlugins = new Set<string>();
   const tools = new Map<
@@ -178,99 +180,164 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
       core: (input: unknown, req: FastifyRequest) => Promise<object>,
     ) {
       for (const plugin of plugins) {
-        await validatePlugin(plugin);
-        if (plugin.node !== undefined && typeof plugin.node !== 'function') {
-          throw new Error('Invalid PierPlugin v1 node hook: ' + plugin.id);
-        }
-        const { id, name, version, description, web } = plugin;
-        if (summaries.some((s) => s.id === id)) throw new Error('Duplicate plugin: ' + id);
-        const base = assetRoot + encodeURIComponent(id) + '/web/';
-        const capabilities: PierPluginSummary['capabilities'] = {
-          routes: false,
-          mcpTools: 0,
-          cli: !!plugin.cli,
-          web: !!web,
-          skill: !!plugin.skill,
-          ...(plugin.node && { node: true }),
-        };
-        if (web) assets.set(id, { ...web });
-        summaries.push({
-          id,
-          name,
-          version,
-          description,
-          capabilities,
-          ...(web && {
-            web: {
-              entryUrl: base + 'entry.js',
-              ...(web.cssFile && { cssUrl: base + 'style.css' }),
+        const candidateId =
+          plugin && typeof plugin === 'object' && typeof plugin.id === 'string' && plugin.id.trim()
+            ? plugin.id.trim()
+            : undefined;
+        let rollbackHost: (() => void) | undefined;
+        const addedTools: string[] = [];
+        const unsubscribes: Array<() => void> = [];
+        let hadUserEnabled = false;
+        let registeredId: string | undefined;
+        try {
+          await validatePlugin(plugin);
+          if (plugin.node !== undefined && typeof plugin.node !== 'function') {
+            throw new Error('Invalid PierPlugin v1 node hook: ' + plugin.id);
+          }
+          const { id, name, version, description, web } = plugin;
+          if (summaries.some((s) => s.id === id)) throw new Error('Duplicate plugin: ' + id);
+          registeredId = id;
+          hadUserEnabled = userEnabledPlugins.has(id);
+          rollbackHost = bindings.beginPluginRegistration?.(id);
+          const base = assetRoot + encodeURIComponent(id) + '/web/';
+          const capabilities: PierPluginSummary['capabilities'] = {
+            routes: false,
+            mcpTools: 0,
+            cli: !!plugin.cli,
+            web: !!web,
+            skill: !!plugin.skill,
+            ...(plugin.node && { node: true }),
+          };
+          const handle = await plugin.server?.({
+            ...host,
+            onEvent(listener) {
+              const unsub = host.onEvent(listener);
+              unsubscribes.push(unsub);
+              return unsub;
             },
-          }),
-        });
-        const handle = await plugin.server?.({
-          ...host,
-          options: Object.freeze({}),
-          registerRoutes(register, options) {
-            capabilities.routes = true;
-            if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
-            bindings.registerRoutes(id, register, options);
-          },
-          registerWebSocket(path, handler, options) {
-            capabilities.websockets = true;
-            if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
-            return bindings.registerWebSocket(id, path, handler, options);
-          },
-          issueStreamTicket(options) {
-            return bindings.issueStreamTicket(id, options);
-          },
-          consumeStreamTicket(ticket) {
-            return bindings.consumeStreamTicket(id, ticket);
-          },
-          listDevices(options) {
-            return bindings.listDevices(options);
-          },
-          callDevicePlugin(deviceId, pluginId, method, params, options) {
-            return bindings.callDevicePlugin(id, deviceId, pluginId, method, params, options);
-          },
-          openDeviceStream(deviceId, options) {
-            return bindings.openDeviceStream(id, deviceId, options);
-          },
-          getRequestPrincipal(request) {
-            return bindings.getRequestPrincipal(request);
-          },
-          authorizeResource(request, action, resource) {
-            return bindings.authorizeResource(id, request, action, resource);
-          },
-          authorizeSession(request, action, sessionId) {
-            return bindings.authorizeSession(request, action, sessionId);
-          },
-          listSessionsForRequest(request) {
-            return bindings.listSessionsForRequest(request);
-          },
-          registerAttentionProvider(provider) {
-            bindings.registerAttentionProvider(id, provider);
-          },
-          emitPluginEvent(event) {
-            bindings.emitPluginEvent(id, event);
-          },
-          registerAgentTool(tool) {
-            if (Object.hasOwn(agentToolInputs, tool.name) || tools.has(tool.name))
-              throw new Error('Duplicate tool: ' + tool.name);
-            const validate = checkTool(tool);
-            const { handler, name, title, description, access, inputSchema, annotations } = tool;
-            const descriptor = structuredClone({
-              name,
-              title,
-              description,
-              access,
-              inputSchema,
-              annotations,
-            });
-            tools.set(tool.name, { pluginId: id, handler, descriptor, validate });
-            capabilities.mcpTools++;
-          },
-        });
-        if (handle?.close) closers.push({ id, close: handle.close.bind(handle) });
+            onHumanSend(listener) {
+              const unsub = host.onHumanSend(listener);
+              unsubscribes.push(unsub);
+              return unsub;
+            },
+            onSessionCreated(listener) {
+              const unsub = host.onSessionCreated(listener);
+              unsubscribes.push(unsub);
+              return unsub;
+            },
+            options: Object.freeze({}),
+            registerRoutes(register, options) {
+              capabilities.routes = true;
+              if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
+              bindings.registerRoutes(id, register, options);
+            },
+            registerWebSocket(path, handler, options) {
+              capabilities.websockets = true;
+              if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
+              return bindings.registerWebSocket(id, path, handler, options);
+            },
+            issueStreamTicket(options) {
+              return bindings.issueStreamTicket(id, options);
+            },
+            consumeStreamTicket(ticket) {
+              return bindings.consumeStreamTicket(id, ticket);
+            },
+            listDevices(options) {
+              return bindings.listDevices(options);
+            },
+            callDevicePlugin(deviceId, pluginId, method, params, options) {
+              return bindings.callDevicePlugin(id, deviceId, pluginId, method, params, options);
+            },
+            openDeviceStream(deviceId, options) {
+              return bindings.openDeviceStream(id, deviceId, options);
+            },
+            getRequestPrincipal(request) {
+              return bindings.getRequestPrincipal(request);
+            },
+            authorizeResource(request, action, resource) {
+              return bindings.authorizeResource(id, request, action, resource);
+            },
+            authorizeSession(request, action, sessionId) {
+              return bindings.authorizeSession(request, action, sessionId);
+            },
+            listSessionsForRequest(request) {
+              return bindings.listSessionsForRequest(request);
+            },
+            registerAttentionProvider(provider) {
+              bindings.registerAttentionProvider(id, provider);
+            },
+            emitPluginEvent(event) {
+              bindings.emitPluginEvent(id, event);
+            },
+            registerAgentTool(tool) {
+              if (Object.hasOwn(agentToolInputs, tool.name) || tools.has(tool.name))
+                throw new Error('Duplicate tool: ' + tool.name);
+              const validate = checkTool(tool);
+              const { handler, name, title, description, access, inputSchema, annotations } = tool;
+              const descriptor = structuredClone({
+                name,
+                title,
+                description,
+                access,
+                inputSchema,
+                annotations,
+              });
+              tools.set(tool.name, { pluginId: id, handler, descriptor, validate });
+              addedTools.push(tool.name);
+              capabilities.mcpTools++;
+            },
+          });
+          if (web) assets.set(id, { ...web });
+          summaries.push({
+            id,
+            name,
+            version,
+            description,
+            capabilities,
+            ...(web && {
+              web: {
+                entryUrl: base + 'entry.js',
+                ...(web.cssFile && { cssUrl: base + 'style.css' }),
+              },
+            }),
+          });
+          if (handle?.close) closers.push({ id, close: handle.close.bind(handle) });
+        } catch (error) {
+          rollbackHost?.();
+          for (const unsub of unsubscribes) {
+            try {
+              unsub();
+            } catch {
+              /* isolate rollback errors */
+            }
+          }
+          for (const toolName of addedTools) {
+            tools.delete(toolName);
+          }
+          if (registeredId && !hadUserEnabled) {
+            userEnabledPlugins.delete(registeredId);
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          const target = candidateId ?? '<inline>';
+          const hint = formatPluginRemediationHint(target);
+          failuresList.push({
+            ...(candidateId && { id: candidateId }),
+            module: target,
+            error: `Plugin server initialization failed: ${message}`,
+            hint,
+            stage: 'server',
+          });
+          api.log.warn(
+            {
+              pluginId: candidateId ?? null,
+              module: target,
+              stage: 'server',
+              error: message,
+              hint,
+            },
+            'pier.plugin.load_failed',
+          );
+        }
       }
       api.get('/plugins', async (req, reply) => {
         const principal = bindings.getRequestPrincipal(req);
@@ -368,6 +435,12 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
           }
         },
       );
+    },
+    loadedIds(): string[] {
+      return summaries.map((s) => s.id);
+    },
+    failures(): readonly PluginLoadFailure[] {
+      return [...failuresList];
     },
     async close(api: FastifyInstance) {
       for (const handle of closers.reverse()) {

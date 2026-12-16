@@ -37,20 +37,19 @@ const registryUrlSchema = z.string().refine((value) => {
   }
 }, 'Registry must be an http(s) URL');
 
-const entriesSchema = z
-  .array(
-    z.strictObject({
-      id: z.string().regex(pluginIdPattern).optional(),
-      module: z.string().refine(isAbsolute),
-      source: z.string().optional(),
-      options: z.record(z.string(), z.unknown()).optional(),
-      registry: registryUrlSchema.optional(),
-      commands: z.array(z.string().min(1).max(64)).max(64).optional(),
-      hasServer: z.boolean().optional(),
-      hasWeb: z.boolean().optional(),
-    }),
-  )
-  .max(64);
+const entrySchema = z.strictObject({
+  id: z.string().regex(pluginIdPattern).optional(),
+  module: z.string().refine(isAbsolute),
+  source: z.string().optional(),
+  options: z.record(z.string(), z.unknown()).optional(),
+  registry: registryUrlSchema.optional(),
+  commands: z.array(z.string().min(1).max(64)).max(64).optional(),
+  hasServer: z.boolean().optional(),
+  hasWeb: z.boolean().optional(),
+  hasNode: z.boolean().optional(),
+});
+
+const entriesSchema = z.array(entrySchema).max(64);
 export type PluginManifestEntry = z.infer<typeof entriesSchema>[number];
 
 export interface ResolvedPluginSkillBundle {
@@ -66,11 +65,19 @@ export interface ManagedSkillMarker {
   marker: string;
 }
 
+export type PluginFailureStage = 'resolve' | 'load' | 'server' | 'node' | 'cli';
+
 export interface PluginLoadFailure {
   id?: string;
   module: string;
   commands?: readonly string[];
   error: string;
+  hint?: string;
+  stage?: PluginFailureStage;
+}
+
+export function formatPluginRemediationHint(target: string): string {
+  return `Run \`pier plugin remove ${target}\` or upgrade the plugin to a compatible PierPlugin v1 release.`;
 }
 
 export interface LoadedPluginsResult {
@@ -387,6 +394,102 @@ async function readEntries(state: string, env = process.env, install = false) {
   }
 }
 
+async function readEntriesIsolated(
+  state: string,
+  env = process.env,
+): Promise<{ file: string; entries: PluginManifestEntry[]; failures: PluginLoadFailure[] }> {
+  let file: string;
+  try {
+    file = pluginsFile(state, env);
+  } catch (error) {
+    const rawFile = env.PIER_PLUGINS_CONFIG ?? join(state, 'plugins.json');
+    return {
+      file: rawFile,
+      entries: [],
+      failures: [
+        {
+          module: rawFile,
+          error: error instanceof Error ? error.message : String(error),
+          stage: 'load',
+        },
+      ],
+    };
+  }
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !env.PIER_PLUGINS_CONFIG) {
+      return { file, entries: [], failures: [] };
+    }
+    return {
+      file,
+      entries: [],
+      failures: [
+        {
+          module: file,
+          error: error instanceof Error ? error.message : String(error),
+          stage: 'load',
+        },
+      ],
+    };
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch {
+    return {
+      file,
+      entries: [],
+      failures: [
+        {
+          module: file,
+          error: 'Invalid plugin manifest: ' + file,
+          stage: 'load',
+        },
+      ],
+    };
+  }
+  if (!Array.isArray(parsedJson) || parsedJson.length > 64) {
+    return {
+      file,
+      entries: [],
+      failures: [
+        {
+          module: file,
+          error: 'Invalid plugin manifest: ' + file,
+          stage: 'load',
+        },
+      ],
+    };
+  }
+  const entries: PluginManifestEntry[] = [];
+  const failures: PluginLoadFailure[] = [];
+  for (const item of parsedJson) {
+    const parsed = entrySchema.safeParse(item);
+    if (parsed.success) {
+      entries.push(parsed.data);
+      continue;
+    }
+    const rawObj =
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : undefined;
+    const rawId = typeof rawObj?.id === 'string' && rawObj.id.trim() ? rawObj.id.trim() : undefined;
+    const rawModule =
+      typeof rawObj?.module === 'string' && rawObj.module.trim() ? rawObj.module.trim() : file;
+    const target = rawId ?? rawModule;
+    failures.push({
+      ...(rawId && { id: rawId }),
+      module: rawModule,
+      error: `Invalid plugin manifest entry in ${file}: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+      hint: formatPluginRemediationHint(target),
+      stage: 'load',
+    });
+  }
+  return { file, entries, failures };
+}
+
 async function save(file: string, entries: PluginManifestEntry[]) {
   entriesSchema.parse(entries);
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
@@ -406,6 +509,7 @@ export async function validatePlugin(plugin: PierPlugin) {
     (plugin.description !== undefined && typeof plugin.description !== 'string') ||
     (plugin.web !== undefined && (!plugin.web || typeof plugin.web !== 'object')) ||
     (plugin.server !== undefined && typeof plugin.server !== 'function') ||
+    (plugin.node !== undefined && typeof plugin.node !== 'function') ||
     (plugin.cli !== undefined && typeof plugin.cli !== 'function') ||
     (plugin.skill !== undefined && !['string', 'function'].includes(typeof plugin.skill)) ||
     (plugin.skillSummary !== undefined && typeof plugin.skillSummary !== 'string') ||
@@ -434,20 +538,35 @@ export async function validatePlugin(plugin: PierPlugin) {
     }
 }
 
+class PluginLoadError extends Error {
+  readonly pluginId?: string;
+  constructor(message: string, pluginId?: string) {
+    super(message);
+    this.name = 'PluginLoadError';
+    this.pluginId = pluginId;
+  }
+}
+
 async function load(entry: PluginManifestEntry): Promise<PierPlugin> {
+  let detectedId = entry.id;
   try {
     const plugin = (await import(pathToFileURL(entry.module).href)).default as PierPlugin;
+    if (!detectedId && typeof plugin?.id === 'string' && pluginIdPattern.test(plugin.id)) {
+      detectedId = plugin.id;
+    }
     await validatePlugin(plugin);
     if (entry.id && entry.id !== plugin.id) throw new Error('Plugin identity changed');
     return plugin;
   } catch (error) {
     const reason = error instanceof Error && error.message ? ` (${error.message})` : '';
-    throw new Error(
+    const target = detectedId ?? entry.module;
+    throw new PluginLoadError(
       'Cannot load PierPlugin v1 at ' +
         entry.module +
         reason +
         '. Check module, protocol, id and compiled assets, or run pier plugin remove ' +
-        (entry.id ?? entry.module),
+        target,
+      detectedId,
     );
   }
 }
@@ -517,30 +636,28 @@ async function resolveEnvPluginModule(rawSpec: string): Promise<string> {
   );
 }
 
-export async function loadServerPlugins(state: string, env = process.env) {
-  const { entries } = await readEntries(state, env);
-  const envSpecs = (env.PIER_PLUGINS ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const allEntries: PluginManifestEntry[] = [...entries];
-  const seenModules = new Set(entries.map((entry) => entry.module));
-  for (const spec of envSpecs) {
-    const modulePath = await resolveEnvPluginModule(spec);
-    if (seenModules.has(modulePath)) continue;
-    seenModules.add(modulePath);
-    allEntries.push({ module: modulePath, source: spec });
-  }
-  const plugins: PierPlugin[] = [];
-  for (const entry of allEntries) {
-    const plugin = await load(entry);
-    if (plugins.some((p) => p.id === plugin.id)) throw new Error('Duplicate plugin: ' + plugin.id);
-    const options = Object.freeze(entry.options ?? {});
-    plugins.push({
-      ...plugin,
-      server: plugin.server ? (host) => plugin.server!({ ...host, options }) : undefined,
-      cli: plugin.cli ? (ctx) => plugin.cli!({ ...ctx, options }) : undefined,
-    });
+export async function loadServerPluginsIsolated(
+  state: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<LoadedPluginsResult> {
+  return loadPluginsIsolated(state, env);
+}
+
+export async function loadServerPlugins(
+  state: string,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { onFailure?: (failure: PluginLoadFailure) => void } = {},
+): Promise<PierPlugin[]> {
+  const { plugins, failures } = await loadServerPluginsIsolated(state, env);
+  for (const failure of failures) {
+    if (opts.onFailure) {
+      opts.onFailure(failure);
+    } else {
+      const target = failure.id ?? failure.module;
+      const suffix =
+        failure.hint && !failure.error.includes('pier plugin remove') ? ` ${failure.hint}` : '';
+      console.error(`[pier] Warning: skipping plugin "${target}": ${failure.error}${suffix}`);
+    }
   }
   return plugins;
 }
@@ -550,12 +667,11 @@ export async function loadPluginsIsolated(
   env: NodeJS.ProcessEnv = process.env,
   opts: { command?: string } = {},
 ): Promise<LoadedPluginsResult> {
-  const { entries } = await readEntries(state, env);
+  const { entries, failures } = await readEntriesIsolated(state, env);
   const envSpecs = (env.PIER_PLUGINS ?? '')
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
-  const failures: PluginLoadFailure[] = [];
   const canLazy =
     Boolean(opts.command) &&
     envSpecs.length === 0 &&
@@ -579,6 +695,8 @@ export async function loadPluginsIsolated(
         failures.push({
           module: spec,
           error: error instanceof Error ? error.message : String(error),
+          hint: formatPluginRemediationHint(spec),
+          stage: 'resolve',
         });
       }
     }
@@ -595,6 +713,8 @@ export async function loadPluginsIsolated(
           module: entry.module,
           commands: entry.commands,
           error: 'Duplicate plugin: ' + plugin.id,
+          hint: formatPluginRemediationHint(plugin.id),
+          stage: 'load',
         });
         continue;
       }
@@ -606,11 +726,15 @@ export async function loadPluginsIsolated(
         cli: plugin.cli ? (ctx) => plugin.cli!({ ...ctx, options }) : undefined,
       });
     } catch (error) {
+      const pluginId = error instanceof PluginLoadError ? (error.pluginId ?? entry.id) : entry.id;
+      const target = pluginId ?? entry.module;
       failures.push({
-        id: entry.id,
+        ...(pluginId && { id: pluginId }),
         module: entry.module,
-        commands: entry.commands,
+        ...(entry.commands && { commands: entry.commands }),
         error: error instanceof Error ? error.message : String(error),
+        hint: formatPluginRemediationHint(target),
+        stage: 'load',
       });
     }
   }
@@ -625,7 +749,12 @@ export async function listPluginEntries(state: string, env = process.env) {
       const { name, id, version } = await load(entry);
       summaries.push({ ...entry, name, id, version });
     } catch (error) {
-      summaries.push({ ...entry, error: (error as Error).message });
+      const detectedId = error instanceof PluginLoadError ? error.pluginId : undefined;
+      summaries.push({
+        ...entry,
+        ...(detectedId && !entry.id && { id: detectedId }),
+        error: (error as Error).message,
+      });
     }
   }
   return { file, entries: summaries };
@@ -825,7 +954,15 @@ export async function addPluginEntries(
     const commands = await probePluginCommands(plugin, state, effectiveOptions, env);
     const hasServer = typeof plugin.server === 'function';
     const hasWeb = Boolean(plugin.web);
-    if (hasServer || hasWeb || prevEntry?.hasServer || prevEntry?.hasWeb) {
+    const hasNode = typeof plugin.node === 'function';
+    if (
+      hasServer ||
+      hasWeb ||
+      hasNode ||
+      prevEntry?.hasServer ||
+      prevEntry?.hasWeb ||
+      prevEntry?.hasNode
+    ) {
       restartRequired = true;
     }
     const entryRegistry =
@@ -839,6 +976,7 @@ export async function addPluginEntries(
       ...(commands !== undefined && { commands }),
       hasServer,
       hasWeb,
+      hasNode,
     };
     if (i >= 0) entries[i] = entry;
     else entries.push(entry);
@@ -849,6 +987,7 @@ export async function addPluginEntries(
       updated: i >= 0,
       hasServer,
       hasWeb,
+      hasNode,
       ...(commands !== undefined && { commands }),
       ...(entryRegistry !== undefined && { registry: entryRegistry }),
     });
@@ -877,30 +1016,39 @@ export async function removePluginEntry(state: string, target: string, env = pro
         NPM_SPEC_PATTERN.test(e.source) &&
         splitNpmSpec(e.source).name === expanded),
   );
+  let detectedId: string | undefined;
   if (index < 0 && entries.some((e) => !e.id)) {
     const listed = await listPluginEntries(state, env);
     index = listed.entries.findIndex((e) => e.id === target);
+    if (index >= 0) detectedId = listed.entries[index]?.id;
   }
   if (index < 0) throw new Error('Plugin not registered: ' + target);
   const removedEntry = entries[index];
-  let removedId = removedEntry.id;
+  let removedId = removedEntry.id ?? detectedId;
   let restartRequired: boolean;
-  if (removedEntry.hasServer !== undefined || removedEntry.hasWeb !== undefined) {
-    restartRequired = Boolean(removedEntry.hasServer || removedEntry.hasWeb);
+  if (
+    removedEntry.hasServer !== undefined ||
+    removedEntry.hasWeb !== undefined ||
+    removedEntry.hasNode !== undefined
+  ) {
+    restartRequired = Boolean(
+      removedEntry.hasServer || removedEntry.hasWeb || removedEntry.hasNode,
+    );
   } else {
     try {
       const loaded = await load(removedEntry);
       removedId ??= loaded.id;
-      restartRequired = Boolean(loaded.server || loaded.web);
-    } catch {
+      restartRequired = Boolean(loaded.server || loaded.web || loaded.node);
+    } catch (error) {
+      if (!removedId && error instanceof PluginLoadError) removedId = error.pluginId;
       restartRequired = true;
     }
   }
   if (!removedId) {
     try {
       removedId = (await load(removedEntry)).id;
-    } catch {
-      /* best effort */
+    } catch (error) {
+      if (error instanceof PluginLoadError) removedId = error.pluginId;
     }
   }
   entries.splice(index, 1);

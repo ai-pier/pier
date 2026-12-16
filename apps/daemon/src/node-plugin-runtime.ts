@@ -20,6 +20,7 @@ import {
   DEFAULT_MAX_STREAMS_PER_DEVICE,
   validateStreamParams,
 } from './device-stream.ts';
+import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
 
 interface RegisteredNodePlugin {
   id: string;
@@ -44,31 +45,30 @@ export interface NodePluginRuntimeOptions {
   ) => void;
 }
 
-function readConfiguredPluginOptions(
-  stateDir: string,
-): Map<string, Readonly<Record<string, unknown>>> {
-  const result = new Map<string, Readonly<Record<string, unknown>>>();
+function readConfiguredPluginMetadata(stateDir: string): {
+  options: Map<string, Readonly<Record<string, unknown>>>;
+  modules: Map<string, string>;
+} {
+  const options = new Map<string, Readonly<Record<string, unknown>>>();
+  const modules = new Map<string, string>();
   const file = process.env.PIER_PLUGINS_CONFIG || join(stateDir, 'plugins.json');
-  if (!isAbsolute(file) || !existsSync(file)) return result;
+  if (!isAbsolute(file) || !existsSync(file)) return { options, modules };
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    if (!Array.isArray(parsed)) return result;
+    if (!Array.isArray(parsed)) return { options, modules };
     for (const entry of parsed) {
-      if (
-        entry &&
-        typeof entry === 'object' &&
-        typeof entry.id === 'string' &&
-        entry.options &&
-        typeof entry.options === 'object' &&
-        !Array.isArray(entry.options)
-      ) {
-        result.set(entry.id, Object.freeze({ ...(entry.options as Record<string, unknown>) }));
+      if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') continue;
+      if (typeof entry.module === 'string' && entry.module.trim()) {
+        modules.set(entry.id, entry.module.trim());
+      }
+      if (entry.options && typeof entry.options === 'object' && !Array.isArray(entry.options)) {
+        options.set(entry.id, Object.freeze({ ...(entry.options as Record<string, unknown>) }));
       }
     }
   } catch {
     /* Ignore unreadable or unrelated manifest files when reading optional node config. */
   }
-  return result;
+  return { options, modules };
 }
 
 function resolveSafeLocalPath(targetPath: string, rootDir?: string): string {
@@ -133,6 +133,7 @@ export class NodePluginRuntime {
   private readonly maxStreams: number;
   private readonly logFn?: NodePluginRuntimeOptions['log'];
   private readonly registry = new Map<string, RegisteredNodePlugin>();
+  private readonly failuresList: PluginLoadFailure[] = [];
   private readonly activeStreams = new Set<PierDeviceStream>();
   private initPromise?: Promise<void>;
   private closed = false;
@@ -152,82 +153,118 @@ export class NodePluginRuntime {
     return (this.initPromise ??= this.initializeAll());
   }
 
+  failures(): readonly PluginLoadFailure[] {
+    return [...this.failuresList];
+  }
+
   private async initializeAll(): Promise<void> {
-    const manifestOptions = readConfiguredPluginOptions(this.stateDir);
+    const { options: manifestOptions, modules: manifestModules } = readConfiguredPluginMetadata(
+      this.stateDir,
+    );
     for (const plugin of this.plugins) {
-      if (
-        plugin?.protocolVersion !== pluginProtocolVersion ||
-        typeof plugin.id !== 'string' ||
-        !pluginIdPattern.test(plugin.id)
-      ) {
-        throw new Error('Invalid PierPlugin v1 export');
-      }
-      if (plugin.node === undefined) continue;
-      if (typeof plugin.node !== 'function') {
-        throw new Error(`Invalid PierPlugin node hook for ${plugin.id}`);
-      }
-      if (this.registry.has(plugin.id)) {
-        throw new Error(`Duplicate node plugin: ${plugin.id}`);
-      }
-      const allowCallFrom = new Set<string>(
-        (plugin.allowPluginCallFrom ?? []).filter(
-          (item) => typeof item === 'string' && pluginIdPattern.test(item),
-        ),
-      );
-      const entry: RegisteredNodePlugin = {
-        id: plugin.id,
-        version: plugin.version ?? '0.0.0',
-        allowCallFrom,
-        methods: new Map(),
-        streams: new Map(),
-      };
-      this.registry.set(plugin.id, entry);
+      const candidateId =
+        plugin && typeof plugin === 'object' && typeof plugin.id === 'string' && plugin.id.trim()
+          ? plugin.id.trim()
+          : undefined;
+      try {
+        if (
+          plugin?.protocolVersion !== pluginProtocolVersion ||
+          typeof plugin.id !== 'string' ||
+          !pluginIdPattern.test(plugin.id)
+        ) {
+          throw new Error('Invalid PierPlugin v1 export');
+        }
+        if (plugin.node === undefined) continue;
+        if (typeof plugin.node !== 'function') {
+          throw new Error(`Invalid PierPlugin node hook for ${plugin.id}`);
+        }
+        if (this.registry.has(plugin.id)) {
+          throw new Error(`Duplicate node plugin: ${plugin.id}`);
+        }
+        const allowCallFrom = new Set<string>(
+          (plugin.allowPluginCallFrom ?? []).filter(
+            (item) => typeof item === 'string' && pluginIdPattern.test(item),
+          ),
+        );
+        const entry: RegisteredNodePlugin = {
+          id: plugin.id,
+          version: plugin.version ?? '0.0.0',
+          allowCallFrom,
+          methods: new Map(),
+          streams: new Map(),
+        };
 
-      const config = Object.freeze({
-        ...(manifestOptions.get(plugin.id) ?? {}),
-        ...(this.pluginConfigs?.[plugin.id] ?? {}),
-      });
-      const host: PierNodePluginHost = {
-        deviceId: this.deviceId,
-        deviceName: this.deviceName,
-        stateDir: this.stateDir,
-        config,
-        registerMethod: (method, handler) => {
-          if (typeof method !== 'string' || !pluginMethodNamePattern.test(method)) {
-            throw new Error(`Invalid plugin method name "${method}" in ${plugin.id}`);
-          }
-          if (typeof handler !== 'function') {
-            throw new Error(`Invalid plugin method handler for ${plugin.id}.${method}`);
-          }
-          if (entry.methods.has(method)) {
-            throw new Error(`Duplicate plugin method ${plugin.id}.${method}`);
-          }
-          entry.methods.set(method, handler as PierNodeMethodHandler);
-        },
-        registerStreamHandler: (streamType, handler) => {
-          if (typeof streamType !== 'string' || !pluginStreamTypePattern.test(streamType)) {
-            throw new Error(`Invalid plugin streamType "${streamType}" in ${plugin.id}`);
-          }
-          if (typeof handler !== 'function') {
-            throw new Error(`Invalid plugin stream handler for ${plugin.id}:${streamType}`);
-          }
-          if (entry.streams.has(streamType)) {
-            throw new Error(`Duplicate plugin stream handler ${plugin.id}:${streamType}`);
-          }
-          entry.streams.set(streamType, handler);
-        },
-        resolveLocalPath: resolveSafeLocalPath,
-        inspectLocalPath: inspectSafeLocalPath,
-        log: (level, msg, fields) => {
-          this.logFn?.(level, msg, { plugin: plugin.id, ...(fields ?? {}) });
-        },
-      };
+        const config = Object.freeze({
+          ...(manifestOptions.get(plugin.id) ?? {}),
+          ...(this.pluginConfigs?.[plugin.id] ?? {}),
+        });
+        const host: PierNodePluginHost = {
+          deviceId: this.deviceId,
+          deviceName: this.deviceName,
+          stateDir: this.stateDir,
+          config,
+          registerMethod: (method, handler) => {
+            if (typeof method !== 'string' || !pluginMethodNamePattern.test(method)) {
+              throw new Error(`Invalid plugin method name "${method}" in ${plugin.id}`);
+            }
+            if (typeof handler !== 'function') {
+              throw new Error(`Invalid plugin method handler for ${plugin.id}.${method}`);
+            }
+            if (entry.methods.has(method)) {
+              throw new Error(`Duplicate plugin method ${plugin.id}.${method}`);
+            }
+            entry.methods.set(method, handler as PierNodeMethodHandler);
+          },
+          registerStreamHandler: (streamType, handler) => {
+            if (typeof streamType !== 'string' || !pluginStreamTypePattern.test(streamType)) {
+              throw new Error(`Invalid plugin streamType "${streamType}" in ${plugin.id}`);
+            }
+            if (typeof handler !== 'function') {
+              throw new Error(`Invalid plugin stream handler for ${plugin.id}:${streamType}`);
+            }
+            if (entry.streams.has(streamType)) {
+              throw new Error(`Duplicate plugin stream handler ${plugin.id}:${streamType}`);
+            }
+            entry.streams.set(streamType, handler);
+          },
+          resolveLocalPath: resolveSafeLocalPath,
+          inspectLocalPath: inspectSafeLocalPath,
+          log: (level, msg, fields) => {
+            this.logFn?.(level, msg, { plugin: plugin.id, ...(fields ?? {}) });
+          },
+        };
 
-      const cleanup = await plugin.node(host);
-      if (typeof cleanup === 'function') {
-        entry.closer = cleanup;
-      } else if (cleanup && typeof cleanup === 'object' && typeof cleanup.close === 'function') {
-        entry.closer = cleanup.close.bind(cleanup);
+        const cleanup = await plugin.node(host);
+        if (typeof cleanup === 'function') {
+          entry.closer = cleanup;
+        } else if (cleanup && typeof cleanup === 'object' && typeof cleanup.close === 'function') {
+          entry.closer = cleanup.close.bind(cleanup);
+        }
+        this.registry.set(plugin.id, entry);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const moduleRef =
+          (candidateId ? manifestModules.get(candidateId) : undefined) ?? '<inline>';
+        const target = candidateId ?? moduleRef;
+        const hint = formatPluginRemediationHint(target);
+        this.failuresList.push({
+          ...(candidateId && { id: candidateId }),
+          module: moduleRef,
+          error: `Node plugin initialization failed: ${message}`,
+          hint,
+          stage: 'node',
+        });
+        if (this.logFn) {
+          this.logFn('warn', 'pier.node_plugin.load_failed', {
+            pluginId: candidateId ?? null,
+            module: moduleRef,
+            stage: 'node',
+            error: message,
+            hint,
+          });
+        } else {
+          console.error(`[pier] Warning: skipping node plugin "${target}": ${message}. ${hint}`);
+        }
       }
     }
   }

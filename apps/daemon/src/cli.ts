@@ -3,7 +3,7 @@ import {
   ensurePluginDataDir,
   listPluginEntries,
   loadPluginsIsolated,
-  loadServerPlugins,
+  loadServerPluginsIsolated,
   parseManagedSkillMarker,
   removePluginEntry,
   renderManagedSkillMarkdown,
@@ -182,6 +182,7 @@ program
     let shuttingDown = false;
     const app = buildServer({
       plugins,
+      pluginFailures: pluginLoadFailures,
       service,
       journal,
       providers,
@@ -344,12 +345,19 @@ program
       return;
     }
     const local = client();
-    const [workspace, runtimes, list, tailscaleOrigin] = await Promise.all([
+    const [workspace, runtimes, list, tailscaleOrigin, pluginDiagnostics] = await Promise.all([
       local.devices(),
       local.runtimes(),
       local.list(),
       detectTailscaleServeOrigin(config.port, { timeoutMs: 1200 }).catch(() => undefined),
+      local
+        .requestJson<{
+          loaded: string[];
+          failures: PluginLoadFailure[];
+        }>('/api/plugins/diagnostics')
+        .catch(() => undefined),
     ]);
+    const pluginIssues = pluginDiagnostics?.failures ?? [];
     output({
       running: true,
       version: cliVersion,
@@ -365,6 +373,7 @@ program
       runtimes: runtimes.map((r) => ({ id: r.id, label: r.label })),
       sessionCount: list.sessions.length,
       issues: list.issues,
+      ...(pluginIssues.length > 0 && { pluginIssues }),
     });
   });
 program
@@ -1291,6 +1300,7 @@ shareCommand
     output(await client().revokeSessionShare(sessionId, shareId)),
   );
 let plugins: PierPlugin[] = [];
+let pluginLoadFailures: PluginLoadFailure[] = [];
 type SkillTargetName = 'agents' | 'claude' | 'codex';
 interface SkillTargetInfo {
   target: string;
@@ -1401,9 +1411,10 @@ function injectSkillMarker(markdown: string, marker: string): string {
 }
 function warnPluginFailures(failures: readonly PluginLoadFailure[]) {
   for (const failure of failures) {
-    console.error(
-      `[pier] Warning: skipping plugin "${failure.id ?? failure.module}": ${failure.error}`,
-    );
+    const target = failure.id ?? failure.module;
+    const suffix =
+      failure.hint && !failure.error.includes('pier plugin remove') ? ` ${failure.hint}` : '';
+    console.error(`[pier] Warning: skipping plugin "${target}": ${failure.error}${suffix}`);
   }
 }
 async function listRelativeFiles(rootDir: string, prefix = ''): Promise<string[]> {
@@ -1914,8 +1925,18 @@ program
   .command('doctor')
   .description('检查连接和来源发现，不输出对话内容')
   .action(async () => {
-    const list = await client().list();
-    const runtimes = await client().runtimes();
+    const local = client();
+    const [list, runtimes, pluginDiagnostics] = await Promise.all([
+      local.list(),
+      local.runtimes(),
+      local
+        .requestJson<{
+          loaded: string[];
+          failures: PluginLoadFailure[];
+        }>('/api/plugins/diagnostics')
+        .catch(() => undefined),
+    ]);
+    const pluginIssues = pluginDiagnostics?.failures ?? [];
     output({
       url: base,
       runtimes,
@@ -1924,11 +1945,12 @@ program
         runtimes.map(({ id }) => [id, list.sessions.filter((s) => s.agent === id).length]),
       ),
       issues: list.issues,
+      pluginIssues,
       ...(runtimes.length === 0 && {
         hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
       }),
     });
-    if (list.issues.length) process.exitCode = 1;
+    if (list.issues.length || pluginIssues.length) process.exitCode = 1;
   });
 
 function formatPluginCliErrorPayload(err: {
@@ -1987,7 +2009,10 @@ try {
     };
 
     if (firstArg === 'serve') {
-      plugins = await loadServerPlugins(config.state, process.env);
+      const loaded = await loadServerPluginsIsolated(config.state, process.env);
+      plugins = loaded.plugins;
+      pluginLoadFailures = loaded.failures;
+      warnPluginFailures(pluginLoadFailures);
     } else if (firstArg === 'skill' || firstArg === 'mcp') {
       const loaded = await loadPluginsIsolated(config.state, process.env);
       plugins = loaded.plugins;

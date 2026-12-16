@@ -82,6 +82,7 @@ import type {
   PluginWebSocketOptions,
 } from '@ai-pier/core/plugin';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
+import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
 import {
   accessLinkPattern,
   type SendJournal,
@@ -131,6 +132,8 @@ export interface ServerDependencies {
   /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
   suggestOrigin?: () => Promise<string | undefined>;
   plugins?: readonly PierPlugin[];
+  /** Non-fatal plugin load failures captured before server startup (exposed for structured logs & diagnostics). */
+  pluginFailures?: readonly PluginLoadFailure[];
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -594,6 +597,7 @@ export function buildServer({
   onEvent,
   suggestOrigin,
   plugins = [],
+  pluginFailures = [],
   version,
   isShuttingDown,
 }: ServerDependencies) {
@@ -623,6 +627,27 @@ export function buildServer({
     routerOptions: { maxParamLength: 256 },
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
+  const startupPluginFailures: PluginLoadFailure[] = pluginFailures.map((failure) => {
+    const target = failure.id ?? failure.module;
+    return {
+      ...failure,
+      hint: failure.hint ?? formatPluginRemediationHint(target),
+      stage: failure.stage ?? 'load',
+    };
+  });
+  const routePluginFailures: PluginLoadFailure[] = [];
+  for (const failure of startupPluginFailures) {
+    app.log.warn(
+      {
+        pluginId: failure.id ?? null,
+        module: failure.module,
+        stage: failure.stage,
+        error: failure.error,
+        hint: failure.hint,
+      },
+      'pier.plugin.load_failed',
+    );
+  }
   const nativeDiagnostics = [
     'ai-pier.codex.transport',
     'ai-pier.codex.observation',
@@ -2066,6 +2091,29 @@ export function buildServer({
     },
     emitPluginEvent(pluginId, event) {
       events.publishPluginEvent(pluginId, event);
+    },
+    beginPluginRegistration(pluginId) {
+      const createCount = createPromptContributors.length;
+      const sendCount = sendPromptContributors.length;
+      return () => {
+        createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
+        sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
+        for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {
+          if (extensionRouteRegistrations[i].pluginId === pluginId) {
+            extensionRouteRegistrations.splice(i, 1);
+          }
+        }
+        for (let i = extensionWebSocketRegistrations.length - 1; i >= 0; i--) {
+          if (extensionWebSocketRegistrations[i].pluginId === pluginId) {
+            extensionWebSocketRegistrations.splice(i, 1);
+          }
+        }
+        for (let i = attentionProviders.length - 1; i >= 0; i--) {
+          if (attentionProviders[i].pluginId === pluginId) {
+            attentionProviders.splice(i, 1);
+          }
+        }
+      };
     },
     forwardInternalAuth(req) {
       const principal = principals.get(req);
@@ -4388,6 +4436,19 @@ export function buildServer({
       );
       await localNodeRuntime.init();
       await registry.register(api, extensionHost, pluginBindings, requireAdmin, dispatchCore);
+      api.get('/plugins/diagnostics', async (req) => {
+        requireAdmin(req);
+        await localNodeRuntime.init();
+        return {
+          loaded: registry.loadedIds(),
+          failures: [
+            ...startupPluginFailures,
+            ...localNodeRuntime.failures(),
+            ...registry.failures(),
+            ...routePluginFailures,
+          ],
+        };
+      });
       for (const reg of extensionRouteRegistrations) {
         await api.register(async (extApi) => {
           if (reg.authenticateRequest) {
@@ -4417,7 +4478,29 @@ export function buildServer({
               throw new PierError('forbidden', '无权访问此扩展接口。', 403);
             }
           });
-          reg.register(extApi);
+          try {
+            reg.register(extApi);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const hint = formatPluginRemediationHint(reg.pluginId);
+            routePluginFailures.push({
+              id: reg.pluginId,
+              module: reg.pluginId,
+              error: `Plugin route registration failed: ${message}`,
+              hint,
+              stage: 'server',
+            });
+            app.log.warn(
+              {
+                pluginId: reg.pluginId,
+                module: reg.pluginId,
+                stage: 'server',
+                error: message,
+                hint,
+              },
+              'pier.plugin.load_failed',
+            );
+          }
         });
       }
       for (const wsReg of extensionWebSocketRegistrations) {
