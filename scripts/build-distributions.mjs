@@ -28,6 +28,11 @@ const core = join(staging, 'core');
 const hubPkg = join(staging, 'hub');
 const reactPkg = join(staging, 'react');
 const node = process.execPath;
+const repoMeta = (directory) => ({
+  repository: { type: 'git', url: 'https://github.com/ai-pier/pier.git', directory },
+  homepage: 'https://github.com/ai-pier/pier#readme',
+  bugs: { url: 'https://github.com/ai-pier/pier/issues' },
+});
 
 function run(command, args, cwd, env = process.env) {
   const result = spawnSync(command, args, { cwd, env, stdio: 'inherit' });
@@ -98,6 +103,7 @@ await writeFile(
       name: '@ai-pier/sdk',
       version,
       license: 'MIT',
+      ...repoMeta('packages/sdk'),
       type: 'module',
       description:
         'Typed SDK and framework-agnostic lifecycle for AI Pier — discover, stream, orchestrate, and share multi-device native agent sessions',
@@ -146,6 +152,7 @@ await writeFile(
       name: '@ai-pier/cli',
       version,
       license: 'MIT',
+      ...repoMeta('apps/daemon'),
       type: 'module',
       description:
         'Open multi-device Agent command daemon, CLI, stdio MCP server, single-session sharing, and web showcase',
@@ -211,6 +218,7 @@ await writeFile(
       name: coreManifest.name,
       version,
       license: 'MIT',
+      ...repoMeta('packages/core'),
       description:
         'Core session, timeline, live-stream, share, and RuntimeExtension v1 contracts for AI Pier',
       type: 'module',
@@ -269,6 +277,7 @@ await writeFile(
       name: '@ai-pier/hub',
       version,
       license: 'MIT',
+      ...repoMeta('packages/hub'),
       type: 'module',
       description:
         'Embeddable multi-user AI Pier Hub server with pluggable auth policy, device enrollment, capability grants, and real-time event hooks',
@@ -334,6 +343,7 @@ await writeFile(
       name: pluginManifest.name,
       version,
       license: pluginManifest.license,
+      ...repoMeta('plugins/matters'),
       description:
         'Official PierPlugin v1 capability plugin for AI Pier: recursive Matters, inherited shared memory, session roster index, and multi-coordinator delegation',
       type: 'module',
@@ -413,6 +423,7 @@ await writeFile(
       name: reactManifest.name,
       version,
       license: 'MIT',
+      ...repoMeta('packages/react'),
       description: reactManifest.description,
       type: 'module',
       main: './index.js',

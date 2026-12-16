@@ -117,6 +117,13 @@ try {
         name: process.env.PIER_VUE_PACKAGE_NAME || manifest.name,
         version: process.env.PIER_PACKAGE_VERSION || manifest.version,
         license: 'MIT',
+        repository: {
+          type: 'git',
+          url: 'https://github.com/ai-pier/pier.git',
+          directory: 'packages/vue',
+        },
+        homepage: 'https://github.com/ai-pier/pier#readme',
+        bugs: { url: 'https://github.com/ai-pier/pier/issues' },
         description: manifest.description,
         type: 'module',
         main: './index.js',
