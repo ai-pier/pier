@@ -14,25 +14,22 @@ Pier 默认加载 **0 个能力插件**（核心 MCP 只读 7 个、读写 16 �
 
 ```mermaid
 flowchart TB
-  H["人类 / 需求方：目标、优先级与拍板"]
-  C["主控会话 (Coordinator)：拆解 · 查重 · 验收"]
+  H["人类 / 需求方<br/>目标 · 优先级 · 拍板"]
+  C["主控会话 (Coordinator)<br/>拆解 · 查重 · 验收集成"]
+  POOL["并行执行子会话（独立 git worktree 隔离）<br/>子会话 A：后端 API · worktree 1<br/>子会话 B：前端 UI · worktree 2<br/>子会话 C：跨端评审 · 远程设备"]
 
   subgraph CTX["事项上下文层（matters.sqlite · 按需拉取）"]
-    MEM["继承共享记忆：repos / principles / e2e / release"]
-    ROS["会话花名册：active / fresh / stale / done"]
+    MEM["继承共享记忆<br/>repos / principles / e2e / release"]
+    ROS["会话花名册<br/>active / fresh / stale / done"]
   end
 
-  W1["子会话 A：独立 worktree 1 · 后端 API"]
-  W2["子会话 B：独立 worktree 2 · 前端 UI"]
-  W3["子会话 C：跨运行时评审 / 远程设备"]
-  ESC["工作台「待介入」与会话顶部拍板卡"]
+  ESC["工作台「待介入」<br/>与会话顶部拍板卡"]
 
   H <-->|"非阻塞对话"| C
   C <-->|"context / memory / note"| CTX
-  C -->|"matter_dispatch"| W1 & W2 & W3
-  W1 & W2 & W3 -.->|"按 memory_keys 按需读取"| MEM
-  W1 & W2 & W3 -->|"自测 + 本地 commit → 合并回调"| C
-  W1 -.->|"审批 / 熔断 / escalate"| ESC
+  C <-->|"matter_dispatch 派发<br/>E2E 自测后合并回调"| POOL
+  POOL -.->|"首轮按 memory_keys 拉取"| CTX
+  POOL -.->|"原生审批 / 熔断 / escalate"| ESC
   ESC -->|"一键拍板 / 发消息消警"| H
 ```
 
@@ -115,6 +112,10 @@ pier matter memory "$ROOT_ID" \
   --content "主仓库 ~/workspace/acme-app；独立 worktree，仅本地 commit。"
 ```
 
+![多级事项树与 ⌘J 下拉速切器实景](./images/matters-quick-switcher.png)
+
+_图 1：在侧栏顶部按 `⌘J`（或点击事项下拉框）呼出可搜索事项树速切器，零滚动直达多级根/子事项（如 `Web Platform / v1.0`、`Docs & Benchmarks`、`API Gateway v2`）与独立会话，实时聚合各事项的运行中与待介入徽标。_
+
 ### 第 3 步：只跟主控说需求，放手让主控拆解派发
 
 把共享记忆写好之后，你日常只需要在主控会话里直接说目标：
@@ -138,6 +139,10 @@ pier matter memory "$ROOT_ID" \
 - **头部一键 `清理 N` 归档闲置旧会话（带撤销）**：当当前事项存在超过 24 小时未更新的闲置普通成员会话时（自动排除主控、运行中、待介入与活跃托管单），事项头部自动出现 **`清理 N`** 按钮。点击一键归档至「已完成与历史」，同时弹出状态条支持一键 **`撤销`**。
 - **同事项 `@` 优先共享**：在事项内会话输入 `@` 时，联想列表自动按 **同事项 → 同事项树（父子/兄弟）→ 独立会话** 优先排序。
 
+![聚焦单事项侧栏、清理闲置旧会话与一键验收归档菜单实景](./images/matters-workspace-sidebar.png)
+
+_图 2：聚焦 `Web Platform / v1.0` 单事项工作区——顶部固定 `[独立]` 与事项速切器，头部提供一键 `清理 2` 归档超 24 小时闲置会话；主控下清晰缩进展示多路并行子会话（执行中 / 待验收 / 待拍板），右键或点 `⋯` 即可一键「验收通过并归档」，底部折叠归档历史随时恢复。_
+
 #### 配合右侧统一工作台（`PierSidePane`）同屏检视
 
 - **一键预览 `file://` 文件产物**：点击消息里的 `file://` 内联文件芯片，直接在右侧 `PierSidePane` 预览 Markdown、源码（带行号定位）、图片或沙箱隔离 HTML（支持本地与已配对远程设备，含预览/源码切换、刷新与复制路径）。
@@ -156,6 +161,10 @@ pier matter memory "$ROOT_ID" \
 - **子级同名 Key 覆写特化**：当某个子事项需要针对特定版本或子仓库微调规则时（例如在 `Release v1.0` 子事项写入同名 `release-branches` 或 `repos`），子事项自有条目会在该分支内细化覆盖上级默认约定，而根事项原文保持不变，不影响其他兄弟子事项。
 - **Pull-first 省 Token 纪律**：`<pier-matter>` 一次性指针只暴露去重后的 `memory_keys`（最多展示 12 个键名），绝不把长文档硬塞进每轮 prompt；子会话按需拉取相关条目即可首轮对齐全部团队约定。
 - **可插拔记忆存储**：存储层抽象为 `MatterMemoryStore`（默认内置 `SqliteMatterMemoryStore`），嵌入式 Hub 可通过 `createMattersPlugin({ memoryStore })` 接入企业知识库或向量记忆服务。
+
+![事项详情抽屉 MatterDrawer 中的继承共享记忆与子级特化实景](./images/matters-drawer-memory.png)
+
+_图 3：`MatterDrawer`「共享记忆」标签页实景——查看子事项 `Web Platform / v1.0` 时自动展示只读的上级继承记忆（`repos`、`principles`、`real-e2e-verification`）与本事项自有特化条目（`release-branches`），新派发子会话首轮按需拉取即可零偏差对齐规范。_
 
 ### 5 类最高杠杆的共享记忆 Key 模板（可直接复制）
 
@@ -338,28 +347,29 @@ git branch -d feat/api-cache
 ### 完整状态机与自动流转机制
 
 ```mermaid
-flowchart LR
-  ACT["active（托管执行中）"]
-  REV["reviewing（待主控验收）"]
-  DONE["completed（验收通过收口）"]
-  APPR["waiting-approval（待原生审批）"]
-  HUM["needs-human（待人工拍板）"]
-  PAUSE["paused-by-human（人工接管暂停）"]
-  CAN["cancelled（已取消）"]
+flowchart TB
+  ACT["active<br/>托管执行中"]
+  REV["reviewing<br/>待主控验收"]
+  DONE["completed<br/>验收通过收口"]
+  APPR["waiting-approval<br/>待原生审批"]
+  HUM["needs-human<br/>待人工拍板"]
+  PAUSE["paused-by-human<br/>人工接管暂停"]
+  CAN["cancelled<br/>已取消"]
 
   ACT -->|"子会话完成轮次"| REV
-  REV -->|"session_send / --as-agent 打回"| ACT
-  REV -->|"主控阅毕回 idle / completed / 归档"| DONE
+  REV -->|"session_send /<br/>--as-agent 打回"| ACT
+  REV -->|"主控阅毕回 idle<br/>或验收归档"| DONE
 
-  ACT & REV -->|"触发原生审批"| APPR
+  ACT -->|"触发原生审批"| APPR
   APPR -->|"用户批准继续"| ACT
 
-  ACT & REV -->|"熔断或 matter_escalate"| HUM
-  ACT & REV & APPR & HUM -->|"用户直发消息"| PAUSE
+  ACT & REV -->|"达到轮次熔断<br/>或 matter_escalate"| HUM
+  HUM -->|"点击拍板选项<br/>或恢复托管"| ACT
 
-  HUM -->|"点建议选项 / 恢复"| ACT
-  PAUSE -->|"抽屉恢复 / --status active"| ACT
-  HUM & PAUSE & ACT & REV -->|"取消 / 移出事项"| CAN
+  ACT & HUM -->|"用户直发消息接管"| PAUSE
+  PAUSE -->|"抽屉恢复<br/>或 --status active"| ACT
+
+  HUM & PAUSE -->|"取消托管<br/>或移出事项"| CAN
 ```
 
 核心治理机制说明：
@@ -369,6 +379,10 @@ flowchart LR
 - **原生审批透传（`waiting-approval`）**：子会话触发原生审批时，托管状态同步变为 `waiting-approval` 并浮出到工作台等待人工审批；开启自动唤醒时会同步知会主控（不消耗自动验收轮次），审批决定权始终归用户。
 - **待人工拍板（`needs-human`）与会话顶部行动卡**：当触发自动推进上限熔断（默认 `maxAutoRounds = 3`，可配 `0..10`）、自动唤醒失败或主控调用 `matter_escalate` / `pier matter escalate` 时，托管单进入 `needs-human` 并去重汇入工作台「待介入」（同一托管单严格只归属子会话计数一次，绝不重复算到主控上）。打开子会话或主控会话时，顶部 `thread.top` 均会渲染结构化**待拍板行动卡**，展示任务目标、升级原因、轮次计数与可点击的**建议选项按钮**（点击选项自动发送拍板意见、重置轮次并恢复 `active`），以及一键 **「标为已完成」**、**「恢复托管」**、**「取消托管」**。此外，用户直接向该子会话发任意消息会自动解除 `needs-human` 告警并切入 `paused-by-human`，也可在侧栏行尾点 `×` 一键解除待拍板告警。
 - **人工接管保护（`paused-by-human`）**：用户亲自向被托管子会话发消息时，自动暂停该托管单的自动回调，避免主控「抢话」；而主控通过 MCP `session_send` 或 CLI `pier send --as-agent` 发送指令不会触发暂停。人工处理完后随时可在 `MatterDrawer` 点「恢复自动回调」或运行 `pier matter delegation <id> --status active` 恢复。
+
+![会话顶部待介入拍板行动卡与右侧 PierSidePane 并排工作台实景](./images/matters-action-card-sidepane.png)
+
+_图 4：三栏并排协同实景——中间主控会话顶部常驻「子任务待拍板」行动卡，一键点击建议选项即可下发决策并恢复托管；点击消息里的 `file://` 产物芯片后，右侧 `PierSidePane` 即刻并排渲染隔离沙箱 HTML 验收看板，顶栏同时挂载常驻「终端」与「浏览器」工作台标签。_
 
 #### 待验收（`reviewing`）的三条平滑收口路径
 
