@@ -64,21 +64,40 @@ export default {
 };
 ```
 
-### Register & Verify via CLI
+### Install, Upgrade & Manage via CLI
+
+Like `pier runtime add` and `pier plugin add`, `pier provider extension add` supports one-command installation from npm packages (including `@scope/pkg` and `pkg@ver`), local `.tgz` tarballs, or local ESM module paths. Managed npm / `.tgz` installs are isolated under `<stateDir>/provider-extensions/` with `--ignore-scripts --no-audit --no-fund`, validated against the `ProviderExtension` v1 contract, and recorded in `0600` `provider-extensions.json`:
 
 ```sh
-# Register extension (optional JSON options passed to create())
+# Option A: Install from npm (supports custom --registry, pinned versions, and --options)
+pier provider extension add @acme/provider-gateway --registry https://registry.example.com
+pier provider extension add @acme/provider-gateway@1.2.0 --registry https://registry.example.com --options '{"tenant":"team-a"}'
+
+# Upgrade an installed extension (reuses the persisted registry and reclaims the previous managed directory)
+pier provider extension add @acme/provider-gateway --upgrade
+
+# Option B: Install from a local .tgz archive
+pier provider extension add ./acme-provider-gateway-1.0.0.tgz
+
+# Option C: Register a local ESM module or package directory (user-managed files are never deleted on remove)
 pier provider extension add /abs/path/to/my-gateway-ext.mjs --options '{"tenant":"team-a"}'
 
-# Inspect loaded extensions, probe connectivity, and list upstream models
+# Reload a running background daemon so new extensions take effect
+pier connect --restart
+
+# Inspect installed extensions, probe connectivity, and list upstream models
 pier provider extension list
 pier provider list
 pier provider test my-gateway-codex
 pier provider models my-gateway-codex --refresh
 
-# Remove extension
+# Remove by extension ID, npm package name, or module path (cleans up managed install dirs safely)
+pier provider extension remove my-gateway
+pier provider extension remove @acme/provider-gateway
 pier provider extension remove /abs/path/to/my-gateway-ext.mjs
 ```
+
+> Note: `--options` can only be used with a single target per `add` command. `provider-extensions.json` remains 100% compatible with legacy `{ module, options }` entries while optionally persisting `id`, `label`, `package`, `version`, credential-stripped `registry`, and `installDir`.
 
 ### Cross-Protocol Translator Hook (`ProviderTranslator`)
 
@@ -145,4 +164,4 @@ pier extension list
 pier extension remove /abs/path/to/my-cli-ext.mjs
 ```
 
-> Security boundary: `runtimes.json`, `provider-extensions.json`, and `cli-extensions.json` accept only explicitly registered **absolute paths** and never auto-discover modules from project directories.
+> Security boundary: `runtimes.json`, `provider-extensions.json`, and `cli-extensions.json` accept only explicitly registered **absolute paths** (npm / `.tgz` installs are isolated inside the state directory with `--ignore-scripts` enforced and resolved to absolute paths) and never auto-discover modules from project directories.

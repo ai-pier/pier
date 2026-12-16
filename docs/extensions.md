@@ -66,19 +66,38 @@ export default {
 
 ### 安装与管理命令
 
+支持像 `pier runtime add` / `pier plugin add` 一样一条命令安装 npm 包（含 `@scope/pkg`、`pkg@ver`）、本地 `.tgz` 归档包或本地 ESM 模块路径。npm 与 `.tgz` 安装均受管隔离在 `<stateDir>/provider-extensions/` 下，强制 `--ignore-scripts --no-audit --no-fund`，并在写入 `0600` 权限的 `provider-extensions.json` 前校验 `ProviderExtension` v1 契约：
+
 ```sh
-# 注册代理网关插件（支持传入任意 JSON options）
+# 方式 A：一条命令安装 npm 包（支持自定义 --registry、版本锁定与 --options）
+pier provider extension add @acme/provider-gateway --registry https://registry.example.com
+pier provider extension add @acme/provider-gateway@1.2.0 --registry https://registry.example.com --options '{"tenant":"team-a"}'
+
+# 升级已安装扩展（自动沿用清单中记录的 registry，并清理旧版本托管目录）
+pier provider extension add @acme/provider-gateway --upgrade
+
+# 方式 B：安装本地打包的 .tgz 归档
+pier provider extension add ./acme-provider-gateway-1.0.0.tgz
+
+# 方式 C：直接注册本地 ESM 模块或包目录（兼容传统绝对路径用法，卸载时绝不删除用户本地文件）
 pier provider extension add /abs/path/to/my-gateway-ext.mjs --options '{"tenant":"team-a"}'
 
-# 查看已挂载插件与可用通道（扩展提供的通道受保护，不会在 UI/HTTP 里被误删）
+# 若本机 Pier 服务已在运行，重启使其加载新扩展
+pier connect --restart
+
+# 查看已安装扩展元数据与可用通道（扩展提供的通道受保护，不会在 UI/HTTP 里被误删）
 pier provider extension list
 pier provider list
 pier provider test my-gateway-codex
 pier provider models my-gateway-codex --refresh
 
-# 卸载插件
+# 按扩展 ID、npm 包名或模块路径卸载（托管安装同步清理包目录，本地路径保留源文件）
+pier provider extension remove my-gateway
+pier provider extension remove @acme/provider-gateway
 pier provider extension remove /abs/path/to/my-gateway-ext.mjs
 ```
+
+> 说明：同时安装多个扩展目标时不可共用 `--options`，如需传参请单独执行 `add`；`provider-extensions.json` 向后兼容旧版 `{ module, options }` 条目，并可选持久化 `id`、`label`、`package`、`version`、`registry`（已脱敏去除凭据）与 `installDir`。
 
 ### 跨协议翻译器预留接口（`ProviderTranslator`）
 
@@ -145,4 +164,4 @@ pier extension list
 pier extension remove /abs/path/to/my-cli-ext.mjs
 ```
 
-> 安全约束：`runtimes.json`、`provider-extensions.json` 与 `cli-extensions.json` 仅接受显式注册的**绝对路径**模块，绝不自动扫描工作目录，避免在打开不可信仓库时执行任意代码。
+> 安全约束：`runtimes.json`、`provider-extensions.json` 与 `cli-extensions.json` 仅接受显式注册的**绝对路径**模块（npm / `.tgz` 安装也会隔离至状态目录并解析为受管绝对路径，且强制 `--ignore-scripts` 禁止执行安装脚本），绝不自动扫描工作目录，避免在打开不可信仓库时执行任意代码。

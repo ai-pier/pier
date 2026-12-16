@@ -106,9 +106,13 @@ pnpm pier provider list
 pnpm pier provider test local-gateway
 pnpm pier provider models local-gateway --refresh
 pnpm pier provider remove local-gateway
-pnpm pier provider extension add /abs/path/to/gateway-ext.mjs
+# 一条命令安装、升级或卸载代理网关扩展（支持 npm 包名 / --registry / --upgrade、本地 .tgz 或本地模块路径）
+pnpm pier provider extension add @acme/provider-gateway --registry https://registry.example.com
+pnpm pier provider extension add @acme/provider-gateway --upgrade
+pnpm pier provider extension add ./acme-provider-gateway-1.0.0.tgz
+pnpm pier provider extension add /abs/path/to/gateway-ext.mjs --options '{"tenant":"team-a"}'
 pnpm pier provider extension list
-pnpm pier provider extension remove /abs/path/to/gateway-ext.mjs
+pnpm pier provider extension remove @acme/provider-gateway   # 也支持按扩展 ID 或模块路径移除
 
 # 可插拔 CLI 扩展命令（cli-extensions.json，便于开发者无 Fork 扩展 pier 子命令）
 pnpm pier extension add /abs/path/to/my-cli-ext.mjs --options '{"env":"dev"}'

@@ -56,9 +56,9 @@ import { configuration, projectPolicy } from './config.ts';
 import { SendJournal } from './journal.ts';
 import { ProviderStore } from './provider-store.ts';
 import {
-  addProviderExtensionEntry,
+  addProviderExtensionEntries,
+  listProviderExtensionEntries,
   loadProviderExtensions,
-  readProviderExtensionEntries,
   removeProviderExtensionEntry,
 } from './provider-extensions.ts';
 import {
@@ -1015,31 +1015,53 @@ providerCommand
   .action(async (id: string) => output(await client().deleteProvider(id)));
 const providerExtCommand = providerCommand
   .command('extension')
-  .description('管理本机代理网关扩展清单（provider-extensions.json）');
+  .description('安装与管理本机代理网关扩展（provider-extensions.json）');
 providerExtCommand
   .command('list')
-  .description('列出已注册的代理网关扩展模块')
-  .action(async () => output(await readProviderExtensionEntries(config.state, process.env)));
+  .description('列出已安装的代理网关扩展模块及元数据')
+  .action(async () => output(await listProviderExtensionEntries(config.state, process.env)));
 providerExtCommand
-  .command('add <modulePath>')
-  .description('校验并注册一个代理网关扩展模块（重启服务后生效）')
-  .option('--options <json>', '传递给扩展 create() 的 JSON 对象配置')
-  .action(async (modulePath: string, opts: { options?: string }) =>
-    output(
-      await addProviderExtensionEntry(
-        config.state,
-        modulePath,
-        parseJsonOptions(opts.options),
-        process.env,
-      ),
-    ),
+  .command('add <targets...>')
+  .description(
+    '安装并注册一个或多个代理网关扩展（支持 npm 包名、.tgz 或本地模块路径，重启服务后生效）',
+  )
+  .option('--options <json>', '传递给扩展 create() 的 JSON 对象配置（仅单目标时可用）')
+  .option('--registry <url>', '指定 npm registry 地址（默认沿用本机配置或已记录的 registry）')
+  .option('--upgrade', '强制从 npm 重新安装最新版本（沿用已记录的 registry）', false)
+  .action(
+    async (targets: string[], opts: { options?: string; registry?: string; upgrade?: boolean }) => {
+      const result = await addProviderExtensionEntries(config.state, targets, {
+        options: parseJsonOptions(opts.options),
+        registry: opts.registry,
+        upgrade: opts.upgrade,
+        env: process.env,
+      });
+      output(result);
+      if (await isLocalDaemonReachable(config.port)) {
+        const hasManagedPid = Boolean(readLiveDaemonPid(config.state));
+        console.error(
+          hasManagedPid
+            ? '提示：检测到本机 Pier 后台服务正在运行，执行 pier connect --restart 重启后新代理网关扩展即可生效。'
+            : '提示：检测到本机 Pier 服务正在运行，请重启当前 pier serve 进程以加载新代理网关扩展。',
+        );
+      }
+    },
   );
 providerExtCommand
-  .command('remove <modulePath>')
-  .description('从扩展清单移除指定的代理网关扩展模块')
-  .action(async (modulePath: string) =>
-    output(await removeProviderExtensionEntry(config.state, modulePath, process.env)),
-  );
+  .command('remove <target>')
+  .description('从扩展清单移除指定的代理网关扩展（支持扩展 ID、npm 包名或模块路径）')
+  .action(async (target: string) => {
+    const result = await removeProviderExtensionEntry(config.state, target, process.env);
+    output(result);
+    if (await isLocalDaemonReachable(config.port)) {
+      const hasManagedPid = Boolean(readLiveDaemonPid(config.state));
+      console.error(
+        hasManagedPid
+          ? '提示：检测到本机 Pier 后台服务正在运行，执行 pier connect --restart 重启后变更即可生效。'
+          : '提示：检测到本机 Pier 服务正在运行，请重启当前 pier serve 进程使变更生效。',
+      );
+    }
+  });
 const runtimeCommand = program
   .command('runtime')
   .description('安装与管理本机运行时扩展（runtimes.json），零手改 JSON 即可接入 Codex/Claude/Agy');

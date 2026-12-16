@@ -73,10 +73,13 @@ pier provider test local-gateway
 pier provider models local-gateway --refresh
 pier provider remove local-gateway
 
-# Manage pluggable gateway extensions (provider-extensions.json) and CLI command extensions (cli-extensions.json)
-pier provider extension add /abs/path/to/gateway-ext.mjs
+# Manage pluggable gateway extensions (provider-extensions.json; supports npm packages, --registry, --upgrade, local .tgz, or local paths) and CLI command extensions (cli-extensions.json)
+pier provider extension add @acme/provider-gateway --registry https://registry.example.com
+pier provider extension add @acme/provider-gateway --upgrade
+pier provider extension add ./acme-provider-gateway-1.0.0.tgz
+pier provider extension add /abs/path/to/gateway-ext.mjs --options '{"tenant":"team-a"}'
 pier provider extension list
-pier provider extension remove /abs/path/to/gateway-ext.mjs
+pier provider extension remove @acme/provider-gateway   # Also accepts extension ID or module path
 pier extension add /abs/path/to/my-cli-ext.mjs --options '{"env":"dev"}'
 pier extension list
 pier extension remove /abs/path/to/my-cli-ext.mjs
