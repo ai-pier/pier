@@ -164,7 +164,7 @@ flowchart LR
 
 > **推荐阅读**：直接查看完整指南 **[事项（Matters）、共享记忆与主控协调器最佳实践](./docs/matters.md)**，内含可直接复制的 5 套共享记忆模板、多路独立 `git worktree` 零冲突并行工作流、侧栏速切（`⌘J` / `Ctrl+J`、一键归档与 `清理 N`）、`PierSidePane` 终端/浏览器同屏检视及托管生命周期治理。
 
-Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters`（或 `@ai-pier/plugin-matters`，推荐按需搭配 `terminal`、`preview`、`files`、`git`、`screen`、`cron`、`usage`），服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接即可获得只读 9 个、读写 26 个工具。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。在 CLI 工作区，管理员可直接在左侧导航栏的「**插件**」（或独立「**设置**」页）一键安装随 CLI 打包的 8 大官方插件，也可运行 `pier plugin add matters`（或 `@ai-pier/plugin-matters`，按需搭配 `terminal`、`preview`、`usage`、`files`、`git`、`screen`、`cron`）。后台服务已运行时执行 `pier connect --restart`，刷新网页并重新连接 MCP，启用 Matters 后即可获得只读 9 个、读写 26 个工具。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./docs/plugins.md)。
 
 1. 先用 `matter_context` 或 `pier matter show` 查花名册。大事项可用 `onlyActive`、`query`、`includeDescendants` 缩小范围。跳过无关的 `fresh`、`done`、`archived`，只用 `session_read` 或 `pier read` 深读相关的 `stale`、`unindexed` 或命中会话。读后或阶段收口时用 `matter_session_note` 或 `pier matter note` 回写短摘要、标签和工作状态，供同组主控复用。
 2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。

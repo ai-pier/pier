@@ -126,8 +126,8 @@ await node.enroll({ origin: 'https://hub.example.com', authToken: ssoToken });
 
 ## 全栈插件
 
-Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](../../docs/plugins.md)。
+嵌入式 Hub 由宿主显式注册插件，如 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心 MCP 只读 7 个工具、读写 16 个，启用 Matters 后分别为 9 个和 26 个。详见 [PierPlugin v1](../../docs/plugins.md)。
 
 ## Full-stack plugins
 
-Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` to install `@ai-pier/plugin-matters`. Restart a running background daemon with `pier connect --restart` and start a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](../../docs/plugins.en.md).
+Register plugins explicitly in the embedding application, e.g. `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. Web settings and plugin installation/removal are available only in CLI workspaces. Core MCP exposes 7 read or 16 read-write tools. With Matters these counts become 9 and 26. See [PierPlugin v1](../../docs/plugins.en.md).

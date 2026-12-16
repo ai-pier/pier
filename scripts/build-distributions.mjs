@@ -792,13 +792,6 @@ await writeFile(
 
 try {
   for (const packageDir of [
-    core,
-    sdk,
-    hubPkg,
-    reactPkg,
-    vuePkg,
-    cli,
-    setupPkg,
     pluginPkg,
     terminalPluginPkg,
     previewPluginPkg,
@@ -807,8 +800,30 @@ try {
     gitPluginPkg,
     screenPluginPkg,
     cronPluginPkg,
+    core,
+    sdk,
+    hubPkg,
+    reactPkg,
+    vuePkg,
+    cli,
+    setupPkg,
   ]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
+    if (packageDir === cli) {
+      // Keep the web installer's allowlisted plugins on the exact CLI build, including offline.
+      for (const [id, dir] of Object.entries({
+        matters: pluginPkg,
+        terminal: terminalPluginPkg,
+        preview: previewPluginPkg,
+        usage: usagePkg,
+        files: filesPluginPkg,
+        git: gitPluginPkg,
+        screen: screenPluginPkg,
+        cron: cronPluginPkg,
+      })) {
+        await cp(dir, join(cli, 'plugins', id), { recursive: true });
+      }
+    }
     run('npm', ['pack', '--quiet', '--pack-destination', output], packageDir);
   }
 } finally {

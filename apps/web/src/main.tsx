@@ -1,5 +1,6 @@
 import { PluginSlot, PluginWorkspaceViewMount, usePlugins, PluginProvider } from './plugin-host.ts';
 import {
+  Activity,
   useCallback,
   useEffect,
   useMemo,
@@ -37,6 +38,8 @@ import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierCacheScope, pierKeys } from './pier-cache.ts';
 import { Approvals } from './Approvals.tsx';
 import { AccessGate } from './AccessGate.tsx';
+import { SettingsPage } from './SettingsPage.tsx';
+import { PluginManager } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { Composer } from './Composer.tsx';
 import { NewSession, hasPendingCreation } from './NewSession.tsx';
@@ -358,6 +361,7 @@ function SessionThreadPane({
 
 function initialView(demo?: DemoSource): string {
   const param = new URLSearchParams(location.search).get('view');
+  if (param === 'settings' || (param === 'plugins' && !demo)) return param;
   if (param === 'console') return 'console';
   if (demo && param === 'mesh') return 'mesh';
   if (!demo && param && /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/.test(param)) {
@@ -442,6 +446,23 @@ function Workspace({
   const sessions = catalogData?.sessions ?? [];
 
   const [view, setView] = useState<string>(() => initialView(demo));
+  useEffect(() => {
+    const restore = () => setView(initialView(demo));
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
+  }, [demo]);
+  const selectView = useCallback(
+    (next: string) => {
+      const target = !demo && next === 'mesh' ? 'console' : next;
+      if (target === view) return;
+      const url = new URL(location.href);
+      if (target === 'console' && !demo) url.searchParams.delete('view');
+      else url.searchParams.set('view', target);
+      history.pushState(target === 'settings' ? { fromWorkspace: true } : null, '', url);
+      setView(target);
+    },
+    [view, demo],
+  );
   const [creating, setCreating] = useState(() => hasPendingCreation(!!demo));
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
   const [creationSeed, setCreationSeed] = useState<
@@ -737,7 +758,11 @@ function Workspace({
 
   useEffect(() => {
     if (!locationId && first && window.matchMedia('(min-width: 761px)').matches) {
-      history.replaceState(null, '', '#' + new URLSearchParams({ session: first }).toString());
+      history.replaceState(
+        history.state,
+        '',
+        '#' + new URLSearchParams({ session: first }).toString(),
+      );
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     }
   }, [locationId, first]);
@@ -773,19 +798,19 @@ function Workspace({
   function openInConsole(sessionId: string) {
     closeSideTab(`session:${sessionId}`);
     navigate(sessionId);
-    setView('console');
+    selectView('console');
   }
 
   function openInMesh(sessionId: string) {
     closeSidePane();
     setMeshFocusId(sessionId);
-    setView('mesh');
+    selectView('mesh');
   }
 
   function jumpToAttention() {
     const hasAttention = sessions.some((s) => isAttentionSession(s, dismissals));
     setForcedTriage(hasAttention ? 'attention' : 'running');
-    setView('console');
+    selectView('console');
   }
 
   const demoControls = demo && (
@@ -829,19 +854,6 @@ function Workspace({
       </div>
       {demoResult && <p role="status">{demoResult}</p>}
     </details>
-  );
-
-  const selectView = useCallback(
-    (next: string) => {
-      const target = !demo && next === 'mesh' ? 'console' : next;
-      setView(target);
-      if (demo) {
-        const url = new URL(location.href);
-        url.searchParams.set('view', target);
-        history.replaceState(null, '', url);
-      }
-    },
-    [demo],
   );
 
   const sidePaneOpen = sidePaneEntries.length > 0;
@@ -929,23 +941,24 @@ function Workspace({
       }}
     >
       <div className="app-frame">
-        <CommandBar
-          view={view}
-          onChangeView={selectView}
-          sessions={sessions}
-          dismissals={dismissals}
-          demo={!!demo}
-          theme={theme}
-          sendMode={sendMode}
-          onToggleTheme={toggleTheme}
-          onOpenDevices={() => setShowDevices(true)}
-          onOpenProviders={() => setShowProviders(true)}
-          onOpenProtocol={() => setShowProtocol(true)}
-          onJumpAttention={jumpToAttention}
-        />
+        {view !== 'settings' && (
+          <CommandBar
+            view={view}
+            onChangeView={selectView}
+            sessions={sessions}
+            dismissals={dismissals}
+            demo={!!demo}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onOpenDevices={() => setShowDevices(true)}
+            onOpenProviders={() => setShowProviders(true)}
+            onOpenProtocol={() => setShowProtocol(true)}
+            onJumpAttention={jumpToAttention}
+          />
+        )}
 
         <div className="app-main">
-          {demo && (
+          {demo && (view === 'console' || view === 'mesh') && (
             <ShowcaseGuide
               view={view === 'mesh' ? 'mesh' : 'console'}
               onSelectView={selectView}
@@ -953,7 +966,25 @@ function Workspace({
             />
           )}
 
-          {view === 'console' && (
+          {view === 'plugins' && (
+            <main className="workspace-page" aria-label={isEn ? 'Plugins' : '插件管理'}>
+              <div className="page-content">
+                <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
+                <PluginManager api={api} />
+              </div>
+            </main>
+          )}
+          {view === 'settings' && (
+            <SettingsPage
+              sendMode={sendMode}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onBack={() => (history.state?.fromWorkspace ? history.back() : selectView('console'))}
+              onOpenPlugins={demo ? undefined : () => selectView('plugins')}
+            />
+          )}
+
+          <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
             <div
               className={
                 'shell' +
@@ -1032,7 +1063,7 @@ function Workspace({
                 {sidePaneElement}
               </div>
             </div>
-          )}
+          </Activity>
 
           {demo && view === 'mesh' && (
             <div className="shell-workspace">
@@ -1055,7 +1086,7 @@ function Workspace({
             </div>
           )}
 
-          {view !== 'console' && view !== 'mesh' && (
+          {view !== 'console' && view !== 'mesh' && view !== 'plugins' && view !== 'settings' && (
             <PluginWorkspaceViewOutlet
               viewKey={view}
               locale={locale}
@@ -1110,7 +1141,7 @@ function Workspace({
             onManageProviders={() => setShowProviders(true)}
             onCreated={() => {
               setCreationSeed(undefined);
-              if (view !== 'console') setView('console');
+              if (view !== 'console') selectView('console');
             }}
           />
         )}

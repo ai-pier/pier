@@ -27,6 +27,10 @@ pier skill install --target all
 
 ## 安装与迁移
 
+在 CLI 工作区，管理员可从左侧导航栏的「插件」查看已安装和可安装的插件，在确认后安装或卸载官方 Matters、Terminal 和 Preview。Web 安装使用 CLI 随附的代码，不接受任意包名或路径。外部配置加载的插件由原配置管理。变更登记后，重启服务并刷新网页，重新连接 MCP。卸载保留插件数据。
+
+插件通过 `host.registerSlot('settings.plugin', mount)` 提供「配置」入口。宿主只挂载当前选中的插件，传入 `{ isEn }`，插件自行管理设置的读写。
+
 最省心方式：直接让 Agent 帮你安装并重载，或在终端一键运行：
 
 ```sh
@@ -110,6 +114,8 @@ export default {
 | `GET /api/plugins/diagnostics`                      | 仅管理员可用：返回 `{ loaded: string[], failures: PluginLoadFailure[] }`，列出已成功加载的插件 ID 以及 `resolve`/`load`/`node`/`server` 各阶段被隔离跳过的单插件故障详情与修复建议（`pier status` 与 `pier doctor` 自动汇总为 `pluginIssues`）。 |
 | `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` 仅列出插件工具。只读过滤写工具，`read-write` 返回全部。                                                                                                                                                               |
 | `POST /api/agent/tools/:toolName?access=read-write` | 请求体为参数对象。核心工具优先，参数错误返回 400，越权返回 403。原有 `POST /api/agent-tools` 继续支持核心工具。                                                                                                                                  |
+
+在 CLI 工作区，管理员还可通过独立「**设置**」与「**插件管理**」页面或 `GET /api/plugin-management` 查询 `{ plugins, restartRequired, issues? }`。每项的 `installed`、`active`、`managed`、`cliOnly`、`issue` 分别表示清单已登记、当前正在运行、可从 Web 端安装或卸载随 CLI 打包的 8 大官方插件、纯 CLI / Skill 插件（安装后即刻生效，展示为「已启用 · CLI / Skill」，无需重启服务）以及单插件启动故障隔离详情与修复建议。向 `/api/plugin-management/:id/install` 或 `/api/plugin-management/:id/remove` 发送空请求体的 `POST`，返回更新后的清单。嵌入式 Hub 由宿主直接注册插件。
 
 插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现所有已安装插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 9 个、读写 26 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
 

@@ -1,0 +1,307 @@
+import { useState } from 'react';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { problem } from './environment.ts';
+import { useLocale } from './i18n.tsx';
+import { hasIconName, Icon } from './Icon.tsx';
+import { PluginSlot, usePlugins } from './plugin-host.ts';
+
+interface PluginIssue {
+  error: string;
+  hint?: string;
+  stage?: string;
+}
+
+interface PluginEntry {
+  id: string;
+  name: string;
+  version?: string;
+  description?: string;
+  display?: { icon: string; name: string; zh: string; en: string };
+  installed: boolean;
+  active: boolean;
+  managed: boolean;
+  official: boolean;
+  hasServer?: boolean;
+  hasWeb?: boolean;
+  hasNode?: boolean;
+  cliOnly?: boolean;
+  commands?: readonly string[];
+  issue?: PluginIssue;
+}
+
+interface Inventory {
+  plugins: PluginEntry[];
+  restartRequired: boolean;
+  issues?: PluginIssue[];
+}
+
+const queryKey = ['plugin-management'];
+
+// Plugins loaded via PIER_PLUGINS are active without an entry in plugins.json.
+// Fault-isolated plugins remain visible in Installed so administrators can see remediation hints.
+const isInstalled = (p: PluginEntry) => p.installed || (p.active && !p.managed) || Boolean(p.issue);
+
+export function PluginManager({ api }: { api: PierClient }) {
+  const { isEn, locale, pick } = useLocale();
+  const host = usePlugins();
+  const cache = useQueryClient();
+  const [editing, setEditing] = useState('');
+  const [confirming, setConfirming] = useState<PluginEntry>();
+  const busy = useIsMutating({ mutationKey: queryKey }) > 0;
+  const inventory = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => api.requestJson<Inventory>('/api/plugin-management', { signal }),
+    retry: false,
+  });
+  const change = useMutation({
+    mutationKey: queryKey,
+    mutationFn: (plugin: PluginEntry) =>
+      api.requestJson<Inventory>(
+        '/api/plugin-management/' +
+          encodeURIComponent(plugin.id) +
+          (plugin.installed ? '/remove' : '/install'),
+        { method: 'POST' },
+      ),
+    onMutate: () => cache.cancelQueries({ queryKey }),
+    onSuccess: (next) => cache.setQueryData(queryKey, next),
+    onSettled: () => setConfirming(undefined),
+  });
+
+  if (inventory.isPending)
+    return <div role="status">{isEn ? 'Loading plugins…' : '正在加载插件…'}</div>;
+  if (inventory.isError) {
+    const error = inventory.error;
+    if (error instanceof PierClientError && error.status === 403)
+      return (
+        <div role="status">
+          {isEn
+            ? 'Only workspace administrators can manage plugins.'
+            : '仅工作区管理员可管理插件。'}
+        </div>
+      );
+    if (error instanceof PierClientError && error.status === 404)
+      return (
+        <div role="status">
+          {isEn
+            ? 'Plugin management is unavailable in this workspace.'
+            : '当前工作区不支持插件管理。'}
+        </div>
+      );
+    return (
+      <div className="problem" role="alert">
+        {problem(error)}
+        <div>
+          <button type="button" className="btn" onClick={() => void inventory.refetch()}>
+            {isEn ? 'Retry' : '重试'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const { plugins, restartRequired, issues } = inventory.data;
+  const configurable = (p: PluginEntry) =>
+    p.active && isInstalled(p) && !p.issue && host.hasSlot('settings.plugin', p.id);
+  const selected = plugins.find((p) => p.id === editing && configurable(p));
+  if (selected) {
+    return (
+      <>
+        <div className="plugin-config-heading">
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={isEn ? 'Back to plugins' : '返回插件列表'}
+            onClick={() => setEditing('')}
+          >
+            <Icon name="chevronLeft" size={16} />
+          </button>
+          <h2>
+            {selected.display?.name ?? selected.name} {isEn ? 'settings' : '配置'}
+          </h2>
+        </div>
+        <PluginSlot name="settings.plugin" pluginId={selected.id} context={{ isEn }} />
+      </>
+    );
+  }
+
+  function row(p: PluginEntry) {
+    const name = p.display?.name ?? p.name;
+    const description = p.display?.[locale] ?? p.description;
+    const iconName = hasIconName(p.display?.icon) ? p.display.icon : 'layers';
+    const confirm = p.managed && p.id === confirming?.id && p.installed === confirming.installed;
+    const action = p.installed ? pick('卸载', 'Uninstall') : pick('安装', 'Install');
+    const cliReady = Boolean(p.cliOnly && isInstalled(p) && !p.issue);
+    return (
+      <li key={p.id} data-testid={'plugin-' + p.id} className="plugin-item">
+        <div className="plugin-summary">
+          <Icon name={iconName} size={17} />
+          <div>
+            <div className="plugin-title-row">
+              <strong>{name}</strong>
+              {p.version && <small>{p.version}</small>}
+              {p.issue && (
+                <span className="plugin-badge is-error">
+                  {pick('启动隔离 · 存在故障', 'Isolated · Load failed')}
+                </span>
+              )}
+              {cliReady && (
+                <span className="plugin-badge is-active">
+                  {pick('已启用 · CLI / Skill', 'Enabled · CLI / Skill')}
+                </span>
+              )}
+            </div>
+            {description ? (
+              <p>{description}</p>
+            ) : (
+              cliReady &&
+              p.commands &&
+              p.commands.length > 0 && (
+                <p>
+                  {pick('CLI 命令：', 'CLI commands: ')}
+                  {p.commands.map((cmd) => 'pier ' + cmd).join(' · ')}
+                </p>
+              )
+            )}
+            {p.issue ? (
+              <div className="plugin-issue" role="alert">
+                <Icon name="alert" size={14} />
+                <div>
+                  <span>{p.issue.error}</span>
+                  {p.issue.hint && <small>{p.issue.hint}</small>}
+                </div>
+              </div>
+            ) : cliReady ? (
+              !p.managed && <small>{pick('由外部配置管理', 'Managed externally')}</small>
+            ) : !p.managed ? (
+              <small>
+                {isInstalled(p)
+                  ? p.installed && !p.active
+                    ? pick(
+                        '重启后启用 · 由外部配置管理',
+                        'Starts after restart · Managed externally',
+                      )
+                    : pick('由外部配置管理', 'Managed externally')
+                  : pick('当前安装包未提供此插件', 'Unavailable in this distribution')}
+              </small>
+            ) : (
+              p.installed !== p.active && (
+                <small>
+                  {p.installed
+                    ? pick('重启后启用', 'Starts after restart')
+                    : pick('重启后卸载', 'Stops after restart')}
+                </small>
+              )
+            )}
+          </div>
+        </div>
+        {confirm ? (
+          <div className="plugin-confirm">
+            {busy ? (
+              <span role="status">{isEn ? 'Updating plugin…' : '正在更新插件…'}</span>
+            ) : (
+              <>
+                <span>
+                  {isEn
+                    ? action + ' ' + name + ' for this workspace? Requires a restart.'
+                    : '确定为当前工作区' + action + ' ' + name + '？重启服务后生效。'}
+                </span>
+                <div className="plugin-actions">
+                  <button className="btn" type="button" onClick={() => setConfirming(undefined)}>
+                    {isEn ? 'Cancel' : '取消'}
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    type="button"
+                    onClick={() => change.mutate(p)}
+                  >
+                    {isEn ? 'Confirm ' + action.toLowerCase() : '确认' + action}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="plugin-actions">
+            {configurable(p) && (
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => {
+                  setConfirming(undefined);
+                  setEditing(p.id);
+                }}
+              >
+                {isEn ? 'Configure' : '配置'}
+              </button>
+            )}
+            {p.managed && (
+              <button
+                type="button"
+                className={p.installed ? 'btn btn-ghost' : 'btn'}
+                disabled={busy}
+                onClick={() => {
+                  change.reset();
+                  setConfirming(p);
+                }}
+              >
+                {action}
+              </button>
+            )}
+          </div>
+        )}
+      </li>
+    );
+  }
+
+  const installed = plugins.filter(isInstalled);
+  const available = plugins.filter((p) => !isInstalled(p));
+  return (
+    <div className="plugin-manager">
+      {restartRequired && (
+        <div className="plugin-restart" role="status">
+          {isEn ? 'Run ' : '在服务所在设备上执行 '}
+          <code>pier connect --restart</code>
+          {isEn
+            ? ' on the host, then reload this page to apply the changes.'
+            : '，再刷新页面使插件变更生效。'}
+        </div>
+      )}
+      {issues && issues.length > 0 && (
+        <div className="plugin-issue" role="alert">
+          <Icon name="alert" size={15} />
+          <div>
+            {issues.map((item, idx) => (
+              <div key={idx}>
+                <span>{item.error}</span>
+                {item.hint && <small>{item.hint}</small>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {change.isError && (
+        <div className="problem" role="alert">
+          {problem(change.error)}
+        </div>
+      )}
+      <section>
+        <h2>{isEn ? 'Installed' : '已安装'}</h2>
+        {installed.length ? (
+          <ul>{installed.map(row)}</ul>
+        ) : (
+          <p>{isEn ? 'No installed plugins.' : '暂无已安装插件。'}</p>
+        )}
+      </section>
+      <section>
+        <h2>{isEn ? 'Available' : '可安装'}</h2>
+        {available.length ? (
+          <ul>{available.map(row)}</ul>
+        ) : (
+          <p>{isEn ? 'No additional plugins.' : '暂无其他可安装插件。'}</p>
+        )}
+      </section>
+    </div>
+  );
+}

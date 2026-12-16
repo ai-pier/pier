@@ -6,12 +6,7 @@ import { isStandaloneShowcase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import { usePlugins } from './plugin-host.ts';
-import {
-  isAttentionSession,
-  isRunningSession,
-  type useSendMode,
-  type ThemeMode,
-} from './orchestration.ts';
+import { isAttentionSession, isRunningSession, type ThemeMode } from './orchestration.ts';
 
 const MAX_PRIMARY_PLUGIN_VIEWS = 3;
 
@@ -26,7 +21,6 @@ export function CommandBar({
   dismissals,
   demo,
   theme,
-  sendMode,
   onToggleTheme,
   onOpenDevices,
   onOpenProviders,
@@ -38,7 +32,6 @@ export function CommandBar({
   dismissals?: Readonly<Record<string, string>>;
   demo?: boolean;
   theme: ThemeMode;
-  sendMode: ReturnType<typeof useSendMode>;
   onToggleTheme(): void;
   onOpenDevices(): void;
   onOpenProviders(): void;
@@ -68,7 +61,6 @@ export function CommandBar({
   const [moreStyle, setMoreStyle] = useState<CSSProperties | undefined>(undefined);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
-  const settings = useRef<HTMLDialogElement>(null);
   const palette = useRef<HTMLDialogElement>(null);
   const paletteInput = useRef<HTMLInputElement>(null);
   const registeredCommands = plugins.getRegisteredCommands();
@@ -191,6 +183,7 @@ export function CommandBar({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [hasCommands]);
+  const settingsLabel = isEn ? 'Settings' : '设置';
 
   return (
     <nav className="nav-rail" aria-label={isEn ? 'Primary navigation' : '主导航'}>
@@ -259,44 +252,24 @@ export function CommandBar({
             </button>
           );
         })}
+
+        {plugins.api && (
+          <button
+            type="button"
+            role="tab"
+            className="rail-btn"
+            aria-selected={view === 'plugins'}
+            aria-label={isEn ? 'Plugins' : '插件管理'}
+            title={isEn ? 'Manage plugins' : '插件管理'}
+            onClick={() => onChangeView('plugins')}
+          >
+            <Icon name="plugins" size={16} />
+            <span className="rail-label">{isEn ? 'Plugins' : '插件'}</span>
+          </button>
+        )}
       </div>
 
       <div className="nav-rail-spacer" />
-
-      <dialog className="modal-card workspace-settings" aria-label="设置" ref={settings}>
-        <header>
-          <h2>设置</h2>
-          <button type="button" aria-label="关闭设置" onClick={() => settings.current?.close()}>
-            <Icon name="close" size={16} />
-          </button>
-        </header>
-        <fieldset>
-          <legend>任务运行时发送消息</legend>
-          <label>
-            <input
-              type="radio"
-              name="send-mode"
-              checked={sendMode.mode === 'steer'}
-              onChange={() => sendMode.change('steer')}
-            />
-            <span>
-              引导<small>立即补充到当前任务。</small>
-            </span>
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="send-mode"
-              checked={sendMode.mode === 'queue'}
-              onChange={() => sendMode.change('queue')}
-            />
-            <span>
-              排队<small>等当前任务结束后再发送。</small>
-            </span>
-          </label>
-        </fieldset>
-        <p>保存在当前浏览器。仅支持一种方式时，自动使用该方式。</p>
-      </dialog>
 
       {hasCommands && (
         <dialog
@@ -401,7 +374,6 @@ export function CommandBar({
             <span className="rail-label">{isEn ? 'Cmds' : '命令'}</span>
           </button>
         )}
-
         <button
           type="button"
           className="rail-btn"
@@ -447,13 +419,12 @@ export function CommandBar({
         <button
           type="button"
           className="rail-btn"
-          onClick={() => settings.current?.showModal()}
-          aria-label="设置"
-          aria-haspopup="dialog"
-          title="设置"
+          onClick={() => onChangeView('settings')}
+          aria-label={settingsLabel}
+          title={settingsLabel}
         >
           <Icon name="settings" size={16} />
-          <span className="rail-label">设置</span>
+          <span className="rail-label">{settingsLabel}</span>
         </button>
 
         <button

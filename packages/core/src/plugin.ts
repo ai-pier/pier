@@ -759,6 +759,7 @@ export interface PierWorkspaceViewRegistration {
   mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {
+  'settings.plugin': { isEn: boolean };
   'sidebar.top': {
     sessions: readonly Session[];
     selectedSessionId?: string;

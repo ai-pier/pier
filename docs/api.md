@@ -139,6 +139,10 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 
 `POST /api/matters/dispatch` 接收 `matterId`、`goal`、`text` 及可选覆盖参数。无主控时 CLI 必须传 `--agent`，目录默认当前目录。首条指令默认用目标，MCP 默认 read-write。更换运行时或设备时隔离配置，切换通道时重选模型和深度，切换模型时重选深度。管理员可向 `POST /api/sessions/:id/messages` 传 `actor: "agent"`。
 
+### 设置页与插件管理
+
+在 CLI 工作区，Web 端提供独立的「设置」（`?view=settings`）与「插件管理」（`?view=plugins`）页面；管理员可通过 `GET /api/plugin-management` 查看 8 大官方插件与已注册外部插件的安装清单、纯 CLI / Skill 插件即刻生效状态、单插件启动故障隔离详情及待重启状态，并通过空请求体 `POST /api/plugin-management/:id/install` 或 `POST /api/plugin-management/:id/remove` 启停随 CLI 打包的官方插件，或通过 `GET /api/plugins/diagnostics` 获取全量插件诊断。详见 [PierPlugin v1](./plugins.md#发现与权限)。
+
 ## MCP 接入
 
 在运行 Pier 的机器上，把以下配置加入 Agent 宿主的 stdio MCP 服务。把文件路径换成源码仓库里的绝对路径。MCP 进程使用同一用户的私有状态目录。自定义端口或状态目录时，向 MCP 进程传入与服务一致的 `PIER_PORT` 和 `PIER_STATE_DIR`。

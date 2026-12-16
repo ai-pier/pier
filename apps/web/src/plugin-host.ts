@@ -395,8 +395,12 @@ function runtime(initialApi?: PierClient) {
     };
   }
   return {
+    api: initialApi,
     start,
     slots,
+    hasSlot(name: PierWebSlot, pluginId: string) {
+      return [...slots].some((slot) => slot.name === name && slot.id === pluginId);
+    },
     sidePaneTabs,
     workspaceViews,
     commands,
@@ -695,8 +699,10 @@ export function PluginWorkspaceViewMount({
 export function PluginSlot<K extends PierWebSlot>({
   name,
   context,
+  pluginId,
 }: {
   name: K;
+  pluginId?: string;
   context: K extends 'new-session.fields'
     ? Omit<PierWebSlotContexts['new-session.fields'], 'setPluginData'> & {
         setPluginData(id: string, value: unknown): void;
@@ -705,7 +711,7 @@ export function PluginSlot<K extends PierWebSlot>({
 }) {
   const { slots } = usePlugins();
   return [...slots]
-    .filter((slot) => slot.name === name)
+    .filter((slot) => slot.name === name && (pluginId === undefined || slot.id === pluginId))
     .map((slot) =>
       createElement(Mount, {
         slot,

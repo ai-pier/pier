@@ -15,6 +15,20 @@ import {
   type PierPlugin,
   type PierPluginSkillBundle,
 } from '@ai-pier/core/plugin';
+import {
+  createPluginManagement,
+  type PluginManagement,
+  type PluginManagementEntry,
+  type PluginManagementInventory,
+  type PluginManagementIssue,
+} from './plugin-management.ts';
+
+export type {
+  PluginManagement,
+  PluginManagementEntry,
+  PluginManagementInventory,
+  PluginManagementIssue,
+};
 import { resolvePackageEntry, NPM_SPEC_PATTERN, splitNpmSpec } from './runtimes.ts';
 
 export const builtinPluginAliases = {
@@ -636,6 +650,12 @@ async function resolveEnvPluginModule(rawSpec: string): Promise<string> {
   );
 }
 
+interface LoadedPluginsDetailed extends LoadedPluginsResult {
+  entries: PluginManifestEntry[];
+  origins: Map<string, PluginManifestEntry>;
+  envModules: Set<string>;
+}
+
 export async function loadServerPluginsIsolated(
   state: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -667,6 +687,43 @@ export async function loadPluginsIsolated(
   env: NodeJS.ProcessEnv = process.env,
   opts: { command?: string } = {},
 ): Promise<LoadedPluginsResult> {
+  const { plugins, pluginCommands, failures, lazy, skippedCount } = await loadPluginsDetailed(
+    state,
+    env,
+    opts,
+  );
+  return { plugins, pluginCommands, failures, lazy, skippedCount };
+}
+
+export async function loadPluginHost(state: string, env: NodeJS.ProcessEnv = process.env) {
+  const { plugins, failures, entries, origins, envModules } = await loadPluginsDetailed(state, env);
+  return {
+    plugins,
+    pluginFailures: failures,
+    pluginManagement: createPluginManagement({
+      state,
+      env,
+      aliases: builtinPluginAliases,
+      active: plugins,
+      origins,
+      envModules,
+      initial: entries,
+      startupFailures: failures,
+      readEntries,
+      readEntriesIsolated,
+      saveEntries: save,
+      loadEntry: load,
+      probeCommands: probePluginCommands,
+      redactSecrets,
+    }),
+  };
+}
+
+async function loadPluginsDetailed(
+  state: string,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { command?: string } = {},
+): Promise<LoadedPluginsDetailed> {
   const { entries, failures } = await readEntriesIsolated(state, env);
   const envSpecs = (env.PIER_PLUGINS ?? '')
     .split(',')
@@ -679,6 +736,7 @@ export async function loadPluginsIsolated(
 
   let selectedEntries: PluginManifestEntry[];
   let skippedCount = 0;
+  const envModules = new Set<string>();
   if (canLazy && opts.command) {
     selectedEntries = entries.filter((entry) => entry.commands!.includes(opts.command!));
     skippedCount = entries.length - selectedEntries.length;
@@ -688,6 +746,7 @@ export async function loadPluginsIsolated(
     for (const spec of envSpecs) {
       try {
         const modulePath = await resolveEnvPluginModule(spec);
+        envModules.add(modulePath);
         if (seenModules.has(modulePath)) continue;
         seenModules.add(modulePath);
         selectedEntries.push({ module: modulePath, source: spec });
@@ -704,6 +763,7 @@ export async function loadPluginsIsolated(
 
   const plugins: PierPlugin[] = [];
   const pluginCommands = new Map<string, readonly string[]>();
+  const origins = new Map<string, PluginManifestEntry>();
   for (const entry of selectedEntries) {
     try {
       const plugin = await load(entry);
@@ -718,6 +778,7 @@ export async function loadPluginsIsolated(
         });
         continue;
       }
+      origins.set(plugin.id, entry);
       if (entry.commands) pluginCommands.set(plugin.id, entry.commands);
       const options = Object.freeze(entry.options ?? {});
       plugins.push({
@@ -738,7 +799,16 @@ export async function loadPluginsIsolated(
       });
     }
   }
-  return { plugins, pluginCommands, failures, lazy: canLazy, skippedCount };
+  return {
+    plugins,
+    pluginCommands,
+    failures,
+    lazy: canLazy,
+    skippedCount,
+    entries,
+    origins,
+    envModules,
+  };
 }
 
 export async function listPluginEntries(state: string, env = process.env) {

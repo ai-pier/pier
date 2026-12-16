@@ -2,14 +2,15 @@ import {
   addPluginEntries,
   ensurePluginDataDir,
   listPluginEntries,
+  loadPluginHost,
   loadPluginsIsolated,
-  loadServerPluginsIsolated,
   parseManagedSkillMarker,
   removePluginEntry,
   renderManagedSkillMarkdown,
   resolvePluginSkillBundles,
   validateSkillReferencePath,
   type PluginLoadFailure,
+  type PluginManagement,
   type ResolvedPluginSkillBundle,
 } from './plugins.ts';
 import { execSync } from 'node:child_process';
@@ -185,6 +186,7 @@ program
     const app = buildServer({
       plugins,
       pluginFailures: pluginLoadFailures,
+      pluginManagement,
       service,
       journal,
       providers,
@@ -1395,6 +1397,7 @@ shareCommand
   );
 let plugins: PierPlugin[] = [];
 let pluginLoadFailures: PluginLoadFailure[] = [];
+let pluginManagement: PluginManagement | undefined;
 type SkillTargetName = 'agents' | 'claude' | 'codex';
 interface SkillTargetInfo {
   target: string;
@@ -2103,9 +2106,10 @@ try {
     };
 
     if (firstArg === 'serve') {
-      const loaded = await loadServerPluginsIsolated(config.state, process.env);
-      plugins = loaded.plugins;
-      pluginLoadFailures = loaded.failures;
+      const host = await loadPluginHost(config.state, process.env);
+      plugins = host.plugins;
+      pluginLoadFailures = host.pluginFailures;
+      pluginManagement = host.pluginManagement;
       warnPluginFailures(pluginLoadFailures);
     } else if (firstArg === 'skill' || firstArg === 'mcp') {
       const loaded = await loadPluginsIsolated(config.state, process.env);

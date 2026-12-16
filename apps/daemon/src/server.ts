@@ -83,7 +83,11 @@ import type {
 } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
-import { formatPluginRemediationHint, type PluginLoadFailure } from './plugins.ts';
+import {
+  formatPluginRemediationHint,
+  type PluginLoadFailure,
+  type PluginManagement,
+} from './plugins.ts';
 import {
   accessLinkPattern,
   type SendJournal,
@@ -135,6 +139,8 @@ export interface ServerDependencies {
   plugins?: readonly PierPlugin[];
   /** Non-fatal plugin load failures captured before server startup (exposed for structured logs & diagnostics). */
   pluginFailures?: readonly PluginLoadFailure[];
+  /** Only a standalone CLI host owns the persistent plugin configuration. */
+  pluginManagement?: PluginManagement;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -618,6 +624,7 @@ export function buildServer({
   suggestOrigin,
   plugins = [],
   pluginFailures = [],
+  pluginManagement,
   version,
   isShuttingDown,
   publicBasePath,
@@ -760,6 +767,15 @@ export function buildServer({
     publicBasePath: normalizedPublicBasePath,
     trustForwardedPrefix,
   });
+  const collectPluginFailures = async (): Promise<PluginLoadFailure[]> => {
+    await localNodeRuntime.init();
+    return [
+      ...startupPluginFailures,
+      ...localNodeRuntime.failures(),
+      ...registry.failures(),
+      ...routePluginFailures,
+    ];
+  };
   const extensionRouteRegistrations: Array<{
     pluginId: string;
     register: (api: unknown) => void;
@@ -2389,6 +2405,20 @@ export function buildServer({
           }
         }
       });
+      if (pluginManagement) {
+        api.get('/plugin-management', async (req) => {
+          requireAdmin(req);
+          return pluginManagement(undefined, await collectPluginFailures());
+        });
+        for (const action of ['install', 'remove'] as const) {
+          api.post<{ Params: { id: string } }>('/plugin-management/:id/' + action, async (req) => {
+            requireAdmin(req);
+            if (req.body !== undefined || Object.keys(req.query as object).length)
+              throw new PierError('invalid_request', '插件管理不接受额外参数。', 400);
+            return pluginManagement({ action, id: req.params.id }, await collectPluginFailures());
+          });
+        }
+      }
       const isRemoteDevice = (deviceId?: string) =>
         !!deviceId && deviceId !== (hub?.store.id ?? hostname());
       const assertDeviceOwner = (req: object, deviceId: string) => {
@@ -4547,15 +4577,9 @@ export function buildServer({
       await registry.register(api, extensionHost, pluginBindings, requireAdmin, dispatchCore);
       api.get('/plugins/diagnostics', async (req) => {
         requireAdmin(req);
-        await localNodeRuntime.init();
         return {
           loaded: registry.loadedIds(),
-          failures: [
-            ...startupPluginFailures,
-            ...localNodeRuntime.failures(),
-            ...registry.failures(),
-            ...routePluginFailures,
-          ],
+          failures: await collectPluginFailures(),
         };
       });
       for (const reg of extensionRouteRegistrations) {

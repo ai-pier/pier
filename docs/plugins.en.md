@@ -27,6 +27,10 @@ pier skill install --target all
 
 ## Install and migrate
 
+In CLI workspaces, administrators can review installed and available plugins in **Plugins** and confirm installation or removal of Matters, Terminal and Preview. Web installation uses bundled code only. Manage externally loaded plugins through their original configuration. After registration changes, restart the service, refresh the page and reconnect MCP. Removal preserves plugin data.
+
+To expose a **Configure** button, call `host.registerSlot('settings.plugin', mount)`. The host mounts only the selected plugin and provides `{ isEn }`. The plugin handles its own settings and persistence.
+
 Easiest way: let your Agent install and reload them, or run in your terminal:
 
 ```sh
@@ -110,6 +114,8 @@ export default {
 | `GET /api/plugins/diagnostics`                      | Admin-only: returns `{ loaded: string[], failures: PluginLoadFailure[] }` listing loaded plugin IDs plus any isolated startup/runtime failures across `resolve`/`load`/`node`/`server` stages with remediation hints (surfaced as `pluginIssues` in `pier status` & `pier doctor`). |
 | `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` lists plugin tools only. Read mode excludes write tools. Use `read-write` for all tools.                                                                                                                                                                 |
 | `POST /api/agent/tools/:toolName?access=read-write` | Send an argument object. Core names take precedence. Invalid input returns 400 and forbidden writes return 403. The original `POST /api/agent-tools` supports core calls.                                                                                                           |
+
+On CLI workspaces, administrators can also use the dedicated **Settings** and **Plugins** pages or `GET /api/plugin-management` to fetch `{ plugins, restartRequired, issues? }`. Each entry reports manifest registration (`installed`), runtime status (`active`), whether the UI can install/remove one of the 8 CLI-bundled official plugins (`managed`), pure CLI/Skill plugins (`cliOnly`, shown as **Enabled · CLI / Skill** immediately without requiring a daemon restart), and any isolated single-plugin fault details (`issue`). Send an empty-body `POST` to `/api/plugin-management/:id/install` or `/api/plugin-management/:id/remove` for an updated inventory. Embedded applications register plugins directly.
 
 Plugin routes and assets require workspace administrator access by default (opt into multi-tenant `role: 'user'` callers via `allowUserPrincipals` + `authorizeResource`). External share guests are unconditionally rejected (`403`). MCP discovers tools at startup for its access mode and preserves plugin JSON Schemas. Core offers 7 read or 16 read-write tools; installing `matters` brings those counts to 9 read and 26 read-write (installing `preview`, `files`, `git`, `cron`, or `usage` likewise merges their respective MCP tools).
 

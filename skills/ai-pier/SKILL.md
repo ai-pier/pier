@@ -80,6 +80,8 @@ pier connect --restart
 
 Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
 
+On CLI workspaces, administrators can also manage bundled plugins in **Plugins**. After changing the installed set, restart the daemon, refresh the browser and reconnect MCP. Plugin-specific settings are available under **Configure** when the active plugin provides them.
+
 ## 4. MCP vs. CLI Selection
 
 - Prefer available MCP tools for session operations.
