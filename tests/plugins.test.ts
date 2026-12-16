@@ -348,9 +348,10 @@ test('plugin add/remove auto-refreshes only already-installed local Skills and s
   assert.equal(afterRemoveStatus.upToDate, true);
 });
 
-test('builtinPluginAliases registers all 8 official plugins without core coupling', async () => {
+test('builtinPluginAliases registers all 9 official plugins without core coupling', async () => {
   assert.deepEqual(builtinPluginAliases, {
     matters: '@ai-pier/plugin-matters',
+    'matters-next': '@ai-pier/plugin-matters-next',
     terminal: '@ai-pier/plugin-terminal',
     preview: '@ai-pier/plugin-preview',
     usage: '@ai-pier/plugin-usage',
@@ -382,7 +383,10 @@ test('the base packages and workspace remain independent of the reference plugin
       if (dir === 'apps/daemon/src' && file === 'plugins.ts')
         assert.deepEqual(
           lines.map((line) => line.trim()),
-          ["matters: '@ai-pier/plugin-matters',"],
+          [
+            "matters: '@ai-pier/plugin-matters',",
+            "'matters-next': '@ai-pier/plugin-matters-next',",
+          ],
         );
       else assert.equal(lines.length, 0, path);
     }

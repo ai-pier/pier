@@ -75,6 +75,17 @@ test(
       join(directory, 'package.json'),
       '{"name":"pier-sdk-consumer","private":true,"type":"module"}\n',
     );
+    const officialPluginIds = [
+      'matters',
+      'matters-next',
+      'terminal',
+      'preview',
+      'usage',
+      'files',
+      'git',
+      'screen',
+      'cron',
+    ];
     const allPackageNames = [
       'core',
       'sdk',
@@ -83,14 +94,7 @@ test(
       'vue',
       'cli',
       'setup',
-      'plugin-matters',
-      'plugin-terminal',
-      'plugin-preview',
-      'plugin-usage',
-      'plugin-files',
-      'plugin-git',
-      'plugin-screen',
-      'plugin-cron',
+      ...officialPluginIds.map((id) => 'plugin-' + id),
     ];
     for (const name of allPackageNames) {
       const tgz = join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`);
@@ -112,6 +116,11 @@ test(
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.js',
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.d.ts',
       'node_modules/@ai-pier/plugin-matters/dist/ui/matter-panel.css',
+      'node_modules/@ai-pier/plugin-matters-next/dist/index.js',
+      'node_modules/@ai-pier/plugin-matters-next/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-matters-next/web/entry.js',
+      'node_modules/@ai-pier/plugin-matters-next/web/style.css',
+      'node_modules/@ai-pier/plugin-matters-next/SKILL.md',
       'node_modules/@ai-pier/plugin-terminal/dist/index.js',
       'node_modules/@ai-pier/plugin-terminal/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-terminal/web/entry.js',
@@ -142,12 +151,10 @@ test(
       'node_modules/@ai-pier/plugin-cron/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-cron/web/entry.js',
       'node_modules/@ai-pier/plugin-cron/skills/pier-cron/SKILL.md',
-      ...['matters', 'terminal', 'preview', 'usage', 'files', 'git', 'screen', 'cron'].flatMap(
-        (id) => [
-          'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
-          'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
-        ],
-      ),
+      ...officialPluginIds.flatMap((id) => [
+        'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
+        'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
+      ]),
     ]) {
       assert.equal(existsSync(join(directory, rel)), true, `missing packed asset: ${rel}`);
     }
@@ -239,6 +246,7 @@ test(
     import { pierHtmlRuntimePlugin as vueVitePlugin } from '@ai-pier/vue/vite';
     import { type PierPlugin } from '@ai-pier/core/plugin';
     import { createMattersPlugin, MattersClient } from '@ai-pier/plugin-matters';
+    import { createMattersNextPlugin } from '@ai-pier/plugin-matters-next';
     import type { PierMatterPanel, PierMatterPanelProps } from '@ai-pier/plugin-matters/ui';
     import { createTerminalPlugin } from '@ai-pier/plugin-terminal';
     import { createPreviewPlugin } from '@ai-pier/plugin-preview';
@@ -277,7 +285,8 @@ test(
       createCronPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
-    void [pluginOptions, new MattersClient(client)];
+    const nextPlugin: PierPlugin = createMattersNextPlugin();
+    void [pluginOptions, nextPlugin, new MattersClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const _reactEmbedCheck: ReactEmbedProps = {
       client,
@@ -480,7 +489,7 @@ test(
     const available = await plugins();
     assert.deepEqual(
       available.plugins.map((p: { id: string }) => p.id),
-      ['matters', 'terminal', 'preview', 'usage', 'files', 'git', 'screen', 'cron'],
+      officialPluginIds,
     );
     assert.ok((await plugins('install')).restartRequired);
     // The consumer also installed @ai-pier/plugin-matters. Ensure the CLI used its own bundle.

@@ -34,7 +34,12 @@ import {
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
-import { formatPluginRemediationHint, validatePlugin, type PluginLoadFailure } from './plugins.ts';
+import {
+  formatPluginRemediationHint,
+  pluginConflictFailure,
+  validatePlugin,
+  type PluginLoadFailure,
+} from './plugins.ts';
 
 export { normalizePublicBasePath };
 
@@ -216,6 +221,8 @@ export function pluginServer(
       requireAdmin: (req: object) => void,
       core: (input: unknown, req: FastifyRequest) => Promise<object>,
     ) {
+      // Embedded hosts can supply plugins directly, bypassing the manifest loader.
+      const active: PierPlugin[] = [];
       for (const plugin of plugins) {
         const candidateId =
           plugin && typeof plugin === 'object' && typeof plugin.id === 'string' && plugin.id.trim()
@@ -228,6 +235,11 @@ export function pluginServer(
         let registeredId: string | undefined;
         try {
           await validatePlugin(plugin);
+          const conflict = pluginConflictFailure(active, plugin);
+          if (conflict) {
+            failuresList.push(conflict);
+            continue;
+          }
           if (plugin.node !== undefined && typeof plugin.node !== 'function') {
             throw new Error('Invalid PierPlugin v1 node hook: ' + plugin.id);
           }
@@ -254,6 +266,11 @@ export function pluginServer(
             },
             onHumanSend(listener) {
               const unsub = host.onHumanSend(listener);
+              unsubscribes.push(unsub);
+              return unsub;
+            },
+            onHumanSendLifecycle(listener) {
+              const unsub = host.onHumanSendLifecycle(listener);
               unsubscribes.push(unsub);
               return unsub;
             },
@@ -338,7 +355,16 @@ export function pluginServer(
               },
             }),
           });
-          if (handle?.close) closers.push({ id, close: handle.close.bind(handle) });
+          active.push(plugin);
+          if (unsubscribes.length || handle?.close) {
+            closers.push({
+              id,
+              close() {
+                for (const unsubscribe of unsubscribes) unsubscribe();
+                return handle?.close?.();
+              },
+            });
+          }
         } catch (error) {
           rollbackHost?.();
           for (const unsub of unsubscribes) {

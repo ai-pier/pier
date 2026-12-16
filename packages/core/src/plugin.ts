@@ -2,6 +2,7 @@ import type {
   Agent,
   AttentionItem,
   Detail,
+  Operation,
   PermissionMode,
   ProviderProfile,
   Session,
@@ -252,6 +253,10 @@ export interface PierPlugin {
   name: string;
   version?: string;
   description?: string;
+  /** Plugin IDs that cannot be active alongside this plugin. */
+  readonly conflicts?: readonly string[];
+  /** Capability names for which only one plugin can be active. */
+  readonly exclusiveCapabilities?: readonly string[];
   /** Optional explicit allowlist of other plugin IDs permitted to invoke this plugin's `node()` RPC/streams. */
   allowPluginCallFrom?: readonly string[];
   server?(
@@ -459,6 +464,15 @@ export interface PluginWebSocketHandle {
   /** Current number of active connections on this registered WebSocket route. */
   activeCount(): number;
 }
+export type HumanSendLifecycleEvent = { sessionId: string; requestId: string } & (
+  | { phase: 'dispatching'; textPreview: string; delivery?: 'start' | 'steer' | 'queue' }
+  | { phase: 'delivered'; receipt: Receipt; delivery?: 'start' | 'steer' | 'queue' }
+  | { phase: 'failed'; code: string; deliveryUnknown?: boolean }
+);
+export type PluginOperationRecord = Pick<
+  Operation,
+  'requestId' | 'sessionId' | 'state' | 'receipt' | 'error'
+>;
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
@@ -528,6 +542,10 @@ export interface PierPluginServerHost {
   onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
   /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
   onHumanSend(listener: (sessionId: string) => void): () => void;
+  /** Observe human delivery attempts and their journal outcomes, keyed by request ID. */
+  onHumanSendLifecycle(listener: (event: HumanSendLifecycleEvent) => void): () => void;
+  /** Undefined only when no operation was recorded. Lookup and authorization failures propagate. */
+  readOperation(requestId: string): Promise<PluginOperationRecord | undefined>;
   /** Notified after a new native session is created (local or remote). */
   onSessionCreated(
     listener: (info: {
@@ -759,6 +777,18 @@ export interface PierWorkspaceViewRegistration {
   mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {
+  'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
+  'home.context-pills': {
+    pluginData: Record<string, unknown>;
+    setPluginData(value: unknown): void;
+    busy: boolean;
+    enableMcp(): void;
+    isEn: boolean;
+    locale: 'zh' | 'en';
+    cwd?: string;
+    agent?: Agent;
+    deviceId?: string;
+  };
   'settings.plugin': { isEn: boolean };
   'sidebar.top': {
     sessions: readonly Session[];

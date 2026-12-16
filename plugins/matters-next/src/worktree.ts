@@ -1,0 +1,180 @@
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { PierError } from '@ai-pier/core';
+import type { DispatchMode } from './model.ts';
+
+export interface WorktreeInfo {
+  managed: boolean;
+  path?: string;
+  branch?: string;
+  repoRoot?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+  warning?: string;
+}
+
+function git(cwd: string, ...args: string[]) {
+  const result = spawnSync('git', ['--no-replace-objects', ...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      LC_ALL: 'C',
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_INDEX_FILE: undefined,
+    },
+  });
+  if (result.status === 0) return result.stdout.replace(/\n$/, '');
+  if (args[0] === 'merge-base' && result.status === 1) {
+    throw new PierError('worktree_unmerged', '工作副本分支尚未合入目标分支。', 409);
+  }
+  if (
+    result.stderr?.startsWith('fatal: not a git repository (') ||
+    result.stderr?.startsWith('fatal: this operation must be run in a work tree')
+  ) {
+    throw new PierError('not_a_git_repo', '新建工作副本需要本地 Git 工作目录。');
+  }
+  throw new PierError('worktree_git_failed', `无法在 ${cwd} 执行 git ${args[0]}。`, 409);
+}
+
+function worktrees(root: string) {
+  // NUL-delimited paths avoid Git quoting non-ASCII and whitespace-containing names.
+  return git(root, 'worktree', 'list', '--porcelain', '-z')
+    .split('\0\0')
+    .filter(Boolean)
+    .map((entry) => {
+      const [name, ...fields] = entry.split('\0');
+      return {
+        path: name.slice('worktree '.length),
+        branch: fields.find((line) => line.startsWith('branch '))?.slice('branch '.length),
+      };
+    });
+}
+
+function resolveBranch(root: string, name: string) {
+  const ref = git(root, 'rev-parse', '--verify', '--symbolic-full-name', '--end-of-options', name);
+  if (!/^refs\/(heads|remotes)\//.test(ref)) {
+    throw new PierError('invalid_branch', '请指定本地分支或远程跟踪分支。');
+  }
+  return ref;
+}
+
+export function prepareWorktree(input: {
+  cwd: string;
+  mode: DispatchMode;
+  worktree: 'auto' | 'create' | 'none';
+  baseBranch?: string;
+  worktreeBase?: string;
+  readOnly: boolean;
+  remote: boolean;
+}): { cwd: string; worktree: WorktreeInfo } {
+  const { cwd, mode, worktree, readOnly, remote } = input;
+  const unchanged = { cwd, worktree: { managed: false } };
+  if (worktree === 'none' || (worktree === 'auto' && (mode !== 'work' || readOnly || remote))) {
+    return unchanged;
+  }
+  if (remote) throw new PierError('worktree_remote', '暂不支持在远程设备新建工作副本。');
+  let root: string;
+  try {
+    root = git(cwd, 'rev-parse', '--show-toplevel');
+  } catch (error) {
+    if (worktree === 'auto' && error instanceof PierError && error.code === 'not_a_git_repo')
+      return unchanged;
+    throw error;
+  }
+  const registered = worktrees(root);
+  const current = registered.find((entry) => entry.path === root);
+  if (!current) {
+    throw new PierError('worktree_unregistered', '当前目录未在 Git 工作树中登记。', 409);
+  }
+  const repoRoot = registered[0].path;
+  if (worktree === 'auto' && root !== repoRoot) return unchanged;
+
+  const source = input.baseBranch ?? 'HEAD';
+  const baseCommit = git(root, 'rev-parse', '--verify', '--end-of-options', `${source}^{commit}`);
+  const baseBranch = source === 'HEAD' ? current.branch : resolveBranch(root, source);
+  const dirty = git(root, 'status', '--porcelain', '--untracked-files=normal');
+  const parent = resolve(
+    input.worktreeBase ?? join(homedir(), '.pier-worktrees'),
+    basename(repoRoot),
+  );
+  mkdirSync(parent, { recursive: true });
+  // Don't leak the user's prompt into Git refs or directory names.
+  const slug = randomUUID().slice(0, 12);
+  const branch = `pier/${slug}`;
+  const path = join(realpathSync(parent), slug);
+  git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
+  return {
+    cwd: path,
+    worktree: {
+      managed: true,
+      path,
+      branch,
+      repoRoot,
+      baseBranch,
+      baseCommit,
+      ...(dirty && {
+        warning: '工作副本基于已提交的代码创建，原目录中的未提交改动未带入。',
+      }),
+    },
+  };
+}
+
+export function cleanupWorktree(
+  info: WorktreeInfo,
+  options: { cancel?: boolean; targetBranch?: string },
+): boolean {
+  const { path, branch, repoRoot, baseCommit } = info;
+  try {
+    if (!info.managed || !path || !repoRoot || !branch?.startsWith('pier/') || !baseCommit) {
+      throw new PierError('worktree_unmanaged', '该工作副本不属于当前托管单。', 409);
+    }
+    const branchRef = `refs/heads/${branch}`;
+    const registered = worktrees(repoRoot);
+    if (
+      !registered.slice(1).some((entry) => entry.path === path && entry.branch === branchRef) ||
+      registered.some((entry) => entry.path !== path && entry.branch === branchRef) ||
+      git(path, 'rev-parse', '--show-toplevel') !== path ||
+      git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir') !==
+        git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir') ||
+      git(path, 'symbolic-ref', 'HEAD') !== branchRef
+    ) {
+      throw new PierError('worktree_unmanaged', '该工作副本不属于当前托管单。', 409);
+    }
+    if (
+      git(
+        path,
+        'status',
+        '--porcelain',
+        '--untracked-files=normal',
+        '--ignored',
+        '--ignore-submodules=none',
+      )
+    ) {
+      throw new PierError('worktree_dirty', '工作副本存在未提交文件，已保留。', 409);
+    }
+    const head = git(path, 'rev-parse', 'HEAD');
+    if (options.cancel) {
+      if (head !== baseCommit) return false;
+    } else {
+      const target = options.targetBranch ?? info.baseBranch;
+      if (!target) throw new PierError('invalid_branch', '请指定合入目标分支。');
+      const ref = resolveBranch(repoRoot, target);
+      if (ref === branchRef)
+        throw new PierError('worktree_unmerged', '合入目标不能是工作副本自身分支。', 409);
+      git(repoRoot, 'merge-base', '--is-ancestor', head, ref);
+    }
+    git(repoRoot, 'worktree', 'remove', '--', path);
+    // Delete only the verified tip. Never force-delete an unexpectedly advanced ref.
+    git(repoRoot, 'update-ref', '-d', branchRef, head);
+    return true;
+  } catch (error) {
+    if (options.cancel) return false;
+    throw error;
+  }
+}

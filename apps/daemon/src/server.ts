@@ -4,6 +4,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyRequest } from 'fastify';
 import fastifySSE from '@fastify/sse';
+import { z } from 'zod';
 import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
@@ -67,6 +68,7 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type {
   ConsumedPluginStreamTicket,
+  HumanSendLifecycleEvent,
   IssuedPluginStreamTicket,
   PierPlugin,
   PierPluginDeviceInfo,
@@ -995,6 +997,19 @@ export function buildServer({
   >();
   const pluginAuthenticated = new WeakMap<object, string>();
   const humanSendListeners = new Set<(sessionId: string) => void>();
+  const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
+  function emitHumanSend(event: HumanSendLifecycleEvent) {
+    for (const listener of [...humanSendLifecycleListeners]) {
+      try {
+        listener(event);
+      } catch {
+        app.log.warn(
+          { sessionId: event.sessionId, requestId: event.requestId, phase: event.phase },
+          'pier.plugin.human_send_hook_failed',
+        );
+      }
+    }
+  }
   const sessionCreatedListeners = new Set<
     (info: {
       sessionId: string;
@@ -1218,6 +1233,18 @@ export function buildServer({
     return next;
   }
 
+  async function readRecordedOperation(requestId: string) {
+    if (service instanceof FederatedService) {
+      const remote = await service.remoteOperation(requestId);
+      if (remote) return remote;
+    }
+    return journal.operation(requestId, (id, cwd) =>
+      service instanceof FederatedService
+        ? service.authorizeRecordAsync(id, cwd)
+        : service.authorizeRecord(id, cwd),
+    );
+  }
+
   async function sendSystemCallbackMessage(
     sessionId: string,
     text: string,
@@ -1290,6 +1317,25 @@ export function buildServer({
     onHumanSend(listener) {
       humanSendListeners.add(listener);
       return () => humanSendListeners.delete(listener);
+    },
+    onHumanSendLifecycle(listener) {
+      humanSendLifecycleListeners.add(listener);
+      return () => humanSendLifecycleListeners.delete(listener);
+    },
+    async readOperation(requestId) {
+      try {
+        const { sessionId, state, receipt, error } = await readRecordedOperation(requestId);
+        return {
+          requestId,
+          sessionId,
+          state,
+          ...(receipt && { receipt }),
+          ...(error && { error }),
+        };
+      } catch (error) {
+        if (error instanceof PierError && error.code === 'operation_not_found') return undefined;
+        throw error;
+      }
     },
     onSessionCreated(listener) {
       sessionCreatedListeners.add(listener);
@@ -2448,6 +2494,9 @@ export function buildServer({
         }
       });
       if (pluginManagement) {
+        const installOptions = z
+          .strictObject({ replaceConflicts: z.boolean().optional() })
+          .optional();
         api.get('/plugin-management', async (req) => {
           requireAdmin(req);
           return pluginManagement(undefined, await collectPluginFailures());
@@ -2455,9 +2504,17 @@ export function buildServer({
         for (const action of ['install', 'remove'] as const) {
           api.post<{ Params: { id: string } }>('/plugin-management/:id/' + action, async (req) => {
             requireAdmin(req);
-            if (req.body !== undefined || Object.keys(req.query as object).length)
+            const options = installOptions.safeParse(req.body);
+            if (
+              Object.keys(req.query as object).length ||
+              !options.success ||
+              (action === 'remove' && req.body !== undefined)
+            )
               throw new PierError('invalid_request', '插件管理不接受额外参数。', 400);
-            return pluginManagement({ action, id: req.params.id }, await collectPluginFailures());
+            return pluginManagement(
+              { action, id: req.params.id, ...options.data },
+              await collectPluginFailures(),
+            );
           });
         }
       }
@@ -3858,18 +3915,47 @@ export function buildServer({
             settings,
             delivery,
           );
+          const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
+            const target = { sessionId: req.params.id, requestId };
+            const mode = delivery?.mode ?? 'start';
+            let started = false;
+            const begin = () => {
+              if (!isHumanSend || !humanSendLifecycleListeners.size) return;
+              started = true;
+              emitHumanSend({
+                ...target,
+                phase: 'dispatching',
+                delivery: mode,
+                textPreview: rawText.slice(0, 240),
+              });
+            };
+            try {
+              const receipt = await send(begin);
+              if (started)
+                emitHumanSend({ ...target, phase: 'delivered', delivery: mode, receipt });
+              return receipt;
+            } catch (error) {
+              if (!started) throw error;
+              const code = error instanceof PierError ? error.code : 'delivery_unknown';
+              emitHumanSend({
+                ...target,
+                phase: 'failed',
+                code,
+                deliveryUnknown: code === 'delivery_unknown',
+              });
+              throw error;
+            }
+          };
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
-            const remoteReceipt = await service.dispatchRemote(
-              req.params.id,
-              'message',
-              requestId,
-              {
+            const remoteReceipt = await dispatch((begin) => {
+              begin();
+              return service.dispatchRemote(req.params.id, 'message', requestId, {
                 text,
                 ...(delivery && { delivery }),
                 ...(images?.length && { images }),
                 ...(effectiveSettings && { settings: effectiveSettings }),
-              },
-            );
+              }) as Promise<Receipt>;
+            });
             if (effectiveSettings?.permissionMode) {
               await journal.rememberSessionPermissionMode(
                 req.params.id,
@@ -3891,20 +3977,24 @@ export function buildServer({
             delivery,
           );
           const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
-          const receipt = await journal.dispatch(
-            req.params.id,
-            text,
-            requestId,
-            () => {
-              req.log.info(
-                { session: req.params.id, operationId: requestId },
-                'pier.send.dispatch',
-              );
-              return deliver((update) =>
-                events.stream({ id: req.params.id, cwd, agent }, requestId, update),
-              );
-            },
-            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+          const receipt = await dispatch((begin) =>
+            journal.dispatch(
+              req.params.id,
+              text,
+              requestId,
+              () => {
+                // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
+                begin();
+                req.log.info(
+                  { session: req.params.id, operationId: requestId },
+                  'pier.send.dispatch',
+                );
+                return deliver((update) =>
+                  events.stream({ id: req.params.id, cwd, agent }, requestId, update),
+                );
+              },
+              { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+            ),
           );
           await commitSendDelivered();
           req.log.info(
@@ -4516,26 +4606,7 @@ export function buildServer({
         async (req) => {
           const grant = shareGrants.get(req);
           const principal = principals.get(req);
-          if (service instanceof FederatedService) {
-            const remote = await service.remoteOperation(req.params.requestId);
-            if (remote) {
-              if (grant && remote.sessionId !== grant.sessionId)
-                throw new PierError(
-                  'share_scope_denied',
-                  '当前分享权限仅限访问指定的单个会话。',
-                  403,
-                );
-              if (principal?.role === 'user') {
-                await authorizePrincipalSession(principal, 'read', remote.sessionId, req);
-              }
-              return remote;
-            }
-          }
-          const operation = await journal.operation(req.params.requestId, (id, cwd) =>
-            service instanceof FederatedService
-              ? service.authorizeRecordAsync(id, cwd)
-              : service.authorizeRecord(id, cwd),
-          );
+          const operation = await readRecordedOperation(req.params.requestId);
           if (grant && operation.sessionId !== grant.sessionId)
             throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
           if (principal?.role === 'user') {
