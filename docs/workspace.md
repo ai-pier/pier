@@ -6,7 +6,7 @@
 
 在运行 Pier 的机器上执行 `pier open`（源码开发态用 `pnpm open`）。工作区默认安全监听 `http://127.0.0.1:4477`。在 Mac 上也可以直接打开这个地址，点「在此 Mac 上确认」，核对系统弹窗的确认码；通过本机确认的浏览器授权可保留 30 天。
 
-**远程 SSH 开发机打开方式**：在本地电脑浏览器打开远端 `pier open --print` 输出的 `127.0.0.1:4477` 链接前，必须先把开发机的 `4477` 端口转发到本地——在本地终端执行 `ssh -N -L 4477:127.0.0.1:4477 <user>@<host>`（或在 IDE Remote-SSH 面板转发 `4477` 端口），再在远端执行 `pier open --print` 取得一次性链接。如果你希望免端口转发访问，可直接用 `pier expose tailscale` + `pier open --tailscale --print`（个人多机零服务器方案），或配置已有 HTTPS 代理后执行 `pier open --origin https://pier.example --print`。上述方式生成的一次性浏览器授权链接均有效 10 分钟。设备配对用的是「设备」面板或 `pier pair-code` 生成的另一种链接。
+**远程 SSH 开发机打开方式**：推荐使用 `npx -y @ai-pier/setup`（或把 `npx -y @ai-pier/setup --json` 发给 Agent），它会自动识别 SSH 环境、生成可直接复制执行的真实 `ssh -N -L ...` 转发命令与 10 分钟一次性登录链接；若在 VS Code / Cursor / Antigravity Remote-SSH 中，4477 端口通常会自动转发，直接打开链接即可。如需免端口转发随时从电脑或手机访问，可直接用 `pier expose tailscale` + `pier open --tailscale --print`（个人多机零服务器方案），或配置已有 HTTPS 代理后执行 `pier open --origin https://pier.example --print`。上述一次性浏览器授权链接均有效 10 分钟；设备配对用的是「设备」面板或 `pier pair-code` 生成的另一种短码/链接。
 
 工作区首次启动时会自动生成固定的随机访问密码；在运行服务的设备上执行 `pier password`（源码版使用 `pnpm pier password`）可以查看。已授权用户也可在「设备」中查看自动生成的密码。使用 HTTPS 地址打开工作区即可输入密码登录，浏览器会保留 30 天的登录凭证。已有的一次性链接和本机授权仍可使用。密码以加盐哈希验证，连续尝试受到限制。远程访问需要配置可信的 HTTPS 入口；本机回环地址可用 HTTP。
 

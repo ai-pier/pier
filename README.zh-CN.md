@@ -55,7 +55,7 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 
 | 接入路径                                    | 适合场景                                                                                 | 使用方式                                                                                                                                                                                   |
 | ------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **1. 开箱即用 · 完整多设备工作台**          | 个人或团队希望零前端开发，立刻在 PC 与手机端统一调度多机 Agent 会话                      | `npm i -g @ai-pier/cli` + `pier runtime add codex claude agy-app` + `pier connect`（远程机一条命令后台入网：`pier connect --hub ... --pair <短配对码>`）                                   |
+| **1. 开箱即用 · 完整多设备工作台**          | 个人或团队希望零前端开发，立刻在 PC 与手机端统一调度多机 Agent 会话                      | 把快速开始指令发给 Agent，或终端 1 行 `npx -y @ai-pier/setup`（新增机器同样 1 行 `npx -y @ai-pier/setup --hub ... --pair <CODE>` 入网）                                                    |
 | **2. 开箱即用 · 嵌入现成组件 / 零代码 Hub** | 已有 React/Vue 产品或 Go/Python/Java/Serverless 平台，想快速嵌入实时会话面板             | 直接引入 `<PierSessionPicker />` + `<PierSessionEmbed />`（`@ai-pier/react` / `@ai-pier/vue`），可选部署 `Dockerfile.hub`（HMAC-SHA256 Webhook 鉴权/ACL/事件）                             |
 | **3. 自由组装 · 自建 UI 与编排引擎**        | 平台团队需要打造定制化指挥台、自动化编排器或无头工作流                                   | 完全丢弃内置 Web 界面，直接基于 HTTP/SSE、`@ai-pier/sdk`（+ `/lifecycle`）、16 个核心 stdio MCP 工具、`@ai-pier/core/timeline` 或底层 `<MessageFlow />` / `<MessageBlock />` 拼装          |
 | **4. 自由组装 · 嵌入式 Hub 与开放插件**     | 需要打通企业 SSO、私有 Agent 运行时、内部代理网关或自定义 CLI 工作流（无需 Fork 核心仓） | 进程内嵌入 `@ai-pier/hub`（`createPierHub`）+ `createPierNode`，按需挂载 [`RuntimeExtension`](./docs/runtime-extensions.md)、[`ProviderExtension` 或 `CliExtension`](./docs/extensions.md) |
@@ -173,55 +173,57 @@ Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 
 
 ## 快速开始
 
-### 1. 从零安装到启动 — 单机开箱即用（macOS / Linux，Node.js `>= 24.12`）
+### 1. 1 分钟开箱 — 本机 Mac/Linux 与 SSH 开发机自动适配
 
-无需拉取仓库或手动编译。若开发机默认是 Node 20/22，先用 `nvm install 24 && nvm use 24` 切换（或使用免装 Node 的一键包 [`@ai-pier/setup`](./packages/setup/README.md)），随后全局安装 `@ai-pier/cli`、按需注册本机运行时并后台启动：
+无需克隆仓库、无需先用 `nvm` 切 Node 24（兼容 **Node.js 18+**），也不用背 SSH 端口转发命令。
 
-```sh
-# 1. 全局安装 Pier CLI 与守护进程（如所处网络镜像同步滞后，可附加 --registry=https://registry.npmjs.org）
-npm install -g @ai-pier/cli
-pier --version
+**方式 A：直接发给你的 Agent（最省心，推荐）**
 
-# 2. 一键安装并注册本机 Agent 运行时（支持 codex / claude / agy / agy-app，无需手改 JSON）
-pier runtime add codex claude agy-app
-pier runtime list         # 若后台服务已在运行，执行 `pier connect --restart` 重启生效
+把下面这段话直接复制给 **Claude Code / Codex / Antigravity**：
 
-# 3. 后台启动本地服务（SSH 断连不退出；如需前台交互式启动可用 pier start）
-pier connect
-pier doctor               # 核验已发现运行时、会话数与健康状态（issues 应为空）
-pier status               # 查看守护进程 PID、版本号、角色与设备连接状态
-
-# 4. 打开 Web 控制台（或先零配置浏览 /examples/ 样板间）
-pier open --print         # 输出 10 分钟一次性本机登录链接（HTTPS 远程访问可用 pier password 查看密码）
+```text
+请在本机运行 `npx -y @ai-pier/setup --json` 安装并启动 AI Pier（自动准备 Node 24、探测本机 Agent 运行时、装齐推荐官方插件与 Skill 并启动后台服务）。
+读取输出的 JSON 后回复我：
+1. 如果 `isSsh` 为 true，请直接把 `access.sshForwardCommand`、`access.ideAutoForwardHint` 和 `access.loginUrl` 发给我（提醒我：若在 VS Code / Cursor / Antigravity Remote-SSH 中，4477 通常会自动转发，直接点开登录链接即可）；
+2. 如果 `isSsh` 为 false，请直接把 `access.loginUrl` 发给我打开工作台；
+3. 如果 `warnings` 非空，简短列出需要我关注的项目。
 ```
 
-> **远程 SSH 开发机如何打开？** Pier 默认安全监听 `127.0.0.1:4477`。在本地电脑浏览器打开 `pier open --print` 输出的链接前，请先将开发机的 `4477` 端口转发到本地：`ssh -N -L 4477:127.0.0.1:4477 <user>@<host>`（或在 IDE Remote-SSH 面板转发 `4477` 端口）；个人多机也可直接用 `pier expose tailscale` + `pier open --tailscale --print` 免转发访问。
+**方式 B：终端 1 行开箱**
+
+```sh
+# 自动准备 Node 24、探测并注册本机运行时、安装推荐官方插件与 Skill，并后台启动 Pier
+npx -y @ai-pier/setup
+
+# 只需要核心底座（跳过推荐官方插件）
+npx -y @ai-pier/setup --minimal
+```
+
+> **远程 SSH 开发机？** `@ai-pier/setup` 会自动识别 SSH 环境、切入无头模式并打印可直接复制执行的真实 `ssh -N -L ...` 转发命令与 10 分钟一次性登录链接；如果你在 VS Code / Cursor / Antigravity Remote-SSH 中，4477 端口通常会自动转发，直接打开链接即可。
 >
-> **关于 `agy-app` 运行时**：注册扩展本身可在任意机器完成；实际发现与读写 `agy-app` 活跃会话需要本机或桌面端已开启对应的 Sidecar 服务。
+> **希望手动全局安装（需本机已有 Node.js `>= 24.12`）？** 可依次执行 `npm install -g @ai-pier/cli && pier runtime add codex claude agy-app && pier connect --restart && pier open --print`，详见[快速开始与示例](./examples/README.zh-CN.md)和 [`@ai-pier/setup`](./packages/setup/README.md)。
 
-### 2. 第二台机器一键短码入网（中心机 ↔ 远程节点示例）
-
-把第一台机器（例如 Linux 开发机）作为汇总中心，把笔记本或另一台开发机用两条命令接入同一工作区：
+### 2. 多机互联与手机直连（1 行入网）
 
 ```sh
-# 在机器 A（汇总中心）生成 10 分钟一次性短配对码与接入命令：
+# 方案 A：个人零服务器（Tailscale）— 在常开中心机运行，自动开启私有 HTTPS 并签发配对码
+pier expose tailscale
+# 在第二台机器执行输出的 1 行命令（新机器无需预装 Node 24 / Pier，一步装好并入网）：
+npx -y @ai-pier/setup --hub https://<your-node>.tailnet.ts.net --pair <CODE>
+# 手机或另一台电脑浏览器直开（无需端口转发）：
+pier open --tailscale --print
+
+# 方案 B：已有 HTTPS 入口 — 中心机生成短码，节点机同样 1 行入网
 pier pair-code --origin https://pier.example
-# 输出中会自动拼好带 --hub / --pair（及可选证书指纹 --pin）的一行命令：
-#   pier connect --hub https://pier.example --pair <短配对码> --pin <证书指纹>
-
-# 在机器 B（远程节点，完成第 1 节安装与 runtime add 后）直接粘贴执行：
-pier connect --hub https://pier.example --pair <短配对码> --pin <证书指纹>
-pier status               # 确认 role 为 "node" 且 hub.connection 为 "connected"
-
-# 回到机器 A（汇总中心）核验双机在线与汇总会话：
-pier workspace-devices
+npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>
+# （若目标机已装 @ai-pier/cli，也可直接运行 pier connect --hub https://pier.example --pair <CODE>）
 ```
 
-- **个人用户零服务器多机方案**：没有云服务器或反向代理时，可在常开机器上直接执行 `pier expose tailscale` 一键获得私有受信任 HTTPS 入口与接入命令（免 Nginx / 免自签证书），详见[零服务器多设备方案（Tailscale Serve）](./docs/zero-server-tailscale.md)。
+- **核验在线设备**：中心机运行 `pier workspace-devices`，节点机运行 `pier status`
+- **个人零服务器完整指南**：[零服务器多设备方案（Tailscale Serve）](./docs/zero-server-tailscale.md)
 - **零依赖体验样板间**：直接访问 `http://127.0.0.1:4477/examples/`
 - **干净退出或解绑**：节点端运行 `pier disconnect --stop`；中心端移除设备运行 `pier revoke-device <deviceId>`
 - **从源码运行或二次开发**：`git clone https://github.com/ai-pier/pier.git && cd pier && bash start-device.sh`
-- **目标机器未安装 Node.js？** 直接使用[一键安装包](./packages/setup/README.md)。
 
 ### 3. 为 Agent 接入跨会话 MCP 工具
 
@@ -271,7 +273,7 @@ pier share revoke "$SESSION_ID" "$SHARE_ID"
 | `@ai-pier/sdk`       | 类型安全 HTTP/SSE 客户端、本机鉴权入口（`/local`）、MCP 配置生成与框架无关生命周期（`/lifecycle`）                                               | [packages/sdk/README.zh-CN.md](./packages/sdk/README.zh-CN.md)     |
 | `@ai-pier/react`     | 可嵌入 React 19 的 `MessageFlow`、`RunningBar`、`TurnImages`、`CardHost` 与 QuickJS `HtmlPreview`                                                | [packages/react/README.zh-CN.md](./packages/react/README.zh-CN.md) |
 | `@ai-pier/vue`       | 可嵌入 Vue 3（`>= 3.3.8`）的 `MessageFlow`、`MessageBlock`、作用域插槽、自定义卡片注册表与 `HtmlPreview`                                         | [packages/vue/README.zh-CN.md](./packages/vue/README.zh-CN.md)     |
-| `@ai-pier/setup`     | 面向 macOS 与 Linux（x64 / arm64）的一键安装脚本（`install.sh`）                                                                                 | [packages/setup/README.md](./packages/setup/README.md)             |
+| `@ai-pier/setup`     | 零依赖一键开箱引导包（`npx -y @ai-pier/setup` / `install.sh`，兼容 Node 18+，自动准备 Node 24、运行时、插件与 SSH 适配）                         | [packages/setup/README.md](./packages/setup/README.md)             |
 | `@ai-pier/runtime-*` | 独立运行时适配器（Codex CLI、Claude Code、Agy CLI、Agy App），位于 [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | [docs/runtime-extensions.md](./docs/runtime-extensions.md)         |
 
 ---

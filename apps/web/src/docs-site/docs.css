@@ -379,12 +379,26 @@ body {
 
 .hero-code-box pre {
   margin: 0;
-  padding: 16px 84px 16px 18px;
+  padding: 16px 96px 16px 18px;
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.65;
   color: var(--ink-primary);
+}
+
+.hero-code-box.is-prompt pre {
+  padding: 18px 112px 18px 18px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: hidden;
+  font-family: var(--font-sans, inherit);
+  font-size: 13.5px;
+  line-height: 1.72;
+}
+
+.hero-code-box.is-prompt code {
+  font-family: inherit;
 }
 
 .hero-copy-btn {
@@ -961,6 +975,20 @@ body {
   line-height: 1.6;
 }
 
+.docs-code-pre.is-prompt {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: hidden;
+  font-family: var(--font-sans, inherit);
+  font-size: 13.5px;
+  line-height: 1.72;
+}
+
+.docs-code-pre.is-prompt code {
+  font-family: inherit;
+  font-size: inherit;
+}
+
 /* Tables */
 .docs-table-wrap {
   margin: 16px 0;
@@ -991,6 +1019,11 @@ body {
   background: var(--bg-subtle);
   font-weight: 600;
   color: var(--ink-primary);
+}
+
+.docs-table-wrap th:first-child,
+.docs-table-wrap td:first-child {
+  min-width: 108px;
 }
 
 /* Pager */
@@ -1148,7 +1181,8 @@ body {
 }
 
 @media (max-width: 600px) {
-  .hero-code-box pre {
+  .hero-code-box pre,
+  .hero-code-box.is-prompt pre {
     padding: 42px 14px 14px;
   }
   .docs-mermaid-canvas {

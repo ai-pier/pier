@@ -2,54 +2,83 @@
 
 **English** · [简体中文](./multi-device.md) · [Home](../README.md) · [SDK Guide](../packages/sdk/README.md)
 
-Designate one always-on machine as the **Hub** and connect laptops, workstations, or build servers as **Nodes**. Once paired, all devices appear in one unified catalog while every read, reply, model query, interrupt, and approval executes natively on the originating machine.
+Designate one always-on machine as the **Hub** and connect laptops, workstations, or Linux devboxes as **Nodes**. Once paired, all devices appear in one unified catalog with cross-device `@session` mentions while every read, reply, model query, interrupt, and approval executes natively on the originating machine.
 
-> **Zero-Server Option for Personal Multi-Device Setups**: No cloud VM, public IP, or Nginx? Use `pier expose tailscale` over Tailscale Serve to get an automatic private trusted HTTPS Hub in one command — see [Zero-Server Multi-Device Setup (Tailscale Serve)](./zero-server-tailscale.en.md).
+> **Zero-Server Option for Personal Setups**: No cloud VM, public IP, or Nginx? Run `pier expose tailscale` over Tailscale Serve to get an automatic private trusted HTTPS Hub (with direct phone access and zero port forwarding) — see [Zero-Server Multi-Device Setup (Tailscale Serve)](./zero-server-tailscale.en.md).
 
-| Role     | What You Do                                                                                               |
-| -------- | --------------------------------------------------------------------------------------------------------- |
-| **Hub**  | Run Pier behind an HTTPS entry point and generate a one-time pairing invitation link.                     |
-| **Node** | Run Pier, install the local runtime extensions you want to expose, and join with the hub invitation link. |
+## Easiest Way: Let Your Agents Pair Both Machines
 
-## 1. Start the Hub & Create an Invitation
+**Step 1 — Paste to your Hub Agent:**
 
-1. Start Pier from source (`bash start-device.sh`) or via the [installer](../packages/setup/README.md). Press `Enter` at the first-run pairing prompt.
-2. Expose `127.0.0.1:4477` through an HTTPS reverse proxy that forwards WebSocket upgrades on `/api/device-link` and streams SSE on `/api/events` without buffering.
-3. If your HTTPS proxy uses a self-signed certificate, set `PIER_PUBLIC_CERT` to the absolute path of the PEM certificate before starting the hub. Pairing links will embed the public key pin so nodes verify the hub before sending credentials.
-4. Generate a 10-minute one-time pairing link either from **Devices** in the Web UI or via CLI:
-
-```sh
-pier invite-device --origin https://pier.example
+```text
+Run `pier expose tailscale` (or `pier pair-code --origin https://your-hub.example` if using an existing HTTPS proxy) and reply with the ready-to-copy one-line enrollment command for my second machine.
 ```
 
-## 2. Join from a Node
+**Step 2 — Paste to your Node Agent:**
 
-Paste the invitation link during first-run setup, inside **Devices → Join existing workspace**, or via CLI:
+```text
+Run `npx -y @ai-pier/setup --hub <HUB_ORIGIN> --pair <CODE> --json` to enroll this machine into my AI Pier Hub, then confirm online status with `pier status`.
+```
+
+| Role     | What You Do                                                                                                       |
+| -------- | ----------------------------------------------------------------------------------------------------------------- |
+| **Hub**  | Run Pier behind a reachable HTTPS origin (or Tailscale Serve) and mint a 10-minute one-time short pair code.      |
+| **Node** | Run one line `npx -y @ai-pier/setup --hub ... --pair <CODE>` (works even on a fresh box without Node 24 or Pier). |
+
+## 1. Mint a Short Pair Code on the Hub
+
+For personal multi-device setups without a server, use Tailscale Serve. If you already have an HTTPS reverse proxy forwarding to `127.0.0.1:4477` (supporting WebSocket upgrade on `/api/device-link` and unbuffered SSE on `/api/events`), run `pier pair-code`:
 
 ```sh
-# Paste the link, press Enter, then press Ctrl+D
-pier join
+# Option A: Zero-server personal Hub (Tailscale) — exposes private HTTPS & mints a pair code
+pier expose tailscale
+
+# Option B: Existing HTTPS Hub — mints a 10-minute one-time short pair code
+pier pair-code --origin https://pier.example
 ```
+
+> If your HTTPS proxy uses a self-signed certificate, set `PIER_PUBLIC_CERT` to the absolute path of its PEM certificate before starting the Hub so pairing commands automatically embed `--pin <CERT_PIN>`. Skip this for trusted CA certificates or Tailscale.
+
+## 2. Enroll Any Node in One Line
+
+On your laptop or remote Linux devbox, run the Hub's pairing details with **`@ai-pier/setup`** — it automatically installs Node 24, `@ai-pier/cli`, local runtimes, and plugins, starts the background daemon, and pairs in one step:
+
+```sh
+# Recommended: fresh-machine one-liner (optionally add --pin <CERT_PIN> or --name <label>)
+npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>
+
+# Already have @ai-pier/cli installed on this machine? Connect directly:
+pier connect --hub https://pier.example --pair <CODE>
+```
+
+Confirm enrollment anytime with `pier status` (`role: "node"`, `hub.connection: "connected"`).
 
 ## 3. Cross-Device Discovery, Creation & Collaboration
 
-Once connected, verify the node shows **Online** in **Devices**. You can now:
+Once connected, verify the node shows **Online** in **Devices** or via CLI (use `pnpm pier` if running from source):
 
-- **Search & Read Across Devices**:
-  ```sh
-  pier workspace-devices
-  pier find --workspace --device "$DEVICE_ID" --agent codex "gateway"
-  pier read --workspace "$SESSION_ID"
-  ```
+```sh
+pier workspace-devices
+pier find --workspace --device "$DEVICE_ID" --agent codex "gateway"
+pier read --workspace "$SESSION_ID"
+```
+
+- **Cross-Device `@session` Context Handoff**: Type `@` in any thread (or pass `--mention` in CLI) to reference a sibling session on another machine without manual copy-paste — see [Cross-Device Context Example](../examples/cross-device-context/README.md).
 - **Spawn Remote Collaborative Sessions**: Use the **New** dialog (choose target device), `pier.createWorkspaceSession()`, or MCP tool `workspace_session_create` to start a new session directly on a remote node with `pierMcp: 'read-write'`.
 - **Cross-Device Image Handoff**: Agents using `pier mcp --access read-write` can pass local `imagePaths` in `session_send`; the local MCP process validates and forwards images over the hub to any session on another machine.
+
+## Other Pairing Methods (Advanced Reference)
+
+- **Web UI**: Mint a pair code or invitation link under **Devices** on the Hub, then paste under **Devices → Join existing workspace** on the Node.
+- **Direct SSO / Bearer Token Enrollment**: For enterprise managed Hubs, enroll without a pair code via `npx -y @ai-pier/setup --hub https://pier.example --token <TOKEN>` (or `pier connect --hub ... --auth-command "<cmd>"`).
+- **Full `pier://pair` Invitation Links**: Still supported via `pier invite-device --origin https://pier.example` and `pier connect --invitation <link>`.
 
 ## Offline Resilience & Ownership
 
 - **Stable Identity**: Each node persists a stable device UUID; hub session IDs combine device identity and native session ID so identical local paths or native IDs on different machines never collide.
 - **Offline Snapshots**: If a node disconnects, the hub preserves its last published catalog snapshot and already-opened transcripts, returning `device_offline` on write attempts until reconnection.
 - **Recovery & Replay**: Reconnecting nodes resume from their acknowledged event cursor or publish a fresh baseline if past the retention window. Operations in flight across a disconnect resolve idempotently via `requestId`.
-- **Revocation**: Revoke any node from the hub's **Devices** panel (or `pier revoke-device <deviceId>`). Each node holds an independent credential whose hash is stored on the hub.
+- **Disconnect / Revocation**: Stop and unpair cleanly on a node via `pier disconnect --stop`, or revoke any node from the hub's **Devices** panel (`pier revoke-device <deviceId>`). Each node holds an independent credential whose hash is stored on the hub.
 
 ## Production Hosting & SQLite WAL Operations
 

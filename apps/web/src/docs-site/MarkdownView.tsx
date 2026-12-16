@@ -73,7 +73,7 @@ function CopyCodeBlock({ code, lang, locale }: { code: string; lang: string; loc
           </span>
         </button>
       </div>
-      <pre className="docs-code-pre">
+      <pre className={'docs-code-pre' + (lang === 'text' ? ' is-prompt' : '')}>
         <code>{code}</code>
       </pre>
     </div>

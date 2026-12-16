@@ -2,9 +2,20 @@
 
 [简体中文](./plugins.md) · [Docs](./README.md) · [Reference implementation](../plugins/matters/src/index.ts)
 
-Pier loads **zero capability plugins by default**. A package can contribute HTTP routes, session hooks, MCP tools, CLI commands, Skill sections and browser UI. Install trusted code only. Plugins share the Node process or browser origin. Native runtimes retain ownership of their sessions and profiles.
+The Pier core substrate (`@ai-pier/cli`, `createPierHub`, `Dockerfile.hub`) loads **zero capability plugins by default**. When bootstrapping with the one-command installer `npx -y @ai-pier/setup`, the recommended official plugins (`matters`, `terminal`, `preview`) and bundled Skill are installed automatically for out-of-the-box convenience (pass `--minimal` or `--no-plugins` to keep zero plugins). A plugin package can contribute HTTP routes, session hooks, MCP tools, CLI commands, Skill sections and browser UI. Install trusted code only. Plugins share the Node process or browser origin. Native runtimes retain ownership of their sessions and profiles.
 
 ## Install and migrate
+
+Easiest way: let your Agent install and reload them, or run in your terminal:
+
+```sh
+# Install all recommended official plugins at once (included by default via npx -y @ai-pier/setup)
+pier plugin add matters terminal preview
+pier connect --restart
+pier skill install --target all
+```
+
+Or install and inspect individual plugins:
 
 ```sh
 pier plugin add matters

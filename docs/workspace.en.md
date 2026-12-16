@@ -6,7 +6,7 @@
 
 Run `pier open` (or `pnpm open` from source) on the machine running Pier. By default, Pier safely listens on loopback `http://127.0.0.1:4477`.
 
-- **Remote SSH Devbox (Port Forwarding)**: Before opening the `http://127.0.0.1:4477/?open=1#invite=...` link printed by `pier open --print` in your local browser, forward port `4477` from the devbox to your local machine first (`ssh -N -L 4477:127.0.0.1:4477 <user>@<host>` or forward `4477` in your IDE Remote-SSH panel). To skip port forwarding on personal machines, run `pier expose tailscale` + `pier open --tailscale --print` instead.
+- **Remote SSH Devbox**: Run `npx -y @ai-pier/setup` (or paste `npx -y @ai-pier/setup --json` to your Agent) — it detects SSH automatically, prints your real copy-ready `ssh -N -L ...` port-forward command plus a 10-minute one-time login link, and notes that VS Code / Cursor / Antigravity Remote-SSH usually auto-forwards port `4477`. To skip port forwarding entirely on personal devices, run `pier expose tailscale` + `pier open --tailscale --print`.
 - **Local macOS Approval**: Open `http://127.0.0.1:4477`, click **Confirm on this Mac**, and match the confirmation code in the system prompt. Approved browsers stay signed in for 30 days.
 - **Remote HTTPS Access**: Put Pier behind an HTTPS reverse proxy (supporting WebSocket upgrade for `/api/device-link` and unbuffered SSE for `/api/events`). You can sign in either via:
   - **Workspace Password**: Auto-generated on first boot; view it with `pier password` (or inside **Devices**). Sessions persist for 30 days.

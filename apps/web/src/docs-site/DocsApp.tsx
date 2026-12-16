@@ -13,6 +13,7 @@ import {
   mergeDocGroups,
   mergeQuickStartTabs,
   packageMatrix,
+  quickStartTabs,
   sanitizeDocsOverlay,
   type DocNavItem,
   type DocSlug,
@@ -53,13 +54,30 @@ function parseHashRoute(
   return { page: 'home', slug: 'quick-start' };
 }
 
-function CopySnippetBox({ code, locale }: { code: string; locale: UiLocale }) {
+function CopySnippetBox({
+  code,
+  locale,
+  kind = 'command',
+}: {
+  code: string;
+  locale: UiLocale;
+  kind?: 'command' | 'prompt';
+}) {
   const [copied, setCopied] = useState(false);
+  const copyLabel =
+    kind === 'prompt'
+      ? locale === 'en'
+        ? 'Copy prompt'
+        : '复制指令'
+      : locale === 'en'
+        ? 'Copy'
+        : '复制';
   return (
-    <div className="hero-code-box">
+    <div className={'hero-code-box' + (kind === 'prompt' ? ' is-prompt' : '')}>
       <button
         type="button"
         className="docs-copy-btn hero-copy-btn"
+        data-testid="qs-copy-btn"
         onClick={() => {
           void navigator.clipboard?.writeText(code).then(() => {
             setCopied(true);
@@ -68,9 +86,7 @@ function CopySnippetBox({ code, locale }: { code: string; locale: UiLocale }) {
         }}
       >
         <Icon name={copied ? 'check' : 'copy'} size={12} />
-        <span>
-          {copied ? (locale === 'en' ? 'Copied' : '已复制') : locale === 'en' ? 'Copy' : '复制'}
-        </span>
+        <span>{copied ? (locale === 'en' ? 'Copied' : '已复制') : copyLabel}</span>
       </button>
       <pre>
         <code>{code}</code>
@@ -138,6 +154,21 @@ export function DocsApp() {
     [mergedCatalog],
   );
   const mergedQuickStartTabs = useMemo(() => mergeQuickStartTabs(overlay), [overlay]);
+  const builtinQuickStartTabIds = useMemo(() => new Set(quickStartTabs.map((tab) => tab.id)), []);
+  const hasHiddenBuiltinQuickTab = Boolean(
+    overlay?.hiddenQuickStartTabIds?.some((id) => builtinQuickStartTabIds.has(id)),
+  );
+  const allMergedQuickTabsNumbered =
+    mergedQuickStartTabs.length > 0 &&
+    mergedQuickStartTabs.every((tab) => /^\d+\.\s+/.test(tab.label[locale]));
+  const formatQuickTabLabel = (tab: (typeof mergedQuickStartTabs)[number], index: number) => {
+    const raw = tab.label[locale];
+    if (!hasHiddenBuiltinQuickTab) return raw;
+    if (allMergedQuickTabsNumbered) {
+      return raw.replace(/^\d+\.\s+/, `${index + 1}. `);
+    }
+    return builtinQuickStartTabIds.has(tab.id) ? raw.replace(/^\d+\.\s+/, '') : raw;
+  };
 
   useEffect(() => {
     const syncRoute = () => setRoute(parseHashRoute(mergedDocBySlug, overlayStatus === 'loading'));
@@ -381,7 +412,7 @@ export function DocsApp() {
           {/* Hero */}
           <section className="landing-hero">
             <div className="hero-eyebrow">
-              <span>Node.js ≥ 24.12</span>
+              <span>npx -y @ai-pier/setup</span>
               <span>·</span>
               <span>HTTP / SSE / MCP / WSS</span>
               <span>·</span>
@@ -424,24 +455,24 @@ export function DocsApp() {
             </div>
           </section>
 
-          {/* Interactive 5-Scenario Quick Start Terminal */}
+          {/* Interactive 4-Scenario Quick Start Terminal */}
           <section className="landing-section" id="quick-start-tabs">
             <div className="section-head">
               <h2>
                 {isEn
-                  ? 'Start in 1 Minute — Pick Your Setup'
-                  : '1 分钟上手 — 按你的场景直接复制命令'}
+                  ? 'Start in 1 Minute — Paste to Agent or Run 1 Line'
+                  : '1 分钟上手 — 发给 Agent 或 1 行开箱'}
               </h2>
               <p>
                 {isEn
-                  ? 'From single-machine out-of-the-box usage to SSH devboxes, zero-server Tailscale, multi-device hubs, and enterprise Webhook platforms.'
-                  : '覆盖从单机开箱、SSH 远程开发机、Tailscale 零服务器多机，到企业级平台化集中托管的完整路径。'}
+                  ? 'Auto-adapts to local Macs, Linux boxes, and SSH remote devboxes with zero nvm juggling or memorized port-forward flags — plus zero-server Tailscale and team platform embedding.'
+                  : '本机与 SSH 开发机自动适配，免手切 Node 24 与死记端口转发命令；同时覆盖多机与手机直连及团队平台嵌入。'}
               </p>
             </div>
 
             <div className="quickstart-card">
               <div className="quickstart-tabs" role="tablist">
-                {mergedQuickStartTabs.map((tab) => (
+                {mergedQuickStartTabs.map((tab, index) => (
                   <button
                     key={tab.id}
                     type="button"
@@ -451,7 +482,7 @@ export function DocsApp() {
                     className={'qs-tab' + (tab.id === quickTab.id ? ' is-active' : '')}
                     onClick={() => setSelectedQuickTab(tab.id)}
                   >
-                    {tab.label[locale]}
+                    {formatQuickTabLabel(tab, index)}
                   </button>
                 ))}
               </div>
@@ -470,7 +501,7 @@ export function DocsApp() {
                     )}
                   </div>
                 )}
-                <CopySnippetBox code={quickTab.code[locale]} locale={locale} />
+                <CopySnippetBox code={quickTab.code[locale]} locale={locale} kind={quickTab.kind} />
               </div>
             </div>
           </section>

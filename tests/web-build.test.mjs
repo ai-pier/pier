@@ -343,6 +343,20 @@ test(
         },
         expectError: /must match a built-in group or an id in extraGroups/i,
       },
+      {
+        name: 'non-array hiddenQuickStartTabIds rejected',
+        manifest: {
+          hiddenQuickStartTabIds: 'single',
+        },
+        expectError: /hiddenQuickStartTabIds.*array/i,
+      },
+      {
+        name: 'non-boolean replaceQuickStartTabs rejected',
+        manifest: {
+          replaceQuickStartTabs: 'yes',
+        },
+        expectError: /replaceQuickStartTabs.*boolean/i,
+      },
     ];
 
     for (let i = 0; i < cases.length; i++) {
@@ -383,5 +397,125 @@ test(
     );
     assert.notEqual(withoutShowcase.status, 0);
     assert.match(withoutShowcase.stderr, /--docs-overlay.*--showcase/i);
+  },
+);
+
+test(
+  'docs-overlay supports hiddenQuickStartTabIds and replaceQuickStartTabs in build and catalog merge',
+  { timeout: 60000 },
+  async (t) => {
+    const catalog = await import(
+      new URL('../apps/web/src/docs-site/catalog.ts', import.meta.url).href
+    );
+
+    // Without overlay: default 4 tabs unchanged
+    assert.deepEqual(
+      catalog.mergeQuickStartTabs(null).map((tab) => tab.id),
+      ['agent', 'single', 'multidevice', 'platform'],
+    );
+    assert.deepEqual(
+      catalog.mergeQuickStartTabs(undefined).map((tab) => tab.id),
+      ['agent', 'single', 'multidevice', 'platform'],
+    );
+
+    // hiddenQuickStartTabIds hides specific built-in tabs while merging extra tabs
+    const hiddenSanitized = catalog.sanitizeDocsOverlay({
+      hiddenQuickStartTabIds: ['single', 'single', ''],
+      extraQuickStartTabs: [
+        {
+          id: 'team-agent',
+          label: { zh: '团队一键', en: 'Team One-Click' },
+          code: 'npx -y @acme/pier-setup',
+          kind: 'command',
+          position: 'start',
+        },
+      ],
+    });
+    assert.deepEqual(hiddenSanitized.hiddenQuickStartTabIds, ['single']);
+    assert.equal(hiddenSanitized.replaceQuickStartTabs, undefined);
+    assert.deepEqual(
+      catalog.mergeQuickStartTabs(hiddenSanitized).map((tab) => tab.id),
+      ['team-agent', 'agent', 'multidevice', 'platform'],
+    );
+
+    // Hiding all built-ins without extra tabs safely falls back to defaults
+    const hideAllOnly = catalog.sanitizeDocsOverlay({
+      hiddenQuickStartTabIds: ['agent', 'single', 'multidevice', 'platform'],
+    });
+    assert.deepEqual(
+      catalog.mergeQuickStartTabs(hideAllOnly).map((tab) => tab.id),
+      ['agent', 'single', 'multidevice', 'platform'],
+    );
+
+    // replaceQuickStartTabs: true with non-empty extraQuickStartTabs shows only overlay tabs
+    const replaced = catalog.sanitizeDocsOverlay({
+      replaceQuickStartTabs: true,
+      extraQuickStartTabs: [
+        {
+          id: 'custom-a',
+          label: { zh: '自定义 A', en: 'Custom A' },
+          code: 'echo A',
+          kind: 'prompt',
+          position: 'start',
+        },
+        {
+          id: 'custom-b',
+          label: { zh: '自定义 B', en: 'Custom B' },
+          code: 'echo B',
+          position: 'end',
+        },
+      ],
+    });
+    assert.equal(replaced.replaceQuickStartTabs, true);
+    assert.deepEqual(
+      catalog.mergeQuickStartTabs(replaced).map((tab) => tab.id),
+      ['custom-a', 'custom-b'],
+    );
+    assert.equal(catalog.mergeQuickStartTabs(replaced)[0].kind, 'prompt');
+
+    // replaceQuickStartTabs: true with empty extraQuickStartTabs keeps built-in tabs
+    const replaceEmpty = catalog.sanitizeDocsOverlay({
+      replaceQuickStartTabs: true,
+      extraQuickStartTabs: [],
+    });
+    assert.deepEqual(
+      catalog.mergeQuickStartTabs(replaceEmpty).map((tab) => tab.id),
+      ['agent', 'single', 'multidevice', 'platform'],
+    );
+
+    // End-to-end build verification with hiddenQuickStartTabIds + replaceQuickStartTabs
+    const directory = await mkdtemp(join(tmpdir(), 'ai-pier-web-overlay-qstabs-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const overlayFile = join(directory, 'overlay.json');
+    await writeFile(
+      overlayFile,
+      JSON.stringify(
+        {
+          hiddenQuickStartTabIds: ['single', 'single'],
+          replaceQuickStartTabs: true,
+          extraQuickStartTabs: [
+            {
+              id: 'org-prompt',
+              label: { zh: '发给内部 Agent', en: 'Paste to Org Agent' },
+              code: 'Run org setup',
+              kind: 'prompt',
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    const outdir = join(directory, 'out');
+    const built = spawnSync(
+      process.execPath,
+      ['build.mjs', outdir, '--showcase', '--no-sourcemaps', '--docs-overlay', overlayFile],
+      { cwd: webDir, encoding: 'utf8', timeout: 50000 },
+    );
+    assert.equal(built.status, 0, built.stderr);
+    const emittedOverlay = JSON.parse(await readFile(join(outdir, 'docs-overlay.json'), 'utf8'));
+    assert.deepEqual(emittedOverlay.hiddenQuickStartTabIds, ['single']);
+    assert.equal(emittedOverlay.replaceQuickStartTabs, true);
+    assert.equal(emittedOverlay.extraQuickStartTabs[0].kind, 'prompt');
   },
 );

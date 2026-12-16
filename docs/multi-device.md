@@ -1,61 +1,70 @@
-# 连接两台设备
+# 多设备集中聚合与配对
 
 [English](./multi-device.en.md) · **简体中文** · [返回项目首页](../README.zh-CN.md) · [SDK 与 MCP](../packages/sdk/README.zh-CN.md)
 
-把一台常开的机器作为**汇总中心**。另一台机器作为**采集节点**主动连接中心。之后可在同一个列表筛选两台机器的会话，读取历史并在原设备续聊。
+把一台常开的机器作为**汇总中心（Hub）**，其他 Mac / Linux 开发机作为**采集节点（Node）**主动连接中心。配对后可在同一个界面与 CLI 中统一检索、读取、续聊及跨设备 `@session` 提及，同时每段原生会话仍归属原设备。
 
-> **个人用户无服务器推荐**：没有云服务器或公网 IP？可直接用 Tailscale Serve 零配置搭建私有受信任 HTTPS 汇总中心（一条 `pier expose tailscale` 搞定），详见 [零服务器多设备集中方案（Tailscale Serve）](./zero-server-tailscale.md)。
+> **个人用户无服务器推荐**：没有云服务器或公网 IP？直接用 Tailscale Serve 零配置搭建私有受信任 HTTPS 汇总中心（一条 `pier expose tailscale` 搞定，手机也能免端口转发直连），详见[零服务器多设备集中方案（Tailscale Serve）](./zero-server-tailscale.md)。
 
-| 你在哪台机器 | 需要做什么                                                                          |
-| ------------ | ----------------------------------------------------------------------------------- |
-| 汇总中心     | 运行 Pier，准备 HTTPS 入口，并生成一次性设备配对链接。                              |
-| 采集节点     | 运行 Pier，粘贴链接加入。在这台机器上安装对应运行时扩展，并登录想共享的原生 Agent。 |
+## 更省心：直接把配对指令交给两台机器的 Agent
 
-## 1. 启动中心并生成配对链接
+**第 1 步 · 发给中心机的 Agent：**
 
-1. 从[源码启动](../README.md#快速开始)或使用[安装包](../packages/setup/README.md)。首次提示配对时，直接按回车。
-2. 为中心准备一个采集节点可以访问的 HTTPS 地址。Pier 默认监听本机 `127.0.0.1:4477`。HTTPS 代理需要把请求转到这个地址，支持 `/api/device-link` 的 WebSocket 升级，并将 SSE 响应持续传给浏览器。填写 HTTPS 地址时使用域名和可选端口。
-3. 打开中心网页，在「设备」中填写这个 HTTPS 地址，点击「生成设备配对链接」并复制。链接在 10 分钟内有效，包含一次性配对凭证。
-
-若 HTTPS 入口使用自签名证书，在启动中心前把 `PIER_PUBLIC_CERT` 设为入口 PEM 证书的绝对路径。新生成的链接会带公钥指纹，节点据此验证中心。入口公钥更换后需重新配对。使用受信任的 CA 证书时可省略该配置。
-
-## 2. 在节点上加入
-
-在另一台机器启动 Pier。看到首次配对提示时，粘贴中心链接并回车。若服务已经运行，也可以在节点网页的「设备」中把链接粘贴到「加入已有工作区」。
-
-也可以在已运行的两台机器上用 CLI 配对。先在中心运行以下命令并复制输出里的 `link`。
-
-```sh
-pnpm pier invite-device --origin https://pier.example
+```text
+请帮我运行 `pier expose tailscale`（如果已有公网或内网 HTTPS 入口则运行 `pier pair-code --origin https://你的域名`），并把可直接复制的 1 行节点入网命令发给我。
 ```
 
-在节点运行以下命令。粘贴链接后按回车，再按 `Ctrl+D` 提交。
+**第 2 步 · 发给节点机的 Agent：**
 
-```sh
-pnpm pier join
+```text
+请运行 `npx -y @ai-pier/setup --hub <中心地址> --pair <短配对码> --json` 把这台机器接入我的 AI Pier 汇总中心，并用 `pier status` 确认在线状态。
 ```
 
-已安装 CLI 的环境可直接使用 `pier`，替代示例中的 `pnpm pier`。
+| 角色         | 需要做什么                                                                                             |
+| ------------ | ------------------------------------------------------------------------------------------------------ |
+| **汇总中心** | 确保 Pier 运行在可访问的 HTTPS 入口后，签发 10 分钟一次性短配对码。                                    |
+| **采集节点** | 执行 1 行 `npx -y @ai-pier/setup --hub ... --pair <CODE>`（即使还没装 Node 24 或 Pier 也能一步入网）。 |
 
-## 3. 确认会话来自正确的设备
+## 1. 在中心机签发短配对码
 
-1. 回到汇总中心，在「设备」中确认节点显示「在线」。
-2. 在会话列表的「来源设备」里选中该节点。确认能找到一段在节点上打开过的会话，并读到里面的历史。
-3. 选择一段可续聊的测试会话发送消息。到节点的原生客户端确认它写入了原会话，再回中心看回复和执行状态。
-
-打开「新建」，可选本机或支持协作新建的在线节点。在远程节点上创建时会接入 Pier MCP。也可以在任意会话直接通过 `@` 提及另一台设备上的会话传递上下文。[跨设备上下文直供示例](../examples/cross-device-context/README.zh-CN.md)
-
-## 按设备搜索
-
-从中心或任一已配对的节点执行。先从设备清单取完整的 `DEVICE_ID`，再从匹配结果取完整的 `SESSION_ID`。
+如果你还没有 HTTPS 入口，个人多机直接走 Tailscale；已有自建/企业 HTTPS 入口（把请求转发到本机 `127.0.0.1:4477`，支持 `/api/device-link` 的 WebSocket 升级且不缓冲 `/api/events` SSE）时，执行 `pier pair-code`：
 
 ```sh
-pnpm pier workspace-devices
-pnpm pier find --workspace --device "$DEVICE_ID" --agent codex "周报"
-pnpm pier read --workspace "$SESSION_ID"
+# 方式 A：个人零服务器（Tailscale）— 自动暴露私有 HTTPS 并生成短配对码
+pier expose tailscale
+
+# 方式 B：已有 HTTPS 入口 — 签发 10 分钟一次性短配对码与接入命令
+pier pair-code --origin https://pier.example
 ```
 
-同一个工作区也可通过 MCP 的 `workspace_devices`、`sessions_find` 和 `session_read` 查询。搜索覆盖标题、项目路径、Agent、设备、完整会话 ID 和原生会话 ID。省略关键词会列出最近会话。用 `nextCursor` 读下一页时沿用同一检索条件。设备端与中心需支持相应查询。
+> 若 HTTPS 入口使用自签名证书，启动中心前将 `PIER_PUBLIC_CERT` 设为入口 PEM 证书绝对路径，签发命令会自动附带 `--pin <证书指纹>`；使用受信任 CA 或 Tailscale 时无需配置。
+
+## 2. 在节点机 1 行入网
+
+在另一台 Mac 或 Linux 开发机直接运行中心机输出的接入信息。**推荐用 `@ai-pier/setup`**，即使节点机还没装 Node 24、Pier CLI 或运行时插件，也能一步装好并在后台常驻入网：
+
+```sh
+# 推荐：新机器零前置环境 1 行安装并入网（可选附带 --pin <证书指纹> / --name <设备名>）
+npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>
+
+# 若目标机已经安装好 @ai-pier/cli，也可以直接连
+pier connect --hub https://pier.example --pair <CODE>
+```
+
+完成后可用 `pier status` 确认 `role: "node"` 且 `hub.connection: "connected"`。
+
+## 3. 核验多机在线与跨设备协作
+
+```sh
+# 在中心机或任意已配对节点执行（从源码仓库运行时改用 pnpm pier）
+pier workspace-devices
+pier find --workspace --device "$DEVICE_ID" --agent codex "周报"
+pier read --workspace "$SESSION_ID"
+```
+
+1. 回到汇总中心 Web 界面，在「设备」面板确认节点显示「在线」，并可在会话列表按「来源设备」筛选。
+2. 点击「新建」可直接选择在线远程节点创建协作会话（自动挂载 Pier MCP），或在任意会话敲 `@` 跨设备提及另一台机器的会话传递上下文，详见[跨设备上下文直供示例](../examples/cross-device-context/README.zh-CN.md)。
+3. 同一个工作区也可通过 MCP 的 `workspace_devices`、`sessions_find`、`session_read` 与 `session_send`（支持跨设备传图 `imagePaths`）查询与协同。
 
 ## 离线、恢复与移除
 
@@ -66,13 +75,20 @@ pnpm pier read --workspace "$SESSION_ID"
 | 投递前发现离线       | 请求返回 `device_offline`。                              | 节点在线后，再从会话发起发送。                                             |
 | 发送期间连接断开     | 投递结果可能为 `delivery_unknown`。                      | 等待 Web 核对原操作回执。调用方用同一个 `requestId` 查记录，再检查原会话。 |
 
-需要移除时，在中心「设备」中撤销节点的配对。节点显示「配对已被中心移除」后，可点「解除本机配对」，再加入其他工作区。重启会沿用已有配对。中心由用户选定，需与节点及 HTTPS 代理一起保持运行。
+- **节点侧优雅退出/解绑**：运行 `pier disconnect --stop`。
+- **中心侧撤销设备**：在中心「设备」面板移除节点或执行 `pier revoke-device <deviceId>`；节点解绑后可随时加入其他工作区。
+
+## 其他配对方式（高级参考）
+
+- **Web 界面配对**：在中心网页「设备」生成一次性链接或短码；在节点网页「设备 → 加入已有工作区」粘贴。
+- **SSO / 服务 Token 免配对码直连**：企业平台托管 Hub 可直接执行 `npx -y @ai-pier/setup --hub https://pier.example --token <TOKEN>`（或 `pier connect --hub ... --auth-command "<cmd>"`）。
+- **完整 `pier://pair` 邀请链接**：仍兼容 `pier invite-device --origin https://pier.example` 与 `pier connect --invitation <link>`。
 
 ## 目录、历史和权限归属
 
 - 设备在私有状态目录保存稳定的设备 ID。中心将它与原生会话 ID 组合寻址，因此两台机器上的同名会话或相同原生 ID 可以区分。
 - 中心持久化设备身份、最近一次完整的目录快照及事件游标。链路恢复后从确认过的游标继续。超过保留窗口时，节点发布新基线，中心据此通知客户端重读源详情。
-- 读取、续聊、审批和中断到原设备执行。中心保存请求 ID 与转发路由，原设备保存操作结果。原生项目目录、会话占用、模型和权限限制继续适用。[运行时扩展](runtime-extensions.md)
+- 读取、续聊、审批和中断到原设备执行。中心保存请求 ID 与转发路由，原设备保存操作结果。原生项目目录、会话占用、模型和权限限制继续适用。[运行时扩展](./runtime-extensions.md)
 - 每台节点各有配对凭证。中心保存凭证哈希，节点的本机状态目录包含自己的凭证。设备链路使用 WebSocket 和 JSON-RPC。浏览器用 SSE 接收会话事件。
 
 ## 生产托管与 SQLite WAL 运维

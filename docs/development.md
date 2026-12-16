@@ -38,7 +38,7 @@ pnpm build:pages
 node apps/web/build.mjs dist/team-docs --showcase --base / --no-sourcemaps --docs-overlay ./team-overlay
 ```
 
-`overlay.json` 支持 `siteBadge`、`extraGroups`（`position: "start" | "end"`）、`extraDocs`（相对路径 Markdown 与可选 `sourceUrl`）、`extraQuickStartTabs` 与 `extraImagesDir`，构建时会自动合并写入 `docs-bundle.json`、`docs-overlay.json` 与 `images/` 且不泄露本机绝对路径。
+`overlay.json` 支持 `siteBadge`、`extraGroups`（`position: "start" | "end"`）、`extraDocs`（相对路径 Markdown 与可选 `sourceUrl`）、`extraQuickStartTabs`、`hiddenQuickStartTabIds`（隐藏指定的内置首页 Tab）、`replaceQuickStartTabs`（设为 `true` 且提供 `extraQuickStartTabs` 时仅展示 Overlay Tab）与 `extraImagesDir`，构建时会自动合并写入 `docs-bundle.json`、`docs-overlay.json` 与 `images/` 且不泄露本机绝对路径。
 
 ## 免密发布与协作者自助发包
 

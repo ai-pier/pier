@@ -29,13 +29,7 @@ const BUILTIN_DOC_SOURCES = {
 };
 
 const BUILTIN_GROUP_IDS = new Set(['start', 'multidevice', 'customize', 'platform']);
-const BUILTIN_QUICK_START_TAB_IDS = new Set([
-  'single',
-  'ssh',
-  'tailscale',
-  'multidevice',
-  'platform',
-]);
+const BUILTIN_QUICK_START_TAB_IDS = new Set(['agent', 'single', 'multidevice', 'platform']);
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 const args = process.argv.slice(2);
@@ -363,15 +357,58 @@ async function loadDocsOverlay(overlayInput) {
         }
         docSlug = tab.docSlug;
       }
+      let kind;
+      if (tab.kind !== undefined) {
+        if (tab.kind !== 'command' && tab.kind !== 'prompt') {
+          throw new Error(`Overlay field "${prefix}.kind" must be "command" or "prompt".`);
+        }
+        kind = tab.kind;
+      }
       const position = parsePosition(tab.position, `${prefix}.position`);
       extraQuickStartTabs.push({
         id: tab.id,
         label,
         code,
         ...(note ? { note } : {}),
+        ...(kind ? { kind } : {}),
         ...(docSlug ? { docSlug } : {}),
         position,
       });
+    }
+  }
+
+  let hiddenQuickStartTabIds;
+  if (raw.hiddenQuickStartTabIds !== undefined) {
+    if (!Array.isArray(raw.hiddenQuickStartTabIds)) {
+      throw new Error('Overlay field "hiddenQuickStartTabIds" must be an array of tab ids.');
+    }
+    const seenHidden = new Set();
+    const cleaned = [];
+    for (let i = 0; i < raw.hiddenQuickStartTabIds.length; i++) {
+      const id = raw.hiddenQuickStartTabIds[i];
+      if (typeof id !== 'string' || !SLUG_PATTERN.test(id.trim())) {
+        throw new Error(
+          `Overlay field "hiddenQuickStartTabIds[${i}]" must be a lowercase kebab-case identifier.`,
+        );
+      }
+      const normalized = id.trim();
+      if (!seenHidden.has(normalized)) {
+        seenHidden.add(normalized);
+        cleaned.push(normalized);
+      }
+    }
+    if (cleaned.length > 0) {
+      hiddenQuickStartTabIds = cleaned;
+    }
+  }
+
+  let replaceQuickStartTabs;
+  if (raw.replaceQuickStartTabs !== undefined) {
+    if (typeof raw.replaceQuickStartTabs !== 'boolean') {
+      throw new Error('Overlay field "replaceQuickStartTabs" must be a boolean.');
+    }
+    if (raw.replaceQuickStartTabs) {
+      replaceQuickStartTabs = true;
     }
   }
 
@@ -405,6 +442,8 @@ async function loadDocsOverlay(overlayInput) {
       extraGroups,
       extraDocs,
       extraQuickStartTabs,
+      ...(hiddenQuickStartTabIds ? { hiddenQuickStartTabIds } : {}),
+      ...(replaceQuickStartTabs ? { replaceQuickStartTabs } : {}),
     },
     extraBundle,
     imagesDir,

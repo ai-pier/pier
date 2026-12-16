@@ -2,20 +2,60 @@
 
 **English** · [简体中文](#中文说明) · [Home](../../README.md) · [Multi-Device Guide](../../docs/multi-device.en.md)
 
-Portable one-command setup CLI and bootstrap script (`npx @ai-pier/setup` / `install.sh`) for **macOS and Linux (x64 & arm64)**. Compatible with Node.js `>= 18` at invocation time: reuses an existing Node.js `>= 24.12` runtime or automatically downloads an isolated Node 24 runtime, installs `@ai-pier/cli`, and optionally pairs the device with a Hub in one step.
+Zero-dependency one-command setup CLI and bootstrap script (`npx -y @ai-pier/setup` / `install.sh`) for **macOS and Linux (x64 & arm64)**. Compatible with **Node.js `>= 18`** at invocation time:
+
+- Reuses an existing Node.js `>= 24.12` runtime or downloads an isolated checksum-verified Node 24 runtime automatically (no `nvm` juggling required).
+- Installs `@ai-pier/cli`, auto-detects and registers local Agent runtimes (`codex`, `claude`, `agy-app`, `agy`, falling back safely to `codex claude agy-app` if none are detected yet).
+- Installs the recommended official plugins (`matters`, `terminal`, `preview`) and syncs the bundled `ai-pier` Agent Skill (skip with `--minimal` or `--no-plugins`).
+- Starts or reloads the SSH-safe background daemon (`pier connect --restart`) and prints a 10-minute one-time browser login URL.
+- **Auto-detects remote SSH devboxes** (`SSH_CONNECTION` / `SSH_CLIENT` / `SSH_TTY`): switches to headless mode automatically, computes the exact copy-ready `ssh -N -L 4477:127.0.0.1:4477 <realUser>@<realHost>` command (zero `<user>@<host>` placeholders), and notes when VS Code / Cursor / Antigravity Remote-SSH auto-forwards port `4477`.
+- Supports `--json` and `--dry-run` so coding agents can execute and report results cleanly in one step.
 
 ## Quick Start (Online via npm)
 
 ```sh
-# Install & pair directly with a managed Hub using a one-time pair code
-npx @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234
+# 1. Recommended: paste to your coding agent (Claude Code / Codex / Antigravity)
+#    "Run `npx -y @ai-pier/setup --json` and send me the loginUrl (plus sshForwardCommand if isSsh is true)."
 
-# Install & start a standalone local Pier workspace (headless SSH)
-npx @ai-pier/setup --no-open
+# 2. Or run one command directly in your terminal (local Mac/Linux or SSH devbox)
+npx -y @ai-pier/setup
 
-# Custom npm registry or Node.js binary mirror
-npx @ai-pier/setup --registry https://registry.npmmirror.com --hub https://hub.example.com --pair ABCD-1234
+# 3. Pair a fresh machine directly with an existing Hub (Tailscale or custom HTTPS)
+npx -y @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234
+
+# 4. Minimal core setup (skip recommended plugins) or customize runtimes / plugins
+npx -y @ai-pier/setup --minimal --runtimes codex,claude
+npx -y @ai-pier/setup --plugins matters,terminal --no-auto-runtimes
+
+# 5. Preview detected environment, SSH forward command & planned actions without modifying anything
+npx -y @ai-pier/setup --dry-run --json
+
+# 6. Custom npm registry or Node.js binary mirror
+npx -y @ai-pier/setup --registry https://registry.npmmirror.com --hub https://hub.example.com --pair ABCD-1234
 ```
+
+## CLI Options
+
+| Flag                  | Description                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------- |
+| `--hub <origin>`      | Hub origin URL to pair with (e.g. `https://hub.example.com`)                        |
+| `--pair <code>`       | One-time pairing code issued by the Hub (requires `--hub`)                          |
+| `--invitation <link>` | Full `pier://pair` invitation link                                                  |
+| `--token <token>`     | Host auth Bearer token for direct enrollment (requires `--hub`)                     |
+| `--name <name>`       | Custom display name for this device                                                 |
+| `--pin <sha256>`      | Optional HTTPS certificate SHA-256 fingerprint                                      |
+| `--runtimes <csv>`    | Override auto-detected runtimes (e.g. `codex,claude,agy-app`)                       |
+| `--no-auto-runtimes`  | Skip automatic local runtime detection & registration                               |
+| `--plugins <csv>`     | Override default official plugins (default: `matters,terminal,preview`)             |
+| `--no-plugins`        | Skip installing recommended official plugins                                        |
+| `--minimal`           | Minimal core setup (equivalent to `--no-plugins`)                                   |
+| `--no-skill`          | Skip syncing the bundled `ai-pier` Agent Skill                                      |
+| `--registry <url>`    | Custom npm registry URL (default: `https://registry.npmjs.org`)                     |
+| `--node-mirror <url>` | Custom Node.js binary mirror (default: `https://nodejs.org/dist`)                   |
+| `--cli-version <ver>` | `@ai-pier/cli` version or dist-tag to install                                       |
+| `--no-open`           | Do not open a browser when starting standalone (enabled automatically over SSH)     |
+| `--json`              | Emit a single machine-readable JSON summary to stdout                               |
+| `--dry-run`           | Preview detected environment, runtimes, plugins, and SSH access info without writes |
 
 ## Offline / Local Tarball Mode
 
@@ -27,7 +67,7 @@ PIER_PACKAGE_VERSION=0.9.4 pnpm pack:distribution
 # 2. Copy dist/packages/ai-pier-cli-0.9.4.tgz, packages/setup/install.sh,
 #    and any desired ai-pier-runtime-*.tgz tarballs into one directory on the target host
 
-# 3. Run the installer (add --no-open on headless SSH machines, or --hub/--pair to pair immediately)
+# 3. Run the installer (SSH automatically implies --no-open; pass --hub/--pair to pair immediately)
 bash install.sh --no-open
 ```
 
@@ -35,17 +75,31 @@ bash install.sh --no-open
 
 ## 中文说明
 
-适用于 Intel 与 ARM 64 位 macOS / Linux 的一键引导包（支持 `npx @ai-pier/setup` 与离线 `install.sh`）。入口脚本零第三方依赖且兼容 Node.js 18/20/22/24，会自动检测本机 Node.js `>= 24.12` 或下载隔离的 Node 24 运行环境，安装 `@ai-pier/cli` 并在传入 `--hub` / `--pair` 时自动完成入网配对。
+适用于 Intel 与 ARM 64 位 macOS / Linux 的零依赖一键引导包（支持 `npx -y @ai-pier/setup` 与离线 `install.sh`）。入口脚本兼容 **Node.js 18/20/22/24**，一行命令即可完成全部初始化：
+
+- 自动复用本机 Node.js `>= 24.12` 或下载经过 SHA-256 校验的隔离 Node 24 运行环境（无需先装/切换 `nvm`）；
+- 安装 `@ai-pier/cli`，自动探测并注册本机已安装的 Agent 运行时（`codex` / `claude` / `agy-app` / `agy`，未探测到时安全回退注册 `codex claude agy-app`，单运行时失败不阻断整体）；
+- 默认安装推荐官方插件（`matters`、`terminal`、`preview`）并同步内置 `ai-pier` Agent Skill（可用 `--minimal` 或 `--no-plugins` 跳过，或用 `--plugins` 自定义）；
+- 自动启动或无损重载后台守护进程（`pier connect --restart`），独立模式下自动打印 10 分钟一次性登录链接；
+- **自动感知 SSH 远程开发机**：自动切入无头模式（不再远端弹浏览器），自动获取真实用户名与主机名/服务端 IP，拼出可直接复制执行的 `ssh -N -L 4477:127.0.0.1:4477 <真实用户>@<真实主机>` 命令，并提示 VS Code / Cursor / Antigravity Remote-SSH 通常会自动转发 4477 端口；
+- 支持 `--json` 与 `--dry-run`，非常适合直接发给 Agent 一键执行并把登录链接发回给你。
 
 ```sh
-# 一键安装并配对接入汇总中心
-npx @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234
+# 1. 本机或 SSH 远程开发机 1 行开箱
+npx -y @ai-pier/setup
 
-# 仅安装并启动本机独立工作区（无头 SSH 推荐 --no-open）
-npx @ai-pier/setup --no-open
+# 2. 发给 Agent 调用（输出干净单对象 JSON，含真实 SSH 转发命令与一次性登录链接）
+npx -y @ai-pier/setup --json
 
-# 指定镜像源
-npx @ai-pier/setup --registry https://registry.npmmirror.com --node-mirror https://cdn.npmmirror.com/binaries/node --hub https://hub.example.com --pair ABCD-1234
+# 3. 新机器零前置环境一键配对接入汇总中心（支持 Tailscale 或已有 HTTPS 入口）
+npx -y @ai-pier/setup --hub https://hub.example.com --pair ABCD-1234
+
+# 4. 精简核心模式 / 自定义运行时与插件 / 演练预览
+npx -y @ai-pier/setup --minimal --runtimes codex,claude
+npx -y @ai-pier/setup --dry-run --json
+
+# 5. 指定镜像源
+npx -y @ai-pier/setup --registry https://registry.npmmirror.com --node-mirror https://cdn.npmmirror.com/binaries/node --hub https://hub.example.com --pair ABCD-1234
 ```
 
 离线模式：在源码仓库执行 `pnpm install --frozen-lockfile && PIER_PACKAGE_VERSION=0.9.4 pnpm pack:distribution`，将 `ai-pier-cli-*.tgz`、`install.sh` 及所需运行时包放到同一目录后执行 `bash install.sh`（支持 `PIER_EXTRA_RUNTIME_SCOPES=@my-org` 自动注册自定义 scope 扩展）。

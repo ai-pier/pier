@@ -55,6 +55,8 @@ export interface DocsOverlayManifest {
   extraGroups?: OverlayDocGroup[];
   extraDocs?: OverlayDocItem[];
   extraQuickStartTabs?: OverlayQuickStartTab[];
+  hiddenQuickStartTabIds?: string[];
+  replaceQuickStartTabs?: boolean;
 }
 
 export const docGroups: readonly DocGroup[] = [
@@ -70,8 +72,8 @@ export const docCatalog: readonly DocNavItem[] = [
     group: 'start',
     title: { zh: '从零安装与代码示例', en: 'Quick Start & Examples' },
     summary: {
-      zh: '1 分钟单机启动、Node 24 切换、SSH 4477 端口转发与可运行 SDK 示例。',
-      en: '1-minute single-machine setup, Node 24 tips, SSH 4477 forwarding, and SDK scripts.',
+      zh: '发给 Agent 自动装或 1 行 npx 开箱（本机与 SSH 开发机自动适配）、样板间与可运行 SDK 示例。',
+      en: 'Paste-to-Agent or one-command npx setup (auto-adapts to local & SSH devboxes), browser showcase, and SDK scripts.',
     },
     githubPath: { zh: 'examples/README.zh-CN.md', en: 'examples/README.md' },
   },
@@ -230,156 +232,99 @@ export interface QuickStartTab {
   label: Record<UiLocale, string>;
   note?: Record<UiLocale, string>;
   code: Record<UiLocale, string>;
+  kind?: 'command' | 'prompt';
   docSlug?: DocSlug;
 }
 
 export const quickStartTabs: readonly QuickStartTab[] = [
   {
-    id: 'single',
-    label: { zh: '1. 单机开箱', en: '1. Single Machine' },
+    id: 'agent',
+    label: { zh: '1. 发给 Agent（推荐）', en: '1. Paste to Your Agent (Recommended)' },
+    kind: 'prompt',
     note: {
-      zh: '需要 Node.js >= 24.12（Node 20/22 可先执行 nvm install 24 && nvm use 24）。无需拉代码或编译。',
-      en: 'Requires Node.js >= 24.12 (switch via nvm install 24 && nvm use 24). Zero repo clone or local build.',
+      zh: '复制发给 Claude Code / Codex / Antigravity，自动装齐环境并适配本机与 SSH 开发机。',
+      en: 'Paste to Claude Code, Codex, or Antigravity — installs everything and auto-adapts to SSH devboxes.',
     },
     code: {
-      zh: `# 全局安装 Pier CLI 与后台守护进程
-npm install -g @ai-pier/cli
-
-# 一键安装并注册本机 Agent 运行时（无需手改 JSON）
-pier runtime add codex claude agy-app
-
-# 后台启动并自检（SSH 断连不退出）
-pier connect && pier doctor
-
-# 输出 10 分钟一次性本机登录链接
-pier open --print`,
-      en: `# Install Pier CLI & background daemon globally
-npm install -g @ai-pier/cli
-
-# Register native Agent runtimes on this machine (zero JSON editing)
-pier runtime add codex claude agy-app
-
-# Start SSH-safe background daemon and verify health
-pier connect && pier doctor
-
-# Print a 10-minute one-time browser login URL
-pier open --print`,
+      zh: `请在本机运行 \`npx -y @ai-pier/setup --json\` 安装并启动 AI Pier（自动准备 Node 24、探测本机 Agent 运行时、装齐推荐官方插件与 Skill 并启动后台服务）。
+读取输出的 JSON 后回复我：
+1. 如果 \`isSsh\` 为 true，请直接把 \`access.sshForwardCommand\`、\`access.ideAutoForwardHint\` 和 \`access.loginUrl\` 发给我（提醒我：若在 VS Code / Cursor / Antigravity Remote-SSH 中，4477 通常会自动转发，直接点开登录链接即可）；
+2. 如果 \`isSsh\` 为 false，请直接把 \`access.loginUrl\` 发给我打开工作台；
+3. 如果 \`warnings\` 非空，简短列出需要我关注的项目。`,
+      en: `Run \`npx -y @ai-pier/setup --json\` on this machine to install and start AI Pier (automatically prepares Node 24, detects local Agent runtimes, installs recommended official plugins & Skill, and starts the background daemon).
+Read the JSON output and reply with:
+1. If \`isSsh\` is true, send me the exact \`access.sshForwardCommand\`, \`access.ideAutoForwardHint\`, and \`access.loginUrl\` (noting that VS Code / Cursor / Antigravity Remote-SSH usually auto-forwards port 4477 so I can open the login URL directly);
+2. If \`isSsh\` is false, send me \`access.loginUrl\` to open the workspace;
+3. Any brief items from \`warnings\` if non-empty.`,
     },
     docSlug: 'quick-start',
   },
   {
-    id: 'ssh',
-    label: { zh: '2. SSH 开发机', en: '2. SSH Devbox' },
+    id: 'single',
+    label: { zh: '2. 终端 1 行开箱', en: '2. One-Command CLI' },
     note: {
-      zh: 'Pier 默认安全监听 127.0.0.1:4477。访问远端开发机 Web 控制台前，先将 4477 端口转发到本地。',
-      en: 'Pier binds loopback 127.0.0.1:4477 safely by default. Forward port 4477 before opening the printed URL locally.',
+      zh: '兼容 Node 18+，免手切 nvm：自动处理 Node 24、本机 Agent、官方插件与 SSH 转发提示。',
+      en: 'Works on Node 18+ with zero nvm juggling: prepares Node 24, runtimes, plugins & SSH forward hints.',
     },
     code: {
-      zh: `# 1. 在你的本地电脑终端转发开发机 4477 端口（或在 IDE Remote-SSH 面板转发）
-ssh -N -L 4477:127.0.0.1:4477 <user>@<devbox-host>
-
-# 2. 在远端开发机执行（SSH 下会自动在 stderr 提醒端口转发）
-pier open --print
-
-# 3. 之后新增运行时扩展时，无损重载后台服务（保留既有设备配对）
-pier runtime add claude && pier connect --restart`,
-      en: `# 1. Forward port 4477 from your local machine (or enable in IDE Remote-SSH)
-ssh -N -L 4477:127.0.0.1:4477 <user>@<devbox-host>
-
-# 2. Print the one-time login link on the remote devbox
-pier open --print
-
-# 3. Added a new runtime later? Reload daemon safely without unpairing
-pier runtime add claude && pier connect --restart`,
+      zh: `# 1 行开箱（自动适配本机与 SSH 开发机；只要精简核心可加 --minimal）
+npx -y @ai-pier/setup`,
+      en: `# One-line setup (auto-adapts to local Mac/Linux and SSH devboxes; add --minimal for core only)
+npx -y @ai-pier/setup`,
     },
-    docSlug: 'workspace',
-  },
-  {
-    id: 'tailscale',
-    label: { zh: '3. Tailscale 零服务器', en: '3. Tailscale Zero-Server' },
-    note: {
-      zh: '个人多机最省心方案：无需云服务器、公网域名或自签证书，电脑与手机安装 Tailscale 即可直连。',
-      en: 'Easiest personal multi-device setup: no cloud VM, reverse proxy, or self-signed TLS certs required.',
-    },
-    code: {
-      zh: `# 在常开中心机（如 Mac mini / Linux 开发机）开启私有 HTTPS 并生成短配对码
-pier expose tailscale
-
-# 在另一台电脑（如笔记本）粘贴上方输出的一行命令入网
-pier connect --hub https://<your-node>.tailnet.ts.net:8443 --pair <CODE>
-
-# 在手机或任意已登 Tailscale 的浏览器打开工作台（无需端口转发）
-pier open --tailscale --print`,
-      en: `# On your always-on Hub (Mac mini / Linux box): expose private HTTPS & print pair command
-pier expose tailscale
-
-# On your laptop or second machine: paste the printed one-line connect command
-pier connect --hub https://<your-node>.tailnet.ts.net:8443 --pair <CODE>
-
-# Open from your phone or laptop browser with zero port forwarding
-pier open --tailscale --print`,
-    },
-    docSlug: 'zero-server-tailscale',
+    docSlug: 'quick-start',
   },
   {
     id: 'multidevice',
-    label: { zh: '4. 多设备集中配对', en: '4. Multi-Device Hub' },
+    label: { zh: '3. 多机与手机直连', en: '3. Multi-Device & Mobile' },
     note: {
-      zh: '已有企业/自建 HTTPS 入口时，用 10 分钟一次性短配对码（含可选 TLS 证书指纹）把多台设备接入同一汇总中心。',
-      en: 'Already behind an HTTPS proxy? Pair any number of Macs and Linux servers with a 10-minute short code.',
+      zh: '个人多机用 Tailscale 零服务器直连手机；已有 HTTPS 入口用短码 1 行入网。',
+      en: 'Personal zero-server Hub via Tailscale (phone-ready), or enroll into an existing HTTPS Hub in one line.',
     },
     code: {
-      zh: `# 机器 A（汇总中心）：签发一次性短配对码与接入命令
+      zh: `# 个人零服务器（Tailscale）— 在常开中心机一键开启私有 HTTPS 并拿到配对码
+pier expose tailscale
+# 在第二台机器粘贴输出的 1 行命令（新机器用 npx 一步装好并入网）
+npx -y @ai-pier/setup --hub https://<your-node>.tailnet.ts.net --pair <CODE>
+# 手机或另一台电脑浏览器直开（无需端口转发）
+pier open --tailscale --print
+
+# 已有 HTTPS 入口 — 中心机签发短码，节点机同样 1 行入网
 pier pair-code --origin https://pier.example
+npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>`,
+      en: `# Personal zero-server Hub (Tailscale) — run on your always-on Hub
+pier expose tailscale
+# On your second machine (works on a fresh box with zero preinstalled Node 24 or Pier):
+npx -y @ai-pier/setup --hub https://<your-node>.tailnet.ts.net --pair <CODE>
+# Open on your phone or browser with zero port forwarding:
+pier open --tailscale --print
 
-# 机器 B（Mac / 另一台 Linux 开发机）：一键后台启动并接入中心
-pier connect --hub https://pier.example --pair <CODE> [--pin <CERT_PIN>]
-
-# 在任意机器核验全工作区设备与会话
-pier workspace-devices
-pier find --workspace "payment"`,
-      en: `# Machine A (Hub): mint a 10-minute short pair code & ready-to-run command
+# Existing HTTPS Hub — mint a short pair code, then enroll in one line
 pier pair-code --origin https://pier.example
-
-# Machine B (Mac / Linux node): start background daemon & pair in one step
-pier connect --hub https://pier.example --pair <CODE> [--pin <CERT_PIN>]
-
-# Inspect all connected devices and search federated sessions
-pier workspace-devices
-pier find --workspace "payment"`,
+npx -y @ai-pier/setup --hub https://pier.example --pair <CODE>`,
     },
     docSlug: 'multi-device',
   },
   {
     id: 'platform',
-    label: { zh: '5. 平台化与定制开发', en: '5. Custom & Platform Hub' },
+    label: { zh: '4. 团队与平台嵌入', en: '4. Team & Platform Embed' },
     note: {
-      zh: '所有能力均有 SDK / MCP / React / Vue / Hub 开放接口，既可内嵌 Node 24 服务，也支持零代码 Webhook 托管 Hub。',
-      en: 'Every capability is exposed via SDK, MCP, React/Vue, embedded @ai-pier/hub, or zero-code Webhook Hub.',
+      zh: '所有能力均有开放接口：零代码 Webhook Hub、标准 stdio MCP 或直接嵌入 React 19 / Vue 3 组件。',
+      en: 'Every capability is open and composable: zero-code Webhook Hub, stdio MCP tools, or drop-in React 19 / Vue 3 components.',
     },
     code: {
-      zh: `# 方式 A：零代码 Webhook 托管 Hub（对接 Go / Python / Java BFF）
-docker build -f Dockerfile.hub -t ai-pier-hub .
-docker run -p 4477:4477 \\
-  -e PIER_WEBHOOK_AUTH_URL=https://bff.example.com/pier/auth \\
-  -e PIER_WEBHOOK_SECRET=your-hmac-secret ai-pier-hub
-
-# 方式 B：Agent 通过 stdio MCP 自主跨设备协同（16 个工具）
+      zh: `# 1. 零代码 Webhook 托管 Hub（对接 Go / Python / Java BFF）
+docker run -p 4477:4477 -e PIER_WEBHOOK_AUTH_URL=https://bff.example.com/pier/auth -e PIER_WEBHOOK_SECRET=your-secret ai-pier-hub
+# 2. Agent 通过标准 stdio MCP 跨设备协同
 pier mcp --access read-write
-
-# 方式 C：TypeScript SDK 跨机 @session 传递上下文
-# client.send(macCodexId, '修复超时', requestId, { mentions: [{ sessionId: devboxAgyId }] })`,
-      en: `# Option A: Zero-code Webhook Managed Hub (for Go / Python / Java / Serverless BFFs)
-docker build -f Dockerfile.hub -t ai-pier-hub .
-docker run -p 4477:4477 \\
-  -e PIER_WEBHOOK_AUTH_URL=https://bff.example.com/pier/auth \\
-  -e PIER_WEBHOOK_SECRET=your-hmac-secret ai-pier-hub
-
-# Option B: Standard stdio MCP server for agent-to-agent orchestration (16 tools)
+# 3. 嵌入自有 React / Vue 平台：<PierSessionPicker /> + <PierSessionEmbed />
+npm install @ai-pier/react @ai-pier/sdk`,
+      en: `# 1. Zero-code Webhook Managed Hub (for Go / Python / Java / Serverless BFFs)
+docker run -p 4477:4477 -e PIER_WEBHOOK_AUTH_URL=https://bff.example.com/pier/auth -e PIER_WEBHOOK_SECRET=your-secret ai-pier-hub
+# 2. Standard stdio MCP server for agent-to-agent orchestration
 pier mcp --access read-write
-
-# Option C: TypeScript SDK cross-device @session context handoff
-# client.send(macCodexId, 'Fix timeout', requestId, { mentions: [{ sessionId: devboxAgyId }] })`,
+# 3. Drop into React 19 / Vue 3: <PierSessionPicker /> + <PierSessionEmbed />
+npm install @ai-pier/react @ai-pier/sdk`,
     },
     docSlug: 'hub-platform',
   },
@@ -399,21 +344,24 @@ export const journeyCards: readonly JourneyCard[] = [
     num: '01',
     slug: 'quick-start',
     tag: { zh: '开箱即用', en: 'Out of the Box' },
-    title: { zh: '1 分钟零源码启动工作台', en: 'Run in 1 Minute — Zero Clone' },
+    title: {
+      zh: '本机与 SSH 开发机自动适配，1 行就绪',
+      en: 'One Prompt or One Command — Local & SSH Ready',
+    },
     desc: {
-      zh: '全局安装 @ai-pier/cli，一行注册 Codex / Claude Code / Agy，SSH 断连后台常驻，PC 与手机自适应操作。',
-      en: 'Install @ai-pier/cli globally, register Codex / Claude / Agy in one command, and run an SSH-safe background daemon.',
+      zh: '把一句话发给 Agent，或终端执行 1 行 npx -y @ai-pier/setup：自动准备 Node 24、探测本机运行时与推荐插件，SSH 开发机自动给出真实转发命令与登录链接。',
+      en: 'Paste one prompt to your Agent or run npx -y @ai-pier/setup: prepares Node 24, local runtimes & plugins, and prints exact SSH forward instructions automatically on devboxes.',
     },
     bullets: {
       zh: [
-        '支持 nvm 切 Node 24 与免装 Node 一键脚本',
-        'SSH 4477 端口转发自动提示',
-        'pier connect --restart 无损重载扩展',
+        '复制一段 Prompt 给 Agent，全自动完成安装与校验',
+        '1 行 npx -y @ai-pier/setup 兼容 Node 18+，免手切 nvm',
+        '本机与 SSH 开发机自动适配，IDE Remote-SSH 自动转发',
       ],
       en: [
-        'Node 24 nvm & zero-Node installer options',
-        'Automatic SSH 4477 port-forwarding hint',
-        'pier connect --restart without unpairing',
+        'Paste one prompt to your Agent for hands-free setup',
+        'One-line npx -y @ai-pier/setup works on Node 18+ (no nvm juggling)',
+        'Auto-adapts to local machines & SSH devboxes (IDE Remote-SSH ready)',
       ],
     },
   },
@@ -512,6 +460,14 @@ export const packageMatrix: Array<{
   role: Record<UiLocale, string>;
   slug: DocSlug;
 }> = [
+  {
+    pkg: '@ai-pier/setup',
+    role: {
+      zh: '零依赖一键开箱引导器（兼容 Node 18+，自动准备 Node 24、本机运行时、推荐插件与 SSH 适配）',
+      en: 'Zero-dependency one-command installer (Node 18+, auto Node 24, local runtimes, plugins & SSH detection)',
+    },
+    slug: 'quick-start',
+  },
   {
     pkg: '@ai-pier/cli',
     role: {
@@ -659,6 +615,7 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
       const code = readLocalizedText(item.code);
       if (!label || !code) continue;
       const note = readLocalizedText(item.note, true);
+      const kind = item.kind === 'prompt' || item.kind === 'command' ? item.kind : undefined;
       const docSlug =
         typeof item.docSlug === 'string' && item.docSlug.trim() ? item.docSlug.trim() : undefined;
       extraQuickStartTabs.push({
@@ -666,17 +623,33 @@ export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null 
         label,
         code,
         ...(note ? { note } : {}),
+        ...(kind ? { kind } : {}),
         ...(docSlug ? { docSlug } : {}),
         position: readPosition(item.position),
       });
     }
   }
 
+  const hiddenQuickStartTabIds: string[] = [];
+  if (Array.isArray(input.hiddenQuickStartTabIds)) {
+    const seenHidden = new Set<string>();
+    for (const rawId of input.hiddenQuickStartTabIds) {
+      if (typeof rawId !== 'string') continue;
+      const trimmed = rawId.trim();
+      if (!trimmed || seenHidden.has(trimmed)) continue;
+      seenHidden.add(trimmed);
+      hiddenQuickStartTabIds.push(trimmed);
+    }
+  }
+  const replaceQuickStartTabs = input.replaceQuickStartTabs === true;
+
   return {
     ...(siteBadge ? { siteBadge } : {}),
     extraGroups,
     extraDocs,
     extraQuickStartTabs,
+    ...(hiddenQuickStartTabIds.length ? { hiddenQuickStartTabIds } : {}),
+    ...(replaceQuickStartTabs ? { replaceQuickStartTabs: true } : {}),
   };
 }
 
@@ -717,8 +690,15 @@ export function mergeQuickStartTabs(
   overlay?: DocsOverlayManifest | null,
 ): readonly QuickStartTab[] {
   const extraTabs = overlay?.extraQuickStartTabs ?? [];
-  if (!extraTabs.length) return quickStartTabs;
   const startTabs = extraTabs.filter((tab) => (tab.position ?? 'start') !== 'end');
   const endTabs = extraTabs.filter((tab) => tab.position === 'end');
-  return [...startTabs, ...quickStartTabs, ...endTabs];
+  if (overlay?.replaceQuickStartTabs === true && extraTabs.length > 0) {
+    return [...startTabs, ...endTabs];
+  }
+  const hiddenIds = new Set(overlay?.hiddenQuickStartTabIds ?? []);
+  const visibleBuiltins = hiddenIds.size
+    ? quickStartTabs.filter((tab) => !hiddenIds.has(tab.id))
+    : quickStartTabs;
+  const merged = [...startTabs, ...visibleBuiltins, ...endTabs];
+  return merged.length > 0 ? merged : quickStartTabs;
 }
