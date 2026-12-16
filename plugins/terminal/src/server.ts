@@ -1,33 +1,46 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
-import { basename, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type {
+  PierDeviceStream,
+  PierPluginDeviceInfo,
+  PierPluginServerHost,
+  PierPluginWebSocketConnection,
+  PluginWebSocketHandle,
+} from '@ai-pier/core/plugin';
 import {
   clampCols,
   clampRows,
+  TERMINAL_STREAM_TYPE,
+  TERMINAL_WS_PATH,
   terminalLimits,
   type CreateTerminalInput,
   type CreateTerminalResponse,
-  type TerminalBackend,
+  type NodeCreatePtyParams,
   type TerminalChunkEvent,
+  type TerminalDeviceInfo,
   type TerminalExitEvent,
   type TerminalPluginOptions,
   type TerminalReadyEvent,
   type TerminalResizeEvent,
   type TerminalSessionInfo,
+  type TerminalShellsResponse,
+  type TerminalSignal,
   type TerminalStreamTokenResponse,
+  type TerminalWsTicketResponse,
 } from './model.ts';
-import { spawnPortablePty, type PtyProcess } from './pty.ts';
 
-interface StreamSubscriber {
-  res: ServerResponse;
-  heartbeat: ReturnType<typeof setInterval>;
-  closed: boolean;
-  send(event: string, payload: unknown, id?: string): void;
-  close(): void;
+interface WsSocketLike {
+  readonly readyState: number;
+  readonly bufferedAmount: number;
+  send(
+    data: string | Buffer | Uint8Array,
+    options?: { binary?: boolean },
+    cb?: (err?: Error) => void,
+  ): void;
+  on(event: 'message', listener: (data: unknown, isBinary: boolean) => void): unknown;
 }
 
 interface StreamTokenRecord {
@@ -37,28 +50,20 @@ interface StreamTokenRecord {
   expiresAt: number;
 }
 
-interface ManagedTerminal {
-  id: string;
-  ownerId: string;
-  sessionId?: string;
-  cwd: string;
-  title: string;
-  backend: TerminalBackend;
-  cols: number;
-  rows: number;
-  status: 'running' | 'exited';
-  createdAt: string;
-  lastActivityAt: string;
-  lastActivityMs: number;
-  exitCode: number | null;
-  signal: string | null;
-  exitedAt?: string;
-  pty: PtyProcess;
-  seq: number;
-  scrollback: TerminalChunkEvent[];
-  scrollbackBytes: number;
-  subscribers: Set<StreamSubscriber>;
+interface TrackedTerminal extends TerminalSessionInfo {
+  deviceId: string;
+  deviceName: string;
+  requestedCwd?: string;
 }
+
+interface ActiveSseBridge {
+  termId: string;
+  close(): void;
+}
+
+const WS_OPEN = 1;
+const WS_BACKPRESSURE_HIGH = 512 * 1024;
+const WS_BACKPRESSURE_LOW = 128 * 1024;
 
 const termIdParamSchema = {
   type: 'object',
@@ -70,12 +75,6 @@ const termIdParamSchema = {
 
 function hashToken(raw: string): Buffer {
   return createHash('sha256').update(raw).digest();
-}
-
-function isPathInside(target: string, root: string): boolean {
-  if (target === root) return true;
-  const prefix = root.endsWith(sep) ? root : root + sep;
-  return target.startsWith(prefix);
 }
 
 function resolveNumericOption(
@@ -92,14 +91,6 @@ function resolveNumericOption(
   return Math.floor(value);
 }
 
-function resolveStringArrayOption(value: unknown, name: string): readonly string[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item.trim())) {
-    throw new Error(`Invalid terminal plugin option: ${name}`);
-  }
-  return value.map((item) => item.trim());
-}
-
 function formatSseFrame(event: string, payload: unknown, id?: string): string {
   const lines: string[] = [];
   if (id !== undefined) lines.push(`id: ${id}`);
@@ -108,53 +99,62 @@ function formatSseFrame(event: string, payload: unknown, id?: string): string {
   return lines.join('\n') + '\n\n';
 }
 
+function toBuffer(raw: unknown): Buffer {
+  if (Buffer.isBuffer(raw)) return raw;
+  if (raw instanceof Uint8Array) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw);
+  if (Array.isArray(raw)) {
+    return Buffer.concat(raw.map((part) => toBuffer(part)));
+  }
+  if (typeof raw === 'string') return Buffer.from(raw, 'utf8');
+  return Buffer.alloc(0);
+}
+
+function isValidSignal(value: unknown): value is TerminalSignal {
+  return value === 'SIGINT' || value === 'SIGTERM' || value === 'SIGKILL';
+}
+
+function mapDeviceInfo(device: PierPluginDeviceInfo): TerminalDeviceInfo {
+  const termPlugin = device.plugins.find((plugin) => plugin.id === 'terminal');
+  const methods = termPlugin?.methods ?? [];
+  const streams = termPlugin?.streams ?? [];
+  return {
+    id: device.id,
+    name: device.name,
+    role: device.role,
+    local: device.local,
+    online: device.online,
+    ...(device.platform && { platform: device.platform }),
+    hasTerminalPlugin: Boolean(
+      termPlugin &&
+      streams.includes(TERMINAL_STREAM_TYPE) &&
+      methods.includes('createPty') &&
+      methods.includes('closePty'),
+    ),
+    methods,
+    streams,
+  };
+}
+
+/**
+ * Hub-side coordinator for @ai-pier/plugin-terminal.
+ * Routes all PTY control RPCs and duplex binary streams isomorphically through
+ * `host.callDevicePlugin()` and `host.openDeviceStream()` for both local Hub and remote DeviceNodes.
+ */
 export class TerminalManager {
   private readonly host: PierPluginServerHost;
-  private readonly maxSessionsPerUser: number;
-  private readonly maxTotalSessions: number;
-  private readonly idleTimeoutMs: number;
-  private readonly maxScrollbackBytes: number;
   private readonly streamTokenTtlMs: number;
-  private readonly allowedRoots?: readonly string[];
-  private readonly shell?: string;
-  private readonly ptyBackend: 'auto' | TerminalBackend;
-  private readonly terminals = new Map<string, ManagedTerminal>();
-  private readonly pendingCloses = new Set<Promise<unknown>>();
+  private readonly sessions = new Map<string, TrackedTerminal>();
   private readonly streamTokens = new Map<string, StreamTokenRecord>();
-  private readonly reaperTimer: ReturnType<typeof setInterval>;
+  private readonly sseBridges = new Set<ActiveSseBridge>();
+  private readonly activeDeviceStreams = new Set<PierDeviceStream>();
+  private localDeviceCache?: { id: string; name: string };
+  private wsHandle?: PluginWebSocketHandle;
   private closed = false;
 
   constructor(host: PierPluginServerHost, options: TerminalPluginOptions = {}) {
     this.host = host;
     const hostOpts = host.options;
-    this.maxSessionsPerUser = resolveNumericOption(
-      options.maxSessionsPerUser ?? hostOpts.maxSessionsPerUser,
-      terminalLimits.defaultMaxSessionsPerUser,
-      1,
-      32,
-      'maxSessionsPerUser',
-    );
-    this.maxTotalSessions = resolveNumericOption(
-      options.maxTotalSessions ?? hostOpts.maxTotalSessions,
-      terminalLimits.defaultMaxTotalSessions,
-      1,
-      128,
-      'maxTotalSessions',
-    );
-    this.idleTimeoutMs = resolveNumericOption(
-      options.idleTimeoutMs ?? hostOpts.idleTimeoutMs,
-      terminalLimits.defaultIdleTimeoutMs,
-      100,
-      24 * 60 * 60 * 1000,
-      'idleTimeoutMs',
-    );
-    this.maxScrollbackBytes = resolveNumericOption(
-      options.maxScrollbackBytes ?? hostOpts.maxScrollbackBytes,
-      terminalLimits.defaultScrollbackBytes,
-      4096,
-      4 * 1024 * 1024,
-      'maxScrollbackBytes',
-    );
     this.streamTokenTtlMs = resolveNumericOption(
       options.streamTokenTtlMs ?? hostOpts.streamTokenTtlMs,
       terminalLimits.defaultStreamTokenTtlMs,
@@ -162,104 +162,232 @@ export class TerminalManager {
       24 * 60 * 60 * 1000,
       'streamTokenTtlMs',
     );
-    this.allowedRoots = resolveStringArrayOption(
-      options.allowedRoots ?? hostOpts.allowedRoots,
-      'allowedRoots',
-    );
-    const rawShell = options.shell ?? hostOpts.shell;
-    if (rawShell !== undefined && (typeof rawShell !== 'string' || !rawShell.trim())) {
-      throw new Error('Invalid terminal plugin option: shell');
-    }
-    this.shell = rawShell?.trim();
-    const rawBackend = options.ptyBackend ?? hostOpts.ptyBackend ?? 'auto';
-    if (
-      rawBackend !== 'auto' &&
-      rawBackend !== 'python-pty' &&
-      rawBackend !== 'script-pty' &&
-      rawBackend !== 'pipe'
-    ) {
-      throw new Error('Invalid terminal plugin option: ptyBackend');
-    }
-    this.ptyBackend = rawBackend;
-
-    const sweepMs = Math.min(Math.max(Math.floor(this.idleTimeoutMs / 4), 50), 30_000);
-    this.reaperTimer = setInterval(() => {
-      void this.reapIdleAndExpired();
-    }, sweepMs);
-    this.reaperTimer.unref();
   }
 
-  private toInfo(term: ManagedTerminal): TerminalSessionInfo {
-    return {
-      id: term.id,
-      ownerId: term.ownerId,
-      ...(term.sessionId && { sessionId: term.sessionId }),
-      cwd: term.cwd,
-      title: term.title,
-      status: term.status,
-      backend: term.backend,
-      cols: term.cols,
-      rows: term.rows,
-      ...(term.status === 'running' && term.pty.pid !== undefined && { pid: term.pty.pid }),
-      createdAt: term.createdAt,
-      lastActivityAt: term.lastActivityAt,
-      exitCode: term.exitCode,
-      signal: term.signal,
-      ...(term.exitedAt && { exitedAt: term.exitedAt }),
-    };
+  bindWebSocketHandle(handle: PluginWebSocketHandle) {
+    this.wsHandle = handle;
   }
 
-  private touch(term: ManagedTerminal) {
-    const now = Date.now();
-    term.lastActivityMs = now;
-    term.lastActivityAt = new Date(now).toISOString();
+  async resolveLocalDevice(): Promise<{ id: string; name: string }> {
+    if (this.localDeviceCache) return this.localDeviceCache;
+    const devices = await this.host.listDevices();
+    const local = devices.find((d) => d.local);
+    if (!local) {
+      throw new PierError('device_not_found', '未找到本机设备节点。', 500);
+    }
+    this.localDeviceCache = { id: local.id, name: local.name };
+    return this.localDeviceCache;
   }
 
-  async validateCwd(rawCwd: string): Promise<string> {
-    const trimmed = rawCwd.trim();
-    if (!trimmed || trimmed.includes('\0')) {
-      throw new PierError('invalid_cwd', '终端工作目录无效。', 400);
-    }
-    let resolved: string;
-    try {
-      resolved = await realpath(trimmed);
-    } catch {
-      throw new PierError('invalid_cwd', `工作目录不存在或无法访问：${trimmed}`, 400);
-    }
-    let stats;
-    try {
-      stats = await stat(resolved);
-    } catch {
-      throw new PierError('invalid_cwd', `工作目录无法访问：${trimmed}`, 400);
-    }
-    if (!stats.isDirectory()) {
-      throw new PierError('invalid_cwd', `目标路径不是合法目录：${trimmed}`, 400);
-    }
-    if (this.allowedRoots?.length) {
-      let permitted = false;
-      for (const root of this.allowedRoots) {
-        try {
-          const realRoot = await realpath(root);
-          if (isPathInside(resolved, realRoot)) {
-            permitted = true;
-            break;
-          }
-        } catch {
-          /* skip non-existent root */
+  async isLocalDevice(deviceId: string): Promise<boolean> {
+    const local = await this.resolveLocalDevice();
+    return deviceId === local.id;
+  }
+
+  async callNode<TResult>(
+    deviceId: string,
+    method: string,
+    params: unknown,
+    request?: unknown,
+    timeoutMs?: number,
+  ): Promise<TResult> {
+    const local = await this.isLocalDevice(deviceId);
+    // Remote devices ALWAYS pass `request` so Hub enforces multi-tenant device ownership ACL.
+    // Local Hub routes already enforce per-resource `host.authorizeResource(req, 'manage', ...)`.
+    return this.host.callDevicePlugin<TResult>(deviceId, 'terminal', method, params, {
+      ...(!local && request !== undefined ? { request } : {}),
+      ...(timeoutMs !== undefined && { timeoutMs }),
+    });
+  }
+
+  async openNodeStream(
+    deviceId: string,
+    params: Record<string, unknown>,
+    options: { request?: unknown; signal?: AbortSignal } = {},
+  ): Promise<PierDeviceStream> {
+    const local = await this.isLocalDevice(deviceId);
+    const stream = await this.host.openDeviceStream(deviceId, {
+      pluginId: 'terminal',
+      streamType: TERMINAL_STREAM_TYPE,
+      params,
+      idleTimeoutMs: 0,
+      ...(!local && options.request !== undefined ? { request: options.request } : {}),
+      ...(options.signal && { signal: options.signal }),
+    });
+    this.activeDeviceStreams.add(stream);
+    stream.onClose(() => {
+      this.activeDeviceStreams.delete(stream);
+    });
+    return stream;
+  }
+
+  async listDevices(request?: unknown): Promise<TerminalDeviceInfo[]> {
+    const devices = await this.host.listDevices(request !== undefined ? { request } : undefined);
+    return devices.map(mapDeviceInfo);
+  }
+
+  async listShells(deviceId?: string, request?: unknown): Promise<TerminalShellsResponse> {
+    let targetDeviceId = deviceId?.trim();
+    if (!targetDeviceId) {
+      if (request !== undefined) {
+        const principal = this.host.getRequestPrincipal(request);
+        if (principal?.role === 'user') {
+          const visible = await this.listDevices(request);
+          const first = visible.find((d) => d.online && d.hasTerminalPlugin);
+          if (first) targetDeviceId = first.id;
         }
       }
-      if (!permitted) {
-        throw new PierError(
-          'terminal_cwd_forbidden',
-          '目标工作目录不在允许访问的根目录范围内。',
-          403,
-        );
+      if (!targetDeviceId) {
+        targetDeviceId = (await this.resolveLocalDevice()).id;
       }
     }
-    return resolved;
+    return this.callNode<TerminalShellsResponse>(targetDeviceId, 'listShells', {}, request);
   }
 
-  issueStreamToken(term: ManagedTerminal): TerminalStreamTokenResponse {
+  get(termId: string): TrackedTerminal | undefined {
+    return this.sessions.get(termId);
+  }
+
+  require(termId: string): TrackedTerminal {
+    const found = this.sessions.get(termId);
+    if (!found) {
+      throw new PierError('terminal_not_found', '终端会话不存在或已关闭。', 404);
+    }
+    return found;
+  }
+
+  toPublicInfo(term: TrackedTerminal): TerminalSessionInfo {
+    const { requestedCwd: _ignored, ...rest } = term;
+    return { ...rest };
+  }
+
+  track(info: TerminalSessionInfo, device: { id: string; name: string }, requestedCwd?: string) {
+    const record: TrackedTerminal = {
+      ...info,
+      deviceId: info.deviceId ?? device.id,
+      deviceName: info.deviceName ?? device.name,
+      ...(requestedCwd && { requestedCwd }),
+    };
+    this.sessions.set(record.id, record);
+    return record;
+  }
+
+  updateFromNode(termId: string, patch: Partial<TerminalSessionInfo>) {
+    const existing = this.sessions.get(termId);
+    if (!existing) return;
+    Object.assign(existing, patch);
+  }
+
+  forget(termId: string, options: { silent?: boolean } = {}): TrackedTerminal | undefined {
+    const existing = this.sessions.get(termId);
+    if (!existing) return undefined;
+    this.sessions.delete(termId);
+    this.revokeTokensForTerminal(termId);
+    for (const bridge of [...this.sseBridges]) {
+      if (bridge.termId === termId) bridge.close();
+    }
+    if (!options.silent) {
+      this.emitEventSafe({
+        type: 'session.closed',
+        resourceId: existing.id,
+        ...(existing.sessionId && { sessionId: existing.sessionId }),
+        ownerId: existing.ownerId,
+      });
+    }
+    return existing;
+  }
+
+  findReusable(opts: {
+    ownerId: string;
+    deviceId: string;
+    sessionId?: string;
+    cwd?: string;
+  }): TrackedTerminal | undefined {
+    for (const term of this.sessions.values()) {
+      if (term.status !== 'running') continue;
+      if (term.ownerId !== opts.ownerId) continue;
+      if (term.deviceId !== opts.deviceId) continue;
+      const cwdMatches = !opts.cwd || term.cwd === opts.cwd || term.requestedCwd === opts.cwd;
+      if (opts.sessionId) {
+        if (term.sessionId === opts.sessionId && cwdMatches) return term;
+      } else if (!term.sessionId && cwdMatches) {
+        return term;
+      }
+    }
+    return undefined;
+  }
+
+  async reconcileSessions(): Promise<TrackedTerminal[]> {
+    if (!this.sessions.size) return [];
+    const devices = await this.host.listDevices();
+    const onlineById = new Map(devices.map((d) => [d.id, d.online]));
+    const devicesToProbe = new Set<string>();
+
+    for (const [termId, term] of [...this.sessions.entries()]) {
+      if (!onlineById.get(term.deviceId)) {
+        this.forget(termId);
+      } else {
+        devicesToProbe.add(term.deviceId);
+      }
+    }
+
+    await Promise.all(
+      [...devicesToProbe].map(async (deviceId) => {
+        try {
+          const res = await this.host.callDevicePlugin<{ terminals: TerminalSessionInfo[] }>(
+            deviceId,
+            'terminal',
+            'listPtys',
+            { includeExited: true },
+            { timeoutMs: 5_000 },
+          );
+          const liveById = new Map(res.terminals.map((t) => [t.id, t]));
+          for (const [termId, tracked] of [...this.sessions.entries()]) {
+            if (tracked.deviceId !== deviceId) continue;
+            const live = liveById.get(termId);
+            if (!live) {
+              this.forget(termId);
+            } else {
+              this.updateFromNode(termId, live);
+            }
+          }
+        } catch {
+          // If the device went offline mid-probe, drop stale entries for that device.
+          const refreshed = await this.host.listDevices().catch(() => []);
+          const stillOnline = refreshed.find((d) => d.id === deviceId)?.online === true;
+          if (!stillOnline) {
+            for (const [termId, tracked] of [...this.sessions.entries()]) {
+              if (tracked.deviceId === deviceId) this.forget(termId);
+            }
+          }
+        }
+      }),
+    );
+
+    return [...this.sessions.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async refreshOne(term: TrackedTerminal): Promise<TrackedTerminal> {
+    try {
+      const res = await this.host.callDevicePlugin<{ terminal: TerminalSessionInfo }>(
+        term.deviceId,
+        'terminal',
+        'getPty',
+        { termId: term.id },
+        { timeoutMs: 5_000 },
+      );
+      this.updateFromNode(term.id, res.terminal);
+      return this.sessions.get(term.id) ?? term;
+    } catch (err) {
+      if (err instanceof PierError && (err.status === 404 || err.code === 'device_offline')) {
+        this.forget(term.id);
+        throw new PierError('terminal_not_found', '终端会话不存在或已关闭。', 404);
+      }
+      throw err;
+    }
+  }
+
+  issueStreamToken(term: TrackedTerminal): TerminalStreamTokenResponse {
     const raw = randomBytes(32).toString('base64url');
     const key = createHash('sha256').update(raw).digest('hex');
     const expiresAt = Date.now() + this.streamTokenTtlMs;
@@ -293,7 +421,7 @@ export class TerminalManager {
     ) {
       return undefined;
     }
-    const term = this.terminals.get(termId);
+    const term = this.sessions.get(termId);
     if (!term || term.ownerId !== record.ownerId) {
       this.streamTokens.delete(key);
       return undefined;
@@ -307,206 +435,51 @@ export class TerminalManager {
     }
   }
 
-  listAll(): ManagedTerminal[] {
-    return [...this.terminals.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  get(termId: string): ManagedTerminal | undefined {
-    return this.terminals.get(termId);
-  }
-
-  require(termId: string): ManagedTerminal {
-    const found = this.terminals.get(termId);
-    if (!found) {
-      throw new PierError('terminal_not_found', '终端会话不存在或已关闭。', 404);
-    }
-    return found;
-  }
-
-  info(term: ManagedTerminal): TerminalSessionInfo {
-    return this.toInfo(term);
-  }
-
-  findReusable(opts: {
-    ownerId: string;
-    sessionId?: string;
-    cwd: string;
-  }): ManagedTerminal | undefined {
-    for (const term of this.terminals.values()) {
-      if (term.status !== 'running') continue;
-      if (term.ownerId !== opts.ownerId) continue;
-      if (opts.sessionId) {
-        if (term.sessionId === opts.sessionId && term.cwd === opts.cwd) return term;
-      } else if (!term.sessionId && term.cwd === opts.cwd) {
-        return term;
-      }
-    }
-    return undefined;
-  }
-
-  create(params: {
-    id: string;
-    ownerId: string;
-    sessionId?: string;
-    cwd: string;
-    cols: number;
-    rows: number;
-    title?: string;
-  }): ManagedTerminal {
-    if (this.closed) {
-      throw new PierError('terminal_closing', '终端服务正在关闭，无法新建会话。', 503);
-    }
-    let ownerRunning = 0;
-    let totalRunning = 0;
-    for (const existing of this.terminals.values()) {
-      if (existing.status !== 'running') continue;
-      totalRunning += 1;
-      if (existing.ownerId === params.ownerId) ownerRunning += 1;
-    }
-    if (ownerRunning >= this.maxSessionsPerUser) {
-      throw new PierError(
-        'terminal_limit_exceeded',
-        `当前用户并发终端数量已达上限（${this.maxSessionsPerUser}），请先关闭闲置终端。`,
-        429,
-      );
-    }
-    if (totalRunning >= this.maxTotalSessions) {
-      throw new PierError(
-        'terminal_limit_exceeded',
-        `服务端并发终端总数已达上限（${this.maxTotalSessions}），请稍后重试。`,
-        429,
-      );
-    }
-
-    const pty = spawnPortablePty({
-      cwd: params.cwd,
-      cols: params.cols,
-      rows: params.rows,
-      shell: this.shell,
-      backend: this.ptyBackend,
-    });
-    const now = Date.now();
-    const iso = new Date(now).toISOString();
-    const fallbackTitle = basename(params.cwd) || params.cwd;
-    const term: ManagedTerminal = {
-      id: params.id,
-      ownerId: params.ownerId,
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      title: (params.title?.trim() || fallbackTitle).slice(0, terminalLimits.maxTitleChars),
-      backend: pty.backend,
-      cols: params.cols,
-      rows: params.rows,
-      status: 'running',
-      createdAt: iso,
-      lastActivityAt: iso,
-      lastActivityMs: now,
-      exitCode: null,
-      signal: null,
-      pty,
-      seq: 0,
-      scrollback: [],
-      scrollbackBytes: 0,
-      subscribers: new Set(),
-    };
-
-    this.terminals.set(term.id, term);
-
-    pty.onData((chunk) => {
-      if (!this.terminals.has(term.id)) return;
-      this.touch(term);
-      const item: TerminalChunkEvent = {
-        seq: ++term.seq,
-        data: chunk,
-        ts: term.lastActivityAt,
-      };
-      const bytes = Buffer.byteLength(chunk, 'utf8');
-      term.scrollback.push(item);
-      term.scrollbackBytes += bytes;
-      while (term.scrollbackBytes > this.maxScrollbackBytes && term.scrollback.length > 1) {
-        const dropped = term.scrollback.shift()!;
-        term.scrollbackBytes -= Buffer.byteLength(dropped.data, 'utf8');
-      }
-      for (const sub of [...term.subscribers]) {
-        sub.send('data', item, String(item.seq));
-      }
-    });
-
-    pty.onExit(({ exitCode, signal }) => {
-      if (term.status === 'exited') return;
-      term.status = 'exited';
-      term.exitCode = exitCode;
-      term.signal = signal;
-      term.exitedAt = new Date().toISOString();
-      this.touch(term);
-      const exitPayload: TerminalExitEvent = {
+  issueWsTicket(req: FastifyRequest, term: TrackedTerminal): TerminalWsTicketResponse {
+    const issued = this.host.issueStreamTicket({
+      request: req,
+      deviceId: term.deviceId,
+      resource: {
+        type: 'terminal',
+        id: term.id,
+        ownerId: term.ownerId,
+      },
+      metadata: {
         termId: term.id,
-        exitCode,
-        signal,
-        exitedAt: term.exitedAt,
-      };
-      for (const sub of [...term.subscribers]) {
-        sub.send('exit', exitPayload);
-        sub.close();
-      }
-      term.subscribers.clear();
-      if (!this.closed && this.terminals.has(term.id)) {
-        this.emitEventSafe({
-          type: 'session.exited',
-          resourceId: term.id,
-          ...(term.sessionId && { sessionId: term.sessionId }),
-          ownerId: term.ownerId,
-          payload: { exitCode, signal },
-        });
-      }
+        deviceId: term.deviceId,
+        ownerId: term.ownerId,
+        closeOnDisconnect: true,
+      },
+      ttlMs: terminalLimits.defaultWsTicketTtlMs,
     });
-
-    this.emitEventSafe({
-      type: 'session.started',
-      resourceId: term.id,
-      ...(term.sessionId && { sessionId: term.sessionId }),
-      ownerId: term.ownerId,
-      payload: { cwd: term.cwd, backend: term.backend },
-    });
-
-    return term;
+    return {
+      termId: term.id,
+      deviceId: term.deviceId,
+      ticket: issued.ticket,
+      expiresAt: issued.expiresAt,
+      ttlMs: issued.ttlMs,
+      wsPath: TERMINAL_WS_PATH,
+    };
   }
 
-  writeInput(term: ManagedTerminal, data: string): number {
-    if (term.status !== 'running') {
-      throw new PierError('terminal_exited', '终端会话已退出，无法继续输入。', 409);
-    }
-    const bytes = Buffer.byteLength(data, 'utf8');
-    if (bytes > terminalLimits.maxInputBytes) {
-      throw new PierError('invalid_request', '单次输入内容过长。', 400);
-    }
-    this.touch(term);
-    term.pty.write(data);
-    return bytes;
-  }
-
-  resize(term: ManagedTerminal, cols: number, rows: number) {
-    if (term.status !== 'running') {
-      throw new PierError('terminal_exited', '终端会话已退出，无法调整尺寸。', 409);
-    }
-    term.cols = clampCols(cols);
-    term.rows = clampRows(rows);
-    this.touch(term);
-    term.pty.resize(term.cols, term.rows);
-    const resizePayload: TerminalResizeEvent = { cols: term.cols, rows: term.rows };
-    for (const sub of [...term.subscribers]) {
-      sub.send('resize', resizePayload);
-    }
-    return resizePayload;
-  }
-
-  attachStream(
-    term: ManagedTerminal,
+  async attachSseStream(
+    term: TrackedTerminal,
     req: FastifyRequest,
     reply: FastifyReply,
     afterSeq: number,
-  ): void {
-    this.touch(term);
+  ): Promise<void> {
+    const abort = new AbortController();
+    const deviceStream = await this.openNodeStream(
+      term.deviceId,
+      {
+        termId: term.id,
+        afterSeq,
+        replay: true,
+        closeOnDisconnect: false,
+      },
+      { signal: abort.signal },
+    );
+
     const existingHeaders = reply.getHeaders();
     const outHeaders: Record<string, string | string[] | number> = {};
     for (const [k, v] of Object.entries(existingHeaders)) {
@@ -518,86 +491,335 @@ export class TerminalManager {
     outHeaders['x-accel-buffering'] = 'no';
 
     reply.hijack();
-    const res = reply.raw;
+    const res: ServerResponse = reply.raw;
     res.writeHead(200, outHeaders);
     res.flushHeaders?.();
 
-    const subscriber: StreamSubscriber = {
-      res,
-      closed: false,
-      heartbeat: setInterval(() => {
-        if (subscriber.closed || res.writableEnded || res.destroyed) {
-          subscriber.close();
-          return;
-        }
-        try {
-          res.write(': keepalive\n\n');
-        } catch {
-          subscriber.close();
-        }
-      }, 20_000),
-      send(event, payload, id) {
-        if (subscriber.closed || res.writableEnded || res.destroyed) return;
-        try {
-          res.write(formatSseFrame(event, payload, id));
-        } catch {
-          subscriber.close();
-        }
-      },
-      close() {
-        if (subscriber.closed) return;
-        subscriber.closed = true;
-        clearInterval(subscriber.heartbeat);
-        term.subscribers.delete(subscriber);
-        if (!res.writableEnded && !res.destroyed) {
-          try {
-            res.end();
-          } catch {
-            /* ignore */
-          }
-        }
-      },
-    };
-    subscriber.heartbeat.unref();
+    const decoder = new StringDecoder('utf8');
+    let closed = false;
+    let seq = afterSeq;
 
-    const readyPayload: TerminalReadyEvent = {
-      termId: term.id,
-      status: term.status,
-      cwd: term.cwd,
-      cols: term.cols,
-      rows: term.rows,
-      backend: term.backend,
-      seq: term.seq,
-      exitCode: term.exitCode,
-      signal: term.signal,
-    };
-    subscriber.send('ready', readyPayload, String(term.seq));
-
-    for (const item of term.scrollback) {
-      if (item.seq > afterSeq) {
-        subscriber.send('data', item, String(item.seq));
+    const sendFrame = (event: string, payload: unknown, id?: string) => {
+      if (closed || res.writableEnded || res.destroyed) return;
+      try {
+        res.write(formatSseFrame(event, payload, id));
+      } catch {
+        closeBridge();
       }
-    }
+    };
 
-    if (term.status === 'exited') {
-      const exitPayload: TerminalExitEvent = {
-        termId: term.id,
-        exitCode: term.exitCode,
-        signal: term.signal,
-        exitedAt: term.exitedAt ?? new Date().toISOString(),
+    const heartbeat = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed) {
+        closeBridge();
+        return;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        closeBridge();
+      }
+    }, 20_000);
+    heartbeat.unref();
+
+    const bridge: ActiveSseBridge = {
+      termId: term.id,
+      close: () => closeBridge(),
+    };
+
+    const closeBridge = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      this.sseBridges.delete(bridge);
+      abort.abort();
+      if (!deviceStream.closed) deviceStream.close(1000, 'sse closed');
+      const trailing = decoder.end();
+      if (trailing && !res.writableEnded && !res.destroyed) {
+        try {
+          const item: TerminalChunkEvent = {
+            seq: ++seq,
+            data: trailing,
+            ts: new Date().toISOString(),
+          };
+          res.write(formatSseFrame('data', item, String(item.seq)));
+        } catch {
+          /* ignore */
+        }
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    this.sseBridges.add(bridge);
+
+    deviceStream.onControl((msg) => {
+      if (closed) return;
+      if (msg.type === 'ready' && msg.payload) {
+        const ready = msg.payload as unknown as TerminalReadyEvent;
+        this.updateFromNode(term.id, {
+          status: ready.status,
+          cols: ready.cols,
+          rows: ready.rows,
+          exitCode: ready.exitCode,
+          signal: ready.signal,
+        });
+        sendFrame('ready', ready, String(ready.seq));
+      } else if (msg.type === 'resize' && msg.payload) {
+        const size = msg.payload as unknown as TerminalResizeEvent;
+        this.updateFromNode(term.id, { cols: size.cols, rows: size.rows });
+        sendFrame('resize', size);
+      } else if (msg.type === 'exit' && msg.payload) {
+        const exited = msg.payload as unknown as TerminalExitEvent;
+        this.updateFromNode(term.id, {
+          status: 'exited',
+          exitCode: exited.exitCode,
+          signal: exited.signal,
+          exitedAt: exited.exitedAt,
+        });
+        this.emitEventSafe({
+          type: 'session.exited',
+          resourceId: term.id,
+          ...(term.sessionId && { sessionId: term.sessionId }),
+          ownerId: term.ownerId,
+          payload: { exitCode: exited.exitCode, signal: exited.signal },
+        });
+        sendFrame('exit', exited);
+        closeBridge();
+      } else if (msg.type === 'error') {
+        closeBridge();
+      }
+    });
+
+    deviceStream.onData((chunk) => {
+      if (closed) return;
+      const text = typeof chunk === 'string' ? chunk : decoder.write(Buffer.from(chunk));
+      if (!text) return;
+      const item: TerminalChunkEvent = {
+        seq: ++seq,
+        data: text,
+        ts: new Date().toISOString(),
       };
-      subscriber.send('exit', exitPayload);
-      subscriber.close();
+      sendFrame('data', item, String(item.seq));
+    });
+
+    deviceStream.onClose(() => closeBridge());
+    req.raw.once('close', () => closeBridge());
+    res.once('close', () => closeBridge());
+    res.once('error', () => closeBridge());
+  }
+
+  async handleWebSocket(conn: PierPluginWebSocketConnection): Promise<void> {
+    const meta = conn.ticket?.metadata;
+    const termId = typeof meta?.termId === 'string' ? meta.termId : '';
+    const record = termId ? this.sessions.get(termId) : undefined;
+    if (!record) {
+      conn.close(4004, 'terminal not found');
       return;
     }
 
-    term.subscribers.add(subscriber);
-    req.raw.once('close', () => subscriber.close());
-    res.once('close', () => subscriber.close());
-    res.once('error', () => subscriber.close());
+    const targetDeviceId = conn.deviceId || record.deviceId;
+    const closeOnDisconnect = meta?.closeOnDisconnect !== false;
+    const sock = conn.socket as WsSocketLike;
+
+    let stream: PierDeviceStream | undefined;
+    let cleaned = false;
+    let inboundPaused = false;
+
+    const sendJson = (payload: Record<string, unknown>) => {
+      if (cleaned || sock.readyState !== WS_OPEN) return;
+      try {
+        sock.send(JSON.stringify(payload), { binary: false });
+      } catch {
+        conn.close(1011, 'ws write error');
+      }
+    };
+
+    const cleanup = (fromClientOrRevoke: boolean) => {
+      if (cleaned) return;
+      cleaned = true;
+      if (stream && !stream.closed) {
+        stream.close(1000, fromClientOrRevoke ? 'client ws closed' : 'device stream closed');
+      }
+      if (closeOnDisconnect) {
+        this.forget(record.id);
+        // If stream never finished opening before WS closed, still ensure PTY is reaped.
+        if (!stream) {
+          void this.host
+            .callDevicePlugin(targetDeviceId, 'terminal', 'closePty', { termId: record.id })
+            .catch(() => {
+              /* ignore if device offline or already closed */
+            });
+        }
+      }
+    };
+
+    conn.onClose(() => {
+      cleanup(true);
+    });
+
+    try {
+      stream = await this.openNodeStream(
+        targetDeviceId,
+        {
+          termId: record.id,
+          afterSeq: 0,
+          replay: true,
+          closeOnDisconnect,
+        },
+        {
+          request: conn.request,
+          signal: conn.signal,
+        },
+      );
+    } catch (err) {
+      const code = err instanceof PierError ? err.code : 'stream_open_failed';
+      const message = err instanceof Error ? err.message : '无法建立终端数据流隧道。';
+      sendJson({ type: 'error', code, message });
+      cleanup(false);
+      conn.close(4002, code);
+      return;
+    }
+
+    if (cleaned || conn.signal.aborted) {
+      cleanup(true);
+      return;
+    }
+
+    stream.onData((data) => {
+      if (cleaned || sock.readyState !== WS_OPEN) return;
+      const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
+      if (!buf.byteLength) return;
+      if (sock.bufferedAmount >= WS_BACKPRESSURE_HIGH && !inboundPaused) {
+        inboundPaused = true;
+        stream?.pause();
+      }
+      try {
+        sock.send(buf, { binary: true }, () => {
+          if (inboundPaused && sock.bufferedAmount <= WS_BACKPRESSURE_LOW) {
+            inboundPaused = false;
+            stream?.resume();
+          }
+        });
+      } catch {
+        conn.close(1011, 'ws write error');
+      }
+    });
+
+    stream.onControl((msg) => {
+      if (cleaned) return;
+      if (msg.type === 'ready' && msg.payload) {
+        this.updateFromNode(record.id, {
+          status: msg.payload.status as 'running' | 'exited',
+          cols: Number(msg.payload.cols ?? record.cols),
+          rows: Number(msg.payload.rows ?? record.rows),
+          exitCode: (msg.payload.exitCode as number | null | undefined) ?? null,
+          signal: (msg.payload.signal as string | null | undefined) ?? null,
+        });
+      } else if (msg.type === 'resize' && msg.payload) {
+        this.updateFromNode(record.id, {
+          cols: Number(msg.payload.cols ?? record.cols),
+          rows: Number(msg.payload.rows ?? record.rows),
+        });
+      } else if (msg.type === 'exit' && msg.payload) {
+        const exited = msg.payload as unknown as TerminalExitEvent;
+        this.updateFromNode(record.id, {
+          status: 'exited',
+          exitCode: exited.exitCode,
+          signal: exited.signal,
+          exitedAt: exited.exitedAt,
+        });
+        this.emitEventSafe({
+          type: 'session.exited',
+          resourceId: record.id,
+          ...(record.sessionId && { sessionId: record.sessionId }),
+          ownerId: record.ownerId,
+          payload: { exitCode: exited.exitCode, signal: exited.signal },
+        });
+      }
+      sendJson({ type: msg.type, ...(msg.payload ?? {}) });
+    });
+
+    stream.onClose((info) => {
+      cleanup(false);
+      conn.close(info.code || 1000, info.reason || 'stream closed');
+    });
+
+    sock.on('message', (raw, isBinary) => {
+      if (cleaned || !stream || stream.closed) return;
+      if (isBinary) {
+        const buf = toBuffer(raw);
+        if (!buf.byteLength || buf.byteLength > terminalLimits.maxInputBytes) return;
+        try {
+          stream.send(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+        } catch {
+          conn.close(1011, 'stream backpressure overflow');
+        }
+        return;
+      }
+
+      const text = typeof raw === 'string' ? raw : toBuffer(raw).toString('utf8');
+      if (!text) return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') return;
+
+      if (parsed.type === 'input' && typeof parsed.data === 'string' && parsed.data.length > 0) {
+        const buf = Buffer.from(parsed.data, 'utf8');
+        if (buf.byteLength <= terminalLimits.maxInputBytes) {
+          try {
+            stream.send(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+          } catch {
+            conn.close(1011, 'stream backpressure overflow');
+          }
+        }
+      } else if (
+        parsed.type === 'resize' &&
+        typeof parsed.cols === 'number' &&
+        typeof parsed.rows === 'number'
+      ) {
+        const cols = clampCols(parsed.cols);
+        const rows = clampRows(parsed.rows);
+        this.updateFromNode(record.id, { cols, rows });
+        stream.sendControl({ type: 'resize', payload: { cols, rows } });
+      } else if (parsed.type === 'signal' && isValidSignal(parsed.signal)) {
+        stream.sendControl({ type: 'signal', payload: { signal: parsed.signal } });
+      } else if (parsed.type === 'ping') {
+        const ts = typeof parsed.ts === 'number' ? parsed.ts : Date.now();
+        stream.sendControl({ type: 'ping', payload: { ts } });
+      } else if (parsed.type === 'close') {
+        stream.sendControl({ type: 'close' });
+        cleanup(true);
+        conn.close(1000, 'terminal closed');
+      }
+    });
   }
 
-  private emitEventSafe(event: Parameters<PierPluginServerHost['emitPluginEvent']>[0]) {
+  async closeTerminal(
+    termId: string,
+    options: { request?: unknown; silent?: boolean } = {},
+  ): Promise<boolean> {
+    const existing = this.sessions.get(termId);
+    if (!existing) return false;
+    this.wsHandle?.revoke((info) => info.metadata?.termId === termId, 'terminal closed');
+    this.forget(termId, { silent: options.silent });
+    try {
+      await this.callNode(existing.deviceId, 'closePty', { termId }, options.request, 5_000);
+    } catch {
+      /* ignore if device already offline or PTY already closed */
+    }
+    return true;
+  }
+
+  emitEventSafe(event: Parameters<PierPluginServerHost['emitPluginEvent']>[0]) {
     if (this.closed) return;
     try {
       this.host.emitPluginEvent(event);
@@ -606,59 +828,36 @@ export class TerminalManager {
     }
   }
 
-  async closeTerminal(termId: string, options: { silent?: boolean } = {}): Promise<boolean> {
-    const term = this.terminals.get(termId);
-    if (!term) return false;
-    this.terminals.delete(termId);
-    this.revokeTokensForTerminal(termId);
-    for (const sub of [...term.subscribers]) {
-      sub.close();
-    }
-    term.subscribers.clear();
-    const task = term.pty.close();
-    this.pendingCloses.add(task);
-    try {
-      await task;
-    } finally {
-      this.pendingCloses.delete(task);
-    }
-    if (!options.silent) {
-      this.emitEventSafe({
-        type: 'session.closed',
-        resourceId: term.id,
-        ...(term.sessionId && { sessionId: term.sessionId }),
-        ownerId: term.ownerId,
-      });
-    }
-    return true;
-  }
-
-  private async reapIdleAndExpired() {
-    const now = Date.now();
-    for (const [key, record] of this.streamTokens) {
-      if (record.expiresAt <= now) this.streamTokens.delete(key);
-    }
-    const staleIds: string[] = [];
-    for (const term of this.terminals.values()) {
-      if (now - term.lastActivityMs > this.idleTimeoutMs) {
-        staleIds.push(term.id);
-      }
-    }
-    for (const termId of staleIds) {
-      this.host.log('info', 'pier.terminal.reap_idle', { termId });
-      await this.closeTerminal(termId);
-    }
-  }
-
   async closeAll(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
-    clearInterval(this.reaperTimer);
+    this.wsHandle?.revoke(undefined, 'server stopping');
+    for (const bridge of [...this.sseBridges]) {
+      bridge.close();
+    }
+    this.sseBridges.clear();
+    for (const stream of [...this.activeDeviceStreams]) {
+      stream.close(1001, 'server stopping');
+    }
+    this.activeDeviceStreams.clear();
     this.streamTokens.clear();
-    const ids = [...this.terminals.keys()];
-    await Promise.all([
-      ...ids.map((id) => this.closeTerminal(id, { silent: true })),
-      ...[...this.pendingCloses],
-    ]);
+    const entries = [...this.sessions.values()];
+    this.sessions.clear();
+    await Promise.all(
+      entries.map((entry) =>
+        this.host
+          .callDevicePlugin(
+            entry.deviceId,
+            'terminal',
+            'closePty',
+            { termId: entry.id },
+            { timeoutMs: 3_000 },
+          )
+          .catch(() => {
+            /* ignore teardown errors during server shutdown */
+          }),
+      ),
+    );
   }
 }
 
@@ -669,7 +868,7 @@ export function registerTerminalServer(
   const manager = new TerminalManager(host, options);
   const streamGrants = new WeakMap<object, StreamTokenRecord>();
 
-  async function assertTerminalAccess(req: FastifyRequest, term: ManagedTerminal): Promise<void> {
+  async function assertTerminalAccess(req: FastifyRequest, term: TrackedTerminal): Promise<void> {
     const principal = host.getRequestPrincipal(req);
     if (!principal) {
       throw new PierError('terminal_access_denied', '无权访问此终端会话。', 403);
@@ -684,16 +883,70 @@ export function registerTerminalServer(
     }
   }
 
+  const wsHandle = host.registerWebSocket('/ws', (conn) => manager.handleWebSocket(conn), {
+    allowUserPrincipals: true,
+    requireTicket: true,
+    resourceAction: 'manage',
+    async authorize(ctx) {
+      const meta = ctx.ticket?.metadata;
+      const termId = typeof meta?.termId === 'string' ? meta.termId : '';
+      if (!termId) return false;
+      const record = manager.get(termId);
+      if (!record) return false;
+      if (ctx.ticket?.deviceId && record.deviceId !== ctx.ticket.deviceId) {
+        return false;
+      }
+      if (ctx.principal.role === 'admin') return true;
+      return ctx.authorizeResource('manage', {
+        type: 'terminal',
+        id: record.id,
+        ownerId: record.ownerId,
+      });
+    },
+  });
+  manager.bindWebSocketHandle(wsHandle);
+
   host.registerRoutes(
     (rawApi) => {
       const api = rawApi as FastifyInstance;
 
-      // Ensure open SSE streams & PTY child processes are closed before Fastify waits on active sockets.
+      // Ensure open SSE/WS streams & PTY child processes are closed before Fastify waits on active sockets.
       api.addHook('preClose', async () => {
         await manager.closeAll();
       });
 
-      api.get<{ Querystring: { sessionId?: string; includeExited?: string } }>(
+      api.get('/plugins/terminal/devices', async (req) => {
+        const principal = host.getRequestPrincipal(req);
+        if (!principal) {
+          throw new PierError('terminal_access_denied', '无权访问设备列表。', 403);
+        }
+        const devices = await manager.listDevices(req);
+        return { devices };
+      });
+
+      api.get<{ Querystring: { deviceId?: string } }>(
+        '/plugins/terminal/shells',
+        {
+          schema: {
+            querystring: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 200 },
+              },
+            },
+          },
+        },
+        async (req) => {
+          const principal = host.getRequestPrincipal(req);
+          if (!principal) {
+            throw new PierError('terminal_access_denied', '无权查询设备 Shell 列表。', 403);
+          }
+          return manager.listShells(req.query.deviceId, req);
+        },
+      );
+
+      api.get<{ Querystring: { deviceId?: string; sessionId?: string; includeExited?: string } }>(
         '/plugins/terminal/sessions',
         {
           schema: {
@@ -701,6 +954,7 @@ export function registerTerminalServer(
               type: 'object',
               additionalProperties: false,
               properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 200 },
                 sessionId: { type: 'string', minLength: 1, maxLength: 200 },
                 includeExited: { type: 'string', enum: ['0', '1', 'true', 'false'] },
               },
@@ -716,8 +970,10 @@ export function registerTerminalServer(
             req.query.includeExited === undefined ||
             req.query.includeExited === '1' ||
             req.query.includeExited === 'true';
+          const reconciled = await manager.reconcileSessions();
           const visible: TerminalSessionInfo[] = [];
-          for (const term of manager.listAll()) {
+          for (const term of reconciled) {
+            if (req.query.deviceId && term.deviceId !== req.query.deviceId) continue;
             if (req.query.sessionId && term.sessionId !== req.query.sessionId) continue;
             if (!includeExited && term.status !== 'running') continue;
             const allowed = await host.authorizeResource(req, 'manage', {
@@ -725,7 +981,7 @@ export function registerTerminalServer(
               id: term.id,
               ownerId: term.ownerId,
             });
-            if (allowed) visible.push(manager.info(term));
+            if (allowed) visible.push(manager.toPublicInfo(term));
           }
           return { terminals: visible };
         },
@@ -739,8 +995,10 @@ export function registerTerminalServer(
               type: 'object',
               additionalProperties: false,
               properties: {
+                deviceId: { type: 'string', minLength: 1, maxLength: 200 },
                 sessionId: { type: 'string', minLength: 1, maxLength: 200 },
                 cwd: { type: 'string', minLength: 1, maxLength: 2048 },
+                shell: { type: 'string', minLength: 1, maxLength: 512 },
                 cols: {
                   type: 'integer',
                   minimum: terminalLimits.minCols,
@@ -773,6 +1031,7 @@ export function registerTerminalServer(
             ownerId = ownerId || principal.id;
           }
 
+          let targetDeviceId = req.body.deviceId?.trim();
           let targetSessionCwd: string | undefined;
           let targetTitle = req.body.title;
           if (req.body.sessionId) {
@@ -781,46 +1040,42 @@ export function registerTerminalServer(
             if (!found) {
               throw new PierError('session_not_found', '目标会话不存在，无法绑定终端。', 404);
             }
+            if (principal.role === 'user') {
+              const canReadSession = await host.authorizeSession(req, 'read', found.id);
+              if (!canReadSession) {
+                throw new PierError('terminal_access_denied', '无权绑定目标会话。', 403);
+              }
+            }
+            if (!targetDeviceId && found.device?.id) {
+              targetDeviceId = found.device.id;
+            }
             targetSessionCwd = found.cwd;
             if (!targetTitle && found.title) {
               targetTitle = found.title;
             }
           }
 
-          const rawCwd = req.body.cwd ?? targetSessionCwd;
-          if (!rawCwd) {
+          const localDevice = await manager.resolveLocalDevice();
+          if (!targetDeviceId) {
+            targetDeviceId = localDevice.id;
+          }
+
+          const rawCwd = req.body.cwd?.trim() || targetSessionCwd?.trim();
+          if (!rawCwd && !req.body.deviceId) {
             throw new PierError(
               'invalid_request',
               '启动终端必须提供有效的 sessionId 或 cwd 目录。',
               400,
             );
           }
-          const resolvedCwd = await manager.validateCwd(rawCwd);
-
-          // If both sessionId and explicit cwd were passed and the session cwd exists locally,
-          // ensure requested cwd stays inside the session's workspace root.
-          if (req.body.sessionId && req.body.cwd && targetSessionCwd) {
-            let realSessionCwd: string | undefined;
-            try {
-              realSessionCwd = await realpath(targetSessionCwd);
-            } catch {
-              realSessionCwd = undefined;
-            }
-            if (realSessionCwd && !isPathInside(resolvedCwd, realSessionCwd)) {
-              throw new PierError(
-                'terminal_cwd_mismatch',
-                '指定工作目录超出目标会话目录范围。',
-                403,
-              );
-            }
-          }
 
           const shouldReuse = req.body.reuse ?? Boolean(req.body.sessionId);
           if (shouldReuse) {
             const existing = manager.findReusable({
               ownerId,
+              deviceId: targetDeviceId,
               sessionId: req.body.sessionId,
-              cwd: resolvedCwd,
+              cwd: rawCwd,
             });
             if (existing) {
               const allowed = await host.authorizeResource(req, 'manage', {
@@ -829,14 +1084,25 @@ export function registerTerminalServer(
                 ownerId: existing.ownerId,
               });
               if (allowed) {
-                const token = manager.issueStreamToken(existing);
-                const payload: CreateTerminalResponse = {
-                  terminal: manager.info(existing),
-                  reused: true,
-                  streamToken: token.streamToken,
-                  streamExpiresAt: token.streamExpiresAt,
-                };
-                return reply.code(200).send(payload);
+                try {
+                  const live = await manager.refreshOne(existing);
+                  if (live.status === 'running') {
+                    const token = manager.issueStreamToken(live);
+                    const ws = manager.issueWsTicket(req, live);
+                    const payload: CreateTerminalResponse = {
+                      terminal: manager.toPublicInfo(live),
+                      reused: true,
+                      streamToken: token.streamToken,
+                      streamExpiresAt: token.streamExpiresAt,
+                      wsTicket: ws.ticket,
+                      wsExpiresAt: ws.expiresAt,
+                      wsPath: ws.wsPath,
+                    };
+                    return reply.code(200).send(payload);
+                  }
+                } catch {
+                  /* Stale terminal already reaped on node; proceed to create a new one. */
+                }
               }
             }
           }
@@ -851,21 +1117,52 @@ export function registerTerminalServer(
             throw new PierError('terminal_access_denied', '无权启动新的终端会话。', 403);
           }
 
-          const created = manager.create({
-            id: termId,
+          const createParams: NodeCreatePtyParams = {
+            termId,
             ownerId,
-            sessionId: req.body.sessionId,
-            cwd: resolvedCwd,
+            ...(req.body.sessionId && { sessionId: req.body.sessionId }),
+            ...(req.body.cwd && { cwd: req.body.cwd }),
+            ...(targetSessionCwd && { sessionCwd: targetSessionCwd }),
+            ...(req.body.shell && { shell: req.body.shell }),
             cols: clampCols(req.body.cols),
             rows: clampRows(req.body.rows),
-            title: targetTitle,
+            ...(targetTitle && { title: targetTitle }),
+          };
+
+          const createdInfo = await manager.callNode<TerminalSessionInfo>(
+            targetDeviceId,
+            'createPty',
+            createParams,
+            req,
+          );
+          const tracked = manager.track(
+            createdInfo,
+            { id: targetDeviceId, name: createdInfo.deviceName ?? localDevice.name },
+            rawCwd,
+          );
+
+          manager.emitEventSafe({
+            type: 'session.started',
+            resourceId: tracked.id,
+            ...(tracked.sessionId && { sessionId: tracked.sessionId }),
+            ownerId: tracked.ownerId,
+            payload: {
+              cwd: tracked.cwd,
+              backend: tracked.backend,
+              deviceId: tracked.deviceId,
+            },
           });
-          const token = manager.issueStreamToken(created);
+
+          const token = manager.issueStreamToken(tracked);
+          const ws = manager.issueWsTicket(req, tracked);
           const payload: CreateTerminalResponse = {
-            terminal: manager.info(created),
+            terminal: manager.toPublicInfo(tracked),
             reused: false,
             streamToken: token.streamToken,
             streamExpiresAt: token.streamExpiresAt,
+            wsTicket: ws.ticket,
+            wsExpiresAt: ws.expiresAt,
+            wsPath: ws.wsPath,
           };
           return reply.code(201).send(payload);
         },
@@ -877,7 +1174,18 @@ export function registerTerminalServer(
         async (req) => {
           const term = manager.require(req.params.termId);
           await assertTerminalAccess(req, term);
-          return { terminal: manager.info(term) };
+          const fresh = await manager.refreshOne(term);
+          return { terminal: manager.toPublicInfo(fresh) };
+        },
+      );
+
+      api.post<{ Params: { termId: string } }>(
+        '/plugins/terminal/sessions/:termId/ws-ticket',
+        { schema: { params: termIdParamSchema } },
+        async (req) => {
+          const term = manager.require(req.params.termId);
+          await assertTerminalAccess(req, term);
+          return manager.issueWsTicket(req, term);
         },
       );
 
@@ -922,7 +1230,7 @@ export function registerTerminalServer(
               ? headerLast
               : req.query.after;
           const afterSeq = rawAfter ? Number(rawAfter) : 0;
-          manager.attachStream(term, req, reply, afterSeq);
+          await manager.attachSseStream(term, req, reply, afterSeq);
         },
       );
 
@@ -944,8 +1252,12 @@ export function registerTerminalServer(
         async (req) => {
           const term = manager.require(req.params.termId);
           await assertTerminalAccess(req, term);
-          const bytes = manager.writeInput(term, req.body.data);
-          return { ok: true, bytes };
+          return manager.callNode<{ ok: true; bytes: number }>(
+            term.deviceId,
+            'writePty',
+            { termId: term.id, data: req.body.data },
+            req,
+          );
         },
       );
 
@@ -976,8 +1288,14 @@ export function registerTerminalServer(
         async (req) => {
           const term = manager.require(req.params.termId);
           await assertTerminalAccess(req, term);
-          const size = manager.resize(term, req.body.cols, req.body.rows);
-          return { ok: true, ...size };
+          const result = await manager.callNode<{ ok: true; cols: number; rows: number }>(
+            term.deviceId,
+            'resizePty',
+            { termId: term.id, cols: req.body.cols, rows: req.body.rows },
+            req,
+          );
+          manager.updateFromNode(term.id, { cols: result.cols, rows: result.rows });
+          return result;
         },
       );
 
@@ -987,7 +1305,7 @@ export function registerTerminalServer(
         async (req) => {
           const term = manager.require(req.params.termId);
           await assertTerminalAccess(req, term);
-          await manager.closeTerminal(term.id);
+          await manager.closeTerminal(term.id, { request: req });
           return { closed: true, termId: term.id };
         },
       );

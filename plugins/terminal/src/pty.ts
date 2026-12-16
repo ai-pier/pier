@@ -1,7 +1,9 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
+import { basename } from 'node:path';
 import { Writable } from 'node:stream';
-import type { TerminalBackend } from './model.ts';
+import { StringDecoder } from 'node:string_decoder';
+import type { TerminalBackend, TerminalShellInfo, TerminalSignal } from './model.ts';
 
 export interface SpawnPtyOptions {
   cwd: string;
@@ -14,14 +16,18 @@ export interface SpawnPtyOptions {
 
 export interface PtyProcess {
   readonly backend: TerminalBackend;
+  readonly shell: string;
   readonly pid?: number;
   readonly cols: number;
   readonly rows: number;
-  write(data: string | Buffer): void;
+  write(data: string | Uint8Array): void;
   resize(cols: number, rows: number): void;
-  signal(sig: 'SIGINT' | 'SIGTERM' | 'SIGKILL'): void;
+  signal(sig: TerminalSignal): void;
+  pause?(): void;
+  resume?(): void;
   close(): Promise<{ exitCode: number | null; signal: string | null }>;
   onData(listener: (chunk: string) => void): () => void;
+  onRawData(listener: (chunk: Buffer) => void): () => void;
   onExit(listener: (info: { exitCode: number | null; signal: string | null }) => void): () => void;
 }
 
@@ -31,6 +37,7 @@ import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
 shell = sys.argv[1]
 cols = max(20, min(400, int(sys.argv[2])))
 rows = max(5, min(200, int(sys.argv[3])))
+initial_ppid = os.getppid()
 
 master_fd, slave_fd = pty.openpty()
 try:
@@ -125,8 +132,6 @@ def collect_session_pids():
         stack = [pid]
         while stack:
             cur = stack.pop()
-            if cur in found and cur != pid:
-                pass
             for child_p in children_by_ppid.get(cur, ()):
                 if child_p not in found:
                     found.add(child_p)
@@ -136,7 +141,7 @@ def collect_session_pids():
     # Portable fallback (macOS/BSD): walk descendant PIDs via ps.
     try:
         import subprocess
-        out = subprocess.check_output(['ps', '-eo', 'pid=,ppid='], text=True, timeout=1.0)
+        out = subprocess.check_output(['ps', '-eo', 'pid=,ppid='], text=True, timeout=0.8)
         children_by_ppid = {}
         for line in out.splitlines():
             parts = line.split()
@@ -175,13 +180,13 @@ def terminate_child():
     if not reap_nowait() or targets:
         signal_all_session_targets(signal.SIGHUP, targets)
         signal_all_session_targets(signal.SIGTERM, targets)
-        deadline = time.monotonic() + 0.35
+        deadline = time.monotonic() + 0.25
         while time.monotonic() < deadline:
             shell_done = reap_nowait()
             targets = collect_session_pids()
             if shell_done and not targets:
                 return
-            time.sleep(0.02)
+            time.sleep(0.015)
         targets = collect_session_pids()
         signal_all_session_targets(signal.SIGKILL, targets)
         try:
@@ -250,13 +255,16 @@ def handle_ctrl_line(line):
 
 try:
     while not stopping:
+        if os.getppid() != initial_ppid:
+            stopping = True
+            break
         watch = [master_fd]
         if stdin_open:
             watch.append(0)
         if ctrl_open:
             watch.append(ctrl_fd)
         try:
-            readable, _, _ = select.select(watch, [], [], 0.15)
+            readable, _, _ = select.select(watch, [], [], 0.1)
         except InterruptedError:
             continue
         except OSError:
@@ -292,6 +300,8 @@ try:
                 cdata = os.read(ctrl_fd, 1024)
                 if not cdata:
                     ctrl_open = False
+                    stopping = True
+                    break
                 else:
                     ctrl_buf += cdata
                     while b'\n' in ctrl_buf:
@@ -299,6 +309,8 @@ try:
                         handle_ctrl_line(line.decode('utf-8', 'ignore'))
             except OSError:
                 ctrl_open = False
+                stopping = True
+                break
 
         if reap_nowait():
             # Drain any buffered bytes left in master_fd before exiting.
@@ -381,7 +393,8 @@ export function detectTerminalBackend(
   return 'pipe';
 }
 
-function isExecutable(file: string): boolean {
+export function isExecutableShell(file: string): boolean {
+  if (!file || file.includes('\0')) return false;
   try {
     accessSync(file, constants.X_OK);
     return true;
@@ -399,9 +412,58 @@ export function resolveShell(configured?: string, env: NodeJS.ProcessEnv = proce
     (item): item is string => typeof item === 'string' && item.trim().length > 0,
   );
   for (const candidate of candidates) {
-    if (isExecutable(candidate)) return candidate;
+    if (isExecutableShell(candidate)) return candidate;
   }
   return '/bin/sh';
+}
+
+export function listAvailableShells(
+  configured?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): TerminalShellInfo[] {
+  const defaultShell = resolveShell(configured, env);
+  if (process.platform === 'win32') {
+    const candidates = [configured?.trim(), env.COMSPEC, 'pwsh.exe', 'powershell.exe', 'cmd.exe'];
+    const seen = new Set<string>();
+    const out: TerminalShellInfo[] = [];
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      out.push({
+        path: candidate,
+        name: basename(candidate),
+        isDefault: candidate === defaultShell,
+      });
+    }
+    return out;
+  }
+  const candidates = [
+    configured?.trim(),
+    env.SHELL?.trim(),
+    '/bin/zsh',
+    '/usr/bin/zsh',
+    '/bin/bash',
+    '/usr/bin/bash',
+    '/usr/bin/fish',
+    '/opt/homebrew/bin/fish',
+    '/bin/sh',
+  ];
+  const seen = new Set<string>();
+  const out: TerminalShellInfo[] = [];
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    if (!isExecutableShell(candidate)) continue;
+    seen.add(candidate);
+    out.push({
+      path: candidate,
+      name: basename(candidate),
+      isDefault: candidate === defaultShell,
+    });
+  }
+  if (!out.length) {
+    out.push({ path: defaultShell, name: basename(defaultShell) || defaultShell, isDefault: true });
+  }
+  return out;
 }
 
 const REDACTED_ENV_KEYS = new Set([
@@ -500,9 +562,11 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
   });
 
   const dataListeners = new Set<(chunk: string) => void>();
+  const rawDataListeners = new Set<(chunk: Buffer) => void>();
   const exitListeners = new Set<
     (info: { exitCode: number | null; signal: string | null }) => void
   >();
+  const utf8Decoder = new StringDecoder('utf8');
   let exited = false;
   let exitInfo: { exitCode: number | null; signal: string | null } = {
     exitCode: null,
@@ -515,36 +579,47 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
     },
   );
 
-  const emitData = (chunk: Buffer | string) => {
-    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    if (!text) return;
-    for (const listener of [...dataListeners]) listener(text);
+  const emitChunk = (chunk: Buffer | string) => {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    if (!buf.byteLength) return;
+    for (const listener of [...rawDataListeners]) listener(buf);
+    if (dataListeners.size > 0) {
+      const text = typeof chunk === 'string' ? chunk : utf8Decoder.write(buf);
+      if (text) {
+        for (const listener of [...dataListeners]) listener(text);
+      }
+    }
   };
 
-  child.stdout?.on('data', emitData);
+  child.stdout?.on('data', emitChunk);
   if (backend !== 'python-pty') {
-    child.stderr?.on('data', emitData);
+    child.stderr?.on('data', emitChunk);
   } else {
     // Only forward stderr in python-pty if the bridge itself fails to spawn.
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      if (text.trim()) emitData(text);
+      if (text.trim()) emitChunk(chunk);
     });
   }
 
   const finalizeExit = (exitCode: number | null, signal: NodeJS.Signals | null) => {
     if (exited) return;
+    const trailing = utf8Decoder.end();
+    if (trailing && dataListeners.size > 0) {
+      for (const listener of [...dataListeners]) listener(trailing);
+    }
     exited = true;
     exitInfo = { exitCode, signal };
     resolveClosed(exitInfo);
     for (const listener of [...exitListeners]) listener(exitInfo);
     dataListeners.clear();
+    rawDataListeners.clear();
     exitListeners.clear();
   };
 
   child.on('exit', (code, sig) => finalizeExit(code, sig));
   child.on('error', (err) => {
-    emitData(`\r\n[terminal error] ${err.message}\r\n`);
+    emitChunk(`\r\n[terminal error] ${err.message}\r\n`);
     finalizeExit(1, null);
   });
 
@@ -552,6 +627,7 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
 
   return {
     backend,
+    shell,
     get pid() {
       return child.pid;
     },
@@ -563,8 +639,11 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
     },
     write(data) {
       if (exited || !child.stdin || child.stdin.destroyed) return;
-      const text = typeof data === 'string' ? data : data.toString('utf8');
       if (backend === 'pipe') {
+        const text =
+          typeof data === 'string'
+            ? data
+            : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
         // In pipe fallback mode, translate Ctrl+C (\x03) to SIGINT and CR to LF.
         if (text.includes('\x03')) {
           killProcessTree(child, 'SIGINT', detached);
@@ -575,7 +654,11 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
         child.stdin.write(text.replace(/\r/g, '\n'));
         return;
       }
-      child.stdin.write(data);
+      if (typeof data === 'string') {
+        child.stdin.write(data);
+      } else {
+        child.stdin.write(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+      }
     },
     resize(nextCols, nextRows) {
       cols = nextCols;
@@ -593,6 +676,12 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
         return;
       }
       killProcessTree(child, sig, detached);
+    },
+    pause() {
+      child.stdout?.pause();
+    },
+    resume() {
+      child.stdout?.resume();
     },
     close() {
       if (exited) return Promise.resolve(exitInfo);
@@ -612,14 +701,14 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
         }
         const escalate = setTimeout(() => {
           if (!exited) killProcessTree(child, 'SIGKILL', detached);
-        }, 700);
+        }, 450);
         escalate.unref();
         const hardTimeout = setTimeout(() => {
           if (!exited) {
             killProcessTree(child, 'SIGKILL', detached);
             finalizeExit(null, 'SIGKILL');
           }
-        }, 2_500);
+        }, 900);
         hardTimeout.unref();
         try {
           return await closedPromise;
@@ -634,6 +723,11 @@ export function spawnPortablePty(options: SpawnPtyOptions): PtyProcess {
       if (exited) return () => {};
       dataListeners.add(listener);
       return () => dataListeners.delete(listener);
+    },
+    onRawData(listener) {
+      if (exited) return () => {};
+      rawDataListeners.add(listener);
+      return () => rawDataListeners.delete(listener);
     },
     onExit(listener) {
       if (exited) {

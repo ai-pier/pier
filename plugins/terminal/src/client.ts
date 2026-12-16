@@ -1,8 +1,11 @@
 import type {
   CreateTerminalInput,
   CreateTerminalResponse,
+  TerminalDeviceInfo,
   TerminalSessionInfo,
+  TerminalShellsResponse,
   TerminalStreamTokenResponse,
+  TerminalWsTicketResponse,
 } from './model.ts';
 
 export interface TerminalJsonClient {
@@ -16,10 +19,35 @@ export class TerminalClient {
     this.api = api;
   }
 
+  async listDevices(options: { signal?: AbortSignal } = {}): Promise<TerminalDeviceInfo[]> {
+    const res = await this.api.requestJson<{ devices: TerminalDeviceInfo[] }>(
+      '/api/plugins/terminal/devices',
+      { signal: options.signal },
+    );
+    return res.devices;
+  }
+
+  listShells(
+    options: { deviceId?: string; signal?: AbortSignal } = {},
+  ): Promise<TerminalShellsResponse> {
+    const params = new URLSearchParams();
+    if (options.deviceId) params.set('deviceId', options.deviceId);
+    return this.api.requestJson<TerminalShellsResponse>(
+      '/api/plugins/terminal/shells' + (params.size ? '?' + params : ''),
+      { signal: options.signal },
+    );
+  }
+
   async listSessions(
-    options: { sessionId?: string; includeExited?: boolean; signal?: AbortSignal } = {},
+    options: {
+      deviceId?: string;
+      sessionId?: string;
+      includeExited?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<TerminalSessionInfo[]> {
     const params = new URLSearchParams();
+    if (options.deviceId) params.set('deviceId', options.deviceId);
     if (options.sessionId) params.set('sessionId', options.sessionId);
     if (options.includeExited === false) params.set('includeExited', '0');
     const res = await this.api.requestJson<{ terminals: TerminalSessionInfo[] }>(
@@ -50,6 +78,16 @@ export class TerminalClient {
       { signal: options.signal },
     );
     return res.terminal;
+  }
+
+  issueWsTicket(
+    termId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<TerminalWsTicketResponse> {
+    return this.api.requestJson<TerminalWsTicketResponse>(
+      '/api/plugins/terminal/sessions/' + encodeURIComponent(termId) + '/ws-ticket',
+      { signal: options.signal, method: 'POST' },
+    );
   }
 
   issueStreamToken(

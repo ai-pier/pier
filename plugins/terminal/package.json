@@ -1,7 +1,7 @@
 {
   "name": "@ai-pier/plugin-terminal",
   "version": "0.1.0",
-  "description": "Official PierPlugin v1 interactive remote terminal plugin for AI Pier (zero-native-compile PTY bridge, SSE stream, multi-tenant ACL, CLI, and workbench.sidePane tab)",
+  "description": "Official PierPlugin v1 cross-device interactive remote terminal plugin for AI Pier (PierPlugin.node + openDeviceStream + WebSocket + xterm.js + multi-tenant ACL)",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -23,10 +23,12 @@
     "commander": "14.0.2"
   },
   "devDependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "esbuild": "0.27.2",
     "fastify": "5.6.2",
     "react": "19.2.4",
-    "react-dom": "19.2.4",
-    "esbuild": "0.27.2"
+    "react-dom": "19.2.4"
   },
   "pierWeb": "../dist/web/"
 }

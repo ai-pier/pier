@@ -1,26 +1,29 @@
+@import '@xterm/xterm/css/xterm.css';
+
 /* ==========================================================================
-   @ai-pier/plugin-terminal — Interactive Remote Terminal in PierSidePane
-   Light & Dark Theme Design Token Alignment + WCAG-AA ANSI 16-Color Palette
+   @ai-pier/plugin-terminal — Cross-Device Interactive Terminal (xterm.js)
+   Light & Dark Theme Design Token Alignment + Desktop & 390px Mobile Ergonomics
    ========================================================================== */
 .pier-term {
   --term-bg: var(--pier-code-fill, var(--bg-code, #f6f7f9));
   --term-chrome: var(--bg-canvas, var(--pier-preset-canvas, #ffffff));
   --term-subtle: var(--pier-subtle-fill, var(--bg-subtle, #f3f4f6));
   --term-hover: var(--bg-hover, #eceef1);
-  --term-border: var(--pier-border, var(--border-default, rgba(17, 24, 39, 0.1)));
-  --term-border-subtle: var(--border-subtle, rgba(17, 24, 39, 0.065));
+  --term-border: var(--pier-border, var(--border-default, rgba(17, 24, 39, 0.12)));
+  --term-border-subtle: var(--border-subtle, rgba(17, 24, 39, 0.075));
   --term-fg: var(--pier-text, var(--ink-primary, #111827));
-  --term-secondary: var(--ink-secondary, #4b5563);
+  --term-secondary: var(--ink-secondary, #374151);
   --term-muted: var(--pier-muted, var(--ink-muted, #6b7280));
   --term-accent: var(--accent, var(--pier-focus, #18181b));
   --term-accent-fg: var(--ink-inverse, #ffffff);
   --term-running: var(--tone-running, #047857);
   --term-running-dot: var(--dot-running, #10b981);
+  --term-running-bg: rgba(16, 185, 129, 0.12);
   --term-attention: var(--tone-attention, #b45309);
   --term-attention-dot: var(--dot-attention, #f59e0b);
   --term-danger: var(--pier-error, var(--tone-danger, #dc2626));
   --term-danger-bg: var(--tone-danger-bg, #fef2f2);
-  --term-danger-border: var(--tone-danger-border, rgba(220, 38, 38, 0.22));
+  --term-danger-border: var(--tone-danger-border, rgba(220, 38, 38, 0.24));
   --term-mono: var(
     --pier-mono,
     var(--font-mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace)
@@ -30,28 +33,11 @@
     var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif)
   );
 
-  /* Light-mode WCAG-AA high-contrast ANSI 16 palette */
-  --term-ansi-0: #1f2937;
-  --term-ansi-1: #b91c1c;
-  --term-ansi-2: #15803d;
-  --term-ansi-3: #a16207;
-  --term-ansi-4: #1d4ed8;
-  --term-ansi-5: #7e22ce;
-  --term-ansi-6: #0e7490;
-  --term-ansi-7: #4b5563;
-  --term-ansi-8: #6b7280;
-  --term-ansi-9: #dc2626;
-  --term-ansi-10: #16a34a;
-  --term-ansi-11: #ca8a04;
-  --term-ansi-12: #2563eb;
-  --term-ansi-13: #9333ea;
-  --term-ansi-14: #0891b2;
-  --term-ansi-15: #111827;
-
   flex: 1;
   min-width: 0;
   min-height: 0;
   height: 100%;
+  width: 100%;
   display: flex;
   flex-direction: column;
   background: var(--term-bg);
@@ -66,8 +52,8 @@
   --term-chrome: var(--bg-canvas, #14171e);
   --term-subtle: var(--pier-subtle-fill, var(--bg-subtle, #1d222c));
   --term-hover: var(--bg-hover, #232936);
-  --term-border: var(--pier-border, var(--border-default, rgba(255, 255, 255, 0.11)));
-  --term-border-subtle: var(--border-subtle, rgba(255, 255, 255, 0.07));
+  --term-border: var(--pier-border, var(--border-default, rgba(255, 255, 255, 0.13)));
+  --term-border-subtle: var(--border-subtle, rgba(255, 255, 255, 0.08));
   --term-fg: var(--pier-text, var(--ink-primary, #e6edf3));
   --term-secondary: var(--ink-secondary, #d1d5db);
   --term-muted: var(--pier-muted, var(--ink-muted, #9ca3af));
@@ -75,29 +61,24 @@
   --term-accent-fg: var(--ink-inverse, #0c0e12);
   --term-running: var(--tone-running, #34d399);
   --term-running-dot: var(--dot-running, #34d399);
+  --term-running-bg: rgba(52, 211, 153, 0.14);
   --term-attention: var(--tone-attention, #fbbf24);
   --term-attention-dot: var(--dot-attention, #fbbf24);
   --term-danger: var(--pier-error, var(--tone-danger, #f87171));
-  --term-danger-bg: var(--tone-danger-bg, rgba(239, 68, 68, 0.13));
-  --term-danger-border: var(--tone-danger-border, rgba(248, 113, 113, 0.28));
+  --term-danger-bg: var(--tone-danger-bg, rgba(239, 68, 68, 0.14));
+  --term-danger-border: var(--tone-danger-border, rgba(248, 113, 113, 0.3));
+}
 
-  /* Dark-mode luminous high-contrast ANSI 16 palette */
-  --term-ansi-0: #484f58;
-  --term-ansi-1: #ff7b72;
-  --term-ansi-2: #3fb950;
-  --term-ansi-3: #d29922;
-  --term-ansi-4: #58a6ff;
-  --term-ansi-5: #bc8cff;
-  --term-ansi-6: #39c5cf;
-  --term-ansi-7: #c9d1d9;
-  --term-ansi-8: #8b949e;
-  --term-ansi-9: #ffa198;
-  --term-ansi-10: #56d364;
-  --term-ansi-11: #e3b341;
-  --term-ansi-12: #79c0ff;
-  --term-ansi-13: #d2a8ff;
-  --term-ansi-14: #56d4dd;
-  --term-ansi-15: #f0f6fc;
+.pier-term-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .pier-term-bar {
@@ -114,11 +95,12 @@
 }
 
 .pier-term-meta {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
-  flex-shrink: 1;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .pier-term-status {
@@ -129,6 +111,7 @@
   font-weight: 550;
   color: var(--term-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pier-term-status i {
@@ -159,11 +142,46 @@
   color: var(--term-danger);
 }
 
-.pier-term-badge,
+.pier-term-device-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 260px;
+  flex: 0 1 230px;
+}
+
+.pier-term-device-select {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--term-border);
+  background: var(--term-subtle);
+  color: var(--term-fg);
+  font-family: var(--term-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pier-term-device-select:hover:not(:disabled) {
+  background: var(--term-hover);
+}
+
+.pier-term-device-select:focus-visible {
+  outline: 2px solid var(--term-accent);
+  outline-offset: 1px;
+}
+
 .pier-term-dims {
   display: inline-flex;
   align-items: center;
-  height: 18px;
+  height: 20px;
   padding: 0 5px;
   border-radius: 4px;
   font-family: var(--term-mono);
@@ -183,6 +201,33 @@
   flex-shrink: 0;
 }
 
+.pier-term-subbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  background: var(--term-chrome);
+  border-bottom: 1px solid var(--term-border-subtle);
+  min-width: 0;
+}
+
+.pier-term-subbar-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.pier-term-subbar-left::-webkit-scrollbar {
+  display: none;
+}
+
 .pier-term-btn {
   display: inline-flex;
   align-items: center;
@@ -198,6 +243,7 @@
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition:
     background-color 120ms ease,
@@ -213,6 +259,22 @@
 .pier-term-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.pier-term-btn.is-composer {
+  background: var(--term-subtle);
+  color: var(--term-fg);
+}
+
+.pier-term-btn.is-composer:hover:not(:disabled) {
+  background: var(--term-hover);
+  border-color: var(--term-accent);
+}
+
+.pier-term-btn.is-success {
+  background: var(--term-running-bg);
+  border-color: var(--term-running-dot);
+  color: var(--term-running);
 }
 
 .pier-term-btn.is-sigint {
@@ -233,7 +295,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   background: var(--term-subtle);
   border-bottom: 1px solid var(--term-border-subtle);
   font-size: 11.5px;
@@ -255,150 +317,70 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 6px 10px;
   background: var(--term-danger-bg);
   border-bottom: 1px solid var(--term-danger-border);
   color: var(--term-danger);
   font-size: 12px;
 }
 
+.pier-term-error-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .pier-term-stage {
   position: relative;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  padding: 8px 10px;
+  background: var(--term-bg);
   overflow: hidden;
+  cursor: text;
 }
 
-.pier-term-viewport {
-  flex: 1;
+.pier-term-xterm {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 10px 12px 14px;
+  overflow: hidden;
   background: var(--term-bg);
-  color: var(--term-fg);
-  font-family: var(--term-mono);
-  font-size: 12.5px;
-  line-height: 1.56;
-  tab-size: 8;
-  cursor: text;
-  user-select: text;
-  outline: none;
 }
 
-.pier-term-line {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  min-height: 1.56em;
+.pier-term-xterm .xterm {
+  width: 100%;
+  height: 100%;
 }
 
-.pier-term-cursor {
-  display: inline-block;
-  width: 7px;
-  height: 1.1em;
-  vertical-align: text-bottom;
-  margin-left: 1px;
-  border-radius: 1px;
-  background: var(--term-fg);
-  opacity: 0.72;
-  animation: pier-term-blink 1.15s steps(1) infinite;
+.pier-term-xterm .xterm-viewport {
+  background-color: var(--term-bg) !important;
+  scrollbar-width: thin;
 }
 
-@keyframes pier-term-blink {
-  0%,
-  50% {
-    opacity: 0.75;
-  }
-  51%,
-  100% {
-    opacity: 0.15;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pier-term-cursor {
-    animation: none;
-    opacity: 0.75;
-  }
-}
-
-.pier-term-follow {
-  position: absolute;
-  right: 12px;
-  bottom: 10px;
-  z-index: 4;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--term-border);
-  background: var(--term-chrome);
-  color: var(--term-fg);
-  font-size: 11.5px;
-  font-weight: 550;
-  box-shadow: var(--shadow-sm, 0 2px 8px rgba(0, 0, 0, 0.12));
-  cursor: pointer;
-}
-
-.pier-term-follow:hover {
-  background: var(--term-hover);
-}
-
-.pier-term-input-bar {
+.pier-term-exited-bar {
   flex-shrink: 0;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  min-height: 40px;
   padding: 6px 10px;
   background: var(--term-chrome);
   border-top: 1px solid var(--term-border);
-}
-
-.pier-term-prompt {
-  font-family: var(--term-mono);
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--term-running);
-  user-select: none;
-  flex-shrink: 0;
-}
-
-.pier-term-input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--term-border);
-  background: var(--term-subtle);
-  color: var(--term-fg);
-  font-family: var(--term-mono);
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-
-.pier-term-input::placeholder {
-  color: var(--term-muted);
-  font-family: var(--term-sans);
   font-size: 12px;
-}
-
-.pier-term-input:focus {
-  outline: none;
-  border-color: var(--term-accent);
-  background: var(--term-chrome);
+  color: var(--term-muted);
 }
 
 .pier-term-run-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 30px;
-  height: 28px;
+  min-width: 56px;
+  height: 26px;
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--term-accent);
@@ -417,15 +399,61 @@
   cursor: not-allowed;
 }
 
-.pier-term-exited-bar {
-  flex: 1;
-  min-width: 0;
-  display: flex;
+/* Mobile quick control keybar (shown on mobile / narrow touch screens) */
+.pier-term-keybar {
+  display: none;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  background: var(--term-chrome);
+  border-top: 1px solid var(--term-border);
+}
+
+.pier-term-key {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 34px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid var(--term-border);
+  background: var(--term-subtle);
+  color: var(--term-fg);
+  font-family: var(--term-mono);
   font-size: 12px;
-  color: var(--term-muted);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.pier-term-key:active:not(:disabled) {
+  background: var(--term-hover);
+  transform: translateY(0.5px);
+}
+
+.pier-term-key:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-term-key.is-danger {
+  color: var(--term-danger);
+  border-color: var(--term-danger-border);
+  background: var(--term-danger-bg);
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .pier-term-keybar {
+    display: flex;
+  }
+
+  .pier-term-desktop-ctrlc {
+    display: none;
+  }
 }
 
 @media (max-width: 460px) {
@@ -434,22 +462,25 @@
     gap: 5px;
   }
 
+  .pier-term-subbar {
+    padding: 4px 8px;
+  }
+
   .pier-term-dims {
     display: none;
   }
 
+  .pier-term-device-wrap {
+    max-width: 175px;
+    flex-basis: 155px;
+  }
+
   .pier-term-btn {
-    padding: 0 6px;
+    padding: 0 7px;
     font-size: 11px;
   }
 
-  .pier-term-viewport {
-    padding: 8px 10px 12px;
-    font-size: 12px;
-  }
-
-  .pier-term-input-bar {
+  .pier-term-stage {
     padding: 6px 8px;
-    gap: 6px;
   }
 }

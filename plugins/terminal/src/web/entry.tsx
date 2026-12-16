@@ -11,13 +11,24 @@ function detectInitialLocale(): 'zh' | 'en' {
   return 'zh';
 }
 
-function resolveStreamUrl(termId: string): string {
-  const path = '../sessions/' + encodeURIComponent(termId) + '/stream';
+function resolveWebSocketUrl(ticket: string, wsPath?: string): string {
+  let url: URL;
   try {
-    return new URL(path, import.meta.url).href;
+    url = new URL('../ws', import.meta.url);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error('Non-HTTP module origin');
+    }
   } catch {
-    return '/api/plugins/terminal/sessions/' + encodeURIComponent(termId) + '/stream';
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://127.0.0.1';
+    url = new URL(wsPath || '/api/plugins/terminal/ws', origin);
   }
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.search = '';
+  url.searchParams.set('ticket', ticket);
+  return url.href;
 }
 
 export function register(host: PierWebPluginHost) {
@@ -30,14 +41,14 @@ export function register(host: PierWebPluginHost) {
     order: 20,
     keepMounted: true,
     isVisible(ctx) {
-      return Boolean(ctx.cwd || ctx.sessionId);
+      return Boolean(ctx.cwd || ctx.sessionId || ctx.deviceId);
     },
     mount(container, initialCtx) {
       const root = createRoot(container, {
         onUncaughtError: () => console.error('Pier terminal plugin render failed'),
       });
       const render = (nextCtx: PierSidePaneContext) => {
-        root.render(<TerminalPane ctx={nextCtx} streamUrlFor={resolveStreamUrl} />);
+        root.render(<TerminalPane ctx={nextCtx} wsUrlFor={resolveWebSocketUrl} />);
       };
       render(initialCtx);
       return {
