@@ -61,3 +61,58 @@ export {
 } from './flow/run-presentation.ts';
 
 export { BubbleTransformer } from './flow/UserBubble.tsx';
+
+export type { PierLocale, PierConnectionProps } from './primitives/shared.ts';
+export {
+  ACCEPT_COMPOSER_IMAGES,
+  SUPPORTED_COMPOSER_IMAGE_TYPES,
+  addMentionItem,
+  cleanMentionTitle,
+  compactReplySettings,
+  findActiveMentionQuery,
+  formatEffortLabel,
+  formatPermissionLabel,
+  insertMentionIntoText,
+  isElevatedPermissionMode,
+  rankMentionCandidates,
+  readComposerImages,
+  requiresPermissionConfirmation,
+  sessionToMention,
+  toReplyImages,
+  validateComposerImages,
+  type ActiveMentionRange,
+  type ComposerImageItem,
+  type MentionRankContext,
+} from './composer/headless.ts';
+export { PermissionGuardBanner } from './composer/ComposerControls.tsx';
+export {
+  PierAttentionList,
+  type PierAttentionListClient,
+  type PierAttentionListProps,
+} from './primitives/AttentionList.tsx';
+export {
+  PierDevicesPanel,
+  type PierDevicesPanelClient,
+  type PierDevicesPanelProps,
+} from './primitives/DevicesPanel.tsx';
+export {
+  PierDirectoryPicker,
+  type PierDirectoryPickerProps,
+  type PierRecentDirectory,
+} from './primitives/DirectoryPicker.tsx';
+export {
+  PierNewSessionDialog,
+  type PierNewSessionDialogClient,
+  type PierNewSessionDialogProps,
+} from './primitives/NewSessionDialog.tsx';
+export {
+  PierShareDialog,
+  type PierShareDialogClient,
+  type PierShareDialogProps,
+  type PierShareTab,
+} from './primitives/ShareDialog.tsx';
+export {
+  PierForkDialog,
+  type PierForkDialogClient,
+  type PierForkDialogProps,
+} from './primitives/ForkDialog.tsx';

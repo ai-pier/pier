@@ -1,0 +1,752 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  findReplyModel,
+  nativeProviderId,
+  resolveInheritedPermissionMode,
+  type Agent,
+  type PermissionMode,
+  type ProviderProfile,
+  type Receipt,
+  type ReplyModels,
+  type ReplySettings,
+  type RuntimeSource,
+  type Session,
+} from '@ai-pier/core';
+import type { PierClient, WorkspaceDeviceSummary } from '@ai-pier/sdk';
+import { PermissionGuardBanner } from '../composer/ComposerControls.tsx';
+import {
+  compactReplySettings,
+  formatEffortLabel,
+  formatPermissionLabel,
+  requiresPermissionConfirmation,
+} from '../composer/headless.ts';
+import { PierDirectoryPicker, type PierRecentDirectory } from './DirectoryPicker.tsx';
+import {
+  formatError,
+  formatRuntimeLabel,
+  makeUuid,
+  usePierClient,
+  type PierConnectionProps,
+  type PierLocale,
+} from './shared.ts';
+
+export type PierNewSessionDialogClient = Pick<PierClient, 'create' | 'runtimes' | 'directories'> &
+  Partial<
+    Pick<
+      PierClient,
+      | 'createModels'
+      | 'permissionModes'
+      | 'providers'
+      | 'providerModels'
+      | 'devices'
+      | 'workspaceDevices'
+      | 'createWorkspaceSession'
+      | 'list'
+    >
+  >;
+
+export interface PierNewSessionDialogProps extends PierConnectionProps<PierNewSessionDialogClient> {
+  /** Whether the dialog is open (default true). */
+  open?: boolean;
+  /** Render inline as an embedded panel instead of a fixed modal overlay (default false). */
+  inline?: boolean;
+  /** Pre-selected remote device ID (empty / omitted means local device). */
+  initialDeviceId?: string;
+  /** Pre-selected runtime agent ID. */
+  initialAgent?: Agent;
+  /** Pre-filled working directory path. */
+  initialCwd?: string;
+  /** Pre-filled initial prompt text. */
+  initialText?: string;
+  /** Preferred permission mode for symmetric cross-runtime inheritance (never silently escalates). */
+  preferredPermissionMode?: string;
+  /** Optional source session settings to symmetrically inherit provider/model/effort/permissionMode. */
+  sourceSettings?: ReplySettings;
+  /** Optional source runtime agent paired with `sourceSettings` for symmetric provider/model inheritance. */
+  sourceAgent?: Agent;
+  /** Optional source device ID paired with `sourceSettings`. */
+  sourceDeviceId?: string;
+  /** Optional session list used to populate recent directories per device. */
+  sessions?: readonly Session[];
+  /** Optional opaque plugin metadata forwarded on session creation. */
+  pluginData?: Record<string, unknown>;
+  /** UI language (default `'zh'`). */
+  locale?: PierLocale;
+  /** Fired with the server receipt once the new session is created. */
+  onCreated?: (receipt: Receipt) => void;
+  /** Fired when the user closes or cancels the dialog. */
+  onClose?: () => void;
+  /** Fired on load or creation errors. */
+  onError?: (error: Error) => void;
+  className?: string;
+}
+
+function aggregateRecentDirs(
+  sessions: readonly Session[],
+  deviceId: string,
+): PierRecentDirectory[] {
+  const map = new Map<string, PierRecentDirectory>();
+  for (const session of sessions) {
+    const matchesDevice = deviceId ? session.device?.id === deviceId : !session.device;
+    if (!matchesDevice || !session.cwd) continue;
+    const cwd = session.cwd.trim();
+    if (!cwd) continue;
+    const existing = map.get(cwd);
+    if (!existing) {
+      map.set(cwd, { path: cwd, count: 1, updatedAt: session.updatedAt });
+    } else {
+      existing.count += 1;
+      if (session.updatedAt > (existing.updatedAt ?? '')) existing.updatedAt = session.updatedAt;
+    }
+  }
+  return [...map.values()].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+}
+
+export function PierNewSessionDialog({
+  client: givenClient,
+  hubOrigin,
+  token,
+  fetch: customFetch,
+  open = true,
+  inline = false,
+  initialDeviceId = '',
+  initialAgent = '',
+  initialCwd = '',
+  initialText = '',
+  preferredPermissionMode,
+  sourceSettings,
+  sourceAgent,
+  sourceDeviceId,
+  sessions: providedSessions,
+  pluginData,
+  locale = 'zh',
+  onCreated,
+  onClose,
+  onError,
+  className,
+}: PierNewSessionDialogProps) {
+  const isEn = locale === 'en';
+  const client = usePierClient(givenClient, hubOrigin, token, customFetch);
+
+  const [deviceId, setDeviceId] = useState(initialDeviceId);
+  const [agent, setAgent] = useState<Agent>(initialAgent);
+  const [cwd, setCwd] = useState(initialCwd);
+  const [text, setText] = useState(initialText);
+  const [providerId, setProviderId] = useState(sourceSettings?.provider ?? nativeProviderId);
+  const [model, setModel] = useState(sourceSettings?.model ?? '');
+  const [effort, setEffort] = useState(sourceSettings?.effort ?? '');
+  const [permissionMode, setPermissionMode] = useState<string | undefined>(undefined);
+  const [permissionTouched, setPermissionTouched] = useState(false);
+  const [pendingPermission, setPendingPermission] = useState<PermissionMode | null>(null);
+
+  const [localDeviceId, setLocalDeviceId] = useState('');
+  const [localDeviceName, setLocalDeviceName] = useState('');
+  const [remoteDevices, setRemoteDevices] = useState<WorkspaceDeviceSummary[]>([]);
+  const [fetchedSessions, setFetchedSessions] = useState<Session[]>([]);
+  const [runtimes, setRuntimes] = useState<RuntimeSource[]>([]);
+  const [providers, setProviders] = useState<ProviderProfile[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<ReplyModels | undefined>(undefined);
+  const [permissionModes, setPermissionModes] = useState<PermissionMode[]>([]);
+  const [loadingOptions, setLoadingOptions] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [requestId, setRequestId] = useState(() => makeUuid());
+
+  // Close on Escape in modal mode.
+  useEffect(() => {
+    if (!open || inline || !onClose) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, inline, onClose, submitting]);
+
+  // Load devices and optional session history when opened.
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+
+    if (client.devices) {
+      void client
+        .devices({ signal })
+        .then((ws) => {
+          if (signal.aborted) return;
+          setLocalDeviceId(ws.id);
+          setLocalDeviceName(ws.name);
+        })
+        .catch(() => {});
+    }
+    if (client.workspaceDevices) {
+      void client
+        .workspaceDevices({ signal })
+        .then((inv) => {
+          if (signal.aborted || !inv.changed) return;
+          setRemoteDevices(
+            inv.devices.filter((d) => d.online && (d.creationAgents?.length ?? 0) > 0),
+          );
+        })
+        .catch(() => {});
+    }
+    if (!providedSessions && client.list) {
+      void client
+        .list({ signal })
+        .then((res) => {
+          if (!signal.aborted) setFetchedSessions(res.sessions);
+        })
+        .catch(() => {});
+    }
+    if (!initialCwd && !deviceId) {
+      void client
+        .directories({ signal })
+        .then((dir) => {
+          if (!signal.aborted) {
+            setCwd((prev) => prev || dir.current || dir.home || '');
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => controller.abort();
+  }, [open, client, providedSessions, initialCwd, deviceId]);
+
+  const effectiveRemoteDevices = useMemo(
+    () => remoteDevices.filter((d) => !localDeviceId || d.id !== localDeviceId),
+    [remoteDevices, localDeviceId],
+  );
+  const selectedRemote = effectiveRemoteDevices.find((d) => d.id === deviceId);
+
+  // Load runtimes and providers for selected device.
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+
+    void client
+      .runtimes({ deviceId: deviceId || undefined, signal })
+      .then((list) => {
+        if (signal.aborted) return;
+        const creatable = list.filter((rt) => rt.canCreate);
+        setRuntimes(creatable);
+        setAgent((prev) => {
+          if (prev && creatable.some((rt) => rt.id === prev)) return prev;
+          if (sourceAgent && creatable.some((rt) => rt.id === sourceAgent)) return sourceAgent;
+          return creatable[0]?.id ?? prev;
+        });
+      })
+      .catch(() => {
+        if (signal.aborted) return;
+        if (selectedRemote?.creationAgents?.length) {
+          const fallback: RuntimeSource[] = selectedRemote.creationAgents.map((id) => ({
+            id,
+            label: formatRuntimeLabel(id, selectedRemote.creationAgentLabels?.[id]),
+            canCreate: true,
+          }));
+          setRuntimes(fallback);
+          setAgent((prev) =>
+            prev && fallback.some((rt) => rt.id === prev) ? prev : fallback[0].id,
+          );
+        } else {
+          setRuntimes([]);
+        }
+      });
+
+    if (client.providers) {
+      void client
+        .providers({ deviceId: deviceId || undefined, signal })
+        .then((list) => {
+          if (!signal.aborted) setProviders(list);
+        })
+        .catch(() => {
+          if (!signal.aborted) setProviders([]);
+        });
+    }
+
+    return () => controller.abort();
+  }, [open, client, deviceId, selectedRemote, sourceAgent]);
+
+  const selectedRuntime = runtimes.find((rt) => rt.id === agent);
+  const compatibleProviders = useMemo(() => {
+    const supportedWireApis = selectedRuntime?.supportedWireApis;
+    if (!supportedWireApis?.length) return [];
+    return providers.filter(
+      (p) =>
+        p.mode === 'native' || (p.wireApi !== undefined && supportedWireApis.includes(p.wireApi)),
+    );
+  }, [providers, selectedRuntime?.supportedWireApis]);
+
+  const activeProviderId = compatibleProviders.some((p) => p.id === providerId)
+    ? providerId
+    : nativeProviderId;
+  const activeProvider = compatibleProviders.find((p) => p.id === activeProviderId);
+  const usingProxy = activeProvider?.mode === 'proxy';
+
+  // Symmetric inheritance: keep source provider/model/effort only when device & runtime match.
+  useEffect(() => {
+    if (!sourceSettings) return;
+    const sameTarget =
+      (!sourceAgent || sourceAgent === agent) && (sourceDeviceId ?? '') === (deviceId || '');
+    if (!sameTarget) {
+      setProviderId(nativeProviderId);
+      setModel('');
+      setEffort('');
+    }
+  }, [agent, deviceId, sourceAgent, sourceDeviceId, sourceSettings]);
+
+  // Load models & permission modes for (deviceId, agent, cwd, providerId).
+  useEffect(() => {
+    if (!open || !agent) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setLoadingOptions(true);
+
+    const modelsPromise = usingProxy
+      ? client.providerModels
+        ? client
+            .providerModels(activeProviderId, { deviceId: deviceId || undefined, signal })
+            .catch(() => undefined)
+        : Promise.resolve(undefined)
+      : client.createModels && cwd.trim()
+        ? client
+            .createModels(agent, cwd.trim(), { deviceId: deviceId || undefined, signal })
+            .catch(() => undefined)
+        : Promise.resolve(undefined);
+
+    const permsPromise = client.permissionModes
+      ? client.permissionModes(agent, { deviceId: deviceId || undefined, signal }).catch(() => [])
+      : Promise.resolve([]);
+
+    void Promise.all([modelsPromise, permsPromise])
+      .then(([catalog, perms]) => {
+        if (signal.aborted) return;
+        setModelCatalog(catalog);
+        setPermissionModes(perms);
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoadingOptions(false);
+      });
+
+    return () => controller.abort();
+  }, [open, client, agent, cwd, deviceId, usingProxy, activeProviderId]);
+
+  const inheritedPermissionMode = useMemo(() => {
+    const seed = preferredPermissionMode ?? sourceSettings?.permissionMode;
+    if (!seed || !permissionModes.length) return undefined;
+    return resolveInheritedPermissionMode(seed, permissionModes);
+  }, [preferredPermissionMode, sourceSettings?.permissionMode, permissionModes]);
+
+  const effectivePermissionMode = permissionTouched ? permissionMode : inheritedPermissionMode;
+  const defaultPermission = permissionModes.find((m) => m.isDefault);
+
+  const models = modelCatalog?.models ?? [];
+  const activeModel = findReplyModel(models, model || modelCatalog?.current?.model);
+  const efforts = usingProxy ? [] : (activeModel?.efforts ?? []);
+
+  const allSessions = providedSessions ?? fetchedSessions;
+  const recentDirs = useMemo(
+    () => aggregateRecentDirs(allSessions, deviceId),
+    [allSessions, deviceId],
+  );
+
+  if (!open) return null;
+
+  const canSubmit = Boolean(!submitting && agent && cwd.trim() && text.trim());
+
+  const handlePermissionChange = (nextId: string) => {
+    setRequestId(makeUuid());
+    if (!nextId) {
+      setPendingPermission(null);
+      setPermissionTouched(true);
+      setPermissionMode(undefined);
+      return;
+    }
+    const target = permissionModes.find((m) => m.id === nextId);
+    const currentEffective = effectivePermissionMode ?? defaultPermission?.id;
+    if (requiresPermissionConfirmation(target, currentEffective)) {
+      setPendingPermission(target ?? null);
+      return;
+    }
+    setPendingPermission(null);
+    setPermissionTouched(true);
+    setPermissionMode(nextId);
+  };
+
+  const handleSubmit = async () => {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const settings = compactReplySettings({
+        ...(usingProxy && { provider: activeProviderId }),
+        ...(model.trim() && { model: model.trim() }),
+        ...(!usingProxy && effort && { effort }),
+        ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
+      });
+
+      const receipt =
+        deviceId && client.createWorkspaceSession
+          ? await client.createWorkspaceSession({
+              deviceId,
+              agent,
+              cwd: cwd.trim(),
+              text: text.trim(),
+              requestId,
+              ...(settings && { settings }),
+              ...(pluginData && { pluginData }),
+            })
+          : await client.create(agent, cwd.trim(), text.trim(), requestId, {
+              ...(settings && { settings }),
+              ...(pluginData && { pluginData }),
+            });
+
+      setText('');
+      setRequestId(makeUuid());
+      onCreated?.(receipt);
+      onClose?.();
+    } catch (cause) {
+      const err = new Error(formatError(cause, isEn ? 'Failed to create session' : '创建会话失败'));
+      setError(err.message);
+      onError?.(err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const panel = (
+    <section
+      data-pier-ui=""
+      data-pier-primitive="new-session-dialog"
+      role={inline ? 'region' : 'dialog'}
+      aria-modal={inline ? undefined : true}
+      aria-label={isEn ? 'New Session' : '新建会话'}
+      className={
+        (inline ? 'pier-card pier-dialog-inline' : 'pier-dialog-card') +
+        (className ? ` ${className}` : '')
+      }
+    >
+      <header className="pier-card-head">
+        <div className="pier-card-head-title">
+          <h3>{isEn ? 'New Session' : '新建会话'}</h3>
+          {inheritedPermissionMode && !permissionTouched && (
+            <span className="pier-pill">{isEn ? 'Inherited permission' : '已对称继承权限'}</span>
+          )}
+        </div>
+        {onClose && (
+          <button
+            type="button"
+            className="pier-icon-btn"
+            aria-label={isEn ? 'Close' : '关闭'}
+            disabled={submitting}
+            onClick={onClose}
+          >
+            ×
+          </button>
+        )}
+      </header>
+
+      {error && (
+        <div className="pier-alert is-danger" role="alert">
+          {error}
+        </div>
+      )}
+
+      <form
+        className="pier-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleSubmit();
+        }}
+      >
+        <div className="pier-form-grid">
+          {effectiveRemoteDevices.length > 0 && (
+            <label className="pier-field">
+              <span>{isEn ? 'Device' : '目标设备'}</span>
+              <select
+                aria-label={isEn ? 'Target device' : '目标设备'}
+                data-testid="pier-new-session-device"
+                value={deviceId}
+                disabled={submitting}
+                onChange={(e) => {
+                  const nextDevice = e.target.value;
+                  setDeviceId(nextDevice);
+                  const nextRecent = aggregateRecentDirs(allSessions, nextDevice);
+                  setCwd(nextDevice ? (nextRecent[0]?.path ?? '') : initialCwd);
+                  setPermissionTouched(false);
+                  setPermissionMode(undefined);
+                  setPendingPermission(null);
+                  setModel('');
+                  setEffort('');
+                  setProviderId(nativeProviderId);
+                  setRequestId(makeUuid());
+                }}
+              >
+                <option value="">
+                  {localDeviceName
+                    ? isEn
+                      ? `Local (${localDeviceName})`
+                      : `本机（${localDeviceName}）`
+                    : isEn
+                      ? 'Local device'
+                      : '本机'}
+                </option>
+                {effectiveRemoteDevices.map((dev) => (
+                  <option key={dev.id} value={dev.id}>
+                    {dev.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <label className="pier-field">
+            <span>{isEn ? 'Runtime' : '运行时'}</span>
+            <select
+              aria-label={isEn ? 'Runtime' : '运行时'}
+              data-testid="pier-new-session-agent"
+              value={agent}
+              disabled={submitting || runtimes.length === 0}
+              onChange={(e) => {
+                setAgent(e.target.value);
+                setPermissionTouched(false);
+                setPermissionMode(undefined);
+                setPendingPermission(null);
+                setModel('');
+                setEffort('');
+                setProviderId(nativeProviderId);
+                setRequestId(makeUuid());
+              }}
+            >
+              {runtimes.length === 0 ? (
+                <option value="">
+                  {isEn ? 'No creatable runtimes' : '暂无可创建会话的运行时'}
+                </option>
+              ) : (
+                runtimes.map((rt) => (
+                  <option key={rt.id} value={rt.id}>
+                    {formatRuntimeLabel(rt.id, rt.label)}
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+        </div>
+
+        <div className="pier-field">
+          <span>{isEn ? 'Working Directory' : '工作目录'}</span>
+          <PierDirectoryPicker
+            client={client}
+            value={cwd}
+            recent={recentDirs}
+            isRemote={Boolean(deviceId)}
+            disabled={submitting}
+            locale={locale}
+            onChange={(nextCwd) => {
+              setCwd(nextCwd);
+              setRequestId(makeUuid());
+            }}
+          />
+        </div>
+
+        <div className="pier-form-grid">
+          {compatibleProviders.length > 0 && (
+            <label className="pier-field">
+              <span>{isEn ? 'Provider' : '模型通道'}</span>
+              <select
+                aria-label={isEn ? 'Provider' : '模型通道'}
+                data-testid="pier-new-session-provider"
+                value={activeProviderId}
+                disabled={submitting}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  const nextProvider = compatibleProviders.find((p) => p.id === nextId);
+                  setProviderId(nextId);
+                  setModel(nextProvider?.mode === 'proxy' ? (nextProvider.defaultModel ?? '') : '');
+                  setEffort('');
+                  setRequestId(makeUuid());
+                }}
+              >
+                {compatibleProviders.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.mode === 'native' ? (isEn ? 'Native (Default)' : '原生（默认）') : p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {(models.length > 0 || usingProxy) && (
+            <label className="pier-field">
+              <span>{isEn ? 'Model' : '模型'}</span>
+              {models.length > 0 ? (
+                <select
+                  aria-label={isEn ? 'Model' : '模型'}
+                  data-testid="pier-new-session-model"
+                  value={model}
+                  disabled={submitting || loadingOptions}
+                  onChange={(e) => {
+                    setModel(e.target.value);
+                    setEffort('');
+                    setRequestId(makeUuid());
+                  }}
+                >
+                  <option value="">
+                    {modelCatalog?.current?.model
+                      ? isEn
+                        ? `Default (${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model})`
+                        : `默认（${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model}）`
+                      : isEn
+                        ? 'Runtime default'
+                        : '沿用默认模型'}
+                  </option>
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  className="pier-input"
+                  aria-label={isEn ? 'Custom model ID' : '模型 ID'}
+                  placeholder={activeProvider?.defaultModel || 'model-id'}
+                  value={model}
+                  disabled={submitting}
+                  onChange={(e) => {
+                    setModel(e.target.value);
+                    setRequestId(makeUuid());
+                  }}
+                />
+              )}
+            </label>
+          )}
+
+          {efforts.length > 0 && (
+            <label className="pier-field">
+              <span>{isEn ? 'Reasoning Effort' : '思考深度'}</span>
+              <select
+                aria-label={isEn ? 'Reasoning effort' : '思考深度'}
+                data-testid="pier-new-session-effort"
+                value={effort}
+                disabled={submitting}
+                onChange={(e) => {
+                  setEffort(e.target.value);
+                  setRequestId(makeUuid());
+                }}
+              >
+                <option value="">{isEn ? 'Default' : '默认'}</option>
+                {efforts.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {formatEffortLabel(opt.id, locale)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {permissionModes.length > 0 && (
+            <label className="pier-field">
+              <span>{isEn ? 'Permission Mode' : '权限模式'}</span>
+              <select
+                aria-label={isEn ? 'Permission mode' : '权限模式'}
+                data-testid="pier-new-session-permission"
+                value={effectivePermissionMode ?? ''}
+                disabled={submitting}
+                onChange={(e) => handlePermissionChange(e.target.value)}
+              >
+                <option value="">
+                  {defaultPermission
+                    ? isEn
+                      ? `Default (${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)})`
+                      : `默认（${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)}）`
+                    : isEn
+                      ? 'Runtime default'
+                      : '沿用运行时默认'}
+                </option>
+                {permissionModes.map((pm) => (
+                  <option key={pm.id} value={pm.id}>
+                    {formatPermissionLabel(pm, pm.id, locale)}
+                    {pm.requiresConfirmation ? (isEn ? ' (Elevated)' : '（高权限）') : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+
+        {pendingPermission && (
+          <PermissionGuardBanner
+            pendingMode={pendingPermission}
+            locale={locale}
+            onCancel={() => setPendingPermission(null)}
+            onConfirm={() => {
+              setPermissionTouched(true);
+              setPermissionMode(pendingPermission.id);
+              setPendingPermission(null);
+            }}
+          />
+        )}
+
+        <label className="pier-field">
+          <span>{isEn ? 'Initial Prompt' : '首条消息'}</span>
+          <textarea
+            className="pier-textarea"
+            rows={3}
+            data-testid="pier-new-session-prompt"
+            placeholder={
+              isEn
+                ? 'Describe the task to start this session (Cmd/Ctrl + Enter to submit)…'
+                : '输入要执行的任务或指令（Cmd/Ctrl + Enter 发送）…'
+            }
+            value={text}
+            disabled={submitting}
+            onChange={(e) => {
+              setText(e.target.value);
+              setRequestId(makeUuid());
+            }}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canSubmit) {
+                e.preventDefault();
+                void handleSubmit();
+              }
+            }}
+          />
+        </label>
+
+        <footer className="pier-dialog-actions">
+          {onClose && (
+            <button type="button" className="pier-btn" disabled={submitting} onClick={onClose}>
+              {isEn ? 'Cancel' : '取消'}
+            </button>
+          )}
+          <button
+            type="submit"
+            className="pier-btn is-primary"
+            data-testid="pier-new-session-submit"
+            disabled={!canSubmit}
+          >
+            {submitting ? (isEn ? 'Creating…' : '创建中…') : isEn ? 'Create Session' : '创建会话'}
+          </button>
+        </footer>
+      </form>
+    </section>
+  );
+
+  if (inline) return panel;
+
+  return (
+    <div
+      data-pier-ui=""
+      className="pier-dialog-overlay"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose?.();
+      }}
+    >
+      {panel}
+    </div>
+  );
+}

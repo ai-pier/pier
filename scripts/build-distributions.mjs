@@ -300,6 +300,8 @@ await writeFile(
 const pluginRoot = join(root, 'plugins/matters');
 const pluginPkg = join(staging, 'plugin-matters');
 const pluginEntry = join(pluginRoot, 'src/index.ts');
+const pluginUiEntry = join(pluginRoot, 'src/ui/index.ts');
+const pluginUiExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
 const pluginManifest = JSON.parse(await readFile(join(pluginRoot, 'package.json'), 'utf8'));
 const { metafile: pluginMetafile } = await build({
   metafile: true,
@@ -314,13 +316,37 @@ const { metafile: pluginMetafile } = await build({
     js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url);',
   },
 });
+const { metafile: pluginUiMetafile } = await build({
+  metafile: true,
+  absWorkingDir: pluginRoot,
+  entryPoints: { index: 'src/ui/index.ts', 'matter-panel': 'src/ui/matter-panel.css' },
+  outdir: join(pluginPkg, 'dist/ui'),
+  platform: 'browser',
+  format: 'esm',
+  target: 'es2020',
+  jsx: 'automatic',
+  bundle: true,
+  external: [...pluginUiExternals],
+  minify: true,
+  legalComments: 'linked',
+  define: { 'process.env.NODE_ENV': '"production"' },
+});
+for (const out of Object.values(pluginUiMetafile.outputs)) {
+  for (const dep of out.imports)
+    if (dep.external && !pluginUiExternals.has(dep.path))
+      throw new Error('Unbundled plugin UI runtime dependency: ' + dep.path);
+}
 const webInputs = JSON.parse(await readFile(join(pluginRoot, 'dist/web-inputs.json'), 'utf8'));
 await includeNotices(
-  [...Object.keys(pluginMetafile.inputs), ...webInputs.map((file) => resolve(pluginRoot, file))],
+  [
+    ...Object.keys(pluginMetafile.inputs),
+    ...Object.keys(pluginUiMetafile.inputs).map((file) => resolve(pluginRoot, file)),
+    ...webInputs.map((file) => resolve(pluginRoot, file)),
+  ],
   root,
   pluginPkg,
 );
-const [pluginTypes] = generateDtsBundle(
+const [pluginTypes, pluginUiTypes] = generateDtsBundle(
   [
     {
       filePath: pluginEntry,
@@ -331,10 +357,20 @@ const [pluginTypes] = generateDtsBundle(
       },
       output: { exportReferencedTypes: false },
     },
+    {
+      filePath: pluginUiEntry,
+      libraries: {
+        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+        importedLibraries: ['react'],
+        allowedTypesLibraries: [],
+      },
+      output: { exportReferencedTypes: false },
+    },
   ],
   { preferredConfigPath: join(pluginRoot, 'tsconfig.package.json') },
 );
 await writeFile(join(pluginPkg, 'dist/index.d.ts'), pluginTypes);
+await writeFile(join(pluginPkg, 'dist/ui/index.d.ts'), pluginUiTypes);
 await cp(join(pluginRoot, 'dist/web'), join(pluginPkg, 'web'), { recursive: true });
 await copyFile(join(pluginRoot, 'SKILL.md'), join(pluginPkg, 'SKILL.md'));
 await copyFile(join(pluginRoot, 'README.md'), join(pluginPkg, 'README.md'));
@@ -350,7 +386,13 @@ await writeFile(
         'Official PierPlugin v1 capability plugin for AI Pier: recursive Matters, inherited shared memory, session roster index, and multi-coordinator delegation',
       type: 'module',
       pierWeb: '../web/',
-      exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+      exports: {
+        '.': { types: './dist/index.d.ts', import: './dist/index.js' },
+        './ui': { types: './dist/ui/index.d.ts', import: './dist/ui/index.js' },
+        './ui.css': './dist/ui/matter-panel.css',
+      },
+      peerDependencies: { react: '^19.0.0' },
+      peerDependenciesMeta: { react: { optional: true } },
       engines: { node: '>=24.12' },
     },
     null,
@@ -362,7 +404,7 @@ const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'),
 const reactExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
 const { metafile: reactMetafile } = await build({
   absWorkingDir: reactRoot,
-  entryPoints: { index: 'src/index.ts', styles: 'src/flow.css' },
+  entryPoints: { index: 'src/index.ts', styles: 'src/flow.css', primitives: 'src/primitives.css' },
   outdir: reactPkg,
   bundle: true,
   format: 'esm',
@@ -436,6 +478,7 @@ await writeFile(
       exports: {
         '.': { types: './index.d.ts', import: './index.js' },
         './styles.css': './styles.css',
+        './primitives.css': './primitives.css',
         './build-html-runtime': {
           types: './build-html-runtime.d.mts',
           import: './build-html-runtime.mjs',

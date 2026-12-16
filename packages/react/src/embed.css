@@ -1,3 +1,5 @@
+@import './primitives.css';
+
 :where([data-pier-embed]) {
   display: flex;
   flex-direction: column;
@@ -83,7 +85,7 @@
 :where([data-pier-embed]) .dlg-embed-btn.is-primary {
   background: var(--pier-accent, #17171b);
   border-color: var(--pier-accent, #17171b);
-  color: #ffffff;
+  color: var(--pier-accent-fg, #ffffff);
 }
 
 :where([data-pier-embed]) .dlg-embed-btn.is-danger {
@@ -192,7 +194,7 @@
 :where([data-pier-embed]) .dlg-chip.is-active {
   background: var(--pier-accent, #17171b);
   border-color: var(--pier-accent, #17171b);
-  color: #ffffff;
+  color: var(--pier-accent-fg, #ffffff);
 }
 
 :where([data-pier-embed]) .dlg-chip-tag {

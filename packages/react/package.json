@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./styles.css": "./src/flow.css",
+    "./primitives.css": "./src/primitives.css",
     "./build-html-runtime": "./build-html-runtime.mjs",
     "./vite": {
       "types": "./vite.d.mts",

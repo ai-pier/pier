@@ -9,5 +9,5 @@
       "@ai-pier/sdk": ["../../packages/sdk/src/index.ts"]
     }
   },
-  "include": ["src/index.ts"]
+  "include": ["src/index.ts", "src/ui/index.ts"]
 }

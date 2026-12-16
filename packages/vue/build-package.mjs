@@ -60,7 +60,7 @@ try {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const { metafile } = await build({
     absWorkingDir: root,
-    entryPoints: { index: 'src/index.ts', styles: 'styles.css' },
+    entryPoints: { index: 'src/index.ts', styles: 'styles.css', primitives: 'primitives.css' },
     outdir: staging,
     bundle: true,
     format: 'esm',
@@ -134,6 +134,7 @@ try {
         exports: {
           '.': { types: './index.d.ts', import: './index.js' },
           './styles.css': './styles.css',
+          './primitives.css': './primitives.css',
           './build-html-runtime': {
             types: './build-html-runtime.d.mts',
             import: './build-html-runtime.mjs',

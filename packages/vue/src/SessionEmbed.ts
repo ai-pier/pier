@@ -1,6 +1,7 @@
 import {
   PierSessionEmbed as ReactPierSessionEmbed,
   PierSessionPicker as ReactPierSessionPicker,
+  type PierLocale,
   type PierSessionEmbedClient,
   type PierSessionEmbedProps as ReactPierSessionEmbedProps,
   type PierSessionPickerClient,
@@ -58,6 +59,7 @@ export const PierSessionEmbed = defineComponent({
   name: 'PierSessionEmbed',
   props: {
     client: Object as PropType<PierSessionEmbedProps['client']>,
+    eventStream: Object as PropType<PierSessionEmbedProps['eventStream']>,
     hubOrigin: String,
     token: String,
     fetch: Function as PropType<PierSessionEmbedProps['fetch']>,
@@ -69,6 +71,13 @@ export const PierSessionEmbed = defineComponent({
     recentTurns: { type: Number, default: 10 },
     htmlRuntimeAssets: String,
     showHeader: { type: Boolean, default: true },
+    enableMentions: { type: Boolean, default: false },
+    enableImages: { type: Boolean, default: false },
+    enableReplyControls: { type: Boolean, default: false },
+    locale: {
+      type: String as PropType<PierLocale>,
+      default: 'zh',
+    },
     /** Optional async callback returning a refreshed token when HTTP 401/403 occurs. */
     onTokenExpired: Function as PropType<PierSessionEmbedProps['onTokenExpired']>,
     /** Invoked when the user clicks an inline or trailing @session mention chip. */
@@ -84,6 +93,7 @@ export const PierSessionEmbed = defineComponent({
     return () =>
       h(EmbedView, {
         client: props.client ? toRaw(props.client) : undefined,
+        eventStream: props.eventStream ? toRaw(props.eventStream) : undefined,
         hubOrigin: props.hubOrigin,
         token: props.token,
         fetch: props.fetch,
@@ -92,6 +102,10 @@ export const PierSessionEmbed = defineComponent({
         recentTurns: props.recentTurns,
         htmlRuntimeAssets: props.htmlRuntimeAssets,
         showHeader: props.showHeader,
+        enableMentions: props.enableMentions,
+        enableImages: props.enableImages,
+        enableReplyControls: props.enableReplyControls,
+        locale: props.locale,
         className: props.className,
         onSent: (receipt: Receipt) => emit('sent', receipt),
         onOpenMention: props.onOpenMention,

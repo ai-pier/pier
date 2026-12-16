@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,6 +79,52 @@ test(
       join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`),
     );
     await exec('npm', ['install', '--no-audit', '--no-fund', '@types/react@^19', ...artifacts]);
+    for (const rel of [
+      'node_modules/@ai-pier/react/index.js',
+      'node_modules/@ai-pier/react/index.d.ts',
+      'node_modules/@ai-pier/react/styles.css',
+      'node_modules/@ai-pier/react/primitives.css',
+      'node_modules/@ai-pier/vue/index.js',
+      'node_modules/@ai-pier/vue/index.d.ts',
+      'node_modules/@ai-pier/vue/styles.css',
+      'node_modules/@ai-pier/vue/primitives.css',
+      'node_modules/@ai-pier/plugin-matters/dist/ui/index.js',
+      'node_modules/@ai-pier/plugin-matters/dist/ui/index.d.ts',
+      'node_modules/@ai-pier/plugin-matters/dist/ui/matter-panel.css',
+    ]) {
+      assert.equal(existsSync(join(directory, rel)), true, `missing packed asset: ${rel}`);
+    }
+    const [reactBundle, vueBundle, matterUiBundle] = await Promise.all([
+      readFile(join(directory, 'node_modules/@ai-pier/react/index.js'), 'utf8'),
+      readFile(join(directory, 'node_modules/@ai-pier/vue/index.js'), 'utf8'),
+      readFile(join(directory, 'node_modules/@ai-pier/plugin-matters/dist/ui/index.js'), 'utf8'),
+    ]);
+    for (const sym of [
+      'PierAttentionList',
+      'PierDevicesPanel',
+      'PierDirectoryPicker',
+      'PierNewSessionDialog',
+      'PierShareDialog',
+      'PierForkDialog',
+    ]) {
+      assert.match(reactBundle, new RegExp(`\\b${sym}\\b`), `@ai-pier/react missing ${sym}`);
+      assert.match(vueBundle, new RegExp(`\\b${sym}\\b`), `@ai-pier/vue missing ${sym}`);
+    }
+    assert.match(
+      matterUiBundle,
+      /\bPierMatterPanel\b/,
+      '@ai-pier/plugin-matters/ui missing PierMatterPanel',
+    );
+    assert.doesNotMatch(
+      reactBundle,
+      /\bPierMatterPanel\b/,
+      '@ai-pier/react must never bundle PierMatterPanel',
+    );
+    assert.doesNotMatch(
+      vueBundle,
+      /\bPierMatterPanel\b/,
+      '@ai-pier/vue must never bundle PierMatterPanel',
+    );
     const bin = join(directory, 'node_modules/.bin/pier');
     assert.match(await exec(bin, ['--help']), /start.*启动工作区/);
     await writeFile(
@@ -96,18 +143,41 @@ test(
       type HubAuthPolicy,
     } from '@ai-pier/hub';
     import type {
+      PierAttentionList as ReactAttentionList,
+      PierDevicesPanel as ReactDevicesPanel,
+      PierDirectoryPicker as ReactDirectoryPicker,
+      PierForkDialog as ReactForkDialog,
+      PierNewSessionDialog as ReactNewSessionDialog,
+      PierShareDialog as ReactShareDialog,
+      PierAttentionListProps as ReactAttentionListProps,
+      PierDevicesPanelProps as ReactDevicesPanelProps,
+      PierForkDialogProps as ReactForkDialogProps,
+      PierNewSessionDialogProps as ReactNewSessionDialogProps,
       PierSessionEmbedProps as ReactEmbedProps,
       PierSessionPickerProps as ReactPickerProps,
+      PierShareDialogProps as ReactShareDialogProps,
     } from '@ai-pier/react';
     import { pierHtmlRuntimePlugin as reactVitePlugin } from '@ai-pier/react/vite';
     import type {
+      PierAttentionList as VueAttentionList,
+      PierDevicesPanel as VueDevicesPanel,
+      PierDirectoryPicker as VueDirectoryPicker,
+      PierForkDialog as VueForkDialog,
+      PierNewSessionDialog as VueNewSessionDialog,
+      PierShareDialog as VueShareDialog,
       MessageFlowProps as VueMessageFlowProps,
+      PierAttentionListProps as VueAttentionListProps,
+      PierDevicesPanelProps as VueDevicesPanelProps,
+      PierForkDialogProps as VueForkDialogProps,
+      PierNewSessionDialogProps as VueNewSessionDialogProps,
       PierSessionEmbedProps as VueEmbedProps,
       PierSessionPickerProps as VuePickerProps,
+      PierShareDialogProps as VueShareDialogProps,
     } from '@ai-pier/vue';
     import { pierHtmlRuntimePlugin as vueVitePlugin } from '@ai-pier/vue/vite';
     import { type PierPlugin } from '@ai-pier/core/plugin';
     import { createMattersPlugin, MattersClient } from '@ai-pier/plugin-matters';
+    import type { PierMatterPanel, PierMatterPanelProps } from '@ai-pier/plugin-matters/ui';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
@@ -118,19 +188,91 @@ test(
     const pluginOptions:Parameters<typeof createPierHub>[0]={stateDir:'./state',plugins:[plugin]}
     void [pluginOptions,new MattersClient(client)]
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
-    const _reactEmbedCheck: ReactEmbedProps = { client, sessionId: 'test', onOpenMention: () => {} };
+    const _reactEmbedCheck: ReactEmbedProps = {
+      client,
+      sessionId: 'test',
+      enableMentions: true,
+      enableImages: true,
+      enableReplyControls: true,
+      locale: 'zh',
+      onOpenMention: () => {},
+    };
     const _reactPickerCheck: ReactPickerProps = { client };
+    const _reactAttentionCheck: ReactAttentionListProps = {
+      client,
+      locale: 'en',
+      onSelectSession: () => {},
+    };
+    const _reactDevicesCheck: ReactDevicesPanelProps = { client, locale: 'zh' };
+    const _reactNewSessionCheck: ReactNewSessionDialogProps = { client, inline: true };
+    const _reactShareCheck: ReactShareDialogProps = { client, sessionId: 'test', inline: true };
+    const _reactForkCheck: ReactForkDialogProps = { client, sessionId: 'test', inline: true };
     const _vueFlowCheck: VueMessageFlowProps = {
       sessionId: 'test',
       messages: [],
       onOpenMention: () => {},
     };
-    const _vueEmbedCheck: VueEmbedProps = { client, sessionId: 'test', onOpenMention: () => {} };
+    const _vueEmbedCheck: VueEmbedProps = {
+      client,
+      sessionId: 'test',
+      enableMentions: true,
+      enableImages: true,
+      enableReplyControls: true,
+      locale: 'en',
+      onOpenMention: () => {},
+    };
     const _vuePickerCheck: VuePickerProps = { client };
+    const _vueAttentionCheck: VueAttentionListProps = { client, onSelectSession: () => {} };
+    const _vueDevicesCheck: VueDevicesPanelProps = { client };
+    const _vueNewSessionCheck: VueNewSessionDialogProps = { client };
+    const _vueShareCheck: VueShareDialogProps = { client, sessionId: 'test' };
+    const _vueForkCheck: VueForkDialogProps = { client, sessionId: 'test' };
+    const _matterPanelCheck: PierMatterPanelProps = { client, locale: 'zh' };
+    type _ExportedComponentsCheck = [
+      typeof ReactAttentionList,
+      typeof ReactDevicesPanel,
+      typeof ReactDirectoryPicker,
+      typeof ReactNewSessionDialog,
+      typeof ReactShareDialog,
+      typeof ReactForkDialog,
+      typeof VueAttentionList,
+      typeof VueDevicesPanel,
+      typeof VueDirectoryPicker,
+      typeof VueNewSessionDialog,
+      typeof VueShareDialog,
+      typeof VueForkDialog,
+      typeof PierMatterPanel,
+    ];
+    const _exportTypeGuard: _ExportedComponentsCheck | undefined = undefined;
     const _sharedStream: SharedEventStream = createSharedEventStream(client);
     const _vitePlugins = [reactVitePlugin(), vueVitePlugin({ outDir: 'assets/pier-html' })];
     const _forwardHeaders = normalizeWebhookForwardHeaders(['X-Lane']);
-    void [_hubFactory, _nodeFactory, _webhookPolicy, _policyCheck, _reactEmbedCheck, _reactPickerCheck, _vueFlowCheck, _vueEmbedCheck, _vuePickerCheck, _sharedStream, _vitePlugins, _forwardHeaders];
+    void [
+      _hubFactory,
+      _nodeFactory,
+      _webhookPolicy,
+      _policyCheck,
+      _reactEmbedCheck,
+      _reactPickerCheck,
+      _reactAttentionCheck,
+      _reactDevicesCheck,
+      _reactNewSessionCheck,
+      _reactShareCheck,
+      _reactForkCheck,
+      _vueFlowCheck,
+      _vueEmbedCheck,
+      _vuePickerCheck,
+      _vueAttentionCheck,
+      _vueDevicesCheck,
+      _vueNewSessionCheck,
+      _vueShareCheck,
+      _vueForkCheck,
+      _matterPanelCheck,
+      _exportTypeGuard,
+      _sharedStream,
+      _vitePlugins,
+      _forwardHeaders,
+    ];
     createPierLifecycle(client, new QueryClient(), { scope: 'consumer' });
     const version: RuntimeExtension['protocolVersion'] = runtimeProtocolVersion;
     if (version !== 1) throw new Error('Unexpected contract version');
