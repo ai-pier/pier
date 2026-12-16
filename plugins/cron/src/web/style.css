@@ -1,0 +1,897 @@
+/* ==========================================================================
+   AI Pier Cron Plugin — Semantic Token Styling (Zero Hardcoded Colors)
+   Strictly derives every surface, ink, border & status color from Pier's
+   --pier-* and design-system tokens for seamless light & dark parity.
+   ========================================================================== */
+
+.pier-cron-root {
+  --pc-bg: var(--pier-preset-canvas, var(--bg-canvas));
+  --pc-surface: var(--bg-elevated, var(--pier-preset-canvas));
+  --pc-subtle: var(--pier-subtle-fill, var(--bg-subtle));
+  --pc-code: var(--pier-code-fill, var(--bg-code));
+  --pc-hover: var(--bg-hover, var(--pier-subtle-fill));
+  --pc-overlay: var(--bg-overlay);
+  --pc-text: var(--pier-text, var(--ink-primary));
+  --pc-text-2: var(--ink-secondary, var(--pier-text));
+  --pc-muted: var(--pier-muted, var(--ink-muted));
+  --pc-inverse: var(--ink-inverse, var(--pier-preset-canvas));
+  --pc-border: var(--pier-border, var(--border-default));
+  --pc-border-strong: var(--border-strong, var(--pier-border));
+  --pc-focus: var(--pier-focus, var(--accent));
+  --pc-link: var(--link-color, var(--pier-focus));
+  --pc-running: var(--tone-running);
+  --pc-running-bg: var(--tone-running-bg);
+  --pc-running-dot: var(--dot-running);
+  --pc-danger: var(--pier-error, var(--tone-danger));
+  --pc-danger-bg: var(--tone-danger-bg);
+  --pc-danger-border: var(--tone-danger-border);
+  --pc-danger-dot: var(--dot-danger);
+  --pc-warn: var(--tone-attention);
+  --pc-warn-bg: var(--tone-attention-bg);
+  --pc-warn-border: var(--tone-attention-border);
+  --pc-font: var(--pier-font, var(--font-sans));
+  --pc-mono: var(--pier-mono, var(--font-mono));
+
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+  background: var(--pc-bg);
+  color: var(--pc-text);
+  font-family: var(--pc-font);
+  box-sizing: border-box;
+}
+
+.pier-cron-root *,
+.pier-cron-root *::before,
+.pier-cron-root *::after {
+  box-sizing: border-box;
+}
+
+.pier-cron-container {
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.pier-cron-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.pier-cron-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  color: var(--pc-text);
+}
+
+.pier-cron-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--pc-muted);
+  line-height: 1.45;
+}
+
+.pier-cron-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--pc-border);
+  background: var(--pc-surface);
+  color: var(--pc-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.pier-cron-btn:hover:not(:disabled) {
+  background: var(--pc-hover);
+  color: var(--pc-text);
+  border-color: var(--pc-border-strong);
+}
+
+.pier-cron-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.pier-cron-btn.is-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.pier-cron-btn.is-primary {
+  background: var(--pc-focus);
+  color: var(--pc-inverse);
+  border-color: var(--pc-focus);
+}
+
+.pier-cron-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--pc-focus);
+  color: var(--pc-inverse);
+}
+
+.pier-cron-btn.is-danger {
+  background: var(--pc-danger-bg);
+  color: var(--pc-danger);
+  border-color: var(--pc-danger-border);
+}
+
+.pier-cron-btn.is-danger-ghost:hover:not(:disabled) {
+  background: var(--pc-danger-bg);
+  color: var(--pc-danger);
+  border-color: var(--pc-danger-border);
+}
+
+.pier-cron-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--pc-border);
+  border-radius: var(--radius-md, 10px);
+  background: var(--pc-surface);
+}
+
+.pier-cron-kpis {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-kpi {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--pc-subtle);
+  font-size: 12px;
+  color: var(--pc-text-2);
+}
+
+.pier-cron-kpi.is-danger {
+  background: var(--pc-danger-bg);
+  color: var(--pc-danger);
+}
+
+.pier-cron-kpi-label {
+  color: var(--pc-muted);
+}
+
+.pier-cron-kpi.is-danger .pier-cron-kpi-label {
+  color: var(--pc-danger);
+}
+
+.pier-cron-kpi-val {
+  font-weight: 650;
+  color: inherit;
+}
+
+.pier-cron-seg {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  width: fit-content;
+  background: var(--pc-subtle);
+  padding: 2px;
+  border-radius: var(--radius-sm, 7px);
+  gap: 2px;
+  max-width: 100%;
+}
+
+.pier-cron-seg button {
+  height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-xs, 5px);
+  background: transparent;
+  color: var(--pc-muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pier-cron-seg button:hover {
+  color: var(--pc-text);
+}
+
+.pier-cron-seg button.is-active {
+  background: var(--pc-surface);
+  color: var(--pc-text);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.pier-cron-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--pc-border);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-alert.is-danger {
+  background: var(--pc-danger-bg);
+  color: var(--pc-danger);
+  border-color: var(--pc-danger-border);
+}
+
+.pier-cron-alert-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.pier-cron-empty {
+  padding: 40px 20px;
+  border: 1px dashed var(--pc-border-strong);
+  border-radius: var(--radius-md, 10px);
+  background: var(--pc-surface);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.pier-cron-empty-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--pc-text);
+}
+
+.pier-cron-empty-desc {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--pc-muted);
+  max-width: 420px;
+}
+
+.pier-cron-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pier-cron-card {
+  border: 1px solid var(--pc-border);
+  border-radius: var(--radius-md, 10px);
+  background: var(--pc-surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  box-shadow: var(--shadow-xs);
+}
+
+.pier-cron-card.is-paused {
+  border-style: dashed;
+}
+
+.pier-cron-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.pier-cron-card-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--pc-text);
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill, 999px);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.pier-cron-pill.is-neutral {
+  background: var(--pc-subtle);
+  color: var(--pc-text-2);
+}
+
+.pier-cron-pill.is-running {
+  background: var(--pc-running-bg);
+  color: var(--pc-running);
+}
+
+.pier-cron-pill.is-danger {
+  background: var(--pc-danger-bg);
+  color: var(--pc-danger);
+}
+
+.pier-cron-pill.is-warn {
+  background: var(--pc-warn-bg);
+  color: var(--pc-warn);
+}
+
+.pier-cron-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill, 999px);
+  flex-shrink: 0;
+}
+
+.pier-cron-dot.is-running {
+  background: var(--pc-running-dot);
+}
+
+.pier-cron-dot.is-danger {
+  background: var(--pc-danger-dot);
+}
+
+.pier-cron-dot.is-muted {
+  background: var(--pc-muted);
+}
+
+.pier-cron-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Accessible Switch */
+.pier-cron-switch-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  margin-right: 2px;
+}
+
+.pier-cron-switch-wrap input {
+  position: absolute;
+  opacity: 0;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.pier-cron-switch-track {
+  width: 34px;
+  height: 20px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--pc-subtle);
+  border: 1px solid var(--pc-border-strong);
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.pier-cron-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--pc-muted);
+  transition:
+    transform 140ms ease,
+    background 140ms ease;
+}
+
+.pier-cron-switch-wrap input:checked + .pier-cron-switch-track {
+  background: var(--pc-running-bg);
+  border-color: var(--pc-running);
+}
+
+.pier-cron-switch-wrap input:checked + .pier-cron-switch-track .pier-cron-switch-thumb {
+  transform: translateX(14px);
+  background: var(--pc-running-dot);
+}
+
+.pier-cron-switch-wrap input:focus-visible + .pier-cron-switch-track {
+  outline: 2px solid var(--pc-link);
+  outline-offset: 2px;
+}
+
+.pier-cron-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 7px);
+  background: var(--pc-subtle);
+  min-width: 0;
+}
+
+.pier-cron-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pier-cron-meta-label {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--pc-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.pier-cron-meta-value {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--pc-text);
+  min-width: 0;
+}
+
+.pier-cron-human {
+  font-weight: 550;
+}
+
+.pier-cron-code {
+  font-family: var(--pc-mono);
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 5px);
+  background: var(--pc-code);
+  border: 1px solid var(--pc-border);
+  color: var(--pc-text);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-tz {
+  font-size: 11.5px;
+  color: var(--pc-muted);
+}
+
+.pier-cron-countdown {
+  font-weight: 600;
+  color: var(--pc-text);
+}
+
+.pier-cron-muted {
+  color: var(--pc-muted);
+  font-size: 12px;
+}
+
+.pier-cron-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--pc-link);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-link-btn:hover {
+  text-decoration: underline;
+}
+
+.pier-cron-target-tag {
+  font-size: 12px;
+  color: var(--pc-text-2);
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-prompt-preview {
+  margin: 0;
+  font-size: 13px;
+  color: var(--pc-text-2);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-last-error {
+  padding: 8px 10px;
+  border-radius: var(--radius-xs, 5px);
+  background: var(--pc-danger-bg);
+  border: 1px solid var(--pc-danger-border);
+  color: var(--pc-danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--pc-border);
+  padding-top: 8px;
+}
+
+.pier-cron-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--pc-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pier-cron-history-toggle:hover {
+  color: var(--pc-text);
+}
+
+.pier-cron-history-panel {
+  border-top: 1px solid var(--pc-border);
+  padding-top: 10px;
+  min-width: 0;
+}
+
+.pier-cron-history-empty {
+  font-size: 12.5px;
+  color: var(--pc-muted);
+  padding: 6px 0;
+}
+
+.pier-cron-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pier-cron-history-row {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 7px);
+  background: var(--pc-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pier-cron-history-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.pier-cron-history-time {
+  font-family: var(--pc-mono);
+  font-size: 11.5px;
+  color: var(--pc-text-2);
+}
+
+.pier-cron-history-dur {
+  font-family: var(--pc-mono);
+  font-size: 11.5px;
+  color: var(--pc-muted);
+}
+
+.pier-cron-history-err {
+  font-size: 12px;
+  color: var(--pc-danger);
+  overflow-wrap: anywhere;
+}
+
+/* Modal Dialog */
+.pier-cron-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--pc-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.pier-cron-modal {
+  width: 100%;
+  max-width: 580px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  border-radius: var(--radius-lg, 14px);
+  border: 1px solid var(--pc-border);
+  background: var(--pc-surface);
+  color: var(--pc-text);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+}
+
+.pier-cron-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--pc-border);
+}
+
+.pier-cron-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.pier-cron-icon-close {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius-sm, 7px);
+  background: transparent;
+  color: var(--pc-muted);
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.pier-cron-icon-close:hover {
+  background: var(--pc-hover);
+  color: var(--pc-text);
+}
+
+.pier-cron-form {
+  padding: 16px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.pier-cron-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pier-cron-field label,
+.pier-cron-field-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--pc-text-2);
+}
+
+.pier-cron-field input[type='text'],
+.pier-cron-field input[type='number'],
+.pier-cron-field input[type='datetime-local'],
+.pier-cron-field select,
+.pier-cron-field textarea {
+  width: 100%;
+  min-width: 0;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--pc-border);
+  background: var(--pc-bg);
+  color: var(--pc-text);
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.pier-cron-field textarea {
+  resize: vertical;
+  min-height: 76px;
+}
+
+.pier-cron-field input:focus,
+.pier-cron-field select:focus,
+.pier-cron-field textarea:focus {
+  outline: 2px solid var(--pc-link);
+  outline-offset: -1px;
+  border-color: var(--pc-link);
+}
+
+.pier-cron-mono-input {
+  font-family: var(--pc-mono);
+}
+
+.pier-cron-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pier-cron-preset-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--pc-border);
+  background: var(--pc-subtle);
+  color: var(--pc-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pier-cron-preset-btn:hover {
+  border-color: var(--pc-border-strong);
+  color: var(--pc-text);
+}
+
+.pier-cron-preset-btn.is-active {
+  background: var(--pc-focus);
+  color: var(--pc-inverse);
+  border-color: var(--pc-focus);
+}
+
+.pier-cron-preview {
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.pier-cron-preview.is-ok {
+  color: var(--pc-muted);
+}
+
+.pier-cron-preview.is-err {
+  color: var(--pc-danger);
+}
+
+.pier-cron-row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pier-cron-new-target-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 7px);
+  background: var(--pc-subtle);
+}
+
+.pier-cron-checkbox-field {
+  justify-content: flex-end;
+}
+
+.pier-cron-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  font-size: 13px;
+  color: var(--pc-text);
+  cursor: pointer;
+}
+
+.pier-cron-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--pc-border);
+}
+
+@media (max-width: 640px) {
+  .pier-cron-container {
+    padding: 14px 12px 28px;
+    gap: 12px;
+  }
+
+  .pier-cron-card {
+    padding: 12px;
+  }
+
+  .pier-cron-meta-grid {
+    grid-template-columns: 1fr;
+    padding: 10px;
+  }
+
+  .pier-cron-row-2 {
+    grid-template-columns: 1fr;
+  }
+
+  .pier-cron-modal-backdrop {
+    padding: 10px;
+    align-items: flex-end;
+  }
+
+  .pier-cron-modal {
+    max-height: calc(100vh - 20px);
+  }
+
+  .pier-cron-form {
+    padding: 12px 14px 14px;
+  }
+}
