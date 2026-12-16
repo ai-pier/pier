@@ -2269,6 +2269,18 @@
   .thread-head-actions .thread-action-mesh {
     display: none;
   }
+  .thread-head .head-menu {
+    position: static;
+  }
+  .thread-head .head-menu > nav,
+  .thread-head .head-menu > dl {
+    left: 10px;
+    right: 10px;
+    top: calc(100% + 4px);
+    width: auto;
+    max-width: calc(100% - 20px);
+    max-height: min(65dvh, calc(100dvh - 140px));
+  }
 }
 
 @container thread-head (max-width: 440px) {
@@ -2337,6 +2349,7 @@
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-faint);
+  flex-shrink: 0;
 }
 
 .head-menu > nav span {
@@ -6784,6 +6797,18 @@
   .thread-head-actions .icon-button {
     width: 28px;
     height: 28px;
+  }
+  .thread-head .head-menu {
+    position: static;
+  }
+  .thread-head .head-menu > nav,
+  .thread-head .head-menu > dl {
+    left: 10px;
+    right: 10px;
+    top: calc(100% + 4px);
+    width: auto;
+    max-width: calc(100% - 20px);
+    max-height: min(65dvh, calc(100dvh - 140px));
   }
   .thread-action-mesh,
   .thread-head .device-badge:not([data-remote]),

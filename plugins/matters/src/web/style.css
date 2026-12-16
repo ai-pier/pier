@@ -1116,7 +1116,7 @@
 }
 
 .matter-drawer {
-  width: min(620px, 95vw);
+  width: min(620px, 100vw);
 }
 
 .matter-drawer-heading {
@@ -1125,6 +1125,14 @@
   gap: 7px;
   color: var(--ink-primary);
   font-size: 13.5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.matter-drawer-heading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .matter-drawer-body {
@@ -1153,6 +1161,7 @@
 
 .matter-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 1px solid var(--border-subtle);
   padding-bottom: 6px;

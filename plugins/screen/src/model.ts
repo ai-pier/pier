@@ -31,6 +31,8 @@ export interface ScreenPluginOptions {
   detectTimeoutMs?: number;
   /** Short in-memory TTL cache for detect results in ms (default 10s, 0 disables). */
   detectCacheTtlMs?: number;
+  /** Port discovery mode: 'passive' reads OS listening tables with 0 TCP handshakes (default); 'tcp' probes RFB banners directly. */
+  detectMode?: 'passive' | 'tcp';
   /** TCP connect timeout to loopback VNC server in ms. */
   connectTimeoutMs?: number;
   /** Hub -> DeviceNode RPC timeout in ms. */
@@ -48,6 +50,8 @@ export interface ScreenTarget {
   display?: string;
   rfbVersion?: string;
   isRfb: boolean;
+  /** How this target was discovered: passive OS socket table (0 TCP probes) or active RFB banner probe. */
+  discovery?: 'passive' | 'probe';
   label: string;
 }
 

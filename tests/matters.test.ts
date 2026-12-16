@@ -5451,6 +5451,28 @@ test(
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
     await assertEscalationNotClipped('escalation-mobile-390-dark');
 
+    // Mobile 390px thread-header matter menu popover must stay strictly within viewport (never clipped left/right)
+    await page.getByTestId('thread-matter-menu').click();
+    const matterPopover = page.locator('.thread-head .head-menu[open] > nav');
+    await matterPopover.waitFor();
+    const popoverBox = await matterPopover.boundingBox();
+    assert.ok(popoverBox, 'Thread matter menu popover must render with valid bounding box');
+    assert.ok(
+      popoverBox.x >= 0 && popoverBox.x + popoverBox.width <= 390.5,
+      `Thread matter menu popover clipped on 390px mobile: x=${popoverBox.x}, right=${popoverBox.x + popoverBox.width}`,
+    );
+    await page.getByTestId('thread-matter-menu').click();
+
+    // Mobile 390px thread-header matter badge opens MatterDrawer cleanly within viewport
+    await page.getByTestId('thread-matter-badge').click();
+    await drawer.waitFor();
+    await assertNoHorizontalOverflow(
+      'thread-matter-drawer-mobile-390',
+      '[data-testid="matter-drawer"]',
+    );
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+
     // Back to desktop and click Option B via accessible button name -> sends decision & resumes delegation
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));

@@ -822,6 +822,14 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
     () => targets.find((item) => item.id === selectedTargetKey),
     [selectedTargetKey, targets],
   );
+  // When the centered error/disconnected card is visible, it already renders primary Connect/Rescan actions.
+  const hasCardActions =
+    !showCanvas &&
+    !isBusy &&
+    Boolean(ctx.sessionId) &&
+    !loadingTargets &&
+    (!targetsData || (targetsData.online && targetsData.pluginAvailable)) &&
+    (Boolean(errorInfo) || targets.length > 0);
   const selectedTargetSummary = useMemo(() => {
     if (selectedTarget) {
       return `${selectedTarget.label}${selectedTarget.rfbVersion ? ` · ${selectedTarget.rfbVersion}` : ''}`;
@@ -920,8 +928,9 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
         >
           {targets.map((target) => (
             <option key={target.id} value={target.id}>
-              {target.label}
-              {target.rfbVersion ? ` · ${target.rfbVersion}` : ''}
+              {target.display
+                ? `Display ${target.display} (:${target.port})`
+                : `${target.host === '::1' ? '[::1]' : target.host}:${target.port}`}
             </option>
           ))}
           <option value={CUSTOM_TARGET_KEY}>{copy.customEndpoint}</option>
@@ -951,50 +960,52 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
           </div>
         )}
 
-        <div className="pier-screen-subactions">
-          {isBusy ? (
-            <>
-              {connState === 'connected' && (
+        {(!hasCardActions || selectedTargetKey === CUSTOM_TARGET_KEY) && (
+          <div className="pier-screen-subactions">
+            {isBusy ? (
+              <>
+                {connState === 'connected' && (
+                  <button
+                    type="button"
+                    className="pier-screen-btn"
+                    data-testid="screen-refresh-btn"
+                    onClick={() => rfbRef.current?.requestFullRefresh()}
+                  >
+                    {copy.refreshFrame}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="pier-screen-btn"
-                  data-testid="screen-refresh-btn"
-                  onClick={() => rfbRef.current?.requestFullRefresh()}
+                  className="pier-screen-btn is-danger"
+                  data-testid="screen-disconnect-btn"
+                  onClick={() => disconnectCurrent(true)}
                 >
-                  {copy.refreshFrame}
+                  {copy.disconnect}
                 </button>
-              )}
+              </>
+            ) : (
               <button
                 type="button"
-                className="pier-screen-btn is-danger"
-                data-testid="screen-disconnect-btn"
-                onClick={() => disconnectCurrent(true)}
+                className="pier-screen-btn"
+                data-testid="screen-connect-btn"
+                disabled={!ctx.sessionId}
+                onClick={handleConnectClick}
               >
-                {copy.disconnect}
+                {copy.connect}
               </button>
-            </>
-          ) : (
+            )}
+
             <button
               type="button"
               className="pier-screen-btn"
-              data-testid="screen-connect-btn"
-              disabled={!ctx.sessionId}
-              onClick={handleConnectClick}
+              data-testid="screen-rescan-btn"
+              disabled={!ctx.sessionId || loadingTargets}
+              onClick={() => void fetchTargets(false, true)}
             >
-              {copy.connect}
+              {copy.rescan}
             </button>
-          )}
-
-          <button
-            type="button"
-            className="pier-screen-btn"
-            data-testid="screen-rescan-btn"
-            disabled={!ctx.sessionId || loadingTargets}
-            onClick={() => void fetchTargets(false, true)}
-          >
-            {copy.rescan}
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Transient toast or inline error banner when live canvas is visible */}
@@ -1216,6 +1227,9 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
                   <button
                     type="button"
                     className="pier-screen-btn"
+                    data-testid={
+                      selectedTargetKey === CUSTOM_TARGET_KEY ? undefined : 'screen-rescan-btn'
+                    }
                     disabled={loadingTargets}
                     onClick={() => void fetchTargets(false, true)}
                   >
@@ -1249,6 +1263,9 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
                   <button
                     type="button"
                     className="pier-screen-btn"
+                    data-testid={
+                      selectedTargetKey === CUSTOM_TARGET_KEY ? undefined : 'screen-rescan-btn'
+                    }
                     disabled={loadingTargets}
                     onClick={() => void fetchTargets(false, true)}
                   >

@@ -32,6 +32,11 @@ import {
   describeScreenError,
   isNoAutoRetryScreenError,
 } from '../plugins/screen/src/web/screen-errors.ts';
+import {
+  detectPassiveLoopbackListeners,
+  parseLsofListenOutput,
+  parseProcNetTcp,
+} from '../plugins/screen/src/passive-detect.ts';
 
 const run = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -744,7 +749,7 @@ function createFixtureAdapter(sessions: readonly NativeSession[]): Adapter {
   };
 }
 
-test('unit: DES VNC Auth vectors, KeySym mapping, loopback/port policy, and stateful RFB read-only filter', () => {
+test('unit: DES VNC Auth vectors, KeySym mapping, loopback/port policy, and stateful RFB read-only filter', async () => {
   // 1. Official FIPS 46-3 DES ECB test vectors
   const vec1 = desEncryptBlock(
     Buffer.from('0123456789abcdef', 'hex'),
@@ -804,6 +809,80 @@ test('unit: DES VNC Auth vectors, KeySym mapping, loopback/port policy, and stat
         err instanceof PierError && err.code === 'screen_port_forbidden' && err.status === 403,
     );
   }
+
+  // 3b. Passive OS listener table parsers (Linux /proc/net/tcp + tcp6, macOS lsof) -> 0 TCP handshakes
+  const sampleProcTcp = [
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+    '   0: 0100007F:170D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001 0 12345', // 127.0.0.1:5901 LISTEN
+    '   1: 00000000:170E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001 0 12346', // 0.0.0.0:5902 LISTEN
+    '   2: 0100007F:170F 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1001 0 12347', // ESTABLISHED (ignore)
+    '   3: 0501A8C0:1710 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001 0 12348', // 192.168.1.5:5904 (non-loopback, ignore)
+  ].join('\n');
+  assert.deepEqual([...parseProcNetTcp(sampleProcTcp, 'ipv4', 'LE')], [5901, 5902]);
+
+  const sampleProcTcp6 = [
+    '  sl  local_address                         remote_address                        st',
+    '   0: 00000000000000000000000001000000:170D 00000000000000000000000000000000:0000 0A', // [::1]:5901 LISTEN
+    '   1: 00000000000000000000000000000000:1711 00000000000000000000000000000000:0000 0A', // [::]:5905 LISTEN
+    '   2: 0000000000000000FFFF00000100007F:1712 00000000000000000000000000000000:0000 0A', // [::ffff:127.0.0.1]:5906 LISTEN
+  ].join('\n');
+  assert.deepEqual([...parseProcNetTcp(sampleProcTcp6, 'ipv6', 'LE')], [5901, 5905, 5906]);
+
+  const lsofParsed = parseLsofListenOutput(
+    [
+      'p123',
+      'f7',
+      'n127.0.0.1:5901',
+      'f8',
+      'n[::1]:5903',
+      'f9',
+      'n*:5900',
+      'f10',
+      'n10.0.0.8:5909',
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    [...lsofParsed.ipv4Ports].sort((a, b) => a - b),
+    [5900, 5901],
+  );
+  assert.deepEqual([...lsofParsed.ipv6Ports], [5903]);
+
+  const linuxPassive = await detectPassiveLoopbackListeners([5901, 5902, 5904, 5905], {
+    platform: 'linux',
+    byteOrder: 'LE',
+    readProcFile: async (p) => (p.endsWith('tcp6') ? sampleProcTcp6 : sampleProcTcp),
+  });
+  assert.ok(linuxPassive);
+  assert.deepEqual(
+    [...linuxPassive.entries()],
+    [
+      [5901, '127.0.0.1'],
+      [5902, '127.0.0.1'],
+      [5905, '::1'],
+    ],
+  );
+
+  const darwinPassive = await detectPassiveLoopbackListeners([5900, 5901, 5903, 5909], {
+    platform: 'darwin',
+    runLsof: async () => 'p1\nn127.0.0.1:5901\nn[::1]:5903\nn*:5900\nn10.0.0.8:5909\n',
+  });
+  assert.ok(darwinPassive);
+  assert.deepEqual(
+    [...darwinPassive.entries()],
+    [
+      [5900, '127.0.0.1'],
+      [5901, '127.0.0.1'],
+      [5903, '::1'],
+    ],
+  );
+
+  const unreadablePassive = await detectPassiveLoopbackListeners([5901], {
+    platform: 'linux',
+    readProcFile: async () => {
+      throw new Error('EACCES');
+    },
+  });
+  assert.equal(unreadablePassive, null);
 
   // 4. Stateful RfbReadOnlyFilter across 1-byte fragmentation and coalesced input/control frames
   const filter = new RfbReadOnlyFilter();
@@ -1091,40 +1170,47 @@ test(
     const screenApi = new ScreenClient(hubApi);
     const sessionId = (await hubApi.list()).sessions[0]!.id;
 
-    // 1. Detect finds all four endpoints with accurate RFB version banners
+    // 1. Default passive OS discovery finds all four loopback listeners with ZERO TCP handshakes
+    //    (so TigerVNC / RealVNC / Apple Screen Sharing security blacklists are NEVER incremented!).
     const firstDetect = await screenApi.targets({ sessionId });
     assert.equal(firstDetect.targets.length, 4);
-    assert.equal(
-      firstDetect.targets.find((item) => item.port === p33None)?.rfbVersion,
-      'RFB 003.003',
-    );
-    assert.equal(
-      firstDetect.targets.find((item) => item.port === p33Auth)?.rfbVersion,
-      'RFB 003.003',
-    );
-    assert.equal(
-      firstDetect.targets.find((item) => item.port === p33Locked)?.rfbVersion,
-      'RFB 003.003',
-    );
-    assert.equal(
-      firstDetect.targets.find((item) => item.port === p37None)?.rfbVersion,
-      'RFB 003.007',
-    );
+    for (const port of [p33None, p33Auth, p33Locked, p37None]) {
+      const found = firstDetect.targets.find((item) => item.port === port);
+      assert.ok(found, `Passive detect must find listening loopback port ${port}`);
+      assert.equal(found.isRfb, true);
+      if (process.platform === 'linux' || process.platform === 'darwin') {
+        assert.equal(found.discovery, 'passive');
+      }
+    }
 
-    // 2. Short 10s detect TTL cache: repeated calls within TTL MUST NOT re-open TCP sockets!
-    const countAfterFirst = rfb33None.totalConnections;
-    assert.equal(countAfterFirst, 1);
+    // 2. Zero-TCP-handshake guarantee + 10s TTL cache: repeated calls & explicit refresh=true MUST NOT poke VNC!
+    const expectedAfterPassive =
+      process.platform === 'linux' || process.platform === 'darwin' ? 0 : 1;
+    assert.equal(
+      rfb33None.totalConnections,
+      expectedAfterPassive,
+      'Passive detect must open 0 TCP sockets to VNC server',
+    );
+    assert.equal(
+      rfb33Locked.totalConnections,
+      expectedAfterPassive,
+      'Passive detect must open 0 TCP sockets to locked VNC server',
+    );
     const cachedDetect1 = await screenApi.targets({ sessionId });
     const cachedDetect2 = await screenApi.targets({ sessionId });
     assert.equal(cachedDetect1.detectedAt, firstDetect.detectedAt);
     assert.equal(cachedDetect2.detectedAt, firstDetect.detectedAt);
-    assert.equal(rfb33None.totalConnections, 1, 'Cached detect must not probe VNC TCP port again');
-    assert.equal(rfb33Locked.totalConnections, 1, 'Cached detect must not poke locked VNC server');
+    assert.equal(rfb33None.totalConnections, expectedAfterPassive);
+    assert.equal(rfb33Locked.totalConnections, expectedAfterPassive);
 
-    // Explicit refresh=true bypasses cache and performs a fresh probe
+    // Explicit refresh=true bypasses cache and re-reads OS listener table — STILL 0 TCP connections on Linux/macOS!
     const refreshedDetect = await screenApi.targets({ sessionId, refresh: true });
     assert.equal(refreshedDetect.targets.length, 4);
-    assert.equal(rfb33None.totalConnections, 2, 'Explicit refresh=true must force a fresh probe');
+    assert.equal(
+      rfb33Locked.totalConnections,
+      process.platform === 'linux' || process.platform === 'darwin' ? 0 : 2,
+      'Explicit refresh=true must not poke locked VNC server under passive discovery',
+    );
 
     const wsBase = hubUrl.replace(/^http/, 'ws') + '/api/plugins/screen/ws';
     const fbuReq = Buffer.from([3, 0, 0, 0, 0, 0, 0x00, 0xa0, 0x00, 0x78]); // 160x120
@@ -1328,7 +1414,12 @@ test(
     assert.equal(remoteTargets.targets[0].host, '127.0.0.1');
     assert.equal(remoteTargets.targets[0].port, vncPort);
     assert.equal(remoteTargets.targets[0].isRfb, true);
-    assert.equal(remoteTargets.targets[0].rfbVersion, 'RFB 003.008');
+    if (process.platform === 'linux' || process.platform === 'darwin') {
+      assert.equal(remoteTargets.targets[0].discovery, 'passive');
+      assert.equal(mockRfb.totalConnections, 0, 'Remote passive detect must open 0 TCP sockets');
+    } else {
+      assert.equal(remoteTargets.targets[0].rfbVersion, 'RFB 003.008');
+    }
 
     // Verify `pier screen status` CLI works end-to-end and outputs valid JSON!
     const cliStart = performance.now();

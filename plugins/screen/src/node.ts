@@ -23,6 +23,7 @@ import {
   type ScreenPluginOptions,
   type ScreenTarget,
 } from './model.ts';
+import { detectPassiveLoopbackListeners } from './passive-detect.ts';
 
 function asOptionalObject(params: unknown): Record<string, unknown> {
   if (params === undefined || params === null) return {};
@@ -104,6 +105,7 @@ async function probeLoopbackPort(
         ...(display && { display }),
         ...(rfbVersion && { rfbVersion }),
         isRfb: Boolean(rfbVersion),
+        discovery: 'probe',
         label: formatTargetLabel(host, port, display),
       };
     };
@@ -200,6 +202,11 @@ export function registerScreenNode(
     screenLimits.maxDetectCacheTtlMs,
     'detectCacheTtlMs',
   );
+  const rawDetectMode = options.detectMode ?? host.config.detectMode ?? 'passive';
+  if (rawDetectMode !== 'passive' && rawDetectMode !== 'tcp') {
+    throw new Error('Invalid screen plugin option: detectMode');
+  }
+  const detectMode: 'passive' | 'tcp' = rawDetectMode;
   const connectTimeoutMs = resolveBoundedIntOption(
     options.connectTimeoutMs,
     host.config.connectTimeoutMs,
@@ -282,14 +289,36 @@ export function registerScreenNode(
 
     const runProbe = async (): Promise<DetectScanPayload> => {
       const scanSignal = forceRefresh ? ctx.signal : undefined;
-      const results = await Promise.all(
-        candidatePorts.map((port) =>
-          detectPortAcrossLoopback(port, timeoutMs, scanSignal, activeProbeSockets),
-        ),
-      );
-      const targets = results
-        .filter((item): item is ScreenTarget => item !== undefined)
-        .sort((a, b) => a.port - b.port);
+      let targets: ScreenTarget[] | undefined;
+      if (detectMode === 'passive') {
+        const passive = await detectPassiveLoopbackListeners(candidatePorts);
+        if (passive !== null) {
+          targets = [...passive.entries()]
+            .map(([port, loopbackHost]): ScreenTarget => {
+              const display = formatDisplayName(port);
+              return {
+                id: loopbackHost === '::1' ? `[::1]:${port}` : `${loopbackHost}:${port}`,
+                host: loopbackHost,
+                port,
+                ...(display && { display }),
+                isRfb: true,
+                discovery: 'passive',
+                label: formatTargetLabel(loopbackHost, port, display),
+              };
+            })
+            .sort((a, b) => a.port - b.port);
+        }
+      }
+      if (!targets) {
+        const results = await Promise.all(
+          candidatePorts.map((port) =>
+            detectPortAcrossLoopback(port, timeoutMs, scanSignal, activeProbeSockets),
+          ),
+        );
+        targets = results
+          .filter((item): item is ScreenTarget => item !== undefined)
+          .sort((a, b) => a.port - b.port);
+      }
       const payload: DetectScanPayload = {
         targets,
         scannedPorts: [...candidatePorts],
