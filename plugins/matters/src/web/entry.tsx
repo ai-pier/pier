@@ -36,6 +36,84 @@ const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
 const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
 const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
+const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
+const TOAST_EXIT_MS = 220;
+const QUERY_RETRY_BASE_MS = 2_000;
+const QUERY_RETRY_MAX_MS = 15_000;
+const ERROR_REASON_MAX_CHARS = 120;
+
+type MatterErrorSource = 'query' | 'action';
+
+interface MatterErrorTitle {
+  zh: string;
+  en: string;
+}
+
+interface MatterErrorState {
+  id: number;
+  source: MatterErrorSource;
+  title: MatterErrorTitle;
+  message: string;
+  rawError?: unknown;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ('status' in err && typeof (err as { status?: unknown }).status === 'number') {
+    return false;
+  }
+  const name = 'name' in err ? String((err as { name?: unknown }).name ?? '') : '';
+  if (name === 'AbortError' || name === 'CancelledError') return true;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  if (code === 'ABORT_ERR' || code === 'ERR_CANCELED') return true;
+  if (
+    err instanceof Error &&
+    /\b(signal is aborted|user aborted a request|request aborted)\b/i.test(err.message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeErrorReason(err: unknown, isEn: boolean): string {
+  let raw = '';
+  let status: number | undefined;
+  if (err && typeof err === 'object' && 'status' in err) {
+    const s = (err as { status?: unknown }).status;
+    if (typeof s === 'number' && Number.isFinite(s) && s > 0) status = s;
+  }
+  if (err instanceof Error) {
+    raw = err.message ?? '';
+  } else if (typeof err === 'string') {
+    raw = err;
+  } else if (err && typeof err === 'object' && 'message' in err) {
+    raw = String((err as { message?: unknown }).message ?? '');
+  }
+
+  const trimmedRaw = raw.trim();
+  if (
+    !status &&
+    /^(failed to fetch|load failed|networkerror\b|the network connection was lost)/i.test(
+      trimmedRaw,
+    )
+  ) {
+    return isEn ? 'Network connection interrupted' : '网络连接中断，请检查服务状态';
+  }
+
+  const cleaned = trimmedRaw
+    .split(/\r?\n/)[0]
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:token|access_token|secret|password|key)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const text = cleaned || (status ? `HTTP ${status}` : '');
+  if (!text) return '';
+  if (text.length <= ERROR_REASON_MAX_CHARS) return text;
+  return `${text.slice(0, ERROR_REASON_MAX_CHARS - 1).trimEnd()}…`;
+}
 
 function readStorageString(key: string): string {
   try {
@@ -487,8 +565,128 @@ export function register(host: PierWebPluginHost) {
   let workspace: MatterWorkspaceSnapshot | undefined;
   let active = '';
   let parent: string | null = null;
-  let error = false;
+  let error: MatterErrorState | null = null;
+  let errorClosing = false;
+  let errorSeq = 0;
+  let errorAutoDismissTimer: ReturnType<typeof setTimeout> | undefined;
+  let errorExitTimer: ReturnType<typeof setTimeout> | undefined;
+  let queryRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let consecutiveQueryFailures = 0;
+  let lastHandledErrorUpdateCount = 0;
+  let queryErrorDismissed = false;
+  let pendingHiddenQueryRefresh = false;
+  let lastSlotIsEn: boolean | undefined;
+  let disposed = false;
   let revision = host.getState().catalogRevision;
+
+  function resolveIsEn(): boolean {
+    if (typeof document !== 'undefined') {
+      const lang = document.documentElement?.lang?.trim() ?? '';
+      if (/^en\b/i.test(lang)) return true;
+      if (/^zh\b/i.test(lang)) return lastSlotIsEn ?? false;
+    }
+    return lastSlotIsEn ?? false;
+  }
+
+  function clearErrorTimers() {
+    if (errorAutoDismissTimer !== undefined) {
+      clearTimeout(errorAutoDismissTimer);
+      errorAutoDismissTimer = undefined;
+    }
+    if (errorExitTimer !== undefined) {
+      clearTimeout(errorExitTimer);
+      errorExitTimer = undefined;
+    }
+  }
+
+  function clearQueryRetryTimer() {
+    if (queryRetryTimer !== undefined) {
+      clearTimeout(queryRetryTimer);
+      queryRetryTimer = undefined;
+    }
+  }
+
+  function clearErrorState() {
+    clearErrorTimers();
+    if (!error && !errorClosing) return;
+    error = null;
+    errorClosing = false;
+    host.invalidate();
+  }
+
+  function dismissError() {
+    if (error?.source === 'query') {
+      queryErrorDismissed = true;
+    }
+    clearErrorState();
+  }
+
+  function clearActionError() {
+    if (error?.source === 'action') {
+      clearErrorState();
+    }
+  }
+
+  function showActionError(err: unknown, title: MatterErrorTitle) {
+    if (disposed) return;
+    clearErrorTimers();
+    const id = ++errorSeq;
+    error = {
+      id,
+      source: 'action',
+      title,
+      message: sanitizeErrorReason(err, resolveIsEn()),
+      rawError: err,
+    };
+    errorClosing = false;
+    host.invalidate();
+    errorAutoDismissTimer = setTimeout(() => {
+      errorAutoDismissTimer = undefined;
+      if (disposed || error?.id !== id) return;
+      errorClosing = true;
+      host.invalidate();
+      errorExitTimer = setTimeout(() => {
+        errorExitTimer = undefined;
+        if (disposed || error?.id !== id) return;
+        error = null;
+        errorClosing = false;
+        host.invalidate();
+      }, TOAST_EXIT_MS);
+    }, ACTION_ERROR_AUTO_DISMISS_MS);
+  }
+
+  function showQueryError(err: unknown) {
+    if (disposed || queryErrorDismissed || error?.source === 'action') return;
+    clearErrorTimers();
+    const nextId = error?.source === 'query' ? error.id : ++errorSeq;
+    error = {
+      id: nextId,
+      source: 'query',
+      title: {
+        zh: '同步事项列表失败，正在重试',
+        en: 'Failed to sync matters — retrying…',
+      },
+      message: sanitizeErrorReason(err, resolveIsEn()),
+      rawError: err,
+    };
+    errorClosing = false;
+    host.invalidate();
+  }
+
+  function scheduleQueryRetry() {
+    if (disposed || queryRetryTimer !== undefined) return;
+    const exponent = Math.min(3, Math.max(0, consecutiveQueryFailures - 1));
+    const delay = Math.min(QUERY_RETRY_MAX_MS, QUERY_RETRY_BASE_MS * 2 ** exponent);
+    queryRetryTimer = setTimeout(() => {
+      queryRetryTimer = undefined;
+      if (disposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        pendingHiddenQueryRefresh = true;
+        return;
+      }
+      void cache.refetchQueries({ queryKey: ['matters-workspace'] });
+    }, delay);
+  }
 
   // Persistent sidebar scope state shared between SidebarPartitioner and Tree
   let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
@@ -584,10 +782,13 @@ export function register(host: PierWebPluginHost) {
         );
       }
       dismissCore?.(session);
+      clearActionError();
       await refreshWorkspaceNow();
-    } catch {
-      error = true;
-      host.invalidate();
+    } catch (err) {
+      showActionError(err, {
+        zh: '解除待拍板告警失败',
+        en: 'Failed to clear decision alert',
+      });
     }
   }
   async function assign(sessionId: string, matterId: string | null) {
@@ -599,19 +800,27 @@ export function register(host: PierWebPluginHost) {
           contextMode: 'organize',
         });
       else await client.unassignSessionMatter(sessionId);
+      clearActionError();
       await refreshWorkspaceNow();
-    } catch {
-      error = true;
-      host.invalidate();
+    } catch (err) {
+      showActionError(
+        err,
+        matterId
+          ? { zh: '归入事项失败', en: 'Failed to assign to matter' }
+          : { zh: '移出事项失败', en: 'Failed to remove from matter' },
+      );
     }
   }
   async function setSessionWorkState(sessionId: string, workState: MatterSessionWorkState) {
     try {
       await client.updateMatterSessionIndex(sessionId, { workState });
+      clearActionError();
       await refreshWorkspaceNow();
-    } catch {
-      error = true;
-      host.invalidate();
+    } catch (err) {
+      showActionError(err, {
+        zh: '更新会话状态失败',
+        en: 'Failed to update session state',
+      });
     }
   }
   async function settleAndSetWorkState(
@@ -649,10 +858,13 @@ export function register(host: PierWebPluginHost) {
         );
       }
       await client.updateMatterSessionIndex(sessionId, { workState });
+      clearActionError();
       await refreshWorkspaceNow();
-    } catch {
-      error = true;
-      host.invalidate();
+    } catch (err) {
+      showActionError(err, {
+        zh: '收口托管状态失败',
+        en: 'Failed to settle delegation',
+      });
     }
   }
   async function setSessionRole(matterId: string, sessionId: string, role: MatterSessionRole) {
@@ -662,10 +874,13 @@ export function register(host: PierWebPluginHost) {
         role,
         contextMode: role === 'coordinator' ? 'collaborate' : 'organize',
       });
+      clearActionError();
       await refreshWorkspaceNow();
-    } catch {
-      error = true;
-      host.invalidate();
+    } catch (err) {
+      showActionError(err, {
+        zh: '更新事项角色失败',
+        en: 'Failed to update matter role',
+      });
     }
   }
   async function bulkSetSessionWorkState(
@@ -675,11 +890,14 @@ export function register(host: PierWebPluginHost) {
     if (!sessionIds.length) return false;
     try {
       await Promise.all(sessionIds.map((id) => client.updateMatterSessionIndex(id, { workState })));
+      clearActionError();
       await refreshWorkspaceNow();
       return true;
-    } catch {
-      error = true;
-      host.invalidate();
+    } catch (err) {
+      showActionError(err, {
+        zh: '批量更新会话失败',
+        en: 'Failed to update sessions',
+      });
       return false;
     }
   }
@@ -1007,52 +1225,169 @@ export function register(host: PierWebPluginHost) {
     });
   }
 
-  mount('sidebar.top', (ctx) => (workspace ? <Tree {...ctx} /> : null));
-  mount('session.header.actions', (ctx) => (workspace ? <Header {...ctx} /> : null));
-  mount('thread.top', (ctx) => (workspace ? <ThreadTopEscalations {...ctx} /> : null));
+  mount('sidebar.top', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return workspace ? <Tree {...ctx} /> : null;
+  });
+  mount('session.header.actions', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return workspace ? <Header {...ctx} /> : null;
+  });
+  mount('thread.top', (ctx) => {
+    lastSlotIsEn = ctx.isEn;
+    return workspace ? <ThreadTopEscalations {...ctx} /> : null;
+  });
   mount('new-session.fields', (ctx) => (workspace ? <Fields {...ctx} /> : null));
-  mount('overlay', () => (
-    <>
-      {error && (
-        <div role="alert">
-          事项操作失败
-          <button
-            onClick={() => {
-              error = false;
-              host.invalidate();
-            }}
+  mount('overlay', () => {
+    const isEn = resolveIsEn();
+    const errorTitle = error ? (isEn ? error.title.en : error.title.zh) : '';
+    const resolvedDetail = error
+      ? error.rawError !== undefined
+        ? sanitizeErrorReason(error.rawError, isEn)
+        : error.message
+      : '';
+    const errorDetail =
+      error && resolvedDetail && resolvedDetail !== errorTitle
+        ? resolvedDetail
+        : error?.source === 'action' && !resolvedDetail
+          ? isEn
+            ? 'Please try again.'
+            : '请稍后重试'
+          : '';
+    return (
+      <>
+        {error && (
+          <div
+            key={error.id}
+            className={
+              'matter-error-toast' +
+              (error.source === 'query' ? ' is-query' : ' is-action') +
+              (errorClosing ? ' is-closing' : '')
+            }
+            role="alert"
+            aria-live="assertive"
+            data-testid="matter-error-toast"
+            data-error-source={error.source}
           >
-            关闭
-          </button>
-        </div>
-      )}
-      {active && workspace && (
-        <MatterDrawer
-          key={active}
-          client={client}
-          workspace={workspace}
-          sessions={host.getState().sessions}
-          matterId={active}
-          createParentId={parent}
-          onClose={() => open('')}
-          onSelectMatter={open}
-          onPickSession={(id) => {
-            open('');
-            host.selectSession(id);
-          }}
-          onCreateSessionInMatter={createSession}
-        />
-      )}
-    </>
-  ));
+            <span className="matter-error-toast-icon" aria-hidden="true">
+              <Icon name="alert" size={14} />
+            </span>
+            <div className="matter-error-toast-body">
+              <p className="matter-error-toast-title" data-testid="matter-error-toast-title">
+                {errorTitle}
+              </p>
+              {errorDetail && (
+                <p className="matter-error-toast-detail" data-testid="matter-error-toast-detail">
+                  {errorDetail}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              className="matter-error-toast-close"
+              data-testid="matter-error-toast-close"
+              aria-label={isEn ? 'Dismiss' : '关闭'}
+              title={isEn ? 'Dismiss' : '关闭'}
+              onClick={dismissError}
+            >
+              <Icon name="close" size={13} />
+            </button>
+          </div>
+        )}
+        {active && workspace && (
+          <MatterDrawer
+            key={active}
+            client={client}
+            workspace={workspace}
+            sessions={host.getState().sessions}
+            matterId={active}
+            createParentId={parent}
+            onClose={() => open('')}
+            onSelectMatter={open}
+            onPickSession={(id) => {
+              open('');
+              host.selectSession(id);
+            }}
+            onCreateSessionInMatter={createSession}
+          />
+        )}
+      </>
+    );
+  });
+
+  const onVisibilityChange = () => {
+    if (disposed || typeof document === 'undefined' || document.visibilityState !== 'visible') {
+      return;
+    }
+    if (pendingHiddenQueryRefresh || consecutiveQueryFailures > 0 || error?.source === 'query') {
+      pendingHiddenQueryRefresh = false;
+      clearQueryRetryTimer();
+      void cache.refetchQueries({ queryKey: ['matters-workspace'] });
+    }
+  };
+  const onOnline = () => {
+    if (disposed) return;
+    if (consecutiveQueryFailures > 0 || error?.source === 'query') {
+      clearQueryRetryTimer();
+      void cache.refetchQueries({ queryKey: ['matters-workspace'] });
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnline);
+  }
 
   const unsubscribe = workspaceQuery.subscribe((result) => {
-    if (result.isError) error = true;
-    workspace = result.data;
+    if (result.data !== undefined) {
+      workspace = result.data;
+    }
+    if (result.isSuccess) {
+      consecutiveQueryFailures = 0;
+      queryErrorDismissed = false;
+      pendingHiddenQueryRefresh = false;
+      clearQueryRetryTimer();
+      if (error?.source === 'query') {
+        clearErrorTimers();
+        error = null;
+        errorClosing = false;
+      }
+      host.invalidate();
+      return;
+    }
+    if (result.isError && result.errorUpdateCount > lastHandledErrorUpdateCount) {
+      lastHandledErrorUpdateCount = result.errorUpdateCount;
+      const pageHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (pageHidden || isAbortError(result.error)) {
+        if (pageHidden) {
+          pendingHiddenQueryRefresh = true;
+        } else {
+          scheduleQueryRetry();
+        }
+        host.invalidate();
+        return;
+      }
+      consecutiveQueryFailures += 1;
+      if (!workspace || consecutiveQueryFailures >= 2) {
+        showQueryError(result.error);
+      }
+      scheduleQueryRetry();
+      return;
+    }
     host.invalidate();
   });
 
   return () => {
+    disposed = true;
+    clearErrorTimers();
+    clearQueryRetryTimer();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnline);
+    }
     unsubscribe();
     cache.clear();
   };
