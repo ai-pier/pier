@@ -56,6 +56,92 @@ test('conversation projection preserves the source history cursor without invent
   assert.equal(selectConversation({ ...detail, messages: [] }, 2).hasEarlier, true);
 });
 
+test('conversation window splits same-turnId multi-answer wakeups cleanly across turns limits', () => {
+  const detail: Detail = {
+    session: {
+      id: 'agy.source.' + randomUUID(),
+      nativeId: randomUUID(),
+      agent: 'agy',
+      cwd: '/fixture',
+      title: 'Background wakeup session',
+      updatedAt: '2026-12-01T00:00:00Z',
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    turns: [{ id: 'turn-0', status: 'completed', durationMs: 180_000 }],
+    messages: [
+      { id: 'u', turnId: 'turn-0', sourceMessageId: 'step-0', role: 'user', text: 'Monitor tasks' },
+      {
+        id: 't1',
+        turnId: 'turn-0',
+        role: 'tool',
+        text: 'launch',
+        presentation: { kind: 'tool', name: 'launch', status: 'completed' },
+      },
+      {
+        id: 'a1',
+        turnId: 'turn-0',
+        sourceMessageId: 'step-2',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: 'Reply 1: jobs launched',
+      },
+      {
+        id: 't2',
+        turnId: 'turn-0',
+        role: 'tool',
+        text: 'poll',
+        presentation: { kind: 'tool', name: 'poll', status: 'completed' },
+      },
+      {
+        id: 'a2',
+        turnId: 'turn-0',
+        sourceMessageId: 'step-4',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: 'Reply 2: job A passed',
+      },
+      {
+        id: 't3',
+        turnId: 'turn-0',
+        role: 'tool',
+        text: 'finalize',
+        presentation: { kind: 'tool', name: 'finalize', status: 'completed' },
+      },
+      {
+        id: 'a3',
+        turnId: 'turn-0',
+        sourceMessageId: 'step-6',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: 'Reply 3: all done',
+      },
+    ],
+  };
+
+  const all = selectConversation(detail, 5);
+  assert.equal(all.hasEarlier, false);
+  assert.equal(all.exchanges.length, 3);
+  assert.deepEqual(
+    all.exchanges.map((e) => e.messages.map((m) => m.id)),
+    [
+      ['u', 't1', 'a1'],
+      ['t2', 'a2'],
+      ['t3', 'a3'],
+    ],
+  );
+  const recentTwo = selectConversation(detail, 2);
+  assert.equal(recentTwo.hasEarlier, true);
+  assert.deepEqual(
+    recentTwo.exchanges.map((e) => e.messages.map((m) => m.id)),
+    [
+      ['t2', 'a2'],
+      ['t3', 'a3'],
+    ],
+  );
+});
+
 test(
   'HTTP and CLI conversation reads request native windows before crossing the device link',
   { timeout: 60_000 },

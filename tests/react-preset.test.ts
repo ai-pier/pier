@@ -450,3 +450,222 @@ createRoot(document.getElementById('root')).render(createElement(App));
     }
   },
 );
+
+test(
+  'React MessageFlow renders same-turnId multi-round final_answer wakeups as independent top-level exchanges without mis-splitting commentary or shared-sourceMessageId blocks',
+  { timeout: 45_000 },
+  async () => {
+    const multiAnswerSource = `
+import { createElement, Fragment } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MessageFlow } from '@ai-pier/react';
+import '@ai-pier/react/styles.css';
+
+const iso = (s) => new Date(Date.UTC(2026, 4, 2, 10) + s * 1000).toISOString();
+
+const wakeupCompleted = [
+  { id: 'w-u', turnId: 'wake-1', sourceMessageId: 'step-0', role: 'user', text: '启动 3 个后台子任务并汇报结果', at: iso(0) },
+  { id: 'w-t1', turnId: 'wake-1', role: 'tool', text: 'spawn-worker', at: iso(2), completedAt: iso(28), presentation: { kind: 'tool', name: 'spawn-worker', status: 'completed' } },
+  { id: 'w-a1', turnId: 'wake-1', sourceMessageId: 'step-2', role: 'assistant', phase: 'final_answer', text: '第一轮正式回复：已派发后台任务', at: iso(31) },
+  { id: 'w-t2', turnId: 'wake-1', role: 'tool', text: 'collect-batch', at: iso(90), completedAt: iso(148), presentation: { kind: 'tool', name: 'collect-batch', status: 'completed' } },
+  { id: 'w-a2', turnId: 'wake-1', sourceMessageId: 'step-4', role: 'assistant', phase: 'final_answer', text: '第二轮正式回复：子任务结果已汇总', at: iso(150) },
+  { id: 'w-t3', turnId: 'wake-1', role: 'tool', text: 'verify-all', at: iso(200), completedAt: iso(228), presentation: { kind: 'tool', name: 'verify-all', status: 'completed' } },
+  { id: 'w-a3', turnId: 'wake-1', sourceMessageId: 'step-6', role: 'assistant', phase: 'final_answer', text: '第三轮正式回复：全量验收通过', at: iso(230) },
+];
+
+const wakeupRunning = [
+  { id: 'r-u', turnId: 'wake-live', sourceMessageId: 'step-0', role: 'user', text: '后台监控任务', at: iso(0) },
+  { id: 'r-t1', turnId: 'wake-live', role: 'tool', text: 'start-job', at: iso(1), completedAt: iso(18), presentation: { kind: 'tool', name: 'start-job', status: 'completed' } },
+  { id: 'r-a1', turnId: 'wake-live', sourceMessageId: 'step-2', role: 'assistant', phase: 'final_answer', text: '首轮正式汇报：任务已启动', at: iso(20) },
+  { id: 'r-t2', turnId: 'wake-live', role: 'tool', text: 'inspect-callback', at: iso(80), presentation: { kind: 'tool', name: 'inspect-callback', status: 'running' } },
+];
+
+const singleRoundCommentary = [
+  { id: 's-u', turnId: 'single-1', role: 'user', text: '检查构建状态', at: iso(0) },
+  { id: 's-c1', turnId: 'single-1', role: 'assistant', phase: 'commentary', text: '中间旁白：先检查依赖', at: iso(2) },
+  { id: 's-t1', turnId: 'single-1', role: 'tool', text: 'check-deps', at: iso(3), completedAt: iso(7), presentation: { kind: 'tool', name: 'check-deps', status: 'completed' } },
+  { id: 's-c2', turnId: 'single-1', role: 'assistant', text: '无 phase 旁白：继续跑单测', at: iso(8) },
+  { id: 's-t2', turnId: 'single-1', role: 'tool', text: 'run-tests', at: iso(9), completedAt: iso(14), presentation: { kind: 'tool', name: 'run-tests', status: 'completed' } },
+  { id: 's-a1', turnId: 'single-1', sourceMessageId: 'single-ans', role: 'assistant', phase: 'final_answer', text: '单轮最终结论：全部通过', at: iso(15) },
+];
+
+const sharedSourceBlocks = [
+  { id: 'v-u', turnId: 'viz-1', role: 'user', text: '输出报表' },
+  { id: 'v-text', turnId: 'viz-1', sourceMessageId: 'shared-1', role: 'assistant', phase: 'final_answer', text: '共享源消息正文结论' },
+  { id: 'v-viz', turnId: 'viz-1', sourceMessageId: 'shared-1', role: 'assistant', phase: 'final_answer', text: '', presentation: { kind: 'visualization', htmlKey: 'k-report', mode: 'regular', title: '共享源消息图表' } },
+  { id: 'v-card', turnId: 'viz-1', role: 'assistant', text: '', presentation: { kind: 'card', card: { type: 'pier.demo', version: 1, summary: '附加卡片摘要', data: {} } } },
+];
+
+const directAnswers = [
+  { id: 'd-u', turnId: 'direct-1', role: 'user', text: '分段通知' },
+  { id: 'd-a1', turnId: 'direct-1', sourceMessageId: 'dm-1', role: 'assistant', phase: 'final_answer', text: '无工具第一段回复' },
+  { id: 'd-a2', turnId: 'direct-1', sourceMessageId: 'dm-2', role: 'assistant', phase: 'final_answer', text: '无工具第二段回复' },
+];
+
+createRoot(document.getElementById('root')).render(
+  createElement(Fragment, null,
+    createElement(MessageFlow, {
+      sessionId: 'multi-completed',
+      className: 'host-multi-completed',
+      messages: wakeupCompleted,
+      turns: [{ id: 'wake-1', status: 'completed', durationMs: 230000 }],
+    }),
+    createElement(MessageFlow, {
+      sessionId: 'multi-running',
+      className: 'host-multi-running',
+      messages: wakeupRunning,
+      active: true,
+      turns: [{ id: 'wake-live', status: 'running', startedAt: iso(0) }],
+    }),
+    createElement(MessageFlow, {
+      sessionId: 'single-commentary',
+      className: 'host-single-commentary',
+      messages: singleRoundCommentary,
+      turns: [{ id: 'single-1', status: 'completed', durationMs: 15000 }],
+    }),
+    createElement(MessageFlow, {
+      sessionId: 'shared-viz',
+      className: 'host-shared-viz',
+      messages: sharedSourceBlocks,
+      turns: [{ id: 'viz-1', status: 'completed' }],
+    }),
+    createElement(MessageFlow, {
+      sessionId: 'direct-answers',
+      className: 'host-direct-answers',
+      messages: directAnswers,
+      turns: [{ id: 'direct-1', status: 'completed' }],
+    }),
+  ),
+);
+`;
+    const assetsDirectory = fileURLToPath(new URL('../packages/react', import.meta.url));
+    const bundle = await build({
+      stdin: {
+        contents: multiAnswerSource,
+        sourcefile: 'multi-answer-host.ts',
+        resolveDir: assetsDirectory,
+        loader: 'ts',
+      },
+      outdir: 'out',
+      entryNames: 'multi-answer-host',
+      chunkNames: 'chunk-[hash]',
+      splitting: true,
+      format: 'esm',
+      jsx: 'automatic',
+      define: { 'process.env.NODE_ENV': '"production"' },
+      minify: true,
+      write: false,
+      bundle: true,
+    });
+    const assets = new Map(bundle.outputFiles.map((f) => ['/' + basename(f.path), f.contents]));
+    const html =
+      '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/multi-answer-host.css"></head><body><div id="root"></div><script type="module" src="/multi-answer-host.js"></script></body></html>';
+    const server = createServer((req, res) => {
+      if (req.url === '/') {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(html);
+        return;
+      }
+      const file = assets.get(req.url ?? '');
+      if (!file) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', req.url?.endsWith('.css') ? 'text/css' : 'text/javascript');
+      res.end(file);
+    });
+    let browser;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const address = server.address();
+      assert.ok(address && typeof address === 'object');
+      browser = await chromium.launch({
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        headless: true,
+      });
+      const page = await browser.newPage({ viewport: { width: 900, height: 820 } });
+      page.setDefaultTimeout(8000);
+      const errors: string[] = [];
+      page.on('pageerror', (err) => errors.push(err.message));
+      await page.goto('http://127.0.0.1:' + address.port);
+
+      // (a) 3-round background wakeup renders 3 independent exchanges with all 3 replies visible at top-level.
+      const completed = page.locator('.host-multi-completed');
+      const completedExchanges = completed.locator('.flow-exchange');
+      assert.equal(await completedExchanges.count(), 3);
+      await completedExchanges.nth(0).getByText('第一轮正式回复：已派发后台任务').waitFor();
+      await completedExchanges.nth(1).getByText('第二轮正式回复：子任务结果已汇总').waitFor();
+      await completedExchanges.nth(2).getByText('第三轮正式回复：全量验收通过').waitFor();
+      await completedExchanges
+        .nth(0)
+        .getByRole('button', { name: '已工作 31s', exact: true })
+        .waitFor();
+      await completedExchanges
+        .nth(1)
+        .getByRole('button', { name: '已工作 1m', exact: true })
+        .waitFor();
+      await completedExchanges
+        .nth(2)
+        .getByRole('button', { name: '已工作 30s', exact: true })
+        .waitFor();
+      // Expanding round 2 reveals only round 2's tool.
+      await completedExchanges
+        .nth(1)
+        .getByRole('button', { name: '已工作 1m', exact: true })
+        .click();
+      await completedExchanges.nth(1).getByText('collect-batch').waitFor();
+      assert.equal(await completedExchanges.nth(1).getByText('spawn-worker').count(), 0);
+
+      // (b) Running round 2 keeps round 1's final_answer visible on top while only round 2 is live.
+      const running = page.locator('.host-multi-running');
+      const runningExchanges = running.locator('.flow-exchange');
+      assert.equal(await runningExchanges.count(), 2);
+      await runningExchanges.nth(0).getByText('首轮正式汇报：任务已启动').waitFor();
+      await runningExchanges
+        .nth(0)
+        .getByRole('button', { name: '已工作 20s', exact: true })
+        .waitFor();
+      await runningExchanges
+        .nth(1)
+        .getByRole('button', { name: /正在工作.*已执行 1 步/ })
+        .waitFor();
+      assert.equal(await runningExchanges.nth(0).locator('.flow-work-spinner').count(), 0);
+      assert.equal(await runningExchanges.nth(1).locator('.flow-work-spinner').count(), 1);
+
+      // (c) Single round with commentary + tools + 1 final_answer stays 1 exchange with commentary folded.
+      const single = page.locator('.host-single-commentary');
+      assert.equal(await single.locator('.flow-exchange').count(), 1);
+      await single.getByText('单轮最终结论：全部通过').waitFor();
+      assert.equal(await single.getByText('中间旁白：先检查依赖').count(), 0);
+      assert.equal(await single.getByText('无 phase 旁白：继续跑单测').count(), 0);
+      await single.getByRole('button', { name: '已工作 15s', exact: true }).click();
+      await single.getByText('中间旁白：先检查依赖').waitFor();
+      await single.getByText('无 phase 旁白：继续跑单测').waitFor();
+
+      // (d) Shared sourceMessageId text + visualization + card stay in 1 exchange.
+      const shared = page.locator('.host-shared-viz');
+      assert.equal(await shared.locator('.flow-exchange').count(), 1);
+      await shared.getByText('共享源消息正文结论').waitFor();
+      await shared.getByText('共享源消息图表').waitFor();
+      await shared.getByText('附加卡片摘要').waitFor();
+
+      // (e) Stepless/timeless split final_answers do not render empty "工作过程" buttons.
+      const direct = page.locator('.host-direct-answers');
+      assert.equal(await direct.locator('.flow-exchange').count(), 2);
+      await direct.getByText('无工具第一段回复').waitFor();
+      await direct.getByText('无工具第二段回复').waitFor();
+      assert.equal(await direct.getByTestId('work-group').count(), 0);
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser?.close();
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close((e) => (e ? reject(e) : resolve())),
+        );
+    }
+  },
+);

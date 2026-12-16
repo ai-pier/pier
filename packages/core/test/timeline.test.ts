@@ -391,3 +391,316 @@ test('unclassified tooling stays in its original position without displacing a r
   assert.deepEqual(known.kind === 'actions' && known.messages, [other, command]);
   assert.deepEqual(groupWorkSteps([other]), [{ kind: 'step', message: other }]);
 });
+
+test('multi-round wakeups within one turnId split after each final_answer with independent clocks and consistent exchangeStartAt', () => {
+  const iso = (s: number) => new Date(Date.UTC(2026, 4, 2, 10) + s * 1000).toISOString();
+  const tool = (id: string, name: string, s: number, end: number): Message => ({
+    id,
+    turnId: 'wake-turn',
+    role: 'tool',
+    text: name,
+    at: iso(s),
+    completedAt: iso(end),
+    presentation: { kind: 'tool', name, actionKind: 'command', status: 'completed' },
+  });
+  const items: Message[] = [
+    {
+      id: 'u',
+      turnId: 'wake-turn',
+      sourceMessageId: 'step-0',
+      role: 'user',
+      text: 'Kick off background jobs',
+      at: iso(0),
+    },
+    tool('t1', 'spawn-jobs', 2, 28),
+    {
+      id: 'a1',
+      turnId: 'wake-turn',
+      sourceMessageId: 'step-2',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Formal reply 1',
+      at: iso(31),
+    },
+    {
+      id: 'n2',
+      turnId: 'wake-turn',
+      role: 'system',
+      text: 'subagent completed',
+      at: iso(90),
+      presentation: { kind: 'notice', title: '工具输出', detail: 'subagent completed' },
+    },
+    tool('t2', 'collect-results', 92, 148),
+    {
+      id: 'a2',
+      turnId: 'wake-turn',
+      sourceMessageId: 'step-5',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Formal reply 2',
+      at: iso(150),
+    },
+    {
+      id: 'c3',
+      turnId: 'wake-turn',
+      sourceMessageId: 'step-6',
+      role: 'assistant',
+      phase: 'commentary',
+      text: 'Inspecting final notification',
+      at: iso(200),
+    },
+    tool('t3', 'verify-final', 202, 228),
+    {
+      id: 'a3',
+      turnId: 'wake-turn',
+      sourceMessageId: 'step-8',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Formal reply 3',
+      at: iso(230),
+    },
+  ];
+
+  const result = selectExchanges(items, {
+    turns: [{ id: 'wake-turn', status: 'completed', durationMs: 999_000 }],
+    active: true,
+  });
+  assert.equal(result.length, 3);
+  assert.deepEqual(
+    result.map((e) => e.prompt.map((m) => m.id)),
+    [['u'], [], []],
+  );
+  assert.deepEqual(
+    result.map((e) => e.steps.map((m) => m.id)),
+    [['t1'], ['n2', 't2'], ['c3', 't3']],
+  );
+  assert.deepEqual(
+    result.map((e) => e.answer.map((m) => m.id)),
+    [['a1'], ['a2'], ['a3']],
+  );
+  assert.deepEqual(
+    result.map((e) => e.durationMs),
+    [31_000, 60_000, 30_000],
+  );
+  assert.deepEqual(
+    result.map((e) => e.live),
+    [false, false, false],
+  );
+  assert.deepEqual(
+    result.map((e) => e.showWork),
+    [true, true, true],
+  );
+
+  // exchangeStartAt matches the exact boundaries across every index and paginated start slice.
+  assert.deepEqual(
+    items.map((_, idx) => exchangeStartAt(items, idx)),
+    [0, 0, 0, 3, 3, 3, 6, 6, 6],
+  );
+  const sliced = selectExchanges(items, {
+    start: 4,
+    turns: [{ id: 'wake-turn', status: 'completed', durationMs: 999_000 }],
+  });
+  assert.deepEqual(
+    sliced.map((e) => ({ id: e.id, answer: e.answer.map((m) => m.id), durationMs: e.durationMs })),
+    [
+      { id: 'n2', answer: ['a2'], durationMs: 60_000 },
+      { id: 'c3', answer: ['a3'], durationMs: 30_000 },
+    ],
+  );
+});
+
+test('active second wakeup round keeps first final_answer visible while only latest round is live', () => {
+  const iso = (s: number) => new Date(Date.UTC(2026, 4, 2, 10) + s * 1000).toISOString();
+  const items: Message[] = [
+    { id: 'u', turnId: 'live-wake', role: 'user', text: 'start', at: iso(0) },
+    {
+      id: 't1',
+      turnId: 'live-wake',
+      role: 'tool',
+      text: 'step1',
+      at: iso(1),
+      completedAt: iso(10),
+      presentation: { kind: 'tool', name: 'step1', status: 'completed' },
+    },
+    {
+      id: 'a1',
+      turnId: 'live-wake',
+      sourceMessageId: 's1',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'First reply stays on top',
+      at: iso(12),
+    },
+    {
+      id: 'r2',
+      turnId: 'live-wake',
+      role: 'assistant',
+      text: 'Checking wakeup result',
+      at: iso(60),
+      presentation: { kind: 'reasoning' },
+    },
+    {
+      id: 't2',
+      turnId: 'live-wake',
+      role: 'tool',
+      text: 'step2',
+      at: iso(62),
+      presentation: { kind: 'tool', name: 'step2', status: 'running' },
+    },
+  ];
+  const result = selectExchanges(items, {
+    active: true,
+    turns: [{ id: 'live-wake', status: 'running', startedAt: iso(0) }],
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].live, false);
+  assert.equal(result[0].durationMs, 12_000);
+  assert.deepEqual(
+    result[0].answer.map((m) => m.id),
+    ['a1'],
+  );
+  assert.deepEqual(
+    result[0].steps.map((m) => m.id),
+    ['t1'],
+  );
+  assert.equal(result[1].live, true);
+  assert.equal(result[1].startedAtMs, Date.parse(iso(60)));
+  assert.deepEqual(
+    result[1].steps.map((m) => m.id),
+    ['r2', 't2'],
+  );
+  assert.deepEqual(result[1].answer, []);
+});
+
+test('single-round commentary, shared-sourceMessageId blocks, and trailing attachments never split; empty sub-answers hide showWork', () => {
+  const singleRound: Message[] = [
+    { id: 'u', turnId: 'single', role: 'user', text: 'check repo' },
+    { id: 'c1', turnId: 'single', role: 'assistant', phase: 'commentary', text: 'looking' },
+    {
+      id: 't1',
+      turnId: 'single',
+      role: 'tool',
+      text: '',
+      presentation: { kind: 'tool', name: 'read', status: 'completed' },
+    },
+    { id: 'c2', turnId: 'single', role: 'assistant', text: 'untagged narration' },
+    {
+      id: 't2',
+      turnId: 'single',
+      role: 'tool',
+      text: '',
+      presentation: { kind: 'tool', name: 'test', status: 'completed' },
+    },
+    { id: 'a1', turnId: 'single', role: 'assistant', phase: 'final_answer', text: 'All green' },
+  ];
+  const [merged] = selectExchanges(singleRound, {
+    turns: [{ id: 'single', status: 'completed', durationMs: 9_000 }],
+  });
+  assert.equal(selectExchanges(singleRound).length, 1);
+  assert.deepEqual(
+    merged.steps.map((m) => m.id),
+    ['c1', 't1', 'c2', 't2'],
+  );
+  assert.deepEqual(
+    merged.answer.map((m) => m.id),
+    ['a1'],
+  );
+
+  // Shared sourceMessageId text + visualization + card + trailing assistant attachment stay in 1 exchange.
+  const multiBlock: Message[] = [
+    { id: 'u', turnId: 'viz-turn', role: 'user', text: 'render dashboard' },
+    {
+      id: 'res',
+      turnId: 'viz-turn',
+      sourceMessageId: 'summary-1',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Summary text',
+    },
+    {
+      id: 'viz',
+      turnId: 'viz-turn',
+      sourceMessageId: 'summary-1',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '',
+      presentation: { kind: 'visualization', htmlKey: 'report', mode: 'regular', title: 'Report' },
+    },
+    {
+      id: 'card',
+      turnId: 'viz-turn',
+      role: 'assistant',
+      text: '',
+      presentation: {
+        kind: 'card',
+        card: { type: 'pier.test', version: 1, summary: 'Verified', data: {} },
+      },
+    },
+    {
+      id: 'att',
+      turnId: 'viz-turn',
+      role: 'assistant',
+      text: 'chart.png',
+      presentation: { kind: 'attachment', imageKey: 'img-1', imageSource: 'generated' },
+    },
+    {
+      id: 'tail',
+      turnId: 'viz-turn',
+      sourceMessageId: 'summary-1',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Action block',
+    },
+  ];
+  const vizExchanges = selectExchanges(multiBlock);
+  assert.equal(vizExchanges.length, 1);
+  assert.deepEqual(
+    vizExchanges[0].answer.map((m) => m.id),
+    ['res', 'viz', 'card', 'tail'],
+  );
+  assert.deepEqual(
+    vizExchanges[0].images.map((m) => m.id),
+    ['att'],
+  );
+
+  // Consecutive final_answers with distinct/missing sourceMessageIds split, and a stepless/timeless
+  // sub-exchange does not render an empty work disclosure.
+  const backToBack: Message[] = [
+    { id: 'u', turnId: 'direct', role: 'user', text: 'notify me' },
+    {
+      id: 'f1',
+      turnId: 'direct',
+      sourceMessageId: 'm1',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'First direct reply',
+    },
+    {
+      id: 'f2',
+      turnId: 'direct',
+      sourceMessageId: 'm2',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Second direct reply',
+    },
+    {
+      id: 'f3',
+      turnId: 'direct',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: 'Third direct reply',
+    },
+  ];
+  const directExchanges = selectExchanges(backToBack, {
+    turns: [{ id: 'direct', status: 'completed' }],
+  });
+  assert.equal(directExchanges.length, 3);
+  assert.deepEqual(
+    directExchanges.map((e) => e.answer.map((m) => m.id)),
+    [['f1'], ['f2'], ['f3']],
+  );
+  assert.deepEqual(
+    directExchanges.map((e) => e.showWork),
+    [false, false, false],
+  );
+});

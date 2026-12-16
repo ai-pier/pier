@@ -47,7 +47,7 @@ function isInput(m: Message) {
 
 /** A new user entry opens an exchange, including when it steers a running native turn.
  * Only adjacent blocks belonging to the same original message share the user's bubble. */
-function startsExchange(messages: readonly Message[], index: number) {
+function startsTurnOrInput(messages: readonly Message[], index: number) {
   if (!index) return true;
   const previous = messages[index - 1],
     current = messages[index];
@@ -59,26 +59,144 @@ function startsExchange(messages: readonly Message[], index: number) {
   // Pre-sourceMessageId data projected a user's text followed by that user's attachments.
   return current.presentation?.kind !== 'attachment';
 }
-export function exchangeStartAt(messages: readonly Message[], index: number) {
-  let pos = Math.max(0, Math.min(index, messages.length - 1));
-  while (pos > 0 && !startsExchange(messages, pos)) pos--;
-  return pos;
-}
-
-function exchanges(messages: readonly Message[], start: number) {
-  const groups: Message[][] = [];
-  for (let i = start; i < messages.length; i++) {
-    if (!groups.length || startsExchange(messages, i)) groups.push([]);
-    groups[groups.length - 1].push(messages[i]);
-  }
-  return groups;
-}
 
 function assistantWords(m: Message) {
   return (
     m.role === 'assistant' &&
     (m.presentation?.kind === 'visualization' || (!m.presentation && !!m.text.trim()))
   );
+}
+
+function isFinalAnswer(m: Message) {
+  return m.phase === 'final_answer' && assistantWords(m);
+}
+
+function isVisibleReasoning(m: Message) {
+  return m.presentation?.kind === 'reasoning' && !m.presentation.redacted && !!m.text.trim();
+}
+
+function isDistinctFinalVisualization(m: Message, finalSourceIds: ReadonlySet<string>) {
+  return (
+    m.presentation?.kind === 'visualization' &&
+    m.phase === 'final_answer' &&
+    !!m.sourceMessageId &&
+    finalSourceIds.size > 0 &&
+    !finalSourceIds.has(m.sourceMessageId)
+  );
+}
+
+function belongsToCurrentAnswer(m: Message, finalSourceIds: ReadonlySet<string>) {
+  if (m.sourceMessageId && finalSourceIds.has(m.sourceMessageId)) return true;
+  const kind = m.presentation?.kind;
+  if (kind === 'visualization') return !isDistinctFinalVisualization(m, finalSourceIds);
+  return kind === 'card' || (kind === 'attachment' && m.role === 'assistant');
+}
+
+function opensNewRound(m: Message, finalSourceIds: ReadonlySet<string>) {
+  const kind = m.presentation?.kind;
+  if (kind === 'tool' || kind === 'plan' || kind === 'notice' || isVisibleReasoning(m)) return true;
+  if (isDistinctFinalVisualization(m, finalSourceIds)) return true;
+  if (m.role !== 'assistant' || kind !== undefined || !m.text.trim()) return false;
+  if (m.sourceMessageId && finalSourceIds.has(m.sourceMessageId)) return false;
+  // A distinct final_answer, untagged assistant reply, or live provisional text opens a new round.
+  // Non-provisional commentary is deferred until a work step or new reply confirms a new round.
+  return m.phase !== 'commentary' || !!m.provisional;
+}
+
+function isDeferrableOpener(m: Message) {
+  const kind = m.presentation?.kind;
+  if (kind === 'reasoning' || (kind === 'attachment' && m.role === 'tool')) return true;
+  return m.role === 'assistant' && !kind && m.phase === 'commentary' && !!m.text.trim();
+}
+
+function segmentStartAt(messages: readonly Message[], pos: number) {
+  let start = pos;
+  while (start > 0 && !startsTurnOrInput(messages, start)) start--;
+  return start;
+}
+
+function segmentEndAt(messages: readonly Message[], pos: number) {
+  let end = pos + 1;
+  while (end < messages.length && !startsTurnOrInput(messages, end)) end++;
+  return end;
+}
+
+/** Within a single native turn / user-input segment, split into sub-exchanges whenever a new work
+ * or reply cycle begins after a completed `final_answer` (e.g., background task / subagent wakeups).
+ * Runs in O(end - start) so `exchangeStartAt` and `exchanges` always produce identical boundaries. */
+function splitSegment(messages: readonly Message[], start: number, end: number): number[] {
+  const boundaries = [start];
+  let seenFinal = false;
+  const finalSourceIds = new Set<string>();
+  let pendingStart: number | undefined;
+
+  for (let i = start; i < end; i++) {
+    const m = messages[i];
+    if (!seenFinal) {
+      if (isFinalAnswer(m)) {
+        seenFinal = true;
+        if (m.sourceMessageId) finalSourceIds.add(m.sourceMessageId);
+      }
+      continue;
+    }
+
+    if (belongsToCurrentAnswer(m, finalSourceIds)) {
+      pendingStart = undefined;
+      if (isFinalAnswer(m) && m.sourceMessageId) finalSourceIds.add(m.sourceMessageId);
+      continue;
+    }
+
+    if (opensNewRound(m, finalSourceIds)) {
+      boundaries.push(pendingStart ?? i);
+      seenFinal = false;
+      finalSourceIds.clear();
+      pendingStart = undefined;
+      if (isFinalAnswer(m)) {
+        seenFinal = true;
+        if (m.sourceMessageId) finalSourceIds.add(m.sourceMessageId);
+      }
+      continue;
+    }
+
+    if (isDeferrableOpener(m)) {
+      pendingStart ??= i;
+    }
+  }
+
+  return boundaries;
+}
+
+export function exchangeStartAt(messages: readonly Message[], index: number) {
+  if (!messages.length) return 0;
+  const pos = Math.max(0, Math.min(index, messages.length - 1));
+  const segStart = segmentStartAt(messages, pos);
+  const segEnd = segmentEndAt(messages, pos);
+  const boundaries = splitSegment(messages, segStart, segEnd);
+  let start = boundaries[0];
+  for (let i = 1; i < boundaries.length; i++) {
+    if (boundaries[i] > pos) break;
+    start = boundaries[i];
+  }
+  return start;
+}
+
+function exchanges(messages: readonly Message[], start: number) {
+  const groups: Message[][] = [];
+  if (start >= messages.length) return groups;
+  let cursor = start;
+  while (cursor < messages.length) {
+    const segStart = segmentStartAt(messages, cursor);
+    const segEnd = segmentEndAt(messages, cursor);
+    const boundaries = splitSegment(messages, segStart, segEnd);
+    for (let i = 0; i < boundaries.length; i++) {
+      const from = boundaries[i];
+      const to = boundaries[i + 1] ?? segEnd;
+      if (to <= cursor) continue;
+      groups.push(messages.slice(Math.max(from, cursor), to));
+    }
+    cursor = segEnd;
+  }
+  return groups;
 }
 export function visibleAnswer(items: readonly Message[]) {
   const words = items.filter(assistantWords);
@@ -204,13 +322,13 @@ export function selectExchanges(
     const workEntries = groupWorkSteps(history, outside);
     const timing = clock(items, wholeTurn);
     const images = [...uniqueImages.values()];
+    const hasTurnStatusBadge =
+      turn !== undefined &&
+      (turn.status === 'failed' || turn.status === 'interrupted' || turn.status === 'incomplete');
     const showWork =
       live ||
       (rest.length > 0 &&
-        (steps.length > 0 ||
-          !!nativeTurnId ||
-          (turn !== undefined && turn.status !== 'unknown') ||
-          timing.duration !== undefined));
+        (steps.length > 0 || timing.duration !== undefined || hasTurnStatusBadge));
     return {
       id,
       nativeTurnId,

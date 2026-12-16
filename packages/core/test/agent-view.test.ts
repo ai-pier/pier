@@ -208,3 +208,47 @@ test('full view is capped at ten recent exchanges and keeps its chronology', () 
   assert.equal(r.exchanges.at(-1)?.id, 'm14');
   assert.equal(r.hasEarlier, true);
 });
+
+test('multi-round wakeups inside one turnId project as independent exchanges so every final_answer keeps its own budget', () => {
+  const pad = (label: string) => label + ':' + 'x'.repeat(1200);
+  const tools = (prefix: string) =>
+    Array.from({ length: 15 }, (_, i) =>
+      message(`${prefix}-t${i}`, 'tool', 'raw', {
+        turnId: 'wake',
+        presentation: { kind: 'tool', name: `${prefix} step ${i}`, status: 'completed' },
+      }),
+    );
+  const d = detail([
+    message('u', 'user', 'Run background checks', { turnId: 'wake' }),
+    ...tools('r1'),
+    message('a1', 'assistant', pad('round-1'), {
+      turnId: 'wake',
+      sourceMessageId: 's1',
+      phase: 'final_answer',
+    }),
+    ...tools('r2'),
+    message('a2', 'assistant', pad('round-2'), {
+      turnId: 'wake',
+      sourceMessageId: 's2',
+      phase: 'final_answer',
+    }),
+    ...tools('r3'),
+    message('a3', 'assistant', pad('round-3'), {
+      turnId: 'wake',
+      sourceMessageId: 's3',
+      phase: 'final_answer',
+    }),
+  ]);
+  const r = selectConversation(d, 5);
+  assert.equal(r.hasEarlier, false);
+  assert.equal(r.exchanges.length, 3);
+  assert.deepEqual(
+    r.exchanges.map((e) => e.messages.find((m) => m.phase === 'final_answer')?.id),
+    ['a1', 'a2', 'a3'],
+  );
+  for (const [idx, label] of ['round-1', 'round-2', 'round-3'].entries()) {
+    const final = r.exchanges[idx].messages.find((m) => m.phase === 'final_answer');
+    assert.ok(final?.text.startsWith(label + ':'));
+    assert.equal(final?.truncated, undefined);
+  }
+});

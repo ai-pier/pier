@@ -273,14 +273,14 @@ function Exchange() {
             status={turn?.status}
             toolCount={steps.filter((message) => message.presentation?.kind === 'tool').length}
           >
-            {steps.length > 0 && (
+            {steps.length > 0 ? (
               <WorkSteps
                 entries={exchange.workEntries}
                 live={live}
                 lastId={steps.at(-1)?.id}
                 renderStep={(message, active) => <Step message={message} live={active} />}
               />
-            )}
+            ) : undefined}
           </WorkDisclosure>,
         )}
       {!!images.length && <Attachments items={images} />}
