@@ -16,7 +16,7 @@ export interface WorktreeInfo {
   warning?: string;
 }
 
-function git(cwd: string, ...args: string[]) {
+export function git(cwd: string, ...args: string[]) {
   const result = spawnSync('git', ['--no-replace-objects', ...args], {
     cwd,
     encoding: 'utf8',
@@ -25,6 +25,7 @@ function git(cwd: string, ...args: string[]) {
       ...process.env,
       LC_ALL: 'C',
       GIT_DIR: undefined,
+      GIT_COMMON_DIR: undefined,
       GIT_WORK_TREE: undefined,
       GIT_INDEX_FILE: undefined,
     },

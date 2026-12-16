@@ -129,12 +129,14 @@ export class DelegationEngine {
 
   // Creation and resume have already committed. A read error must not invite a second launch.
   async refresh(id: string) {
-    const before = this.store.requireDelegation(id);
+    const before = this.store.getDelegation(id);
+    if (!before) return;
     try {
       await this.reconcile(id);
     } catch (error) {
       if (this.stopped) return;
-      const d = this.store.requireDelegation(id);
+      const d = this.store.getDelegation(id);
+      if (!d) return;
       if (d.reviewRev !== before.reviewRev || closed(d) || d.status !== 'active') throw error;
       intervene(d, '无法读取已绑定的子会话，请核对后恢复。');
       this.save(d);
@@ -252,8 +254,9 @@ export class DelegationEngine {
     const detail = await this.host.readSession(start.childSessionId, historyLimits.maxTurns);
     if (this.stopped) return;
     const wake = this.store.transaction(() => {
-      const d = this.store.requireDelegation(id);
+      const d = this.store.getDelegation(id);
       if (
+        !d ||
         d.reviewRev !== start.reviewRev ||
         d.inputRev !== start.inputRev ||
         d.lastChildActivity !== start.lastChildActivity ||
@@ -451,7 +454,8 @@ export class DelegationEngine {
   }
   private async flush(id: string, attempt = 0) {
     if (this.stopped) return;
-    const before = this.store.requireDelegation(id);
+    const before = this.store.getDelegation(id);
+    if (!before) return;
     const requestId = before.callbackRequestId;
     if (
       !before.pendingCallback ||
@@ -463,8 +467,9 @@ export class DelegationEngine {
     this.sending.add(requestId);
     const current = () => {
       if (this.stopped) return;
-      const d = this.store.requireDelegation(id);
-      return d.pendingCallback && d.callbackRequestId === requestId ? d : undefined;
+      // The user may have undone this delegation during a native read, delivery or retry.
+      const d = this.store.getDelegation(id);
+      return d?.pendingCallback && d.callbackRequestId === requestId ? d : undefined;
     };
     try {
       const target = this.target(before);

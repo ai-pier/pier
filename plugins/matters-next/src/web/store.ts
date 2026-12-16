@@ -5,6 +5,7 @@ import {
   type Binding,
   type Delegation,
   type DelegationDetailResponse,
+  type IntakeRecord,
   type Matter,
   type MatterSettings,
   type MattersApi,
@@ -28,6 +29,7 @@ export interface MattersStoreSnapshot {
   matters: readonly Matter[];
   bindings: readonly Binding[];
   delegations: readonly Delegation[];
+  intakes: readonly IntakeRecord[];
   settings: MatterSettings | null;
   drawer: DrawerState;
   error: string;
@@ -57,6 +59,7 @@ export class MattersWebStore {
     matters: [],
     bindings: [],
     delegations: [],
+    intakes: [],
     settings: null,
     drawer: null,
     error: '',
@@ -155,6 +158,7 @@ export class MattersWebStore {
             matters: data.matters,
             bindings: data.bindings,
             delegations: data.delegations,
+            intakes: data.intakes,
           });
           this.host.invalidate();
         } while (this.pendingWorkspaceRefresh && !this.disposed);

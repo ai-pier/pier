@@ -23,6 +23,7 @@ export const collaborativeCreationSchema = z.strictObject({
 export type CollaborativeCreation = z.infer<typeof collaborativeCreationSchema>;
 type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
   pierMcp?: PierMcpAccess;
+  restrictedPluginId?: string;
   images?: ReplyImage[];
   settings?: ReplySettings;
 };
@@ -72,6 +73,7 @@ export async function createNativeSession(
       settings: effectiveSettings,
       creation: true,
       pierMcp,
+      restrictedPluginId: request.restrictedPluginId,
     },
   );
 }

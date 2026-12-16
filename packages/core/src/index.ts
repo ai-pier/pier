@@ -544,10 +544,16 @@ export interface StdioMcpServer {
   args: string[];
   env?: Record<string, string>;
 }
+export interface SessionMcpScope {
+  requestId?: string;
+  nativeId?: string;
+  sessionId?: string;
+  restrictedPluginId?: string;
+}
 /** The host resolves launch configuration and owns the persisted choice for each native session. */
 export interface SessionMcpProvider {
-  servers(access: PierMcpAccess): Record<string, StdioMcpServer>;
-  remember(nativeId: string, access: PierMcpAccess): void;
+  servers(access: PierMcpAccess, scope?: SessionMcpScope): Record<string, StdioMcpServer>;
+  remember(nativeId: string, access: PierMcpAccess, scope?: SessionMcpScope): void;
   access(nativeId: string): PierMcpAccess | undefined;
 }
 export interface NativeTransition {

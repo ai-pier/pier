@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
-import { parse } from './model.ts';
+import { parse, routeSchema } from './model.ts';
 import type { PluginAgentToolContext, PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import {
   bootstrapSchema,
@@ -52,6 +52,21 @@ function tool<Args extends object>(
 const memoryId = { matterId: idSchema, key: memoryKeySchema };
 export const matterTools: PluginAgentToolDefinition[] = [
   tool(
+    'matter_intake_candidates',
+    '查看当前对话的归组候选',
+    '仅自动归组对话可用。实干任务先查按目录匹配排序的活跃事项、主控目标和在办摘要。纯问答或调研请直接回答。',
+    z.object({}).catchall(idSchema),
+    (query) => ({ method: 'GET', url: '/intake/candidates' + queryString(query) }),
+    'read',
+  ),
+  tool(
+    'matter_route',
+    '提交本对话的归组决定',
+    '首轮实干只提交一次。新项目或独立需求 create_matter 填 title，同项目新需求 join_as_coordinator 填 matterId，已有需求后续工作 delegate_to_coordinator 再填 targetSupervisorId、goal，重复工作 duplicate_in_progress 填 duplicateSessionId。拿不准或后续调研转需求只能 suggest_only，填候选 matterIds 和 reason。身份由服务端提供。',
+    z.object(routeSchema.shape).catchall(idSchema),
+    (payload) => ({ method: 'POST', url: '/intake/route', payload }),
+  ),
+  tool(
     'matters_list',
     '列出事项',
     '按 parentId 筛选子事项，传 root 仅看顶层，省略列出全部活跃事项。',
@@ -76,7 +91,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   tool(
     'matter_context',
     '读取协作上下文',
-    '用 matterId 或 sessionId 查询事项、继承记忆、花名册和托管进展。验收前核对最新 reviewRev。',
+    '用 matterId 或 sessionId 查询事项、继承记忆、花名册和托管进展。受限会话省略两者可查本人身份和所属事项。验收前核对最新 reviewRev。',
     z.strictObject({
       matterId: idSchema.optional(),
       sessionId: idSchema.optional(),
@@ -85,7 +100,8 @@ export const matterTools: PluginAgentToolDefinition[] = [
       includeDescendants: z.boolean().optional(),
     }),
     ({ matterId, sessionId, ...query }) => {
-      if (!!matterId === !!sessionId)
+      if (!matterId && !sessionId) return { method: 'GET', url: '/context' + queryString(query) };
+      if (matterId && sessionId)
         throw new PierError('invalid_request', '请指定 matterId 或 sessionId 中的一项。', 400);
       const path = matterId ? '/matters/' + encode(matterId) : '/sessions/' + encode(sessionId!);
       return { method: 'GET', url: path + '/context' + queryString(query) };
@@ -128,7 +144,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
     'matter_dispatch',
     '派发正式子会话',
     '主控为独立交付派发正式子会话并独立验收。用户已挂入的干活对话就是执行者，勿重复派发。work 默认自动隔离工作树，review 只读核查，plan 只读盲出方案，仅传原始诉求和代码基线。',
-    dispatchSchema,
+    z.strictObject({ ...dispatchSchema.shape, supervisorSessionId: idSchema.optional() }),
     (payload) => ({ method: 'POST', url: '/dispatch', payload }),
   ),
   tool(

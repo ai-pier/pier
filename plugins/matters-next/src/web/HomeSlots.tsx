@@ -6,6 +6,7 @@ import {
   isUrgentDelegation,
   type Creation,
 } from './api.ts';
+import { supportsIntake } from '../intake.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 
@@ -71,20 +72,23 @@ export function HomeContextPillSlot({
   );
 
   const current = useMemo(() => extractCreationPayload(pluginData), [pluginData]);
-  const [defaultMode, setDefaultMode] = useState<'auto' | 'standalone'>(() =>
-    snap.settings?.autoGroupEnabled === false ? 'standalone' : 'auto',
-  );
-  const [modeTouched, setModeTouched] = useState(false);
+  const mode = (pluginData['matters-next'] as { mode?: string } | undefined)?.mode;
+  const canAutoGroup =
+    !context.deviceId &&
+    supportsIntake(context.agent) &&
+    context.supportsPierMcp &&
+    snap.settings?.autoGroupEnabled;
+  const defaultMode = canAutoGroup && mode === 'auto' ? 'auto' : 'standalone';
   const [open, setOpen] = useState(false);
   const [goalManual, setGoalManual] = useState(() => Boolean(current?.goal));
   const [goalDraft, setGoalDraft] = useState(() => current?.goal ?? '');
   const wrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!modeTouched && snap.settings) {
-      setDefaultMode(snap.settings.autoGroupEnabled ? 'auto' : 'standalone');
-    }
-  }, [snap.settings, modeTouched]);
+    if (busy || current || mode === 'standalone') return;
+    if (canAutoGroup && mode !== 'auto') setPluginData({ mode: 'auto' });
+    if (canAutoGroup === false && mode === 'auto') setPluginData(undefined);
+  }, [busy, current, mode, canAutoGroup, setPluginData]);
 
   useEffect(() => {
     if (!open) return;
@@ -195,13 +199,11 @@ export function HomeContextPillSlot({
   }
 
   function pickDefault(next: 'auto' | 'standalone') {
-    setModeTouched(true);
-    setDefaultMode(next);
     setGoalManual(false);
     setGoalDraft('');
     prevTargetKeyRef.current = ':';
     lastWrittenGoalRef.current = undefined;
-    setPluginData(undefined);
+    setPluginData({ mode: next });
     disableMcp?.();
     setOpen(false);
   }
@@ -341,13 +343,18 @@ export function HomeContextPillSlot({
             aria-checked={!current && defaultMode === 'auto'}
             className={'mn-pop-opt' + (!current && defaultMode === 'auto' ? ' is-active' : '')}
             data-testid="mn-scope-auto"
+            disabled={!canAutoGroup}
             onClick={() => pickDefault('auto')}
           >
             <strong>{isEn ? 'Auto-group' : '自动归组'}</strong>
             <small>
-              {isEn
-                ? 'Default preference (stays standalone until auto-routing is enabled, or choose a matter below)'
-                : '默认偏好（自动路由接通前保持独立，也可在下方手动指定事项）'}
+              {canAutoGroup
+                ? isEn
+                  ? 'Group tasks by matter and keep questions standalone'
+                  : '按任务归入事项，问答和调研保持独立'
+                : isEn
+                  ? 'Requires auto-grouping and a supported local runtime'
+                  : '需启用自动归组并使用支持此功能的本机运行时'}
             </small>
           </button>
 

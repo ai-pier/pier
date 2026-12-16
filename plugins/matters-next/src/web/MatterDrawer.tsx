@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { formatError, type Creation, type MatterMemoryResponse, type MemoryEntry } from './api.ts';
+import {
+  formatError,
+  type Creation,
+  type MatterMemoryResponse,
+  type MemoryEntry,
+  type ProjectRoot,
+} from './api.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 
@@ -313,6 +319,86 @@ function CreateMatterPanel({
         </div>
       </form>
     </>
+  );
+}
+
+function ProjectRoots({
+  store,
+  matterId,
+  isEn,
+}: {
+  store: MattersWebStore;
+  matterId: string;
+  isEn: boolean;
+}) {
+  const [roots, setRoots] = useState<ProjectRoot[]>([]);
+  const [path, setPath] = useState('');
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState('');
+
+  async function update(change?: { path: string } | { rootKey: string }) {
+    setBusy(true);
+    setError('');
+    try {
+      const data = await store.api.roots(matterId, change);
+      setRoots(data.roots);
+      if (change && 'path' in change) setPath('');
+    } catch (err) {
+      setError(formatError(err, isEn));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void update();
+  }, [matterId]);
+
+  return (
+    <form
+      className="mn-subcard"
+      data-testid="mn-project-roots"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy && path.trim()) void update({ path: path.trim() });
+      }}
+    >
+      <span className="mn-label">{isEn ? 'Linked project directories' : '关联项目目录'}</span>
+      {roots.map(({ rootKey, displayPath }) => (
+        <div key={rootKey} className="mn-project-root">
+          <Icon name="folder" size={14} />
+          <code className="mn-mono">{displayPath}</code>
+          <button
+            type="button"
+            className="mn-btn-sm"
+            disabled={busy}
+            onClick={() => void update({ rootKey })}
+          >
+            {isEn ? 'Remove' : '移除'}
+          </button>
+        </div>
+      ))}
+      <div className="mn-project-root">
+        <label className="mn-field">
+          <input
+            type="text"
+            aria-label={isEn ? 'Directory path' : '目录路径'}
+            placeholder={isEn ? 'Absolute path on this device' : '输入本机绝对路径'}
+            value={path}
+            disabled={busy}
+            onChange={(event) => setPath(event.target.value)}
+          />
+        </label>
+        <button type="submit" className="mn-btn" disabled={busy || !path.trim()}>
+          {isEn ? 'Add directory' : '添加目录'}
+        </button>
+      </div>
+      {error && (
+        <p className="mn-alert" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
   );
 }
 
@@ -897,6 +983,8 @@ function MatterDetailPanel({
               </button>
             </div>
           </form>
+
+          <ProjectRoots key={matterId} store={store} matterId={matterId} isEn={isEn} />
 
           {manageError && (
             <p className="mn-alert" role="alert">

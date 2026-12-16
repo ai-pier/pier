@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sep } from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
@@ -28,6 +28,8 @@ import {
   type DispatchMode,
 } from './model.ts';
 import { MattersStore } from './store.ts';
+import { intakePrompt, supportsIntake } from './intake.ts';
+import { Grouping, type IntakeRecord } from './grouping.ts';
 import { DelegationEngine } from './engine.ts';
 import { resolveDispatch } from './dispatch.ts';
 import { cleanupWorktree, type WorktreeInfo } from './worktree.ts';
@@ -35,8 +37,11 @@ import { cleanupWorktree, type WorktreeInfo } from './worktree.ts';
 type Route = { Params: { id: string; key: string }; Querystring: Record<string, string> };
 const empty = z.strictObject({});
 const root = '/matters-next';
+const intakeMode = z.strictObject({ mode: z.enum(['auto', 'standalone', 'organize']) });
 function creation(data?: Record<string, unknown>) {
-  return parse(creationSchema.optional(), data?.['matters-next']);
+  const input = data?.['matters-next'];
+  if (intakeMode.safeParse(input).success) return;
+  return parse(creationSchema.optional(), input);
 }
 function sessionId(receipt: Receipt) {
   if (!receipt.sessionId)
@@ -53,8 +58,10 @@ export async function registerMattersServer(
     options.worktreeBase ?? host.options.worktreeBase,
   );
   const store = new MattersStore(host.stateDir);
+  const grouping = new Grouping(store, host);
   const engine = new DelegationEngine(store, host);
   // Reconcile the journal before native idle events can flush a pending callback.
+  await grouping.recover();
   await engine.recover();
   const change = () => host.notifyWorkspaceChange();
   async function supervisor(matterId: string, id: string) {
@@ -111,6 +118,11 @@ export async function registerMattersServer(
       return { binding: indexed, delegation };
     });
   }
+  host.registerSessionCreationHook?.(({ requestId, agent, cwd, text, pluginData }) => {
+    const mode = intakeMode.safeParse(pluginData?.['matters-next']);
+    if (mode.data?.mode === 'auto' && supportsIntake(agent) && grouping.start(requestId, cwd))
+      return { text: text + intakePrompt, restrictedMcp: true };
+  });
   host.registerCreatePromptContributor(async ({ pluginData, text, request }) => {
     const context = creation(pluginData);
     if (!context) return text;
@@ -145,13 +157,27 @@ export async function registerMattersServer(
   const off = [
     host.onSessionCreated(async (info) => {
       const context = creation(info.pluginData);
-      if (!context) return;
+      if (!context) {
+        if (host.readCreatedSessionId?.(info.requestId) !== info.sessionId) return;
+        const intake = await grouping.created(info.requestId, info.sessionId);
+        if (intake) {
+          change();
+          if (intake.createdDelegationId) await engine.refresh(intake.createdDelegationId);
+        }
+        return;
+      }
       const { delegation } = attach(info.sessionId, context, info.requestId, info);
       change();
       if (delegation) await engine.refresh(delegation.id);
     }),
-    host.onHumanSendLifecycle((event) => engine.handleHumanSend(event)),
-    host.onEvent((event) => engine.handleEvent(event)),
+    host.onHumanSendLifecycle((event) => {
+      if (event.phase === 'dispatching') grouping.humanSend(event.sessionId);
+      engine.handleHumanSend(event);
+    }),
+    host.onEvent((event) => {
+      grouping.handleEvent(event);
+      engine.handleEvent(event);
+    }),
   ];
   host.registerAttentionProvider(({ sessionIds, principal }) =>
     principal?.role === 'user'
@@ -297,10 +323,15 @@ export async function registerMattersServer(
   async function dispatch(input: z.infer<typeof dispatchSchema>, request: unknown) {
     const { matterId, supervisorSessionId, mode = 'work' } = input;
     const lead = await supervisor(matterId, supervisorSessionId);
+    const settings = store.settings();
+    const restrictedMcp = !!host.getTrustedCallerSession?.(request);
+    const agent = input.agent ?? settings.dispatchProfiles[mode]?.agent ?? lead.session.agent;
+    if (restrictedMcp && !supportsIntake(agent))
+      throw new PierError('pier_mcp_unavailable', '受限派发需要本机 Codex 或 Agy CLI。', 409);
     const { worktree, ...target } = await resolveDispatch(
       host,
       input,
-      store.settings(),
+      settings,
       lead,
       worktreeBase,
     );
@@ -324,6 +355,7 @@ export async function registerMattersServer(
     try {
       receipt = await host.createSession({
         ...target,
+        restrictedMcp,
         request,
         requestId,
         text: collaborationPrompt(input.prompt ?? input.text ?? input.goal, context, mode),
@@ -387,8 +419,108 @@ export async function registerMattersServer(
     return { delegation: d, worktreePreserved: !removed };
   }
 
+  function forbidden(): never {
+    throw new PierError('forbidden', '无权以该身份执行此操作。', 403);
+  }
+
+  // Use the matched Fastify route, never the raw URL or a model-supplied identity.
+  function authorize(req: FastifyRequest) {
+    const caller = host.getTrustedCallerSession?.(req);
+    if (!caller) return;
+    const { sessionId: self, requestId } = caller;
+    const intake = store.intake(requestId);
+    if (
+      caller.restrictedPluginId !== 'matters-next' ||
+      (intake?.sessionId && intake.sessionId !== self)
+    )
+      forbidden();
+    if (intake?.undoneAt || intake?.lockedStandalone)
+      throw new PierError('collaboration_revoked', '该对话已退出自动协作。', 403);
+    const path = req.method + ' ' + req.routeOptions.url?.slice(('/api' + root).length);
+    const { id } = req.params as Route['Params'];
+    const query = req.query as Route['Querystring'];
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    for (const field of ['sessionId', 'callerSessionId', 'supervisorSessionId']) {
+      for (const value of [body[field], query[field]]) {
+        if (value !== undefined && value !== self) forbidden();
+      }
+    }
+    const binding = self && store.getBinding(self);
+    if (!binding || !self) {
+      if (intake && (path === 'GET /intake/candidates' || path === 'POST /intake/route')) return;
+      forbidden();
+    }
+    const { matterId, role } = binding;
+    if (
+      binding.contextMode !== 'collaborate' ||
+      binding.workState !== 'active' ||
+      store.requireMatter(matterId).status !== 'active'
+    )
+      forbidden();
+    const lead = role === 'coordinator';
+    switch (path) {
+      case 'GET /context':
+      case 'GET /sessions/:id/context':
+      case 'GET /matters/:id/context':
+        if (
+          query.includeDescendants === 'true' ||
+          (id && id !== (path === 'GET /sessions/:id/context' ? self : matterId))
+        )
+          forbidden();
+        return;
+      case 'GET /matters/:id/memory':
+        if (id === matterId) return;
+        break;
+      case 'PATCH /sessions/:id/note':
+        if (id !== self) forbidden();
+        body.indexedBy = self;
+        return;
+      case 'POST /delegations/:id/escalate':
+        if (store.forChild(self)?.id !== id) forbidden();
+        body.callerSessionId = self;
+        return;
+      case 'PUT /matters/:id/memory/:key':
+      case 'DELETE /matters/:id/memory/:key':
+        if (!lead || id !== matterId) forbidden();
+        body.updatedBy = self;
+        return;
+      case 'POST /dispatch':
+      case 'POST /delegations':
+        if (!lead || body.matterId !== matterId || body.deviceId) forbidden();
+        if (
+          path === 'POST /delegations' &&
+          (typeof body.childSessionId !== 'string' ||
+            store.getBinding(body.childSessionId)?.matterId !== matterId)
+        )
+          forbidden();
+        body.supervisorSessionId = self;
+        return;
+      case 'POST /delegations/:id/review': {
+        const delegation = store.getDelegation(id);
+        if (!lead || delegation?.matterId !== matterId || delegation.supervisorSessionId !== self)
+          forbidden();
+        body.callerSessionId = self;
+        return;
+      }
+    }
+    forbidden();
+  }
+
+  async function intakeResult(record: IntakeRecord) {
+    if (record.createdDelegationId) await engine.refresh(record.createdDelegationId);
+    return {
+      sessionId: record.sessionId,
+      pending: !record.sessionId,
+      decision: record.decision,
+      matterId: record.targetMatterId,
+      delegationId: record.createdDelegationId,
+      binding: record.sessionId ? store.getBinding(record.sessionId) : undefined,
+    };
+  }
+
   host.registerRoutes((raw) => {
     const api = raw as FastifyInstance;
+    api.addHook('preHandler', async (req) => authorize(req));
     api.addHook('onSend', async (req, res, payload) => {
       if (req.method !== 'GET' && res.statusCode < 400) change();
       return payload;
@@ -397,7 +529,42 @@ export async function registerMattersServer(
       matters: store.listMatters(),
       bindings: store.bindings(),
       delegations: store.listDelegations(),
+      intakes: store.intakes(),
     }));
+    api.get<Route>(root + '/context', async (req) => {
+      const self = host.getTrustedCallerSession?.(req)?.sessionId ?? forbidden();
+      return context(store.requireBinding(self).matterId, req.query, self);
+    });
+    api.get(root + '/intake/candidates', async (req) => {
+      parse(empty, req.query);
+      return grouping.candidates(host.getTrustedCallerSession?.(req)?.requestId ?? forbidden());
+    });
+    api.post(root + '/intake/route', async (req) => {
+      const caller = host.getTrustedCallerSession?.(req) ?? forbidden();
+      return intakeResult(await grouping.route(caller.requestId, req.body));
+    });
+    const intakePath = root + '/sessions/:id/intake/';
+    api.post<Route>(intakePath + 'apply', async ({ params, body }) =>
+      intakeResult(await grouping.apply(params.id, body)),
+    );
+    api.post<Route>(intakePath + 'dismiss', async ({ params }) => {
+      grouping.dismiss(params.id);
+      return { dismissed: true };
+    });
+    api.post<Route>(intakePath + 'undo', async ({ params }) => {
+      grouping.undo(params.id);
+      return { undone: true };
+    });
+    const roots = root + '/matters/:id/roots';
+    api.get<Route>(roots, async ({ params }) => ({ roots: store.roots(params.id) }));
+    api.post<Route>(roots, async ({ params, body }) => {
+      const { path } = parse(z.strictObject({ path: z.string().min(1).max(4096) }), body);
+      return { roots: grouping.addRoot(params.id, path) };
+    });
+    api.delete<Route>(roots, async ({ params, body }) => {
+      const { rootKey } = parse(z.strictObject({ rootKey: z.string().min(1).max(4096) }), body);
+      return { roots: store.removeRoot(params.id, rootKey) };
+    });
     api.get(root + '/settings', async () => store.settings());
     api.patch(root + '/settings', async (req) =>
       store.settings(parse(settingsSchema.partial(), req.body)),
@@ -508,6 +675,7 @@ export async function registerMattersServer(
   return {
     close() {
       for (const unsubscribe of off) unsubscribe();
+      grouping.close();
       engine.close();
       store.close();
     },

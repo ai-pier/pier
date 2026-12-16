@@ -184,8 +184,8 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
             <strong>{isEn ? 'Automatic grouping' : '自动归组总开关'}</strong>
             <p className="mn-muted">
               {isEn
-                ? 'Save your auto-grouping preference (takes effect when automatic intake routing is active; existing matters are unaffected).'
-                : '保存自动归组偏好（自动路由接通后按此配置归组；关闭后不影响已有事项与托管）。'}
+                ? 'Group tasks in new local chats started on the web. Turning this off keeps existing matters and delegations intact.'
+                : '从网页新建本机会话时自动归组任务。关闭后，已有事项与托管保持不变。'}
             </p>
           </div>
           <button

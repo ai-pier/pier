@@ -82,6 +82,8 @@ import type {
   PluginStreamTicketOptions,
   PluginWebSocketHandle,
   PluginWebSocketOptions,
+  SessionCreationHook,
+  TrustedCallerSession,
 } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
@@ -648,7 +650,7 @@ export function buildServer({
     logger: logLevel
       ? {
           level: logLevel,
-          redact: ['req.headers.authorization'],
+          redact: ['req.headers.authorization', 'req.headers["x-pier-mcp-session-credential"]'],
           serializers: {
             // The search string can contain a user's topic. Keep routing and timing in access logs.
             req: (req) => ({
@@ -991,11 +993,40 @@ export function buildServer({
     }
   }
   const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
+  const routeOwner = Symbol('pier.plugin.route');
   const pluginRouteAuthenticators = new Map<
     string,
     { pluginId: string; authenticate: NonNullable<PluginRouteOptions['authenticateRequest']> }
   >();
   const pluginAuthenticated = new WeakMap<object, string>();
+  const trustedCallers = new WeakMap<object, TrustedCallerSession>();
+  const mcpRequests = new Map<string, number>();
+  let mcpWindow = Date.now();
+  const sessionCredentialHeader = 'x-pier-mcp-session-credential';
+  function authenticateSessionMcp(req: FastifyRequest) {
+    const credential = req.headers[sessionCredentialHeader];
+    if (credential === undefined) return;
+    const caller = typeof credential === 'string' && journal.sessionCredentials.resolve(credential);
+    if (!caller) throw new PierError('unauthorized', '会话凭据无效。', 401);
+    const route = req.method + ':' + req.routeOptions.url;
+    const owner = (req.routeOptions.config as { [routeOwner]?: string })?.[routeOwner];
+    if (owner === caller.restrictedPluginId) {
+      pluginAuthenticated.set(req, caller.restrictedPluginId);
+    } else if (route !== 'GET:/api/agent/tools' && route !== 'POST:/api/agent/tools/:toolName') {
+      throw new PierError('forbidden', '会话凭据仅允许访问所属插件。', 403);
+    }
+    if (!isInternalAgentToolRequest(req.headers)) {
+      const now = Date.now();
+      if (now - mcpWindow >= 60_000) {
+        mcpRequests.clear();
+        mcpWindow = now;
+      }
+      const count = (mcpRequests.get(caller.requestId) ?? 0) + 1;
+      if (count > 120) throw new PierError('rate_limited', '会话工具请求过于频繁。', 429);
+      mcpRequests.set(caller.requestId, count);
+    }
+    trustedCallers.set(req, caller);
+  }
   const humanSendListeners = new Set<(sessionId: string) => void>();
   const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
   function emitHumanSend(event: HumanSendLifecycleEvent) {
@@ -1021,6 +1052,28 @@ export function buildServer({
       pluginData?: Record<string, unknown>;
     }) => void | Promise<void>
   >();
+  const creationHooks: Array<{ pluginId: string; hook: SessionCreationHook }> = [];
+  function localCreation(
+    req: FastifyRequest,
+    input: { agent: Agent; cwd: string; text: string; requestId: string },
+    pluginData?: Record<string, unknown>,
+  ) {
+    if (
+      !pluginData ||
+      principals.get(req)?.role !== 'admin' ||
+      isInternalAgentToolRequest(req.headers) ||
+      !service.creationCapabilities(input.agent).pierMcp
+    )
+      return;
+    let result: { text: string; restrictedPluginId: string; pierMcp: PierMcpAccess } | undefined;
+    for (const { pluginId, hook } of creationHooks) {
+      const contribution = hook({ ...input, pluginData });
+      if (!contribution?.restrictedMcp) continue;
+      if (result) throw new PierError('plugin_conflict', '会话只能启用一个受限插件。', 409);
+      result = { text: contribution.text, restrictedPluginId: pluginId, pierMcp: 'read-write' };
+    }
+    return result;
+  }
   const createPromptContributors: Array<
     (input: {
       text: string;
@@ -1279,6 +1332,7 @@ export function buildServer({
   const extensionHost: Omit<
     PierPluginServerHost,
     | 'registerAgentTool'
+    | 'createSession'
     | 'registerRoutes'
     | 'registerWebSocket'
     | 'issueStreamTicket'
@@ -1407,73 +1461,6 @@ export function buildServer({
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
     },
-    async createSession(input) {
-      const localDeviceId = hub?.store.id ?? hostname();
-      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
-      if (input.request) {
-        const caller = principals.get(input.request as object);
-        if (caller?.role === 'user') {
-          if (!input.deviceId) {
-            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
-          }
-          const target = await hub?.store.get(input.deviceId);
-          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
-          if (target.ownerId !== caller.id) {
-            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
-          }
-        }
-      }
-      const text = await applyCreatePromptContributors(
-        input.text,
-        input.pierMcp,
-        input.pluginData,
-        input.request,
-      );
-      const creationPayload = {
-        agent: input.agent,
-        cwd: input.cwd,
-        text,
-        requestId: input.requestId,
-        ...(input.pierMcp && { pierMcp: input.pierMcp }),
-        ...(input.settings && { settings: input.settings }),
-      };
-      const receipt = isTargetRemote
-        ? await (async () => {
-            if (!(service instanceof FederatedService)) {
-              throw new PierError('device_not_found', '设备不存在。', 404);
-            }
-            return service.createRemoteSession(input.deviceId!, {
-              ...creationPayload,
-              pierMcp: input.pierMcp ?? 'read-write',
-            });
-          })()
-        : await createNativeSession(
-            service,
-            journal,
-            events,
-            creationPayload,
-            undefined,
-            providerStore,
-          );
-      if (receipt.sessionId) {
-        if (isTargetRemote && input.settings?.permissionMode) {
-          await journal.rememberSessionPermissionMode(
-            receipt.sessionId,
-            input.settings.permissionMode,
-          );
-        }
-        await notifySessionCreated({
-          sessionId: receipt.sessionId,
-          agent: input.agent,
-          cwd: input.cwd,
-          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
-          requestId: input.requestId,
-          pierMcp: input.pierMcp,
-          pluginData: input.pluginData,
-        });
-      }
-      return receipt;
-    },
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);
       else app.log[level](msg);
@@ -1515,6 +1502,7 @@ export function buildServer({
     ],
   ]);
   app.addHook('onRequest', async (req, reply) => {
+    authenticateSessionMcp(req);
     reply
       .header('X-Request-Id', req.id)
       .header('Cache-Control', 'no-store')
@@ -1968,6 +1956,86 @@ export function buildServer({
     }
   }
   const pluginBindings: PluginHostBindings = {
+    registerSessionCreationHook(pluginId, hook) {
+      creationHooks.push({ pluginId, hook });
+    },
+    getTrustedCallerSession(request) {
+      return trustedCallers.get(request as object);
+    },
+    readCreatedSessionId(pluginId, requestId) {
+      return journal.sessionCredentials.readCreatedSessionId(pluginId, requestId);
+    },
+    async createSession(pluginId, input) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
+      const restricted = input.restrictedMcp || !!trustedCallers.get(input.request as object);
+      if (restricted && isTargetRemote)
+        throw new PierError('forbidden', '受限插件会话只能在本机创建。', 403);
+      if (input.request) {
+        const caller = principals.get(input.request as object);
+        if (caller?.role === 'user') {
+          if (!input.deviceId) {
+            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
+          }
+          const target = await hub?.store.get(input.deviceId);
+          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (target.ownerId !== caller.id) {
+            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+          }
+        }
+      }
+      const text = await applyCreatePromptContributors(
+        input.text,
+        input.pierMcp,
+        input.pluginData,
+        input.request,
+      );
+      const creationPayload = {
+        agent: input.agent,
+        cwd: input.cwd,
+        text,
+        requestId: input.requestId,
+        ...(input.pierMcp && { pierMcp: input.pierMcp }),
+        ...(restricted && { pierMcp: 'read-write' as const, restrictedPluginId: pluginId }),
+        ...(input.settings && { settings: input.settings }),
+      };
+      const receipt = isTargetRemote
+        ? await (async () => {
+            if (!(service instanceof FederatedService)) {
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            }
+            return service.createRemoteSession(input.deviceId!, {
+              ...creationPayload,
+              pierMcp: input.pierMcp ?? 'read-write',
+            });
+          })()
+        : await createNativeSession(
+            service,
+            journal,
+            events,
+            creationPayload,
+            undefined,
+            providerStore,
+          );
+      if (receipt.sessionId) {
+        if (isTargetRemote && input.settings?.permissionMode) {
+          await journal.rememberSessionPermissionMode(
+            receipt.sessionId,
+            input.settings.permissionMode,
+          );
+        }
+        await notifySessionCreated({
+          sessionId: receipt.sessionId,
+          agent: input.agent,
+          cwd: input.cwd,
+          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
+          requestId: input.requestId,
+          pierMcp: creationPayload.pierMcp,
+          pluginData: input.pluginData,
+        });
+      }
+      return receipt;
+    },
     registerRoutes(pluginId, register, options) {
       extensionRouteRegistrations.push({
         pluginId,
@@ -2225,9 +2293,11 @@ export function buildServer({
       events.publishPluginEvent(pluginId, event);
     },
     beginPluginRegistration(pluginId) {
+      const hookCount = creationHooks.length;
       const createCount = createPromptContributors.length;
       const sendCount = sendPromptContributors.length;
       return () => {
+        creationHooks.length = hookCount;
         createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
         sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
         for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {
@@ -2248,6 +2318,15 @@ export function buildServer({
       };
     },
     forwardInternalAuth(req) {
+      if (trustedCallers.has(req)) {
+        return {
+          headers: {
+            [sessionCredentialHeader]: req.headers[sessionCredentialHeader] as string,
+            'x-pier-internal-secret': internalAgentSecret,
+            'x-pier-agent-tool': '1',
+          },
+        };
+      }
       const principal = principals.get(req);
       const baseHeaders: Record<string, string> = {
         'x-pier-internal-secret': internalAgentSecret,
@@ -2402,6 +2481,7 @@ export function buildServer({
         if (!checkRequestOrigin(req, allowedOrigins).allowed) {
           throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
         }
+        if (trustedCallers.has(req)) return;
         const wsReg = req.routeOptions.url ? pluginWsRoutes.get(req.routeOptions.url) : undefined;
         if (wsReg) {
           await authenticatePluginWebSocketRequest(req, wsReg);
@@ -3306,7 +3386,12 @@ export function buildServer({
           pluginData,
           req,
         );
-        const effectiveCreation = { ...creation, text: contributedText };
+        const effectiveCreation = {
+          ...creation,
+          text: contributedText,
+          ...(!isTargetRemote &&
+            localCreation(req, { ...creation, text: contributedText }, pluginData)),
+        };
         const receipt = isTargetRemote
           ? await (async () => {
               if (!(service instanceof FederatedService))
@@ -3652,6 +3737,7 @@ export function buildServer({
             pluginData,
             req,
           );
+          const restricted = localCreation(req, { ...rest, text: contributedText }, pluginData);
           const receipt = await createNativeSession(
             service,
             journal,
@@ -3660,6 +3746,7 @@ export function buildServer({
               ...rest,
               ...(effectiveSettings && { settings: effectiveSettings }),
               text: contributedText,
+              ...restricted,
             },
             undefined,
             providerStore,
@@ -3686,7 +3773,7 @@ export function buildServer({
               agent: rest.agent,
               cwd: rest.cwd,
               requestId: rest.requestId,
-              pierMcp: rest.pierMcp,
+              pierMcp: restricted?.pierMcp ?? rest.pierMcp,
               pluginData,
             });
           }
@@ -4714,6 +4801,9 @@ export function buildServer({
       });
       for (const reg of extensionRouteRegistrations) {
         await api.register(async (extApi) => {
+          extApi.addHook('onRoute', (options) => {
+            options.config = { ...options.config, [routeOwner]: reg.pluginId };
+          });
           if (reg.authenticateRequest) {
             extApi.addHook('onRoute', (routeOptions) => {
               const methods = Array.isArray(routeOptions.method)

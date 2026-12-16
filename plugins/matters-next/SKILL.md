@@ -2,7 +2,13 @@
 
 `matters-next` 和 `matters` 互斥，各自保存事项、记忆和托管记录。切换插件后使用当前插件的 ID。始终以运行时提供的完整公开会话 ID 和真实历史为准。
 
-### 建立事项与读取上下文
+### 网页自动归组
+
+- 带有 `<pier-intake>` 的对话使用受限工具。纯问答、调研直接回答。首轮明确要动工时，先用 `matter_intake_candidates` 看目录匹配、主控目标和在办摘要，再用 `matter_route` 提交一次决定。服务端识别本会话身份，无需自行填写。
+- 新目标用 `create_matter`，同项目并行需求用 `join_as_coordinator`，已有需求的后续工作用 `delegate_to_coordinator` 指定 `targetSupervisorId` 和 `goal`。重复任务用 `duplicate_in_progress` 指向在办会话。拿不准或后续调研转需求只用 `suggest_only`，由用户确认。
+- 归组后用无参数 `matter_context` 核对本人角色和当前事项。主控可派发和验收，执行者可写本人索引、上报卡点。遇到权限拒绝时尊重当前归属和撤销状态，禁止借 CLI 或其他身份绕过。
+
+### 手动建立事项与读取上下文
 
 - 优先使用已挂载的 MCP 工具。没有对应工具时用 `pier matter`。从会话上下文或 `sessions_find` 核对自己的完整 ID，避免按同名标题猜测。
 - 用 `matters_list` 查重。用 `matter_create` 创建事项，`parentId` 指定上级。用户要求同时设立主控时，一次调用 `matter_bootstrap`，传 `title`、可选的 `initialMemory: { content }` 和已有的 `coordinatorSessionId`。若要启动新主控，则改传 `prompt`、`agent` 和 `cwd`。
@@ -29,7 +35,7 @@ pier matter dispatch "$MATTER_ID" --supervisor "$SELF_ID" --mode review --goal "
 pier matter delegations "$MATTER_ID" --open
 ```
 
-用 `pier matter settings` 查看偏好。`dispatchProfiles` 按 `work`、`review`、`plan` 分别保存 `agent`、`model` 和 `effort`。用户明确要求更改时，用 `pier matter settings --set` 提交包含全部保留模式的 JSON。当前阶段仅保存 `autoGroupEnabled` 和 `autoGroupGranularity` 配置，归属仍需显式指定。
+用 `pier matter settings` 查看偏好。`dispatchProfiles` 按 `work`、`review`、`plan` 分别保存 `agent`、`model` 和 `effort`。用户明确要求更改时，用 `pier matter settings --set` 提交包含全部保留模式的 JSON。`autoGroupEnabled` 和 `autoGroupGranularity` 只影响之后从网页新建的本机 Codex 和 Agy CLI 对话。
 
 ### 带版本的独立验收
 

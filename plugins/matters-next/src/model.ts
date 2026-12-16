@@ -3,6 +3,7 @@ import { agentIdPattern, PierError, type Activity } from '@ai-pier/core';
 import {
   assignSchema,
   createDelegationSchema,
+  createMatterSchema,
   idSchema,
   type noteSchema,
   type reviewSchema,
@@ -40,6 +41,40 @@ export const creationSchema = assignSchema
     message: '托管对话必须填写目标并开启协作。',
   });
 export type Creation = z.infer<typeof creationSchema>;
+
+export const routeSchema = z
+  .strictObject({
+    decision: z.enum([
+      'create_matter',
+      'join_as_coordinator',
+      'delegate_to_coordinator',
+      'duplicate_in_progress',
+      'suggest_only',
+    ]),
+    matterId: idSchema.optional(),
+    matterIds: z.array(idSchema).max(10).optional(),
+    targetSupervisorId: idSchema.optional(),
+    duplicateSessionId: idSchema.optional(),
+    title: createMatterSchema.shape.title.optional(),
+    goal: createDelegationSchema.shape.goal.optional(),
+    acceptanceCriteria: createDelegationSchema.shape.acceptanceCriteria,
+    reason: z.string().trim().max(300).optional(),
+  })
+  .refine((r) => {
+    switch (r.decision) {
+      case 'create_matter':
+        return !!r.title;
+      case 'join_as_coordinator':
+        return !!r.matterId;
+      case 'delegate_to_coordinator':
+        return !!(r.matterId && r.targetSupervisorId && r.goal);
+      case 'duplicate_in_progress':
+        return !!r.duplicateSessionId;
+      case 'suggest_only':
+        return true;
+    }
+  }, '缺少归组决定对应的目标、事项或会话。');
+export type Route = z.infer<typeof routeSchema>;
 
 export interface Matter {
   id: string;

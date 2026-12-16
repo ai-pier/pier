@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -15,6 +16,7 @@ import type {
   HistoryRequest,
   NativeChange,
   NativeDetail,
+  NativeObservation,
   NativeStreamUpdate,
   NativeSession,
   QuestionResponse,
@@ -24,6 +26,7 @@ import type {
   Session,
   SessionArtifact,
   SessionList,
+  SessionMcpScope,
   ToolBodyRef,
 } from './index.ts';
 import {
@@ -44,6 +47,10 @@ export interface Binding {
   identityNamespace?: Agent;
 }
 type Scope = (session: Pick<NativeSession, 'cwd'>) => boolean;
+// Runtime v1 adapters can call the provider without forwarding scope. Preserve the identity
+// across asynchronous adapter calls without sharing mutable state between concurrent turns.
+const mcpScope = new AsyncLocalStorage<SessionMcpScope>();
+export const currentSessionMcpScope = () => mcpScope.getStore();
 async function validatePermission(adapter: Adapter, mode?: string) {
   if (
     mode &&
@@ -268,15 +275,19 @@ export class PierService {
   async read(id: string, options?: DetailReadOptions): Promise<Detail> {
     if (options?.recentTurns !== undefined) checkHistoryTurns(options.recentTurns);
     const { adapter, nativeId } = await this.authorize(id);
-    const detail = options ? await adapter.read(nativeId, options) : await adapter.read(nativeId);
+    const detail = await mcpScope.run({ nativeId, sessionId: id }, () =>
+      options ? adapter.read(nativeId, options) : adapter.read(nativeId),
+    );
     return this.scopedDetail(id, adapter, nativeId, detail);
   }
 
   async readObserved(id: string, request: HistoryObservationRequest) {
     const { adapter, nativeId } = await this.authorize(id);
-    const observation = adapter.readObserved
-      ? await adapter.readObserved(nativeId, request)
-      : { detail: await adapter.read(nativeId) };
+    const observation: NativeObservation = await mcpScope.run({ nativeId, sessionId: id }, async () =>
+      adapter.readObserved
+        ? adapter.readObserved(nativeId, request)
+        : { detail: await adapter.read(nativeId) },
+    );
     return { ...observation, detail: this.scopedDetail(id, adapter, nativeId, observation.detail) };
   }
 
@@ -309,7 +320,9 @@ export class PierService {
     const { adapter, nativeId } = await this.authorize(id);
     if (!adapter.readHistory)
       throw new PierError('history_unavailable', '此来源不提供历史分页。', 409);
-    const { source, ...page } = await adapter.readHistory(nativeId, options);
+    const { source, ...page } = await mcpScope.run({ nativeId, sessionId: id }, () =>
+      adapter.readHistory!(nativeId, options),
+    );
     if (source.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(source)) return notFound();
@@ -319,7 +332,9 @@ export class PierService {
     const { adapter, nativeId } = await this.authorize(id);
     if (!adapter.readToolBody)
       throw new PierError('tool_body_unavailable', '此来源没有可加载的工具详情。', 404);
-    const { source, body } = await adapter.readToolBody(nativeId, ref);
+    const { source, body } = await mcpScope.run({ nativeId, sessionId: id }, () =>
+      adapter.readToolBody!(nativeId, ref),
+    );
     if (source.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(source)) return notFound();
@@ -337,12 +352,12 @@ export class PierService {
     const { adapter, nativeId } = await this.authorize(id);
     if (!adapter.readImage || !/^[a-f0-9]{64}$/.test(key))
       throw new PierError('image_unavailable', '这段会话中没有该图片。', 404);
-    return adapter.readImage(nativeId, key);
+    return mcpScope.run({ nativeId, sessionId: id }, () => adapter.readImage!(nativeId, key));
   }
 
   async readArtifact(id: string, filePath: string): Promise<SessionArtifact> {
     const { adapter, nativeId } = await this.authorize(id);
-    const detail = await adapter.read(nativeId);
+    const detail = await mcpScope.run({ nativeId, sessionId: id }, () => adapter.read(nativeId));
     if (detail.session.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(detail.session)) return notFound();
@@ -352,7 +367,10 @@ export class PierService {
     let pages = 0;
     while (before && adapter.readHistory && pages < maxPages) {
       pages += 1;
-      const page = await adapter.readHistory(nativeId, { before, turns: historyLimits.maxTurns });
+      const cursor: string = before;
+      const page = await mcpScope.run({ nativeId, sessionId: id }, () =>
+        adapter.readHistory!(nativeId, { before: cursor, turns: historyLimits.maxTurns }),
+      );
       if (page.source.nativeId !== nativeId)
         throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
       if (!this.visible(page.source)) return notFound();
@@ -449,17 +467,19 @@ export class PierService {
             '此来源由原生客户端管理模型设置。',
             409,
           );
-        const receipt = await adapter.create!(directory, text, images, settings, {
-          requestId,
-          ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
-          ...(onStream && {
-            onStream: (nativeId: string, update: NativeStreamUpdate) => {
-              if (!nativeIdPattern.test(nativeId))
-                throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-              onStream(source + '.' + nativeId, update);
-            },
+        const receipt = await mcpScope.run({ requestId }, () =>
+          adapter.create!(directory, text, images, settings, {
+            requestId,
+            ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
+            ...(onStream && {
+              onStream: (nativeId: string, update: NativeStreamUpdate) => {
+                if (!nativeIdPattern.test(nativeId))
+                  throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+                onStream(source + '.' + nativeId, update);
+              },
+            }),
           }),
-        });
+        );
         if (!nativeIdPattern.test(receipt.nativeId))
           throw new PierError('delivery_unknown', '原生客户端未返回有效的会话身份。', 502);
         return { ...receipt, sessionId: source + '.' + receipt.nativeId };
@@ -503,20 +523,22 @@ export class PierService {
       session: source + '.' + requestId,
       deliver: async (onStream?: (sessionId: string, update: NativeStreamUpdate) => void) => {
         await validatePermission(adapter, settings?.permissionMode);
-        const receipt = await adapter.fork!(nativeId, {
-          ...(text !== undefined && { text }),
-          ...(images?.length && { images }),
-          ...(settings && { settings }),
-          ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
-          requestId,
-          ...(onStream && {
-            onStream: (forkedNativeId: string, update: NativeStreamUpdate) => {
-              if (!nativeIdPattern.test(forkedNativeId))
-                throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-              onStream(source + '.' + forkedNativeId, update);
-            },
+        const receipt = await mcpScope.run({ requestId }, () =>
+          adapter.fork!(nativeId, {
+            ...(text !== undefined && { text }),
+            ...(images?.length && { images }),
+            ...(settings && { settings }),
+            ...(pierMcp && { pierMcp, dialogueMcp: pierMcp }),
+            requestId,
+            ...(onStream && {
+              onStream: (forkedNativeId: string, update: NativeStreamUpdate) => {
+                if (!nativeIdPattern.test(forkedNativeId))
+                  throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+                onStream(source + '.' + forkedNativeId, update);
+              },
+            }),
           }),
-        });
+        );
         if (!nativeIdPattern.test(receipt.nativeId))
           throw new PierError('delivery_unknown', '原生客户端未返回有效的 Fork 会话身份。', 502);
         return { ...receipt, sessionId: source + '.' + receipt.nativeId };
@@ -564,17 +586,19 @@ export class PierService {
             '此来源由原生客户端管理模型设置。',
             409,
           );
-        const receipt = requestId
-          ? await adapter.send(nativeId, text, images, settings, {
-              requestId,
-              ...(delivery && { delivery }),
-              ...(onStream && { onStream }),
-            })
-          : settings
-            ? await adapter.send(nativeId, text, images, settings)
-            : images?.length
-              ? await adapter.send(nativeId, text, images)
-              : await adapter.send(nativeId, text);
+        const receipt = await mcpScope.run({ nativeId, sessionId: id }, () =>
+          requestId
+            ? adapter.send(nativeId, text, images, settings, {
+                requestId,
+                ...(delivery && { delivery }),
+                ...(onStream && { onStream }),
+              })
+            : settings
+              ? adapter.send(nativeId, text, images, settings)
+              : images?.length
+                ? adapter.send(nativeId, text, images)
+                : adapter.send(nativeId, text),
+        );
         if (receipt.nativeId !== nativeId)
           throw new PierError('delivery_unknown', '原生回执未对应目标会话，请核对原会话', 502);
         return receipt;

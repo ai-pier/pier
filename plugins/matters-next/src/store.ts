@@ -18,6 +18,7 @@ import type {
   Review,
   ReviewRecord,
 } from './model.ts';
+import type { IntakeRecord, ProjectRoot } from './grouping.ts';
 import type { WorktreeInfo } from './worktree.ts';
 
 export const mattersDatabase = 'matters-next.sqlite';
@@ -55,6 +56,20 @@ export class MattersStore {
         id TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL,
         parent_id TEXT REFERENCES matters(id), status TEXT NOT NULL DEFAULT 'active',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS matter_project_roots (
+        matter_id TEXT REFERENCES matters(id) ON DELETE CASCADE, root_key TEXT NOT NULL,
+        display_path TEXT NOT NULL, added_at TEXT NOT NULL, PRIMARY KEY(matter_id,root_key));
+      CREATE INDEX IF NOT EXISTS matter_root_lookup ON matter_project_roots(root_key);
+      CREATE TABLE IF NOT EXISTS matter_intake_records (
+        request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
+        granularity TEXT NOT NULL, decision TEXT, pending_json TEXT, target_matter_id TEXT,
+        target_supervisor_id TEXT, duplicate_session_id TEXT, created_matter_id TEXT, created_title TEXT,
+        created_delegation_id TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
+        suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone INTEGER NOT NULL DEFAULT 0,
+        input_rev INTEGER NOT NULL DEFAULT 0, manual_override INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS matter_intake_interruptions (
+        session_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS matter_memory (
         matter_id TEXT REFERENCES matters(id) ON DELETE CASCADE, key TEXT, title TEXT NOT NULL,
         content TEXT NOT NULL, updated_by TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(matter_id,key));
@@ -125,7 +140,13 @@ export class MattersStore {
             .replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
           data[name] = key.endsWith('_json')
             ? JSON.parse(String(value))
-            : ['pending_callback', 'auto_group_enabled', 'worktree_managed'].includes(key)
+            : [
+                  'pending_callback',
+                  'auto_group_enabled',
+                  'worktree_managed',
+                  'locked_standalone',
+                  'manual_override',
+                ].includes(key)
               ? Boolean(value)
               : value;
         }
@@ -149,6 +170,179 @@ export class MattersStore {
     return this.rows<MatterSettings>(
       'SELECT auto_group_enabled,auto_group_granularity,dispatch_profiles_json FROM matter_settings',
     )[0];
+  }
+
+  roots(matterId: string) {
+    this.requireMatter(matterId);
+    return this.rows<ProjectRoot>(
+      'SELECT * FROM matter_project_roots WHERE matter_id=? ORDER BY added_at',
+      matterId,
+    );
+  }
+  addRoot(matterId: string, rootKey: string, path: string) {
+    this.requireMatter(matterId);
+    this.db
+      .prepare('INSERT OR IGNORE INTO matter_project_roots VALUES(?,?,?,?)')
+      .run(matterId, rootKey, path, now());
+    return this.roots(matterId);
+  }
+  removeRoot(matterId: string, rootKey: string) {
+    this.db
+      .prepare('DELETE FROM matter_project_roots WHERE matter_id=? AND root_key=?')
+      .run(matterId, rootKey);
+    return this.roots(matterId);
+  }
+  rootKnown(key: string) {
+    return !!this.db.prepare('SELECT 1 FROM matter_project_roots WHERE root_key=?').get(key);
+  }
+  projectForRoot(key: string) {
+    return this.rows<Matter>(
+      `SELECT m.* FROM matter_project_roots r JOIN matters m ON m.id=r.matter_id
+       JOIN matter_intake_records i ON i.created_matter_id=m.id
+       WHERE r.root_key=? AND i.granularity='project' AND m.status='active'
+       ORDER BY m.created_at DESC LIMIT 1`,
+      key,
+    )[0];
+  }
+
+  intake(requestId: string): IntakeRecord | undefined {
+    return this.rows<IntakeRecord>(
+      'SELECT * FROM matter_intake_records WHERE request_id=?',
+      requestId,
+    )[0];
+  }
+  sessionIntake(sessionId: string): IntakeRecord | undefined {
+    return this.rows<IntakeRecord>(
+      'SELECT * FROM matter_intake_records WHERE session_id=?',
+      sessionId,
+    )[0];
+  }
+  intakes() {
+    return this.rows<IntakeRecord>(
+      `SELECT * FROM matter_intake_records WHERE session_id IS NOT NULL AND decision IS NOT NULL
+       AND manual_override=0 AND locked_standalone=0 AND undone_at IS NULL AND suggestion_dismissed_at IS NULL`,
+    );
+  }
+  pendingIntakes() {
+    return this.rows<IntakeRecord>(
+      'SELECT * FROM matter_intake_records WHERE session_id IS NULL OR pending_json IS NOT NULL',
+    );
+  }
+  startIntake(requestId: string, cwd: string, granularity: MatterSettings['autoGroupGranularity']) {
+    this.db
+      .prepare(
+        `INSERT INTO matter_intake_records(request_id,cwd,granularity,created_at,updated_at)
+                     VALUES(?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING`,
+      )
+      .run(requestId, cwd, granularity, now(), now());
+  }
+  saveIntake(i: IntakeRecord) {
+    this.db
+      .prepare(
+        `UPDATE matter_intake_records SET session_id=?,root_key=?,decision=?,pending_json=?,
+        target_matter_id=?,target_supervisor_id=?,duplicate_session_id=?,created_matter_id=?,created_title=?,
+        created_delegation_id=?,suggestion_json=?,suggestion_shown_at=?,suggestion_dismissed_at=?,
+        undone_at=?,locked_standalone=?,input_rev=?,manual_override=?,updated_at=? WHERE request_id=?`,
+      )
+      .run(
+        i.sessionId ?? null,
+        i.rootKey ?? null,
+        i.decision ?? null,
+        i.pending ? JSON.stringify(i.pending) : null,
+        i.targetMatterId ?? null,
+        i.targetSupervisorId ?? null,
+        i.duplicateSessionId ?? null,
+        i.createdMatterId ?? null,
+        i.createdTitle ?? null,
+        i.createdDelegationId ?? null,
+        i.suggestion ? JSON.stringify(i.suggestion) : null,
+        i.suggestionShownAt ?? null,
+        i.suggestionDismissedAt ?? null,
+        i.undoneAt ?? null,
+        +i.lockedStandalone,
+        i.inputRev,
+        +i.manualOverride,
+        now(),
+        i.requestId,
+      );
+    return this.intake(i.requestId)!;
+  }
+
+  // A native session can receive user actions before its public ID has been linked to the request.
+  interruptIntake(sessionId: string, reason: 'human' | 'manual' | 'undo') {
+    return this.db
+      .prepare(
+        `INSERT INTO matter_intake_interruptions(session_id,reason)
+         SELECT ?,? WHERE EXISTS(SELECT 1 FROM matter_intake_records WHERE session_id IS NULL)
+         ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason
+         WHERE excluded.reason='undo' OR reason='human'`,
+      )
+      .run(sessionId, reason).changes;
+  }
+  linkIntake(i: IntakeRecord, sessionId: string) {
+    const prior = this.db
+      .prepare('DELETE FROM matter_intake_interruptions WHERE session_id=? RETURNING reason')
+      .get(sessionId);
+    i.sessionId = sessionId;
+    if (prior?.reason === 'human') i.inputRev = 1;
+    if (prior?.reason === 'manual' || this.getBinding(sessionId)) i.manualOverride = true;
+    if (prior?.reason === 'undo') {
+      i.lockedStandalone = true;
+      i.undoneAt = now();
+    }
+    if (prior || i.manualOverride) delete i.pending;
+    const saved = this.saveIntake(i);
+    this.db.exec(`DELETE FROM matter_intake_interruptions WHERE NOT EXISTS
+      (SELECT 1 FROM matter_intake_records WHERE session_id IS NULL)`);
+    return saved;
+  }
+  private manualOverride(sessionId: string) {
+    if (
+      !this.db
+        .prepare(
+          'UPDATE matter_intake_records SET manual_override=1,pending_json=NULL,updated_at=? WHERE session_id=?',
+        )
+        .run(now(), sessionId).changes
+    )
+      this.interruptIntake(sessionId, 'manual');
+  }
+
+  undoIntake(i: IntakeRecord) {
+    if (i.createdDelegationId) {
+      this.clearInputs(i.createdDelegationId);
+      this.db
+        .prepare('DELETE FROM matter_delegation_reviews WHERE delegation_id=?')
+        .run(i.createdDelegationId);
+      this.db
+        .prepare('DELETE FROM matter_delegations WHERE id=? AND child_session_id=?')
+        .run(i.createdDelegationId, i.sessionId!);
+    }
+    if (
+      i.targetMatterId &&
+      !i.manualOverride &&
+      !i.duplicateSessionId &&
+      i.decision !== 'suggest_only'
+    ) {
+      this.db
+        .prepare('DELETE FROM matter_sessions WHERE matter_id=? AND session_id=?')
+        .run(i.targetMatterId, i.sessionId!);
+    }
+    if (i.createdMatterId && i.createdTitle) {
+      this.db
+        .prepare(
+          `DELETE FROM matters WHERE id=? AND title=? AND summary='' AND status='active'
+        AND parent_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM matter_sessions WHERE matter_id=matters.id)
+        AND NOT EXISTS (SELECT 1 FROM matter_memory WHERE matter_id=matters.id)
+        AND NOT EXISTS (SELECT 1 FROM matter_delegations WHERE matter_id=matters.id)
+        AND NOT EXISTS (SELECT 1 FROM matters child WHERE child.parent_id=matters.id)`,
+        )
+        .run(i.createdMatterId, i.createdTitle);
+    }
+    delete i.pending;
+    i.undoneAt = now();
+    i.lockedStandalone = true;
+    return this.saveIntake(i);
   }
 
   listMatters() {
@@ -236,8 +430,14 @@ export class MattersStore {
     if (this.forChild(id) || this.hasChildren(id))
       throw new PierError('delegation_open', '请先处理关联托管。', 409);
     this.db.prepare('DELETE FROM matter_sessions WHERE session_id=?').run(id);
+    this.manualOverride(id);
   }
-  assign(id: string, input: Assignment, introducedRequestId?: string) {
+  assign(
+    id: string,
+    input: Assignment,
+    introducedRequestId?: string,
+    source: 'manual' | 'intake' = 'manual',
+  ) {
     this.requireMatter(input.matterId);
     const role = input.role ?? 'member';
     const mode = input.contextMode ?? (role === 'coordinator' ? 'collaborate' : 'organize');
@@ -254,6 +454,7 @@ export class MattersStore {
       context_mode=excluded.context_mode,introduced_request_id=excluded.introduced_request_id`,
       )
       .run(id, input.matterId, role, mode, introducedRequestId ?? null);
+    if (source === 'manual') this.manualOverride(id);
     return this.requireBinding(id);
   }
   markIntroduced(b: Binding, requestId: string) {
@@ -297,8 +498,11 @@ export class MattersStore {
       'SELECT * FROM matter_delegations' + (onlyOpen ? ' WHERE ' + open : ''),
     );
   }
+  getDelegation(id: string): Delegation | undefined {
+    return this.rows<Delegation>('SELECT * FROM matter_delegations WHERE id=?', id)[0];
+  }
   requireDelegation(id: string) {
-    const d = this.rows<Delegation>('SELECT * FROM matter_delegations WHERE id=?', id)[0];
+    const d = this.getDelegation(id);
     if (!d) throw new PierError('delegation_not_found', '托管不存在。', 404);
     return d;
   }

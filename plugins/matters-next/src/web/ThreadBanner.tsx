@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
-import { formatError, isOpenDelegation, type Delegation, type ReviewFinding } from './api.ts';
+import {
+  formatError,
+  isOpenDelegation,
+  type Delegation,
+  type IntakeRecord,
+  type ReviewFinding,
+  type Route,
+} from './api.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 
@@ -44,6 +51,139 @@ function dispatchModeLabel(mode: Delegation['dispatchMode'], isEn: boolean): str
   if (mode === 'review') return isEn ? 'Read-only review' : '只读审查';
   if (mode === 'plan') return isEn ? 'Independent plan' : '盲出方案';
   return null;
+}
+
+function IntakePrompt({
+  store,
+  context: { session, isEn },
+  intake,
+  busy,
+  submit,
+}: {
+  store: MattersWebStore;
+  context: PierWebSlotContexts['thread.top'];
+  intake: IntakeRecord;
+  busy: boolean;
+  submit(action: 'dismiss' | 'apply', input?: Route): void;
+}) {
+  const { duplicateSessionId, suggestion } = intake;
+  const [selected, setSelected] = useState(suggestion?.matterId);
+  const [leadId, setLeadId] = useState(suggestion?.targetSupervisorId);
+  const ids = new Set([suggestion?.matterId, ...(suggestion?.matterIds ?? [])]);
+  const matters = [...ids].flatMap((id) => {
+    const m = id && store.getMatter(id);
+    return m && m.status === 'active' ? [m] : [];
+  });
+  const matter = matters.find((m) => m.id === selected) ?? matters[0];
+  const leads = matter ? store.getActiveCoordinators(matter.id) : [];
+  const lead = leads.find((b) => b.sessionId === leadId) ?? leads[0];
+  const sessions = store.host.getState().sessions;
+  const name = (id: string) =>
+    sessions.find((s) => s.id === id)?.title || store.getBinding(id)?.summary || id.slice(0, 8);
+  const title = (suggestion?.title || session.title || (isEn ? 'New matter' : '新事项')).slice(
+    0,
+    120,
+  );
+  const goal = suggestion?.goal || session.title?.slice(0, 1000) || title;
+
+  return (
+    <div className="mn-thread-wrap">
+      <div className="mn-thread-banner is-quiet mn-intake" data-testid="mn-intake">
+        {duplicateSessionId ? (
+          <>
+            <span>{isEn ? 'This task may already be in progress' : '这项工作似乎已在进行'}</span>
+            <button
+              type="button"
+              className="mn-link-chip"
+              onClick={() => store.host.selectSession(duplicateSessionId)}
+            >
+              {isEn ? 'View existing chat' : '查看已有会话'}
+            </button>
+          </>
+        ) : (
+          <>
+            {suggestion?.reason && <span className="mn-muted">{suggestion.reason}</span>}
+            {matters.length > 1 && (
+              <select
+                className="mn-btn-sm"
+                aria-label={isEn ? 'Suggested matters' : '候选事项'}
+                value={matter.id}
+                onChange={(event) => setSelected(event.target.value)}
+              >
+                {matters.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              className="mn-btn-sm is-primary"
+              disabled={busy}
+              onClick={() =>
+                submit(
+                  'apply',
+                  matter
+                    ? { decision: 'join_as_coordinator', matterId: matter.id, goal }
+                    : { decision: 'create_matter', title, goal },
+                )
+              }
+            >
+              {matter
+                ? isEn
+                  ? `Join “${matter.title}” as a lead`
+                  : `作为新主控加入「${matter.title}」`
+                : isEn
+                  ? `Create “${title}” as a lead`
+                  : `新建事项「${title}」并担任主控`}
+            </button>
+            {leads.length > 1 && (
+              <select
+                className="mn-btn-sm"
+                aria-label={isEn ? 'Supervising lead' : '托管主控'}
+                value={lead.sessionId}
+                onChange={(event) => setLeadId(event.target.value)}
+              >
+                {leads.map(({ sessionId }) => (
+                  <option key={sessionId} value={sessionId}>
+                    {name(sessionId)}
+                  </option>
+                ))}
+              </select>
+            )}
+            {lead && (
+              <button
+                type="button"
+                className="mn-btn-sm"
+                disabled={busy}
+                onClick={() =>
+                  submit('apply', {
+                    decision: 'delegate_to_coordinator',
+                    matterId: matter.id,
+                    targetSupervisorId: lead.sessionId,
+                    goal,
+                  })
+                }
+              >
+                {isEn
+                  ? `Ask “${name(lead.sessionId)}” to supervise`
+                  : `交给「${name(lead.sessionId)}」托管`}
+              </button>
+            )}
+          </>
+        )}
+        <button
+          type="button"
+          className="mn-btn-sm"
+          disabled={busy}
+          onClick={() => submit('dismiss')}
+        >
+          {duplicateSessionId ? (isEn ? 'Continue here' : '仍在这里做') : isEn ? 'Dismiss' : '忽略'}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function ThreadTopSlot({
@@ -122,7 +262,57 @@ export function ThreadTopSlot({
     trackedDelegation?.status,
   ]);
 
-  if (!binding && !delegation) return null;
+  async function runIntake(action: 'undo' | 'dismiss' | 'apply', input?: Route) {
+    if (busyAction) return;
+    setBusyAction(action);
+    store.clearError();
+    try {
+      await store.api.intake(session.id, action, input);
+      await store.refreshWorkspace();
+    } catch (err) {
+      store.setError(formatError(err, isEn));
+    } finally {
+      setBusyAction('');
+    }
+  }
+
+  const intake = snap.intakes.find((record) => record.sessionId === session.id);
+  if (!binding && !delegation) {
+    if (!intake || (!intake.duplicateSessionId && !intake.suggestion)) return null;
+    return (
+      <IntakePrompt
+        key={session.id}
+        store={store}
+        context={context}
+        intake={intake}
+        busy={Boolean(busyAction)}
+        submit={runIntake}
+      />
+    );
+  }
+
+  const grouped = matter && intake && binding && intake.targetMatterId === matter.id;
+  const groupingLabel = grouped && (
+    <span className="mn-chip">
+      {intake.createdMatterId
+        ? isEn
+          ? `Created “${matter.title}”`
+          : `已新建事项「${matter.title}」`
+        : isEn
+          ? `Joined “${matter.title}”`
+          : `已归入「${matter.title}」`}
+    </span>
+  );
+  const undo = grouped && (
+    <button
+      type="button"
+      className="mn-btn-sm"
+      disabled={Boolean(busyAction)}
+      onClick={() => void runIntake('undo')}
+    >
+      {isEn ? 'Undo' : '撤销'}
+    </button>
+  );
 
   const detailRecord = delegation ? snap.delegationDetails.get(delegation.id) : undefined;
   const reviews = detailRecord?.reviews ?? [];
@@ -175,13 +365,16 @@ export function ThreadTopSlot({
       <div className="mn-thread-wrap">
         <div className="mn-thread-banner is-quiet" data-testid="mn-thread-banner">
           <div className="mn-thread-main">
-            <span className="mn-chip">
-              <Icon name="folder" size={12} />
-              <span>{matter.title}</span>
-            </span>
+            {groupingLabel || (
+              <span className="mn-chip">
+                <Icon name="folder" size={12} />
+                <span>{matter.title}</span>
+              </span>
+            )}
             <span className={'mn-status-pill' + (isLead ? ' is-lead' : ' is-muted')}>
               {isLead ? (isEn ? 'Lead' : '主控') : isEn ? 'Filed only' : '仅归类'}
             </span>
+            {undo}
             {isLead && childDelegations.length > 0 && (
               <span className="mn-muted">
                 {isEn
@@ -322,6 +515,7 @@ export function ThreadTopSlot({
               {statusText}
             </span>
 
+            {groupingLabel}
             <button
               type="button"
               className="mn-link-chip"
@@ -330,6 +524,7 @@ export function ThreadTopSlot({
             >
               {isEn ? `Supervised by "${supervisorName}"` : `由「${supervisorName}」托管`}
             </button>
+            {undo}
 
             {modeTag && <span className="mn-chip">{modeTag}</span>}
 

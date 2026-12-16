@@ -1,4 +1,5 @@
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import type { IntakeRecord, ProjectRoot } from '../grouping.ts';
 import type {
   Assignment,
   Binding,
@@ -10,6 +11,7 @@ import type {
   Note,
   Review,
   ReviewRecord,
+  Route,
 } from '../model.ts';
 
 export type {
@@ -23,6 +25,9 @@ export type {
   Note,
   Review,
   ReviewRecord,
+  IntakeRecord,
+  ProjectRoot,
+  Route,
 };
 
 export type ReviewFinding = NonNullable<Review['findings']>[number];
@@ -31,6 +36,7 @@ export interface WorkspaceSnapshot {
   matters: Matter[];
   bindings: Binding[];
   delegations: Delegation[];
+  intakes: IntakeRecord[];
 }
 
 export interface MemoryEntry {
@@ -156,6 +162,14 @@ export function createMattersApi(host: PierWebPluginHost) {
     ) => json<{ matter: Matter }>('/matters/' + encodeURIComponent(id), 'PATCH', patch),
     deleteMatter: (id: string) =>
       json<{ deleted: boolean }>('/matters/' + encodeURIComponent(id), 'DELETE'),
+    roots: (id: string, change?: { path: string } | { rootKey: string }) =>
+      json<{ roots: ProjectRoot[] }>(
+        '/matters/' + encodeURIComponent(id) + '/roots',
+        !change ? 'GET' : 'path' in change ? 'POST' : 'DELETE',
+        change,
+      ),
+    intake: (sessionId: string, action: 'undo' | 'dismiss' | 'apply', input?: Route) =>
+      json('/sessions/' + encodeURIComponent(sessionId) + '/intake/' + action, 'POST', input ?? {}),
     bootstrap: (input: BootstrapInput) => json<BootstrapResponse>('/bootstrap', 'POST', input),
     memory: (matterId: string) =>
       host.request<MatterMemoryResponse>(

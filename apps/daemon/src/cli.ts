@@ -682,9 +682,12 @@ program
       .choices([...pierMcpAccessModes])
       .default('read-write'),
   )
-  .action(async ({ access }: { access: PierMcpAccess }) => {
+  .addOption(new Option('--restricted').hideHelp())
+  .action(async ({ access, restricted }: { access: PierMcpAccess; restricted?: boolean }) => {
+    if (restricted && !process.env.PIER_MCP_SESSION_CREDENTIAL)
+      throw new Error('Missing restricted MCP session credential');
     const { serveAgentMcp } = await import('./agent-mcp.ts');
-    await serveAgentMcp(client(), access);
+    await serveAgentMcp(base, client, access);
   });
 program
   .command('list')
@@ -2098,6 +2101,7 @@ function formatPluginCliErrorPayload(err: {
 try {
   const firstArg = process.argv[2];
   const skipPluginInit =
+    (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
     firstArg === 'plugin' ||
     firstArg === 'extension' ||
     firstArg === '-v' ||

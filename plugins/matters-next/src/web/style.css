@@ -444,6 +444,18 @@
   flex-wrap: wrap;
 }
 
+.mn-thread-banner.mn-intake {
+  justify-content: flex-start;
+  overflow-wrap: anywhere;
+}
+
+.mn-intake .mn-btn-sm {
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding-block: 4px;
+}
+
 .mn-thread-banner.is-danger {
   border-color: var(--tone-danger-border);
   background: var(--tone-danger-bg);
@@ -821,6 +833,19 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.mn-project-root {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mn-project-root code,
+.mn-project-root .mn-field {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .mn-choice-grid {

@@ -1028,6 +1028,7 @@ export function NewSession({
                 locale,
                 cwd: cwd.trim() || undefined,
                 agent: agent || undefined,
+                supportsPierMcp: capabilities.data?.pierMcp,
                 deviceId: deviceId || undefined,
                 text,
                 enableMcp,

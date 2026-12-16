@@ -7,6 +7,7 @@ import type {
   PierWebSlot,
   PierWebSlotContexts,
 } from '@ai-pier/core/plugin';
+import { intakePrompt } from '../intake.ts';
 import { extractCreationPayload, isUrgentDelegation } from './api.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
@@ -32,7 +33,7 @@ function mountReact<C>(container: HTMLElement, render: (ctx: C) => ReactNode, in
 
 function stripMatterBlocks(raw: string, store: MattersWebStore): BubblePresentation {
   const pills: NonNullable<BubblePresentation['pills']> = [];
-  let text = raw;
+  let text = raw.endsWith(intakePrompt) ? raw.slice(0, -intakePrompt.length) : raw;
 
   const eventMatch = text.match(/<pier-matter-events>[\s\S]*?<\/pier-matter-events>/);
   if (eventMatch) {

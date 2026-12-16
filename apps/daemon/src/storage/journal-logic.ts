@@ -256,6 +256,7 @@ export function computeDispatchDigest(text: string, scope: JournalDispatchScope)
       ...(scope.creation ? ['create', scope.cwd] : []),
       ...(scope.sourceSession ? ['fork', scope.sourceSession] : []),
       ...(scope.pierMcp ? [scope.pierMcp] : []),
+      ...(scope.restrictedPluginId ? ['plugin', scope.restrictedPluginId] : []),
       ...(scope.images?.length ? [scope.images] : []),
       ...(scope.settings
         ? [
