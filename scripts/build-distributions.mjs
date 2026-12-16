@@ -399,6 +399,81 @@ await writeFile(
     2,
   ) + '\n',
 );
+
+async function buildOfficialPlugin({ dir, stagingName, description, importedLibraries = [] }) {
+  const targetRoot = join(root, dir);
+  const targetPkg = join(staging, stagingName);
+  const targetEntry = join(targetRoot, 'src/index.ts');
+  const targetManifest = JSON.parse(await readFile(join(targetRoot, 'package.json'), 'utf8'));
+  const { metafile: targetMetafile } = await build({
+    metafile: true,
+    absWorkingDir: root,
+    entryPoints: [targetEntry],
+    outfile: join(targetPkg, 'dist/index.js'),
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+    bundle: true,
+    banner: {
+      js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url);',
+    },
+  });
+  const targetWebInputs = JSON.parse(
+    await readFile(join(targetRoot, 'dist/web-inputs.json'), 'utf8'),
+  );
+  await includeNotices(
+    [
+      ...Object.keys(targetMetafile.inputs),
+      ...targetWebInputs.map((file) => resolve(targetRoot, file)),
+    ],
+    root,
+    targetPkg,
+  );
+  const [targetTypes] = generateDtsBundle(
+    [
+      {
+        filePath: targetEntry,
+        libraries: {
+          inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+          importedLibraries,
+          allowedTypesLibraries: [],
+        },
+        output: { exportReferencedTypes: false },
+      },
+    ],
+    { preferredConfigPath: join(targetRoot, 'tsconfig.package.json') },
+  );
+  await writeFile(join(targetPkg, 'dist/index.d.ts'), targetTypes);
+  await cp(join(targetRoot, 'dist/web'), join(targetPkg, 'web'), { recursive: true });
+  await copyFile(join(targetRoot, 'SKILL.md'), join(targetPkg, 'SKILL.md'));
+  await copyFile(join(targetRoot, 'README.md'), join(targetPkg, 'README.md'));
+  await writeFile(
+    join(targetPkg, 'package.json'),
+    JSON.stringify(
+      {
+        name: targetManifest.name,
+        version,
+        license: targetManifest.license || 'MIT',
+        ...repoMeta(dir),
+        description,
+        type: 'module',
+        pierWeb: '../web/',
+        exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        engines: { node: '>=24.12' },
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+  return targetPkg;
+}
+
+const terminalPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/terminal',
+  stagingName: 'plugin-terminal',
+  description:
+    'Official PierPlugin v1 interactive remote terminal plugin for AI Pier: zero-native-compile PTY bridge, SSE stream, multi-tenant ACL, CLI, and workbench.sidePane tab',
+});
 const reactRoot = join(root, 'packages/react');
 const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'), 'utf8'));
 const reactExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
@@ -528,7 +603,17 @@ await writeFile(
 );
 
 try {
-  for (const packageDir of [sdk, cli, core, hubPkg, reactPkg, vuePkg, pluginPkg, setupPkg]) {
+  for (const packageDir of [
+    sdk,
+    cli,
+    core,
+    hubPkg,
+    reactPkg,
+    vuePkg,
+    pluginPkg,
+    terminalPluginPkg,
+    setupPkg,
+  ]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
     run('npm', ['pack', '--quiet', '--pack-destination', output], packageDir);
   }

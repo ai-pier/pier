@@ -1,0 +1,32 @@
+{
+  "name": "@ai-pier/plugin-terminal",
+  "version": "0.1.0",
+  "description": "Official PierPlugin v1 interactive remote terminal plugin for AI Pier (zero-native-compile PTY bridge, SSE stream, multi-tenant ACL, CLI, and workbench.sidePane tab)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/terminal"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "commander": "14.0.2"
+  },
+  "devDependencies": {
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "esbuild": "0.27.2"
+  },
+  "pierWeb": "../dist/web/"
+}

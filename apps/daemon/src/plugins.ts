@@ -10,7 +10,10 @@ import { z } from 'zod';
 import { pluginProtocolVersion, pluginIdPattern, type PierPlugin } from '@ai-pier/core/plugin';
 import { resolvePackageEntry, NPM_SPEC_PATTERN, splitNpmSpec } from './runtimes.ts';
 
-export const builtinPluginAliases = { matters: '@ai-pier/plugin-matters' };
+export const builtinPluginAliases = {
+  matters: '@ai-pier/plugin-matters',
+  terminal: '@ai-pier/plugin-terminal',
+};
 const entriesSchema = z
   .array(
     z.strictObject({

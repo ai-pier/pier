@@ -28,9 +28,9 @@
     "pnpm": ">=11 <12"
   },
   "scripts": {
-    "build": "pnpm typecheck && pnpm --filter @ai-pier/plugin-matters build && pnpm --filter @ai-pier/web build",
+    "build": "pnpm typecheck && pnpm --filter @ai-pier/plugin-matters build && pnpm --filter @ai-pier/plugin-terminal build && pnpm --filter @ai-pier/web build",
     "build:pages": "pnpm typecheck && pnpm --filter @ai-pier/web exec node build.mjs ../../dist/pages --showcase --base /pier/ --no-sourcemaps",
-    "pack:distribution": "pnpm typecheck && pnpm --filter @ai-pier/plugin-matters build && node scripts/build-distributions.mjs",
+    "pack:distribution": "pnpm typecheck && pnpm --filter @ai-pier/plugin-matters build && pnpm --filter @ai-pier/plugin-terminal build && node scripts/build-distributions.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "start": "node apps/daemon/src/cli.ts serve",
     "open": "node apps/daemon/src/cli.ts open",

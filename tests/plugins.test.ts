@@ -341,9 +341,10 @@ test('the base packages and workspace remain independent of the reference plugin
         .split('\n')
         .filter((line) => /\bmatter|Matter|pier-matter|事项/i.test(line));
       if (dir === 'apps/daemon/src' && file === 'plugins.ts')
-        assert.deepEqual(lines, [
-          "export const builtinPluginAliases = { matters: '@ai-pier/plugin-matters' };",
-        ]);
+        assert.deepEqual(
+          lines.map((line) => line.trim()),
+          ["matters: '@ai-pier/plugin-matters',"],
+        );
       else assert.equal(lines.length, 0, path);
     }
   }
