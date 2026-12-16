@@ -7,11 +7,16 @@ import { useTheme } from '../orchestration.ts';
 import {
   docBySlug,
   docCatalog,
-  docGroups,
   journeyCards,
+  mdFilenameToSlug,
+  mergeDocCatalog,
+  mergeDocGroups,
+  mergeQuickStartTabs,
   packageMatrix,
-  quickStartTabs,
+  sanitizeDocsOverlay,
+  type DocNavItem,
   type DocSlug,
+  type DocsOverlayManifest,
 } from './catalog.ts';
 import { extractToc, MarkdownView } from './MarkdownView.tsx';
 
@@ -23,15 +28,25 @@ interface RouteState {
   anchor?: string;
 }
 
-function parseHashRoute(): RouteState {
+function hasDocsOverlayMeta(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    document.querySelector<HTMLMetaElement>('meta[name="pier-docs-overlay"]')?.content === '1'
+  );
+}
+
+function parseHashRoute(
+  knownDocs: ReadonlyMap<DocSlug, DocNavItem> = docBySlug,
+  allowPendingSlug = false,
+): RouteState {
   const raw = location.hash.replace(/^#/, '');
   if (!raw || raw === 'home' || raw === '/') {
     return { page: 'home', slug: 'quick-start' };
   }
   const match = /^docs\/([a-z0-9-]+)(?:#(.+))?$/i.exec(raw);
   if (match) {
-    const candidate = match[1] as DocSlug;
-    if (docBySlug.has(candidate)) {
+    const candidate = match[1].toLowerCase() as DocSlug;
+    if (knownDocs.has(candidate) || allowPendingSlug) {
       return { page: 'docs', slug: candidate, anchor: match[2] };
     }
   }
@@ -67,8 +82,13 @@ function CopySnippetBox({ code, locale }: { code: string; locale: UiLocale }) {
 export function DocsApp() {
   const { locale, isEn, setLocale } = useLocale();
   const { theme, toggle: toggleTheme } = useTheme();
-  const [route, setRoute] = useState<RouteState>(() => parseHashRoute());
-  const [activeQuickTab, setActiveQuickTab] = useState<string>(quickStartTabs[0].id);
+  const overlayEnabled = useMemo(() => hasDocsOverlayMeta(), []);
+  const [overlay, setOverlay] = useState<DocsOverlayManifest | null>(null);
+  const [overlayStatus, setOverlayStatus] = useState<'none' | 'loading' | 'ready' | 'error'>(
+    overlayEnabled ? 'loading' : 'none',
+  );
+  const [route, setRoute] = useState<RouteState>(() => parseHashRoute(docBySlug, overlayEnabled));
+  const [selectedQuickTab, setSelectedQuickTab] = useState<string | null>(null);
   const [bundle, setBundle] = useState<DocsBundle | null>(null);
   const [bundleError, setBundleError] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -82,19 +102,68 @@ export function DocsApp() {
   const imgSrc = (name: string) => `${base}images/${name}${isEn ? '.en.png' : '.png'}`;
 
   useEffect(() => {
-    const onHash = () => setRoute(parseHashRoute());
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+    if (!overlayEnabled) return;
+    let alive = true;
+    fetch(`${base}docs-overlay.json`)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<unknown>;
+      })
+      .then((data) => {
+        if (!alive) return;
+        const parsed = sanitizeDocsOverlay(data);
+        if (parsed?.extraDocs) {
+          for (const doc of parsed.extraDocs) {
+            const zhFile = `${doc.slug}.md`;
+            const enFile = `${doc.slug}.en.md`;
+            if (!Object.hasOwn(mdFilenameToSlug, zhFile)) mdFilenameToSlug[zhFile] = doc.slug;
+            if (!Object.hasOwn(mdFilenameToSlug, enFile)) mdFilenameToSlug[enFile] = doc.slug;
+          }
+        }
+        setOverlay(parsed);
+        setOverlayStatus('ready');
+      })
+      .catch(() => {
+        if (alive) setOverlayStatus('error');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [overlayEnabled, base]);
+
+  const mergedGroups = useMemo(() => mergeDocGroups(overlay), [overlay]);
+  const mergedCatalog = useMemo(() => mergeDocCatalog(overlay), [overlay]);
+  const mergedDocBySlug = useMemo(
+    () => new Map<DocSlug, DocNavItem>(mergedCatalog.map((item) => [item.slug, item])),
+    [mergedCatalog],
+  );
+  const mergedQuickStartTabs = useMemo(() => mergeQuickStartTabs(overlay), [overlay]);
+
+  useEffect(() => {
+    const syncRoute = () => setRoute(parseHashRoute(mergedDocBySlug, overlayStatus === 'loading'));
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('popstate', syncRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('popstate', syncRoute);
+    };
+  }, [mergedDocBySlug, overlayStatus]);
+
+  useEffect(() => {
+    if (overlayStatus === 'loading') return;
+    if (route.page === 'docs' && !mergedDocBySlug.has(route.slug)) {
+      setRoute(parseHashRoute(mergedDocBySlug, false));
+    }
+  }, [overlayStatus, route.page, route.slug, mergedDocBySlug]);
 
   useEffect(() => {
     document.title =
       route.page === 'docs'
-        ? `${docBySlug.get(route.slug)?.title[locale] ?? 'Docs'} — AI Pier`
+        ? `${mergedDocBySlug.get(route.slug)?.title[locale] ?? 'Docs'} — AI Pier`
         : isEn
           ? 'AI Pier — Open Multi-Device Agent Substrate & Docs'
           : 'AI Pier — 开放的多设备 Agent 能力底座与文档站';
-  }, [route, locale, isEn]);
+  }, [route, locale, isEn, mergedDocBySlug]);
 
   useEffect(() => {
     if (route.page !== 'docs' || bundle) return;
@@ -115,17 +184,6 @@ export function DocsApp() {
     };
   }, [route.page, bundle, base]);
 
-  useEffect(() => {
-    if (route.page === 'docs' && route.anchor) {
-      const id = decodeURIComponent(route.anchor);
-      requestAnimationFrame(() => {
-        document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      });
-    } else {
-      window.scrollTo({ top: 0 });
-    }
-  }, [route, bundle]);
-
   const navigateHome = useCallback(() => {
     setMobileNavOpen(false);
     history.pushState(null, '', `${base}?lang=${locale}`);
@@ -142,21 +200,56 @@ export function DocsApp() {
     [base, locale],
   );
 
-  const currentDoc = docBySlug.get(route.slug) ?? docCatalog[0];
-  const currentDocIndex = docCatalog.findIndex((item) => item.slug === currentDoc.slug);
-  const prevDoc = currentDocIndex > 0 ? docCatalog[currentDocIndex - 1] : undefined;
+  const isPendingOverlayDoc =
+    route.page === 'docs' && overlayStatus === 'loading' && !mergedDocBySlug.has(route.slug);
+  const currentDoc = isPendingOverlayDoc
+    ? undefined
+    : (mergedDocBySlug.get(route.slug) ?? mergedCatalog[0] ?? docCatalog[0]);
+  const currentDocIndex = currentDoc
+    ? mergedCatalog.findIndex((item) => item.slug === currentDoc.slug)
+    : -1;
+  const prevDoc = currentDocIndex > 0 ? mergedCatalog[currentDocIndex - 1] : undefined;
   const nextDoc =
-    currentDocIndex >= 0 && currentDocIndex < docCatalog.length - 1
-      ? docCatalog[currentDocIndex + 1]
+    currentDocIndex >= 0 && currentDocIndex < mergedCatalog.length - 1
+      ? mergedCatalog[currentDocIndex + 1]
       : undefined;
 
-  const currentMarkdown = bundle?.[currentDoc.slug]?.[locale] ?? '';
+  const currentMarkdown = currentDoc ? (bundle?.[currentDoc.slug]?.[locale] ?? '') : '';
   const toc = useMemo(
     () => (currentMarkdown ? extractToc(currentMarkdown) : []),
     [currentMarkdown],
   );
 
-  const quickTab = quickStartTabs.find((t) => t.id === activeQuickTab) ?? quickStartTabs[0];
+  useEffect(() => {
+    if (route.page === 'docs' && route.anchor) {
+      if (!currentMarkdown) return;
+      const id = decodeURIComponent(route.anchor);
+      requestAnimationFrame(() => {
+        document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    } else {
+      window.scrollTo({ top: 0 });
+    }
+  }, [route, currentMarkdown]);
+
+  const quickTab =
+    (selectedQuickTab ? mergedQuickStartTabs.find((t) => t.id === selectedQuickTab) : undefined) ??
+    mergedQuickStartTabs[0];
+  const quickTabNote = quickTab.note?.[locale]?.trim() ?? '';
+  const quickTabDocSlug = quickTab.docSlug;
+  const overlayBadge = overlay?.siteBadge?.[locale];
+  const sourceHref = currentDoc?.sourceUrl?.[locale]
+    ? currentDoc.sourceUrl[locale]
+    : currentDoc?.githubPath?.[locale]
+      ? `https://github.com/ai-pier/pier/blob/main/${currentDoc.githubPath[locale]}`
+      : undefined;
+  const sourceLabel = currentDoc?.githubPath
+    ? isEn
+      ? 'View source on GitHub ↗'
+      : '在 GitHub 查看原文 ↗'
+    : isEn
+      ? 'View source ↗'
+      : '查看原文 ↗';
 
   return (
     <div className="site-shell">
@@ -184,6 +277,15 @@ export function DocsApp() {
               <BrandMark size={24} />
               <strong>AI Pier</strong>
               <span className="site-badge">MIT</span>
+              {overlayBadge && (
+                <span
+                  className="site-badge-overlay"
+                  data-testid="site-overlay-badge"
+                  title={overlayBadge}
+                >
+                  {overlayBadge}
+                </span>
+              )}
             </a>
 
             <nav className="site-nav" aria-label={isEn ? 'Primary navigation' : '主导航'}>
@@ -339,30 +441,35 @@ export function DocsApp() {
 
             <div className="quickstart-card">
               <div className="quickstart-tabs" role="tablist">
-                {quickStartTabs.map((tab) => (
+                {mergedQuickStartTabs.map((tab) => (
                   <button
                     key={tab.id}
                     type="button"
                     role="tab"
+                    data-testid={`qs-tab-${tab.id}`}
                     aria-selected={tab.id === quickTab.id}
                     className={'qs-tab' + (tab.id === quickTab.id ? ' is-active' : '')}
-                    onClick={() => setActiveQuickTab(tab.id)}
+                    onClick={() => setSelectedQuickTab(tab.id)}
                   >
                     {tab.label[locale]}
                   </button>
                 ))}
               </div>
               <div className="quickstart-body">
-                <div className="quickstart-note-row">
-                  <p>{quickTab.note[locale]}</p>
-                  <button
-                    type="button"
-                    className="quiet-link-btn"
-                    onClick={() => navigateDoc(quickTab.docSlug)}
-                  >
-                    {isEn ? 'Full guide →' : '查看完整文档 →'}
-                  </button>
-                </div>
+                {(quickTabNote || quickTabDocSlug) && (
+                  <div className="quickstart-note-row">
+                    <p>{quickTabNote}</p>
+                    {quickTabDocSlug && (
+                      <button
+                        type="button"
+                        className="quiet-link-btn"
+                        onClick={() => navigateDoc(quickTabDocSlug)}
+                      >
+                        {isEn ? 'Full guide →' : '查看完整文档 →'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 <CopySnippetBox code={quickTab.code[locale]} locale={locale} />
               </div>
             </div>
@@ -583,7 +690,7 @@ export function DocsApp() {
               <h2>{isEn ? 'Documentation Index' : '完整文档目录'}</h2>
             </div>
             <div className="docs-index-grid">
-              {docCatalog.map((item) => (
+              {mergedCatalog.map((item) => (
                 <button
                   key={item.slug}
                   type="button"
@@ -591,7 +698,7 @@ export function DocsApp() {
                   onClick={() => navigateDoc(item.slug)}
                 >
                   <strong>{item.title[locale]}</strong>
-                  <span>{item.summary[locale]}</span>
+                  {item.summary[locale] && <span>{item.summary[locale]}</span>}
                 </button>
               ))}
             </div>
@@ -626,26 +733,28 @@ export function DocsApp() {
                 <span>{isEn ? 'Launch Interactive Demo ↗' : '打开在线交互 Demo ↗'}</span>
               </a>
             </div>
-            {docGroups.map((group) => (
-              <div className="docs-nav-group" key={group.id}>
-                <div className="docs-nav-group-label">{group.label[locale]}</div>
-                {docCatalog
-                  .filter((item) => item.group === group.id)
-                  .map((item) => (
+            {mergedGroups.map((group) => {
+              const items = mergedCatalog.filter((item) => item.group === group.id);
+              if (!items.length) return null;
+              return (
+                <div className="docs-nav-group" key={group.id}>
+                  <div className="docs-nav-group-label">{group.label[locale]}</div>
+                  {items.map((item) => (
                     <button
                       key={item.slug}
                       type="button"
                       className={
-                        'docs-nav-item' + (item.slug === currentDoc.slug ? ' is-active' : '')
+                        'docs-nav-item' + (item.slug === currentDoc?.slug ? ' is-active' : '')
                       }
-                      aria-current={item.slug === currentDoc.slug ? 'page' : undefined}
+                      aria-current={item.slug === currentDoc?.slug ? 'page' : undefined}
                       onClick={() => navigateDoc(item.slug)}
                     >
                       {item.title[locale]}
                     </button>
                   ))}
-              </div>
-            ))}
+                </div>
+              );
+            })}
           </aside>
 
           <main className="docs-content">
@@ -653,14 +762,17 @@ export function DocsApp() {
               <button type="button" className="quiet-link-btn" onClick={navigateHome}>
                 {isEn ? '← Back to Overview' : '← 返回首页概览'}
               </button>
-              <a
-                className="quiet-link-btn"
-                href={`https://github.com/ai-pier/pier/blob/main/${currentDoc.githubPath[locale]}`}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                {isEn ? 'View source on GitHub ↗' : '在 GitHub 查看原文 ↗'}
-              </a>
+              {sourceHref && (
+                <a
+                  className="quiet-link-btn"
+                  href={sourceHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="docs-source-link"
+                >
+                  {sourceLabel}
+                </a>
+              )}
             </div>
 
             {bundleError ? (
@@ -669,7 +781,7 @@ export function DocsApp() {
                   ? `Failed to load documentation: ${bundleError}`
                   : `文档加载失败：${bundleError}`}
               </p>
-            ) : !bundle ? (
+            ) : !bundle || !currentDoc ? (
               <p className="docs-loading">{isEn ? 'Loading documentation…' : '正在加载文档…'}</p>
             ) : (
               <MarkdownView
@@ -714,7 +826,7 @@ export function DocsApp() {
                   {toc.map((heading) => (
                     <li key={heading.id} className={heading.level === 3 ? 'is-sub' : undefined}>
                       <a
-                        href={`#docs/${currentDoc.slug}#${heading.id}`}
+                        href={`#docs/${currentDoc?.slug ?? route.slug}#${heading.id}`}
                         onClick={(e) => {
                           e.preventDefault();
                           document
