@@ -3296,3 +3296,278 @@ test(
     });
   },
 );
+
+test(
+  'Matters error toast: transient query auto-recovery, hidden/abort suppression, sanitized bilingual action 500 toast, styling geometry, dismiss & auto-fade',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-error-toast-'));
+    const mock = createReactiveMockAdapter(dir);
+    const leadRec = mock.addSession('Toast Lead Coordinator');
+    const task1Rec = mock.addSession('Toast Member Task 1');
+    const task2Rec = mock.addSession('Toast Member Task 2');
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const rootMatter = await matters.createMatter({
+      title: 'Toast Resilience Matter',
+      summary: 'Verify toast error governance',
+    });
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const leadId = byNative(leadRec.nativeId);
+    const task1Id = byNative(task1Rec.nativeId);
+    const task2Id = byNative(task2Rec.nativeId);
+
+    await matters.assignSessionMatter(rootMatter.id, {
+      sessionId: leadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    for (const id of [task1Id, task2Id]) {
+      await matters.assignSessionMatter(rootMatter.id, {
+        sessionId: id,
+        role: 'member',
+        contextMode: 'organize',
+      });
+    }
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+
+    // 1. Initial /api/matters/workspace failure (no snapshot yet) shows query retry toast, then auto-clears once 200 OK arrives
+    let workspaceMode: 'ok' | 'fail-once' | 'abort-once' | 'always-503' = 'fail-once';
+    let workspaceCalls = 0;
+    await page.route('**/api/matters/workspace', async (route) => {
+      workspaceCalls += 1;
+      if (workspaceMode === 'fail-once') {
+        workspaceMode = 'ok';
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'unavailable', message: 'Upstream restarting' } }),
+        });
+        return;
+      }
+      if (workspaceMode === 'abort-once') {
+        workspaceMode = 'ok';
+        await route.abort('aborted');
+        return;
+      }
+      if (workspaceMode === 'always-503') {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'unavailable', message: 'Backend maintenance window' },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    const toast = page.getByTestId('matter-error-toast');
+    await toast.waitFor();
+    assert.equal(await toast.getAttribute('data-error-source'), 'query');
+    await page
+      .getByTestId('matter-error-toast-title')
+      .getByText('同步事项列表失败，正在重试')
+      .waitFor();
+    await page.getByTestId('matter-error-toast-detail').getByText('Upstream restarting').waitFor();
+
+    // Auto-retry succeeds within ~2s -> workspace mounts and query error toast disappears automatically!
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await waitFor(async () => (await toast.count()) === 0, 8000);
+
+    // 2. Once workspace snapshot exists, single AbortError or single transient 503 must NOT flash error toast
+    workspaceMode = 'abort-once';
+    const callsBeforeAbort = workspaceCalls;
+    await matters.createMatter({ title: 'Trigger Refresh After Abort' });
+    await waitFor(() => workspaceCalls >= callsBeforeAbort + 2, 8000);
+    assert.equal(await toast.count(), 0, 'AbortError must not trigger error toast');
+
+    workspaceMode = 'fail-once';
+    const callsBeforeTransient = workspaceCalls;
+    await matters.createMatter({ title: 'Trigger Single Transient 503' });
+    await waitFor(() => workspaceCalls >= callsBeforeTransient + 2, 8000);
+    assert.equal(
+      await toast.count(),
+      0,
+      'Single transient background refresh failure with existing snapshot must not trigger toast',
+    );
+
+    // 3. Background failures while document.visibilityState === 'hidden' must be ignored and auto-recover on visible
+    workspaceMode = 'always-503';
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+    });
+    const callsBeforeHidden = workspaceCalls;
+    await matters.createMatter({ title: 'Trigger Hidden Refresh' });
+    await waitFor(() => workspaceCalls >= callsBeforeHidden + 1, 8000);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(await toast.count(), 0, 'Errors while page is hidden must be suppressed');
+
+    workspaceMode = 'ok';
+    const callsBeforeVisible = workspaceCalls;
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => workspaceCalls >= callsBeforeVisible + 1, 8000);
+    assert.equal(await toast.count(), 0);
+
+    // 4. Consecutive background failures while visible -> shows query toast (preserving sidebar), then auto-clears on recovery
+    workspaceMode = 'always-503';
+    await matters.createMatter({ title: 'Trigger Consecutive 503s' });
+    await toast.waitFor({ timeout: 8000 });
+    assert.equal(await toast.getAttribute('data-error-source'), 'query');
+    assert.equal(
+      await page.getByTestId('matter-scope-bar').count(),
+      1,
+      'Existing workspace tree must remain rendered during transient sync failures',
+    );
+    workspaceMode = 'ok';
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await waitFor(async () => (await toast.count()) === 0, 8000);
+
+    // 5. Explicit write action 500: shows sanitized/truncated reason (<=120 chars), proper fixed pier styling, and dismisses on click
+    let indexPatchMode: 'fail-secret' | 'fail-en-once' | 'ok' = 'fail-secret';
+    await page.route('**/api/matters/sessions/*/index', async (route) => {
+      if (route.request().method() !== 'PATCH') {
+        await route.continue();
+        return;
+      }
+      if (indexPatchMode === 'fail-secret') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: {
+              code: 'internal_error',
+              message: `Bearer super-secret-tok-999 SQLITE_BUSY: ${'lock-detail '.repeat(20)}`,
+            },
+          }),
+        });
+        return;
+      }
+      if (indexPatchMode === 'fail-en-once') {
+        indexPatchMode = 'ok';
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'internal_error', message: 'Simulated write rejection' },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const task1Row = page.locator('.session-item').filter({ hasText: 'Toast Member Task 1' });
+    await task1Row.hover();
+    await task1Row.getByTestId('session-quick-archive-btn').click();
+    await toast.waitFor();
+    assert.equal(await toast.getAttribute('data-error-source'), 'action');
+    await page.getByTestId('matter-error-toast-title').getByText('更新会话状态失败').waitFor();
+    const detailText = (await page.getByTestId('matter-error-toast-detail').textContent()) ?? '';
+    assert.ok(detailText.includes('Bearer [redacted]'), 'Bearer tokens must be redacted');
+    assert.ok(!detailText.includes('super-secret-tok-999'), 'Raw bearer token must never leak');
+    assert.ok(detailText.includes('SQLITE_BUSY:'), 'Readable failure reason must be preserved');
+    assert.ok(detailText.length <= 120, `Detail must be <= 120 chars, got ${detailText.length}`);
+    assert.ok(detailText.endsWith('…'), 'Overlong reason must end with ellipsis');
+
+    // Verify polished floating CSS geometry (position: fixed, rounded card, no naked native button, not stuck to left edge)
+    const toastStyle = await toast.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const btn = el.querySelector<HTMLButtonElement>('[data-testid="matter-error-toast-close"]');
+      const btnCs = btn ? getComputedStyle(btn) : null;
+      return {
+        position: cs.position,
+        borderRadius: Number.parseFloat(cs.borderRadius),
+        left: rect.left,
+        right: rect.right,
+        bottom: rect.bottom,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        btnBg: btnCs?.backgroundColor ?? '',
+        btnBorderWidth: btnCs ? Number.parseFloat(btnCs.borderTopWidth) : -1,
+      };
+    });
+    assert.equal(toastStyle.position, 'fixed');
+    assert.ok(toastStyle.borderRadius >= 8, 'Toast must have rounded corners');
+    assert.ok(toastStyle.left >= 16, 'Toast must never stick to left edge');
+    assert.ok(toastStyle.right <= toastStyle.viewportWidth - 12);
+    assert.ok(toastStyle.bottom <= toastStyle.viewportHeight - 12);
+    assert.equal(toastStyle.btnBg, 'rgba(0, 0, 0, 0)', 'Close button must not be native gray');
+
+    // Click close -> immediately dismissed
+    await page.getByTestId('matter-error-toast-close').click();
+    await waitFor(async () => (await toast.count()) === 0);
+
+    // 6. Bilingual English mode + next successful write immediately clears action error toast
+    await page.evaluate(() => {
+      document.documentElement.lang = 'en';
+    });
+    indexPatchMode = 'fail-en-once';
+    await task1Row.hover();
+    await task1Row.getByTestId('session-quick-archive-btn').click();
+    await toast.waitFor();
+    await page
+      .getByTestId('matter-error-toast-title')
+      .getByText('Failed to update session state')
+      .waitFor();
+    await page
+      .getByTestId('matter-error-toast-detail')
+      .getByText('Simulated write rejection')
+      .waitFor();
+    assert.equal(
+      await page.getByTestId('matter-error-toast-close').getAttribute('aria-label'),
+      'Dismiss',
+    );
+
+    // Retry archive (now 200 OK) -> clears action error toast immediately without clicking close
+    await task1Row.hover();
+    await task1Row.getByTestId('session-quick-archive-btn').click();
+    await waitFor(async () => (await toast.count()) === 0);
+    await waitFor(async () => (await page.locator(`[data-session-id="${task1Id}"]`).count()) === 0);
+
+    // 7. Action error auto-dismisses after 8 seconds
+    indexPatchMode = 'fail-en-once';
+    const task2Row = page.locator('.session-item').filter({ hasText: 'Toast Member Task 2' });
+    await task2Row.hover();
+    await task2Row.getByTestId('session-quick-archive-btn').click();
+    await toast.waitFor();
+    await waitFor(async () => (await toast.count()) === 0, 11_000, 150);
+  },
+);
