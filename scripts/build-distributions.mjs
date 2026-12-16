@@ -400,7 +400,13 @@ await writeFile(
   ) + '\n',
 );
 
-async function buildOfficialPlugin({ dir, stagingName, description, importedLibraries = [] }) {
+async function buildOfficialPlugin({
+  dir,
+  stagingName,
+  description,
+  importedLibraries = [],
+  external = [],
+}) {
   const targetRoot = join(root, dir);
   const targetPkg = join(staging, stagingName);
   const targetEntry = join(targetRoot, 'src/index.ts');
@@ -414,6 +420,7 @@ async function buildOfficialPlugin({ dir, stagingName, description, importedLibr
     format: 'esm',
     target: 'node24',
     bundle: true,
+    ...(external.length ? { external } : {}),
     banner: {
       js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url);',
     },
@@ -459,6 +466,12 @@ async function buildOfficialPlugin({ dir, stagingName, description, importedLibr
         type: 'module',
         pierWeb: '../web/',
         exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        ...(targetManifest.peerDependencies
+          ? { peerDependencies: targetManifest.peerDependencies }
+          : {}),
+        ...(targetManifest.peerDependenciesMeta
+          ? { peerDependenciesMeta: targetManifest.peerDependenciesMeta }
+          : {}),
         engines: { node: '>=24.12' },
       },
       null,
@@ -473,6 +486,14 @@ const terminalPluginPkg = await buildOfficialPlugin({
   stagingName: 'plugin-terminal',
   description:
     'Official PierPlugin v1 interactive remote terminal plugin for AI Pier: zero-native-compile PTY bridge, SSE stream, multi-tenant ACL, CLI, and workbench.sidePane tab',
+});
+
+const previewPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/preview',
+  stagingName: 'plugin-preview',
+  description:
+    'Official PierPlugin v1 browser & local dev server preview plugin for AI Pier workbench.sidePane with headless Chromium remote viewport and isolated sandbox fallback',
+  external: ['playwright', 'playwright-core'],
 });
 const reactRoot = join(root, 'packages/react');
 const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'), 'utf8'));
@@ -612,6 +633,7 @@ try {
     vuePkg,
     pluginPkg,
     terminalPluginPkg,
+    previewPluginPkg,
     setupPkg,
   ]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));

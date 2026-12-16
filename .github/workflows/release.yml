@@ -83,7 +83,7 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
 
-      - name: Pack all 8 distribution tarballs
+      - name: Pack all 10 distribution tarballs
         env:
           PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
         run: pnpm pack:distribution
@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           REGISTRY="https://registry.npmjs.org/"
-          PACKAGES=(core sdk hub cli react vue plugin-matters setup)
+          PACKAGES=(core sdk hub cli react vue plugin-matters plugin-terminal plugin-preview setup)
 
           # Use explicit NPM_TOKEN only when provided (e.g. bootstrapping a brand-new package);
           # otherwise let npm >= 11.5.1 authenticate natively via GitHub OIDC Trusted Publishing.

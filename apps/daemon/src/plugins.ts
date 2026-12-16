@@ -13,6 +13,7 @@ import { resolvePackageEntry, NPM_SPEC_PATTERN, splitNpmSpec } from './runtimes.
 export const builtinPluginAliases = {
   matters: '@ai-pier/plugin-matters',
   terminal: '@ai-pier/plugin-terminal',
+  preview: '@ai-pier/plugin-preview',
 };
 const entriesSchema = z
   .array(
