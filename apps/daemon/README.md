@@ -94,8 +94,8 @@ Run `pier --help` for the full command tree. Programmatic Node.js tools can reus
 
 ## 全栈插件
 
-Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](../../docs/plugins.md)。
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。管理员可在左侧导航栏的「插件」安装随 CLI 提供的官方插件，也可运行 `pier plugin add matters` 安装独立包。后台服务已运行时执行 `pier connect --restart`，再刷新网页并重新连接 MCP。启用 Matters 后只读 9 个、读写 25 个。详见 [PierPlugin v1](../../docs/plugins.md)。
 
 ## Full-stack plugins
 
-Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` to install `@ai-pier/plugin-matters`. Restart a running background daemon with `pier connect --restart` and start a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](../../docs/plugins.en.md).
+Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Administrators can install bundled plugins in **Plugins** or run `pier plugin add matters` to install the separate package. Restart a running background daemon with `pier connect --restart`, refresh the page and reconnect MCP for 9 read or 25 read-write tools with Matters. See [PierPlugin v1](../../docs/plugins.en.md).

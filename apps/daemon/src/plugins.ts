@@ -4,10 +4,12 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, stat, rename, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { z } from 'zod';
+import { PierError } from '@ai-pier/core';
 import { pluginProtocolVersion, pluginIdPattern, type PierPlugin } from '@ai-pier/core/plugin';
+import { bundledPluginDisplay } from '../../../plugins/catalog.ts';
 import { resolvePackageEntry, NPM_SPEC_PATTERN, splitNpmSpec } from './runtimes.ts';
 
 export const builtinPluginAliases = {
@@ -117,23 +119,29 @@ async function resolveEnvPluginModule(rawSpec: string): Promise<string> {
 }
 
 export async function loadServerPlugins(state: string, env = process.env) {
+  return (await loadPluginHost(state, env)).plugins;
+}
+
+export async function loadPluginHost(state: string, env = process.env) {
   const { entries } = await readEntries(state, env);
   const envSpecs = (env.PIER_PLUGINS ?? '')
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
   const allEntries: Entry[] = [...entries];
-  const seenModules = new Set(entries.map((entry) => entry.module));
+  const envModules = new Set<string>();
   for (const spec of envSpecs) {
     const modulePath = await resolveEnvPluginModule(spec);
-    if (seenModules.has(modulePath)) continue;
-    seenModules.add(modulePath);
+    envModules.add(modulePath);
+    if (allEntries.some((entry) => entry.module === modulePath)) continue;
     allEntries.push({ module: modulePath, source: spec });
   }
   const plugins: PierPlugin[] = [];
+  const origins = new Map<string, Entry>();
   for (const entry of allEntries) {
     const plugin = await load(entry);
     if (plugins.some((p) => p.id === plugin.id)) throw new Error('Duplicate plugin: ' + plugin.id);
+    origins.set(plugin.id, entry);
     const options = Object.freeze(entry.options ?? {});
     plugins.push({
       ...plugin,
@@ -141,7 +149,125 @@ export async function loadServerPlugins(state: string, env = process.env) {
       cli: plugin.cli ? (ctx) => plugin.cli!({ ...ctx, options }) : undefined,
     });
   }
-  return plugins;
+  return {
+    plugins,
+    pluginManagement: createPluginManagement(state, env, plugins, origins, envModules, entries),
+  };
+}
+
+type OfficialId = keyof typeof builtinPluginAliases;
+const officialIds = Object.keys(builtinPluginAliases) as OfficialId[];
+
+// Web installs only select packaged code from this CLI. Never resolve a request against cwd or npm.
+async function bundledPlugin(id: OfficialId) {
+  const root = fileURLToPath(new URL('../../../plugins/' + id + '/', import.meta.url));
+  try {
+    const module = existsSync(join(root, 'package.json'))
+      ? await resolvePackageEntry(root)
+      : fileURLToPath(import.meta.resolve(builtinPluginAliases[id]));
+    const entry = { id, module, source: module };
+    return { entry, plugin: await load(entry) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function isOfficialEntry(id: OfficialId, entry: Entry) {
+  const name = builtinPluginAliases[id];
+  if (entry.source && splitNpmSpec(entry.source).name === name) return true;
+  // CLI tarball and local package registrations can have an absolute source.
+  const root = dirname(dirname(entry.module));
+  try {
+    const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+    return pkg.name === name && (await resolvePackageEntry(root)) === entry.module;
+  } catch {
+    return false;
+  }
+}
+
+type PluginChange = { action: 'install' | 'remove'; id: string };
+export type PluginManagement = (change?: PluginChange) => Promise<{
+  plugins: Array<
+    Pick<PierPlugin, 'id' | 'name' | 'version' | 'description'> & {
+      display?: (typeof bundledPluginDisplay)[OfficialId];
+      installed: boolean;
+      active: boolean;
+      managed: boolean;
+      official: boolean;
+    }
+  >;
+  restartRequired: boolean;
+}>;
+
+function createPluginManagement(
+  state: string,
+  env: NodeJS.ProcessEnv,
+  active: PierPlugin[],
+  origins: Map<string, Entry>,
+  envModules: Set<string>,
+  initial: Entry[],
+): PluginManagement {
+  const startup = JSON.stringify(initial);
+  async function run(change?: PluginChange) {
+    if (change && !Object.hasOwn(builtinPluginAliases, change.id))
+      throw new PierError('plugin_not_found', '未找到可管理的官方插件。', 404);
+    const { file, entries } = await readEntries(state, env);
+    const before = JSON.stringify(entries);
+    const registered = new Map<string, Entry>();
+    for (const entry of entries) {
+      const id = entry.id ?? active.find((p) => origins.get(p.id)?.module === entry.module)?.id;
+      if (!id || registered.has(id))
+        throw new PierError('plugin_config_changed', '插件配置已变更，请重启服务后再试。', 409);
+      registered.set(id, entry);
+    }
+    const plugins = [];
+    const ids = new Set<string>([...officialIds, ...origins.keys(), ...registered.keys()]);
+    for (const id of ids) {
+      const current = active.find((p) => p.id === id);
+      const origin = origins.get(id);
+      const entry = registered.get(id);
+      const source = entry ?? origin;
+      const known = officialIds.find((key) => key === id);
+      const official = !!known && (!source || (await isOfficialEntry(known, source)));
+      const bundle = known && official && !current ? await bundledPlugin(known) : undefined;
+      const available = origin ?? bundle?.entry;
+      const managed =
+        official && !(origin && envModules.has(origin.module)) && !!(entry || available);
+      let installed = !!entry;
+      if (change?.id === id) {
+        if (!managed)
+          throw new PierError('plugin_unavailable', '该插件由外部加载或当前安装包不可用。', 409);
+        installed = change.action === 'install';
+        if (installed && !entry && available) entries.push(available);
+        if (!installed && entry) entries.splice(entries.indexOf(entry), 1);
+      }
+      const metadata = current ?? bundle?.plugin;
+      plugins.push({
+        id,
+        name: metadata?.name ?? id,
+        version: metadata?.version,
+        description: metadata?.description,
+        display: known && official ? bundledPluginDisplay[known] : undefined,
+        installed,
+        active: !!current,
+        managed,
+        official,
+      });
+    }
+    const after = change ? JSON.stringify(entries) : before;
+    if (before !== after) await save(file, entries);
+    return { plugins, restartRequired: after !== startup };
+  }
+  // Serialize the complete manifest read-modify-write, including recovery after a rejected request.
+  let ready = Promise.resolve();
+  return (change) => {
+    const result = ready.then(() => run(change));
+    ready = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  };
 }
 export async function listPluginEntries(state: string, env = process.env) {
   const { file, entries } = await readEntries(state, env);

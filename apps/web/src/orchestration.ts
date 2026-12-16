@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { Session, TurnDelivery } from '@ai-pier/core';
 
 export type WorkspaceView = 'console' | 'mesh';
+export type WorkspacePage = WorkspaceView | 'plugins' | 'settings';
 export type ThemeMode = 'light' | 'dark';
 
 const THEME_KEY = 'ai-pier.theme';

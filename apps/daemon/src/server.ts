@@ -66,6 +66,7 @@ import type {
   PluginRouteOptions,
 } from '@ai-pier/core/plugin';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
+import type { PluginManagement } from './plugins.ts';
 import { accessLinkPattern, type SendJournal, type ShareGrant } from './journal.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
@@ -108,6 +109,8 @@ export interface ServerDependencies {
   /** Optional provider returning an auto-detected remote HTTPS origin (e.g. Tailscale Serve) for hub pairing UI. */
   suggestOrigin?: () => Promise<string | undefined>;
   plugins?: readonly PierPlugin[];
+  /** Only a standalone CLI host owns the persistent plugin configuration. */
+  pluginManagement?: PluginManagement;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -566,6 +569,7 @@ export function buildServer({
   onEvent,
   suggestOrigin,
   plugins = [],
+  pluginManagement,
   version,
   isShuttingDown,
 }: ServerDependencies) {
@@ -1530,6 +1534,20 @@ export function buildServer({
           }
         }
       });
+      if (pluginManagement) {
+        api.get('/plugin-management', async (req) => {
+          requireAdmin(req);
+          return pluginManagement();
+        });
+        for (const action of ['install', 'remove'] as const) {
+          api.post<{ Params: { id: string } }>('/plugin-management/:id/' + action, async (req) => {
+            requireAdmin(req);
+            if (req.body !== undefined || Object.keys(req.query as object).length)
+              throw new PierError('invalid_request', '插件管理不接受额外参数。', 400);
+            return pluginManagement({ action, id: req.params.id });
+          });
+        }
+      }
       const isRemoteDevice = (deviceId?: string) =>
         !!deviceId && deviceId !== (hub?.store.id ?? hostname());
       const assertDeviceOwner = (req: object, deviceId: string) => {
