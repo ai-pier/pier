@@ -163,7 +163,7 @@ test(
     await row.getByText('可协作', { exact: true }).waitFor();
     await row.click();
     await page.locator('.thread-head').getByText('可协作', { exact: true }).waitFor();
-    await page.locator('.composer textarea').fill(input);
+    await page.getByTestId('reply-input').fill(input);
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await page.getByText('已汇总两个设备的结果。', { exact: true }).waitFor();
     await page.getByTestId('sidebar-filter-toggle').click();

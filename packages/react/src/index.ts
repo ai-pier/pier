@@ -60,7 +60,7 @@ export {
   workDisclosureLabel,
 } from './flow/run-presentation.ts';
 
-export { BubbleTransformer } from './flow/UserBubble.tsx';
+export { BubbleTransformer, UserBubbleMarkdown } from './flow/UserBubble.tsx';
 
 export type { PierLocale, PierConnectionProps } from './primitives/shared.ts';
 export {

@@ -18,6 +18,7 @@ import { PierClient } from '../packages/sdk/src/index.ts';
 import { connection } from '../apps/daemon/src/device-wire.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 import {
   TerminalClient,
   createTerminalPlugin,
@@ -1265,7 +1266,7 @@ test(
     const replyInput = page.getByTestId('reply-input');
     await waitFor(
       async () => {
-        const val = await replyInput.inputValue();
+        const val = await editorRawValue(replyInput);
         return (
           val.includes(realWorkDir) &&
           val.includes('PIER_XTERM_OK_123') &&
@@ -1355,7 +1356,7 @@ test(
     await delay(200);
     await sendToComposerBtn.click();
     await waitFor(
-      async () => (await replyInput.inputValue()).includes('VAR=STILL_MOUNTED_777'),
+      async () => (await editorRawValue(replyInput)).includes('VAR=STILL_MOUNTED_777'),
       6_000,
       'live shell variable preserved after keepMounted tab switch',
     );
@@ -1374,7 +1375,7 @@ test(
     await delay(200);
     await sendToComposerBtn.click();
     await waitFor(
-      async () => (await replyInput.inputValue()).includes('UI_CTRL_C_DONE'),
+      async () => (await editorRawValue(replyInput)).includes('UI_CTRL_C_DONE'),
       6_000,
       'Ctrl+C recovered shell',
     );

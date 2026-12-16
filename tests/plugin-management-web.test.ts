@@ -80,6 +80,9 @@ test(
           assert.equal(await modes.count(), 2);
           assert.equal(await modes.first().and(queue).count(), 1);
           assert.equal(await modes.last().and(steer).count(), 1);
+          const markdownSwitch = settings.getByRole('switch', { name: /Markdown/ });
+          await markdownSwitch.waitFor();
+          assert.equal(await markdownSwitch.getAttribute('aria-checked'), 'true');
           const categories = settings.getByRole('navigation', { name: '设置分类' });
           assert.deepEqual(await categories.getByRole('button').allTextContents(), [
             '返回应用',
@@ -95,10 +98,22 @@ test(
           await appearance.waitFor({ state: 'hidden' });
           await categories.getByRole('button', { name: '常规', exact: true }).click();
           await delivery.waitFor();
+          assert.equal(await markdownSwitch.count(), 0);
+          await search.fill('Markdown');
+          await markdownSwitch.waitFor();
+          assert.equal(await delivery.count(), 0);
+          await search.fill('排版');
+          await markdownSwitch.waitFor();
+          assert.equal(await delivery.count(), 0);
           await search.clear();
           await appearance.waitFor();
+          await markdownSwitch.click();
+          assert.equal(await markdownSwitch.getAttribute('aria-checked'), 'false');
           await page.reload();
           await settings.waitFor();
+          assert.equal(await markdownSwitch.getAttribute('aria-checked'), 'false');
+          await markdownSwitch.click();
+          assert.equal(await markdownSwitch.getAttribute('aria-checked'), 'true');
           await page.goBack();
           await manager.waitFor();
           await page.reload();

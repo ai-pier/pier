@@ -15,6 +15,7 @@ import { PierError, type Adapter, type NativeSession } from '../packages/core/sr
 import { createPierHub, type HubAuthPolicy } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 import {
   GitClient,
   createGitPlugin,
@@ -924,10 +925,10 @@ test(
     const composer = page.locator('[data-testid="reply-input"]');
     await waitFor(
       async () =>
-        (await composer.inputValue()).includes('请补充端口 443 默认启用 tls 的单元测试。'),
+        (await editorRawValue(composer)).includes('请补充端口 443 默认启用 tls 的单元测试。'),
       'composer received line review comment',
     );
-    const draftValue = await composer.inputValue();
+    const draftValue = await editorRawValue(composer);
     assert.match(draftValue, /\[src\/app\.ts#L\d+\]\(file:\/\/\/.*src\/app\.ts#L\d+\)/);
     assert.match(draftValue, /```diff/);
     assert.match(draftValue, /@@ /);
