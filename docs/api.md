@@ -2,6 +2,8 @@
 
 [English](./api.en.md) · **简体中文** · [返回项目首页](../README.zh-CN.md) · [SDK 快速开始](../packages/sdk/README.zh-CN.md) · [架构与扩展](integration.md)
 
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./plugins.md)。
+
 ## CLI 查询与续聊
 
 先在运行 Pier 的机器上列出最近的 Codex 会话。
@@ -56,7 +58,7 @@ pnpm pier grant create "$SESSION_ID" --mode read-only --ttl 3600
 pnpm pier grant list "$SESSION_ID"
 pnpm pier grant revoke "$SESSION_ID" "$GRANT_ID"
 
-# 多级事项分组、共享记忆与多主控递归托管（详见 docs/matters.md；设 PIER_DISABLE_MATTERS=1 可完全关闭）
+# 多级事项分组、共享记忆与多主控递归托管（详见 docs/matters.md；先运行 pier plugin add matters）
 pier matter list [--parent root]
 pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "事项目标"] [--max-auto-rounds 3] [--no-auto-wake]
 pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
@@ -197,7 +199,10 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 | `POST /api/devices/pair-code`                  | 中心端生成短配对码，供 `pier connect --pair <CODE>` 一键入网。                                                                                                                                     |
 | `POST /api/devices/pair-with-code`             | 节点端使用短配对码向汇总中心换取正式设备凭证。                                                                                                                                                     |
 | `DELETE /api/devices/offline`                  | 批量清理离线超过 `?maxAgeDays=` 天（支持 `0..365`）的过期设备记录。                                                                                                                                |
-| `POST /api/agent-tools`                        | 使用 `{ tool, args }` 调用 25 个会话与事项工具。已配对节点将请求转发到中心。                                                                                                                       |
+| `GET /api/plugins`                             | 返回插件清单与已声明的浏览器资源地址。                                                                                                                                                             |
+| `GET /api/agent/tools?access=read`             | 按 read 或 read-write 返回插件工具描述。                                                                                                                                                           |
+| `POST /api/agent/tools/:toolName`              | 请求体为参数对象。插件工具与路由仅安装后可用，分享访客无权访问。                                                                                                                                   |
+| `POST /api/agent-tools`                        | 使用 `{ tool, args }` 调用 16 个核心工具。已配对节点将请求转发到中心。                                                                                                                             |
 | `GET /api/matters/workspace`                   | 读取事项扩展工作区快照（事项树、会话绑定、托管关系与记忆计数；禁用扩展时返回 `404`）。                                                                                                             |
 | `GET/POST /api/matters`                        | 列出或创建多级事项分组（防环校验 `409 matter_cycle`）。                                                                                                                                            |
 | `GET/PATCH/DELETE /api/matters/:matterId`      | 读取事项上下文与祖先继承记忆、修改配置/父级，或删除事项（子节点自动上移、成员恢复独立）。                                                                                                          |

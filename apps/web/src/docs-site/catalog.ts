@@ -3,6 +3,7 @@ import type { UiLocale } from '../i18n.tsx';
 export type DocSlug =
   | 'quick-start'
   | 'workspace'
+  | 'plugins'
   | 'matters'
   | 'multi-device'
   | 'zero-server-tailscale'
@@ -53,6 +54,16 @@ export const docCatalog: readonly DocNavItem[] = [
     githubPath: { zh: 'docs/workspace.md', en: 'docs/workspace.en.md' },
   },
   {
+    slug: 'plugins',
+    group: 'customize',
+    title: { zh: 'PierPlugin v1 全栈插件开发', en: 'PierPlugin v1 development' },
+    summary: {
+      zh: '按需安装插件，扩展 HTTP、MCP、CLI、Skill 和 Web 插槽。',
+      en: 'Install plugins and contribute HTTP routes, tools, CLI commands, skills and Web slots.',
+    },
+    githubPath: { zh: 'docs/plugins.md', en: 'docs/plugins.en.md' },
+  },
+  {
     slug: 'matters',
     group: 'start',
     title: {
@@ -93,8 +104,8 @@ export const docCatalog: readonly DocNavItem[] = [
     group: 'customize',
     title: { zh: 'CLI、MCP（25 工具）与 HTTP/SSE 参考', en: 'CLI, MCP (25 Tools) & HTTP/SSE API' },
     summary: {
-      zh: '完整的命令行参数、Agent Skill、25 个 stdio MCP 协作/事项工具与 REST/SSE 协议契约。',
-      en: 'Complete CLI reference, Agent Skill, 25 stdio MCP tools, and HTTP/SSE contracts.',
+      zh: '完整的命令行参数、Agent Skill、16 个核心 MCP 工具、插件工具与 REST/SSE 协议契约。',
+      en: 'Complete CLI reference, Agent Skill, 16 core MCP tools, plugin discovery, and HTTP/SSE contracts.',
     },
     githubPath: { zh: 'docs/api.md', en: 'docs/api.en.md' },
   },
@@ -159,6 +170,8 @@ export const docBySlug = new Map<DocSlug, DocNavItem>(docCatalog.map((item) => [
 export const mdFilenameToSlug: Record<string, DocSlug> = {
   'workspace.md': 'workspace',
   'workspace.en.md': 'workspace',
+  'plugins.md': 'plugins',
+  'plugins.en.md': 'plugins',
   'matters.md': 'matters',
   'matters.en.md': 'matters',
   'multi-device.md': 'multi-device',

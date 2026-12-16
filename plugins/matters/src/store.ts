@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PierError } from '@ai-pier/core';
 import {
-  PierError,
   delegationStatuses,
   matterContextModes,
   matterLimits,
@@ -32,7 +32,7 @@ import {
   type UpdateDelegationInput,
   type UpdateMatterInput,
   type UpsertMatterMemoryInput,
-} from '@ai-pier/core';
+} from './model.ts';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 
 export const mattersDatabase = 'matters.sqlite';

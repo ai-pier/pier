@@ -2,6 +2,8 @@
 
 **English** · [简体中文](./api.md) · [Home](../README.md) · [SDK Guide](../packages/sdk/README.md)
 
+Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools. Run `pier plugin add matters` to install `@ai-pier/plugin-matters`. Restart a running background daemon with `pier connect --restart` and start a new MCP connection for 9 read or 25 read-write tools. Embed with `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`. See [PierPlugin v1](./plugins.en.md).
+
 ## CLI Reference
 
 Run `pnpm pier <command>` from the repository, or `pier <command>` when installed globally.
@@ -111,7 +113,7 @@ pier grant create "$SESSION_ID" --mode read-only --ttl 3600  # Mint passwordless
 pier grant list "$SESSION_ID"
 pier grant revoke "$SESSION_ID" "$GRANT_ID"
 
-# Recursive Matters, inherited memory & multi-coordinator delegation (see docs/matters.en.md; disable via PIER_DISABLE_MATTERS=1)
+# Recursive Matters, inherited memory & multi-coordinator delegation (see docs/matters.en.md; requires pier plugin add matters)
 pier matter list [--parent root]
 pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "Goals"] [--max-auto-rounds 3] [--no-auto-wake]
 pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
@@ -206,7 +208,10 @@ Authenticated requests send `Authorization: Bearer <token>`. Browser sessions re
 | `POST /api/sessions`                           | Owner                 | Create a native session on the local device (supports `mentions`, `settings`, `pierMcp`).                                                                                                          |
 | `POST /api/workspace/sessions`                 | Owner                 | Create a native session on any online workspace device (supports `mentions`, `settings`, `pierMcp`).                                                                                               |
 | `GET /api/workspace/devices`                   | Owner                 | List workspace devices, online status, session counts, and `creationAgents`.                                                                                                                       |
-| `POST /api/agent-tools`                        | Owner                 | Invoke any of the 25 MCP tools over HTTP (`{ tool, args }`); nodes forward automatically to the hub.                                                                                               |
+| `GET /api/plugins`                             | Owner                 | List installed plugins and browser assets.                                                                                                                                                         |
+| `GET /api/agent/tools?access=read`             | Owner                 | Discover plugin tools by access level.                                                                                                                                                             |
+| `POST /api/agent/tools/:toolName`              | Owner                 | Send the argument object. Plugin tools and routes require installation. Share guests are excluded.                                                                                                 |
+| `POST /api/agent-tools`                        | Owner                 | Invoke any of the 16 core tools over HTTP (`{ tool, args }`); nodes forward automatically to the hub.                                                                                              |
 | `GET /api/matters/workspace`                   | Owner only            | Read Matters workspace snapshot (matters, bindings, delegations, memory counts; returns `404` when extension is disabled).                                                                         |
 | `GET/POST /api/matters`                        | Owner only            | List or create arbitrary-depth Matters (cycle-guarded `409 matter_cycle`).                                                                                                                         |
 | `GET/PATCH/DELETE /api/matters/:matterId`      | Owner only            | Read Matter context + inherited memory, update metadata/parent/policy, or delete Matter (promotes children and returns sessions to standalone).                                                    |

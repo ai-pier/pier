@@ -1,0 +1,65 @@
+## Recursive Matters, Shared Memory & Multi-Coordinator Delegation
+
+Matters provide arbitrary-depth recursive grouping (`parentId`), ancestor-inherited shared memory, and non-blocking multi-coordinator delegation in an isolated `matters.sqlite` database.
+
+### Critical Purity Rule (Zero Pollution)
+
+- Assign ordinary members in `organize` mode by default. Assigning a coordinator enables collaboration unless an explicit mode overrides it.
+- **Collaborating sessions (`--mode collaborate`)**: receive a compact, **one-time** `<pier-matter>` role pointer (on creation or on the next reply after switching an existing session to `collaborate`). Do NOT dump long context manually when shared memory is available.
+
+### Common `pier matter` Commands
+
+```sh
+# 1. Inspect workspace Matters snapshot or list children
+pier matter list                                      # { enabled, revision, matters, bindings, delegations, memoryCounts }
+pier matter list --parent root                        # Root-level matters only
+
+# 2. Create root or nested sub-Matters (arbitrary depth, cycle-guarded)
+pier matter create "Project X" --summary "Scope and goals"
+pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 3
+
+# 3. Inspect a Matter (ancestors, children, inherited + own memory, members, delegations)
+pier matter show "$MATTER_ID" --only-active --query layout --descendants
+pier matter dispatch "$MATTER_ID" --supervisor "$LEAD_ID" --goal "Review layout" --acceptance "Check narrow screens"
+pier matter note "$CHILD_ID" --summary "Reviewed narrow screens" --tags web,layout --state done
+pier send "$CHILD_ID" --as-agent --text "Include the compact view"
+
+# 4. Assign or unassign sessions
+pier matter assign "$MATTER_ID" "$SESSION_ID" --role member --mode organize
+pier matter assign "$MATTER_ID" "$LEAD_ID" --role coordinator --mode collaborate
+pier matter unassign "$SESSION_ID"                    # Returns session to standalone
+
+# 5. Read / upsert / delete shared memory (lowercase slug keys: ^[a-z0-9][a-z0-9._-]{0,63}$)
+pier matter memory "$MATTER_ID"
+pier matter memory "$MATTER_ID" --set architecture --title "Architecture" --content "Key invariants..."
+pier matter memory "$MATTER_ID" --delete architecture
+
+# 6. Recursive delegation & human escalation
+pier matter delegate "$MATTER_ID" "$SUPERVISOR_ID" "$CHILD_ID" --goal "Ship feature" --acceptance "Tests green"
+pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
+```
+
+### Standard Playbook: Organize & Summarize Existing Sessions into a Matter
+
+When the user asks you to group existing sessions for a project/topic and summarize progress:
+
+1. Run `pier list` and `pier matter list` to inspect all sessions and existing Matters.
+2. Filter carefully by `title`, `cwd`, `agent`, and `updatedAt` — exclude unrelated projects or throwaway test probes unless put in a dedicated child Matter.
+3. For key active sessions, call `pier read "$SESSION_ID" --turns 1` and read `conversation.exchanges.at(-1).messages` to verify actual relevance and extract real current progress.
+4. Create the root Matter (and optional sub-Matters) with `pier matter create`.
+5. Assign ordinary members with `pier matter assign` and designate leads with `--role coordinator`. Save reviewed session notes via `pier matter note`.
+6. Save a concise factual progress/background summary into root memory with `pier matter memory "$ROOT_ID" --set progress --title "..." --content "..."`.
+
+### Standard Playbook: Acting as a Matter Coordinator
+
+When you are a Matter `coordinator` (with MCP tools `matter_*` or via `pier` CLI):
+
+1. Start with `matter_context` or `pier matter show`. Narrow a large roster with `onlyActive`, `query` and `includeDescendants`. Skip unrelated `fresh`, `done` and `archived` rows. Read only relevant `stale`, `unindexed` or matching sessions via `session_read` or `pier read`. After review or a milestone, share a short summary, tags and work state with other coordinators via `matter_session_note` or `pier matter note`.
+2. **Every independent deliverable must use a formal Pier child via `matter_dispatch` or `pier matter dispatch`.** This includes development, investigation, multi-file edits, long tests and work needing visibility, intervention or acceptance. Never substitute a private runtime subagent (`invoke_subagent`, `Agent`, `spawn_agent`). Users and peers cannot see or take over those runs in the Matter. Reserve them for one-off, read-only lookups within one turn with no deliverable.
+3. Pass your session ID as `supervisorSessionId` or `--supervisor` for callbacks and inheritance of runtime, directory, device and compatible settings. Switch only at the user's request or for a task-specific capability such as rigorous Codex/Claude review, image generation, multimodal interaction or execution on a remote `deviceId`. Check `workspace_devices` and `pier doctor` first. Hosts that expose `runtimes_list` or `devices_list` can also supply capability information. Use `session_send` or `pier send --as-agent` for coordinator updates so callbacks stay active.
+4. Coordinators default to `collaborate`, ordinary member assignments to `organize` with no prompt injection. Explicit mode wins. Dispatched children collaborate.
+5. If work already exists, report progress and notify affected peers before dispatching. For recursive coordination use `childRole: "coordinator"` or `--role coordinator`.
+6. **Steward shared memory**: Record settled constraints, architecture choices, and milestones with `matter_memory_upsert` (`pier matter memory --set`).
+7. **Review & escalate**: Review completed child sessions via `session_read`, send focused fixes with `session_send`, close accepted delegations via `matter_delegate(status="completed")`, and call `matter_escalate` when human sign-off is required.
+
+- If your current session already has Pier MCP tools mounted (`sessions_find`, `session_read`, `session_wait`, `session_send`, `matter_context`, `matter_session_note`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_memory_upsert`), **prefer the MCP tools** (especially `matter_dispatch` and `session_send`, which are recognized by the daemon as internal agent actions and do not trigger human-takeover pauses on delegated children).

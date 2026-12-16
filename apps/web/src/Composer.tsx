@@ -1,3 +1,4 @@
+import { usePlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -7,7 +8,6 @@ import {
   submissionProgress,
   type Agent,
   type Detail,
-  type MatterWorkspaceSnapshot,
   type ProviderProfile,
   type Session,
   type SessionMention,
@@ -72,7 +72,6 @@ export function Composer({
   onSwitchRuntime,
   onPreviewSession,
   onMentionSent,
-  mattersWorkspace,
 }: {
   id: string;
   detail: Detail;
@@ -88,7 +87,6 @@ export function Composer({
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
-  mattersWorkspace?: MatterWorkspaceSnapshot;
 }) {
   const { access } = detail;
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
@@ -127,6 +125,7 @@ export function Composer({
     [draft.mentions],
   );
   const hasMentionSupport = !!sessions && sessions.some((s) => s.id !== id);
+  const plugins = usePlugins();
   const inlineCandidates = useMemo(
     () =>
       mentionRange && sessions
@@ -137,7 +136,7 @@ export function Composer({
             currentCwd: detail.session.cwd,
             currentDeviceId: detail.session.device?.id,
             selectedIds: selectedMentionIds,
-            mattersWorkspace,
+            ranks: plugins.ranks({ excludeSessionId: id, isEn }),
           })
         : [],
     [
@@ -148,7 +147,8 @@ export function Composer({
       detail.session.cwd,
       detail.session.device?.id,
       selectedMentionIds,
-      mattersWorkspace,
+      plugins,
+      isEn,
     ],
   );
 
@@ -712,7 +712,6 @@ export function Composer({
                   currentTitle={detail.session.title}
                   currentCwd={detail.session.cwd}
                   receiverDeviceId={remoteDeviceId}
-                  mattersWorkspace={mattersWorkspace}
                   selectedIds={selectedMentionIds}
                   highlightedIndex={mentionIndex}
                   onHighlightChange={setMentionIndex}

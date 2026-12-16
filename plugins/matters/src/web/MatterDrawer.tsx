@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type Session } from '@ai-pier/core';
 import {
   type DelegationStatus,
   matchesMatterMember,
@@ -11,11 +12,12 @@ import {
   type MatterContextMode,
   type MatterSessionRole,
   type MatterWorkspaceSnapshot,
-  type Session,
-} from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+} from '../model.ts';
+import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
-import { problem } from './environment.ts';
+function problem(error: unknown) {
+  return error instanceof Error ? error.message : '操作失败';
+}
 
 type DrawerTab = 'overview' | 'memory' | 'members';
 
@@ -127,7 +129,7 @@ export function MatterDrawer({
   onPickSession,
   onCreateSessionInMatter,
 }: {
-  client: PierClient;
+  client: MattersClient;
   workspace: MatterWorkspaceSnapshot;
   sessions: readonly Session[];
   matterId: string;
@@ -359,7 +361,7 @@ export function MatterDrawer({
       patch,
     }: {
       id: string;
-      patch: Parameters<PierClient['updateDelegation']>[1];
+      patch: Parameters<MattersClient['updateDelegation']>[1];
     }) => client.updateDelegation(id, patch),
     onSuccess: () => {
       setError('');

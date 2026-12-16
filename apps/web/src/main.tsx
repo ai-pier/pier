@@ -1,3 +1,4 @@
+import { PluginSlot, usePlugins, PluginProvider } from './plugin-host.ts';
 import {
   useCallback,
   useEffect,
@@ -20,8 +21,6 @@ import {
   historyLimits,
   type Agent,
   type Detail,
-  type MatterSessionRole,
-  type MatterWorkspaceSnapshot,
   type ParsedSessionMention,
   type Session,
   type SessionList,
@@ -44,7 +43,6 @@ import { Sidebar } from './Sidebar.tsx';
 import { Devices } from './Devices.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { MeshView } from './MeshView.tsx';
-import { MatterDrawer } from './MatterDrawer.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
@@ -112,10 +110,6 @@ function SessionThreadPane({
   onSwitchRuntime,
   onPreviewSession,
   onMentionSent,
-  mattersWorkspace,
-  onOpenMatter,
-  onAssignMatter,
-  onCreateMatter,
 }: {
   api: PierClient;
   lifecycle: WorkspaceLifecycle;
@@ -135,10 +129,6 @@ function SessionThreadPane({
   onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
-  mattersWorkspace?: MatterWorkspaceSnapshot;
-  onOpenMatter?(matterId: string): void;
-  onAssignMatter?(sessionId: string, matterId: string | null): void;
-  onCreateMatter?(): void;
 }) {
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
   const jumpTo = (messageId: string) => setJump({ sessionId: selected, messageId });
@@ -193,7 +183,11 @@ function SessionThreadPane({
       ),
     [current, page, live.data],
   );
-  const prompts = useMemo(() => (page ? userPrompts(page.messages) : []), [page?.messages]);
+  const plugins = usePlugins();
+  const prompts = useMemo(
+    () => (page ? userPrompts(page.messages, plugins.transform) : []),
+    [page?.messages, plugins],
+  );
   const session = current?.session ?? listed;
 
   return (
@@ -220,10 +214,6 @@ function SessionThreadPane({
         showDevice={catalogSessions.some((item) => item.device)}
         onOpenMesh={onOpenMesh}
         onShare={onShare}
-        mattersWorkspace={mattersWorkspace}
-        onOpenMatter={onOpenMatter}
-        onAssignMatter={onAssignMatter}
-        onCreateMatter={onCreateMatter}
       />
       {(detail.error || live.error) && !offline && (
         <div role="alert" className="detail-error problem">
@@ -274,7 +264,6 @@ function SessionThreadPane({
                 onSwitchRuntime={onSwitchRuntime}
                 onPreviewSession={onPreviewSession}
                 onMentionSent={onMentionSent}
-                mattersWorkspace={mattersWorkspace}
                 example={
                   demo && selected === demo.primarySessionId
                     ? { text: demo.scenario.task, label: demo.scenario.action }
@@ -348,59 +337,10 @@ function Workspace({
         agent?: Agent;
         cwd?: string;
         text?: string;
-        matterContext?: { matterId: string; role: MatterSessionRole };
+        pluginData?: Record<string, unknown>;
       }
     | undefined
   >();
-  const [activeMatterId, setActiveMatterId] = useState<string>('');
-  const [createMatterParentId, setCreateMatterParentId] = useState<string | null>(null);
-  const mattersQuery = useQuery({
-    queryKey: ['matters-workspace'],
-    queryFn: async ({ signal }) => {
-      try {
-        return await api.mattersWorkspace({ signal });
-      } catch (err) {
-        if (err instanceof PierClientError && err.status === 404) return null;
-        throw err;
-      }
-    },
-    enabled: !demo,
-    retry: false,
-  });
-  const mattersWorkspace: MatterWorkspaceSnapshot | undefined = mattersQuery.data ?? undefined;
-  const catalogRevision = catalogData?.catalog?.revision;
-  useEffect(() => {
-    if (!demo && catalogRevision !== undefined) {
-      void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
-    }
-  }, [demo, catalogRevision, cache]);
-  const assignSessionMatter = useCallback(
-    (sessionId: string, matterId: string | null) => {
-      const task =
-        matterId === null
-          ? api.unassignSessionMatter(sessionId)
-          : api.assignSessionMatter(matterId, {
-              sessionId,
-              role: 'member',
-              contextMode: 'organize',
-            });
-      void task.then(() => {
-        void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
-        void cache.invalidateQueries({ queryKey: ['matter-detail'] });
-      });
-    },
-    [api, cache],
-  );
-  const openCreateMatter = useCallback((parentId?: string | null) => {
-    setCreateMatterParentId(parentId ?? null);
-    setActiveMatterId('__create__');
-  }, []);
-  const openCreateSessionInMatter = useCallback((matterId: string, role: MatterSessionRole) => {
-    setActiveMatterId('');
-    setCreationSeed({ matterContext: { matterId, role } });
-    setCreationPreset('mesh');
-    setCreating(true);
-  }, []);
   const [showDevices, setShowDevices] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
@@ -593,7 +533,6 @@ function Workspace({
 
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
-    if (!demo) void cache.invalidateQueries({ queryKey: ['matters-workspace'] });
     if (selected) {
       void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
     }
@@ -675,277 +614,257 @@ function Workspace({
   );
 
   return (
-    <div className="app-frame">
-      <CommandBar
-        view={view}
-        onChangeView={selectView}
-        sessions={sessions}
-        dismissals={dismissals}
-        demo={!!demo}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onOpenDevices={() => setShowDevices(true)}
-        onOpenProviders={() => setShowProviders(true)}
-        onOpenProtocol={() => setShowProtocol(true)}
-        onJumpAttention={jumpToAttention}
-      />
+    <PluginProvider
+      api={demo ? undefined : api}
+      state={{
+        sessions,
+        selectedSessionId: selected,
+        catalogRevision: catalogData?.catalog?.revision,
+      }}
+      actions={{
+        selectSession: openInConsole,
+        refreshCatalog: refresh,
+        openNewSession(opts) {
+          setDrawerSessionId('');
+          setCreationPreset(opts?.enableMcp ? 'mesh' : 'standard');
+          setCreationSeed({ pluginData: opts?.pluginData, text: opts?.titleHint });
+          setCreating(true);
+        },
+      }}
+    >
+      <div className="app-frame">
+        <CommandBar
+          view={view}
+          onChangeView={selectView}
+          sessions={sessions}
+          dismissals={dismissals}
+          demo={!!demo}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onOpenDevices={() => setShowDevices(true)}
+          onOpenProviders={() => setShowProviders(true)}
+          onOpenProtocol={() => setShowProtocol(true)}
+          onJumpAttention={jumpToAttention}
+        />
 
-      <div className="app-main">
-        {demo && (
-          <ShowcaseGuide
-            view={view}
-            onSelectView={selectView}
-            onOpenProtocol={() => setShowProtocol(true)}
-          />
-        )}
-
-        {view === 'console' && (
-          <div className={'shell' + (locationId ? ' has-selection' : '')}>
-            <Sidebar
-              sessions={sessions}
-              selected={selected}
-              onPick={navigate}
-              issues={catalogData?.issues ?? []}
-              loading={catalog.isPending}
-              failure={
-                catalog.error || refreshCatalog.error
-                  ? problem(catalog.error ?? refreshCatalog.error)
-                  : ''
-              }
-              refresh={refresh}
-              refreshing={refreshCatalog.isPending}
-              create={() => {
-                setCreationSeed(undefined);
-                setCreationPreset('standard');
-                setCreating(true);
-              }}
-              providerLabels={providerLabels}
-              dismissals={dismissals}
-              attentionError={attentionError}
-              onDismissAttention={dismissAttention}
-              onRestoreAttention={restoreAttention}
-              demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
-              demoControls={demoControls}
-              forcedTriage={forcedTriage}
-              onClearForcedTriage={() => setForcedTriage(undefined)}
-              mattersWorkspace={mattersWorkspace}
-              onOpenMatter={mattersWorkspace ? (id) => setActiveMatterId(id) : undefined}
-              onCreateMatter={mattersWorkspace ? openCreateMatter : undefined}
-              onCreateInMatter={mattersWorkspace ? openCreateSessionInMatter : undefined}
+        <div className="app-main">
+          {demo && (
+            <ShowcaseGuide
+              view={view}
+              onSelectView={selectView}
+              onOpenProtocol={() => setShowProtocol(true)}
             />
-            <SessionThreadPane
-              api={api}
-              lifecycle={lifecycle}
-              toolBodyLoader={toolBodyLoader}
-              selected={selected}
-              catalogSessions={sessions}
-              catalogData={catalogData}
-              providerLabels={providerLabels}
-              dismissals={dismissals}
-              onDismissAttention={dismissAttention}
-              disconnected={disconnected}
-              onRefresh={refresh}
-              demo={demo}
-              onOpenMesh={openInMesh}
-              onShare={demo ? undefined : setShareTarget}
-              onManageProviders={() => setShowProviders(true)}
-              onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
-              mattersWorkspace={mattersWorkspace}
-              onOpenMatter={mattersWorkspace ? (id) => setActiveMatterId(id) : undefined}
-              onAssignMatter={mattersWorkspace ? assignSessionMatter : undefined}
-              onCreateMatter={mattersWorkspace ? () => openCreateMatter(null) : undefined}
-              onMentionSent={(fromSessionId, sentMentions) => {
-                for (const item of sentMentions) {
-                  addMeshEdge({
-                    id: crypto.randomUUID(),
-                    from: fromSessionId,
-                    to: item.sessionId,
-                    kind: 'query',
-                    label: isEn
-                      ? `Mentioned @${item.title || item.sessionId} in message`
-                      : `在消息中提及 @${item.title || item.sessionId}`,
-                    at: new Date().toISOString(),
-                    status: 'done',
-                  });
+          )}
+
+          {view === 'console' && (
+            <div className={'shell' + (locationId ? ' has-selection' : '')}>
+              <Sidebar
+                sessions={sessions}
+                selected={selected}
+                onPick={navigate}
+                issues={catalogData?.issues ?? []}
+                loading={catalog.isPending}
+                failure={
+                  catalog.error || refreshCatalog.error
+                    ? problem(catalog.error ?? refreshCatalog.error)
+                    : ''
                 }
-              }}
-              onSwitchRuntime={(seed) => {
-                setCreationSeed(seed);
-                setCreationPreset('standard');
+                refresh={refresh}
+                refreshing={refreshCatalog.isPending}
+                create={() => {
+                  setCreationSeed(undefined);
+                  setCreationPreset('standard');
+                  setCreating(true);
+                }}
+                providerLabels={providerLabels}
+                dismissals={dismissals}
+                attentionError={attentionError}
+                onDismissAttention={dismissAttention}
+                onRestoreAttention={restoreAttention}
+                demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
+                demoControls={demoControls}
+                forcedTriage={forcedTriage}
+                onClearForcedTriage={() => setForcedTriage(undefined)}
+              />
+              <SessionThreadPane
+                api={api}
+                lifecycle={lifecycle}
+                toolBodyLoader={toolBodyLoader}
+                selected={selected}
+                catalogSessions={sessions}
+                catalogData={catalogData}
+                providerLabels={providerLabels}
+                dismissals={dismissals}
+                onDismissAttention={dismissAttention}
+                disconnected={disconnected}
+                onRefresh={refresh}
+                demo={demo}
+                onOpenMesh={openInMesh}
+                onShare={demo ? undefined : setShareTarget}
+                onManageProviders={() => setShowProviders(true)}
+                onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
+                onMentionSent={(fromSessionId, sentMentions) => {
+                  for (const item of sentMentions) {
+                    addMeshEdge({
+                      id: crypto.randomUUID(),
+                      from: fromSessionId,
+                      to: item.sessionId,
+                      kind: 'query',
+                      label: isEn
+                        ? `Mentioned @${item.title || item.sessionId} in message`
+                        : `在消息中提及 @${item.title || item.sessionId}`,
+                      at: new Date().toISOString(),
+                      status: 'done',
+                    });
+                  }
+                }}
+                onSwitchRuntime={(seed) => {
+                  setCreationSeed(seed);
+                  setCreationPreset('standard');
+                  setCreating(true);
+                }}
+              />
+            </div>
+          )}
+
+          {view === 'mesh' && (
+            <MeshView
+              client={api}
+              sessions={sessions}
+              edges={meshEdges}
+              onAddEdge={addMeshEdge}
+              initialFocusId={meshFocusId}
+              onInspectThread={(id) => setDrawerSessionId(id)}
+              onOpenInConsole={openInConsole}
+              onCreateSession={() => {
+                setCreationSeed(undefined);
+                setCreationPreset('mesh');
                 setCreating(true);
               }}
+              demo={!!demo}
             />
+          )}
+        </div>
+
+        {drawerSessionId && (
+          <div
+            className="drawer-backdrop"
+            role="presentation"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setDrawerSessionId('');
+            }}
+          >
+            <div
+              className="slide-drawer"
+              role="dialog"
+              aria-modal="true"
+              aria-label={isEn ? 'Live Peer Session Inspector' : '穿透会话检查器'}
+            >
+              <div className="slide-drawer-bar">
+                <span>{isEn ? 'Live Peer Session · Slide-Over' : '穿透下钻 · 实时原位会话'}</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 26, fontSize: 12 }}
+                    onClick={() => openInConsole(drawerSessionId)}
+                  >
+                    {isEn ? 'Open in Console' : '在主工作台打开'}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={isEn ? 'Close drawer' : '关闭抽屉'}
+                    onClick={() => setDrawerSessionId('')}
+                  >
+                    <Icon name="close" size={16} />
+                  </button>
+                </div>
+              </div>
+              <SessionThreadPane
+                api={api}
+                lifecycle={lifecycle}
+                toolBodyLoader={toolBodyLoader}
+                selected={drawerSessionId}
+                catalogSessions={sessions}
+                catalogData={catalogData}
+                providerLabels={providerLabels}
+                dismissals={dismissals}
+                onDismissAttention={dismissAttention}
+                disconnected={disconnected}
+                onRefresh={refresh}
+                demo={demo}
+                onOpenMesh={openInMesh}
+                onShare={demo ? undefined : setShareTarget}
+                onManageProviders={() => setShowProviders(true)}
+                onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
+                onMentionSent={(fromSessionId, sentMentions) => {
+                  for (const item of sentMentions) {
+                    addMeshEdge({
+                      id: crypto.randomUUID(),
+                      from: fromSessionId,
+                      to: item.sessionId,
+                      kind: 'query',
+                      label: isEn
+                        ? `Mentioned @${item.title || item.sessionId} in message`
+                        : `在消息中提及 @${item.title || item.sessionId}`,
+                      at: new Date().toISOString(),
+                      status: 'done',
+                    });
+                  }
+                }}
+                onSwitchRuntime={(seed) => {
+                  setDrawerSessionId('');
+                  setCreationSeed(seed);
+                  setCreationPreset('standard');
+                  setCreating(true);
+                }}
+              />
+            </div>
           </div>
         )}
 
-        {view === 'mesh' && (
-          <MeshView
+        {shareTarget && (
+          <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
+        )}
+
+        {showProtocol && <ProtocolDrawer view={view} onClose={() => setShowProtocol(false)} />}
+
+        {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
+
+        {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
+
+        <PluginSlot name="overlay" context={{}} />
+
+        {creating && (
+          <NewSession
             client={api}
             sessions={sessions}
-            edges={meshEdges}
-            onAddEdge={addMeshEdge}
-            initialFocusId={meshFocusId}
-            onInspectThread={(id) => setDrawerSessionId(id)}
-            onOpenInConsole={openInConsole}
-            onCreateSession={() => {
-              setCreationSeed(undefined);
-              setCreationPreset('mesh');
-              setCreating(true);
-            }}
             demo={!!demo}
+            initialPreset={creationPreset}
+            initialDeviceId={creationSeed?.deviceId}
+            initialAgent={creationSeed?.agent}
+            initialText={creationSeed?.text}
+            initialPluginData={creationSeed?.pluginData}
+            initialCwd={
+              creationSeed?.cwd ??
+              (selectedSession?.device ? undefined : selectedSession?.cwd) ??
+              sessions.find((item) => !item.device && item.cwd)?.cwd ??
+              ''
+            }
+            close={() => {
+              setCreationSeed(undefined);
+              setCreating(false);
+            }}
+            onManageProviders={() => setShowProviders(true)}
+            onCreated={() => {
+              setCreationSeed(undefined);
+              if (view !== 'console') setView('console');
+            }}
           />
         )}
       </div>
-
-      {drawerSessionId && (
-        <div
-          className="drawer-backdrop"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setDrawerSessionId('');
-          }}
-        >
-          <div
-            className="slide-drawer"
-            role="dialog"
-            aria-modal="true"
-            aria-label={isEn ? 'Live Peer Session Inspector' : '穿透会话检查器'}
-          >
-            <div className="slide-drawer-bar">
-              <span>{isEn ? 'Live Peer Session · Slide-Over' : '穿透下钻 · 实时原位会话'}</span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ height: 26, fontSize: 12 }}
-                  onClick={() => openInConsole(drawerSessionId)}
-                >
-                  {isEn ? 'Open in Console' : '在主工作台打开'}
-                </button>
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label={isEn ? 'Close drawer' : '关闭抽屉'}
-                  onClick={() => setDrawerSessionId('')}
-                >
-                  <Icon name="close" size={16} />
-                </button>
-              </div>
-            </div>
-            <SessionThreadPane
-              api={api}
-              lifecycle={lifecycle}
-              toolBodyLoader={toolBodyLoader}
-              selected={drawerSessionId}
-              catalogSessions={sessions}
-              catalogData={catalogData}
-              providerLabels={providerLabels}
-              dismissals={dismissals}
-              onDismissAttention={dismissAttention}
-              disconnected={disconnected}
-              onRefresh={refresh}
-              demo={demo}
-              onOpenMesh={openInMesh}
-              onShare={demo ? undefined : setShareTarget}
-              onManageProviders={() => setShowProviders(true)}
-              onPreviewSession={(sessionId) => setDrawerSessionId(sessionId)}
-              mattersWorkspace={mattersWorkspace}
-              onOpenMatter={
-                mattersWorkspace
-                  ? (id) => {
-                      setDrawerSessionId('');
-                      setActiveMatterId(id);
-                    }
-                  : undefined
-              }
-              onAssignMatter={mattersWorkspace ? assignSessionMatter : undefined}
-              onCreateMatter={
-                mattersWorkspace
-                  ? () => {
-                      setDrawerSessionId('');
-                      openCreateMatter(null);
-                    }
-                  : undefined
-              }
-              onMentionSent={(fromSessionId, sentMentions) => {
-                for (const item of sentMentions) {
-                  addMeshEdge({
-                    id: crypto.randomUUID(),
-                    from: fromSessionId,
-                    to: item.sessionId,
-                    kind: 'query',
-                    label: isEn
-                      ? `Mentioned @${item.title || item.sessionId} in message`
-                      : `在消息中提及 @${item.title || item.sessionId}`,
-                    at: new Date().toISOString(),
-                    status: 'done',
-                  });
-                }
-              }}
-              onSwitchRuntime={(seed) => {
-                setDrawerSessionId('');
-                setCreationSeed(seed);
-                setCreationPreset('standard');
-                setCreating(true);
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      {shareTarget && (
-        <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
-      )}
-
-      {showProtocol && <ProtocolDrawer view={view} onClose={() => setShowProtocol(false)} />}
-
-      {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
-
-      {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
-
-      {activeMatterId && mattersWorkspace && (
-        <MatterDrawer
-          client={api}
-          workspace={mattersWorkspace}
-          sessions={sessions}
-          matterId={activeMatterId}
-          createParentId={createMatterParentId}
-          onClose={() => setActiveMatterId('')}
-          onSelectMatter={(nextId) => setActiveMatterId(nextId)}
-          onPickSession={openInConsole}
-          onCreateSessionInMatter={openCreateSessionInMatter}
-        />
-      )}
-
-      {creating && (
-        <NewSession
-          client={api}
-          sessions={sessions}
-          demo={!!demo}
-          initialPreset={creationPreset}
-          initialDeviceId={creationSeed?.deviceId}
-          initialAgent={creationSeed?.agent}
-          initialText={creationSeed?.text}
-          mattersWorkspace={mattersWorkspace}
-          initialMatterContext={creationSeed?.matterContext}
-          initialCwd={
-            creationSeed?.cwd ??
-            (selectedSession?.device ? undefined : selectedSession?.cwd) ??
-            sessions.find((item) => !item.device && item.cwd)?.cwd ??
-            ''
-          }
-          close={() => {
-            setCreationSeed(undefined);
-            setCreating(false);
-          }}
-          onManageProviders={() => setShowProviders(true)}
-          onCreated={() => {
-            setCreationSeed(undefined);
-            if (view !== 'console') setView('console');
-          }}
-        />
-      )}
-    </div>
+    </PluginProvider>
   );
 }
 

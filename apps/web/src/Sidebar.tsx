@@ -1,14 +1,6 @@
+import { PluginSlot, usePlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import {
-  type Agent,
-  type DelegationStatus,
-  type Matter,
-  type MatterDelegation,
-  type MatterSessionBinding,
-  type MatterSessionRole,
-  type MatterWorkspaceSnapshot,
-  type Session,
-} from '@ai-pier/core';
+import { type Agent, type Session } from '@ai-pier/core';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
 import { centerDeviceLabel, DeviceBadge } from './DeviceBadge.tsx';
@@ -29,16 +21,6 @@ import {
 type TriageFilter = 'all' | 'attention' | 'running';
 type GroupMode = 'none' | 'space' | 'device';
 
-const delegationShortLabel: Record<DelegationStatus, { zh: string; en: string }> = {
-  active: { zh: '托管中', en: 'Active' },
-  reviewing: { zh: '待验收', en: 'Review' },
-  'waiting-approval': { zh: '待审批', en: 'Approval' },
-  'needs-human': { zh: '待介入', en: 'Escalated' },
-  'paused-by-human': { zh: '人工接管', en: 'Paused' },
-  completed: { zh: '已完成', en: 'Done' },
-  cancelled: { zh: '已取消', en: 'Cancelled' },
-};
-
 interface Props {
   sessions: Session[];
   selected: string;
@@ -58,10 +40,6 @@ interface Props {
   demoControls?: ReactNode;
   forcedTriage?: TriageFilter;
   onClearForcedTriage?(): void;
-  mattersWorkspace?: MatterWorkspaceSnapshot;
-  onOpenMatter?(matterId: string): void;
-  onCreateMatter?(parentId?: string | null): void;
-  onCreateInMatter?(matterId: string, role: MatterSessionRole): void;
 }
 
 export function Sidebar({
@@ -83,10 +61,6 @@ export function Sidebar({
   demoControls,
   forcedTriage,
   onClearForcedTriage,
-  mattersWorkspace,
-  onOpenMatter,
-  onCreateMatter,
-  onCreateInMatter,
 }: Props) {
   const { locale, isEn } = useLocale();
   const centerLabel = centerDeviceLabel(locale);
@@ -111,7 +85,6 @@ export function Sidebar({
   const [triage, setTriage] = useState<TriageFilter>('all');
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [collapsedMatters, setCollapsedMatters] = useState<Record<string, boolean>>({});
   const [shown, setShown] = useState(100);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -175,61 +148,15 @@ export function Sidebar({
 
   const activeAgent = sourceNames.has(agent) ? agent : '';
 
-  const matterModel = useMemo(() => {
-    const activeMatters = (mattersWorkspace?.matters ?? []).filter((m) => m.status === 'active');
-    const matterById = new Map<string, Matter>(activeMatters.map((m) => [m.id, m]));
-    const childrenByParent = new Map<string, Matter[]>();
-    for (const m of activeMatters) {
-      const parentKey = m.parentId && matterById.has(m.parentId) ? m.parentId : '__root__';
-      const list = childrenByParent.get(parentKey) ?? [];
-      list.push(m);
-      childrenByParent.set(parentKey, list);
-    }
-    const bindingBySession = new Map<string, MatterSessionBinding>();
-    const bindingsByMatter = new Map<string, MatterSessionBinding[]>();
-    for (const b of mattersWorkspace?.bindings ?? []) {
-      if (!matterById.has(b.matterId)) continue;
-      bindingBySession.set(b.sessionId, b);
-      const list = bindingsByMatter.get(b.matterId) ?? [];
-      list.push(b);
-      bindingsByMatter.set(b.matterId, list);
-    }
-    const liveDelegations = (mattersWorkspace?.delegations ?? []).filter(
-      (d) => d.status !== 'cancelled',
-    );
-    const needsHumanSessionIds = new Set<string>();
-    const delegationsBySupervisor = new Map<string, MatterDelegation[]>();
-    const delegationByChild = new Map<string, MatterDelegation>();
-    for (const d of liveDelegations) {
-      if (d.status === 'needs-human') {
-        needsHumanSessionIds.add(d.childSessionId);
-        needsHumanSessionIds.add(d.supervisorSessionId);
-      }
-      const list = delegationsBySupervisor.get(d.supervisorSessionId) ?? [];
-      list.push(d);
-      delegationsBySupervisor.set(d.supervisorSessionId, list);
-      if (!delegationByChild.has(d.childSessionId) || d.status !== 'completed') {
-        delegationByChild.set(d.childSessionId, d);
-      }
-    }
-    return {
-      activeMatters,
-      matterById,
-      childrenByParent,
-      bindingBySession,
-      bindingsByMatter,
-      needsHumanSessionIds,
-      delegationsBySupervisor,
-      delegationByChild,
-    };
-  }, [mattersWorkspace]);
+  const plugins = usePlugins();
+  const partition = useMemo(() => plugins.partition(sessions), [sessions, plugins]);
 
   const isSessionAttention = (s: Session) =>
-    isAttentionSession(s, dismissals) || matterModel.needsHumanSessionIds.has(s.id);
+    isAttentionSession(s, dismissals) || partition.attention.has(s.id);
 
   const attentionCount = useMemo(
     () => sessions.filter((s) => isSessionAttention(s)).length,
-    [sessions, dismissals, matterModel.needsHumanSessionIds],
+    [sessions, dismissals, partition.attention],
   );
   const dismissedCount = useMemo(
     () =>
@@ -247,20 +174,16 @@ export function Sidebar({
       if (triage === 'attention' && !isSessionAttention(s)) return false;
       if (triage === 'running' && !isRunningSession(s)) return false;
       if (!needle) return true;
-      const binding = matterModel.bindingBySession.get(s.id);
-      const matterTitle = binding
-        ? (matterModel.matterById.get(binding.matterId)?.title ?? '')
-        : '';
       return [
         s.title,
         s.cwd,
         s.nativeId,
         agentName(s.agent, s.agentLabel),
         s.device?.name ?? centerLabel,
-        matterTitle,
+        partition.labels.get(s.id) ?? '',
       ].some((field) => field.toLowerCase().includes(needle));
     });
-  }, [sessions, activeAgent, search, activeDevice, triage, dismissals, centerLabel, matterModel]);
+  }, [sessions, activeAgent, search, activeDevice, triage, dismissals, centerLabel, partition]);
 
   const dismissibleInAttention = useMemo(
     () => (triage === 'attention' ? filtered.filter(isDismissibleAttention) : []),
@@ -297,41 +220,24 @@ export function Sidebar({
       });
   }, [filtered, groupMode, dismissals]);
 
-  const filteredById = useMemo(() => new Map(filtered.map((s) => [s.id, s])), [filtered]);
-  const showMatterTree = groupMode === 'none' && matterModel.activeMatters.length > 0;
-  const standaloneFiltered = useMemo(
-    () =>
-      showMatterTree ? filtered.filter((s) => !matterModel.bindingBySession.has(s.id)) : filtered,
-    [showMatterTree, filtered, matterModel.bindingBySession],
-  );
-  const hasMore = showMatterTree
+  const partitioned = groupMode === 'none' && partition.groups;
+  const standaloneFiltered = filtered.filter((s) => !partition.hidden.has(s.id));
+  const hasMore = partitioned
     ? standaloneFiltered.length > shown
     : groups.some((g) => g.items.length > shown);
 
-  function renderSessionItem(
-    s: Session,
-    extra?: {
-      role?: MatterSessionRole;
-      delegation?: MatterDelegation;
-      indent?: number;
-    },
-  ) {
+  function renderSessionItem(s: Session) {
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
     const hasActiveStatus =
       !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
-    const del = extra?.delegation ?? matterModel.delegationByChild.get(s.id);
-    const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
-    const indentPx = extra?.indent ? Math.min(extra.indent, 4) * 14 : 0;
     return (
       <li
         key={s.id}
-        style={indentPx ? { paddingLeft: indentPx } : undefined}
         className={
           'session-item' +
           (canDismiss ? ' has-dismiss' : '') +
-          (triage === 'attention' ? ' is-attention-mode' : '') +
-          (indentPx ? ' is-delegated-child' : '')
+          (triage === 'attention' ? ' is-attention-mode' : '')
         }
       >
         <button
@@ -352,12 +258,6 @@ export function Sidebar({
             </time>
           </span>
           <span className="row-meta">
-            {extra?.role === 'coordinator' && (
-              <span className="matter-role-pill">{isEn ? 'Lead' : '主控'}</span>
-            )}
-            {del && del.status !== 'completed' && delLabel && (
-              <span className={'matter-status-pill is-' + del.status}>{delLabel}</span>
-            )}
             {hasActiveStatus && <ActivityBadge activity={s.activity} compact />}
             {s.pierMcp && <CollaborationBadge access={s.pierMcp} />}
             {s.provider && s.provider !== 'native' && (
@@ -402,185 +302,6 @@ export function Sidebar({
   const hasActiveFilter =
     !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
 
-  function countMatterSubtree(
-    matterId: string,
-    seen = new Set<string>(),
-  ): {
-    sessions: number;
-    needsHuman: number;
-    matchesSearch: boolean;
-  } {
-    if (seen.has(matterId)) return { sessions: 0, needsHuman: 0, matchesSearch: false };
-    seen.add(matterId);
-    const matter = matterModel.matterById.get(matterId);
-    const needle = search.trim().toLowerCase();
-    let matchesSearch = !needle || (matter?.title.toLowerCase().includes(needle) ?? false);
-    let sessionCount = 0;
-    let needsHuman = 0;
-    for (const b of matterModel.bindingsByMatter.get(matterId) ?? []) {
-      if (filteredById.has(b.sessionId)) {
-        sessionCount += 1;
-        if (matterModel.needsHumanSessionIds.has(b.sessionId)) needsHuman += 1;
-      }
-    }
-    for (const child of matterModel.childrenByParent.get(matterId) ?? []) {
-      const sub = countMatterSubtree(child.id, seen);
-      sessionCount += sub.sessions;
-      needsHuman += sub.needsHuman;
-      if (sub.matchesSearch) matchesSearch = true;
-    }
-    return { sessions: sessionCount, needsHuman, matchesSearch };
-  }
-
-  function renderMatterNode(
-    matter: Matter,
-    depth: number,
-    visitedMatters = new Set<string>(),
-  ): ReactNode {
-    if (visitedMatters.has(matter.id)) return null;
-    const nextVisited = new Set(visitedMatters);
-    nextVisited.add(matter.id);
-
-    const stats = countMatterSubtree(matter.id);
-    if (
-      hasActiveFilter &&
-      stats.sessions === 0 &&
-      !(search.trim() && stats.matchesSearch && triage === 'all')
-    ) {
-      return null;
-    }
-
-    const collapsed = !!collapsedMatters[matter.id];
-    const bindings = matterModel.bindingsByMatter.get(matter.id) ?? [];
-    const visibleBindings = bindings.filter((b) => filteredById.has(b.sessionId));
-    const visibleIds = new Set(visibleBindings.map((b) => b.sessionId));
-    const bindingMap = new Map(visibleBindings.map((b) => [b.sessionId, b]));
-
-    // Indent delegated children under their supervisor inside this Matter (cycle-guarded).
-    const delegatedChildInMatter = new Set<string>();
-    const childrenBySup = new Map<
-      string,
-      Array<{ session: Session; delegation: MatterDelegation }>
-    >();
-    for (const b of visibleBindings) {
-      const children = matterModel.delegationsBySupervisor.get(b.sessionId) ?? [];
-      for (const d of children) {
-        if (visibleIds.has(d.childSessionId) && d.childSessionId !== b.sessionId) {
-          delegatedChildInMatter.add(d.childSessionId);
-          const list = childrenBySup.get(b.sessionId) ?? [];
-          const childSession = filteredById.get(d.childSessionId);
-          if (childSession && !list.some((x) => x.session.id === childSession.id)) {
-            list.push({ session: childSession, delegation: d });
-            childrenBySup.set(b.sessionId, list);
-          }
-        }
-      }
-    }
-
-    const topBindings = visibleBindings
-      .filter((b) => !delegatedChildInMatter.has(b.sessionId))
-      .sort((a, b) => {
-        if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1;
-        const sa = filteredById.get(a.sessionId);
-        const sb = filteredById.get(b.sessionId);
-        return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
-      });
-
-    const renderedSessions = new Set<string>();
-    const renderSessionBranch = (
-      sessionId: string,
-      indent: number,
-      delegation?: MatterDelegation,
-    ): ReactNode[] => {
-      if (renderedSessions.has(sessionId)) return [];
-      const s = filteredById.get(sessionId);
-      if (!s) return [];
-      renderedSessions.add(sessionId);
-      const b = bindingMap.get(sessionId);
-      const out: ReactNode[] = [renderSessionItem(s, { role: b?.role, delegation, indent })];
-      for (const child of childrenBySup.get(sessionId) ?? []) {
-        out.push(...renderSessionBranch(child.session.id, indent + 1, child.delegation));
-      }
-      return out;
-    };
-
-    const sessionNodes: ReactNode[] = [];
-    for (const b of topBindings) {
-      sessionNodes.push(...renderSessionBranch(b.sessionId, 0));
-    }
-    // Render any remaining sessions (e.g. if a mutual edge existed) cleanly without loss.
-    for (const b of visibleBindings) {
-      if (!renderedSessions.has(b.sessionId)) {
-        sessionNodes.push(...renderSessionBranch(b.sessionId, 0));
-      }
-    }
-
-    const childMatters = matterModel.childrenByParent.get(matter.id) ?? [];
-
-    return (
-      <section
-        key={matter.id}
-        className="matter-node"
-        style={depth > 0 ? { marginLeft: Math.min(depth, 5) * 12 } : undefined}
-        data-testid="matter-node"
-        data-matter-id={matter.id}
-      >
-        <div className="matter-node-head">
-          <button
-            type="button"
-            className="matter-node-toggle"
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? '展开事项' : '折叠事项'}
-            onClick={() =>
-              setCollapsedMatters((prev) => ({ ...prev, [matter.id]: !prev[matter.id] }))
-            }
-          >
-            <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
-          </button>
-          <button
-            type="button"
-            className="matter-node-title"
-            title={matter.summary || matter.title}
-            onClick={() => onOpenMatter?.(matter.id)}
-          >
-            <Icon name="folder" size={13} />
-            <span>{matter.title}</span>
-            <span className="matter-node-count">{stats.sessions}</span>
-            {stats.needsHuman > 0 && (
-              <span className="matter-alert-pill">
-                {isEn ? `Alert ${stats.needsHuman}` : `待介入 ${stats.needsHuman}`}
-              </span>
-            )}
-          </button>
-          {onCreateInMatter && (
-            <button
-              type="button"
-              className="matter-node-add"
-              title={isEn ? 'New coordinator session in matter' : '在事项中新建主控会话'}
-              aria-label={isEn ? 'New coordinator session' : '在事项中新建主控会话'}
-              onClick={() => onCreateInMatter(matter.id, 'coordinator')}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          )}
-        </div>
-        {!collapsed && (
-          <div className="matter-node-body">
-            {sessionNodes.length > 0 && <ul className="session-list">{sessionNodes}</ul>}
-            {childMatters.map((child) => renderMatterNode(child, depth + 1, nextVisited))}
-            {sessionNodes.length === 0 && childMatters.length === 0 && (
-              <p className="matter-node-empty">
-                {isEn
-                  ? 'No sessions yet — click title to configure.'
-                  : '暂无会话，点击事项名配置或新建'}
-              </p>
-            )}
-          </div>
-        )}
-      </section>
-    );
-  }
-
   return (
     <aside aria-label={isEn ? 'Session list' : '会话列表'} className="sidebar">
       <div className="side-tools">
@@ -612,20 +333,6 @@ export function Sidebar({
             >
               <Icon name="refresh" size={14} />
             </button>
-            {onCreateMatter && (
-              <button
-                type="button"
-                className="icon-button"
-                data-testid="create-matter-btn"
-                onClick={() => onCreateMatter(null)}
-                aria-label={isEn ? 'New Matter' : '新建事项分组'}
-                title={
-                  isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'
-                }
-              >
-                <Icon name="folder" size={14} />
-              </button>
-            )}
             <button type="button" className="btn btn-primary" onClick={create}>
               <Icon name="plus" size={13} />
               <span>{isEn ? 'New' : '新建'}</span>
@@ -760,7 +467,7 @@ export function Sidebar({
           </div>
         )}
 
-        {!filtered.length && (!showMatterTree || hasActiveFilter) && (
+        {!filtered.length && (!partitioned || hasActiveFilter) && (
           <p role="status" className="empty">
             {loading
               ? isEn
@@ -788,19 +495,36 @@ export function Sidebar({
           </p>
         )}
 
-        {showMatterTree ? (
+        <PluginSlot
+          name="sidebar.top"
+          context={{
+            sessions: filtered,
+            search,
+            triage,
+            hasActiveFilter,
+            isEn,
+            grouped: groupMode !== 'none',
+            dismissible: new Set(
+              filtered
+                .filter(
+                  (s) =>
+                    onDismissAttention &&
+                    isDismissibleAttention(s) &&
+                    !isSessionAttentionDismissed(s, dismissals),
+                )
+                .map((s) => s.id),
+            ),
+            dismiss: (s) => onDismissAttention?.([s]),
+          }}
+        />
+        {partitioned ? (
           <>
-            <div className="matter-tree" data-testid="matter-tree">
-              {(matterModel.childrenByParent.get('__root__') ?? []).map((rootMatter) =>
-                renderMatterNode(rootMatter, 0),
-              )}
-            </div>
             {standaloneFiltered.length > 0 && (
               <section
                 className="standalone-zone"
                 aria-label={isEn ? 'Standalone sessions' : '独立会话'}
               >
-                <div className="matter-section-divider">
+                <div className="session-section-divider">
                   <span>{isEn ? 'Standalone Sessions' : '独立会话'}</span>
                   <small>{standaloneFiltered.length}</small>
                 </div>

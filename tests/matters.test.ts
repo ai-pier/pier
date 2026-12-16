@@ -1,3 +1,4 @@
+import { MattersClient } from '../plugins/matters/src/index.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -13,35 +14,37 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
-  computeMatterSessionIndexStatus,
-  matterLimits,
   type ReplySettings,
   type Detail,
-  type MatterContextSnapshot,
-  formatMatterCallbackEnvelope,
-  formatMatterEnvelope,
   formatMentionEnvelope,
-  parseMatterCallbackEnvelope,
-  parseMatterEnvelope,
   parseMentionEnvelope,
   type Activity,
   type Adapter,
-  type MatterMemoryEntry,
   type Message,
   type NativeChange,
   type NativeSession,
-  type UpsertMatterMemoryInput,
 } from '../packages/core/src/index.ts';
+import {
+  computeMatterSessionIndexStatus,
+  matterLimits,
+  type MatterContextSnapshot,
+  formatMatterCallbackEnvelope,
+  formatMatterEnvelope,
+  parseMatterCallbackEnvelope,
+  parseMatterEnvelope,
+  type MatterMemoryEntry,
+  type UpsertMatterMemoryInput,
+} from '../plugins/matters/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
-  createMattersExtension,
+  createMattersPlugin,
   MattersStore,
   dispatchTarget,
   type MatterMemoryStore,
-} from '../apps/daemon/src/extensions/matters/index.ts';
+} from '../plugins/matters/src/index.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -431,7 +434,7 @@ test('Core Matter envelopes & callback parsing round-trip', () => {
 });
 
 test(
-  'Pluggable extension isolation: zero native pollution, extensions: [] disables Matters cleanly, and custom MatterMemoryStore works',
+  'Pluggable extension isolation: zero native pollution, plugins: [] disables Matters cleanly, and custom MatterMemoryStore works',
   { timeout: 30_000 },
   async (t) => {
     const dirDisabled = await mkdtemp(join(tmpdir(), 'pier-matters-off-'));
@@ -446,10 +449,11 @@ test(
     const daemonOff = buildServer({
       service: serviceOff,
       journal: journalOff,
-      extensions: [],
+      plugins: [],
     });
     const baseOff = await daemonOff.listen({ host: '127.0.0.1', port: 0 });
     const clientOff = new PierClient({ baseUrl: baseOff, token: journalOff.token });
+    const clientOffApi = new MattersClient(clientOff);
 
     const customMemory = new InMemoryMatterMemoryStore();
     const mockCustom = createReactiveMockAdapter(dirCustom);
@@ -461,10 +465,11 @@ test(
     const daemonCustom = buildServer({
       service: serviceCustom,
       journal: journalCustom,
-      extensions: [createMattersExtension({ memoryStore: customMemory, coalesceMs: 60 })],
+      plugins: [createMattersPlugin({ memoryStore: customMemory, coalesceMs: 60 })],
     });
     const baseCustom = await daemonCustom.listen({ host: '127.0.0.1', port: 0 });
     const clientCustom = new PierClient({ baseUrl: baseCustom, token: journalCustom.token });
+    const clientCustomApi = new MattersClient(clientCustom);
 
     t.after(async () => {
       await daemonOff.close();
@@ -473,9 +478,9 @@ test(
       await rm(dirCustom, { recursive: true, force: true });
     });
 
-    // 1. With extensions: [], /api/matters/workspace returns 404, native creation works identically
+    // 1. With plugins: [], /api/matters/workspace returns 404, native creation works identically
     await assert.rejects(
-      () => clientOff.mattersWorkspace(),
+      () => clientOffApi.mattersWorkspace(),
       (err: unknown) => err instanceof PierClientError && err.status === 404,
     );
     const nativeCreated = await clientOff.create(
@@ -500,37 +505,37 @@ test(
     assert.ok(!standaloneRec.received[0].includes('<pier-matter>'));
 
     // 3. 3-level recursive tree + cycle guard + inherited memory via custom pluggable store
-    const root = await clientCustom.createMatter({
+    const root = await clientCustomApi.createMatter({
       title: 'AI Pier',
       summary: 'Top-level project',
     });
-    const sub = await clientCustom.createMatter({ title: 'Extensions', parentId: root.id });
-    const leaf = await clientCustom.createMatter({ title: 'ACP Runtime', parentId: sub.id });
+    const sub = await clientCustomApi.createMatter({ title: 'Extensions', parentId: root.id });
+    const leaf = await clientCustomApi.createMatter({ title: 'ACP Runtime', parentId: sub.id });
 
     await assert.rejects(
-      () => clientCustom.updateMatter(root.id, { parentId: leaf.id }),
+      () => clientCustomApi.updateMatter(root.id, { parentId: leaf.id }),
       (err: unknown) =>
         err instanceof PierClientError && err.status === 409 && err.code === 'matter_cycle',
     );
 
-    await clientCustom.upsertMatterMemory(root.id, {
+    await clientCustomApi.upsertMatterMemory(root.id, {
       key: 'architecture',
       title: 'Core Principle',
       content: 'Zero pollution for native sessions.',
     });
-    await clientCustom.upsertMatterMemory(sub.id, {
+    await clientCustomApi.upsertMatterMemory(sub.id, {
       key: 'extension-api',
       title: 'Plugin Hook',
       content: 'Extensions register routes and event listeners.',
     });
-    await clientCustom.upsertMatterMemory(leaf.id, {
+    await clientCustomApi.upsertMatterMemory(leaf.id, {
       key: 'acp-flags',
       title: 'ACP Flags',
       content: 'Use isolated full-access flag only when requested.',
     });
     assert.equal(customMemory.upserts, 3, 'custom pluggable MatterMemoryStore received all writes');
 
-    const leafCtx = await clientCustom.getMatter(leaf.id);
+    const leafCtx = await clientCustomApi.getMatter(leaf.id);
     assert.deepEqual(
       leafCtx.ancestors.map((a) => a.title),
       ['AI Pier', 'Extensions'],
@@ -556,7 +561,7 @@ test(
       dirCustom,
       'Organize only prompt',
       randomUUID(),
-      { matterContext: { matterId: sub.id, role: 'member' } },
+      { pluginData: { matters: { matterId: sub.id, role: 'member' } } },
     );
     assert.equal(
       mockCustom.sessions.get(organizeCreated.nativeId)!.received[0],
@@ -571,7 +576,7 @@ test(
       randomUUID(),
       {
         pierMcp: 'read-write',
-        matterContext: { matterId: leaf.id, role: 'coordinator' },
+        pluginData: { matters: { matterId: leaf.id, role: 'coordinator' } },
       },
     );
     const collabDelivered = mockCustom.sessions.get(collabCreated.nativeId)!.received[0];
@@ -583,10 +588,10 @@ test(
     );
 
     // 5. Deleting middle Matter promotes child Matter & frees member sessions to standalone
-    await clientCustom.deleteMatter(sub.id);
-    const leafAfter = await clientCustom.getMatter(leaf.id);
+    await clientCustomApi.deleteMatter(sub.id);
+    const leafAfter = await clientCustomApi.getMatter(leaf.id);
     assert.equal(leafAfter.matter.parentId, root.id, 'child matter auto-promoted to parent');
-    const orgSessionCtx = await clientCustom.sessionMatterContext(organizeCreated.sessionId!);
+    const orgSessionCtx = await clientCustomApi.sessionMatterContext(organizeCreated.sessionId!);
     assert.equal(
       orgSessionCtx.bound,
       false,
@@ -607,7 +612,7 @@ test(
     );
     const existingId = existingNative.sessionId!;
     const existingRec = mockCustom.sessions.get(existingNative.nativeId)!;
-    await clientCustom.assignSessionMatter(root.id, {
+    await clientCustomApi.assignSessionMatter(root.id, {
       sessionId: existingId,
       role: 'coordinator',
       contextMode: 'organize',
@@ -619,12 +624,12 @@ test(
       'organize mode must not inject <pier-matter> on replies',
     );
 
-    await clientCustom.assignSessionMatter(root.id, {
+    await clientCustomApi.assignSessionMatter(root.id, {
       sessionId: existingId,
       role: 'coordinator',
       contextMode: 'collaborate',
     });
-    let rootDetail = await clientCustom.getMatter(root.id);
+    let rootDetail = await clientCustomApi.getMatter(root.id);
     assert.equal(
       rootDetail.members.find((m) => m.sessionId === existingId)?.roleIntroduced,
       false,
@@ -640,7 +645,7 @@ test(
     assert.match(firstCollabMsg, /主控会话/);
     assert.equal(parseMatterEnvelope(firstCollabMsg).text, '帮我统筹一下接下来的需求');
 
-    rootDetail = await clientCustom.getMatter(root.id);
+    rootDetail = await clientCustomApi.getMatter(root.id);
     assert.equal(
       rootDetail.members.find((m) => m.sessionId === existingId)?.roleIntroduced,
       true,
@@ -658,7 +663,7 @@ test(
       'must not re-inject <pier-matter> on subsequent turns',
     );
 
-    await clientCustom.assignSessionMatter(root.id, {
+    await clientCustomApi.assignSessionMatter(root.id, {
       sessionId: existingId,
       role: 'member',
       contextMode: 'collaborate',
@@ -687,10 +692,11 @@ test(
     const daemon = buildServer({
       service,
       journal,
-      extensions: [createMattersExtension({ coalesceMs: 80 })],
+      plugins: [createMattersPlugin({ coalesceMs: 80 })],
     });
     const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
     const client = new PierClient({ baseUrl: base, token: journal.token });
+    const clientApi = new MattersClient(client);
 
     t.after(async () => {
       await daemon.close();
@@ -705,20 +711,20 @@ test(
     const workerDId = sid(workerD.nativeId);
 
     // Create Matter with TWO coordinators (multi-coordinator support)
-    const matter = await client.createMatter({ title: 'Release v1' });
-    await client.assignSessionMatter(matter.id, {
+    const matter = await clientApi.createMatter({ title: 'Release v1' });
+    await clientApi.assignSessionMatter(matter.id, {
       sessionId: topId,
       role: 'coordinator',
       contextMode: 'collaborate',
     });
-    await client.assignSessionMatter(matter.id, {
+    await clientApi.assignSessionMatter(matter.id, {
       sessionId: midId,
       role: 'coordinator',
       contextMode: 'collaborate',
     });
 
     // Top M supervises Mid A
-    const delMA = await client.createDelegation({
+    const delMA = await clientApi.createDelegation({
       matterId: matter.id,
       supervisorSessionId: topId,
       childSessionId: midId,
@@ -726,7 +732,7 @@ test(
     });
 
     // Mid A dispatches Worker B1 and Worker B2 (non-blocking)
-    const dispB1 = await client.dispatchMatterSession({
+    const dispB1 = await clientApi.dispatchMatterSession({
       matterId: matter.id,
       supervisorSessionId: midId,
       agent: 'codex',
@@ -736,7 +742,7 @@ test(
       acceptanceCriteria: 'Unit tests pass',
       requestId: randomUUID(),
     });
-    const dispB2 = await client.dispatchMatterSession({
+    const dispB2 = await clientApi.dispatchMatterSession({
       matterId: matter.id,
       supervisorSessionId: midId,
       agent: 'codex',
@@ -751,7 +757,9 @@ test(
     const b2Native = dispB2.receipt.nativeId;
     assert.ok(dispB1.delegation && dispB2.delegation);
 
-    const initial = (await client.mattersWorkspace()).bindings.find((b) => b.sessionId === b1Id)!;
+    const initial = (await clientApi.mattersWorkspace()).bindings.find(
+      (b) => b.sessionId === b1Id,
+    )!;
     assert.equal(initial.workState, 'active');
     assert.equal(initial.summary, 'Implement B1');
     assert.equal(initial.indexedBy, 'dispatch');
@@ -759,7 +767,7 @@ test(
     // 1. DAG cycle guard: direct & transitive cycles rejected with 409 delegation_cycle
     await assert.rejects(
       () =>
-        client.createDelegation({
+        clientApi.createDelegation({
           matterId: matter.id,
           supervisorSessionId: b1Id,
           childSessionId: topId,
@@ -770,7 +778,7 @@ test(
     );
     await assert.rejects(
       () =>
-        client.createDelegation({
+        clientApi.createDelegation({
           matterId: matter.id,
           supervisorSessionId: midId,
           childSessionId: midId,
@@ -783,7 +791,7 @@ test(
     // 2. Native waiting-approval transparency
     mock.setActivity(b1Native, 'waiting-approval');
     await waitFor(async () => {
-      const ws = await client.mattersWorkspace();
+      const ws = await clientApi.mattersWorkspace();
       return (
         ws.delegations.find((d) => d.id === dispB1.delegation!.id)?.status === 'waiting-approval'
       );
@@ -813,7 +821,7 @@ test(
       'Top M must NOT be woken prematurely while Mid A still has open child delegations',
     );
 
-    const afterCallback = (await client.getMatter(matter.id)).members.find(
+    const afterCallback = (await clientApi.getMatter(matter.id)).members.find(
       (m) => m.sessionId === b1Id,
     )!;
     assert.ok(afterCallback.lastDigest?.includes('B1 completed'));
@@ -821,15 +829,17 @@ test(
     assert.equal(afterCallback.indexStatus, 'stale');
     assert.equal(afterCallback.dirty, true);
     // 5. Mid A accepts B1 & B2 (marks both completed) and completes its turn -> bubbles up and wakes Top M!
-    await client.updateDelegation(dispB1.delegation.id, {
+    await clientApi.updateDelegation(dispB1.delegation.id, {
       status: 'completed',
       lastSummary: 'Accepted',
     });
-    const accepted = (await client.getMatter(matter.id)).members.find((m) => m.sessionId === b1Id)!;
+    const accepted = (await clientApi.getMatter(matter.id)).members.find(
+      (m) => m.sessionId === b1Id,
+    )!;
     assert.equal(accepted.workState, 'done');
     assert.equal(accepted.lastDigest, 'Accepted');
     assert.equal(accepted.indexStatus, 'stale');
-    await client.updateDelegation(dispB2.delegation.id, { status: 'completed' });
+    await clientApi.updateDelegation(dispB2.delegation.id, { status: 'completed' });
     mock.setActivity(midRec.nativeId, 'idle', {
       assistantReply: 'Verified B1 & B2; both subsystems are ready.',
     });
@@ -842,13 +852,13 @@ test(
     assert.equal(parsedTopCb.items[0].delegationId, delMA.id);
     assert.match(topRec.received[0], /Verified B1 & B2/);
 
-    await client.updateDelegation(delMA.id, { status: 'completed' });
+    await clientApi.updateDelegation(delMA.id, { status: 'completed' });
     assert.equal(
-      (await client.getMatter(matter.id)).members.find((m) => m.sessionId === midId)?.workState,
+      (await clientApi.getMatter(matter.id)).members.find((m) => m.sessionId === midId)?.workState,
       'active',
     );
     // 6. Coordinator MCP session_send does NOT pause delegation, whereas direct human send DOES!
-    const delMC = await client.createDelegation({
+    const delMC = await clientApi.createDelegation({
       matterId: matter.id,
       supervisorSessionId: topId,
       childSessionId: workerCId,
@@ -860,7 +870,7 @@ test(
       requestId: randomUUID(),
     });
     assert.ok(mcpSendRes);
-    let wsAfterMcp = await client.mattersWorkspace();
+    let wsAfterMcp = await clientApi.mattersWorkspace();
     assert.equal(
       wsAfterMcp.delegations.find((d) => d.id === delMC.id)?.status,
       'active',
@@ -873,12 +883,12 @@ test(
       { env: { ...process.env, PIER_PORT: new URL(base).port, PIER_STATE_DIR: dir } },
     );
     assert.equal(
-      (await client.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
+      (await clientApi.mattersWorkspace()).delegations.find((d) => d.id === delMC.id)?.status,
       'active',
     );
     // Direct human send pauses auto-callback!
     await client.send(workerCId, 'Human stepping in directly', randomUUID());
-    const wsAfterHuman = await client.mattersWorkspace();
+    const wsAfterHuman = await clientApi.mattersWorkspace();
     assert.equal(
       wsAfterHuman.delegations.find((d) => d.id === delMC.id)?.status,
       'paused-by-human',
@@ -894,7 +904,7 @@ test(
     );
 
     // 7. Circuit breaker (maxAutoRounds: 1) & explicit escalation
-    const delMD = await client.createDelegation({
+    const delMD = await clientApi.createDelegation({
       matterId: matter.id,
       supervisorSessionId: topId,
       childSessionId: workerDId,
@@ -912,10 +922,12 @@ test(
     mock.setActivity(workerD.nativeId, 'running');
     mock.setActivity(workerD.nativeId, 'idle', { assistantReply: 'Attempt 2 output.' });
     await waitFor(async () => {
-      const ws = await client.mattersWorkspace();
+      const ws = await clientApi.mattersWorkspace();
       return ws.delegations.find((d) => d.id === delMD.id)?.status === 'needs-human';
     });
-    const tripped = (await client.mattersWorkspace()).delegations.find((d) => d.id === delMD.id)!;
+    const tripped = (await clientApi.mattersWorkspace()).delegations.find(
+      (d) => d.id === delMD.id,
+    )!;
     assert.match(tripped.escalation?.reason ?? '', /熔断/);
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(
@@ -925,7 +937,7 @@ test(
     );
 
     // 8. Explicit escalation to human
-    const escalated = await client.escalateDelegation(delMA.id, {
+    const escalated = await clientApi.escalateDelegation(delMA.id, {
       reason: '需要确认是否保留旧版 API 兼容',
       options: ['保留兼容层', '直接移除'],
       toHuman: true,
@@ -959,32 +971,34 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
   });
   const service = new PierService([{ adapter: mock.adapter, source: dir }], () => true);
   const journal = new SendJournal(dir);
-  const daemon = buildServer({ service, journal, extensions: [createMattersExtension()] });
+  const daemon = buildServer({ service, journal, plugins: [createMattersPlugin()] });
   const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
   t.after(async () => {
     await daemon.close();
     await rm(dir, { recursive: true, force: true });
   });
   const client = new PierClient({ baseUrl: base, token: journal.token });
-  const root = await client.createMatter({ title: 'Root' });
-  const sub = await client.createMatter({ title: 'Branch', parentId: root.id });
-  const leaf = await client.createMatter({ title: 'Leaf', parentId: sub.id });
+  const clientApi = new MattersClient(client);
+  const root = await clientApi.createMatter({ title: 'Root' });
+  const sub = await clientApi.createMatter({ title: 'Branch', parentId: root.id });
+  const leaf = await clientApi.createMatter({ title: 'Leaf', parentId: sub.id });
   const ids = new Map((await client.list()).sessions.map((m) => [m.title, m.id]));
   const id = (name: string) => ids.get(name)!;
   for (const name of names) {
-    const binding = await client.assignSessionMatter(name === 'archive' ? leaf.id : root.id, {
+    const binding = await clientApi.assignSessionMatter(name === 'archive' ? leaf.id : root.id, {
       sessionId: id(name),
       role: name === 'lead' ? 'coordinator' : 'member',
     });
     assert.equal(binding.contextMode, name === 'lead' ? 'collaborate' : 'organize');
   }
   await assert.rejects(
-    () => client.dispatchMatterSession({ matterId: root.id, text: 'Task', goal: 'Goal', cwd: dir }),
+    () =>
+      clientApi.dispatchMatterSession({ matterId: root.id, text: 'Task', goal: 'Goal', cwd: dir }),
     (err: unknown) => err instanceof PierClientError && err.status === 400,
   );
   await assert.rejects(
     () =>
-      client.dispatchMatterSession({
+      clientApi.dispatchMatterSession({
         matterId: root.id,
         text: 'Task',
         goal: 'Goal',
@@ -992,8 +1006,8 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
       }),
     (err: unknown) => err instanceof PierClientError && err.status === 400,
   );
-  const note = client.updateMatterSessionIndex.bind(client);
-  assert.equal((await client.getMatter(root.id)).rosterSummary.unindexed, 8);
+  const note = clientApi.updateMatterSessionIndex.bind(clientApi);
+  assert.equal((await clientApi.getMatter(root.id)).rosterSummary.unindexed, 8);
   for (const input of [
     {},
     { tags: [' '] },
@@ -1019,7 +1033,7 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
     });
   for (const name of ['done', 'done stale']) await note(id(name), { workState: 'done' });
   await note(id('archive'), { workState: 'archived' });
-  const all = await client.getMatter(root.id, { includeDescendants: true });
+  const all = await clientApi.getMatter(root.id, { includeDescendants: true });
   assert.deepEqual(
     all.members.map((m) => m.title),
     ['running', 'waiting', 'stale', 'lead', 'active', 'fresh', 'done stale', 'done', 'archive'],
@@ -1036,7 +1050,7 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
     archived: 1,
     running: 2,
   });
-  const filtered = await client.getMatter(root.id, {
+  const filtered = await clientApi.getMatter(root.id, {
     query: 'STALE',
     onlyActive: true,
     includeDescendants: true,
@@ -1045,17 +1059,17 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
   assert.equal(filtered.members[0].title, 'stale');
   assert.equal(filtered.filters?.query, 'STALE');
   for (const query of ['test SUITE', 'Indexed', id('fresh')])
-    assert.equal((await client.getMatter(root.id, { query })).members[0].sessionId, id('fresh'));
+    assert.equal((await clientApi.getMatter(root.id, { query })).members[0].sessionId, id('fresh'));
   assert.equal(
-    (await client.getMatter(root.id, { query: 'leaf', includeDescendants: true })).members[0]
+    (await clientApi.getMatter(root.id, { query: 'leaf', includeDescendants: true })).members[0]
       .matterId,
     leaf.id,
   );
-  assert.equal((await client.getMatter(root.id, { query: dir })).members.length, 8);
+  assert.equal((await clientApi.getMatter(root.id, { query: dir })).members.length, 8);
   mock.setActivity(records[2].nativeId, 'idle', { assistantReply: 'Update' });
   await waitFor(
     async () =>
-      (await client.getMatter(root.id, { query: 'Indexed' })).members[0].indexStatus === 'stale',
+      (await clientApi.getMatter(root.id, { query: 'Indexed' })).members[0].indexStatus === 'stale',
   );
   assert.equal((await note(id('fresh'), { tags: [] })).dirty, true);
   assert.equal((await note(id('fresh'), { summary: 'Updated' })).indexStatus, 'fresh');
@@ -1064,7 +1078,7 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
   const links = [];
   for (const name of ['lead', 'active'])
     links.push(
-      await client.createDelegation({
+      await clientApi.createDelegation({
         matterId: root.id,
         supervisorSessionId: id(name),
         childSessionId: id('fresh'),
@@ -1072,8 +1086,8 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
       }),
     );
   for (const [i, link] of links.entries()) {
-    await client.updateDelegation(link.id, { status: 'completed', lastSummary: 'Outcome' });
-    const child = (await client.getMatter(root.id, { query: 'Outcome' })).members[0];
+    await clientApi.updateDelegation(link.id, { status: 'completed', lastSummary: 'Outcome' });
+    const child = (await clientApi.getMatter(root.id, { query: 'Outcome' })).members[0];
     assert.equal(child.workState, i === 0 ? 'active' : 'done');
   }
 });
@@ -1087,7 +1101,7 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const daemon = buildServer({
     service,
     journal,
-    extensions: [createMattersExtension({ coalesceMs: 60 })],
+    plugins: [createMattersPlugin({ coalesceMs: 60 })],
   });
   const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
   const port = new URL(base).port;
@@ -1106,6 +1120,12 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     await rm(dir, { recursive: true, force: true });
   });
   await mcp.connect(transport);
+  assert.equal((await mcp.listTools()).tools.length, 25);
+  await execFileAsync(
+    process.execPath,
+    [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
+    { env },
+  );
   const call = async (name: string, args: Record<string, unknown>) =>
     CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
 
@@ -1381,10 +1401,11 @@ test(
       service,
       journal,
       webRoot: webDistDir,
-      extensions: [createMattersExtension({ coalesceMs: 60 })],
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
     });
     const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
     const client = new PierClient({ baseUrl: base, token: journal.token });
+    const clientApi = new MattersClient(client);
 
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
@@ -1396,22 +1417,22 @@ test(
     });
 
     // Seed Root Matter -> Sub Matter, shared memory, and collaborating sessions across the tree
-    const root = await client.createMatter({ title: 'AI Pier Dev', summary: 'Core workspace' });
-    await client.upsertMatterMemory(root.id, {
+    const root = await clientApi.createMatter({ title: 'AI Pier Dev', summary: 'Core workspace' });
+    await clientApi.upsertMatterMemory(root.id, {
       key: 'design',
       title: 'Architecture Note',
       content: 'Keep native sessions clean.',
     });
-    const sub = await client.createMatter({ title: 'Matters Feature', parentId: root.id });
+    const sub = await clientApi.createMatter({ title: 'Matters Feature', parentId: root.id });
     const allSeeded = (await client.list()).sessions;
     const rootLeadId = allSeeded.find((s) => s.nativeId === rootLeadRec.nativeId)!.id;
     const subWorkerId = allSeeded.find((s) => s.nativeId === subWorkerRec.nativeId)!.id;
-    await client.assignSessionMatter(root.id, {
+    await clientApi.assignSessionMatter(root.id, {
       sessionId: rootLeadId,
       role: 'coordinator',
       contextMode: 'organize',
     });
-    await client.assignSessionMatter(sub.id, {
+    await clientApi.assignSessionMatter(sub.id, {
       sessionId: subWorkerId,
       role: 'member',
       contextMode: 'organize',
@@ -1423,22 +1444,37 @@ test(
       randomUUID(),
       {
         pierMcp: 'read-write',
-        matterContext: { matterId: sub.id, role: 'coordinator', contextMode: 'collaborate' },
+        pluginData: {
+          matters: { matterId: sub.id, role: 'coordinator', contextMode: 'collaborate' },
+        },
       },
     );
     assert.ok(createdLead.sessionId);
+    await clientApi.createDelegation({
+      matterId: sub.id,
+      supervisorSessionId: createdLead.sessionId,
+      childSessionId: subWorkerId,
+      goal: 'Verify status badges',
+    });
 
     const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    const loaded = new Set<string>();
+    page.on('response', (res) => {
+      if (res.ok()) loaded.add(new URL(res.url()).pathname);
+    });
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
 
     // 1. Both Matter tree AND standalone session sit side-by-side in Sidebar
     await page.waitForSelector('[data-testid="matter-tree"]');
+    assert.ok(loaded.has('/api/plugins/matters/web/entry.js'));
+    assert.ok(loaded.has('/api/plugins/matters/web/style.css'));
     const sidebarText = await page.locator('aside.sidebar').textContent();
     assert.match(sidebarText ?? '', /AI Pier Dev/);
     assert.match(sidebarText ?? '', /Matters Feature/);
     assert.match(sidebarText ?? '', /Standalone Debug Session/);
     assert.match(sidebarText ?? '', /独立会话/);
     assert.match(sidebarText ?? '', /主控/);
+    await page.locator('.matter-status-pill.is-active').waitFor();
 
     // 2. Open the collaborating coordinator session -> <pier-matter> XML is stripped from user bubble!
     await page.locator(`[data-session-id="${createdLead.sessionId}"]`).first().click();
@@ -1472,14 +1508,20 @@ test(
     const row = page.locator('.matter-member-item').filter({ hasText: 'Same Matter Worker' });
     await row.getByText('未索引', { exact: true }).waitFor();
     await row.getByRole('button', { name: '备注' }).click();
-    await row.getByLabel('会话摘要').fill('Reviewed UI');
+    const summary = row.getByLabel('会话摘要');
+    await summary.fill('Reviewed UI');
+    // A catalog update must not remount the drawer or reset the unsaved note.
+    await clientApi.updateMatter(sub.id, { title: 'Updated title' });
+    await page.locator('.matter-node-title').filter({ hasText: 'Updated title' }).waitFor();
+    assert.equal(await summary.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await summary.inputValue(), 'Reviewed UI');
     await row.getByLabel('会话标签').fill('Web,layout');
     await row.getByLabel('工作状态').selectOption('done');
     await row.getByRole('button', { name: '保存备注' }).click();
     await row.getByText('已索引', { exact: true }).waitFor();
     await row.getByText('layout', { exact: true }).waitFor();
     await row.getByText('已完成', { exact: true }).waitFor();
-    const saved = (await client.getMatter(sub.id, { query: 'layout' })).members[0];
+    const saved = (await clientApi.getMatter(sub.id, { query: 'layout' })).members[0];
     assert.equal(saved.summary, 'Reviewed UI');
     assert.deepEqual(saved.tags, ['Web', 'layout']);
     assert.equal(saved.workState, 'done');
@@ -1491,7 +1533,7 @@ test(
     await row.getByRole('button', { name: '设为主控' }).click();
     await row.getByText(/参与协作/).waitFor();
     assert.equal(
-      (await client.getMatter(sub.id, { query: 'layout' })).members[0].contextMode,
+      (await clientApi.getMatter(sub.id, { query: 'layout' })).members[0].contextMode,
       'collaborate',
     );
     // 5. Standalone session remains pure and has NO matter badge in header
@@ -1506,5 +1548,15 @@ test(
       'Standalone Debug Session',
     );
     assert.equal(await page.locator('[data-testid="thread-matter-badge"]').count(), 0);
+    await page.locator(`[data-matter-id="${sub.id}"] .matter-node-add`).first().click();
+    await page.getByTestId('new-session-matter-row').waitFor();
+    assert.equal(await page.getByLabel('所属事项', { exact: true }).inputValue(), sub.id);
+    assert.equal(await page.getByLabel('事项角色').inputValue(), 'coordinator');
+    assert.equal(await page.locator('.launch-mcp-toggle input').isChecked(), true);
+    await page.getByLabel('事项角色').selectOption('member');
+    await page.waitForFunction(
+      () =>
+        document.querySelector<HTMLSelectElement>('[aria-label="事项角色"]')?.value === 'member',
+    );
   },
 );

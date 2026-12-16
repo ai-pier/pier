@@ -279,6 +279,7 @@ export class EventStore {
     const row = this.db
       .prepare(
         `SELECT value AS revision,
+      (SELECT value FROM event_settings WHERE key='directory_revision') AS directoryRevision,
       COALESCE((SELECT value FROM event_settings WHERE key='catalog_completed'),'0') AS completed,
       (SELECT value FROM event_settings WHERE key='catalog_observed_at') AS observedAt,
       (SELECT value FROM event_settings WHERE key='catalog_reconciled_at') AS reconciledAt,
@@ -290,6 +291,7 @@ export class EventStore {
     if (!row) return;
     return {
       revision: Number(row.revision),
+      directoryRevision: Number(row.directoryRevision),
       completed: Number(row.completed),
       observedAt: typeof row.observedAt === 'string' ? row.observedAt : undefined,
       reconciledAt:

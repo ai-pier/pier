@@ -1,12 +1,17 @@
 import { open, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { PierError, replyImageLimits, type PierMcpAccess, type ReplyImage } from '@ai-pier/core';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
-import { agentToolInputs } from './agent-tools.ts';
+import { agentToolInputs, readTools } from './agent-tools.ts';
 import { imagesSchema } from './device-wire.ts';
 import { rasterType } from './raster.ts';
 
@@ -180,8 +185,39 @@ async function invoke(call: () => Promise<object>, operationId?: string): Promis
 
 /** Hosts and authentication live in the same PierClient used by the CLI and Web. stdout belongs to MCP. */
 export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): Promise<void> {
-  const server = new McpServer({ name: 'ai-pier', version: '0.1.0' });
-  server.registerTool(
+  const server = new Server({ name: 'ai-pier', version: '0.1.0' }, { capabilities: { tools: {} } });
+  const tools: Tool[] = [];
+  const calls = new Map<string, (input: Record<string, unknown>) => Promise<CallToolResult>>();
+  function registerTool<S extends z.ZodObject>(
+    name: string,
+    config: {
+      inputSchema: S;
+      title: string;
+      description: string;
+      annotations: Tool['annotations'];
+    },
+    run: (args: z.output<S>) => Promise<CallToolResult>,
+  ) {
+    if (access === 'read' && !readTools.has(name)) return;
+    tools.push({
+      ...config,
+      name,
+      inputSchema: z.toJSONSchema(config.inputSchema, {
+        target: 'draft-7',
+        io: 'input',
+      }) as Tool['inputSchema'],
+    });
+    calls.set(name, async (input) => {
+      const parsed = await config.inputSchema.safeParseAsync(input);
+      if (!parsed.success)
+        return result(
+          { error: { code: 'invalid_request', message: 'Invalid tool arguments' } },
+          true,
+        );
+      return run(parsed.data);
+    });
+  }
+  registerTool(
     'workspace_devices',
     {
       title: '查看工作区设备',
@@ -192,7 +228,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     },
     (args) => invoke(() => client.callAgentTool('workspace_devices', args)),
   );
-  server.registerTool(
+  registerTool(
     'sessions_find',
     {
       title: '查找会话',
@@ -204,7 +240,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('sessions_find', args)),
   );
 
-  server.registerTool(
+  registerTool(
     'session_read',
     {
       title: '读取原会话',
@@ -216,7 +252,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('session_read', args)),
   );
 
-  server.registerTool(
+  registerTool(
     'session_wait',
     {
       title: '等待会话到达目标状态',
@@ -228,7 +264,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('session_wait', args)),
   );
 
-  server.registerTool(
+  registerTool(
     'providers_list',
     {
       title: '列出可用模型通道与代理网关',
@@ -240,7 +276,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('providers_list', args)),
   );
 
-  server.registerTool(
+  registerTool(
     'provider_models',
     {
       title: '拉取通道上游可用模型列表',
@@ -252,7 +288,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('provider_models', args)),
   );
 
-  server.registerTool(
+  registerTool(
     'session_shares_list',
     {
       title: '查看会话的单会话分享链接',
@@ -263,312 +299,191 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     (args) => invoke(() => client.callAgentTool('session_shares_list', args)),
   );
 
-  server.registerTool(
-    'matters_list',
+  registerTool(
+    'session_send',
     {
-      title: '列出多级事项分组',
-      description: '列出工作区中的多级事项分组树（与独立会话平级存在，支持按 parentId 筛选）。',
-      inputSchema: agentToolInputs.matters_list,
-      annotations: readOnly,
-    },
-    (args) => invoke(() => client.callAgentTool('matters_list', args)),
-  );
-
-  server.registerTool(
-    'matter_context',
-    {
-      title: '按需拉取事项上下文、继承记忆与托管进度',
+      title: '向原会话发送消息',
       description:
-        '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、会话花名册与托管任务。先用 onlyActive、query、includeDescendants 筛选，再深读相关或有新进展的会话。',
-      inputSchema: agentToolInputs.matter_context,
-      annotations: readOnly,
+        '在用户授权的协作任务中，把文本或图片附件（通过 imagePaths 传本机图片绝对路径，支持跨设备转发）投递到选中的原生 Agent 会话。请描述问题、所需产出和发送方上下文。回执代表投递，使用 session_read 查看进展；投递状态不明确时，以同一 requestId 调用 operation_get 核对。',
+      inputSchema: mcpSendInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
-    (args) => invoke(() => client.callAgentTool('matter_context', args)),
+    (args) =>
+      invoke(async () => {
+        const images = await loadSessionSendImages(args.imagePaths, args.images);
+        if (!args.text.trim() && !images?.length) {
+          throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+        }
+        return client.callAgentTool('session_send', {
+          sessionId: args.sessionId,
+          text: args.text,
+          requestId: args.requestId,
+          ...(images?.length && { images }),
+          ...(args.settings && { settings: args.settings }),
+        });
+      }, args.requestId),
   );
 
-  if (access === 'read-write') {
-    server.registerTool(
-      'session_send',
-      {
-        title: '向原会话发送消息',
-        description:
-          '在用户授权的协作任务中，把文本或图片附件（通过 imagePaths 传本机图片绝对路径，支持跨设备转发）投递到选中的原生 Agent 会话。请描述问题、所需产出和发送方上下文。回执代表投递，使用 session_read 查看进展；投递状态不明确时，以同一 requestId 调用 operation_get 核对。',
-        inputSchema: mcpSendInput,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
+  registerTool(
+    'session_fork',
+    {
+      title: 'Fork 会话并切换模型通道',
+      description:
+        '保留原会话不变，基于原上下文 Fork 出一个新会话并可选切换到目标代理网关通道（settings.provider）与模型（settings.model）。Codex 支持零消息即时 Fork；Claude Code 需传首条 text。重发沿用同一 requestId 保持幂等。',
+      inputSchema: mcpForkInput,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
       },
-      (args) =>
-        invoke(async () => {
-          const images = await loadSessionSendImages(args.imagePaths, args.images);
-          if (!args.text.trim() && !images?.length) {
-            throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
-          }
-          return client.callAgentTool('session_send', {
-            sessionId: args.sessionId,
-            text: args.text,
-            requestId: args.requestId,
-            ...(images?.length && { images }),
-            ...(args.settings && { settings: args.settings }),
-          });
-        }, args.requestId),
-    );
+    },
+    (args) =>
+      invoke(async () => {
+        const images = await loadSessionSendImages(args.imagePaths, args.images);
+        return client.callAgentTool('session_fork', {
+          sessionId: args.sessionId,
+          requestId: args.requestId,
+          ...(args.text !== undefined && { text: args.text }),
+          ...(images?.length && { images }),
+          ...(args.settings && { settings: args.settings }),
+          ...(args.pierMcp && { pierMcp: args.pierMcp }),
+        });
+      }, args.requestId),
+  );
 
-    server.registerTool(
-      'session_fork',
-      {
-        title: 'Fork 会话并切换模型通道',
-        description:
-          '保留原会话不变，基于原上下文 Fork 出一个新会话并可选切换到目标代理网关通道（settings.provider）与模型（settings.model）。Codex 支持零消息即时 Fork；Claude Code 需传首条 text。重发沿用同一 requestId 保持幂等。',
-        inputSchema: mcpForkInput,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
+  registerTool(
+    'workspace_session_create',
+    {
+      title: '在指定设备新建协作会话',
+      description:
+        '在用户授权的编排或层级派发任务中，在指定在线设备（deviceId 取自 workspace_devices，agent 取自该设备的 creationAgents）上创建原生会话并发送首条任务消息，支持通过 settings 指定 provider 与 model。重发时沿用同一 requestId 保持幂等。',
+      inputSchema: agentToolInputs.workspace_session_create,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
       },
-      (args) =>
-        invoke(async () => {
-          const images = await loadSessionSendImages(args.imagePaths, args.images);
-          return client.callAgentTool('session_fork', {
-            sessionId: args.sessionId,
-            requestId: args.requestId,
-            ...(args.text !== undefined && { text: args.text }),
-            ...(images?.length && { images }),
-            ...(args.settings && { settings: args.settings }),
-            ...(args.pierMcp && { pierMcp: args.pierMcp }),
-          });
-        }, args.requestId),
-    );
+    },
+    (args) => invoke(() => client.callAgentTool('workspace_session_create', args), args.requestId),
+  );
 
-    server.registerTool(
-      'workspace_session_create',
-      {
-        title: '在指定设备新建协作会话',
-        description:
-          '在用户授权的编排或层级派发任务中，在指定在线设备（deviceId 取自 workspace_devices，agent 取自该设备的 creationAgents）上创建原生会话并发送首条任务消息，支持通过 settings 指定 provider 与 model。重发时沿用同一 requestId 保持幂等。',
-        inputSchema: agentToolInputs.workspace_session_create,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
-      },
-      (args) =>
-        invoke(() => client.callAgentTool('workspace_session_create', args), args.requestId),
-    );
+  registerTool(
+    'provider_probe',
+    {
+      title: '验证模型通道或草稿网关连通性',
+      description:
+        '探测已保存的 providerId 或未保存的草稿网关配置（wireApi + baseUrl + 可选凭据），返回连通状态、延迟与上游 /models 列表。',
+      inputSchema: agentToolInputs.provider_probe,
+      annotations: readOnly,
+    },
+    (args) => invoke(() => client.callAgentTool('provider_probe', args)),
+  );
 
-    server.registerTool(
-      'provider_probe',
-      {
-        title: '验证模型通道或草稿网关连通性',
-        description:
-          '探测已保存的 providerId 或未保存的草稿网关配置（wireApi + baseUrl + 可选凭据），返回连通状态、延迟与上游 /models 列表。',
-        inputSchema: agentToolInputs.provider_probe,
-        annotations: readOnly,
+  registerTool(
+    'provider_upsert',
+    {
+      title: '新增或更新自定义代理模型通道',
+      description:
+        '新增或更新自定义代理 API 网关配置（默认 verify: true 先向上游验证连通性与鉴权，通过后写入本机 0600 providers.json，绝不修改原生 CLI 配置；推荐使用 apiKeyEnv 引用环境变量）。扩展托管通道不可覆盖。',
+      inputSchema: agentToolInputs.provider_upsert,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
       },
-      (args) => invoke(() => client.callAgentTool('provider_probe', args)),
-    );
+    },
+    (args) => invoke(() => client.callAgentTool('provider_upsert', args)),
+  );
 
-    server.registerTool(
-      'provider_upsert',
-      {
-        title: '新增或更新自定义代理模型通道',
-        description:
-          '新增或更新自定义代理 API 网关配置（默认 verify: true 先向上游验证连通性与鉴权，通过后写入本机 0600 providers.json，绝不修改原生 CLI 配置；推荐使用 apiKeyEnv 引用环境变量）。扩展托管通道不可覆盖。',
-        inputSchema: agentToolInputs.provider_upsert,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
+  registerTool(
+    'provider_remove',
+    {
+      title: '删除自定义代理模型通道',
+      description: '删除指定 ID 的自定义代理模型通道（内置 native 与扩展通道不可删除）。',
+      inputSchema: agentToolInputs.provider_remove,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
-      (args) => invoke(() => client.callAgentTool('provider_upsert', args)),
-    );
+    },
+    (args) => invoke(() => client.callAgentTool('provider_remove', args)),
+  );
 
-    server.registerTool(
-      'provider_remove',
-      {
-        title: '删除自定义代理模型通道',
-        description: '删除指定 ID 的自定义代理模型通道（内置 native 与扩展通道不可删除）。',
-        inputSchema: agentToolInputs.provider_remove,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
+  registerTool(
+    'session_share_create',
+    {
+      title: '为单个会话创建密码分享链接',
+      description:
+        '为指定会话创建隔离的单会话密码分享链接（省略 password 时自动生成 12 位随机密码并返回），访客仅能访问该单个会话。',
+      inputSchema: agentToolInputs.session_share_create,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
       },
-      (args) => invoke(() => client.callAgentTool('provider_remove', args)),
-    );
+    },
+    (args) => invoke(() => client.callAgentTool('session_share_create', args)),
+  );
 
-    server.registerTool(
-      'session_share_create',
-      {
-        title: '为单个会话创建密码分享链接',
-        description:
-          '为指定会话创建隔离的单会话密码分享链接（省略 password 时自动生成 12 位随机密码并返回），访客仅能访问该单个会话。',
-        inputSchema: agentToolInputs.session_share_create,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: false,
-        },
+  registerTool(
+    'session_share_revoke',
+    {
+      title: '撤销单会话分享链接',
+      description: '立即撤销指定会话的某条分享链接，使访客令牌立即失效。',
+      inputSchema: agentToolInputs.session_share_revoke,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
       },
-      (args) => invoke(() => client.callAgentTool('session_share_create', args)),
-    );
+    },
+    (args) => invoke(() => client.callAgentTool('session_share_revoke', args)),
+  );
 
-    server.registerTool(
-      'session_share_revoke',
-      {
-        title: '撤销单会话分享链接',
-        description: '立即撤销指定会话的某条分享链接，使访客令牌立即失效。',
-        inputSchema: agentToolInputs.session_share_revoke,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('session_share_revoke', args)),
-    );
+  registerTool(
+    'operation_get',
+    {
+      title: '查询发送回执',
+      description: '根据业务 requestId 查询服务已登记的操作和原生回执。',
+      inputSchema: agentToolInputs.operation_get,
+      annotations: readOnly,
+    },
+    (args) => invoke(() => client.callAgentTool('operation_get', args), args.requestId),
+  );
 
-    server.registerTool(
-      'operation_get',
-      {
-        title: '查询发送回执',
-        description: '根据业务 requestId 查询服务已登记的操作和原生回执。',
-        inputSchema: agentToolInputs.operation_get,
-        annotations: readOnly,
-      },
-      (args) => invoke(() => client.callAgentTool('operation_get', args), args.requestId),
-    );
-
-    server.registerTool(
-      'matter_create',
-      {
-        title: '创建事项或子事项分组',
-        description:
-          '在根层或指定 parentId 下新建多级事项分组，支持配置自动推进轮次上限和自动唤醒策略。',
-        inputSchema: agentToolInputs.matter_create,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_create', args)),
-    );
-
-    server.registerTool(
-      'matter_session_note',
-      {
-        title: '更新事项会话索引',
-        description:
-          '深读或验收后回写短摘要、标签和工作状态。非空摘要默认使用当前会话更新时间，空摘要清除水位，空数组清除标签。仅写事项库。',
-        inputSchema: agentToolInputs.matter_session_note,
-        annotations: {
-          readOnlyHint: false,
-          idempotentHint: true,
-          destructiveHint: false,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_session_note', args)),
-    );
-
-    server.registerTool(
-      'matter_memory_upsert',
-      {
-        title: '沉淀或更新事项共享记忆',
-        description:
-          '将已确认的项目目标、仓库规范、架构决策或阶段结论按 key 写入事项共享记忆，供同组及下级子事项会话按需继承读取。',
-        inputSchema: agentToolInputs.matter_memory_upsert,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_memory_upsert', args)),
-    );
-
-    server.registerTool(
-      'matter_memory_delete',
-      {
-        title: '删除事项记忆条目',
-        description: '删除事项中已过时的指定 key 共享记忆条目。',
-        inputSchema: agentToolInputs.matter_memory_delete,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_memory_delete', args)),
-    );
-
-    server.registerTool(
-      'matter_dispatch',
-      {
-        title: '非阻塞派发事项子会话（支持多层递归托管）',
-        description:
-          '独立交付必须派发正式事项子会话，禁止用原生 subagent 替代。默认继承主控运行时、设备、工作目录及兼容配置，仅按用户要求或任务特长切换。childRole 可设 coordinator。完成后回调主控验收。',
-        inputSchema: agentToolInputs.matter_dispatch,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_dispatch', args), args.requestId),
-    );
-
-    server.registerTool(
-      'matter_delegate',
-      {
-        title: '管理托管关系、验收收口或转交负责人',
-        description:
-          '将已有会话纳入主控会话关注列表，或更新已有托管单（如验收通过设 status="completed"、恢复人工暂停设 status="active"、或传新的 supervisorSessionId 转交负责人）。强制 DAG 无环校验。',
-        inputSchema: agentToolInputs.matter_delegate,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_delegate', args)),
-    );
-
-    server.registerTool(
-      'matter_escalate',
-      {
-        title: '升级卡点至人工「待介入」或上级主控',
-        description:
-          '当遇到需求/架构拍板、高风险外部授权或无法自主解决的卡点时，整理背景原因与建议选项并升级；toHuman=true（默认）直接浮到工作台「待介入」等待人工处理。',
-        inputSchema: agentToolInputs.matter_escalate,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: false,
-        },
-      },
-      (args) => invoke(() => client.callAgentTool('matter_escalate', args)),
+  for (const { access: required, ...descriptor } of await client.listPluginAgentTools(access)) {
+    const { name } = descriptor;
+    if (
+      Object.hasOwn(agentToolInputs, name) ||
+      calls.has(name) ||
+      (access === 'read' && required !== 'read')
+    )
+      throw new Error('Invalid plugin tool: ' + name);
+    tools.push(descriptor as Tool);
+    calls.set(name, (args) =>
+      invoke(
+        () => client.callPluginAgentTool(name, args, access),
+        typeof args.requestId === 'string' ? args.requestId : undefined,
+      ),
     );
   }
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    const run = calls.get(params.name);
+    if (!run) return result({ error: { code: 'unknown_tool' } }, true);
+    return run(params.arguments ?? {});
+  });
   await server.connect(new StdioServerTransport());
 }

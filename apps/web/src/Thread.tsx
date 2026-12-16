@@ -1,10 +1,8 @@
+import { PluginSlot } from './plugin-host.ts';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
-  parseMatterCallbackEnvelope,
-  parseMatterEnvelope,
   parseMentionEnvelope,
   type Detail,
-  type MatterWorkspaceSnapshot,
   type ParsedSessionMention,
   type Session,
 } from '@ai-pier/core';
@@ -32,20 +30,24 @@ import {
 } from './transcript-viewport.ts';
 import { isDismissibleAttention } from './orchestration.ts';
 
-export function userPrompts(messages: Detail['messages']) {
+export function userPrompts(
+  messages: Detail['messages'],
+  transform: (text: string) => import('@ai-pier/core/plugin').BubblePresentation = (text) => ({
+    text,
+  }),
+) {
   return selectExchanges(messages).flatMap(({ prompt }) => {
     if (!prompt.length) return [];
     const raw = prompt
       .filter((m) => !m.presentation)
       .map((m) => m.text)
       .join(' ');
-    const callback = parseMatterCallbackEnvelope(raw);
-    if (callback.isCallback) {
-      return [{ id: prompt[0].id, text: `事项自动回调 (${callback.items.length})` }];
-    }
-    const m1 = parseMatterEnvelope(raw);
-    const mentions = parseMentionEnvelope(m1.text);
-    const text = parseMatterEnvelope(mentions.text).text.trim();
+    const outer = transform(raw);
+    const mentions = parseMentionEnvelope(outer.text);
+    const text =
+      (mentions.text === outer.text ? mentions.text : transform(mentions.text).text).trim() ||
+      outer.pills?.[0]?.label ||
+      '';
     return [{ id: prompt[0].id, text: text.slice(0, 120) || '附件' }];
   });
 }
@@ -258,10 +260,6 @@ export function ThreadHeader({
   showDevice = false,
   onOpenMesh,
   onShare,
-  mattersWorkspace,
-  onOpenMatter,
-  onAssignMatter,
-  onCreateMatter,
 }: {
   prompts: Prompts;
   session?: Session;
@@ -273,14 +271,9 @@ export function ThreadHeader({
   showDevice?: boolean;
   onOpenMesh?(sessionId: string): void;
   onShare?(session: Session): void;
-  mattersWorkspace?: MatterWorkspaceSnapshot;
-  onOpenMatter?(matterId: string): void;
-  onAssignMatter?(sessionId: string, matterId: string | null): void;
-  onCreateMatter?(): void;
 }) {
   const { locale, isEn } = useLocale();
   const directory = useRef<HTMLDetailsElement>(null);
-  const matterMenu = useRef<HTMLDetailsElement>(null);
   const header = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState(false);
 
@@ -312,13 +305,6 @@ export function ThreadHeader({
     sessionProviderId && sessionProviderId !== 'native'
       ? (providerLabels?.get(sessionProviderId) ?? sessionProviderId)
       : undefined;
-  const activeMatters = (mattersWorkspace?.matters ?? []).filter((m) => m.status === 'active');
-  const sessionBinding = session
-    ? mattersWorkspace?.bindings.find((b) => b.sessionId === session.id)
-    : undefined;
-  const sessionMatter = sessionBinding
-    ? activeMatters.find((m) => m.id === sessionBinding.matterId)
-    : undefined;
 
   return (
     <header className="thread-head" ref={header}>
@@ -353,23 +339,6 @@ export function ThreadHeader({
                   </button>
                 )}
                 {session.pierMcp && <CollaborationBadge access={session.pierMcp} />}
-                {sessionMatter && (
-                  <button
-                    type="button"
-                    className="matter-thread-pill"
-                    data-testid="thread-matter-badge"
-                    title={
-                      isEn
-                        ? `Open matter ${sessionMatter.title}`
-                        : `打开事项「${sessionMatter.title}」`
-                    }
-                    onClick={() => onOpenMatter?.(sessionMatter.id)}
-                  >
-                    <Icon name="folder" size={11} />
-                    <span>{sessionMatter.title}</span>
-                    {sessionBinding?.role === 'coordinator' && <em>{isEn ? 'Lead' : '主控'}</em>}
-                  </button>
-                )}
                 {proxyProviderLabel && (
                   <span
                     className="provider-pill"
@@ -385,70 +354,7 @@ export function ThreadHeader({
           </div>
 
           <div className="thread-head-actions">
-            {mattersWorkspace && onAssignMatter && (
-              <details className="head-menu" ref={matterMenu}>
-                <summary
-                  className="icon-button"
-                  aria-label={isEn ? 'Assign to matter' : '归入事项'}
-                  title={isEn ? 'Assign to matter' : '归入事项 / 事项管理'}
-                  data-testid="thread-matter-menu"
-                >
-                  <Icon name="folder" size={15} />
-                </summary>
-                <nav aria-label={isEn ? 'Matter actions' : '事项归属'}>
-                  {sessionMatter && onOpenMatter && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        matterMenu.current!.open = false;
-                        onOpenMatter(sessionMatter.id);
-                      }}
-                    >
-                      <small>工作台</small>
-                      <span>打开「{sessionMatter.title}」</span>
-                    </button>
-                  )}
-                  {activeMatters.map((m) => (
-                    <button
-                      type="button"
-                      key={m.id}
-                      disabled={sessionMatter?.id === m.id}
-                      onClick={() => {
-                        matterMenu.current!.open = false;
-                        onAssignMatter(session.id, m.id);
-                      }}
-                    >
-                      <small>{sessionMatter?.id === m.id ? '当前' : '归入'}</small>
-                      <span>{m.title}</span>
-                    </button>
-                  ))}
-                  {sessionMatter && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        matterMenu.current!.open = false;
-                        onAssignMatter(session.id, null);
-                      }}
-                    >
-                      <small>移出</small>
-                      <span>恢复为普通独立会话</span>
-                    </button>
-                  )}
-                  {onCreateMatter && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        matterMenu.current!.open = false;
-                        onCreateMatter();
-                      }}
-                    >
-                      <small>+</small>
-                      <span>新建事项分组…</span>
-                    </button>
-                  )}
-                </nav>
-              </details>
-            )}
+            <PluginSlot name="session.header.actions" context={{ session, isEn }} />
             {onShare && (
               <button
                 type="button"

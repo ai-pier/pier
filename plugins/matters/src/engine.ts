@@ -2,15 +2,17 @@ import { randomUUID } from 'node:crypto';
 import {
   PierError,
   extractMentionDigest,
-  formatMatterCallbackEnvelope,
-  matterLimits,
   type Activity,
-  type MatterCallbackEventItem,
-  type MatterDelegation,
   type PierEvent,
   type Session,
 } from '@ai-pier/core';
-import type { PierServerExtensionHost } from '@ai-pier/core/runtime';
+import {
+  formatMatterCallbackEnvelope,
+  matterLimits,
+  type MatterCallbackEventItem,
+  type MatterDelegation,
+} from './model.ts';
+import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStore } from './store.ts';
 
 const DIGEST_READ_TIMEOUT_MS = 4500;
@@ -39,18 +41,14 @@ function isTerminalTurnEvent(event: PierEvent): boolean {
 
 export class RecursiveDelegationEngine {
   private readonly store: MattersStore;
-  private readonly host: PierServerExtensionHost;
+  private readonly host: PierPluginServerHost;
   private readonly coalesceMs: number;
   private readonly activityBySession = new Map<string, Activity['state']>();
   private readonly flushTimers = new Map<string, NodeJS.Timeout>();
   private readonly flushing = new Set<string>();
   private closed = false;
 
-  constructor(
-    store: MattersStore,
-    host: PierServerExtensionHost,
-    options?: { coalesceMs?: number },
-  ) {
+  constructor(store: MattersStore, host: PierPluginServerHost, options?: { coalesceMs?: number }) {
     this.store = store;
     this.host = host;
     this.coalesceMs = options?.coalesceMs ?? 800;

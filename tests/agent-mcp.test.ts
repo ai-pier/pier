@@ -65,13 +65,6 @@ test(
       CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
     const { tools } = await mcp.listTools();
     const mutatingTools = new Set([
-      'matter_create',
-      'matter_delegate',
-      'matter_dispatch',
-      'matter_escalate',
-      'matter_memory_delete',
-      'matter_memory_upsert',
-      'matter_session_note',
       'provider_remove',
       'provider_upsert',
       'session_fork',
@@ -80,21 +73,8 @@ test(
       'session_share_revoke',
       'workspace_session_create',
     ]);
-    const nonIdempotentTools = new Set([
-      'matter_create',
-      'matter_escalate',
-      'session_share_create',
-    ]);
+    const nonIdempotentTools = new Set(['session_share_create']);
     assert.deepEqual(tools.map((t) => t.name).sort(), [
-      'matter_context',
-      'matter_create',
-      'matter_delegate',
-      'matter_dispatch',
-      'matter_escalate',
-      'matter_memory_delete',
-      'matter_memory_upsert',
-      'matter_session_note',
-      'matters_list',
       'operation_get',
       'provider_models',
       'provider_probe',

@@ -1,15 +1,8 @@
 import type {
   Agent,
-  CreateMatterContext,
-  Detail,
-  PierEvent,
-  PierMcpAccess,
   ProviderProbeResult,
   ProviderTranslator,
   ProviderWireApi,
-  Receipt,
-  ReplySettings,
-  SessionList,
   SessionMcpProvider,
   SessionProviderResolver,
 } from './index.ts';
@@ -18,7 +11,6 @@ import type { Binding } from './service.ts';
 export const runtimeProtocolVersion = 1;
 export const providerExtensionVersion = 1;
 export const cliExtensionVersion = 1;
-export const serverExtensionVersion = 1;
 
 export interface RuntimeContext {
   env: Readonly<NodeJS.ProcessEnv>;
@@ -106,87 +98,7 @@ export interface CliExtension {
   register(context: CliExtensionContext): void | Promise<void>;
 }
 
-/** Clean orthogonal hooks exposed by the Pier daemon to pluggable server extensions (matters, memory, orchestration). */
-export interface PierServerExtensionHost {
-  readonly stateDir: string;
-  /** Mount extension HTTP routes inside the authenticated Pier /api scope. */
-  registerRoutes(register: (api: unknown) => void): void;
-  /** Subscribe to Pier's durable native event stream (running/idle/approval/failed transitions). */
-  onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
-  /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
-  onHumanSend(listener: (sessionId: string) => void): () => void;
-  /** Notified after a new native session is created (local or remote). */
-  onSessionCreated(
-    listener: (info: {
-      sessionId: string;
-      agent: Agent;
-      cwd: string;
-      deviceId?: string;
-      requestId: string;
-      pierMcp?: PierMcpAccess;
-      matterContext?: CreateMatterContext;
-    }) => void | Promise<void>,
-  ): () => void;
-  /** Optional opt-in prompt transformer invoked ONLY when caller explicitly passes matterContext on session creation. */
-  registerCreatePromptContributor(
-    contributor: (input: {
-      text: string;
-      pierMcp?: PierMcpAccess;
-      matterContext: CreateMatterContext;
-    }) => Promise<string> | string,
-  ): void;
-  /**
-   * Optional opt-in prompt transformer invoked before dispatching a non-guest message to an existing session.
-   * Extensions MUST keep non-participating sessions untouched and use onDelivered for idempotent one-time markers.
-   */
-  registerSendPromptContributor(
-    contributor: (input: {
-      sessionId: string;
-      text: string;
-      requestId: string;
-      pierMcp?: PierMcpAccess;
-      isHumanSend: boolean;
-    }) =>
-      | Promise<{ text: string; onDelivered?(): void | Promise<void> }>
-      | { text: string; onDelivered?(): void | Promise<void> },
-  ): void;
-  /** Optional catalog revision bump so connected SSE clients refresh extension metadata cleanly. */
-  notifyWorkspaceChange(): void;
-  listSessions(): Promise<SessionList>;
-  readSession(sessionId: string, recentTurns?: number): Promise<Detail>;
-  /** Read the source-owned configuration for a new child without exposing transcript content. */
-  readSessionConfiguration(
-    sessionId: string,
-  ): Promise<Pick<Detail, 'session' | 'provider' | 'replySelection'>>;
-  /** Dispatch a system-originated callback message to a local or remote session without triggering human takeover. */
-  sendSystemMessage(sessionId: string, text: string, requestId: string): Promise<Receipt>;
-  /** Create a local or remote native session via Pier's standard creation pipeline. */
-  createSession(input: {
-    deviceId?: string;
-    agent: Agent;
-    cwd: string;
-    text: string;
-    requestId: string;
-    pierMcp?: PierMcpAccess;
-    settings?: ReplySettings;
-    matterContext?: CreateMatterContext;
-  }): Promise<Receipt>;
-  log(
-    level: 'debug' | 'info' | 'warn' | 'error',
-    msg: string,
-    fields?: Record<string, unknown>,
-  ): void;
-}
-
-/** Pluggable daemon extension contract (e.g., recursive matters, pluggable memory stores, coordinator engines). */
-export interface PierServerExtension {
-  protocolVersion: typeof serverExtensionVersion;
-  id: string;
-  label?: string;
-  register(host: PierServerExtensionHost): void | Promise<void>;
-  close?(): void | Promise<void>;
-}
-
+export * from './plugin.ts';
 export function runtimeStringOptions<K extends string>(
   options: RuntimeContext['options'],
   keys: readonly K[],

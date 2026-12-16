@@ -11,6 +11,7 @@ AI Pier 是**开放的多设备 Agent 指挥作战与会话协同底座**。以�
 | Topic / 主题                                                                                      | English                                                      | 简体中文                                               |
 | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------ |
 | **Workspace, Three Views & Single-Session Sharing** / 工作区、三大视角与单会话分享                | [workspace.en.md](./workspace.en.md)                         | [workspace.md](./workspace.md)                         |
+| **PierPlugin v1** / 全栈插件开发标准                                                              | [plugins.en.md](./plugins.en.md)                             | [plugins.md](./plugins.md)                             |
 | **Recursive Matters, Memory & Multi-Coordinator Delegation** / 多级事项分组、共享记忆与多主控托管 | [matters.en.md](./matters.en.md)                             | [matters.md](./matters.md)                             |
 | **Multi-Device Hub & Pairing** / 多设备汇总中心与配对                                             | [multi-device.en.md](./multi-device.en.md)                   | [multi-device.md](./multi-device.md)                   |
 | **Zero-Server Personal Hub (Tailscale)** / 零服务器个人多设备方案（Tailscale）                    | [zero-server-tailscale.en.md](./zero-server-tailscale.en.md) | [zero-server-tailscale.md](./zero-server-tailscale.md) |

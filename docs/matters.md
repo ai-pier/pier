@@ -2,9 +2,11 @@
 
 [English](./matters.en.md) · **简体中文** · [文档中心](./README.md) · [CLI、MCP 与 HTTP 参考](./api.md)
 
+Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 个。运行 `pier plugin add matters` 安装独立包 `@ai-pier/plugin-matters`。服务已运行时执行 `pier connect --restart`，再启动新的 MCP 连接。此时只读 9 个、读写 25 个。嵌入时显式传入 `createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。详见 [PierPlugin v1](./plugins.md)。
+
 当你在多个项目、多台设备上同时推进几十上百个 Agent 会话时，单一长会话会严重阻塞，而完全扁平的几十个独立会话又会导致上下文难以管理。
 
-**Matters（多级事项分组）** 是 AI Pier 内置的**可插拔扩展能力**：在保持 Pier Core 纯净、原生会话零污染的前提下，提供无限级事项树、可插拔继承共享记忆、同事项 `@` 优先共享，以及支持「多主会话」与「主会话托管主会话」的非阻塞递归编排。
+**Matters（多级事项分组）** 是按需安装的 **PierPlugin v1 插件**：在保持 Pier Core 纯净、原生会话零污染的前提下，提供无限级事项树、可插拔继承共享记忆、同事项 `@` 优先共享，以及支持「多主会话」与「主会话托管主会话」的非阻塞递归编排。
 
 ---
 
@@ -13,8 +15,8 @@
 1. **事项与独立会话平级并存**
    用户不被强制把所有对话放进事项。在左侧工作台，根级事项树与未归组的「独立会话」并排存在；尚未创建任何事项时，界面不增加任何多余元素。
 2. **可插拔扩展架构，零污染原生会话**
-   - 事项分组、记忆和托管引擎全部通过 [`PierServerExtension`](../packages/core/src/runtime.ts) 宿主钩子接入，所有状态独立存储在 `<stateDir>/matters.sqlite`，绝不修改 `pier.sqlite` 或原生 Agent 文件。
-   - 设置 `PIER_DISABLE_MATTERS=1`（或在嵌入式 Hub 中传 `extensions: []`）即可彻底卸载该扩展，原生能力完全不受影响。
+   - 事项分组、记忆和托管引擎全部通过 [`PierPlugin`](../packages/core/src/plugin.ts) 宿主钩子接入，所有状态独立存储在 `<stateDir>/matters.sqlite`，绝不修改 `pier.sqlite` 或原生 Agent 文件。
+   - 运行 `pier plugin remove matters` 并重启（或在嵌入式 Hub 中传 `plugins: []`）即可彻底卸载该扩展，原生能力完全不受影响。
    - **严格隔离注入边界**：
      - 独立会话（未归入事项）：**零注入**；
      - 归入事项但模式为 `organize`（普通成员默认）：**零注入**；
@@ -31,7 +33,7 @@
 
 - **父级向下自动继承**：读取任意子事项上下文（Web 抽屉、`pier matter show` 或 MCP `matter_context`）时，系统自动按「根事项 → 父事项 → 当前事项」顺序聚合祖先记忆（只读继承）与本事项自有记忆。
 - **按需拉取（Pull-first）**：`<pier-matter>` 中仅暴露 `memory_keys` 索引列表，绝不把长篇文档硬塞进每轮 prompt；Agent 按需调用 `matter_context` 拉取，并在吸收新背景或决策后通过 `matter_memory_upsert` 持续沉淀。
-- **可插拔记忆存储**：记忆读写抽象为 `MatterMemoryStore` 接口（默认内置 SQLite 实现 `SqliteMatterMemoryStore`），外部平台可在 `createMattersExtension({ memoryStore })` 中无缝替换为外部知识库、向量检索或企业记忆服务。
+- **可插拔记忆存储**：记忆读写抽象为 `MatterMemoryStore` 接口（默认内置 SQLite 实现 `SqliteMatterMemoryStore`），外部平台可在 `createMattersPlugin({ memoryStore })` 中无缝替换为外部知识库、向量检索或企业记忆服务。
 
 ---
 
@@ -122,13 +124,14 @@ pier matter escalate "$DELEGATION_ID" --reason "需确认是否保留旧接口�
 - 只读（`read` / `read-write`）：`matters_list`、`matter_context`
 - 读写编排（`read-write`）：`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_dispatch`、`matter_delegate`、`matter_escalate`
 
-所有 HTTP 路由挂载在管理员鉴权的 `/api/matters/*` 命名空间下（单会话分享访客默认拒绝 `403`）；在 `POST /api/sessions` 或 `POST /api/workspace/sessions` 中可选传入 `matterContext` 直接在事项内创建会话。
+所有 HTTP 路由挂载在管理员鉴权的 `/api/matters/*` 命名空间下（单会话分享访客默认拒绝 `403`）；在 `POST /api/sessions` 或 `POST /api/workspace/sessions` 中可选传入 `pluginData.matters` 直接在事项内创建会话。
 
 ### 4. 禁用与自定义记忆存储
 
 ```sh
-# 通过环境变量完全关闭事项扩展（/api/matters/* 返回 404，核心能力不受影响）
-PIER_DISABLE_MATTERS=1 pier serve
+# 移除插件并重启服务（/api/matters/* 返回 404，核心能力不受影响）
+pier plugin remove matters
+pier connect --restart
 ```
 
-在嵌入式 Hub（`@ai-pier/hub` / `buildServer`）中，可通过 `extensions: []` 关闭，或通过 `createMattersExtension({ memoryStore: customStore })` 注入自定义记忆后端。
+在嵌入式 Hub（`@ai-pier/hub` / `buildServer`）中，可通过 `plugins: []` 关闭，或通过 `createMattersPlugin({ memoryStore: customStore })` 注入自定义记忆后端。

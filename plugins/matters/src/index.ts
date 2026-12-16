@@ -1,8 +1,19 @@
+import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { registerCli } from './cli.ts';
+import { matterTools } from './tools.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   PierError,
   agentIdPattern,
+  pierMcpAccessModes,
+  type Agent,
+  type PierMcpAccess,
+  type ReplySettings,
+} from '@ai-pier/core';
+import {
+  readMatterContext,
   delegationStatuses,
   formatMatterEnvelope,
   matterContextModes,
@@ -10,7 +21,6 @@ import {
   matterMemoryKeyPattern,
   matterSessionRoles,
   matterStatuses,
-  pierMcpAccessModes,
   compareMatterTimestamps,
   computeMatterSessionIndexStatus,
   defaultMatterContextMode,
@@ -19,22 +29,19 @@ import {
   type MatterRosterSummary,
   type MatterContextFilter,
   type UpdateMatterSessionIndexInput,
-  type Agent,
   type CreateDelegationInput,
   type CreateMatterInput,
   type MatterContextSnapshot,
   type MatterDelegation,
   type MatterMemberSummary,
-  type PierMcpAccess,
-  type ReplySettings,
   type UpdateDelegationInput,
   type UpdateMatterInput,
   type UpsertMatterMemoryInput,
-} from '@ai-pier/core';
+} from './model.ts';
 import {
-  serverExtensionVersion,
-  type PierServerExtension,
-  type PierServerExtensionHost,
+  pluginProtocolVersion,
+  type PierPlugin,
+  type PierPluginServerHost,
 } from '@ai-pier/core/runtime';
 import { RecursiveDelegationEngine } from './engine.ts';
 import { MattersStore, type MatterMemoryStore } from './store.ts';
@@ -114,7 +121,7 @@ function selectRoster(roster: MatterMemberSummary[], filters: MatterContextFilte
 }
 
 type SupervisorConfiguration = Awaited<
-  ReturnType<PierServerExtensionHost['readSessionConfiguration']>
+  ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
 export function dispatchTarget(
@@ -142,36 +149,45 @@ export function dispatchTarget(
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
 }
 
-export interface MattersExtensionOptions {
+export interface MattersPluginOptions {
   memoryStore?: MatterMemoryStore;
   coalesceMs?: number;
 }
 
-export function createMattersExtension(options: MattersExtensionOptions = {}): PierServerExtension {
-  let store: MattersStore | undefined;
-  let engine: RecursiveDelegationEngine | undefined;
-  const unsubscribes: Array<() => void> = [];
-
+export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlugin {
   return {
-    protocolVersion: serverExtensionVersion,
+    protocolVersion: pluginProtocolVersion,
     id: 'matters',
-    label: 'Recursive Matters, Memory & Delegation',
-    register(host: PierServerExtensionHost) {
-      store = new MattersStore(host.stateDir, options.memoryStore);
-      engine = new RecursiveDelegationEngine(store, host, {
-        coalesceMs: options.coalesceMs,
-      });
-
-      const activeStore = store;
-      const activeEngine = engine;
+    name: 'Recursive Matters, Memory & Delegation',
+    description: 'Group sessions, share inherited memory and coordinate delegated work.',
+    version: manifest.version,
+    cli: registerCli,
+    skill: () => readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8'),
+    web: {
+      entryFile: fileURLToPath(new URL('entry.js', webRoot)),
+      cssFile: fileURLToPath(new URL('style.css', webRoot)),
+    },
+    server(host) {
+      const unsubscribes: Array<() => void> = [];
+      for (const tool of matterTools) host.registerAgentTool(tool);
+      const coalesceMs = options.coalesceMs ?? host.options.coalesceMs;
+      if (
+        coalesceMs !== undefined &&
+        (typeof coalesceMs !== 'number' || !Number.isFinite(coalesceMs) || coalesceMs < 0)
+      )
+        throw new Error('Invalid coalesceMs');
+      const store = new MattersStore(host.stateDir, options.memoryStore);
+      const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
 
       // 1. Subscribe cleanly to Pier's native event stream & human sends.
-      unsubscribes.push(host.onEvent((event) => activeEngine.handleEvent(event)));
-      unsubscribes.push(host.onHumanSend((sessionId) => activeEngine.handleHumanSend(sessionId)));
+      unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
+      unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
 
       // Validate before native creation. Only collaborating sessions receive a role pointer.
-      host.registerCreatePromptContributor(({ text, pierMcp, matterContext }) => {
-        const matter = activeStore.requireMatter(matterContext.matterId);
+      host.registerCreatePromptContributor(({ text, pierMcp, pluginData }) => {
+        const matterContext = readMatterContext(pluginData);
+        if (!matterContext) return text;
+        const matter = store.requireMatter(matterContext.matterId);
         if (matterContext.goal !== undefined && !matterContext.goal.trim())
           throw new PierError('invalid_request', '任务目标不能为空。', 400);
         if (
@@ -179,8 +195,8 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           'collaborate'
         )
           return text;
-        const ancestors = activeStore.ancestorChain(matter.id);
-        const memory = activeStore.effectiveMemory(matter.id);
+        const ancestors = store.ancestorChain(matter.id);
+        const memory = store.effectiveMemory(matter.id);
         const memoryKeys = [
           ...memory.ancestors.flatMap((g) => g.entries.map((e) => e.key)),
           ...memory.own.map((e) => e.key),
@@ -201,22 +217,22 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
       // 2b. One-time lazy introduction for existing sessions explicitly switched to collaborate mode.
       //     Standalone & organize-only sessions return unmodified text with ZERO injection.
       host.registerSendPromptContributor(({ sessionId, text, requestId, pierMcp }) => {
-        const binding = activeStore.getBinding(sessionId);
+        const binding = store.getBinding(sessionId);
         if (!binding || binding.contextMode !== 'collaborate') return { text };
-        const matter = activeStore.getMatter(binding.matterId);
+        const matter = store.getMatter(binding.matterId);
         if (!matter || matter.status !== 'active') return { text };
         const targetSig = `${binding.matterId}:${binding.role}`;
-        const intro = activeStore.getIntroductionState(sessionId);
+        const intro = store.getIntroductionState(sessionId);
         if (intro.signature === targetSig && intro.requestId !== requestId) {
           return { text };
         }
-        const ancestors = activeStore.ancestorChain(matter.id);
-        const memory = activeStore.effectiveMemory(matter.id);
+        const ancestors = store.ancestorChain(matter.id);
+        const memory = store.effectiveMemory(matter.id);
         const memoryKeys = [
           ...memory.ancestors.flatMap((g) => g.entries.map((e) => e.key)),
           ...memory.own.map((e) => e.key),
         ];
-        const openSupervised = activeStore.listDelegations({
+        const openSupervised = store.listDelegations({
           childSessionId: sessionId,
           onlyOpen: true,
         })[0];
@@ -234,7 +250,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
         return {
           text: enriched,
           onDelivered: () => {
-            activeStore.markSessionIntroduced(sessionId, targetSig, requestId);
+            store.markSessionIntroduced(sessionId, targetSig, requestId);
             host.notifyWorkspaceChange();
           },
         };
@@ -242,7 +258,8 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
 
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(
-        host.onSessionCreated(async ({ sessionId, requestId, matterContext }) => {
+        host.onSessionCreated(async ({ sessionId, requestId, pluginData }) => {
+          const matterContext = readMatterContext(pluginData);
           if (!matterContext) return;
           const role = matterContext.role ?? 'member';
           const contextMode = matterContext.contextMode ?? defaultMatterContextMode(role);
@@ -252,28 +269,24 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             ? (await host.listSessions()).sessions.find((s) => s.id === sessionId)
             : undefined;
           // A journal replay must not overwrite reviewed notes or reopen closed work.
-          if (activeStore.getBinding(sessionId)) return;
-          activeStore.assignSession(matterContext.matterId, {
+          if (store.getBinding(sessionId)) return;
+          store.assignSession(matterContext.matterId, {
             sessionId,
             role,
             contextMode,
           });
           if (goal)
-            activeStore.updateSessionIndex(sessionId, {
+            store.updateSessionIndex(sessionId, {
               summary: goal.slice(0, matterLimits.sessionSummaryChars),
               workState: 'active',
               indexedBy: 'dispatch',
               indexedSessionUpdatedAt: createdSession?.updatedAt ?? now,
             });
           if (contextMode === 'collaborate') {
-            activeStore.markSessionIntroduced(
-              sessionId,
-              `${matterContext.matterId}:${role}`,
-              requestId,
-            );
+            store.markSessionIntroduced(sessionId, `${matterContext.matterId}:${role}`, requestId);
           }
           if (matterContext.supervisorSessionId && goal) {
-            const existing = activeStore
+            const existing = store
               .listDelegations({
                 supervisorSessionId: matterContext.supervisorSessionId,
                 childSessionId: sessionId,
@@ -281,7 +294,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               })
               .find((d) => d.matterId === matterContext.matterId);
             if (!existing) {
-              const delegation = activeStore.createDelegation({
+              const delegation = store.createDelegation({
                 matterId: matterContext.matterId,
                 supervisorSessionId: matterContext.supervisorSessionId,
                 childSessionId: sessionId,
@@ -289,7 +302,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
                 acceptanceCriteria: matterContext.acceptanceCriteria,
                 maxAutoRounds: matterContext.maxAutoRounds,
               });
-              activeEngine.markChildRunning(delegation.id, sessionId);
+              engine.markChildRunning(delegation.id, sessionId);
             }
           }
           host.notifyWorkspaceChange();
@@ -303,25 +316,23 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
       ): Promise<MatterContextSnapshot> {
         const catalog = await host.listSessions();
         const sessionsById = new Map(catalog.sessions.map((s) => [s.id, s]));
-        const matter = activeStore.requireMatter(matterId);
-        const ancestors = activeStore.ancestorChain(matterId).map((a) => ({
+        const matter = store.requireMatter(matterId);
+        const ancestors = store.ancestorChain(matterId).map((a) => ({
           id: a.id,
           parentId: a.parentId,
           title: a.title,
           summary: a.summary,
         }));
-        const allMatters = activeStore.listMatters({ includeArchived: true });
-        const allBindings = activeStore.listBindings();
-        const allDelegations = activeStore.listDelegations();
+        const allMatters = store.listMatters({ includeArchived: true });
+        const allBindings = store.listBindings();
+        const allDelegations = store.listDelegations();
 
-        const scope = filters.includeDescendants
-          ? activeStore.subtreeIds(matterId)
-          : new Set([matterId]);
+        const scope = filters.includeDescendants ? store.subtreeIds(matterId) : new Set([matterId]);
         const titles = new Map(allMatters.map((m) => [m.id, m.title]));
         const directChildren = allMatters
           .filter((m) => m.parentId === matterId)
           .map((child) => {
-            const subtree = activeStore.subtreeIds(child.id);
+            const subtree = store.subtreeIds(child.id);
             const subBindings = allBindings.filter((b) => subtree.has(b.matterId));
             const subDelegations = allDelegations.filter((d) => subtree.has(d.matterId));
             return {
@@ -375,13 +386,13 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           });
 
         const delegations = allDelegations.filter((d) => d.matterId === matterId);
-        const focusBinding = focusSessionId ? activeStore.getBinding(focusSessionId) : undefined;
+        const focusBinding = focusSessionId ? store.getBinding(focusSessionId) : undefined;
 
         return {
           matter,
           ancestors,
           children: directChildren,
-          memory: activeStore.effectiveMemory(matterId),
+          memory: store.effectiveMemory(matterId),
           ...selectRoster(members, filters),
           delegations,
           ...(focusSessionId &&
@@ -401,7 +412,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
       host.registerRoutes((rawApi) => {
         const api = rawApi as FastifyInstance;
 
-        api.get('/matters/workspace', async () => activeStore.workspaceSnapshot());
+        api.get('/matters/workspace', async () => store.workspaceSnapshot());
 
         api.get<{ Querystring: { parentId?: string; includeArchived?: string } }>(
           '/matters',
@@ -426,7 +437,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
                   : req.query.parentId;
             const includeArchived =
               req.query.includeArchived === '1' || req.query.includeArchived === 'true';
-            return { matters: activeStore.listMatters({ parentId, includeArchived }) };
+            return { matters: store.listMatters({ parentId, includeArchived }) };
           },
         );
 
@@ -459,7 +470,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const matter = activeStore.createMatter(req.body);
+            const matter = store.createMatter(req.body);
             host.notifyWorkspaceChange();
             return matter;
           },
@@ -515,7 +526,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const matter = activeStore.updateMatter(req.params.matterId, req.body);
+            const matter = store.updateMatter(req.params.matterId, req.body);
             host.notifyWorkspaceChange();
             return matter;
           },
@@ -533,7 +544,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const deleted = activeStore.deleteMatter(req.params.matterId);
+            const deleted = store.deleteMatter(req.params.matterId);
             if (!deleted) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
             host.notifyWorkspaceChange();
             return { deleted: true, matterId: req.params.matterId };
@@ -580,7 +591,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             const { sessionId } = req.params;
             const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
             const input = { ...req.body };
-            if (!activeStore.getBinding(sessionId))
+            if (!store.getBinding(sessionId))
               throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
             if (input.summary?.trim() && input.indexedSessionUpdatedAt === undefined) {
               if (!live?.updatedAt)
@@ -591,7 +602,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
                 );
               input.indexedSessionUpdatedAt = live.updatedAt;
             }
-            const binding = activeStore.updateSessionIndex(sessionId, input);
+            const binding = store.updateSessionIndex(sessionId, input);
             host.notifyWorkspaceChange();
             return {
               binding,
@@ -613,7 +624,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const binding = activeStore.getBinding(req.params.sessionId);
+            const binding = store.getBinding(req.params.sessionId);
             if (!binding) return { bound: false, sessionId: req.params.sessionId };
             const context = await buildMatterContext(
               binding.matterId,
@@ -653,7 +664,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const binding = activeStore.assignSession(req.params.matterId, req.body);
+            const binding = store.assignSession(req.params.matterId, req.body);
             host.notifyWorkspaceChange();
             return binding;
           },
@@ -671,7 +682,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const unbound = activeStore.unassignSession(req.params.sessionId);
+            const unbound = store.unassignSession(req.params.sessionId);
             if (unbound) host.notifyWorkspaceChange();
             return { unbound, sessionId: req.params.sessionId };
           },
@@ -688,7 +699,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               },
             },
           },
-          async (req) => activeStore.effectiveMemory(req.params.matterId),
+          async (req) => store.effectiveMemory(req.params.matterId),
         );
 
         api.put<{
@@ -723,7 +734,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const entry = activeStore.upsertMemory(req.params.matterId, {
+            const entry = store.upsertMemory(req.params.matterId, {
               key: req.params.key,
               ...req.body,
             });
@@ -747,7 +758,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const deleted = activeStore.removeMemory(req.params.matterId, req.params.key);
+            const deleted = store.removeMemory(req.params.matterId, req.params.key);
             if (!deleted)
               throw new PierError('memory_not_found', '未找到指定的分组记忆条目。', 404);
             host.notifyWorkspaceChange();
@@ -779,10 +790,10 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const delegation = activeStore.createDelegation(req.body);
-            activeEngine.observeDelegationCreated(delegation);
+            const delegation = store.createDelegation(req.body);
+            engine.observeDelegationCreated(delegation);
             host.notifyWorkspaceChange();
-            return activeStore.requireDelegation(delegation.id);
+            return store.requireDelegation(delegation.id);
           },
         );
 
@@ -853,7 +864,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               maxAutoRounds,
               requestId = randomUUID(),
             } = req.body;
-            activeStore.requireMatter(matterId);
+            store.requireMatter(matterId);
             if (!goal.trim() || !text.trim())
               throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
             let lead: SupervisorConfiguration | undefined;
@@ -871,20 +882,22 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               text,
               requestId,
               pierMcp,
-              matterContext: {
-                matterId,
-                role: childRole,
-                contextMode: 'collaborate',
-                supervisorSessionId,
-                goal,
-                acceptanceCriteria,
-                maxAutoRounds,
+              pluginData: {
+                matters: {
+                  matterId,
+                  role: childRole,
+                  contextMode: 'collaborate',
+                  supervisorSessionId,
+                  goal,
+                  acceptanceCriteria,
+                  maxAutoRounds,
+                },
               },
             });
             const childSessionId = receipt.sessionId;
             let delegation: MatterDelegation | undefined;
             if (childSessionId && supervisorSessionId) {
-              delegation = activeStore
+              delegation = store
                 .listDelegations({ supervisorSessionId, childSessionId })
                 .find((d) => d.matterId === matterId);
             }
@@ -946,7 +959,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const delegation = activeStore.updateDelegation(req.params.delegationId, req.body);
+            const delegation = store.updateDelegation(req.params.delegationId, req.body);
             host.notifyWorkspaceChange();
             return delegation;
           },
@@ -990,7 +1003,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
               },
             },
           },
-          async (req) => activeEngine.escalate(req.params.delegationId, req.body),
+          async (req) => engine.escalate(req.params.delegationId, req.body),
         );
 
         api.delete<{ Params: { delegationId: string } }>(
@@ -1005,7 +1018,7 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
             },
           },
           async (req) => {
-            const deleted = activeStore.deleteDelegation(req.params.delegationId);
+            const deleted = store.deleteDelegation(req.params.delegationId);
             if (!deleted)
               throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
             host.notifyWorkspaceChange();
@@ -1013,13 +1026,20 @@ export function createMattersExtension(options: MattersExtensionOptions = {}): P
           },
         );
       });
-    },
-    close() {
-      for (const stop of unsubscribes.splice(0)) stop();
-      engine?.close();
-      engine = undefined;
-      store?.close();
-      store = undefined;
+      return {
+        close() {
+          for (const stop of unsubscribes.splice(0)) stop();
+          engine.close();
+          store.close();
+        },
+      };
     },
   };
 }
+export * from './model.ts';
+export * from './client.ts';
+export * from './tools.ts';
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const webRoot = new URL(manifest.pierWeb, import.meta.url);
+export const mattersPlugin = createMattersPlugin();
+export default mattersPlugin;

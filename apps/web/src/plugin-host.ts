@@ -1,0 +1,306 @@
+import { useQueryClient, QueryObserver, type QueryClient } from '@tanstack/react-query';
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
+import type { PierClient } from '@ai-pier/sdk';
+import type {
+  PierWebPluginHost,
+  PierWebState,
+  PierWebMount,
+  PierWebSlot,
+  PierWebSlotContexts,
+  BubblePresentation,
+  MentionRank,
+} from '@ai-pier/core/plugin';
+import { BubbleTransformer } from '@ai-pier/react';
+
+type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
+type Actions = Pick<PierWebPluginHost, 'selectSession' | 'openNewSession' | 'refreshCatalog'>;
+type Slot = { id: string; name: PierWebSlot; mount: PierWebMount<never> };
+function report(id: string) {
+  console.error('Pier web plugin failed', id);
+}
+function safely<T>(id: string, fn: () => T) {
+  try {
+    return fn();
+  } catch {
+    report(id);
+  }
+}
+function runtime() {
+  let version = 0;
+  const views = new Set<() => void>();
+  const listeners = new Set<() => void>();
+  const slots = new Set<Slot>();
+  const transformers = new Set<Callback<'registerBubbleTransformer'>>();
+  const rankers = new Set<Callback<'registerMentionRanker'>>();
+  const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
+  let state: PierWebState = { sessions: [], devices: [], runtimes: [] };
+  let actions: Actions;
+  function invalidate() {
+    version++;
+    views.forEach((fn) => fn());
+  }
+  function start(api: PierClient, cache: QueryClient) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stops = new Set<() => void>();
+    async function discover() {
+      const plugins = await api.plugins({ signal });
+      if (signal.aborted || !plugins.some((p) => p.web)) return;
+      for (const { id, web } of plugins) {
+        if (!web || signal.aborted) continue;
+        const cleanup = new Set<() => void>();
+        const stop = () => {
+          cleanup.forEach((fn) => safely(id, fn));
+          cleanup.clear();
+          stops.delete(stop);
+          invalidate();
+        };
+        stops.add(stop);
+        function add<T>(set: Set<T>, fn: T) {
+          if (signal.aborted) throw new Error('Workspace closed');
+          set.add(fn);
+          const remove = () => {
+            set.delete(fn);
+            cleanup.delete(remove);
+            invalidate();
+          };
+          cleanup.add(remove);
+          invalidate();
+          return remove;
+        }
+        try {
+          const { cssUrl, entryUrl } = web;
+          if (cssUrl) {
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = cssUrl;
+            link.onerror = () => report(id);
+            document.head.append(link);
+            cleanup.add(() => link.remove());
+          }
+          const module = await import(/* @vite-ignore */ entryUrl);
+          if (signal.aborted) return;
+          const host: PierWebPluginHost = {
+            request: api.requestJson.bind(api),
+            getState: () => state,
+            subscribe(fn) {
+              const cb = () => safely(id, fn);
+              listeners.add(cb);
+              const off = () => {
+                listeners.delete(cb);
+                cleanup.delete(off);
+              };
+              cleanup.add(off);
+              return off;
+            },
+            selectSession: (id) => actions.selectSession(id),
+            openNewSession: (opts) => actions.openNewSession(opts),
+            refreshCatalog: () => actions.refreshCatalog(),
+            invalidate,
+            registerSlot(name, mount) {
+              if ([...slots].some((s) => s.id === id && s.name === name))
+                throw new Error('Duplicate plugin slot');
+              return add(slots, { id, name, mount: mount as PierWebMount<never> });
+            },
+            registerBubbleTransformer: (fn) =>
+              add(transformers, (text) => safely(id, () => fn(text)) ?? { text }),
+            registerSidebarPartitioner: (fn) =>
+              add(
+                partitioners,
+                (sessions) => safely(id, () => fn(sessions)) ?? { hiddenSessionIds: [] },
+              ),
+            registerMentionRanker: (fn) =>
+              add(rankers, (opts) => safely(id, () => fn(opts)) ?? new Map()),
+          };
+          const dispose = await module.register(host);
+          if (typeof dispose === 'function') {
+            if (signal.aborted) dispose();
+            else cleanup.add(dispose);
+          }
+        } catch {
+          stop();
+          if (!signal.aborted) report(id);
+        }
+      }
+      if (signal.aborted) return;
+      function observe<T>(
+        key: string[],
+        load: (signal: AbortSignal) => Promise<T>,
+        adapt: (data: T) => Partial<PierWebState>,
+      ) {
+        const observer = new QueryObserver(cache, {
+          queryKey: key,
+          queryFn: ({ signal }) => load(signal),
+          retry: false,
+        });
+        function publish() {
+          const result = observer.getCurrentResult();
+          if (result.isError) report(key[0]);
+          if (!result.data) return;
+          state = { ...state, ...adapt(result.data) };
+          listeners.forEach((fn) => fn());
+        }
+        stops.add(observer.subscribe(publish));
+        publish();
+      }
+      observe(
+        ['devices'],
+        (signal) => api.devices({ signal }),
+        (data) => ({ devices: data.devices }),
+      );
+      observe(
+        ['runtimes', ''],
+        (signal) => api.runtimes({ signal }),
+        (runtimes) => ({ runtimes }),
+      );
+    }
+    void discover().catch(() => {
+      if (!signal.aborted) report('discovery');
+    });
+    return () => {
+      controller.abort();
+      stops.forEach((stop) => stop());
+    };
+  }
+  return {
+    start,
+    slots,
+    subscribe: (fn: () => void) => {
+      views.add(fn);
+      return () => {
+        views.delete(fn);
+      };
+    },
+    snapshot: () => version,
+    update(
+      next: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision'>,
+      commands: Actions,
+    ) {
+      actions = commands;
+      if (
+        next.sessions === state.sessions &&
+        next.selectedSessionId === state.selectedSessionId &&
+        next.catalogRevision === state.catalogRevision
+      )
+        return;
+      state = { ...state, ...next };
+      listeners.forEach((fn) => fn());
+    },
+    transform(raw: string): BubblePresentation {
+      let text = raw;
+      const pills: NonNullable<BubblePresentation['pills']> = [];
+      for (const fn of transformers) {
+        const result = fn(text);
+        text = result.text;
+        if (result.pills) pills.push(...result.pills);
+      }
+      return { text, pills };
+    },
+    ranks(context: Parameters<Callback<'registerMentionRanker'>>[0]) {
+      const ranks = new Map<string, MentionRank>();
+      for (const fn of rankers)
+        for (const [id, item] of fn(context))
+          ranks.set(id, { ...item, score: item.score + (ranks.get(id)?.score ?? 0) });
+      return ranks;
+    },
+    partition(sessions: PierWebState['sessions']) {
+      const hidden = new Set<string>(),
+        attention = new Set<string>(),
+        labels = new Map<string, string>();
+      let groups = false;
+      for (const fn of partitioners) {
+        const result = fn(sessions);
+        for (const id of result.hiddenSessionIds) hidden.add(id);
+        for (const id of result.attentionSessionIds ?? []) attention.add(id);
+        for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
+        groups ||= !!result.hasGroups;
+      }
+      return { hidden, attention, labels, groups: groups || !!hidden.size };
+    },
+  };
+}
+const Context = createContext(runtime());
+export function PluginProvider({
+  api,
+  state,
+  actions,
+  children,
+}: {
+  api?: PierClient;
+  state: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision'>;
+  actions: Actions;
+  children: React.ReactNode;
+}) {
+  const cache = useQueryClient();
+  const host = useMemo(runtime, [api]);
+  useLayoutEffect(() => host.update(state, actions));
+  useEffect(() => api && host.start(api, cache), [api, host, cache]);
+  const version = useSyncExternalStore(host.subscribe, host.snapshot);
+  const transform = useMemo(() => host.transform.bind(host), [version, host]);
+  return createElement(
+    Context.Provider,
+    { value: host },
+    createElement(BubbleTransformer.Provider, { value: transform }, children),
+  );
+}
+export function usePlugins() {
+  const host = useContext(Context);
+  const version = useSyncExternalStore(host.subscribe, host.snapshot);
+  return useMemo(() => ({ ...host, version }), [host, version]);
+}
+function Mount({ slot, context }: { slot: Slot; context: unknown }) {
+  const node = useRef<HTMLDivElement>(null);
+  const handle = useRef<ReturnType<Slot['mount']>>(undefined);
+  useLayoutEffect(() => {
+    handle.current = safely(slot.id, () => slot.mount(node.current!, context as never));
+    return () => {
+      safely(slot.id, () => handle.current?.dispose?.());
+      handle.current = undefined;
+    };
+  }, [slot]);
+  useLayoutEffect(() => {
+    safely(slot.id, () => handle.current?.update?.(context as never));
+  });
+  return createElement('div', {
+    ref: node,
+    style: { display: 'contents' },
+    'data-plugin': slot.id,
+  });
+}
+export function PluginSlot<K extends PierWebSlot>({
+  name,
+  context,
+}: {
+  name: K;
+  context: K extends 'new-session.fields'
+    ? Omit<PierWebSlotContexts['new-session.fields'], 'setPluginData'> & {
+        setPluginData(id: string, value: unknown): void;
+      }
+    : PierWebSlotContexts[K];
+}) {
+  const { slots } = usePlugins();
+  return [...slots]
+    .filter((slot) => slot.name === name)
+    .map((slot) =>
+      createElement(Mount, {
+        slot,
+        key: slot.id,
+        context:
+          'setPluginData' in context
+            ? {
+                ...context,
+                setPluginData: (value: unknown) => context.setPluginData(slot.id, value),
+              }
+            : context,
+      }),
+    );
+}

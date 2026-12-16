@@ -38,3 +38,5 @@ export {
   runningSparklePaths,
   workDisclosureLabel,
 } from './flow/run-presentation.ts';
+
+export { BubbleTransformer } from './flow/UserBubble.tsx';

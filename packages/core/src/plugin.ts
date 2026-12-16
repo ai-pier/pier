@@ -1,0 +1,214 @@
+import type {
+  Agent,
+  Detail,
+  Session,
+  RuntimeSource,
+  PierEvent,
+  PierMcpAccess,
+  Receipt,
+  ReplySettings,
+  SessionList,
+} from './index.ts';
+import type { CliExtensionContext } from './runtime.ts';
+export const pluginProtocolVersion = 1;
+export const pluginIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const pluginToolNamePattern = /^[a-z][a-z0-9_]{1,63}$/;
+export type PierPluginCliContext = CliExtensionContext;
+export interface PluginAgentToolDescriptor {
+  name: string;
+  title: string;
+  description: string;
+  access: PierMcpAccess;
+  inputSchema: Record<string, unknown>;
+  annotations?: {
+    title?: string;
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
+}
+export interface PluginAgentToolContext {
+  access: PierMcpAccess;
+  request(input: {
+    method: 'POST' | 'PATCH' | 'GET' | 'PUT' | 'DELETE';
+    url: string;
+    payload?: object;
+  }): Promise<object>;
+}
+export interface PluginAgentToolDefinition extends PluginAgentToolDescriptor {
+  handler(args: Record<string, unknown>, ctx: PluginAgentToolContext): object | Promise<object>;
+}
+export interface PierPluginWebAsset {
+  entryFile: string;
+  cssFile?: string;
+}
+export interface PierPlugin {
+  protocolVersion: typeof pluginProtocolVersion;
+  id: string;
+  name: string;
+  version?: string;
+  description?: string;
+  server?(
+    host: PierPluginServerHost,
+  ): void | { close?(): void | Promise<void> } | Promise<void | { close?(): void | Promise<void> }>;
+  cli?(context: PierPluginCliContext): void | Promise<void>;
+  skill?: string | (() => string | Promise<string>);
+  web?: PierPluginWebAsset;
+}
+export interface PierPluginSummary extends Pick<
+  PierPlugin,
+  'id' | 'name' | 'version' | 'description'
+> {
+  capabilities: { routes: boolean; mcpTools: number; cli: boolean; web: boolean; skill: boolean };
+  web?: { entryUrl: string; cssUrl?: string };
+}
+export interface PierPluginServerHost {
+  readonly stateDir: string;
+  readonly options: Readonly<Record<string, unknown>>;
+  registerAgentTool(tool: PluginAgentToolDefinition): void;
+  /** Mount extension HTTP routes inside the authenticated Pier /api scope. */
+  registerRoutes(register: (api: unknown) => void): void;
+  /** Subscribe to Pier's durable native event stream (running/idle/approval/failed transitions). */
+  onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
+  /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
+  onHumanSend(listener: (sessionId: string) => void): () => void;
+  /** Notified after a new native session is created (local or remote). */
+  onSessionCreated(
+    listener: (info: {
+      sessionId: string;
+      agent: Agent;
+      cwd: string;
+      deviceId?: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      pluginData?: Record<string, unknown>;
+    }) => void | Promise<void>,
+  ): () => void;
+  /** Validate the plugin’s creation data before dispatch. Return unmodified text for unrelated sessions. */
+  registerCreatePromptContributor(
+    contributor: (input: {
+      text: string;
+      pierMcp?: PierMcpAccess;
+      pluginData?: Record<string, unknown>;
+    }) => Promise<string> | string,
+  ): void;
+  /**
+   * Optional opt-in prompt transformer invoked before dispatching a non-guest message to an existing session.
+   * Extensions MUST keep non-participating sessions untouched and use onDelivered for idempotent one-time markers.
+   */
+  registerSendPromptContributor(
+    contributor: (input: {
+      sessionId: string;
+      text: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      isHumanSend: boolean;
+    }) =>
+      | Promise<{ text: string; onDelivered?(): void | Promise<void> }>
+      | { text: string; onDelivered?(): void | Promise<void> },
+  ): void;
+  /** Optional catalog revision bump so connected SSE clients refresh extension metadata cleanly. */
+  notifyWorkspaceChange(): void;
+  listSessions(): Promise<SessionList>;
+  readSession(sessionId: string, recentTurns?: number): Promise<Detail>;
+  /** Read the source-owned configuration for a new child without exposing transcript content. */
+  readSessionConfiguration(
+    sessionId: string,
+  ): Promise<Pick<Detail, 'session' | 'provider' | 'replySelection'>>;
+  /** Dispatch a system-originated callback message to a local or remote session without triggering human takeover. */
+  sendSystemMessage(sessionId: string, text: string, requestId: string): Promise<Receipt>;
+  /** Create a local or remote native session via Pier's standard creation pipeline. */
+  createSession(input: {
+    deviceId?: string;
+    agent: Agent;
+    cwd: string;
+    text: string;
+    requestId: string;
+    pierMcp?: PierMcpAccess;
+    settings?: ReplySettings;
+    pluginData?: Record<string, unknown>;
+  }): Promise<Receipt>;
+  log(
+    level: 'debug' | 'info' | 'warn' | 'error',
+    msg: string,
+    fields?: Record<string, unknown>,
+  ): void;
+}
+
+export interface PierWebState {
+  sessions: readonly Session[];
+  selectedSessionId?: string;
+  devices: readonly { id: string; name: string; online: boolean }[];
+  catalogRevision?: number;
+  runtimes: readonly RuntimeSource[];
+}
+export interface PierWebSlotContexts {
+  'sidebar.top': {
+    sessions: readonly Session[];
+    search: string;
+    triage: string;
+    hasActiveFilter: boolean;
+    isEn: boolean;
+    grouped: boolean;
+    dismissible: ReadonlySet<string>;
+    dismiss(session: Session): void;
+  };
+  'session.header.actions': { session: Session; isEn: boolean };
+  'new-session.fields': {
+    pluginData: Record<string, unknown>;
+    setPluginData(value: unknown): void;
+    busy: boolean;
+    enableMcp(): void;
+  };
+  overlay: Record<string, never>;
+}
+export type PierWebSlot = keyof PierWebSlotContexts;
+export type PierWebMount<C> = (
+  container: HTMLElement,
+  context: C,
+) => void | { update?(context: C): void; dispose?(): void };
+export interface BubblePresentation {
+  text: string;
+  pills?: Array<{ label: string; title?: string; tone?: string; sessionId?: string }>;
+}
+export interface MentionRank {
+  score: number;
+  label?: string;
+  search?: string;
+  highlight?: boolean;
+}
+export type MentionRanks = ReadonlyMap<string, MentionRank>;
+export interface PierWebPluginHost {
+  request<T>(path: string, init?: RequestInit): Promise<T>;
+  getState(): PierWebState;
+  subscribe(fn: () => void): () => void;
+  selectSession(id: string): void;
+  openNewSession(opts?: {
+    pluginData?: Record<string, unknown>;
+    titleHint?: string;
+    enableMcp?: boolean;
+  }): void;
+  refreshCatalog(): void;
+  invalidate(): void;
+  registerSlot<K extends PierWebSlot>(
+    name: K,
+    mount: PierWebMount<PierWebSlotContexts[K]>,
+  ): () => void;
+  registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
+  registerMentionRanker(
+    fn: (context: {
+      excludeSessionId?: string;
+      pluginData?: Record<string, unknown>;
+      isEn: boolean;
+    }) => MentionRanks,
+  ): () => void;
+  registerSidebarPartitioner(
+    fn: (sessions: readonly Session[]) => {
+      hiddenSessionIds: Iterable<string>;
+      attentionSessionIds?: Iterable<string>;
+      searchLabels?: ReadonlyMap<string, string>;
+      hasGroups?: boolean;
+    },
+  ): () => void;
+}

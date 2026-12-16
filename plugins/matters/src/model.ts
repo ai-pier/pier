@@ -1,4 +1,6 @@
-import type { Activity, Agent } from './index.ts';
+import { z } from 'zod';
+import { PierError } from '@ai-pier/core';
+import type { Activity, Agent } from '@ai-pier/core';
 
 export const matterStatuses = ['active', 'archived'] as const;
 export type MatterStatus = (typeof matterStatuses)[number];
@@ -563,4 +565,38 @@ export function parseMatterCallbackEnvelope(rawText: string): {
     items,
     body: rawText.slice(match[0].length).trim(),
   };
+}
+
+const matterContextSchema = z
+  .strictObject({
+    matterId: z.string().min(1).max(128).describe('目标事项分组 ID。'),
+    role: z
+      .enum(matterSessionRoles)
+      .optional()
+      .describe('角色：member（普通子会话）或 coordinator（主控会话）。'),
+    contextMode: z
+      .enum(matterContextModes)
+      .optional()
+      .describe('organize（仅归类，零注入）或 collaborate（开启事项协作上下文）。'),
+    supervisorSessionId: z.string().min(1).max(200).optional().describe('可选上级主控会话 ID。'),
+    goal: z.string().min(1).max(matterLimits.goalChars).optional().describe('委托子任务目标。'),
+    acceptanceCriteria: z
+      .string()
+      .max(matterLimits.acceptanceChars)
+      .optional()
+      .describe('子任务验收标准。'),
+    maxAutoRounds: z
+      .number()
+      .int()
+      .min(0)
+      .max(matterLimits.maxAutoRounds)
+      .optional()
+      .describe('自动推进打回上限（防死循环熔断）。'),
+  })
+  .optional();
+
+export function readMatterContext(data?: Record<string, unknown>): CreateMatterContext | undefined {
+  const result = matterContextSchema.safeParse(data?.matters);
+  if (!result.success) throw new PierError('invalid_request', 'Invalid pluginData.matters', 400);
+  return result.data;
 }

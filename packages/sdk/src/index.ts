@@ -1,22 +1,11 @@
+import type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
+export type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
 import { EventSource } from 'eventsource';
 export {
-  computeMatterSessionIndexStatus,
-  matterSessionWorkStates,
-  matterSessionIndexStatuses,
-  delegationStatuses,
   extractMentionDigest,
-  formatMatterCallbackEnvelope,
-  formatMatterEnvelope,
   formatMentionEnvelope,
   isPierTurnTerminal,
-  matterContextModes,
-  matterLimits,
-  matterMemoryKeyPattern,
-  matterSessionRoles,
-  matterStatuses,
   nativeProviderId,
-  parseMatterCallbackEnvelope,
-  parseMatterEnvelope,
   parseMentionEnvelope,
   providerIdPattern,
   providerWireApis,
@@ -30,41 +19,11 @@ export {
   shouldAutoSummarizeMention,
 } from '@ai-pier/core';
 export type {
-  AssignMatterSessionInput,
-  CreateDelegationInput,
-  CreateMatterContext,
-  CreateMatterInput,
-  DelegationStatus,
-  EffectiveMatterMemory,
-  InheritedMemoryGroup,
-  Matter,
-  MatterCallbackEventItem,
-  MatterContextMode,
-  MatterContextSnapshot,
-  MatterContextFilter,
-  MatterSessionIndexStatus,
-  UpdateMatterSessionIndexInput,
-  MatterDelegation,
-  MatterEnvelopeInfo,
-  MatterEscalation,
-  MatterMemberSummary,
-  MatterMemoryEntry,
-  MatterPolicy,
-  MatterSessionBinding,
-  MatterSessionRole,
-  MatterSessionWorkState,
-  MatterRosterSummary,
-  MatterStatus,
-  MatterWorkspaceSnapshot,
-  ParsedMatterEnvelope,
   ParsedSessionMention,
   ReplyImage,
   ResolvedSessionMention,
   SessionMention,
   SessionMentionMode,
-  UpdateDelegationInput,
-  UpdateMatterInput,
-  UpsertMatterMemoryInput,
 } from '@ai-pier/core';
 import type {
   CollaborationFilter,
@@ -77,10 +36,6 @@ import type {
 import type { Agent, PierEvent, ReplyImage } from '@ai-pier/core';
 import type {
   Approval,
-  AssignMatterSessionInput,
-  CreateDelegationInput,
-  CreateMatterContext,
-  CreateMatterInput,
   CreateSessionShareInput,
   Decision,
   Detail,
@@ -89,7 +44,6 @@ import type {
   DeviceEnrollResult,
   DevicePairCodeResult,
   DevicePairRedeemInput,
-  EffectiveMatterMemory,
   PierMcpAccess,
   DirectoryListing,
   HistoryPage,
@@ -97,15 +51,6 @@ import type {
   IssueSessionGrantInput,
   IssuedSessionGrant,
   LiveConversation,
-  Matter,
-  MatterContextSnapshot,
-  MatterContextFilter,
-  MatterSessionIndexStatus,
-  UpdateMatterSessionIndexInput,
-  MatterDelegation,
-  MatterMemoryEntry,
-  MatterSessionBinding,
-  MatterWorkspaceSnapshot,
   Operation,
   ProbeProviderDraftInput,
   ProviderProbeResult,
@@ -128,9 +73,6 @@ import type {
   ShareMode,
   ToolBody,
   ToolBodyRef,
-  UpdateDelegationInput,
-  UpdateMatterInput,
-  UpsertMatterMemoryInput,
   UpsertProviderInput,
 } from '@ai-pier/core';
 export { pierMcpServers } from './mcp-config.ts';
@@ -207,7 +149,7 @@ export interface CreateSessionOptions {
   settings?: ReplySettings;
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
-  matterContext?: CreateMatterContext;
+  pluginData?: Record<string, unknown>;
 }
 
 export interface ForkSessionOptions {
@@ -276,16 +218,7 @@ type AgentTool =
   | 'session_shares_list'
   | 'session_share_create'
   | 'session_share_revoke'
-  | 'operation_get'
-  | 'matters_list'
-  | 'matter_create'
-  | 'matter_context'
-  | 'matter_session_note'
-  | 'matter_memory_upsert'
-  | 'matter_memory_delete'
-  | 'matter_dispatch'
-  | 'matter_delegate'
-  | 'matter_escalate';
+  | 'operation_get';
 
 export interface PierSubscriptionOptions {
   after?: number;
@@ -345,6 +278,32 @@ export class PierClient {
       );
     }
     return res;
+  }
+  requestJson<T>(path: string, init: RequestInit = {}) {
+    if (!path.startsWith('/api/')) throw new Error('Expected an API path');
+    return this.request<T>(path, init);
+  }
+  plugins(options: { signal?: AbortSignal } = {}) {
+    return this.request<PierPluginSummary[]>('/api/plugins', options);
+  }
+  pluginAgentTools(access: PierMcpAccess) {
+    return this.request<PluginAgentToolDescriptor[]>(
+      '/api/agent/tools?access=' + encodeURIComponent(access),
+      {},
+    );
+  }
+  listPluginAgentTools(access: PierMcpAccess) {
+    return this.pluginAgentTools(access);
+  }
+  callPluginAgentTool(name: string, args: Record<string, unknown>, access: PierMcpAccess) {
+    return this.request<object>(
+      '/api/agent/tools/' + encodeURIComponent(name) + '?access=' + encodeURIComponent(access),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(args),
+      },
+    );
   }
   private async request<T>(path: string, init: RequestInit, omitAuth = false): Promise<T> {
     return (await this.response(path, init, false, omitAuth)).json() as Promise<T>;
@@ -741,7 +700,7 @@ export class PierClient {
       options && !Array.isArray(options)
         ? (options as CreateSessionOptions)
         : { images: options as readonly ReplyImage[] | undefined, settings: legacySettings };
-    const { images, settings, mentions, pierMcp, matterContext } = creation;
+    const { images, settings, mentions, pierMcp, pluginData } = creation;
     return this.request<Receipt>('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -754,7 +713,7 @@ export class PierClient {
         ...(settings && { settings }),
         ...(mentions?.length && { mentions }),
         ...(pierMcp && { pierMcp }),
-        ...(matterContext && { matterContext }),
+        pluginData,
       }),
     });
   }
@@ -900,7 +859,7 @@ export class PierClient {
     pierMcp?: PierMcpAccess;
     settings?: ReplySettings;
     mentions?: readonly SessionMention[];
-    matterContext?: CreateMatterContext;
+    pluginData?: Record<string, unknown>;
   }) {
     return this.workspaceTool<Receipt>('workspace_session_create', {
       ...input,
@@ -1073,200 +1032,5 @@ export class PierClient {
         requestId,
       );
     });
-  }
-  mattersWorkspace(options: { signal?: AbortSignal } = {}) {
-    return this.request<MatterWorkspaceSnapshot>('/api/matters/workspace', options);
-  }
-  async listMatters(
-    options: { parentId?: string | null; includeArchived?: boolean; signal?: AbortSignal } = {},
-  ) {
-    const params = new URLSearchParams();
-    if (options.parentId !== undefined) {
-      params.set('parentId', options.parentId === null ? 'root' : options.parentId);
-    }
-    if (options.includeArchived) params.set('includeArchived', '1');
-    const res = await this.request<{ matters: Matter[] }>(
-      '/api/matters' + (params.size ? '?' + params : ''),
-      { signal: options.signal },
-    );
-    return res.matters;
-  }
-  createMatter(input: CreateMatterInput, options: { signal?: AbortSignal } = {}) {
-    return this.request<Matter>('/api/matters', {
-      signal: options.signal,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-  }
-  getMatter(
-    matterId: string,
-    options: MatterContextFilter & { sessionId?: string; signal?: AbortSignal } = {},
-  ) {
-    const params = new URLSearchParams();
-    if (options.sessionId) params.set('sessionId', options.sessionId);
-    if (options.query) params.set('query', options.query);
-    if (options.onlyActive) params.set('onlyActive', '1');
-    if (options.includeDescendants) params.set('includeDescendants', '1');
-    return this.request<MatterContextSnapshot>(
-      '/api/matters/' + encodeURIComponent(matterId) + (params.size ? '?' + params : ''),
-      { signal: options.signal },
-    );
-  }
-  updateMatterSessionIndex(
-    sessionId: string,
-    input: UpdateMatterSessionIndexInput,
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<{
-      binding: MatterSessionBinding;
-      indexStatus: MatterSessionIndexStatus;
-      dirty: boolean;
-    }>('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/index', {
-      signal: options.signal,
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-  }
-  updateMatter(matterId: string, input: UpdateMatterInput, options: { signal?: AbortSignal } = {}) {
-    return this.request<Matter>('/api/matters/' + encodeURIComponent(matterId), {
-      signal: options.signal,
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-  }
-  deleteMatter(matterId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ deleted: boolean; matterId: string }>(
-      '/api/matters/' + encodeURIComponent(matterId),
-      { signal: options.signal, method: 'DELETE' },
-    );
-  }
-  sessionMatterContext(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<
-      ({ bound: true } & MatterContextSnapshot) | { bound: false; sessionId: string }
-    >('/api/matters/sessions/' + encodeURIComponent(sessionId) + '/context', options);
-  }
-  assignSessionMatter(
-    matterId: string,
-    input: AssignMatterSessionInput,
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<MatterSessionBinding>(
-      '/api/matters/' + encodeURIComponent(matterId) + '/sessions',
-      {
-        signal: options.signal,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-    );
-  }
-  unassignSessionMatter(sessionId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ unbound: boolean; sessionId: string }>(
-      '/api/matters/sessions/' + encodeURIComponent(sessionId),
-      { signal: options.signal, method: 'DELETE' },
-    );
-  }
-  getMatterMemory(matterId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<EffectiveMatterMemory>(
-      '/api/matters/' + encodeURIComponent(matterId) + '/memory',
-      options,
-    );
-  }
-  upsertMatterMemory(
-    matterId: string,
-    input: UpsertMatterMemoryInput,
-    options: { signal?: AbortSignal } = {},
-  ) {
-    const { key, ...body } = input;
-    return this.request<MatterMemoryEntry>(
-      '/api/matters/' + encodeURIComponent(matterId) + '/memory/' + encodeURIComponent(key),
-      {
-        signal: options.signal,
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      },
-    );
-  }
-  deleteMatterMemory(matterId: string, key: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ deleted: boolean; matterId: string; key: string }>(
-      '/api/matters/' + encodeURIComponent(matterId) + '/memory/' + encodeURIComponent(key),
-      { signal: options.signal, method: 'DELETE' },
-    );
-  }
-  createDelegation(input: CreateDelegationInput, options: { signal?: AbortSignal } = {}) {
-    return this.request<MatterDelegation>('/api/matters/delegations', {
-      signal: options.signal,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-  }
-  dispatchMatterSession(
-    input: {
-      matterId: string;
-      supervisorSessionId?: string;
-      agent?: Agent;
-      cwd?: string;
-      text: string;
-      goal: string;
-      acceptanceCriteria?: string;
-      childRole?: 'member' | 'coordinator';
-      deviceId?: string;
-      settings?: ReplySettings;
-      pierMcp?: PierMcpAccess;
-      maxAutoRounds?: number;
-      requestId?: string;
-    },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<{ receipt: Receipt; delegation?: MatterDelegation }>(
-      '/api/matters/dispatch',
-      {
-        signal: options.signal,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-    );
-  }
-  updateDelegation(
-    delegationId: string,
-    input: UpdateDelegationInput,
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<MatterDelegation>(
-      '/api/matters/delegations/' + encodeURIComponent(delegationId),
-      {
-        signal: options.signal,
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-    );
-  }
-  escalateDelegation(
-    delegationId: string,
-    input: { reason: string; options?: string[]; raisedBy?: string; toHuman?: boolean },
-    options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<MatterDelegation>(
-      '/api/matters/delegations/' + encodeURIComponent(delegationId) + '/escalate',
-      {
-        signal: options.signal,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-    );
-  }
-  deleteDelegation(delegationId: string, options: { signal?: AbortSignal } = {}) {
-    return this.request<{ deleted: boolean; delegationId: string }>(
-      '/api/matters/delegations/' + encodeURIComponent(delegationId),
-      { signal: options.signal, method: 'DELETE' },
-    );
   }
 }

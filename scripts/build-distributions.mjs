@@ -37,12 +37,7 @@ function run(command, args, cwd, env = process.env) {
 
 async function includeNotices(inputs, baseDir, targetDir) {
   const roots = new Set();
-  const require = createRequire(new URL('../packages/react/package.json', import.meta.url));
-  for (const item of [
-    ...inputs,
-    require.resolve('quickjs-emscripten-core'),
-    require.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
-  ]) {
+  for (const item of inputs) {
     const path = await realpath(resolve(baseDir, item));
     const offset = path.lastIndexOf(sep + 'node_modules' + sep);
     if (offset < 0) continue;
@@ -291,6 +286,62 @@ await writeFile(
   ) + '\n',
 );
 
+const pluginRoot = join(root, 'plugins/matters');
+const pluginPkg = join(staging, 'plugin-matters');
+const pluginEntry = join(pluginRoot, 'src/index.ts');
+const pluginManifest = JSON.parse(await readFile(join(pluginRoot, 'package.json'), 'utf8'));
+const { metafile: pluginMetafile } = await build({
+  metafile: true,
+  absWorkingDir: root,
+  entryPoints: [pluginEntry],
+  outfile: join(pluginPkg, 'dist/index.js'),
+  platform: 'node',
+  format: 'esm',
+  target: 'node24',
+  bundle: true,
+  banner: {
+    js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url);',
+  },
+});
+const webInputs = JSON.parse(await readFile(join(pluginRoot, 'dist/web-inputs.json'), 'utf8'));
+await includeNotices(
+  [...Object.keys(pluginMetafile.inputs), ...webInputs.map((file) => resolve(pluginRoot, file))],
+  root,
+  pluginPkg,
+);
+const [pluginTypes] = generateDtsBundle(
+  [
+    {
+      filePath: pluginEntry,
+      libraries: {
+        inlinedLibraries: ['@ai-pier/core', '@ai-pier/sdk'],
+        importedLibraries: ['node:sqlite'],
+        allowedTypesLibraries: [],
+      },
+      output: { exportReferencedTypes: false },
+    },
+  ],
+  { preferredConfigPath: join(pluginRoot, 'tsconfig.package.json') },
+);
+await writeFile(join(pluginPkg, 'dist/index.d.ts'), pluginTypes);
+await cp(join(pluginRoot, 'dist/web'), join(pluginPkg, 'web'), { recursive: true });
+await copyFile(join(pluginRoot, 'SKILL.md'), join(pluginPkg, 'SKILL.md'));
+await writeFile(
+  join(pluginPkg, 'package.json'),
+  JSON.stringify(
+    {
+      name: pluginManifest.name,
+      version,
+      license: pluginManifest.license,
+      type: 'module',
+      pierWeb: '../web/',
+      exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+      engines: { node: '>=24.12' },
+    },
+    null,
+    2,
+  ) + '\n',
+);
 const reactRoot = join(root, 'packages/react');
 const reactManifest = JSON.parse(await readFile(join(reactRoot, 'package.json'), 'utf8'));
 const reactExternals = new Set(['react', 'react-dom', 'react/jsx-runtime']);
@@ -341,7 +392,16 @@ await writeFile(
   'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
 );
 await cp(join(reactRoot, 'licenses'), join(reactPkg, 'licenses'), { recursive: true });
-await includeNotices(Object.keys(reactMetafile.inputs), reactRoot, reactPkg);
+const reactRequire = createRequire(join(reactRoot, 'package.json'));
+await includeNotices(
+  [
+    ...Object.keys(reactMetafile.inputs),
+    reactRequire.resolve('quickjs-emscripten-core'),
+    reactRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
+  ],
+  reactRoot,
+  reactPkg,
+);
 await copyFile(join(reactRoot, 'README.md'), join(reactPkg, 'README.md'));
 await writeFile(
   join(reactPkg, 'package.json'),
@@ -376,7 +436,7 @@ run(node, ['build-package.mjs'], vueRoot, { ...process.env, PIER_PACKAGE_VERSION
 const vuePkg = join(vueRoot, 'dist/package');
 
 try {
-  for (const packageDir of [sdk, cli, core, hubPkg, reactPkg, vuePkg]) {
+  for (const packageDir of [sdk, cli, core, hubPkg, reactPkg, vuePkg, pluginPkg]) {
     await copyFile(join(root, 'LICENSE'), join(packageDir, 'LICENSE'));
     run('npm', ['pack', '--quiet', '--pack-destination', output], packageDir);
   }

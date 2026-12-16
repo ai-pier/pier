@@ -1,11 +1,10 @@
+import { createContext, useContext } from 'react';
+import type { BubblePresentation } from '@ai-pier/core/plugin';
+export const BubbleTransformer = createContext<(text: string) => BubblePresentation>((text) => ({
+  text,
+}));
 import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import {
-  parseMatterCallbackEnvelope,
-  parseMatterEnvelope,
-  parseMentionEnvelope,
-  type Message,
-  type ParsedSessionMention,
-} from '@ai-pier/core';
+import { parseMentionEnvelope, type Message, type ParsedSessionMention } from '@ai-pier/core';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
 
@@ -132,14 +131,12 @@ export function UserBubble({
     .join('\n');
   const card = cardReply(text);
   const rawBody = card?.text ?? text;
-  const callbackParsed = parseMatterCallbackEnvelope(rawBody);
-  const matterPass1 = parseMatterEnvelope(rawBody);
-  const parsed = parseMentionEnvelope(matterPass1.text);
-  const matterPass2 = matterPass1.matter
-    ? { text: parsed.text, matter: matterPass1.matter }
-    : parseMatterEnvelope(parsed.text);
-  const body = callbackParsed.isCallback ? '' : matterPass2.text;
-  const matterMeta = callbackParsed.isCallback ? undefined : matterPass2.matter;
+  const transform = useContext(BubbleTransformer);
+  const transformed = transform(rawBody);
+  const parsed = parseMentionEnvelope(transformed.text);
+  const inner = parsed.text === transformed.text ? undefined : transform(parsed.text);
+  const body = inner?.text ?? parsed.text;
+  const pills = [...(transformed.pills ?? []), ...(inner?.pills ?? [])];
   const mergedMentions: ParsedSessionMention[] = [];
   const seenIds = new Set<string>();
   for (const item of [...parsed.mentions, ...(explicitMentions ?? [])]) {
@@ -180,36 +177,6 @@ export function UserBubble({
       data-role="user"
       data-message-id={first.id}
     >
-      {callbackParsed.isCallback && (
-        <Disclosure label={`事项自动回调 · ${callbackParsed.items.length} 条下级进展`}>
-          <div className="flow-mention-bar" aria-label="回调涉及的子会话">
-            {callbackParsed.items.map((item) => {
-              const label = `${item.childTitle || item.childSessionId} · ${item.status}${item.rounds ? ` (${item.rounds})` : ''}`;
-              return onOpenMention ? (
-                <button
-                  key={item.delegationId || item.childSessionId}
-                  type="button"
-                  className="flow-mention-chip is-interactive"
-                  onClick={() =>
-                    onOpenMention({
-                      sessionId: item.childSessionId,
-                      title: item.childTitle || item.childSessionId,
-                    })
-                  }
-                >
-                  <span className="flow-mention-chip-label">{label}</span>
-                  {item.matterTitle && <small>{item.matterTitle}</small>}
-                </button>
-              ) : (
-                <span key={item.delegationId || item.childSessionId} className="flow-mention-chip">
-                  <span className="flow-mention-chip-label">{label}</span>
-                  {item.matterTitle && <small>{item.matterTitle}</small>}
-                </span>
-              );
-            })}
-          </div>
-        </Disclosure>
-      )}
       {(body || trailingMentions.length > 0) && (
         <div className="flow-user-bubble">
           {body && (
@@ -266,11 +233,21 @@ export function UserBubble({
         </Disclosure>
       )}
       <div className="flow-user-meta">
-        {matterMeta && (
-          <span className="flow-matter-tag" title={matterMeta.path ?? matterMeta.matterTitle}>
-            事项 · {matterMeta.matterTitle}
-            {matterMeta.role === 'coordinator' ? ' · 主控' : ''}
-          </span>
+        {pills.map(({ label, title, tone, sessionId }, index) =>
+          sessionId && onOpenMention ? (
+            <button
+              key={index}
+              className="flow-mention-chip is-interactive"
+              title={title}
+              onClick={() => onOpenMention({ sessionId, title: label })}
+            >
+              {label}
+            </button>
+          ) : (
+            <span key={index} data-tone={tone} className="flow-plugin-tag" title={title}>
+              {label}
+            </span>
+          ),
         )}
         {long && (
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
