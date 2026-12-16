@@ -166,6 +166,7 @@ test(
     await page.locator('.composer textarea').fill(input);
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await page.getByText('已汇总两个设备的结果。', { exact: true }).waitFor();
+    await page.getByTestId('sidebar-filter-toggle').click();
     await page.getByRole('combobox', { name: '筛选设备' }).click();
     await page.locator(`[role="option"][data-value="${node.store.id}"]`).click();
     await list.getByTestId('session-row').filter({ hasText: '核对构建' }).click();

@@ -535,15 +535,16 @@ test(
     );
     const rows = hubPage.getByTestId('session-row');
     const remoteRow = rows.and(hubPage.locator(`[data-session-id="${foreign.id}"]`));
+    await hubPage.getByTestId('sidebar-filter-toggle').click();
     const deviceFilter = hubPage.getByRole('combobox', { name: '筛选设备' });
     await remoteRow.getByTestId('session-device').getByText('Laptop', { exact: true }).waitFor();
-    await rows.getByTestId('session-device').getByText('中心设备', { exact: true }).waitFor();
+    assert.equal(
+      await rows.getByTestId('session-device').getByText('中心设备', { exact: true }).count(),
+      0,
+      'Local center rows must omit redundant 中心设备 badge in sidebar',
+    );
     await deviceFilter.click();
     await hubPage.locator(`[role="option"][data-value="${remote.store.id}"]`).click();
-    await rows
-      .getByTestId('session-device')
-      .getByText('中心设备', { exact: true })
-      .waitFor({ state: 'hidden' });
     assert.equal(await rows.count(), 1);
     await hubPage.getByRole('button', { name: '设备', exact: true }).click();
     await hubPage.getByRole('button', { name: '重命名', exact: true }).click();
@@ -564,7 +565,7 @@ test(
     await deviceFilter.click();
     await hubPage.locator('[role="option"][data-value="center"]').click();
     await remoteRow.waitFor({ state: 'hidden' });
-    await rows.getByTestId('session-device').getByText('中心设备', { exact: true }).waitFor();
+    assert.equal(await rows.count(), 1);
     await deviceFilter.click();
     await hubPage.locator('[role="option"][data-value="all"]').click();
     const replayFrom = lastCursor;

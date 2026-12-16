@@ -179,6 +179,7 @@ test(
     await dialog.getByRole('button', { name: '创建并发送' }).click();
     const transcript = page.getByTestId('transcript');
     await transcript.getByText('Start with independent runtime', { exact: true }).waitFor();
+    await page.getByTestId('sidebar-filter-toggle').click();
     await page.getByRole('button', { name: 'Workflow Runner', exact: true }).click();
     await page.getByTestId('reply-input').fill('Follow up from center');
     await page.getByTestId('send').click();

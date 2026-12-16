@@ -222,6 +222,7 @@ export interface SidebarSessionRowOptions {
   session: Session;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
+  muted?: boolean;
 }
 export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
@@ -230,6 +231,7 @@ export interface SidebarSessionRowHandle {
 export interface PierWebSlotContexts {
   'sidebar.top': {
     sessions: readonly Session[];
+    selectedSessionId?: string;
     search: string;
     triage: string;
     hasActiveFilter: boolean;
@@ -292,11 +294,15 @@ export interface PierWebPluginHost {
     }) => MentionRanks,
   ): () => void;
   registerSidebarPartitioner(
-    fn: (sessions: readonly Session[]) => {
+    fn: (
+      sessions: readonly Session[],
+      context?: { hasActiveFilter: boolean },
+    ) => {
       hiddenSessionIds: Iterable<string>;
       attentionSessionIds?: Iterable<string>;
       searchLabels?: ReadonlyMap<string, string>;
       hasGroups?: boolean;
+      suppressStandalone?: boolean;
     },
   ): () => void;
 }

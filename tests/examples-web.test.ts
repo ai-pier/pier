@@ -131,6 +131,7 @@ test(
     await summary.waitFor();
 
     // Filter by device & inspect Mac Agy App thread
+    await page.getByTestId('sidebar-filter-toggle').click();
     await page.getByRole('combobox', { name: '筛选设备' }).click();
     await page.locator('[role="option"][data-value="demo-mac"]').click();
     await page

@@ -94,6 +94,7 @@ export function Sidebar({
   const [search, setSearch] = useState('');
   const [triage, setTriage] = useState<TriageFilter>('all');
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [pluginRows, setPluginRows] = useState<
     Array<{ key: number; container: HTMLElement; options: SidebarSessionRowOptions }>
@@ -178,9 +179,14 @@ export function Sidebar({
   }, [sessions, issues]);
 
   const activeAgent = sourceNames.has(agent) ? agent : '';
+  const hasActiveFilter =
+    !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
 
   const plugins = usePlugins();
-  const partition = useMemo(() => plugins.partition(sessions), [sessions, plugins]);
+  const partition = useMemo(
+    () => plugins.partition(sessions, { hasActiveFilter }),
+    [sessions, plugins, hasActiveFilter],
+  );
 
   const isSessionAttention = (s: Session) =>
     isAttentionSession(s, dismissals) || partition.attention.has(s.id);
@@ -254,7 +260,7 @@ export function Sidebar({
   const partitioned = groupMode === 'none' && partition.groups;
   const standaloneFiltered = filtered.filter((s) => !partition.hidden.has(s.id));
   const hasMore = partitioned
-    ? standaloneFiltered.length > shown
+    ? !partition.suppressStandalone && standaloneFiltered.length > shown
     : groups.some((g) => g.items.length > shown);
 
   function renderSessionItemContent(s: Session, pills?: readonly SidebarSessionPill[]) {
@@ -295,7 +301,7 @@ export function Sidebar({
             {s.provider && s.provider !== 'native' && (
               <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>
             )}
-            {deviceEntries.size > 0 && (
+            {s.device && (
               <>
                 <DeviceBadge device={s.device} />
                 <span className="meta-sep" aria-hidden="true">
@@ -353,18 +359,22 @@ export function Sidebar({
       const s = row.options.session;
       const isDismissed = isSessionAttentionDismissed(s, dismissals);
       const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
-      const indentPx = row.options.indent ? Math.min(row.options.indent, 4) * 14 : 0;
+      const indentPx = row.options.indent ? Math.min(row.options.indent, 4) * 12 : 0;
       row.container.className =
         'session-item' +
         (canDismiss ? ' has-dismiss' : '') +
         (triage === 'attention' ? ' is-attention-mode' : '') +
-        (indentPx ? ' is-nested-session' : '');
+        (indentPx ? ' is-nested-session' : '') +
+        (row.options.muted ? ' is-muted-session' : '');
       row.container.style.paddingLeft = indentPx ? `${indentPx}px` : '';
     }
   }, [pluginRows, dismissals, onDismissAttention, triage]);
 
-  const hasActiveFilter =
-    !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
+  const secondaryFilterCount =
+    (activeAgent ? 1 : 0) + (activeDevice !== 'all' ? 1 : 0) + (groupMode !== 'none' ? 1 : 0);
+  const activeDeviceLabel =
+    activeDevice === 'center' ? centerLabel : deviceEntries.get(activeDevice)?.name;
+  const activeGroupLabel = groupOptions.find((opt) => opt.value === groupMode)?.label;
 
   return (
     <aside aria-label={isEn ? 'Session list' : '会话列表'} className="sidebar">
@@ -375,16 +385,6 @@ export function Sidebar({
             {!demo && <span className="count">{sessions.length}</span>}
           </h1>
           <div className="sidebar-actions">
-            <SelectMenu
-              variant="quiet"
-              align="end"
-              ariaLabel={isEn ? 'Group by' : '分组维度'}
-              testId="sidebar-group-select"
-              value={groupMode}
-              options={groupOptions}
-              minMenuWidth={168}
-              onChange={(next) => setGroupMode(next as GroupMode)}
-            />
             <button
               type="button"
               className="icon-button"
@@ -404,25 +404,47 @@ export function Sidebar({
           </div>
         </div>
 
-        <label className="search">
-          <span className="search-icon" aria-hidden="true">
-            <Icon name="search" size={13} />
-          </span>
-          <input
-            ref={searchRef}
-            type="search"
-            placeholder={isEn ? 'Search sessions, projects, or ID' : '搜索会话、项目或 ID'}
-            aria-label={isEn ? 'Search sessions' : '搜索会话'}
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setShown(100);
-            }}
-          />
-          <span className="search-kbd" aria-hidden="true">
-            ⌘K
-          </span>
-        </label>
+        <div className="search-row">
+          <label className="search">
+            <span className="search-icon" aria-hidden="true">
+              <Icon name="search" size={13} />
+            </span>
+            <input
+              ref={searchRef}
+              type="search"
+              placeholder={isEn ? 'Search sessions, projects, or ID' : '搜索会话、项目或 ID'}
+              aria-label={isEn ? 'Search sessions' : '搜索会话'}
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setShown(100);
+              }}
+            />
+            <span className="search-kbd" aria-hidden="true">
+              ⌘K
+            </span>
+          </label>
+          <button
+            type="button"
+            className={
+              'sidebar-filter-btn' +
+              (filtersOpen ? ' is-open' : '') +
+              (secondaryFilterCount > 0 ? ' has-active' : '')
+            }
+            data-testid="sidebar-filter-toggle"
+            aria-expanded={filtersOpen}
+            aria-label={isEn ? 'Filter & group sessions' : '筛选与分组'}
+            title={isEn ? 'Filter by runtime, device, or grouping' : '按来源、设备或维度筛选分组'}
+            onClick={() => setFiltersOpen((prev) => !prev)}
+          >
+            <Icon name="filter" size={13} />
+            {secondaryFilterCount > 0 && (
+              <span className="sidebar-filter-badge" aria-hidden="true">
+                {secondaryFilterCount}
+              </span>
+            )}
+          </button>
+        </div>
 
         <div className="triage-row">
           <div
@@ -459,43 +481,113 @@ export function Sidebar({
               {runningCount > 0 && <span>{runningCount}</span>}
             </button>
           </div>
-
-          {deviceEntries.size > 0 && (
-            <SelectMenu
-              variant="quiet"
-              align="end"
-              ariaLabel={isEn ? 'Filter by device' : '筛选设备'}
-              testId="sidebar-device-select"
-              value={activeDevice}
-              options={deviceOptions}
-              minMenuWidth={168}
-              onChange={(next) => {
-                setDevice(next);
-                setShown(100);
-              }}
-            />
-          )}
         </div>
 
-        {sourceNames.size > 0 && (
-          <div
-            className="filters"
-            role="group"
-            aria-label={isEn ? 'Filter by runtime' : '筛选来源'}
-          >
-            {['', ...sourceNames.keys()].map((key) => (
+        {!filtersOpen && secondaryFilterCount > 0 && (
+          <div className="active-filter-chips" data-testid="active-filter-chips">
+            {activeAgent && (
               <button
                 type="button"
-                key={key || 'all'}
-                aria-pressed={key === activeAgent}
+                className="active-filter-chip"
                 onClick={() => {
-                  setAgent(key);
+                  setAgent('');
                   setShown(100);
                 }}
               >
-                {key ? sourceNames.get(key) : isEn ? 'All' : '全部'}
+                <span>{sourceNames.get(activeAgent)}</span>
+                <Icon name="close" size={10} />
               </button>
-            ))}
+            )}
+            {activeDevice !== 'all' && activeDeviceLabel && (
+              <button
+                type="button"
+                className="active-filter-chip"
+                onClick={() => {
+                  setDevice('all');
+                  setShown(100);
+                }}
+              >
+                <span>{activeDeviceLabel}</span>
+                <Icon name="close" size={10} />
+              </button>
+            )}
+            {groupMode !== 'none' && activeGroupLabel && (
+              <button
+                type="button"
+                className="active-filter-chip"
+                onClick={() => setGroupMode('none')}
+              >
+                <span>{activeGroupLabel}</span>
+                <Icon name="close" size={10} />
+              </button>
+            )}
+          </div>
+        )}
+
+        {filtersOpen && (
+          <div className="side-filter-tray" data-testid="sidebar-filter-tray">
+            <div className="side-filter-controls">
+              <SelectMenu
+                variant="quiet"
+                align="start"
+                ariaLabel={isEn ? 'Group by' : '分组维度'}
+                testId="sidebar-group-select"
+                value={groupMode}
+                options={groupOptions}
+                minMenuWidth={168}
+                onChange={(next) => setGroupMode(next as GroupMode)}
+              />
+              {deviceEntries.size > 0 && (
+                <SelectMenu
+                  variant="quiet"
+                  align="end"
+                  ariaLabel={isEn ? 'Filter by device' : '筛选设备'}
+                  testId="sidebar-device-select"
+                  value={activeDevice}
+                  options={deviceOptions}
+                  minMenuWidth={168}
+                  onChange={(next) => {
+                    setDevice(next);
+                    setShown(100);
+                  }}
+                />
+              )}
+              {secondaryFilterCount > 0 && (
+                <button
+                  type="button"
+                  className="side-filter-reset"
+                  onClick={() => {
+                    setAgent('');
+                    setDevice('all');
+                    setGroupMode('none');
+                    setShown(100);
+                  }}
+                >
+                  {isEn ? 'Reset' : '重置'}
+                </button>
+              )}
+            </div>
+            {sourceNames.size > 0 && (
+              <div
+                className="filters"
+                role="group"
+                aria-label={isEn ? 'Filter by runtime' : '筛选来源'}
+              >
+                {['', ...sourceNames.keys()].map((key) => (
+                  <button
+                    type="button"
+                    key={key || 'all'}
+                    aria-pressed={key === activeAgent}
+                    onClick={() => {
+                      setAgent(key);
+                      setShown(100);
+                    }}
+                  >
+                    {key ? sourceNames.get(key) : isEn ? 'All Sources' : '全部来源'}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -563,6 +655,7 @@ export function Sidebar({
           name="sidebar.top"
           context={{
             sessions: filtered,
+            selectedSessionId: selected,
             search,
             triage,
             hasActiveFilter,
@@ -593,7 +686,7 @@ export function Sidebar({
         )}
         {partitioned ? (
           <>
-            {standaloneFiltered.length > 0 && (
+            {!partition.suppressStandalone && standaloneFiltered.length > 0 && (
               <section
                 className="standalone-zone"
                 aria-label={isEn ? 'Standalone sessions' : '独立会话'}

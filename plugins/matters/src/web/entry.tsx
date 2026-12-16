@@ -1,4 +1,13 @@
-import { useLayoutEffect, useMemo, useState, useRef, type ReactNode } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type WheelEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
 import type { Session } from '@ai-pier/core';
@@ -25,6 +34,48 @@ import { MattersClient } from '../client.ts';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { Icon } from './Icon.tsx';
 
+const STANDALONE_SCOPE = '__standalone__';
+const SCOPE_STORAGE_KEY = 'pier.matters.sidebar.scope.v1';
+const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
+const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
+const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
+
+function readStorageString(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStorageString(key: string, value: string) {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+function readStorageMap(key: string): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStorageMap(key: string, value: Record<string, boolean>) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
 const delegationShortLabel: Record<DelegationStatus, { zh: string; en: string }> = {
   active: { zh: '托管中', en: 'Active' },
   reviewing: { zh: '待验收', en: 'Review' },
@@ -43,15 +94,51 @@ function delegationPillTone(status: DelegationStatus): SidebarSessionPill['tone'
   return 'neutral';
 }
 
+function isLiveRunning(s: Session): boolean {
+  return s.activity.state === 'running';
+}
+
+function isLiveAttention(s: Session, needsHumanIds: ReadonlySet<string>): boolean {
+  return (
+    needsHumanIds.has(s.id) ||
+    s.activity.state === 'waiting-approval' ||
+    s.activity.state === 'waiting-input' ||
+    s.activity.state === 'failed'
+  );
+}
+
+function isLiveDelegation(del: MatterDelegation | undefined): boolean {
+  return !!del && del.status !== 'completed' && del.status !== 'cancelled';
+}
+
+function isFocusVisibleSession(
+  s: Session,
+  binding: MatterSessionBinding | undefined,
+  delegation: MatterDelegation | undefined,
+  needsHumanIds: ReadonlySet<string>,
+): boolean {
+  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds)) return true;
+  if (isLiveDelegation(delegation)) return true;
+  if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
+    return false;
+  }
+  if (binding?.workState === 'done' || binding?.workState === 'archived') {
+    return false;
+  }
+  return true;
+}
+
 function HostSessionRow({
   session,
   pills,
   indent,
+  muted,
   mountSessionRow,
 }: {
   session: Session;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
+  muted?: boolean;
   mountSessionRow: PierWebSlotContexts['sidebar.top']['mountSessionRow'];
 }) {
   const ref = useRef<HTMLLIElement>(null);
@@ -62,24 +149,25 @@ function HostSessionRow({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const handle = mountSessionRow(el, { session, pills, indent });
+    const handle = mountSessionRow(el, { session, pills, indent, muted });
     handleRef.current = handle;
     lastSessionRef.current = session;
-    lastSigRef.current = `${indent ?? 0}#${pillSig}`;
+    lastSigRef.current = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}`;
     return () => {
       handle.dispose();
       handleRef.current = undefined;
     };
   }, [mountSessionRow]);
   useLayoutEffect(() => {
-    const sig = `${indent ?? 0}#${pillSig}`;
+    const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}`;
     if (lastSessionRef.current === session && lastSigRef.current === sig) return;
     lastSessionRef.current = session;
     lastSigRef.current = sig;
-    handleRef.current?.update({ session, pills, indent });
-  }, [session, indent, pillSig, pills]);
+    handleRef.current?.update({ session, pills, indent, muted });
+  }, [session, indent, muted, pillSig, pills]);
   return <li ref={ref} className="session-item" />;
 }
+
 function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   const activeMatters = (mattersWorkspace?.matters ?? []).filter((m) => m.status === 'active');
   const matterById = new Map<string, Matter>(activeMatters.map((m) => [m.id, m]));
@@ -126,7 +214,93 @@ function model(mattersWorkspace: MatterWorkspaceSnapshot) {
     needsHumanSessionIds,
     delegationsBySupervisor,
     delegationByChild,
+    memoryCounts: mattersWorkspace?.memoryCounts ?? {},
   };
+}
+
+type MatterModel = ReturnType<typeof model>;
+
+function findRootMatterId(m: MatterModel, matterId: string): string | undefined {
+  if (!m.matterById.has(matterId)) return undefined;
+  let cur = matterId;
+  const seen = new Set<string>([cur]);
+  while (true) {
+    const parentId = m.matterById.get(cur)?.parentId;
+    if (!parentId || !m.matterById.has(parentId) || seen.has(parentId)) return cur;
+    seen.add(parentId);
+    cur = parentId;
+  }
+}
+
+function getMatterAncestors(m: MatterModel, matterId: string): Matter[] {
+  const path: Matter[] = [];
+  const seen = new Set<string>();
+  let curId: string | null | undefined = matterId;
+  while (curId && !seen.has(curId)) {
+    seen.add(curId);
+    const item = m.matterById.get(curId);
+    if (!item) break;
+    path.unshift(item);
+    curId = item.parentId;
+  }
+  return path;
+}
+
+interface SubtreeStats {
+  sessions: number;
+  active: number;
+  running: number;
+  needsHuman: number;
+  activeDelegations: number;
+  matchesSearch: boolean;
+}
+
+function computeSubtreeStats(
+  m: MatterModel,
+  matterId: string,
+  sessionMap: ReadonlyMap<string, Session>,
+  searchNeedle = '',
+  seen = new Set<string>(),
+): SubtreeStats {
+  if (seen.has(matterId)) {
+    return {
+      sessions: 0,
+      active: 0,
+      running: 0,
+      needsHuman: 0,
+      activeDelegations: 0,
+      matchesSearch: false,
+    };
+  }
+  seen.add(matterId);
+  const matter = m.matterById.get(matterId);
+  let matchesSearch =
+    !searchNeedle || (matter?.title.toLowerCase().includes(searchNeedle) ?? false);
+  let sessions = 0;
+  let active = 0;
+  let running = 0;
+  let needsHuman = 0;
+  let activeDelegations = 0;
+  for (const b of m.bindingsByMatter.get(matterId) ?? []) {
+    const s = sessionMap.get(b.sessionId);
+    if (!s) continue;
+    sessions += 1;
+    const del = m.delegationByChild.get(b.sessionId);
+    if (isLiveRunning(s)) running += 1;
+    if (isLiveAttention(s, m.needsHumanSessionIds)) needsHuman += 1;
+    if (isLiveDelegation(del)) activeDelegations += 1;
+    if (isFocusVisibleSession(s, b, del, m.needsHumanSessionIds)) active += 1;
+  }
+  for (const child of m.childrenByParent.get(matterId) ?? []) {
+    const sub = computeSubtreeStats(m, child.id, sessionMap, searchNeedle, seen);
+    sessions += sub.sessions;
+    active += sub.active;
+    running += sub.running;
+    needsHuman += sub.needsHuman;
+    activeDelegations += sub.activeDelegations;
+    if (sub.matchesSearch) matchesSearch = true;
+  }
+  return { sessions, active, running, needsHuman, activeDelegations, matchesSearch };
 }
 
 function resolveMatterScope(
@@ -141,7 +315,6 @@ function resolveMatterScope(
     (excludeSessionId ? bindingBySession.get(excludeSessionId)?.matterId : undefined);
   const treeMatterIds = new Set<string>();
   if (anchorMatterId && matterById.has(anchorMatterId)) {
-    // Walk up to root of this matter tree, then collect the whole tree.
     let rootId = anchorMatterId;
     const seen = new Set<string>([rootId]);
     while (true) {
@@ -180,6 +353,47 @@ export function register(host: PierWebPluginHost) {
   let parent: string | null = null;
   let error = false;
   let revision = host.getState().catalogRevision;
+
+  // Persistent sidebar scope state shared between SidebarPartitioner and Tree
+  let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
+  let drillMatterId = readStorageString(DRILL_STORAGE_KEY);
+  let selectionInitialized = false;
+  let lastSyncedSessionId = host.getState().selectedSessionId ?? '';
+
+  function setScope(nextScope: string, nextDrill = '') {
+    focusedScope = nextScope;
+    drillMatterId = nextDrill;
+    writeStorageString(SCOPE_STORAGE_KEY, nextScope);
+    writeStorageString(DRILL_STORAGE_KEY, nextDrill);
+    host.invalidate();
+  }
+
+  function resolveEffectiveScope(
+    m: MatterModel,
+    allSessions: readonly Session[],
+    selectedSessionId?: string,
+  ): string {
+    const roots = m.childrenByParent.get('__root__') ?? [];
+    if (roots.length === 0) return STANDALONE_SCOPE;
+    if (focusedScope === STANDALONE_SCOPE) return STANDALONE_SCOPE;
+    if (focusedScope && m.matterById.has(focusedScope)) {
+      return findRootMatterId(m, focusedScope) ?? roots[0].id;
+    }
+    const sessionMap = new Map(allSessions.map((s) => [s.id, s]));
+    const attentionRoot = roots.find(
+      (r) => computeSubtreeStats(m, r.id, sessionMap).needsHuman > 0,
+    );
+    if (attentionRoot) return attentionRoot.id;
+    if (selectedSessionId) {
+      const b = m.bindingBySession.get(selectedSessionId);
+      if (b) {
+        const rootId = findRootMatterId(m, b.matterId);
+        if (rootId) return rootId;
+      }
+    }
+    return roots[0].id;
+  }
+
   function open(id: string) {
     active = id;
     host.invalidate();
@@ -214,13 +428,44 @@ export function register(host: PierWebPluginHost) {
       host.invalidate();
     }
   }
+
   host.subscribe(() => {
-    const next = host.getState().catalogRevision;
-    if (next !== revision) {
-      revision = next;
+    const state = host.getState();
+    if (state.catalogRevision !== revision) {
+      revision = state.catalogRevision;
       refresh();
     }
+    const nextSelected = state.selectedSessionId ?? '';
+    if (!nextSelected) {
+      lastSyncedSessionId = '';
+      return;
+    }
+    if (!selectionInitialized) {
+      selectionInitialized = true;
+      lastSyncedSessionId = nextSelected;
+      return;
+    }
+    if (nextSelected !== lastSyncedSessionId && workspace) {
+      lastSyncedSessionId = nextSelected;
+      const m = model(workspace);
+      if ((m.childrenByParent.get('__root__')?.length ?? 0) === 0) return;
+      const binding = m.bindingBySession.get(nextSelected);
+      if (binding) {
+        const rootId = findRootMatterId(m, binding.matterId);
+        if (
+          rootId &&
+          (focusedScope !== rootId || (drillMatterId && drillMatterId !== binding.matterId))
+        ) {
+          setScope(rootId, '');
+        }
+      } else if (state.sessions.some((s) => s.id === nextSelected)) {
+        if (focusedScope !== STANDALONE_SCOPE) {
+          setScope(STANDALONE_SCOPE, '');
+        }
+      }
+    }
   });
+
   host.registerBubbleTransformer((text) => {
     const callback = parseMatterCallbackEnvelope(text);
     if (callback.isCallback)
@@ -253,6 +498,7 @@ export function register(host: PierWebPluginHost) {
         : [],
     };
   });
+
   host.registerMentionRanker(({ pluginData, excludeSessionId, isEn }) => {
     const scope = resolveMatterScope(
       workspace,
@@ -275,18 +521,28 @@ export function register(host: PierWebPluginHost) {
     }
     return ranks;
   });
-  host.registerSidebarPartitioner(() => {
+
+  host.registerSidebarPartitioner((allSessions, filterCtx) => {
     if (!workspace) return { hiddenSessionIds: [] };
     const m = model(workspace);
+    const hasRoots = (m.childrenByParent.get('__root__')?.length ?? 0) > 0;
+    const effective = resolveEffectiveScope(m, allSessions, host.getState().selectedSessionId);
+    const suppressStandalone =
+      hasRoots &&
+      !filterCtx?.hasActiveFilter &&
+      effective !== STANDALONE_SCOPE &&
+      m.matterById.has(effective);
     return {
       hiddenSessionIds: m.bindingBySession.keys(),
       attentionSessionIds: m.needsHumanSessionIds,
       hasGroups: m.activeMatters.length > 0,
+      suppressStandalone,
       searchLabels: new Map(
         [...m.bindingBySession].map(([id, b]) => [id, m.matterById.get(b.matterId)!.title]),
       ),
     };
   });
+
   function mount<K extends PierWebSlot>(
     name: K,
     render: (context: PierWebSlotContexts[K]) => ReactNode,
@@ -307,6 +563,7 @@ export function register(host: PierWebPluginHost) {
       };
     });
   }
+
   mount('sidebar.top', (ctx) => (workspace ? <Tree {...ctx} /> : null));
   mount('session.header.actions', (ctx) => (workspace ? <Header {...ctx} /> : null));
   mount('new-session.fields', (ctx) => (workspace ? <Fields {...ctx} /> : null));
@@ -344,17 +601,21 @@ export function register(host: PierWebPluginHost) {
       )}
     </>
   ));
+
   const unsubscribe = workspaceQuery.subscribe((result) => {
     if (result.isError) error = true;
     workspace = result.data;
     host.invalidate();
   });
+
   return () => {
     unsubscribe();
     cache.clear();
   };
+
   function Tree({
     sessions: filtered,
+    selectedSessionId,
     triage,
     isEn,
     hasActiveFilter,
@@ -363,26 +624,153 @@ export function register(host: PierWebPluginHost) {
     mountSessionRow,
   }: PierWebSlotContexts['sidebar.top']) {
     const matterModel = model(workspace!);
-    const onCreateInMatter = createSession;
-    const onCreateMatter = create;
-    const onOpenMatter = open;
-    const [collapsedMatters, setCollapsedMatters] = useState<Record<string, boolean>>({});
+    const allSessions = host.getState().sessions;
+    const allById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
     const filteredById = useMemo(() => new Map(filtered.map((s) => [s.id, s])), [filtered]);
+
+    const [subExpanded, setSubExpanded] = useState<Record<string, boolean>>(() =>
+      readStorageMap(SUB_EXPANDED_STORAGE_KEY),
+    );
+    const [historyExpanded, setHistoryExpanded] = useState<Record<string, boolean>>(() =>
+      readStorageMap(HISTORY_EXPANDED_STORAGE_KEY),
+    );
+    const [pickerOpen, setPickerOpen] = useState(false);
+    const [pickerSearch, setPickerSearch] = useState('');
+    const [pickerAnchor, setPickerAnchor] = useState<{ top: number; left: number; width: number }>({
+      top: 140,
+      left: 72,
+      width: 300,
+    });
+    const scopeBarRef = useRef<HTMLDivElement>(null);
+    const scopePillsRef = useRef<HTMLDivElement>(null);
+    const pickerInputRef = useRef<HTMLInputElement>(null);
+
+    const rootMatters = matterModel.childrenByParent.get('__root__') ?? [];
+    const effectiveScope = resolveEffectiveScope(matterModel, allSessions, selectedSessionId);
+    const effectiveDrill =
+      effectiveScope !== STANDALONE_SCOPE &&
+      drillMatterId &&
+      matterModel.matterById.has(drillMatterId) &&
+      findRootMatterId(matterModel, drillMatterId) === effectiveScope
+        ? drillMatterId
+        : '';
+
+    const rootStatsMap = useMemo(() => {
+      const map = new Map<string, SubtreeStats>();
+      for (const r of rootMatters) {
+        map.set(r.id, computeSubtreeStats(matterModel, r.id, allById));
+      }
+      return map;
+    }, [rootMatters, matterModel, allById]);
+
+    // Prioritize matters needing attention or actively running so live telemetry stays visible first.
+    const orderedRoots = useMemo(() => {
+      return [...rootMatters].sort((a, b) => {
+        const sa = rootStatsMap.get(a.id);
+        const sb = rootStatsMap.get(b.id);
+        const aAlert = (sa?.needsHuman ?? 0) > 0 ? 1 : 0;
+        const bAlert = (sb?.needsHuman ?? 0) > 0 ? 1 : 0;
+        if (aAlert !== bAlert) return bAlert - aAlert;
+        const aRun = (sa?.running ?? 0) > 0 ? 1 : 0;
+        const bRun = (sb?.running ?? 0) > 0 ? 1 : 0;
+        if (aRun !== bRun) return bRun - aRun;
+        return 0;
+      });
+    }, [rootMatters, rootStatsMap]);
+
+    const standaloneAllCount = useMemo(
+      () => allSessions.filter((s) => !matterModel.bindingBySession.has(s.id)).length,
+      [allSessions, matterModel],
+    );
+    const standaloneFilteredCount = useMemo(
+      () => filtered.filter((s) => !matterModel.bindingBySession.has(s.id)).length,
+      [filtered, matterModel],
+    );
+
+    useEffect(() => {
+      if (!pickerOpen) return;
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') setPickerOpen(false);
+      };
+      window.addEventListener('keydown', onKey);
+      pickerInputRef.current?.focus();
+      return () => window.removeEventListener('keydown', onKey);
+    }, [pickerOpen]);
+
+    // Keep the active scope pill scrolled smoothly into view inside the horizontal strip.
+    useEffect(() => {
+      const strip = scopePillsRef.current;
+      if (!strip || hasActiveFilter) return;
+      const activePill = strip.querySelector<HTMLElement>('[aria-pressed="true"]');
+      activePill?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }, [effectiveScope, hasActiveFilter]);
+
+    if (grouped) return null;
+
+    function openPicker() {
+      const rect = scopeBarRef.current?.getBoundingClientRect();
+      if (rect) {
+        const vw = window.innerWidth;
+        const width = Math.min(316, Math.max(264, rect.width));
+        const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+        setPickerAnchor({ top: Math.min(rect.bottom + 4, window.innerHeight - 160), left, width });
+      }
+      setPickerSearch('');
+      setPickerOpen((prev) => !prev);
+    }
+
+    function toggleSubMatter(matterId: string, currentlyExpanded: boolean) {
+      setSubExpanded((prev) => {
+        const next = { ...prev, [matterId]: !currentlyExpanded };
+        writeStorageMap(SUB_EXPANDED_STORAGE_KEY, next);
+        return next;
+      });
+    }
+
+    function toggleHistory(matterId: string) {
+      setHistoryExpanded((prev) => {
+        const next = { ...prev, [matterId]: !prev[matterId] };
+        writeStorageMap(HISTORY_EXPANDED_STORAGE_KEY, next);
+        return next;
+      });
+    }
+
+    function handleScopeWheel(event: WheelEvent<HTMLDivElement>) {
+      const el = event.currentTarget;
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        el.scrollLeft += event.deltaY;
+      }
+    }
+
     function renderSessionItem(
       s: Session,
       extra?: {
         role?: MatterSessionRole;
         delegation?: MatterDelegation;
         indent?: number;
+        muted?: boolean;
+        matterTag?: string;
       },
     ) {
       const del = extra?.delegation ?? matterModel.delegationByChild.get(s.id);
       const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
       const pills: SidebarSessionPill[] = [];
+      if (extra?.matterTag) {
+        pills.push({ label: extra.matterTag, tone: 'muted' });
+      }
       if (extra?.role === 'coordinator') {
         pills.push({ label: isEn ? 'Lead' : '主控', tone: 'neutral' });
       }
-      if (del && del.status !== 'completed' && delLabel) {
+      // Deduplicate: when already displaying live green "执行中", omit redundant green "托管中".
+      const redundantActivePill = del?.status === 'active' && isLiveRunning(s);
+      if (
+        del &&
+        del.status !== 'completed' &&
+        del.status !== 'cancelled' &&
+        delLabel &&
+        !redundantActivePill
+      ) {
         pills.push({ label: delLabel, tone: delegationPillTone(del.status) });
       }
       return (
@@ -391,226 +779,699 @@ export function register(host: PierWebPluginHost) {
           session={s}
           pills={pills.length ? pills : undefined}
           indent={extra?.indent}
+          muted={extra?.muted}
           mountSessionRow={mountSessionRow}
         />
       );
     }
-    function countMatterSubtree(
-      matterId: string,
-      seen = new Set<string>(),
-    ): {
-      sessions: number;
-      needsHuman: number;
-      matchesSearch: boolean;
-    } {
-      if (seen.has(matterId)) return { sessions: 0, needsHuman: 0, matchesSearch: false };
-      seen.add(matterId);
-      const matter = matterModel.matterById.get(matterId);
-      const needle = search.trim().toLowerCase();
-      let matchesSearch = !needle || (matter?.title.toLowerCase().includes(needle) ?? false);
-      let sessionCount = 0;
-      let needsHuman = 0;
-      for (const b of matterModel.bindingsByMatter.get(matterId) ?? []) {
-        if (filteredById.has(b.sessionId)) {
-          sessionCount += 1;
-          if (matterModel.needsHumanSessionIds.has(b.sessionId)) needsHuman += 1;
-        }
-      }
-      for (const child of matterModel.childrenByParent.get(matterId) ?? []) {
-        const sub = countMatterSubtree(child.id, seen);
-        sessionCount += sub.sessions;
-        needsHuman += sub.needsHuman;
-        if (sub.matchesSearch) matchesSearch = true;
-      }
-      return { sessions: sessionCount, needsHuman, matchesSearch };
-    }
 
-    function renderMatterNode(
-      matter: Matter,
-      depth: number,
-      visitedMatters = new Set<string>(),
-    ): ReactNode {
-      if (visitedMatters.has(matter.id)) return null;
-      const nextVisited = new Set(visitedMatters);
-      nextVisited.add(matter.id);
-
-      const stats = countMatterSubtree(matter.id);
-      if (
-        hasActiveFilter &&
-        stats.sessions === 0 &&
-        !(search.trim() && stats.matchesSearch && triage === 'all')
-      ) {
-        return null;
-      }
-
-      const collapsed = !!collapsedMatters[matter.id];
-      const bindings = matterModel.bindingsByMatter.get(matter.id) ?? [];
+    function buildMatterSessionLists(matterId: string) {
+      const bindings = matterModel.bindingsByMatter.get(matterId) ?? [];
       const visibleBindings = bindings.filter((b) => filteredById.has(b.sessionId));
       const visibleIds = new Set(visibleBindings.map((b) => b.sessionId));
       const bindingMap = new Map(visibleBindings.map((b) => [b.sessionId, b]));
 
-      // Indent delegated children under their supervisor inside this Matter (cycle-guarded).
-      const delegatedChildInMatter = new Set<string>();
-      const childrenBySup = new Map<
-        string,
-        Array<{ session: Session; delegation: MatterDelegation }>
-      >();
+      const activeBindings: MatterSessionBinding[] = [];
+      const historyBindings: MatterSessionBinding[] = [];
       for (const b of visibleBindings) {
-        const children = matterModel.delegationsBySupervisor.get(b.sessionId) ?? [];
-        for (const d of children) {
-          if (visibleIds.has(d.childSessionId) && d.childSessionId !== b.sessionId) {
-            delegatedChildInMatter.add(d.childSessionId);
-            const list = childrenBySup.get(b.sessionId) ?? [];
-            const childSession = filteredById.get(d.childSessionId);
-            if (childSession && !list.some((x) => x.session.id === childSession.id)) {
-              list.push({ session: childSession, delegation: d });
-              childrenBySup.set(b.sessionId, list);
-            }
-          }
+        const s = filteredById.get(b.sessionId);
+        if (!s) continue;
+        const del = matterModel.delegationByChild.get(b.sessionId);
+        if (isFocusVisibleSession(s, b, del, matterModel.needsHumanSessionIds)) {
+          activeBindings.push(b);
+        } else {
+          historyBindings.push(b);
         }
       }
 
-      const topBindings = visibleBindings
-        .filter((b) => !delegatedChildInMatter.has(b.sessionId))
+      const renderOrderedGroup = (group: MatterSessionBinding[], muted: boolean): ReactNode[] => {
+        const groupIds = new Set(group.map((b) => b.sessionId));
+        const delegatedChildInGroup = new Set<string>();
+        const childrenBySup = new Map<
+          string,
+          Array<{ session: Session; delegation: MatterDelegation }>
+        >();
+        for (const b of group) {
+          const children = matterModel.delegationsBySupervisor.get(b.sessionId) ?? [];
+          for (const d of children) {
+            if (groupIds.has(d.childSessionId) && d.childSessionId !== b.sessionId) {
+              delegatedChildInGroup.add(d.childSessionId);
+              const list = childrenBySup.get(b.sessionId) ?? [];
+              const childSession = filteredById.get(d.childSessionId);
+              if (childSession && !list.some((x) => x.session.id === childSession.id)) {
+                list.push({ session: childSession, delegation: d });
+                childrenBySup.set(b.sessionId, list);
+              }
+            }
+          }
+        }
+
+        const topBindings = group
+          .filter((b) => !delegatedChildInGroup.has(b.sessionId))
+          .sort((a, b) => {
+            if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1;
+            const sa = filteredById.get(a.sessionId);
+            const sb = filteredById.get(b.sessionId);
+            return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+          });
+
+        const rendered = new Set<string>();
+        const renderBranch = (
+          sessionId: string,
+          indent: number,
+          delegation?: MatterDelegation,
+        ): ReactNode[] => {
+          if (rendered.has(sessionId)) return [];
+          const s = filteredById.get(sessionId);
+          if (!s) return [];
+          rendered.add(sessionId);
+          const b = bindingMap.get(sessionId);
+          const out: ReactNode[] = [
+            renderSessionItem(s, { role: b?.role, delegation, indent, muted }),
+          ];
+          for (const child of childrenBySup.get(sessionId) ?? []) {
+            out.push(...renderBranch(child.session.id, indent + 1, child.delegation));
+          }
+          return out;
+        };
+
+        const nodes: ReactNode[] = [];
+        for (const b of topBindings) {
+          nodes.push(...renderBranch(b.sessionId, 0));
+        }
+        for (const b of group) {
+          if (!rendered.has(b.sessionId)) {
+            nodes.push(...renderBranch(b.sessionId, 0));
+          }
+        }
+        return nodes;
+      };
+
+      // Also check if history items were delegated under a visible active supervisor (for clean indent)
+      return {
+        totalCount: visibleIds.size,
+        activeNodes: renderOrderedGroup(activeBindings, false),
+        historyNodes: renderOrderedGroup(historyBindings, true),
+        historyCount: historyBindings.length,
+      };
+    }
+
+    // Zero active matters: render minimal quiet header bar without any switcher bloat.
+    if (rootMatters.length === 0) {
+      return (
+        <div className="matter-section-bar">
+          <span className="matter-section-label">
+            <span>{isEn ? 'Matters' : '事项'}</span>
+          </span>
+          <button
+            type="button"
+            className="matter-create-btn"
+            data-testid="create-matter-btn"
+            onClick={() => create(null)}
+            aria-label={isEn ? 'New Matter' : '新建事项'}
+            title={isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'}
+          >
+            <Icon name="plus" size={12} />
+            <span>{isEn ? 'New Matter' : '新建事项'}</span>
+          </button>
+        </div>
+      );
+    }
+
+    // Render Focused Matter Workspace (Root or Drilled Sub-Matter)
+    function renderFocusedMatter(matter: Matter) {
+      const ancestors = getMatterAncestors(matterModel, matter.id);
+      const parentAncestors = ancestors.slice(0, -1);
+      const direct = buildMatterSessionLists(matter.id);
+      const childMatters = matterModel.childrenByParent.get(matter.id) ?? [];
+      const histOpen = !!historyExpanded[matter.id];
+      const memCount = matterModel.memoryCounts[matter.id] ?? 0;
+
+      return (
+        <div className="matter-focus-body" data-testid="matter-node" data-matter-id={matter.id}>
+          {parentAncestors.length > 0 && (
+            <nav
+              className="matter-focus-crumbs"
+              data-testid="matter-breadcrumb"
+              aria-label={isEn ? 'Matter breadcrumb' : '事项层级'}
+            >
+              {parentAncestors.map((anc) => (
+                <span key={anc.id} className="matter-crumb-item">
+                  <button
+                    type="button"
+                    className="matter-crumb-btn"
+                    onClick={() =>
+                      setScope(effectiveScope, anc.id === effectiveScope ? '' : anc.id)
+                    }
+                  >
+                    {anc.title}
+                  </button>
+                  <span className="matter-crumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                </span>
+              ))}
+            </nav>
+          )}
+          <div className="matter-focus-head" data-testid="matter-focus-head">
+            <button
+              type="button"
+              className="matter-focus-title matter-node-title"
+              title={matter.summary || matter.title}
+              onClick={() => open(matter.id)}
+            >
+              <Icon name="folder" size={13} />
+              <span className="matter-focus-name">{matter.title}</span>
+              {memCount > 0 && (
+                <span className="matter-focus-mem">
+                  {isEn ? `· ${memCount} mem` : `· 记忆 ${memCount}`}
+                </span>
+              )}
+            </button>
+            <div className="matter-focus-actions">
+              <button
+                type="button"
+                className="matter-focus-btn"
+                title={isEn ? 'Matter workbench & memory' : '打开事项详情与共享记忆'}
+                aria-label={isEn ? 'Open matter workbench' : '打开事项工作台'}
+                onClick={() => open(matter.id)}
+              >
+                <Icon name="sliders" size={12} />
+              </button>
+              <button
+                type="button"
+                className="matter-focus-btn matter-node-add"
+                data-testid="matter-focus-add"
+                title={isEn ? 'New coordinator session in matter' : '在当前事项新建主控会话'}
+                aria-label={isEn ? 'New coordinator session' : '在当前事项新建主控会话'}
+                onClick={() => createSession(matter.id, 'coordinator')}
+              >
+                <Icon name="plus" size={12} />
+                <span>{isEn ? 'New' : '会话'}</span>
+              </button>
+            </div>
+          </div>
+
+          {direct.activeNodes.length > 0 && <ul className="session-list">{direct.activeNodes}</ul>}
+
+          {direct.historyCount > 0 && (
+            <div className="matter-history-group">
+              <button
+                type="button"
+                className="matter-history-toggle"
+                data-testid="matter-history-toggle"
+                aria-expanded={histOpen}
+                onClick={() => toggleHistory(matter.id)}
+              >
+                <Icon name={histOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+                <span>{isEn ? 'Completed & History' : '已完成与历史'}</span>
+                <span className="matter-node-count">{direct.historyCount}</span>
+              </button>
+              {histOpen && <ul className="session-list">{direct.historyNodes}</ul>}
+            </div>
+          )}
+
+          {direct.totalCount === 0 && childMatters.length === 0 && (
+            <p className="matter-node-empty">
+              {isEn
+                ? 'No sessions yet — click title to configure or + to create.'
+                : '暂无会话，点击事项名配置或点右上角新建'}
+            </p>
+          )}
+
+          {childMatters.map((sub) => {
+            const subStats = computeSubtreeStats(matterModel, sub.id, filteredById);
+            const isLive =
+              subStats.needsHuman > 0 || subStats.running > 0 || subStats.activeDelegations > 0;
+            const isExpanded = subExpanded[sub.id] !== undefined ? subExpanded[sub.id] : isLive;
+            const subLists = isExpanded ? buildMatterSessionLists(sub.id) : null;
+            const subHistOpen = !!historyExpanded[sub.id];
+            const grandChildren = matterModel.childrenByParent.get(sub.id) ?? [];
+
+            return (
+              <section
+                key={sub.id}
+                className="matter-sub-section"
+                data-testid="matter-node"
+                data-matter-id={sub.id}
+              >
+                <div className="matter-sub-head">
+                  <button
+                    type="button"
+                    className={'matter-sub-toggle matter-node-title' + (isLive ? '' : ' is-silent')}
+                    aria-expanded={isExpanded}
+                    title={sub.summary || sub.title}
+                    onClick={() => toggleSubMatter(sub.id, isExpanded)}
+                  >
+                    <Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} />
+                    <Icon name="folder" size={12} />
+                    <span className="matter-sub-title">{sub.title}</span>
+                    {subStats.needsHuman > 0 && (
+                      <span className="matter-alert-pill">
+                        {isEn ? `Alert ${subStats.needsHuman}` : `待介入 ${subStats.needsHuman}`}
+                      </span>
+                    )}
+                    {subStats.running > 0 && (
+                      <span
+                        className="matter-signal is-live"
+                        aria-label={isEn ? 'Running' : '运行中'}
+                      >
+                        <i aria-hidden="true" />
+                        {subStats.running}
+                      </span>
+                    )}
+                    <span className="matter-node-count">{subStats.sessions}</span>
+                  </button>
+                  <div className="matter-sub-actions">
+                    <button
+                      type="button"
+                      className="matter-node-add"
+                      title={
+                        isEn ? 'New coordinator session in sub-matter' : '在此子事项中新建主控会话'
+                      }
+                      aria-label={isEn ? 'New coordinator session' : '在子事项中新建主控会话'}
+                      onClick={() => createSession(sub.id, 'coordinator')}
+                    >
+                      <Icon name="plus" size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="matter-sub-drill"
+                      data-testid="matter-sub-drill"
+                      title={isEn ? `Focus into ${sub.title}` : `下钻聚焦「${sub.title}」`}
+                      aria-label={isEn ? `Focus ${sub.title}` : `下钻聚焦 ${sub.title}`}
+                      onClick={() => setScope(effectiveScope, sub.id)}
+                    >
+                      <Icon name="arrowRight" size={11} />
+                    </button>
+                  </div>
+                </div>
+
+                {isExpanded && subLists && (
+                  <div className="matter-sub-body">
+                    {subLists.activeNodes.length > 0 && (
+                      <ul className="session-list">{subLists.activeNodes}</ul>
+                    )}
+                    {subLists.historyCount > 0 &&
+                      (subLists.activeNodes.length === 0 ? (
+                        <ul className="session-list">{subLists.historyNodes}</ul>
+                      ) : (
+                        <div className="matter-history-group">
+                          <button
+                            type="button"
+                            className="matter-history-toggle"
+                            data-testid="matter-history-toggle"
+                            aria-expanded={subHistOpen}
+                            onClick={() => toggleHistory(sub.id)}
+                          >
+                            <Icon name={subHistOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+                            <span>{isEn ? 'Completed & History' : '已完成与历史'}</span>
+                            <span className="matter-node-count">{subLists.historyCount}</span>
+                          </button>
+                          {subHistOpen && <ul className="session-list">{subLists.historyNodes}</ul>}
+                        </div>
+                      ))}
+                    {grandChildren.map((gc) => {
+                      const gcStats = computeSubtreeStats(matterModel, gc.id, filteredById);
+                      return (
+                        <button
+                          key={gc.id}
+                          type="button"
+                          className="matter-grandchild-link"
+                          data-testid="matter-sub-drill"
+                          data-matter-id={gc.id}
+                          onClick={() => setScope(effectiveScope, gc.id)}
+                        >
+                          <Icon name="folder" size={12} />
+                          <span className="matter-sub-title">{gc.title}</span>
+                          {gcStats.needsHuman > 0 && (
+                            <span className="matter-alert-pill">
+                              {isEn
+                                ? `Alert ${gcStats.needsHuman}`
+                                : `待介入 ${gcStats.needsHuman}`}
+                            </span>
+                          )}
+                          <span className="matter-node-count">{gcStats.sessions}</span>
+                          <Icon name="arrowRight" size={11} />
+                        </button>
+                      );
+                    })}
+                    {subLists.totalCount === 0 && grandChildren.length === 0 && (
+                      <p className="matter-node-empty">
+                        {isEn ? 'No sessions in this sub-matter.' : '该子事项暂无会话'}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      );
+    }
+
+    // Render Cross-Matter Global Search / Triage Breakout View
+    function renderGlobalFilteredResults() {
+      const needle = search.trim().toLowerCase();
+      const matchedMatters =
+        needle && triage === 'all'
+          ? matterModel.activeMatters.filter((m) => m.title.toLowerCase().includes(needle))
+          : [];
+      const boundMatches = filtered
+        .filter((s) => matterModel.bindingBySession.has(s.id))
         .sort((a, b) => {
-          if (a.role !== b.role) return a.role === 'coordinator' ? -1 : 1;
-          const sa = filteredById.get(a.sessionId);
-          const sb = filteredById.get(b.sessionId);
-          return (sb?.updatedAt ?? '').localeCompare(sa?.updatedAt ?? '');
+          const aAlert = isLiveAttention(a, matterModel.needsHumanSessionIds) ? 1 : 0;
+          const bAlert = isLiveAttention(b, matterModel.needsHumanSessionIds) ? 1 : 0;
+          if (aAlert !== bAlert) return bAlert - aAlert;
+          const aRun = isLiveRunning(a) ? 1 : 0;
+          const bRun = isLiveRunning(b) ? 1 : 0;
+          if (aRun !== bRun) return bRun - aRun;
+          return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
         });
 
-      const renderedSessions = new Set<string>();
-      const renderSessionBranch = (
-        sessionId: string,
-        indent: number,
-        delegation?: MatterDelegation,
-      ): ReactNode[] => {
-        if (renderedSessions.has(sessionId)) return [];
-        const s = filteredById.get(sessionId);
-        if (!s) return [];
-        renderedSessions.add(sessionId);
-        const b = bindingMap.get(sessionId);
-        const out: ReactNode[] = [renderSessionItem(s, { role: b?.role, delegation, indent })];
-        for (const child of childrenBySup.get(sessionId) ?? []) {
-          out.push(...renderSessionBranch(child.session.id, indent + 1, child.delegation));
+      if (matchedMatters.length === 0 && boundMatches.length === 0) return null;
+
+      return (
+        <div className="matter-global-results" data-testid="matter-global-results">
+          <div className="matter-global-banner">
+            <span>
+              {isEn
+                ? `Across all matters · ${boundMatches.length} matched`
+                : `跨全部事项 · 命中 ${boundMatches.length} 条`}
+            </span>
+          </div>
+          {matchedMatters.length > 0 && (
+            <div className="matter-quick-jump-list">
+              {matchedMatters.slice(0, 4).map((m) => {
+                const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className="matter-quick-jump-row"
+                    onClick={() => setScope(rootId, m.id === rootId ? '' : m.id)}
+                  >
+                    <Icon name="folder" size={12} />
+                    <span>{m.title}</span>
+                    <Icon name="arrowRight" size={11} />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {boundMatches.length > 0 && (
+            <ul className="session-list">
+              {boundMatches.map((s) => {
+                const b = matterModel.bindingBySession.get(s.id);
+                const m = b ? matterModel.matterById.get(b.matterId) : undefined;
+                return renderSessionItem(s, {
+                  role: b?.role,
+                  matterTag: m?.title,
+                });
+              })}
+            </ul>
+          )}
+        </div>
+      );
+    }
+
+    // Render All-Matters Searchable Quick Picker Popover / Mobile Bottom Sheet
+    function renderPickerOverlay() {
+      if (!pickerOpen) return null;
+      const q = pickerSearch.trim().toLowerCase();
+
+      const renderPickerTree = (parentId: string, depth: number): ReactNode[] => {
+        const items = matterModel.childrenByParent.get(parentId) ?? [];
+        const out: ReactNode[] = [];
+        for (const m of items) {
+          const childrenNodes = renderPickerTree(m.id, depth + 1);
+          const selfMatches = !q || m.title.toLowerCase().includes(q);
+          if (!selfMatches && childrenNodes.length === 0) continue;
+          const st = computeSubtreeStats(matterModel, m.id, allById);
+          const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
+          const isSelected =
+            !hasActiveFilter &&
+            ((depth === 0 && effectiveScope === m.id && !effectiveDrill) ||
+              (depth > 0 && effectiveDrill === m.id));
+          out.push(
+            <button
+              key={m.id}
+              type="button"
+              className={
+                'matter-picker-item' +
+                (depth > 0 ? ' is-sub' : '') +
+                (isSelected ? ' is-selected' : '')
+              }
+              style={depth > 0 ? { paddingLeft: 10 + Math.min(depth, 4) * 14 } : undefined}
+              data-testid="matter-picker-item"
+              data-matter-id={m.id}
+              onClick={() => {
+                setScope(rootId, m.id === rootId ? '' : m.id);
+                setPickerOpen(false);
+              }}
+            >
+              <Icon name="folder" size={13} />
+              <span className="matter-picker-item-title">{m.title}</span>
+              <span className="matter-picker-item-tail">
+                {st.needsHuman > 0 && (
+                  <span className="matter-alert-pill">
+                    {isEn ? `Alert ${st.needsHuman}` : `待介入 ${st.needsHuman}`}
+                  </span>
+                )}
+                {st.running > 0 && (
+                  <span className="matter-signal is-live">
+                    <i aria-hidden="true" />
+                    {st.running}
+                  </span>
+                )}
+                <span className="matter-picker-ratio">
+                  {st.active}/{st.sessions}
+                </span>
+                <span className="matter-picker-check" aria-hidden="true">
+                  {isSelected && <Icon name="check" size={12} />}
+                </span>
+              </span>
+            </button>,
+          );
+          out.push(...childrenNodes);
         }
         return out;
       };
 
-      const sessionNodes: ReactNode[] = [];
-      for (const b of topBindings) {
-        sessionNodes.push(...renderSessionBranch(b.sessionId, 0));
-      }
-      // Render any remaining sessions (e.g. if a mutual edge existed) cleanly without loss.
-      for (const b of visibleBindings) {
-        if (!renderedSessions.has(b.sessionId)) {
-          sessionNodes.push(...renderSessionBranch(b.sessionId, 0));
-        }
-      }
+      const treeNodes = renderPickerTree('__root__', 0);
+      const showStandaloneOpt = !q || '独立会话 standalone'.includes(q);
 
-      const childMatters = matterModel.childrenByParent.get(matter.id) ?? [];
-
-      return (
-        <section
-          key={matter.id}
-          className="matter-node"
-          style={depth > 0 ? { marginLeft: Math.min(depth, 5) * 12 } : undefined}
-          data-testid="matter-node"
-          data-matter-id={matter.id}
+      return createPortal(
+        <div
+          className="matter-picker-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPickerOpen(false);
+          }}
         >
-          <div className="matter-node-head">
-            <button
-              type="button"
-              className="matter-node-toggle"
-              aria-expanded={!collapsed}
-              aria-label={collapsed ? '展开事项' : '折叠事项'}
-              onClick={() =>
-                setCollapsedMatters((prev) => ({ ...prev, [matter.id]: !prev[matter.id] }))
-              }
-            >
-              <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
-            </button>
-            <button
-              type="button"
-              className="matter-node-title"
-              title={matter.summary || matter.title}
-              onClick={() => onOpenMatter?.(matter.id)}
-            >
-              <Icon name="folder" size={13} />
-              <span>{matter.title}</span>
-              <span className="matter-node-count">{stats.sessions}</span>
-              {stats.needsHuman > 0 && (
-                <span className="matter-alert-pill">
-                  {isEn ? `Alert ${stats.needsHuman}` : `待介入 ${stats.needsHuman}`}
-                </span>
-              )}
-            </button>
-            {onCreateInMatter && (
+          <div
+            className="matter-picker-popover"
+            data-testid="matter-picker-popover"
+            role="dialog"
+            aria-label={isEn ? 'Switch matter' : '快速切换事项'}
+            style={
+              window.innerWidth > 760
+                ? {
+                    top: pickerAnchor.top,
+                    left: pickerAnchor.left,
+                    width: pickerAnchor.width,
+                  }
+                : undefined
+            }
+          >
+            <div className="matter-picker-handle" aria-hidden="true" />
+            <div className="matter-picker-head">
+              <span className="matter-picker-search-icon" aria-hidden="true">
+                <Icon name="search" size={13} />
+              </span>
+              <input
+                ref={pickerInputRef}
+                type="search"
+                data-testid="matter-picker-search"
+                placeholder={isEn ? 'Filter matters or sub-matters…' : '搜索事项或子事项名称…'}
+                aria-label={isEn ? 'Search matters' : '搜索事项'}
+                value={pickerSearch}
+                onChange={(e) => setPickerSearch(e.target.value)}
+              />
               <button
                 type="button"
-                className="matter-node-add"
-                title={isEn ? 'New coordinator session in matter' : '在事项中新建主控会话'}
-                aria-label={isEn ? 'New coordinator session' : '在事项中新建主控会话'}
-                onClick={() => onCreateInMatter(matter.id, 'coordinator')}
+                className="matter-picker-close"
+                aria-label={isEn ? 'Close' : '关闭'}
+                onClick={() => setPickerOpen(false)}
               >
-                <Icon name="plus" size={12} />
+                <Icon name="close" size={13} />
               </button>
-            )}
-          </div>
-          {!collapsed && (
-            <div className="matter-node-body">
-              {sessionNodes.length > 0 && <ul className="session-list">{sessionNodes}</ul>}
-              {childMatters.map((child) => renderMatterNode(child, depth + 1, nextVisited))}
-              {sessionNodes.length === 0 && childMatters.length === 0 && (
-                <p className="matter-node-empty">
-                  {isEn
-                    ? 'No sessions yet — click title to configure.'
-                    : '暂无会话，点击事项名配置或新建'}
+            </div>
+            <div className="matter-picker-list">
+              {treeNodes.length > 0 ? (
+                treeNodes
+              ) : (
+                <p className="matter-picker-empty">
+                  {isEn ? 'No matching matters.' : '没有匹配的事项'}
                 </p>
               )}
+              {showStandaloneOpt && (
+                <>
+                  <div className="matter-picker-divider" />
+                  <button
+                    type="button"
+                    className={
+                      'matter-picker-item' +
+                      (!hasActiveFilter && effectiveScope === STANDALONE_SCOPE
+                        ? ' is-selected'
+                        : '')
+                    }
+                    data-testid="matter-picker-standalone"
+                    onClick={() => {
+                      setScope(STANDALONE_SCOPE, '');
+                      setPickerOpen(false);
+                    }}
+                  >
+                    <span className="matter-picker-item-title">
+                      {isEn ? 'Standalone Sessions' : '独立会话（未归属事项）'}
+                    </span>
+                    <span className="matter-picker-item-tail">
+                      <span className="matter-picker-ratio">{standaloneAllCount}</span>
+                      <span className="matter-picker-check" aria-hidden="true">
+                        {!hasActiveFilter && effectiveScope === STANDALONE_SCOPE && (
+                          <Icon name="check" size={12} />
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
-          )}
-        </section>
+            <div className="matter-picker-foot">
+              <button
+                type="button"
+                className="matter-picker-create"
+                onClick={() => {
+                  setPickerOpen(false);
+                  create(null);
+                }}
+              >
+                <Icon name="plus" size={12} />
+                <span>{isEn ? 'New Matter' : '新建事项分组'}</span>
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
       );
     }
 
+    const activeMatterTarget =
+      effectiveScope !== STANDALONE_SCOPE
+        ? matterModel.matterById.get(effectiveDrill || effectiveScope)
+        : undefined;
+
     return (
-      <>
-        {!grouped && (
-          <div className="matter-section-bar">
-            <span className="matter-section-label">
-              <span>{isEn ? 'Matters' : '事项'}</span>
-              {matterModel.activeMatters.length > 0 && (
-                <small>{matterModel.activeMatters.length}</small>
-              )}
-            </span>
-            {onCreateMatter && (
-              <button
-                type="button"
-                className="matter-create-btn"
-                data-testid="create-matter-btn"
-                onClick={() => onCreateMatter(null)}
-                aria-label={isEn ? 'New Matter' : '新建事项分组'}
-                title={
-                  isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'
-                }
-              >
-                <Icon name="plus" size={12} />
-                <span>{isEn ? 'New Matter' : '新建事项'}</span>
-              </button>
-            )}
+      <div className="matter-tree" data-testid="matter-tree">
+        <div
+          ref={scopeBarRef}
+          className={'matter-scope-bar' + (hasActiveFilter ? ' is-global-filter' : '')}
+          data-testid="matter-scope-bar"
+        >
+          <div
+            ref={scopePillsRef}
+            className="matter-scope-pills"
+            role="tablist"
+            aria-label={isEn ? 'Matter switcher' : '事项速切条'}
+            onWheel={handleScopeWheel}
+          >
+            {orderedRoots.map((root) => {
+              const st = rootStatsMap.get(root.id);
+              const isCurrent = !hasActiveFilter && effectiveScope === root.id;
+              return (
+                <button
+                  key={root.id}
+                  type="button"
+                  className={'matter-scope-pill' + (isCurrent ? ' is-active' : '')}
+                  aria-pressed={isCurrent}
+                  data-testid="matter-scope-pill"
+                  data-matter-id={root.id}
+                  title={root.title}
+                  onClick={() => setScope(root.id, '')}
+                >
+                  <span className="matter-scope-pill-label">{root.title}</span>
+                  {(st?.needsHuman ?? 0) > 0 ? (
+                    <span className="matter-signal is-alert">
+                      <i aria-hidden="true" />
+                      {st!.needsHuman}
+                    </span>
+                  ) : (st?.running ?? 0) > 0 ? (
+                    <span className="matter-signal is-live">
+                      <i aria-hidden="true" />
+                      {st!.running}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+            <span className="matter-scope-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className={
+                'matter-scope-pill' +
+                (!hasActiveFilter && effectiveScope === STANDALONE_SCOPE ? ' is-active' : '')
+              }
+              aria-pressed={!hasActiveFilter && effectiveScope === STANDALONE_SCOPE}
+              data-testid="matter-scope-standalone"
+              title={isEn ? 'Standalone sessions' : '未归属任何事项的独立会话'}
+              onClick={() => setScope(STANDALONE_SCOPE, '')}
+            >
+              <span className="matter-scope-pill-label">{isEn ? 'Standalone' : '独立'}</span>
+            </button>
           </div>
-        )}
-        {!grouped && matterModel.activeMatters.length > 0 && (
-          <div className="matter-tree" data-testid="matter-tree">
-            {(matterModel.childrenByParent.get('__root__') ?? []).map((rootMatter) =>
-              renderMatterNode(rootMatter, 0),
-            )}
+          <div className="matter-scope-actions">
+            <button
+              type="button"
+              className={'matter-scope-action-btn' + (pickerOpen ? ' is-open' : '')}
+              data-testid="matter-picker-btn"
+              aria-expanded={pickerOpen}
+              aria-label={isEn ? 'All matters quick switcher' : '全部事项速切'}
+              title={isEn ? 'Switch or search all matters' : '搜索并切换全部事项'}
+              onClick={openPicker}
+            >
+              <Icon name="list" size={12} />
+              <span>{rootMatters.length}</span>
+            </button>
+            <button
+              type="button"
+              className="matter-scope-action-btn matter-create-compact"
+              data-testid="create-matter-btn"
+              aria-label={isEn ? 'New Matter' : '新建事项'}
+              title={isEn ? 'New Matter' : '新建事项分组'}
+              onClick={() => create(null)}
+            >
+              <Icon name="plus" size={12} />
+            </button>
           </div>
-        )}
-      </>
+        </div>
+
+        {hasActiveFilter ? (
+          renderGlobalFilteredResults()
+        ) : effectiveScope === STANDALONE_SCOPE ? (
+          standaloneFilteredCount === 0 ? (
+            <p className="matter-node-empty">
+              {isEn ? 'No standalone sessions.' : '当前没有未归属事项的独立会话'}
+            </p>
+          ) : null
+        ) : activeMatterTarget ? (
+          renderFocusedMatter(activeMatterTarget)
+        ) : null}
+
+        {renderPickerOverlay()}
+      </div>
     );
   }
+
   function Header({ session, isEn }: PierWebSlotContexts['session.header.actions']) {
     const mattersWorkspace = workspace;
     const onOpenMatter = open;
@@ -708,6 +1569,7 @@ export function register(host: PierWebPluginHost) {
       </>
     );
   }
+
   function Fields({
     busy,
     pluginData,

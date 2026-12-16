@@ -116,7 +116,8 @@ function runtime() {
             registerSidebarPartitioner: (fn) =>
               add(
                 partitioners,
-                (sessions) => safely(id, () => fn(sessions)) ?? { hiddenSessionIds: [] },
+                (sessions, context) =>
+                  safely(id, () => fn(sessions, context)) ?? { hiddenSessionIds: [] },
               ),
             registerMentionRanker: (fn) =>
               add(rankers, (opts) => safely(id, () => fn(opts)) ?? new Map()),
@@ -212,19 +213,27 @@ function runtime() {
           ranks.set(id, { ...item, score: item.score + (ranks.get(id)?.score ?? 0) });
       return ranks;
     },
-    partition(sessions: PierWebState['sessions']) {
+    partition(sessions: PierWebState['sessions'], context?: { hasActiveFilter: boolean }) {
       const hidden = new Set<string>(),
         attention = new Set<string>(),
         labels = new Map<string, string>();
       let groups = false;
+      let suppressStandalone = false;
       for (const fn of partitioners) {
-        const result = fn(sessions);
+        const result = fn(sessions, context);
         for (const id of result.hiddenSessionIds) hidden.add(id);
         for (const id of result.attentionSessionIds ?? []) attention.add(id);
         for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
         groups ||= !!result.hasGroups;
+        suppressStandalone ||= !!result.suppressStandalone;
       }
-      return { hidden, attention, labels, groups: groups || !!hidden.size };
+      return {
+        hidden,
+        attention,
+        labels,
+        groups: groups || !!hidden.size,
+        suppressStandalone,
+      };
     },
   };
 }

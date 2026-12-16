@@ -1546,21 +1546,22 @@ test(
     });
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
 
-    // 1. Both Matter tree AND standalone session sit side-by-side in Sidebar
+    // 1. Focused Matter workspace sits cleanly behind the sticky Scope Switcher Bar
     await page.waitForSelector('[data-testid="matter-tree"]');
     assert.ok(loaded.has('/api/plugins/matters/web/entry.js'));
     assert.ok(loaded.has('/api/plugins/matters/web/style.css'));
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
     const sidebarText = await page.locator('aside.sidebar').textContent();
     assert.match(sidebarText ?? '', /AI Pier Dev/);
     assert.match(sidebarText ?? '', /Matters Feature/);
-    assert.match(sidebarText ?? '', /Standalone Debug Session/);
-    assert.match(sidebarText ?? '', /独立会话/);
     assert.match(sidebarText ?? '', /主控/);
+    // Scoped Matter focus suppresses standalone clutter until user switches to 独立 tab
+    assert.doesNotMatch(sidebarText ?? '', /Standalone Debug Session/);
     await page.locator('.sidebar-plugin-pill.is-active').waitFor();
-    // Visual layout regression guards: horizontal create button, host AgentLogo SVG, no squished vertical text
+    // Visual layout regression guards: compact horizontal create button, host AgentLogo SVG
     const createBtnBox = await page.getByTestId('create-matter-btn').boundingBox();
     assert.ok(
-      createBtnBox && createBtnBox.width > createBtnBox.height && createBtnBox.height <= 34,
+      createBtnBox && createBtnBox.width >= createBtnBox.height && createBtnBox.height <= 34,
     );
     assert.ok(
       (await page
@@ -1568,6 +1569,13 @@ test(
         .count()) > 0,
       'Matter tree session rows must reuse host AgentLogo (.runtime-badge) rendering',
     );
+    // 1-click switch to Standalone scope reveals standalone session, then 1-click back to Matter
+    await page.getByTestId('matter-scope-standalone').click();
+    await page.locator('aside.sidebar').getByText('Standalone Debug Session').waitFor();
+    await page.locator('aside.sidebar').getByText('独立会话').waitFor();
+    await page
+      .locator('[data-testid="matter-scope-pill"][data-matter-id="' + root.id + '"]')
+      .click();
 
     // 2. Open the collaborating coordinator session -> <pier-matter> XML is stripped from user bubble!
     await page.locator(`[data-session-id="${createdLead.sessionId}"]`).first().click();
@@ -1646,6 +1654,7 @@ test(
     const standaloneId = (await client.list()).sessions.find(
       (s) => s.nativeId === standaloneRec.nativeId,
     )!.id;
+    await page.getByTestId('matter-scope-standalone').click();
     await page.locator(`[data-session-id="${standaloneId}"]`).first().click();
     await page.waitForFunction(
       (expected) =>
@@ -1653,6 +1662,7 @@ test(
       'Standalone Debug Session',
     );
     assert.equal(await page.locator('[data-testid="thread-matter-badge"]').count(), 0);
+    await page.locator(`[data-testid="matter-scope-pill"][data-matter-id="${root.id}"]`).click();
     await page.locator(`[data-matter-id="${sub.id}"] .matter-node-add`).first().click();
     await page.getByTestId('new-session-matter-row').waitFor();
     const matterRowIconBox = await page
@@ -1676,6 +1686,208 @@ test(
       () =>
         document.querySelector<HTMLSelectElement>('[aria-label="事项角色"]')?.value === 'member',
     );
+  },
+);
+
+test(
+  'Matters sidebar Plan A: 1-click switcher, silent sub-matter fold & breadcrumb drill, history fold, searchable picker, global filter breakout, and localStorage persistence',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-sidebar-ux-'));
+    const mock = createReactiveMockAdapter(dir);
+    const alphaLeadRec = mock.addSession('Alpha Lead Coordinator');
+    const alphaDoneRec = mock.addSession('Alpha Done History Task');
+    const alphaCompletedDelRec = mock.addSession('Alpha Completed Delegation');
+    const silentSubRec1 = mock.addSession('Silent Sub Ops Log 1');
+    const silentSubRec2 = mock.addSession('Silent Sub Ops Log 2');
+    const betaLeadRec = mock.addSession('Beta Cockpit Lead');
+    const betaEscRec = mock.addSession('Beta Escalated Architecture Task');
+    mock.addSession('Ad-hoc Standalone Note');
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const clientApi = new MattersClient(client);
+    const alpha = await clientApi.createMatter({ title: 'AI Pier Core', summary: 'Core platform' });
+    const silentSub = await clientApi.createMatter({
+      title: 'Silent Ops Sub',
+      parentId: alpha.id,
+      summary: 'Historical ops logs',
+    });
+    const beta = await clientApi.createMatter({ title: 'Cockpit Hub', summary: 'Dashboard' });
+    const liveSub = await clientApi.createMatter({
+      title: 'Needs Review Sub',
+      parentId: beta.id,
+      summary: 'Waiting for user decision',
+    });
+
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const alphaLeadId = byNative(alphaLeadRec.nativeId);
+    const alphaDoneId = byNative(alphaDoneRec.nativeId);
+    const alphaCompletedDelId = byNative(alphaCompletedDelRec.nativeId);
+    const silentSubId1 = byNative(silentSubRec1.nativeId);
+    const silentSubId2 = byNative(silentSubRec2.nativeId);
+    const betaLeadId = byNative(betaLeadRec.nativeId);
+    const betaEscId = byNative(betaEscRec.nativeId);
+
+    await clientApi.assignSessionMatter(alpha.id, {
+      sessionId: alphaLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await clientApi.assignSessionMatter(alpha.id, {
+      sessionId: alphaDoneId,
+      role: 'member',
+      contextMode: 'organize',
+    });
+    await clientApi.updateMatterSessionIndex(alphaDoneId, { workState: 'done', summary: 'Done' });
+    await clientApi.assignSessionMatter(alpha.id, {
+      sessionId: alphaCompletedDelId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const completedDel = await clientApi.createDelegation({
+      matterId: alpha.id,
+      supervisorSessionId: alphaLeadId,
+      childSessionId: alphaCompletedDelId,
+      goal: 'Completed task',
+    });
+    await clientApi.updateDelegation(completedDel.id, { status: 'completed' });
+
+    await clientApi.assignSessionMatter(silentSub.id, {
+      sessionId: silentSubId1,
+      role: 'member',
+      contextMode: 'organize',
+    });
+    await clientApi.assignSessionMatter(silentSub.id, {
+      sessionId: silentSubId2,
+      role: 'member',
+      contextMode: 'organize',
+    });
+
+    await clientApi.assignSessionMatter(beta.id, {
+      sessionId: betaLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await clientApi.assignSessionMatter(liveSub.id, {
+      sessionId: betaEscId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    const escDel = await clientApi.createDelegation({
+      matterId: liveSub.id,
+      supervisorSessionId: betaLeadId,
+      childSessionId: betaEscId,
+      goal: 'Escalate layout decision',
+    });
+    await clientApi.updateDelegation(escDel.id, {
+      status: 'needs-human',
+      escalation: {
+        reason: 'Need user confirmation',
+        raisedBy: betaLeadId,
+        raisedAt: new Date().toISOString(),
+      },
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+
+    // 1. Attention root (Cockpit Hub) surfaces first with alert signal & live sub-matter auto-expanded
+    const betaPill = page.locator(`[data-testid="matter-scope-pill"][data-matter-id="${beta.id}"]`);
+    await betaPill.locator('.matter-signal.is-alert').waitFor();
+    await page.locator(`[data-session-id="${betaEscId}"]`).waitFor();
+
+    // 2. 1-click switch to AI Pier Core focuses cleanly: Beta & Standalone hidden, history folded, silent sub collapsed
+    const alphaPill = page.locator(
+      `[data-testid="matter-scope-pill"][data-matter-id="${alpha.id}"]`,
+    );
+    await alphaPill.click();
+    await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
+    assert.equal(await page.locator(`[data-session-id="${betaEscId}"]`).count(), 0);
+    assert.equal(
+      await page.locator('aside.sidebar').getByText('Ad-hoc Standalone Note').count(),
+      0,
+    );
+    // Done & completed delegation folded behind 已完成与历史 (2)
+    assert.equal(await page.locator(`[data-session-id="${alphaDoneId}"]`).count(), 0);
+    assert.equal(await page.locator(`[data-session-id="${alphaCompletedDelId}"]`).count(), 0);
+    const histToggle = page.getByTestId('matter-history-toggle');
+    await histToggle.getByText('2', { exact: true }).waitFor();
+    await histToggle.click();
+    await page.locator(`[data-session-id="${alphaDoneId}"]`).waitFor();
+    await page.locator(`[data-session-id="${alphaCompletedDelId}"]`).waitFor();
+
+    // 3. Silent sub-matter starts collapsed; drill-in renders breadcrumb and steps back cleanly
+    const silentSubNode = page.locator(
+      `section[data-testid="matter-node"][data-matter-id="${silentSub.id}"]`,
+    );
+    assert.equal(
+      await silentSubNode.locator('.matter-sub-toggle').getAttribute('aria-expanded'),
+      'false',
+    );
+    assert.equal(await page.locator(`[data-session-id="${silentSubId1}"]`).count(), 0);
+    await silentSubNode.getByTestId('matter-sub-drill').click();
+    await page.getByTestId('matter-breadcrumb').getByText('AI Pier Core').waitFor();
+    await page.locator(`[data-session-id="${silentSubId1}"]`).waitFor();
+    await page
+      .getByTestId('matter-breadcrumb')
+      .getByRole('button', { name: 'AI Pier Core' })
+      .click();
+    await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
+
+    // 4. All-Matters searchable quick picker filters & jumps directly to a sub-matter in another root
+    await page.getByTestId('matter-picker-btn').click();
+    await page.getByTestId('matter-picker-popover').waitFor();
+    await page.getByTestId('matter-picker-search').fill('Needs Review');
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${liveSub.id}"]`)
+      .click();
+    await page.getByTestId('matter-breadcrumb').getByText('Cockpit Hub').waitFor();
+    await page.locator(`[data-session-id="${betaEscId}"]`).waitFor();
+
+    // 5. Global search & 待介入 triage break single-matter scope across all matters + standalone
+    await alphaPill.click();
+    await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
+    await page.locator('.triage-tab', { hasText: '待介入' }).click();
+    await page.getByTestId('matter-global-results').waitFor();
+    await page.locator(`[data-session-id="${betaEscId}"]`).waitFor();
+    await page.locator('.triage-tab', { hasText: '全部' }).click();
+    await page.getByRole('searchbox', { name: '搜索会话' }).fill('Ad-hoc Standalone');
+    await page.locator('aside.sidebar').getByText('Ad-hoc Standalone Note').waitFor();
+    await page.getByRole('searchbox', { name: '搜索会话' }).fill('');
+    await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
+
+    // 6. localStorage persistence survives full page reload (scope + expanded silent sub + history)
+    await silentSubNode.locator('.matter-sub-toggle').click();
+    await page.locator(`[data-session-id="${silentSubId1}"]`).waitFor();
+    await page.reload();
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    assert.equal(await alphaPill.getAttribute('aria-pressed'), 'true');
+    await page.locator(`[data-session-id="${alphaDoneId}"]`).waitFor();
+    await page.locator(`[data-session-id="${silentSubId1}"]`).waitFor();
   },
 );
 

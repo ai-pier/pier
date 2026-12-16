@@ -480,7 +480,10 @@ test(
 
       const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
       await mobile.goto(address + '/#token=' + encodeURIComponent(journal.token));
+      await mobile.getByTestId('sidebar-filter-toggle').click();
       await mobile.getByRole('button', { name: 'Codex', exact: true }).click();
+      await mobile.getByTestId('sidebar-filter-toggle').click();
+      await mobile.getByTestId('active-filter-chips').getByText('Codex', { exact: true }).waitFor();
       assert.equal(await mobile.getByTestId('session-row').count(), 1);
       await mobile.getByTestId('session-row').click();
       await mobile.getByTestId('reply-input').waitFor();
@@ -599,12 +602,14 @@ test(
         .getByText('已中断', { exact: true })
         .waitFor();
 
-      // Custom SelectMenu opens smoothly with accessible options
+      // Collapsible filter tray opens smoothly with custom SelectMenu options
+      await page.getByTestId('sidebar-filter-toggle').click();
       await page.getByTestId('sidebar-group-select').click();
       await page.getByRole('option', { name: /按项目/ }).click();
       await page.getByRole('region', { name: 'proj-a' }).waitFor();
       await page.getByTestId('sidebar-group-select').click();
       await page.getByRole('option', { name: /按时间/ }).click();
+      await page.getByTestId('sidebar-filter-toggle').click();
 
       // Attention triage counts ONLY the 2 recent failed sessions (excludes paused C & stale >72h D)
       const attentionTab = page.locator('.triage-tab', { hasText: '待介入' });
