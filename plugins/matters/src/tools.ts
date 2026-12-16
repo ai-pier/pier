@@ -3,6 +3,7 @@ import { PierError, agentIdPattern, pierMcpAccessModes } from '@ai-pier/core';
 import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier/core/plugin';
 import {
   delegationStatuses,
+  matterDefaultPermissionModes,
   matterLimits,
   matterMemoryKeyPattern,
   matterSessionRoles,
@@ -48,6 +49,7 @@ const inputs = {
       .strictObject({
         defaultMaxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
         autoWakeSupervisors: z.boolean().optional(),
+        defaultPermissionMode: z.enum(matterDefaultPermissionModes).nullable().optional(),
       })
       .optional(),
   }),

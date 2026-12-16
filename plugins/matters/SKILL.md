@@ -16,7 +16,7 @@ pier matter list --parent root                        # Root-level matters only
 
 # 2. Create root or nested sub-Matters (arbitrary depth, cycle-guarded)
 pier matter create "Project X" --summary "Scope and goals"
-pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 3
+pier matter create "Backend" --parent "$ROOT_MATTER_ID" --max-auto-rounds 3 [--permission-mode full-access|auto|ask]
 
 # 3. Inspect a Matter (ancestors, children, inherited + own memory, members, delegations)
 pier matter show "$MATTER_ID" --only-active --query layout --descendants

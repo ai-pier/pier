@@ -539,6 +539,15 @@ function Workspace({
   };
 
   const selectedSession = sessions.find((s) => s.id === selected);
+  const selectedDetail = useQuery({
+    ...lifecycle.detailOptions(selected, {
+      recentTurns: historyLimits.recentTurns,
+      toolBodies: 'on-demand',
+    }),
+    enabled: !!selected && creating,
+    staleTime: 30_000,
+  });
+  const selectedDetailData = visiblePierData(selectedDetail.data, selectedDetail.error);
 
   function openInConsole(sessionId: string) {
     setDrawerSessionId('');
@@ -845,6 +854,7 @@ function Workspace({
             initialDeviceId={creationSeed?.deviceId}
             initialAgent={creationSeed?.agent}
             preferredAgent={selectedSession?.agent}
+            preferredPermissionMode={selectedDetailData?.replySelection?.permissionMode}
             initialText={creationSeed?.text}
             initialPluginData={creationSeed?.pluginData}
             initialCwd={

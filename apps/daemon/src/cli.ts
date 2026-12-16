@@ -106,7 +106,7 @@ const program = new Command()
       '',
       'Agent Guide (runtime-agnostic):',
       '  Run `pier skill print` for the CLI and installed plugin playbooks.',
-      '  Run `pier skill path` for the bundled SKILL.md path, or `pier skill install [--target agents|claude|codex|all]` to install locally.',
+      '  Run `pier skill status` to check installed Skill freshness, `pier skill path` for the bundled SKILL.md path, or `pier skill install [--target agents|claude|codex|all]` to install locally.',
     ].join('\n'),
   );
 const config = configuration();
@@ -1239,10 +1239,92 @@ shareCommand
     output(await client().revokeSessionShare(sessionId, shareId)),
   );
 let plugins: Awaited<ReturnType<typeof loadServerPlugins>> = [];
+type SkillTargetName = 'agents' | 'claude' | 'codex';
+interface SkillFingerprint {
+  cli: string;
+  plugins: string[];
+  marker: string;
+}
+const skillTargetSpecs: ReadonlyArray<{ name: SkillTargetName; rel: string }> = [
+  { name: 'agents', rel: '.agents/skills/ai-pier/SKILL.md' },
+  { name: 'claude', rel: '.claude/skills/ai-pier/SKILL.md' },
+  { name: 'codex', rel: '.codex/skills/ai-pier/SKILL.md' },
+];
+const skillMarkerPattern = /<!--\s*pier-skill:\s*cli=(\S+)\s+plugins=(\S*)\s*-->/;
+function skillTargets(target: SkillTargetName | 'all' = 'all') {
+  const home = process.env.HOME || homedir();
+  const specs =
+    target === 'all' ? skillTargetSpecs : skillTargetSpecs.filter((item) => item.name === target);
+  return specs.map((item) => ({ target: item.name, path: join(home, item.rel) }));
+}
+function currentSkillFingerprint(
+  loaded: Awaited<ReturnType<typeof loadServerPlugins>> = plugins,
+): SkillFingerprint {
+  const pluginSpecs = loaded.map((p) => `${p.id}@${p.version ?? '0.0.0'}`).sort();
+  const pluginsValue = pluginSpecs.length ? pluginSpecs.join(',') : 'none';
+  return {
+    cli: cliVersion,
+    plugins: pluginSpecs,
+    marker: `<!-- pier-skill: cli=${cliVersion} plugins=${pluginsValue} -->`,
+  };
+}
+function parseSkillFingerprint(content: string): SkillFingerprint | undefined {
+  const match = skillMarkerPattern.exec(content);
+  if (!match) return undefined;
+  const cli = match[1];
+  const rawPlugins = match[2];
+  const parsedPlugins =
+    !rawPlugins || rawPlugins === 'none'
+      ? []
+      : rawPlugins
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .sort();
+  const pluginsValue = parsedPlugins.length ? parsedPlugins.join(',') : 'none';
+  return {
+    cli,
+    plugins: parsedPlugins,
+    marker: `<!-- pier-skill: cli=${cli} plugins=${pluginsValue} -->`,
+  };
+}
+function injectSkillMarker(markdown: string, marker: string): string {
+  const fm = /^---\r?\n[\s\S]*?\r?\n---\r?\n/.exec(markdown);
+  if (fm) {
+    const head = markdown.slice(0, fm[0].length);
+    const rest = markdown.slice(fm[0].length).replace(/^\r?\n/, '');
+    return `${head}\n${marker}\n\n${rest}`;
+  }
+  return `${marker}\n\n${markdown}`;
+}
 const pluginCommand = program.command('plugin').description('管理全栈插件（plugins.json）');
 pluginCommand.command('list').action(async () => output(await listPluginEntries(config.state)));
-async function reportChange(result: unknown) {
-  output(result);
+async function refreshInstalledSkills(): Promise<string[]> {
+  const existing = skillTargets('all').filter(({ path }) => existsSync(path));
+  if (!existing.length) return [];
+  const loaded = await loadServerPlugins(config.state, process.env);
+  const content = await composedSkill(loaded);
+  const refreshed: string[] = [];
+  for (const { path } of existing) {
+    await writeFile(path, content);
+    refreshed.push(path);
+  }
+  return refreshed;
+}
+async function reportChange<T extends Record<string, unknown>>(result: T) {
+  let skillsRefreshed: string[] = [];
+  try {
+    skillsRefreshed = await refreshInstalledSkills();
+  } catch (error) {
+    console.error(
+      '本地 Skill 自动同步失败（可执行 pier skill install --target all 手动刷新）：' +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
+  output({ ...result, skillsRefreshed });
+  if (skillsRefreshed.length) {
+    console.error('已自动同步本地 Skill：' + skillsRefreshed.join(', '));
+  }
   if (await isLocalDaemonReachable(config.port))
     console.error('检测到正在运行的 Pier 服务。执行 pier connect --restart 使插件变更生效。');
 }
@@ -1263,9 +1345,11 @@ pluginCommand
 pluginCommand
   .command('remove <target>')
   .action(async (target: string) => reportChange(await removePluginEntry(config.state, target)));
-async function composedSkill() {
-  const parts = [await readFile(resolveBundledSkillPath(), 'utf8')];
-  for (const { skill } of plugins)
+async function composedSkill(loaded: Awaited<ReturnType<typeof loadServerPlugins>> = plugins) {
+  const fp = currentSkillFingerprint(loaded);
+  const baseSkill = injectSkillMarker(await readFile(resolveBundledSkillPath(), 'utf8'), fp.marker);
+  const parts = [baseSkill];
+  for (const { skill } of loaded)
     if (skill) parts.push(typeof skill === 'string' ? skill : await skill());
   return parts.join('\n');
 }
@@ -1297,6 +1381,31 @@ skillCommand
     output({ path: resolveBundledSkillPath() });
   });
 skillCommand
+  .command('status')
+  .description('检查本机已安装的 ai-pier Skill 是否与当前 CLI 版本及插件组合同步')
+  .action(async () => {
+    const current = currentSkillFingerprint();
+    const targets = await Promise.all(
+      skillTargets('all').map(async ({ target, path }) => {
+        if (!existsSync(path)) {
+          return { target, path, installed: false, upToDate: false };
+        }
+        const found = parseSkillFingerprint(await readFile(path, 'utf8'));
+        const upToDate = Boolean(found && found.marker === current.marker);
+        return {
+          target,
+          path,
+          installed: true,
+          upToDate,
+          ...(found && { cli: found.cli, plugins: found.plugins, marker: found.marker }),
+        };
+      }),
+    );
+    const installedTargets = targets.filter((item) => item.installed);
+    const upToDate = installedTargets.length > 0 && installedTargets.every((item) => item.upToDate);
+    output({ upToDate, targets, current });
+  });
+skillCommand
   .command('install')
   .description('将 ai-pier Skill 安装到本机 Agent Skill 目录')
   .addOption(
@@ -1304,27 +1413,10 @@ skillCommand
       .choices(['agents', 'claude', 'codex', 'all'])
       .default('agents'),
   )
-  .action(async (opts: { target: 'agents' | 'claude' | 'codex' | 'all' }) => {
+  .action(async (opts: { target: SkillTargetName | 'all' }) => {
     const src = resolveBundledSkillPath();
     const content = await composedSkill();
-    const home = process.env.HOME || homedir();
-    const targets: string[] =
-      opts.target === 'all'
-        ? [
-            join(home, '.agents/skills/ai-pier/SKILL.md'),
-            join(home, '.claude/skills/ai-pier/SKILL.md'),
-            join(home, '.codex/skills/ai-pier/SKILL.md'),
-          ]
-        : [
-            join(
-              home,
-              opts.target === 'claude'
-                ? '.claude/skills/ai-pier/SKILL.md'
-                : opts.target === 'codex'
-                  ? '.codex/skills/ai-pier/SKILL.md'
-                  : '.agents/skills/ai-pier/SKILL.md',
-            ),
-          ];
+    const targets = skillTargets(opts.target).map(({ path }) => path);
     for (const dest of targets) {
       await mkdir(dirname(dest), { recursive: true });
       await writeFile(dest, content);

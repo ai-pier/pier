@@ -731,13 +731,32 @@ export function buildServer({
     );
   }
 
+  function applyRememberedPermissionMode(
+    sessionId: string,
+    replySelection?: ReplySettings,
+  ): ReplySettings | undefined {
+    if (replySelection?.permissionMode) return replySelection;
+    const remembered = journal.sessionPermissionMode(sessionId);
+    if (!remembered) return replySelection;
+    return { ...replySelection, permissionMode: remembered };
+  }
+
+  function withRememberedPermission(sessionId: string, detail: Detail): Detail {
+    const replySelection = applyRememberedPermissionMode(sessionId, detail.replySelection);
+    return replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
+  }
+
   async function sendSystemCallbackMessage(
     sessionId: string,
     text: string,
     requestId: string,
   ): Promise<Receipt> {
+    const effectiveSettings = applyRememberedPermissionMode(sessionId, undefined);
     if (service instanceof FederatedService && parseRemote(sessionId)) {
-      return (await service.dispatchRemote(sessionId, 'message', requestId, { text })) as Receipt;
+      return (await service.dispatchRemote(sessionId, 'message', requestId, {
+        text,
+        ...(effectiveSettings && { settings: effectiveSettings }),
+      })) as Receipt;
     }
     if (hub?.store.operationRoute(requestId)) {
       throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
@@ -746,7 +765,7 @@ export function buildServer({
       sessionId,
       text,
       undefined,
-      undefined,
+      effectiveSettings,
       requestId,
     );
     return journal.dispatch(
@@ -754,7 +773,7 @@ export function buildServer({
       text,
       requestId,
       () => deliver((update) => events.stream({ id: sessionId, cwd, agent }, requestId, update)),
-      { cwd, kind: 'message' },
+      { cwd, kind: 'message', ...(effectiveSettings && { settings: effectiveSettings }) },
     );
   }
 
@@ -795,10 +814,11 @@ export function buildServer({
     listSessions() {
       return directory.read();
     },
-    readSession(sessionId, recentTurns = 1) {
-      return events.read(sessionId, () =>
+    async readSession(sessionId, recentTurns = 1) {
+      const detail = await events.read(sessionId, () =>
         service.read(sessionId, { recentTurns, toolBodies: 'on-demand' }),
       );
+      return withRememberedPermission(sessionId, detail);
     },
     async readSessionConfiguration(sessionId) {
       const { session, provider, replySelection, canConfigureReply } = await service.read(
@@ -806,10 +826,22 @@ export function buildServer({
         { recentTurns: 1, toolBodies: 'on-demand' },
       );
       // Some runtimes expose the current selection only in the model catalog.
-      const current =
-        canConfigureReply && !replySelection
-          ? (await service.replyModels(sessionId)).current
-          : replySelection;
+      let catalogSelection: ReplySettings | undefined;
+      if (canConfigureReply && !replySelection?.model) {
+        try {
+          catalogSelection = (await service.replyModels(sessionId)).current;
+        } catch (error) {
+          if (
+            !(error instanceof PierError) ||
+            !['reply_settings_unavailable', 'read_only', 'session_read_only'].includes(error.code)
+          ) {
+            throw error;
+          }
+        }
+      }
+      const merged: ReplySettings | undefined =
+        catalogSelection || replySelection ? { ...catalogSelection, ...replySelection } : undefined;
+      const current = applyRememberedPermissionMode(sessionId, merged);
       return { session, provider, replySelection: current };
     },
     creationCapabilities(agent, deviceId) {
@@ -821,6 +853,17 @@ export function buildServer({
         };
       }
       return service.creationCapabilities(agent);
+    },
+    permissionModes(agent, deviceId) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(deviceId && deviceId !== localDeviceId);
+      if (isTargetRemote) {
+        if (!(service instanceof FederatedService)) {
+          throw new PierError('device_not_found', '设备不存在。', 404);
+        }
+        return service.remotePermissionModes(deviceId!, agent);
+      }
+      return service.permissionModes(agent);
     },
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
@@ -849,6 +892,9 @@ export function buildServer({
           })()
         : await createNativeSession(service, journal, events, creationPayload);
       if (receipt.sessionId) {
+        if (isTargetRemote && input.settings?.permissionMode) {
+          journal.rememberSessionPermissionMode(receipt.sessionId, input.settings.permissionMode);
+        }
         await notifySessionCreated({
           sessionId: receipt.sessionId,
           agent: input.agent,
@@ -1846,6 +1892,12 @@ export function buildServer({
               return createNativeSession(service, journal, events, effectiveCreation);
             })();
         if (receipt.sessionId) {
+          if (isTargetRemote && effectiveCreation.settings?.permissionMode) {
+            journal.rememberSessionPermissionMode(
+              receipt.sessionId,
+              effectiveCreation.settings.permissionMode,
+            );
+          }
           await notifySessionCreated({
             sessionId: receipt.sessionId,
             agent: effectiveCreation.agent,
@@ -2112,8 +2164,9 @@ export function buildServer({
             recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
             toolBodies: req.query.toolBodies,
           };
-          const rawDetail = await events.read(req.params.id, () =>
-            service.read(req.params.id, options),
+          const rawDetail = withRememberedPermission(
+            req.params.id,
+            await events.read(req.params.id, () => service.read(req.params.id, options)),
           );
           const grant = shareGrants.get(req);
           const detail = grant ? sanitizeSharedDetail(rawDetail, grant) : rawDetail;
@@ -2302,6 +2355,7 @@ export function buildServer({
               }
             }
           };
+          const effectiveSettings = applyRememberedPermissionMode(req.params.id, settings);
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
             const remoteReceipt = await service.dispatchRemote(
               req.params.id,
@@ -2310,9 +2364,15 @@ export function buildServer({
               {
                 text,
                 ...(images?.length && { images }),
-                ...(settings && { settings }),
+                ...(effectiveSettings && { settings: effectiveSettings }),
               },
             );
+            if (effectiveSettings?.permissionMode) {
+              journal.rememberSessionPermissionMode(
+                req.params.id,
+                effectiveSettings.permissionMode,
+              );
+            }
             await commitSendDelivered();
             return remoteReceipt;
           }
@@ -2323,7 +2383,7 @@ export function buildServer({
             req.params.id,
             text,
             images,
-            settings,
+            effectiveSettings,
             requestId,
           );
           const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
@@ -2340,7 +2400,7 @@ export function buildServer({
                 events.stream({ id: req.params.id, cwd, agent }, requestId, update),
               );
             },
-            { cwd, kind: 'message', images: fingerprints, settings },
+            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings },
           );
           await commitSendDelivered();
           req.log.info(
@@ -2394,14 +2454,22 @@ export function buildServer({
             });
             text = resolved.text;
           }
-          if (service instanceof FederatedService && parseRemote(req.params.id))
-            return service.remoteFork(req.params.id, {
+          if (service instanceof FederatedService && parseRemote(req.params.id)) {
+            const remoteReceipt = await service.remoteFork(req.params.id, {
               text,
               images,
               settings,
               pierMcp,
               requestId,
             });
+            if (remoteReceipt.sessionId && settings?.permissionMode) {
+              journal.rememberSessionPermissionMode(
+                remoteReceipt.sessionId,
+                settings.permissionMode,
+              );
+            }
+            return remoteReceipt;
+          }
           if (hub?.store.operationRoute(requestId))
             throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
           const prepared = await service.prepareFork(req.params.id, {

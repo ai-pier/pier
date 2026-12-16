@@ -1,6 +1,8 @@
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
+import { PierError, resolveInheritedPermissionMode } from '@ai-pier/core';
 import type { Activity, Agent } from '@ai-pier/core';
+
+export { resolveInheritedPermissionMode };
 
 export const matterStatuses = ['active', 'archived'] as const;
 export type MatterStatus = (typeof matterStatuses)[number];
@@ -48,9 +50,19 @@ export const matterLimits = {
   escalationOptionChars: 200,
 } as const;
 
+export const matterDefaultPermissionModes = ['full-access', 'auto', 'ask'] as const;
+export type MatterDefaultPermissionMode = (typeof matterDefaultPermissionModes)[number];
+
 export interface MatterPolicy {
   defaultMaxAutoRounds: number;
   autoWakeSupervisors: boolean;
+  defaultPermissionMode?: MatterDefaultPermissionMode;
+}
+
+export interface MatterPolicyInput {
+  defaultMaxAutoRounds?: number;
+  autoWakeSupervisors?: boolean;
+  defaultPermissionMode?: MatterDefaultPermissionMode | null;
 }
 
 export interface Matter {
@@ -283,7 +295,7 @@ export interface CreateMatterInput {
   title: string;
   parentId?: string | null;
   summary?: string;
-  policy?: Partial<MatterPolicy>;
+  policy?: MatterPolicyInput;
 }
 
 export interface UpdateMatterInput {
@@ -291,7 +303,7 @@ export interface UpdateMatterInput {
   parentId?: string | null;
   summary?: string;
   status?: MatterStatus;
-  policy?: Partial<MatterPolicy>;
+  policy?: MatterPolicyInput;
 }
 
 export interface AssignMatterSessionInput {

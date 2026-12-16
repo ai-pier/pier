@@ -380,7 +380,17 @@ export class DeviceNode {
       async (p) => {
         if (!this.events) throw new Error('The node event store is required');
         const options = { recentTurns: p.recentTurns, toolBodies: p.toolBodies };
-        return this.events.read(p.id, () => this.service.read(p.id, options));
+        const detail = await this.events.read(p.id, () => this.service.read(p.id, options));
+        if (!detail.replySelection?.permissionMode) {
+          const remembered = this.journal.sessionPermissionMode(p.id);
+          if (remembered) {
+            return {
+              ...detail,
+              replySelection: { ...detail.replySelection, permissionMode: remembered },
+            };
+          }
+        }
+        return detail;
       },
     );
     serve(
@@ -526,11 +536,17 @@ export class DeviceNode {
       }) => {
         if (!p.text.trim() && !p.images?.length)
           throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+        const rememberedPermission = p.settings?.permissionMode
+          ? undefined
+          : this.journal.sessionPermissionMode(p.id);
+        const effectiveSettings = rememberedPermission
+          ? { ...p.settings, permissionMode: rememberedPermission }
+          : p.settings;
         const prepared = await this.service.prepareSend(
           p.id,
           p.text,
           p.images,
-          p.settings,
+          effectiveSettings,
           p.requestId,
         );
         const images = p.images?.length ? await validateReplyImages(p.images) : undefined;
@@ -552,7 +568,7 @@ export class DeviceNode {
             cwd: prepared.cwd,
             kind: 'message',
             images,
-            settings: p.settings,
+            settings: effectiveSettings,
           },
         );
       },

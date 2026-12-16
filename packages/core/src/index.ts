@@ -237,6 +237,49 @@ export interface PermissionMode {
   isDefault?: boolean;
   requiresConfirmation?: boolean;
 }
+type PermissionSemanticTier = 'full' | 'auto' | 'plan' | 'ask' | 'deny';
+const permissionSemanticTiers: Readonly<Record<PermissionSemanticTier, readonly string[]>> = {
+  full: ['full-access', 'bypassPermissions', 'turbo', 'danger-full-access'],
+  auto: ['auto-review', 'auto', 'acceptEdits', 'accept-edits'],
+  plan: ['plan'],
+  ask: ['ask-user', 'default', 'manual', 'ask'],
+  deny: ['dontAsk'],
+};
+function permissionTierOf(mode: string): PermissionSemanticTier | undefined {
+  for (const [tier, ids] of Object.entries(permissionSemanticTiers) as Array<
+    [PermissionSemanticTier, readonly string[]]
+  >) {
+    if (ids.includes(mode)) return tier;
+  }
+  return undefined;
+}
+/**
+ * Map a source runtime's permission mode to a compatible mode on the target runtime.
+ * Prefers exact ID match, then same-tier semantic match. Never silently escalates a
+ * lower-privilege mode into a confirmation-gated / full-access tier.
+ */
+export function resolveInheritedPermissionMode(
+  sourceMode: string | undefined,
+  targetModes: readonly PermissionMode[],
+): string | undefined {
+  const source = sourceMode?.trim();
+  if (!source || targetModes.length === 0) return undefined;
+  const exact = targetModes.find((mode) => mode.id === source);
+  if (exact) return exact.id;
+  const tier = permissionTierOf(source);
+  if (!tier) return undefined;
+  const candidates =
+    source === 'acceptEdits'
+      ? ['accept-edits', ...permissionSemanticTiers.auto]
+      : permissionSemanticTiers[tier];
+  for (const candidate of candidates) {
+    const matched = targetModes.find((mode) => mode.id === candidate);
+    if (!matched) continue;
+    if (tier !== 'full' && matched.requiresConfirmation) continue;
+    return matched.id;
+  }
+  return undefined;
+}
 export interface ReplyControls {
   model: boolean;
   effort: boolean;

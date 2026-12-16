@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   agentIdPattern,
   nativeProviderId,
+  resolveInheritedPermissionMode,
   sessionMentionLimits,
   type Agent,
   type ReplySettings,
@@ -37,6 +38,7 @@ import { pierKeys } from './pier-cache.ts';
 
 const draftKey = 'ai-pier.draft.new-session';
 const lastAgentKey = 'ai-pier.last-agent';
+const lastPermissionPrefix = 'ai-pier.last-permission.';
 
 function readLastUsedAgent(): Agent | undefined {
   try {
@@ -50,6 +52,28 @@ function readLastUsedAgent(): Agent | undefined {
 function saveLastUsedAgent(agent: Agent) {
   try {
     if (agent && agentIdPattern.test(agent)) localStorage.setItem(lastAgentKey, agent);
+  } catch {
+    /* Ignore restricted storage environments. */
+  }
+}
+
+function readLastUsedPermission(agent: Agent): string | undefined {
+  if (!agent || !agentIdPattern.test(agent)) return undefined;
+  try {
+    const value = localStorage.getItem(lastPermissionPrefix + agent)?.trim();
+    return value || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveLastUsedPermission(agent: Agent, mode?: string) {
+  if (!agent || !agentIdPattern.test(agent)) return;
+  try {
+    const storageKey = lastPermissionPrefix + agent;
+    const trimmed = mode?.trim();
+    if (trimmed) localStorage.setItem(storageKey, trimmed);
+    else localStorage.removeItem(storageKey);
   } catch {
     /* Ignore restricted storage environments. */
   }
@@ -121,6 +145,7 @@ export function NewSession({
   initialDeviceId,
   initialAgent,
   preferredAgent,
+  preferredPermissionMode,
   initialText,
   close,
   demo = false,
@@ -135,6 +160,7 @@ export function NewSession({
   initialDeviceId?: string;
   initialAgent?: Agent;
   preferredAgent?: Agent;
+  preferredPermissionMode?: string;
   initialText?: string;
   close(): void;
   demo?: boolean;
@@ -151,6 +177,9 @@ export function NewSession({
   const [cwd, setCwd] = useState(pending.current?.cwd ?? initialCwd);
   const [text, setText] = useState(initialText ?? pending.current?.text ?? '');
   const [permissionMode, setPermissionMode] = useState(pending.current?.permissionMode);
+  const [permissionTouched, setPermissionTouched] = useState(
+    Boolean(pending.current?.permissionMode),
+  );
   const [modelSettings, setModelSettings] = useState<ReplySettings | undefined>(
     pending.current?.modelSettings,
   );
@@ -241,6 +270,28 @@ export function NewSession({
     enabled: !deviceId && canCreate,
   });
 
+  const permissionModesQuery = useQuery({
+    queryKey: ['permission-modes', deviceId, agent, undefined],
+    queryFn: ({ signal }) =>
+      client.permissionModes(agent, { deviceId: deviceId || undefined, signal }),
+    enabled: canCreate && !!agent,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const autoPermissionMode = useMemo(() => {
+    const modes = permissionModesQuery.data;
+    if (!modes?.length) return undefined;
+    if (preferredPermissionMode) {
+      return resolveInheritedPermissionMode(preferredPermissionMode, modes);
+    }
+    if (demo) return undefined;
+    const remembered = readLastUsedPermission(agent);
+    return remembered && modes.some((m) => m.id === remembered) ? remembered : undefined;
+  }, [permissionModesQuery.data, preferredPermissionMode, demo, agent]);
+
+  const effectivePermissionMode = permissionTouched ? permissionMode : autoPermissionMode;
+
   const [photos, setPhotos] = useState<DraftImage[]>(pending.current?.images ?? []);
   const [mentions, setMentions] = useState<SessionMention[]>(pending.current?.mentions ?? []);
   const [mentionRange, setMentionRange] = useState<ActiveMentionRange | null>(null);
@@ -314,6 +365,7 @@ export function NewSession({
     setAgent(nextAgent);
     if (!demo) saveLastUsedAgent(nextAgent);
     setPermissionMode(undefined);
+    setPermissionTouched(false);
     setModelSettings(undefined);
     setProviderId(nativeProviderId);
     setProxyModel('');
@@ -364,7 +416,7 @@ export function NewSession({
           text,
           images: photos,
           requestId: request.current,
-          permissionMode,
+          permissionMode: effectivePermissionMode,
           modelSettings,
           providerId: activeProviderId,
           proxyModel,
@@ -377,10 +429,13 @@ export function NewSession({
         ? {
             provider: activeProviderId,
             ...(proxyModel.trim() && { model: proxyModel.trim() }),
-            ...(permissionMode && { permissionMode }),
+            ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
           }
-        : permissionMode || modelSettings
-          ? { ...modelSettings, ...(permissionMode && { permissionMode }) }
+        : effectivePermissionMode || modelSettings
+          ? {
+              ...modelSettings,
+              ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
+            }
           : undefined;
       const receipt = deviceId
         ? await client.createWorkspaceSession({
@@ -402,7 +457,11 @@ export function NewSession({
           });
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
-      if (!demo) saveLastUsedAgent(agent);
+      if (!demo) {
+        saveLastUsedAgent(agent);
+        if (effectivePermissionMode) saveLastUsedPermission(agent, effectivePermissionMode);
+        else if (permissionTouched) saveLastUsedPermission(agent, undefined);
+      }
       sessionStorage.removeItem(key);
       await discardImages(photos);
       if (effectiveSettings && !usingProxy)
@@ -508,6 +567,7 @@ export function NewSession({
                   const nextRecent = aggregateRecentDirs(sessions, nextId);
                   setCwd(nextId ? (nextRecent[0]?.path ?? '') : initialCwd);
                   setPermissionMode(undefined);
+                  setPermissionTouched(false);
                   setModelSettings(undefined);
                   setProviderId(nativeProviderId);
                   setProxyModel('');
@@ -785,9 +845,11 @@ export function NewSession({
                     changed();
                   }}
                   showPermissions={canCreate}
-                  permissionMode={permissionMode}
+                  permissionMode={effectivePermissionMode}
                   onChangePermission={(mode) => {
                     setPermissionMode(mode);
+                    setPermissionTouched(true);
+                    if (!demo && agent) saveLastUsedPermission(agent, mode);
                     changed();
                   }}
                   disabled={busy || !choices.length}

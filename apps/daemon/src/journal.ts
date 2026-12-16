@@ -107,6 +107,11 @@ export class SendJournal {
         source TEXT NOT NULL, native_id TEXT NOT NULL, provider_id TEXT NOT NULL,
         PRIMARY KEY(source,native_id)
       );
+      CREATE TABLE IF NOT EXISTS session_permissions (
+        session_id TEXT PRIMARY KEY,
+        permission_mode TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
@@ -190,6 +195,25 @@ export class SendJournal {
         else write.run(source, nativeId, providerId);
       },
     };
+  }
+
+  rememberSessionPermissionMode(sessionId: string, mode: string) {
+    const id = sessionId.trim();
+    const permissionMode = mode.trim();
+    if (!id || !permissionMode) return;
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO session_permissions(session_id,permission_mode,updated_at) VALUES(?,?,?)',
+      )
+      .run(id, permissionMode, new Date().toISOString());
+  }
+
+  sessionPermissionMode(sessionId: string): string | undefined {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    return this.db
+      .prepare('SELECT permission_mode FROM session_permissions WHERE session_id=?')
+      .get(id)?.permission_mode as string | undefined;
   }
 
   issueAccessLink() {
@@ -698,6 +722,10 @@ export class SendJournal {
       this.db
         .prepare("UPDATE sends SET state='completed', result=? WHERE id=?")
         .run(JSON.stringify(receipt), id);
+      const targetSessionId = scope.creation ? receipt.sessionId : (receipt.sessionId ?? session);
+      if (targetSessionId && scope.settings?.permissionMode) {
+        this.rememberSessionPermissionMode(targetSessionId, scope.settings.permissionMode);
+      }
       return receipt;
     } finally {
       lock.close();
