@@ -6,6 +6,7 @@ import {
   type Activity,
   type Detail,
   type PierEvent,
+  type Receipt,
   type Session,
 } from '@ai-pier/core';
 import { selectExchanges } from '@ai-pier/core/timeline';
@@ -176,6 +177,7 @@ export class RecursiveDelegationEngine {
         childSessionId: delegation.childSessionId,
         status: delegation.status,
         goal: delegation.goal,
+        escalationRevision: delegation.escalationRevision,
         ...(delegation.escalation?.reason && { reason: delegation.escalation.reason }),
         ...(delegation.escalation?.options && { options: delegation.escalation.options }),
         ...(delegation.escalation?.raisedBy && { raisedBy: delegation.escalation.raisedBy }),
@@ -222,6 +224,81 @@ export class RecursiveDelegationEngine {
       lastChildActivity: 'running',
       pendingCallback: false,
     });
+  }
+
+  sessionEventSequence(sessionId: string): number {
+    return this.sessionEventSeq.get(sessionId) ?? 0;
+  }
+
+  /**
+   * Reconcile child state after resolving an escalation by sending a decision message to the child.
+   * Preserves synchronous failures/completions observed during send instead of overwriting them with running.
+   */
+  observeEscalationResolvedChild(
+    delegation: MatterDelegation,
+    turnStatus: Receipt['turnStatus'] | undefined,
+    seqBeforeSend: number,
+  ): MatterDelegation {
+    if (this.closed) return delegation;
+    const childId = delegation.childSessionId;
+    let terminalState: 'idle' | 'failed' | 'interrupted' | undefined =
+      turnStatus === 'failed' ? 'failed' : undefined;
+
+    const observedDuringSend = this.sessionEventSequence(childId) > seqBeforeSend;
+    const cachedState = this.activityBySession.get(childId);
+
+    if (!terminalState && observedDuringSend) {
+      if (cachedState === 'waiting-approval') {
+        const autoWake =
+          this.store.getMatter(delegation.matterId)?.policy.autoWakeSupervisors ?? true;
+        const updated =
+          this.store.transitionDelegation(delegation.id, {
+            status: 'waiting-approval',
+            lastChildActivity: 'waiting-approval',
+            pendingCallback: autoWake,
+          }) ?? delegation;
+        if (autoWake) this.scheduleFlush(updated.supervisorSessionId);
+        return updated;
+      }
+      if (isTerminalActivityState(cachedState)) {
+        terminalState = cachedState;
+      }
+    }
+
+    if (terminalState) {
+      this.activityBySession.set(childId, terminalState);
+      if (this.store.hasOpenChildDelegations(childId)) {
+        return (
+          this.store.transitionDelegation(delegation.id, {
+            lastChildActivity: terminalState,
+            pendingCallback: false,
+          }) ?? delegation
+        );
+      }
+      const autoWake =
+        this.store.getMatter(delegation.matterId)?.policy.autoWakeSupervisors ?? true;
+      if (autoWake && delegation.autoRounds < delegation.maxAutoRounds) {
+        const updated =
+          this.store.transitionDelegation(delegation.id, {
+            status: 'reviewing',
+            autoRounds: delegation.autoRounds + 1,
+            lastChildActivity: terminalState,
+            pendingCallback: true,
+          }) ?? delegation;
+        this.scheduleFlush(updated.supervisorSessionId);
+        return updated;
+      }
+      return (
+        this.store.transitionDelegation(delegation.id, {
+          status: 'reviewing',
+          lastChildActivity: terminalState,
+          pendingCallback: false,
+        }) ?? delegation
+      );
+    }
+
+    this.markChildRunning(delegation.id, childId);
+    return this.store.getDelegation(delegation.id) ?? delegation;
   }
 
   /** Sync initial activity if a delegation is attached to an already-running child session. */
@@ -553,6 +630,7 @@ export class RecursiveDelegationEngine {
               raisedBy: 'system',
               raisedAt: new Date().toISOString(),
             },
+            bumpEscalationRevision: true,
           });
           if (escalated) this.emitDelegationEscalated(escalated);
           changed = true;
@@ -623,6 +701,7 @@ export class RecursiveDelegationEngine {
       ...(canWakeSupervisor && { autoRounds: delegation.autoRounds + 1 }),
       lastSummary: reason,
       escalation,
+      bumpEscalationRevision: true,
       pendingCallback: canWakeSupervisor,
     })!;
     if (canWakeSupervisor) {
@@ -873,6 +952,7 @@ export class RecursiveDelegationEngine {
               raisedBy: 'system',
               raisedAt: new Date().toISOString(),
             },
+            bumpEscalationRevision: true,
           });
           if (escalated) this.emitDelegationEscalated(escalated);
         }

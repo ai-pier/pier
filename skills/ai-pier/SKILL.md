@@ -62,7 +62,7 @@ Pier loads zero plugins by default. Install any subset of the **8 built-in offic
 
 ```sh
 pier plugin list
-pier plugin add matters terminal preview files git screen cron usage
+pier plugin add matters terminal preview files git screen cron usage notify sync
 pier plugin remove <id>
 pier connect --restart
 ```
@@ -77,6 +77,8 @@ pier connect --restart
 | `screen`   | `@ai-pier/plugin-screen`   | Cross-device loopback VNC/RFB 3.3–3.8 observer (`pier screen status`, standalone `pier-screen` Skill)        |
 | `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron & one-shot scheduler (`pier cron`, 6 `cron_*` MCP tools, standalone `pier-cron` Skill)          |
 | `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device Token analytics (`pier usage`, 3 `usage_*` MCP tools)                           |
+| `notify`   | `@ai-pier/plugin-notify`   | Proactive PWA Web Push & Feishu interactive cards (`pier notify`)                                            |
+| `sync`     | `@ai-pier/plugin-sync`     | Cross-device memory/skill/rule/MCP sync & rollback (`pier sync`, 4 `sync_*` MCP tools)                       |
 
 Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
 

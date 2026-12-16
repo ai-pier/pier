@@ -235,8 +235,19 @@ export interface MatterEscalation {
   options?: string[];
   raisedBy: string;
   raisedAt: string;
+  escalationRevision?: number;
   resolvedAt?: string;
   resolution?: string;
+  resolvedRequestId?: string;
+  resolvedTarget?: 'child' | 'supervisor';
+  resolvedOptionIndex?: number;
+}
+
+export interface MatterPendingEscalationClaim {
+  requestId: string;
+  escalationRevision: number;
+  target: 'child' | 'supervisor';
+  optionIndex: number;
 }
 
 export interface MatterDelegation {
@@ -252,10 +263,19 @@ export interface MatterDelegation {
   lastChildActivity?: Activity['state'];
   lastSummary?: string;
   escalation?: MatterEscalation;
+  escalationRevision: number;
+  pendingEscalationClaim?: MatterPendingEscalationClaim;
   pendingCallback: boolean;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+}
+
+export interface ResolveDelegationEscalationInput {
+  requestId: string;
+  escalationRevision: number;
+  optionIndex: number;
+  target: 'child' | 'supervisor';
 }
 
 export interface CreateMatterContext {
@@ -311,6 +331,10 @@ export interface MatterContextSnapshot {
   };
 }
 
+export interface MatterWorkspaceCapabilities {
+  serverEscalationResolve: boolean;
+}
+
 export interface MatterWorkspaceSnapshot {
   enabled: true;
   revision: number;
@@ -318,6 +342,7 @@ export interface MatterWorkspaceSnapshot {
   bindings: MatterSessionBinding[];
   delegations: MatterDelegation[];
   memoryCounts: Record<string, number>;
+  capabilities?: MatterWorkspaceCapabilities;
 }
 
 export interface CreateMatterInput {

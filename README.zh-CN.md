@@ -294,6 +294,8 @@ pier plugin add matters terminal preview files git screen cron usage
 | `screen`   | `@ai-pier/plugin-screen`   | 跨设备只读 / 交互式远程桌面观测（VNC over 出站 WSS，兼容 RFB 3.3/3.7/3.8，loopback-only 防 SSRF，服务端只读过滤与一键截图进草稿，`pier screen`，`pier-screen` Skill）              | [plugins/screen/README.md](./plugins/screen/README.md)     |
 | `cron`     | `@ai-pier/plugin-cron`     | 定时与一次性自动化任务（5 字段 Cron + IANA 时区/DST，SQLite 持久化与防重入锁，支持唤醒已有或新建会话，`pier cron`，6 个 `cron_*` MCP 工具，`pier-cron` Skill，左栏主视图）         | [plugins/cron/README.md](./plugins/cron/README.md)         |
 | `usage`    | `@ai-pier/plugin-usage`    | 多通道 & 跨设备联邦 Token 用量统计（归入左栏「更多」与 `⌘K`，`pier usage`，只读 `usage_*` MCP，支持嵌入 `@ai-pier/plugin-usage/ui` React 与 `@ai-pier/plugin-usage/vue` Vue 看板） | [plugins/usage/README.md](./plugins/usage/README.md)       |
+| `notify`   | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（4 类事件精准推送、在看自动静默、PWA Web Push 与飞书长连接交互卡片审批/拍板/追问，`pier notify`）                                                         | [plugins/notify/README.md](./plugins/notify/README.md)     |
+| `sync`     | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心标准库 + 可选私有 Git 单向备份、三方合并、Dry-run 预览与冲突副本、零污染局部写入与无损回滚，`pier sync`，4 个 `sync_*` MCP 工具）       | [plugins/sync/README.md](./plugins/sync/README.md)         |
 
 ---
 

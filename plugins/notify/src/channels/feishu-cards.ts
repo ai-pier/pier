@@ -1,0 +1,455 @@
+import type { Decision, PendingQuestion } from '@ai-pier/core';
+import type {
+  NotifyApprovalDetail,
+  NotifyEscalationDetail,
+  NotifyLongTurnDetail,
+  NotifyQuestionDetail,
+} from '../model.ts';
+
+export type FeishuCardJson = Record<string, unknown>;
+
+export const APPROVAL_DESCRIPTION_MAX_CHARS = 800;
+
+export function scrubSensitiveTokens(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g,
+      '[REDACTED]',
+    )
+    .replace(
+      /((?:^|[\s{,(\[;])["']?(?:[A-Za-z0-9_.-]*?(?:app_secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret))["']?\s*[:=]\s*["']?)[^\s"',;}{]{4,}/gi,
+      '$1[REDACTED]',
+    );
+}
+
+function truncate(text: string, maxLen: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  return trimmed.slice(0, Math.max(1, maxLen - 1)) + '…';
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export interface ApprovalCardRenderResult {
+  card: FeishuCardJson;
+  allowedChoices: Decision[];
+  acceptSuppressedForMissingDescription: boolean;
+  acceptSuppressedForTruncatedDescription: boolean;
+}
+
+export function evaluateApprovalCardSafety(approval: NotifyApprovalDetail): {
+  hasDescription: boolean;
+  descriptionTruncated: boolean;
+  allowedChoices: Decision[];
+  acceptSuppressedForMissingDescription: boolean;
+  acceptSuppressedForTruncatedDescription: boolean;
+} {
+  const trimmedDesc = (approval.description ?? '').trim();
+  const hasDescription = trimmedDesc.length > 0;
+  const descriptionTruncated = trimmedDesc.length > APPROVAL_DESCRIPTION_MAX_CHARS;
+  const rawChoices = Array.isArray(approval.choices) ? approval.choices : [];
+  const acceptAllowed = hasDescription && !descriptionTruncated;
+  const allowedChoices = rawChoices.filter((choice): choice is Decision =>
+    choice === 'accept' ? acceptAllowed : choice === 'decline',
+  );
+  return {
+    hasDescription,
+    descriptionTruncated,
+    allowedChoices,
+    acceptSuppressedForMissingDescription: rawChoices.includes('accept') && !hasDescription,
+    acceptSuppressedForTruncatedDescription:
+      rawChoices.includes('accept') && hasDescription && descriptionTruncated,
+  };
+}
+
+/**
+ * Build a Feishu interactive approval card strictly constrained by `approval.choices`.
+ * - Never renders an Accept button if `'accept'` is absent from `choices`.
+ * - Never renders a one-click Accept button if `approval.description` is missing/blank OR exceeds
+ *   the card truncation limit (incomplete basis for approval).
+ * - Scrubs common credential/token patterns before displaying text on the card.
+ */
+export function buildApprovalCard(input: {
+  actionId: string;
+  sessionTitle: string;
+  approval: NotifyApprovalDetail;
+}): ApprovalCardRenderResult {
+  const safety = evaluateApprovalCardSafety(input.approval);
+  const {
+    hasDescription,
+    descriptionTruncated,
+    allowedChoices,
+    acceptSuppressedForMissingDescription,
+    acceptSuppressedForTruncatedDescription,
+  } = safety;
+
+  const safeTitle = scrubSensitiveTokens(input.approval.title || '待确认操作');
+  const safeSessionTitle = scrubSensitiveTokens(input.sessionTitle || input.approval.sessionId);
+
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'div',
+      text: {
+        tag: 'lark_md',
+        content: `**会话**：${truncate(safeSessionTitle, 100)}\n**审批项**：${truncate(safeTitle, 160)}`,
+      },
+    },
+  ];
+
+  if (hasDescription) {
+    const safeDesc = scrubSensitiveTokens(input.approval.description);
+    elements.push({
+      tag: 'div',
+      text: {
+        tag: 'lark_md',
+        content: `**说明**：\n${truncate(safeDesc, APPROVAL_DESCRIPTION_MAX_CHARS)}`,
+      },
+    });
+    if (descriptionTruncated) {
+      elements.push({
+        tag: 'note',
+        elements: [
+          {
+            tag: 'plain_text',
+            content:
+              '审批说明过长已截断，无法完整展示审批依据，已禁用一键批准，请在 Pier Web 核实完整内容后再决定。',
+          },
+        ],
+      });
+    }
+  } else {
+    elements.push({
+      tag: 'note',
+      elements: [
+        {
+          tag: 'plain_text',
+          content: '该审批缺少足够描述依据，已禁用一键批准，请在 Pier Web 核实详情后再处理。',
+        },
+      ],
+    });
+  }
+
+  if (allowedChoices.length > 0) {
+    const actions = allowedChoices.map((choice, optionIndex) => ({
+      tag: 'button',
+      type: choice === 'accept' ? 'primary' : 'danger',
+      text: {
+        tag: 'plain_text',
+        content: choice === 'accept' ? '批准' : '拒绝',
+      },
+      value: {
+        actionId: input.actionId,
+        optionIndex,
+      },
+    }));
+    elements.push({ tag: 'action', actions });
+  }
+
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content: `会话 ID：${input.approval.sessionId} · 直接回复此卡片话题可追问原会话`,
+      },
+    ],
+  });
+
+  return {
+    card: {
+      config: { wide_screen_mode: true, update_multi: true },
+      header: {
+        template: 'orange',
+        title: { tag: 'plain_text', content: 'AI Pier · 需要审批' },
+      },
+      elements,
+    },
+    allowedChoices,
+    acceptSuppressedForMissingDescription,
+    acceptSuppressedForTruncatedDescription,
+  };
+}
+
+/**
+ * Determine whether a PendingQuestion can be answered via single-click option buttons
+ * (single question, single-select, options present, no custom write-in required).
+ */
+export function isSimpleSingleSelectQuestion(pending: PendingQuestion): boolean {
+  if (pending.questions.length !== 1) return false;
+  const q = pending.questions[0];
+  return Boolean(q && !q.multiple && !q.allowCustom && q.options && q.options.length > 0);
+}
+
+export function buildQuestionCard(input: {
+  actionId: string;
+  sessionTitle: string;
+  question: NotifyQuestionDetail;
+}): FeishuCardJson {
+  const { pending, sessionId } = input.question;
+  const safeSessionTitle = scrubSensitiveTokens(input.sessionTitle || sessionId);
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'div',
+      text: {
+        tag: 'lark_md',
+        content: `**会话**：${truncate(safeSessionTitle, 100)}`,
+      },
+    },
+  ];
+
+  if (isSimpleSingleSelectQuestion(pending)) {
+    const q = pending.questions[0]!;
+    const optionLines = (q.options ?? [])
+      .map(
+        (opt, idx) =>
+          `${idx + 1}. **${truncate(scrubSensitiveTokens(opt.label), 80)}**${
+            opt.description ? ` — ${truncate(scrubSensitiveTokens(opt.description), 120)}` : ''
+          }`,
+      )
+      .join('\n');
+    elements.push({
+      tag: 'div',
+      text: {
+        tag: 'lark_md',
+        content: `**问题**：${truncate(scrubSensitiveTokens(q.title), 240)}\n${optionLines}`,
+      },
+    });
+    const actions: Record<string, unknown>[] = (q.options ?? []).map((opt, optionIndex) => ({
+      tag: 'button',
+      type: optionIndex === 0 ? 'primary' : 'default',
+      text: { tag: 'plain_text', content: truncate(scrubSensitiveTokens(opt.label), 40) },
+      value: { actionId: input.actionId, optionIndex },
+    }));
+    if (pending.skip === 'decline') {
+      actions.push({
+        tag: 'button',
+        type: 'danger',
+        text: { tag: 'plain_text', content: '跳过' },
+        value: { actionId: input.actionId, optionIndex: -1 },
+      });
+    }
+    elements.push({ tag: 'action', actions });
+  } else {
+    const formElements: Record<string, unknown>[] = [];
+    for (let i = 0; i < pending.questions.length; i++) {
+      const q = pending.questions[i]!;
+      formElements.push({
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: `**Q${i + 1}**：${truncate(scrubSensitiveTokens(q.title), 240)}${q.required === false ? '（选填）' : ''}`,
+        },
+      });
+      if (q.options && q.options.length > 0) {
+        formElements.push({
+          tag: q.multiple ? 'multi_select_static' : 'select_static',
+          name: `q_${i}`,
+          placeholder: {
+            tag: 'plain_text',
+            content: q.multiple ? '选择一个或多个选项' : '请选择一个选项',
+          },
+          options: q.options.map((opt) => ({
+            text: { tag: 'plain_text', content: truncate(scrubSensitiveTokens(opt.label), 60) },
+            value: opt.value,
+          })),
+        });
+      }
+      if (q.allowCustom) {
+        formElements.push({
+          tag: 'input',
+          name: `q_${i}_custom`,
+          placeholder: { tag: 'plain_text', content: '自定义补充回答（可选）' },
+        });
+      }
+    }
+    formElements.push({
+      tag: 'button',
+      name: 'submit_answers',
+      action_type: 'form_submit',
+      type: 'primary',
+      text: { tag: 'plain_text', content: '提交回答' },
+      value: { actionId: input.actionId, optionIndex: 0 },
+    });
+    elements.push({
+      tag: 'form',
+      name: 'pier_question_form',
+      elements: formElements,
+    });
+    if (pending.skip === 'decline') {
+      elements.push({
+        tag: 'action',
+        actions: [
+          {
+            tag: 'button',
+            type: 'danger',
+            text: { tag: 'plain_text', content: '跳过此问题' },
+            value: { actionId: input.actionId, optionIndex: -1 },
+          },
+        ],
+      });
+    }
+  }
+
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content: `会话 ID：${sessionId} · 直接回复此卡片话题可继续沟通`,
+      },
+    ],
+  });
+
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: 'AI Pier · 需要回答问题' },
+    },
+    elements,
+  };
+}
+
+export function buildEscalationCard(input: {
+  actionId: string;
+  escalation: NotifyEscalationDetail;
+}): FeishuCardJson {
+  const { escalation } = input;
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'div',
+      text: {
+        tag: 'lark_md',
+        content:
+          `**事项**：${truncate(scrubSensitiveTokens(escalation.matterTitle || escalation.matterId), 100)}\n` +
+          `**任务目标**：${truncate(scrubSensitiveTokens(escalation.goal), 200)}\n` +
+          `**升级原因**：${truncate(scrubSensitiveTokens(escalation.reason), 600)}`,
+      },
+    },
+  ];
+
+  if (escalation.options.length > 0) {
+    const actions = escalation.options.map((opt, optionIndex) => ({
+      tag: 'button',
+      type: optionIndex === 0 ? 'primary' : 'default',
+      text: { tag: 'plain_text', content: truncate(scrubSensitiveTokens(opt), 48) },
+      value: { actionId: input.actionId, optionIndex },
+    }));
+    elements.push({ tag: 'action', actions });
+  } else {
+    elements.push({
+      tag: 'note',
+      elements: [
+        {
+          tag: 'plain_text',
+          content:
+            '该升级项未提供预设选项，可直接回复此卡片话题向子会话发指令，或在 Pier Web 处理。',
+        },
+      ],
+    });
+  }
+
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content: `子会话：${escalation.childSessionId} · 升级版本 v${escalation.escalationRevision}`,
+      },
+    ],
+  });
+
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: 'red',
+      title: { tag: 'plain_text', content: 'AI Pier · 事项需要拍板' },
+    },
+    elements,
+  };
+}
+
+export function buildLongTurnCard(input: {
+  sessionTitle: string;
+  longTurn: NotifyLongTurnDetail;
+}): FeishuCardJson {
+  const isFailed = input.longTurn.status === 'failed';
+  const safeSessionTitle = scrubSensitiveTokens(input.sessionTitle || input.longTurn.sessionId);
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: isFailed ? 'red' : 'green',
+      title: {
+        tag: 'plain_text',
+        content: isFailed ? 'AI Pier · 长耗时任务失败' : 'AI Pier · 长耗时任务已完成',
+      },
+    },
+    elements: [
+      {
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content:
+            `**会话**：${truncate(safeSessionTitle, 120)}\n` +
+            `**结果**：${isFailed ? '执行失败' : '已完成'}\n` +
+            `**耗时**：${formatDuration(input.longTurn.durationMs)}`,
+        },
+      },
+      {
+        tag: 'note',
+        elements: [
+          {
+            tag: 'plain_text',
+            content: `会话 ID：${input.longTurn.sessionId} · 直接回复此卡片话题可继续向该会话发消息`,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function buildActionStatusCard(input: {
+  title: string;
+  sessionId: string;
+  status: 'processing' | 'succeeded' | 'failed';
+  detail: string;
+}): FeishuCardJson {
+  const template =
+    input.status === 'succeeded' ? 'green' : input.status === 'failed' ? 'red' : 'wathet';
+  const badge =
+    input.status === 'succeeded' ? '已完成' : input.status === 'failed' ? '处理失败' : '处理中…';
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template,
+      title: { tag: 'plain_text', content: `${input.title} · ${badge}` },
+    },
+    elements: [
+      {
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: truncate(scrubSensitiveTokens(input.detail), 1000),
+        },
+      },
+      {
+        tag: 'note',
+        elements: [
+          {
+            tag: 'plain_text',
+            content: `会话 ID：${input.sessionId} · 直接回复此卡片话题可继续向原会话发消息`,
+          },
+        ],
+      },
+    ],
+  };
+}

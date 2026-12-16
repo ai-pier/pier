@@ -519,3 +519,44 @@ test(
     assert.equal(emittedOverlay.extraQuickStartTabs[0].kind, 'prompt');
   },
 );
+
+test(
+  'standard Web build emits thin PWA manifest, icons, and push-only root sw.js without fetch caching',
+  { timeout: 60000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'ai-pier-web-pwa-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const output = join(directory, 'dist');
+    const built = spawnSync(process.execPath, ['build.mjs', output, '--no-sourcemaps'], {
+      cwd: webDir,
+      encoding: 'utf8',
+      timeout: 50000,
+    });
+    assert.equal(built.status, 0, built.stderr);
+
+    const html = await readFile(join(output, 'index.html'), 'utf8');
+    assert.ok(html.includes('href="/manifest.webmanifest"'));
+    assert.ok(html.includes('href="/icons/icon.svg"'));
+    assert.ok(html.includes('href="/icons/icon-192.png"'));
+
+    const manifest = JSON.parse(await readFile(join(output, 'manifest.webmanifest'), 'utf8'));
+    assert.equal(manifest.start_url, '/');
+    assert.equal(manifest.scope, '/');
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+    for (const icon of manifest.icons) {
+      await access(join(output, icon.src.replace(/^\//, '')));
+    }
+    const png192 = await readFile(join(output, 'icons/icon-192.png'));
+    const png512 = await readFile(join(output, 'icons/icon-512.png'));
+    assert.deepEqual(png192.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    assert.deepEqual(png512.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    const sw = await readFile(join(output, 'sw.js'), 'utf8');
+    assert.ok(sw.includes("addEventListener('push'"));
+    assert.ok(sw.includes("addEventListener('notificationclick'"));
+    assert.ok(sw.includes('#session='));
+    assert.ok(!/addEventListener\s*\(\s*['"]fetch['"]/.test(sw));
+    assert.ok(!/\bcaches\b/.test(sw));
+  },
+);

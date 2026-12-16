@@ -131,6 +131,7 @@ export class DeviceNode {
         stateDir: journal.directory,
         plugins: options.plugins,
         pluginConfigs: options.pluginConfigs,
+        listRuntimeRoots: () => this.service.runtimeRoots(),
         maxStreams: this.maxStreams,
         log: this.logFn,
       });

@@ -1,0 +1,35 @@
+{
+  "name": "@ai-pier/plugin-sync",
+  "version": "0.1.0",
+  "description": "Official PierPlugin v1 cross-device configuration and memory bidirectional sync plugin (Hub canonical store, 3-way merge, dry-run plans, zero-pollution surgical writers, lossless rollback, and optional private Git one-way backup)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/pier.git",
+    "directory": "plugins/sync"
+  },
+  "homepage": "https://github.com/ai-pier/pier#readme",
+  "bugs": {
+    "url": "https://github.com/ai-pier/pier/issues"
+  },
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "commander": "14.0.2",
+    "jsonc-parser": "3.3.1",
+    "smol-toml": "1.3.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2",
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "pierWeb": "../dist/web/"
+}

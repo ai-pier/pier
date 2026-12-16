@@ -161,6 +161,21 @@ function createStubHost(
   return {
     stateDir,
     options: {},
+    workspace() {
+      return { id: 'cron-stub-hub', role: 'hub' };
+    },
+    onWorkspaceChange() {
+      return () => {};
+    },
+    captureSubject() {
+      return { id: 'admin', role: 'admin' };
+    },
+    async requestAs() {
+      throw new Error('Not implemented');
+    },
+    watchEvents() {
+      return () => {};
+    },
     registerAgentTool() {},
     registerRoutes() {},
     registerWebSocket() {

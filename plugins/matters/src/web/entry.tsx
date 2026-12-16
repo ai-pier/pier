@@ -41,7 +41,67 @@ const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
 const COORD_READ_STORAGE_KEY = 'pier.matters.coordReadAt.v1';
 const LAST_SESSION_BY_SCOPE_KEY = 'pier.matters.lastSessionByScope.v1';
+const PENDING_RESOLVE_STORAGE_KEY = 'pier.matters.pendingEscalationResolves.v1';
+const PENDING_RESOLVE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
+
+interface PendingEscalationResolveEntry {
+  delegationId: string;
+  escalationRevision: number;
+  target: 'child' | 'supervisor';
+  optionIndex: number;
+  requestId: string;
+  updatedAt: number;
+}
+
+function pendingResolveKey(
+  delegationId: string,
+  escalationRevision: number,
+  target: 'child' | 'supervisor',
+  optionIndex: number,
+): string {
+  return `${delegationId}:${escalationRevision}:${target}:${optionIndex}`;
+}
+
+function loadPendingResolveMap(): Record<string, PendingEscalationResolveEntry> {
+  try {
+    const raw = localStorage.getItem(PENDING_RESOLVE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PendingEscalationResolveEntry>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const cutoff = Date.now() - PENDING_RESOLVE_MAX_AGE_MS;
+    const out: Record<string, PendingEscalationResolveEntry> = {};
+    for (const [k, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        typeof entry.requestId === 'string' &&
+        typeof entry.delegationId === 'string' &&
+        typeof entry.escalationRevision === 'number' &&
+        (entry.target === 'child' || entry.target === 'supervisor') &&
+        typeof entry.optionIndex === 'number' &&
+        typeof entry.updatedAt === 'number' &&
+        entry.updatedAt >= cutoff
+      ) {
+        out[k] = entry;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistPendingResolveMap(map: Record<string, PendingEscalationResolveEntry>) {
+  try {
+    if (Object.keys(map).length === 0) {
+      localStorage.removeItem(PENDING_RESOLVE_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PENDING_RESOLVE_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    /* ignore storage quota / privacy mode errors */
+  }
+}
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
 const TOAST_EXIT_MS = 220;
 const QUERY_RETRY_BASE_MS = 2_000;
@@ -3246,13 +3306,9 @@ export function register(host: PierWebPluginHost) {
     );
   }
 
-  function ThreadTopEscalations({
-    session,
-    isEn,
-    canReply,
-    sendMessage,
-  }: PierWebSlotContexts['thread.top']) {
+  function ThreadTopEscalations({ session, isEn, canReply }: PierWebSlotContexts['thread.top']) {
     const matterModel = model(workspace!);
+    const serverResolveSupported = workspace?.capabilities?.serverEscalationResolve !== false;
     const allSessions = host.getState().sessions;
     const sessionsById = useMemo(() => new Map(allSessions.map((s) => [s.id, s])), [allSessions]);
     const [busyId, setBusyId] = useState('');
@@ -3260,10 +3316,35 @@ export function register(host: PierWebPluginHost) {
     const [actionError, setActionError] = useState('');
     const [expandedReasons, setExpandedReasons] = useState<Record<string, boolean>>({});
     const [collapsedCards, setCollapsedCards] = useState<Record<string, boolean>>({});
+    const [pendingResolves, setPendingResolves] = useState<
+      Record<string, PendingEscalationResolveEntry>
+    >(() => loadPendingResolveMap());
 
     useEffect(() => {
       setActionError('');
+      setPendingResolves(loadPendingResolveMap());
     }, [session.id]);
+
+    function updatePendingResolves(
+      mutate: (
+        current: Record<string, PendingEscalationResolveEntry>,
+      ) => Record<string, PendingEscalationResolveEntry>,
+    ) {
+      // Read latest localStorage snapshot before mutating so side-by-side panes never clobber each other.
+      const next = mutate(loadPendingResolveMap());
+      persistPendingResolveMap(next);
+      setPendingResolves(next);
+    }
+
+    function clearPendingForDelegation(delegationId: string) {
+      updatePendingResolves((prev) => {
+        const next: Record<string, PendingEscalationResolveEntry> = {};
+        for (const [k, entry] of Object.entries(prev)) {
+          if (entry.delegationId !== delegationId) next[k] = entry;
+        }
+        return next;
+      });
+    }
 
     const entries = useMemo(() => {
       const childItems = (matterModel.needsHumanByChild.get(session.id) ?? []).map((d) => ({
@@ -3317,6 +3398,7 @@ export function register(host: PierWebPluginHost) {
             },
           }),
         });
+        clearPendingForDelegation(d.id);
         await refreshWorkspaceNow();
       } catch (err) {
         setActionError(
@@ -3333,47 +3415,115 @@ export function register(host: PierWebPluginHost) {
 
     async function handleOptionDecision(
       d: MatterDelegation,
-      viewRole: 'child' | 'supervisor',
-      option: string,
-      childTitle: string,
-      optionKey: string,
+      target: 'child' | 'supervisor',
+      optionIndex: number,
+      optionKey?: string,
+      explicitRequestId?: string,
     ) {
       if (busyId || !canReply) return;
-      setBusyId(d.id);
-      setBusyOptionKey(optionKey);
-      setActionError('');
-      const messageText =
-        viewRole === 'child'
-          ? isEn
-            ? `Decision on escalated task: ${option}`
-            : `人工拍板决定：${option}`
-          : isEn
-            ? `Decision for child task "${childTitle}": ${option}`
-            : `关于子任务「${childTitle}」的拍板决定：${option}`;
-      try {
-        // Send message first so any human-send listener runs before restoring status to active.
-        await sendMessage(messageText);
-        await client.updateDelegation(d.id, {
-          status: 'active',
-          resetAutoRounds: true,
-          lastSummary: isEn ? `Human decision sent: ${option}` : `人工已拍板：${option}`,
-          ...(d.escalation && {
-            escalation: {
-              ...d.escalation,
-              resolvedAt: new Date().toISOString(),
-              resolution: option,
-            },
-          }),
-        });
-        await refreshWorkspaceNow();
-      } catch (err) {
+      if (!serverResolveSupported) {
         setActionError(
-          err instanceof Error
-            ? err.message
-            : isEn
-              ? 'Failed to send decision.'
-              : '发送拍板意见失败，请重试或直接点击下方状态按钮。',
+          isEn
+            ? 'This Pier host version does not support server-side escalation resolution. Please upgrade Pier or use the status buttons below.'
+            : '当前 Pier 宿主版本不支持服务端拍板，请升级 Pier 宿主后重试，或直接使用下方状态按钮。',
         );
+        return;
+      }
+      const escalationRevision = d.escalationRevision ?? d.escalation?.escalationRevision ?? 1;
+      const key = pendingResolveKey(d.id, escalationRevision, target, optionIndex);
+      const serverClaim =
+        d.pendingEscalationClaim &&
+        d.pendingEscalationClaim.escalationRevision === escalationRevision
+          ? d.pendingEscalationClaim
+          : undefined;
+      const matchedServerClaim =
+        serverClaim && serverClaim.target === target && serverClaim.optionIndex === optionIndex
+          ? serverClaim
+          : undefined;
+      const savedEntry = loadPendingResolveMap()[key];
+      const requestId =
+        explicitRequestId ||
+        matchedServerClaim?.requestId ||
+        savedEntry?.requestId ||
+        crypto.randomUUID();
+      setBusyId(d.id);
+      setBusyOptionKey(optionKey ?? '');
+      setActionError('');
+      try {
+        await client.resolveDelegationEscalation(d.id, {
+          requestId,
+          escalationRevision,
+          optionIndex,
+          target,
+        });
+        clearPendingForDelegation(d.id);
+        await refreshWorkspaceNow();
+        host.refreshCatalog();
+      } catch (err) {
+        const errCode =
+          err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+            ? err.code
+            : '';
+        const errRequestId =
+          err && typeof err === 'object' && 'requestId' in err && typeof err.requestId === 'string'
+            ? err.requestId
+            : '';
+        if (errCode === 'delivery_unknown') {
+          const trackedRequestId = errRequestId || requestId;
+          // Only persist local (target, optionIndex) binding when THIS request owns trackedRequestId.
+          // When another view/client started the claim (errRequestId !== requestId), rely on server-authoritative
+          // `d.pendingEscalationClaim` refreshed below instead of mis-pairing requestId with this click's params.
+          if (!errRequestId || errRequestId === requestId) {
+            updatePendingResolves((prev) => ({
+              ...prev,
+              [key]: {
+                delegationId: d.id,
+                escalationRevision,
+                target,
+                optionIndex,
+                requestId: trackedRequestId,
+                updatedAt: Date.now(),
+              },
+            }));
+          }
+          await refreshWorkspaceNow().catch(() => {});
+          setActionError(
+            isEn
+              ? `Delivery unconfirmed — awaiting reconciliation for operation ${trackedRequestId.slice(0, 8)}…. Check the target session first, then click "Verify Receipt" to check the original operation without resending.`
+              : `待核对原操作（${trackedRequestId.slice(0, 8)}…）：上次拍板投递结果尚未确认，请先查看目标会话，再点击“核对原操作”确认结果，系统不会自动重发。`,
+          );
+        } else if (errCode === 'host_upgrade_required') {
+          setActionError(
+            isEn
+              ? 'This Pier host version does not support server-side escalation resolution. Please upgrade Pier or use the status buttons below.'
+              : '当前 Pier 宿主版本不支持服务端拍板，请升级 Pier 宿主后重试，或直接使用下方状态按钮。',
+          );
+        } else if (
+          errCode === 'escalation_already_resolved' ||
+          errCode === 'escalation_revision_mismatch'
+        ) {
+          clearPendingForDelegation(d.id);
+          await refreshWorkspaceNow().catch(() => {});
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : isEn
+                ? 'Escalation state changed; refreshed.'
+                : '升级状态已变更，已自动刷新。',
+          );
+        } else {
+          if (errCode !== 'escalation_resolve_in_progress') {
+            clearPendingForDelegation(d.id);
+            await refreshWorkspaceNow().catch(() => {});
+          }
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : isEn
+                ? 'Failed to send decision.'
+                : '发送拍板意见失败，请重试或直接点击下方状态按钮。',
+          );
+        }
       } finally {
         setBusyId('');
         setBusyOptionKey('');
@@ -3416,6 +3566,16 @@ export function register(host: PierWebPluginHost) {
             const longReason = isLongReason(reason);
             const reasonExpanded = !!expandedReasons[d.id];
             const isCollapsed = !!collapsedCards[d.id];
+            const revision = d.escalationRevision ?? d.escalation?.escalationRevision ?? 1;
+            const serverPendingClaim =
+              d.pendingEscalationClaim && d.pendingEscalationClaim.escalationRevision === revision
+                ? d.pendingEscalationClaim
+                : undefined;
+            const pendingCardEntry =
+              serverPendingClaim ??
+              Object.values(pendingResolves).find(
+                (entry) => entry.delegationId === d.id && entry.escalationRevision === revision,
+              );
 
             if (isCollapsed) {
               return (
@@ -3475,7 +3635,6 @@ export function register(host: PierWebPluginHost) {
                 </article>
               );
             }
-
             return (
               <article
                 key={d.id}
@@ -3581,6 +3740,51 @@ export function register(host: PierWebPluginHost) {
                   )}
                 </div>
 
+                {pendingCardEntry && (
+                  <div
+                    className="matter-esc-pending-notice"
+                    role="status"
+                    data-testid="escalation-pending-verify"
+                  >
+                    <span>
+                      {isEn
+                        ? `Pending verification for operation ${pendingCardEntry.requestId.slice(0, 8)}… — click to check receipt without resending.`
+                        : `待核对原操作（${pendingCardEntry.requestId.slice(0, 8)}…）：上次投递结果未确认，点击可核对回执（不会自动重发）。`}
+                    </span>
+                    <button
+                      type="button"
+                      className="matter-esc-btn"
+                      data-testid="escalation-verify-btn"
+                      disabled={isBusy || !canReply || !serverResolveSupported}
+                      onClick={() =>
+                        void handleOptionDecision(
+                          d,
+                          pendingCardEntry.target,
+                          pendingCardEntry.optionIndex,
+                          `${d.id}:${pendingCardEntry.optionIndex}`,
+                          pendingCardEntry.requestId,
+                        )
+                      }
+                    >
+                      {isEn ? 'Verify Receipt' : '核对原操作'}
+                    </button>
+                  </div>
+                )}
+
+                {!serverResolveSupported && hasOptions && (
+                  <div
+                    className="matter-esc-pending-notice"
+                    role="status"
+                    data-testid="escalation-host-upgrade-hint"
+                  >
+                    <span>
+                      {isEn
+                        ? 'Current Pier host version does not support server-side decision actions. Upgrade Pier host or use the status buttons below.'
+                        : '当前 Pier 宿主版本不支持快捷拍板，请升级 Pier 宿主或使用下方状态按钮。'}
+                    </span>
+                  </div>
+                )}
+
                 {hasOptions && (
                   <div
                     className="matter-esc-decision-box"
@@ -3615,19 +3819,21 @@ export function register(host: PierWebPluginHost) {
                               'matter-esc-option-btn' + (isSendingThis ? ' is-sending' : '')
                             }
                             data-testid="escalation-option-btn"
-                            disabled={isBusy || !canReply}
+                            disabled={isBusy || !canReply || !serverResolveSupported}
                             title={
-                              canReply
+                              !serverResolveSupported
                                 ? isEn
-                                  ? `Send "${opt}" and resume delegation`
-                                  : `发送拍板意见「${opt}」并恢复托管`
-                                : isEn
-                                  ? 'Session cannot accept replies right now; use status actions below'
-                                  : '当前会话暂不可回复，可直接通过下方按钮更新托管状态'
+                                  ? 'Upgrade Pier host to enable server-side decision actions, or use status actions below'
+                                  : '请升级 Pier 宿主以启用快捷拍板，或使用下方状态按钮'
+                                : canReply
+                                  ? isEn
+                                    ? `Send "${opt}" and resume delegation`
+                                    : `发送拍板意见「${opt}」并恢复托管`
+                                  : isEn
+                                    ? 'Session cannot accept replies right now; use status actions below'
+                                    : '当前会话暂不可回复，可直接通过下方按钮更新托管状态'
                             }
-                            onClick={() =>
-                              void handleOptionDecision(d, viewRole, opt, childTitle, optKey)
-                            }
+                            onClick={() => void handleOptionDecision(d, viewRole, idx, optKey)}
                           >
                             <span className="matter-esc-option-key" aria-hidden="true">
                               {badge}

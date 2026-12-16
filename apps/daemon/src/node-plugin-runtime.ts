@@ -14,6 +14,7 @@ import {
   type PierNodePluginHost,
   type PierNodeStreamHandler,
   type PierPlugin,
+  type PluginRuntimeRoot,
 } from '@ai-pier/core/plugin';
 import {
   createLocalMemoryStreamPair,
@@ -37,6 +38,7 @@ export interface NodePluginRuntimeOptions {
   stateDir: string;
   plugins: readonly PierPlugin[];
   pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  listRuntimeRoots?: () => PluginRuntimeRoot[];
   maxStreams?: number;
   log?: (
     level: 'debug' | 'info' | 'warn' | 'error',
@@ -130,6 +132,7 @@ export class NodePluginRuntime {
   readonly stateDir: string;
   private readonly plugins: readonly PierPlugin[];
   private readonly pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  private readonly listRuntimeRootsFn?: () => PluginRuntimeRoot[];
   private readonly maxStreams: number;
   private readonly logFn?: NodePluginRuntimeOptions['log'];
   private readonly registry = new Map<string, RegisteredNodePlugin>();
@@ -144,6 +147,7 @@ export class NodePluginRuntime {
     this.stateDir = options.stateDir;
     this.plugins = options.plugins;
     this.pluginConfigs = options.pluginConfigs;
+    this.listRuntimeRootsFn = options.listRuntimeRoots;
     this.maxStreams = options.maxStreams ?? DEFAULT_MAX_STREAMS_PER_DEVICE;
     this.logFn = options.log;
   }
@@ -229,6 +233,9 @@ export class NodePluginRuntime {
           },
           resolveLocalPath: resolveSafeLocalPath,
           inspectLocalPath: inspectSafeLocalPath,
+          ...(this.listRuntimeRootsFn && {
+            listRuntimeRoots: () => this.listRuntimeRootsFn!(),
+          }),
           log: (level, msg, fields) => {
             this.logFn?.(level, msg, { plugin: plugin.id, ...(fields ?? {}) });
           },

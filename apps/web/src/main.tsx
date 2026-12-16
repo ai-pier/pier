@@ -116,6 +116,7 @@ function SessionThreadPane({
   onPreviewSession,
   onOpenFile,
   sidePaneTriggers,
+  paneActive = true,
   shortcutsActive = true,
   onActivatePane,
   ariaLabel,
@@ -141,6 +142,7 @@ function SessionThreadPane({
   onPreviewSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, ref: FileLinkRef): void;
   sidePaneTriggers?: ReactNode;
+  paneActive?: boolean;
   shortcutsActive?: boolean;
   onActivatePane?(): void;
   ariaLabel?: string;
@@ -207,6 +209,7 @@ function SessionThreadPane({
   );
   const session = current?.session ?? listed;
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
+  const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
   const directSend = useMutation({
     mutationKey: ['reply', selected],
     mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
@@ -281,6 +284,7 @@ function SessionThreadPane({
             isEn,
             theme,
             canReply,
+            isActive: isThreadActive,
             sendMessage: sendThreadMessage,
           }}
         />
@@ -826,6 +830,22 @@ function Workspace({
   const sidePaneHasActiveSession = sidePaneOpen && activeSideEntry?.kind === 'session';
   const mainShortcutsActive = !sidePaneHasActiveSession || activePane === 'main';
 
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; sessionId?: unknown } | null;
+      if (
+        data?.type === 'pier:open-session' &&
+        typeof data.sessionId === 'string' &&
+        data.sessionId
+      ) {
+        openInConsole(data.sessionId);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, [openInConsole]);
+
   const sidePaneElement = (
     <SidePaneHost
       open={sidePaneOpen}
@@ -867,6 +887,7 @@ function Workspace({
           onManageProviders={() => setShowProviders(true)}
           onPreviewSession={openSessionSideTab}
           onOpenFile={openArtifactTab}
+          paneActive={view === 'console' && isActive && activePane === 'side-pane'}
           shortcutsActive={activePane === 'side-pane' && isActive}
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
@@ -1009,6 +1030,7 @@ function Workspace({
                     onManageProviders={() => setShowProviders(true)}
                     onPreviewSession={openSessionSideTab}
                     onOpenFile={openArtifactTab}
+                    paneActive={view === 'console' && mainShortcutsActive}
                     shortcutsActive={mainShortcutsActive}
                     onActivatePane={() => setActivePane('main')}
                     sidePaneTriggers={

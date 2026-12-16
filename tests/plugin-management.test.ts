@@ -23,6 +23,8 @@ const officialIds = [
   'git',
   'screen',
   'cron',
+  'notify',
+  'sync',
 ] as const;
 
 async function fixture(t: TestContext) {
@@ -57,7 +59,7 @@ async function fixture(t: TestContext) {
   return { state, file, env, journal, start };
 }
 
-test('all 8 official plugins install offline, serialize changes and take effect only at restart', async (t) => {
+test('all 10 official plugins install offline, serialize changes and take effect only at restart', async (t) => {
   const { state, file, env, start } = await fixture(t);
   const request = await start();
   const before = (await request()).json();

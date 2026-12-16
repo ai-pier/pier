@@ -18,6 +18,7 @@ import type {
   MatterSessionBinding,
   MatterSessionIndexStatus,
   MatterWorkspaceSnapshot,
+  ResolveDelegationEscalationInput,
   UpdateDelegationInput,
   UpdateMatterInput,
   UpdateMatterSessionIndexInput,
@@ -291,6 +292,22 @@ export class MattersClient {
         body: JSON.stringify(input),
       },
     );
+  }
+  resolveDelegationEscalation(
+    delegationId: string,
+    input: ResolveDelegationEscalationInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.api.requestJson<{
+      delegation: MatterDelegation;
+      receipt?: Receipt;
+      duplicate?: boolean;
+    }>('/api/matters/delegations/' + encodeURIComponent(delegationId) + '/resolve', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
   }
   deleteDelegation(delegationId: string, options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<{ deleted: boolean; delegationId: string }>(

@@ -407,6 +407,7 @@ async function buildOfficialPlugin({
   description,
   importedLibraries = [],
   external = [],
+  mainFields,
 }) {
   const targetRoot = join(root, dir);
   const targetPkg = join(staging, stagingName);
@@ -422,8 +423,9 @@ async function buildOfficialPlugin({
     target: 'node24',
     bundle: true,
     ...(external.length ? { external } : {}),
+    ...(mainFields?.length ? { mainFields } : {}),
     banner: {
-      js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url);',
+      js: 'import {createRequire as createBundleRequire} from "node:module"; const require=createBundleRequire(import.meta.url); const __dirname=import.meta.dirname; const __filename=import.meta.filename;',
     },
   });
   const targetWebInputs = JSON.parse(
@@ -527,6 +529,19 @@ const cronPluginPkg = await buildOfficialPlugin({
   dir: 'plugins/cron',
   stagingName: 'plugin-cron',
   importedLibraries: ['node:sqlite'],
+});
+
+const notifyPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/notify',
+  stagingName: 'plugin-notify',
+  importedLibraries: ['node:sqlite'],
+});
+
+const syncPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/sync',
+  stagingName: 'plugin-sync',
+  importedLibraries: ['node:sqlite'],
+  mainFields: ['module', 'main'],
 });
 
 const usageRoot = join(root, 'plugins/usage');
@@ -800,6 +815,8 @@ try {
     gitPluginPkg,
     screenPluginPkg,
     cronPluginPkg,
+    notifyPluginPkg,
+    syncPluginPkg,
     core,
     sdk,
     hubPkg,
@@ -820,6 +837,8 @@ try {
         git: gitPluginPkg,
         screen: screenPluginPkg,
         cron: cronPluginPkg,
+        notify: notifyPluginPkg,
+        sync: syncPluginPkg,
       })) {
         await cp(dir, join(cli, 'plugins', id), { recursive: true });
       }

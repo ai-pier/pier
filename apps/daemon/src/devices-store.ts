@@ -39,6 +39,7 @@ export type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute };
 /** One database owns pairing, stable identity and the latest metadata snapshot. */
 export class DevicesStore {
   private readonly db: DatabaseSync;
+  private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
   private closed = false;
   readonly id: string;
   readonly name: string;
@@ -311,8 +312,26 @@ export class DevicesStore {
       .run('pending_pair', JSON.stringify(pending));
   }
 
+  onJoinChange(listener: (joined: JoinedHub | undefined) => void): () => void {
+    this.joinListeners.add(listener);
+    return () => {
+      this.joinListeners.delete(listener);
+    };
+  }
+
+  private notifyJoinChange(joined: JoinedHub | undefined) {
+    for (const listener of [...this.joinListeners]) {
+      try {
+        listener(joined);
+      } catch {
+        /* Isolate listener errors from pairing state transitions. */
+      }
+    }
+  }
+
   join(hub: JoinedHub) {
-    assertCanJoinHub(this.joined(), hub, this.list().length);
+    const existing = this.joined();
+    assertCanJoinHub(existing, hub, this.list().length);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db
@@ -324,6 +343,7 @@ export class DevicesStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    if (!existing) this.notifyJoinChange(hub);
   }
 
   eventCursor(hubId: string, epoch: string, initial: number) {
@@ -343,7 +363,8 @@ export class DevicesStore {
   }
 
   leave() {
-    this.db.prepare('DELETE FROM settings WHERE key=?').run('joined_hub');
+    const res = this.db.prepare('DELETE FROM settings WHERE key=?').run('joined_hub');
+    if (Number(res.changes) > 0) this.notifyJoinChange(undefined);
   }
 
   ping(): boolean {

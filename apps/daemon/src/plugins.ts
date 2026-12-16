@@ -45,6 +45,8 @@ export const builtinPluginAliases = {
   git: '@ai-pier/plugin-git',
   screen: '@ai-pier/plugin-screen',
   cron: '@ai-pier/plugin-cron',
+  notify: '@ai-pier/plugin-notify',
+  sync: '@ai-pier/plugin-sync',
 };
 
 const registryUrlSchema = z.string().refine((value) => {

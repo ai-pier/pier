@@ -24,6 +24,8 @@ pier skill install --target all
 | `screen`   | `@ai-pier/plugin-screen`   | 跨设备只读 / 交互式远程桌面观测（VNC over 出站 WSS，兼容 RFB 3.3/3.7/3.8，loopback-only 防 SSRF，服务端只读过滤，截图进草稿） | `pier screen`   | 独立 `pier-screen` Skill                                                             | 支持本地与跨设备（`node()` + 出站 `openDeviceStream`）；右侧工作台「工具」                                                |
 | `cron`     | `@ai-pier/plugin-cron`     | 零依赖 5 字段 Cron（支持 IANA 时区/DST）与一次性定时任务，SQLite 持久化、防重入锁、支持唤醒已有或安全新建会话                 | `pier cron`     | 6 个 `cron_*` MCP 工具（2 读 + 4 写）；独立 `pier-cron` Skill                        | 支持唤醒/派发任意在线设备会话；左栏主导航视图（`placement: 'primary'`）                                                   |
 | `usage`    | `@ai-pier/plugin-usage`    | 覆盖 Claude Code / Codex / Agy 的多通道 & 跨设备联邦 Token 用量统计（零密钥/正文读取，4+2 正交指标）                          | `pier usage`    | 3 个只读 MCP（`usage_summary`/`usage_timeseries`/`usage_session`）；合并入 Skill     | 支持本地与跨设备增量联邦（`node()` RPC）；左栏「更多」与 `⌘K`（`placement: 'secondary'`）+ React `/ui` 与 Vue `/vue` 看板 |
+| `notify`   | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（审批/提问/事项拍板/长任务 4 类推送、在看静默、PWA Web Push + 飞书长连接交互卡片）                   | `pier notify`   | 合并入 `ai-pier` Skill                                                               | 仅在 Hub 激活消费事件与通道推送；设置页 `settings.plugin` + 会话顶部在看心跳                                              |
+| `sync`     | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心库 + 可选私有 Git 单向备份、三方合并、零污染局部投影、零明文密钥校验与一键回滚）   | `pier sync`     | 4 个 MCP（`sync_status`/`sync_plan`/`sync_apply`/`sync_conflicts`）；合并入 Skill    | 支持本地与跨设备（同构 `node()` RPC）；设置页 `settings.plugin`                                                           |
 
 ## 安装与迁移
 
