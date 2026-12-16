@@ -2389,7 +2389,7 @@
 }
 
 .composer > .reading > .question-card:has(~ form) {
-  max-height: clamp(38dvh, 100dvh - 357px, 420px);
+  max-height: clamp(30dvh, 100dvh - 375px, 420px);
   margin-bottom: 8px;
 }
 
@@ -6396,8 +6396,8 @@
   }
   .thread-head-identity {
     gap: 7px;
-    min-width: 150px;
-    flex: 1 1 160px;
+    min-width: 0;
+    flex: 1 1 120px;
   }
   .thread-head-copy {
     flex-direction: column;

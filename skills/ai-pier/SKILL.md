@@ -69,7 +69,7 @@ pier connect --restart
 
 | Alias      | Package                    | Key CLI / MCP / Skill                                                                                        |
 | ---------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `matters`  | `@ai-pier/plugin-matters`  | Recursive Matters, shared memory, zero-friction `pier matter start` / `matter_bootstrap`, 10 `matter_*` MCP  |
+| `matters`  | `@ai-pier/plugin-matters`  | Recursive goals, shared memory, zero-friction bootstrap & delegation playbooks (appended when installed)     |
 | `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|close`)                          |
 | `preview`  | `@ai-pier/plugin-preview`  | Cross-device loopback Dev Server headless preview (`pier preview`, 5 `preview_*` MCP tools)                  |
 | `files`    | `@ai-pier/plugin-files`    | Cross-device sandboxed file tree/search/edit (`pier files`, `files_*` MCP, standalone `ai-pier-files` Skill) |
