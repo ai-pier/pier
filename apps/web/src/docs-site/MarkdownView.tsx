@@ -2,7 +2,9 @@ import { useState, type ReactNode } from 'react';
 import { appBase } from '../environment.ts';
 import type { UiLocale } from '../i18n.tsx';
 import { Icon } from '../Icon.tsx';
+import type { ThemeMode } from '../orchestration.ts';
 import { mdFilenameToSlug, type DocSlug } from './catalog.ts';
+import { MermaidBlock } from './MermaidBlock.tsx';
 
 export interface TocHeading {
   id: string;
@@ -123,7 +125,7 @@ function renderInline(
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(`[^`]+`|!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*)/g;
+    /(`[^`]+`|!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*|(?<![\p{L}\p{N}_])_((?:[^_\n]|(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}]))+)_(?![\p{L}\p{N}_]))/gu;
   let last = 0;
   let idx = 0;
   let match: RegExpExecArray | null;
@@ -160,6 +162,8 @@ function renderInline(
       nodes.push(<strong key={key}>{renderInline(match[6], onNavigateDoc, `${key}-b`)}</strong>);
     } else if (token.startsWith('*')) {
       nodes.push(<em key={key}>{renderInline(match[7], onNavigateDoc, `${key}-i`)}</em>);
+    } else if (token.startsWith('_')) {
+      nodes.push(<em key={key}>{renderInline(match[8], onNavigateDoc, `${key}-u`)}</em>);
     }
     last = pattern.lastIndex;
   }
@@ -195,10 +199,12 @@ function isTableSeparator(line: string): boolean {
 export function MarkdownView({
   markdown,
   locale,
+  theme = 'light',
   onNavigateDoc,
 }: {
   markdown: string;
   locale: UiLocale;
+  theme?: ThemeMode;
   onNavigateDoc(slug: DocSlug, hash?: string): void;
 }) {
   const lines = markdown.split(/\r?\n/);
@@ -237,9 +243,16 @@ export function MarkdownView({
         i++;
       }
       i++; // consume closing ```
-      blocks.push(
-        <CopyCodeBlock key={`code-${i}`} code={codeLines.join('\n')} lang={lang} locale={locale} />,
-      );
+      const codeText = codeLines.join('\n');
+      if (lang.toLowerCase() === 'mermaid') {
+        blocks.push(
+          <MermaidBlock key={`mermaid-${i}`} code={codeText} theme={theme} locale={locale} />,
+        );
+      } else {
+        blocks.push(
+          <CopyCodeBlock key={`code-${i}`} code={codeText} lang={lang} locale={locale} />,
+        );
+      }
       continue;
     }
 

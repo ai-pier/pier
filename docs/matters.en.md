@@ -14,26 +14,23 @@ The biggest bottleneck in multi-agent engineering is the human acting as a manua
 
 ```mermaid
 flowchart TB
-  H["Human / Owner: goals, priorities & sign-off"]
-  C["Coordinator: decompose · deduplicate · review"]
+  H["Human / Owner<br/>Goals · Priorities · Sign-off"]
+  C["Coordinator<br/>Decompose · Deduplicate · Integrate"]
+  POOL["Parallel Child Sessions (Isolated git worktrees)<br/>Child A: Backend API · worktree 1<br/>Child B: Frontend UI · worktree 2<br/>Child C: Cross-Model Audit · remote box"]
 
   subgraph CTX["Matter Context (matters.sqlite · Pull-First)"]
-    MEM["Inherited Memory: repos / principles / e2e / release"]
-    ROS["Session Roster: active / fresh / stale / done"]
+    MEM["Inherited Shared Memory<br/>repos / principles / e2e / release"]
+    ROS["Session Roster<br/>active / fresh / stale / done"]
   end
 
-  W1["Child A: isolated worktree 1 · Backend API"]
-  W2["Child B: isolated worktree 2 · Frontend UI"]
-  W3["Child C: cross-runtime audit / remote box"]
-  ESC["Needs Attention & Thread-Top Action Card"]
+  ESC["Needs Attention<br/>& Thread-Top Action Card"]
 
   H <-->|"Non-blocking chat"| C
   C <-->|"context / memory / note"| CTX
-  C -->|"matter_dispatch"| W1 & W2 & W3
-  W1 & W2 & W3 -.->|"Pulls memory on turn 1"| MEM
-  W1 & W2 & W3 -->|"E2E + local commit → 1 callback"| C
-  W1 -.->|"Approval / breaker / escalate"| ESC
-  ESC -->|"1-click decision / reply auto-clears"| H
+  C <-->|"matter_dispatch<br/>E2E & coalesced callback"| POOL
+  POOL -.->|"Pulls memory on turn 1"| CTX
+  POOL -.->|"Approval / breaker / escalate"| ESC
+  ESC -->|"1-click decision<br/>or reply auto-clears"| H
 ```
 
 ### Coordinator vs. Child Session Responsibilities
@@ -115,6 +112,10 @@ pier matter memory "$ROOT_ID" \
   --content "Main repo ~/workspace/acme-app; isolated worktrees only."
 ```
 
+![Multi-level Matter tree and ⌘J quick switcher popover](./images/matters-quick-switcher.en.png)
+
+_Figure 1: Press `⌘J` (or click the Matter dropdown) to open the searchable Matter tree switcher — jump with zero scrolling across root/child Matters (`Web Platform / v1.0`, `Docs & Benchmarks`, `API Gateway v2`) and Standalone threads while keeping live running and needs-attention badges visible._
+
 ### Step 3: Give Your Goal to the Coordinator & Dispatch
 
 Once shared memory is seeded, simply state your intent in the Coordinator thread:
@@ -138,6 +139,10 @@ High-frequency UI ergonomics keep a workspace with dozens of parallel threads ef
 - **Header 1-Click `Clean N` Idle Cleanup (with Undo)**: When a focused Matter accumulates ordinary member sessions idle for `> 24h` (automatically excluding Leads, live running, needs-attention, and open delegations), a **`Clean N`** button appears in the Matter header. Clicking it archives them in bulk to `Completed & History` with a toast offering 1-click **`Undo`**.
 - **Same-Matter `@mention` Priority**: Typing `@` inside a Matter automatically ranks same-Matter sessions first, then same-Matter-tree sessions, above unrelated standalone threads.
 
+![Focused Matter sidebar with Clean idle button, parallel children, and right-click Accept & Archive menu](./images/matters-workspace-sidebar.en.png)
+
+_Figure 2: Focused `Web Platform / v1.0` workspace — sticky Standalone pill + Matter switcher at top, 1-click idle cleanup in the header, Lead session with indented parallel delegated children (active / reviewing / needs decision), right-click `Accept & Archive` menu, and collapsible history archive at the bottom._
+
 #### Unified Right Workbench (`PierSidePane`)
 
 - **Instant `file://` Artifact Preview**: Click any `file://` inline chip in chat messages to inspect Markdown, source code (with line-range jump), images, or sandboxed HTML artifacts directly inside `PierSidePane` (across local and federated remote devices, with Preview/Source toggle, Refresh, and Copy Path).
@@ -156,6 +161,10 @@ Each Matter stores concise Markdown entries keyed by lowercase slug (`^[a-z0-9][
 - **Child-Level Key Override**: Setting an entry with the same `key` on a child Matter (for example, specializing `repos` or `release-branches` inside `Release v1.0`) narrows or overrides the parent convention for that branch while leaving the root Matter untouched for sibling sub-Matters.
 - **Pull-First Token Discipline**: The one-time `<pier-matter>` envelope lists only deduplicated `memory_keys` (up to 12 keys) — never dumping megabytes into every prompt. Agents pull full Markdown on demand and update settled decisions via `matter_memory_upsert` / `pier matter memory --set`.
 - **Pluggable Storage**: Persistence sits behind the `MatterMemoryStore` interface (defaulting to `SqliteMatterMemoryStore`), so embedded Hubs can swap in a vector store or internal wiki via `createMattersPlugin({ memoryStore })`.
+
+![MatterDrawer Shared Memory tab showing inherited ancestor entries and child-level overrides](./images/matters-drawer-memory.en.png)
+
+_Figure 3: `MatterDrawer` Shared Memory tab on child Matter `Web Platform / v1.0` — read-only inherited root policies (`repos`, `principles`, `real-e2e-verification`) sit cleanly above the child Matter's own specialized entry (`release-branches`), ready for pull-first lookup on turn 1._
 
 ### 5 Highest-Leverage Memory Templates (Copy-Ready)
 
@@ -345,28 +354,29 @@ With parallel coding agents shipping multiple tracks simultaneously, halting eve
 ### Complete State Machine & Automated Transitions
 
 ```mermaid
-flowchart LR
-  ACT["active (Delegated & Running)"]
-  REV["reviewing (Awaiting Acceptance)"]
-  DONE["completed (Accepted & Closed)"]
-  APPR["waiting-approval (Native Approval)"]
-  HUM["needs-human (Needs Decision)"]
-  PAUSE["paused-by-human (Callbacks Paused)"]
-  CAN["cancelled (Cancelled)"]
+flowchart TB
+  ACT["active<br/>Delegated & Running"]
+  REV["reviewing<br/>Awaiting Acceptance"]
+  DONE["completed<br/>Accepted & Closed"]
+  APPR["waiting-approval<br/>Native Approval"]
+  HUM["needs-human<br/>Needs Decision"]
+  PAUSE["paused-by-human<br/>Callbacks Paused"]
+  CAN["cancelled<br/>Cancelled"]
 
   ACT -->|"Child finishes turn"| REV
-  REV -->|"session_send / --as-agent fixes"| ACT
-  REV -->|"Review idle / completed / archive"| DONE
+  REV -->|"session_send /<br/>--as-agent fixes"| ACT
+  REV -->|"Review idle or<br/>Accept & Archive"| DONE
 
-  ACT & REV -->|"Native approval prompt"| APPR
-  APPR -->|"User approves & resumes"| ACT
+  ACT -->|"Native approval<br/>prompt"| APPR
+  APPR -->|"User approves<br/>& resumes"| ACT
 
-  ACT & REV -->|"Breaker or matter_escalate"| HUM
-  ACT & REV & APPR & HUM -->|"Direct human reply"| PAUSE
+  ACT & REV -->|"Round breaker or<br/>matter_escalate"| HUM
+  HUM -->|"Click option<br/>or Resume"| ACT
 
-  HUM -->|"Click option / Resume"| ACT
-  PAUSE -->|"Drawer resume / --status active"| ACT
-  HUM & PAUSE & ACT & REV -->|"Cancel / Unassign"| CAN
+  ACT & HUM -->|"Direct reply"| PAUSE
+  PAUSE -->|"Drawer resume<br/>or --status active"| ACT
+
+  HUM & PAUSE -->|"Cancel or<br/>Unassign"| CAN
 ```
 
 Key governance mechanics:
@@ -376,6 +386,10 @@ Key governance mechanics:
 - **Native Approval Transparency (`waiting-approval`)**: Native child approval prompts mirror onto the delegation as `waiting-approval` and surface for user action; when auto-wake is enabled, the Coordinator is informed without spending a review round, while approval authority stays strictly with the human.
 - **`needs-human` Escalation & Thread-Top Action Card (`thread.top`)**: Exceeding `maxAutoRounds` (default `3`, range `0..10`), a wakeup delivery error, or an explicit `matter_escalate` / `pier matter escalate` moves the delegation to `needs-human` and surfaces it in `/api/attention` (`Needs Attention`, deduplicated once on `childSessionId`). Opening either the child or supervisor session displays a **Thread-Top Action Card** with the goal, reason, round counter, clickable **suggested option pills** (which send your decision, reset `autoRounds`, and restore `active`), plus 1-click **`Mark Completed`**, **`Resume Delegation`**, and **`Cancel Delegation`**. Sending any direct manual message to the child automatically clears the `needs-human` alert into `paused-by-human`; you can also quick-clear from the sidebar row `×` button.
 - **Human Takeover Protection (`paused-by-human`)**: Sending a direct human reply to a delegated child automatically pauses auto-callbacks so the Coordinator never talks over you; internal coordinator updates via MCP `session_send` or `pier send --as-agent` keep callbacks active. Resume anytime from `MatterDrawer` or via `pier matter delegation <id> --status active`.
+
+![Thread-Top Needs-Human Action Card alongside docked PierSidePane HTML artifact preview and Terminal/Browser tabs](./images/matters-action-card-sidepane.en.png)
+
+_Figure 4: Three-pane collaboration workbench — the Coordinator thread pins a structured `needs-human` action card with 1-click decision pills at the top, while clicking a `file://` chip docks the sandboxed HTML readiness dashboard inside `PierSidePane` alongside persistent Terminal and Browser plugin tabs._
 
 #### Three Smooth Ways to Settle `reviewing` → `completed`
 

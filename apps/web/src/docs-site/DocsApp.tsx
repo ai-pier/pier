@@ -675,6 +675,7 @@ export function DocsApp() {
               <MarkdownView
                 markdown={currentMarkdown}
                 locale={locale}
+                theme={theme}
                 onNavigateDoc={navigateDoc}
               />
             )}
