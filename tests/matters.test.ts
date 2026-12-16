@@ -1474,7 +1474,18 @@ test(
     assert.match(sidebarText ?? '', /Standalone Debug Session/);
     assert.match(sidebarText ?? '', /独立会话/);
     assert.match(sidebarText ?? '', /主控/);
-    await page.locator('.matter-status-pill.is-active').waitFor();
+    await page.locator('.sidebar-plugin-pill.is-active').waitFor();
+    // Visual layout regression guards: horizontal create button, host AgentLogo SVG, no squished vertical text
+    const createBtnBox = await page.getByTestId('create-matter-btn').boundingBox();
+    assert.ok(
+      createBtnBox && createBtnBox.width > createBtnBox.height && createBtnBox.height <= 34,
+    );
+    assert.ok(
+      (await page
+        .locator('[data-testid="matter-tree"] [data-testid="session-row"] .runtime-badge')
+        .count()) > 0,
+      'Matter tree session rows must reuse host AgentLogo (.runtime-badge) rendering',
+    );
 
     // 2. Open the collaborating coordinator session -> <pier-matter> XML is stripped from user bubble!
     await page.locator(`[data-session-id="${createdLead.sessionId}"]`).first().click();
@@ -1550,6 +1561,19 @@ test(
     assert.equal(await page.locator('[data-testid="thread-matter-badge"]').count(), 0);
     await page.locator(`[data-matter-id="${sub.id}"] .matter-node-add`).first().click();
     await page.getByTestId('new-session-matter-row').waitFor();
+    const matterRowIconBox = await page
+      .locator('[data-testid="new-session-matter-row"] > svg')
+      .boundingBox();
+    const matterRowSelectBox = await page
+      .locator('[data-testid="new-session-matter-row"] select')
+      .first()
+      .boundingBox();
+    assert.ok(
+      matterRowIconBox &&
+        matterRowSelectBox &&
+        Math.abs(matterRowIconBox.y - matterRowSelectBox.y) < 12,
+      'NewSession matter icon and select must align on the same horizontal row',
+    );
     assert.equal(await page.getByLabel('所属事项', { exact: true }).inputValue(), sub.id);
     assert.equal(await page.getByLabel('事项角色').inputValue(), 'coordinator');
     assert.equal(await page.locator('.launch-mcp-toggle input').isChecked(), true);

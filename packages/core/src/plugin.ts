@@ -143,6 +143,19 @@ export interface PierWebState {
   catalogRevision?: number;
   runtimes: readonly RuntimeSource[];
 }
+export interface SidebarSessionPill {
+  label: string;
+  tone?: 'neutral' | 'active' | 'warning' | 'danger' | 'muted';
+}
+export interface SidebarSessionRowOptions {
+  session: Session;
+  pills?: readonly SidebarSessionPill[];
+  indent?: number;
+}
+export interface SidebarSessionRowHandle {
+  update(options: SidebarSessionRowOptions): void;
+  dispose(): void;
+}
 export interface PierWebSlotContexts {
   'sidebar.top': {
     sessions: readonly Session[];
@@ -153,6 +166,10 @@ export interface PierWebSlotContexts {
     grouped: boolean;
     dismissible: ReadonlySet<string>;
     dismiss(session: Session): void;
+    mountSessionRow(
+      container: HTMLElement,
+      options: SidebarSessionRowOptions,
+    ): SidebarSessionRowHandle;
   };
   'session.header.actions': { session: Session; isEn: boolean };
   'new-session.fields': {

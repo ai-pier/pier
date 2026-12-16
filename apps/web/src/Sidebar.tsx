@@ -1,6 +1,16 @@
 import { PluginSlot, usePlugins } from './plugin-host.ts';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { type Agent, type Session } from '@ai-pier/core';
+import type { SidebarSessionPill, SidebarSessionRowOptions } from '@ai-pier/core/plugin';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
 import { centerDeviceLabel, DeviceBadge } from './DeviceBadge.tsx';
@@ -85,6 +95,27 @@ export function Sidebar({
   const [triage, setTriage] = useState<TriageFilter>('all');
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [pluginRows, setPluginRows] = useState<
+    Array<{ key: number; container: HTMLElement; options: SidebarSessionRowOptions }>
+  >([]);
+  const nextPluginRowKey = useRef(1);
+  const mountSessionRow = useCallback(
+    (container: HTMLElement, initial: SidebarSessionRowOptions) => {
+      const key = nextPluginRowKey.current++;
+      setPluginRows((prev) => [...prev, { key, container, options: initial }]);
+      return {
+        update(next: SidebarSessionRowOptions) {
+          setPluginRows((prev) =>
+            prev.map((row) => (row.key === key ? { ...row, options: next } : row)),
+          );
+        },
+        dispose() {
+          setPluginRows((prev) => prev.filter((row) => row.key !== key));
+        },
+      };
+    },
+    [],
+  );
   const [shown, setShown] = useState(100);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -226,20 +257,13 @@ export function Sidebar({
     ? standaloneFiltered.length > shown
     : groups.some((g) => g.items.length > shown);
 
-  function renderSessionItem(s: Session) {
+  function renderSessionItemContent(s: Session, pills?: readonly SidebarSessionPill[]) {
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
     const hasActiveStatus =
       !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
     return (
-      <li
-        key={s.id}
-        className={
-          'session-item' +
-          (canDismiss ? ' has-dismiss' : '') +
-          (triage === 'attention' ? ' is-attention-mode' : '')
-        }
-      >
+      <>
         <button
           className="session-row"
           type="button"
@@ -258,6 +282,14 @@ export function Sidebar({
             </time>
           </span>
           <span className="row-meta">
+            {pills?.map((pill, index) => (
+              <span
+                key={`${pill.label}-${index}`}
+                className={'sidebar-plugin-pill is-' + (pill.tone ?? 'neutral')}
+              >
+                {pill.label}
+              </span>
+            ))}
             {hasActiveStatus && <ActivityBadge activity={s.activity} compact />}
             {s.pierMcp && <CollaborationBadge access={s.pierMcp} />}
             {s.provider && s.provider !== 'native' && (
@@ -295,9 +327,41 @@ export function Sidebar({
             <Icon name="close" size={12} />
           </button>
         )}
+      </>
+    );
+  }
+
+  function renderSessionItem(s: Session) {
+    const isDismissed = isSessionAttentionDismissed(s, dismissals);
+    const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+    return (
+      <li
+        key={s.id}
+        className={
+          'session-item' +
+          (canDismiss ? ' has-dismiss' : '') +
+          (triage === 'attention' ? ' is-attention-mode' : '')
+        }
+      >
+        {renderSessionItemContent(s)}
       </li>
     );
   }
+
+  useLayoutEffect(() => {
+    for (const row of pluginRows) {
+      const s = row.options.session;
+      const isDismissed = isSessionAttentionDismissed(s, dismissals);
+      const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+      const indentPx = row.options.indent ? Math.min(row.options.indent, 4) * 14 : 0;
+      row.container.className =
+        'session-item' +
+        (canDismiss ? ' has-dismiss' : '') +
+        (triage === 'attention' ? ' is-attention-mode' : '') +
+        (indentPx ? ' is-nested-session' : '');
+      row.container.style.paddingLeft = indentPx ? `${indentPx}px` : '';
+    }
+  }, [pluginRows, dismissals, onDismissAttention, triage]);
 
   const hasActiveFilter =
     !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
@@ -515,8 +579,18 @@ export function Sidebar({
                 .map((s) => s.id),
             ),
             dismiss: (s) => onDismissAttention?.([s]),
+            mountSessionRow,
           }}
         />
+        {pluginRows.map((row) =>
+          row.container.isConnected
+            ? createPortal(
+                renderSessionItemContent(row.options.session, row.options.pills),
+                row.container,
+                String(row.key),
+              )
+            : null,
+        )}
         {partitioned ? (
           <>
             {standaloneFiltered.length > 0 && (

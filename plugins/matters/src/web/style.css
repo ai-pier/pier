@@ -1,11 +1,63 @@
 /* ==========================================================================
    Pluggable Recursive Matters, Memory & Multi-Coordinator Delegation
    ========================================================================== */
+.matter-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 2px;
+}
+
+.matter-section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  letter-spacing: 0.02em;
+}
+
+.matter-section-label small {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.matter-create-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.matter-create-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--ink-primary);
+}
+
 .matter-tree {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 6px 4px;
+  padding: 4px 6px 4px;
 }
 
 .matter-node {
@@ -211,28 +263,43 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 6px 10px;
+  min-height: 34px;
+  padding: 4px 10px;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-default);
   font-size: 12px;
-  color: var(--ink-secondary);
+  color: var(--ink-muted);
+}
+
+.launch-matter-row > svg {
+  flex-shrink: 0;
 }
 
 .launch-matter-row select {
+  width: auto !important;
+  flex: 1 1 160px;
+  min-width: 120px;
   height: 26px;
   padding: 0 8px;
   border-radius: var(--radius-xs);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--ink-primary);
   font-size: 12px;
+  cursor: pointer;
+}
+
+.launch-matter-row select + select {
+  flex: 0 0 auto;
+  min-width: 104px;
 }
 
 .launch-matter-hint {
-  margin-left: auto;
+  flex-basis: 100%;
   font-size: 11px;
   color: var(--ink-muted);
+  padding-left: 21px;
 }
 
 .matter-drawer {

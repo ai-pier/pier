@@ -1,4 +1,4 @@
-import { useMemo, useState, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useState, useRef, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
 import type { Session } from '@ai-pier/core';
@@ -7,6 +7,8 @@ import type {
   MentionRank,
   PierWebSlotContexts,
   PierWebSlot,
+  SidebarSessionPill,
+  SidebarSessionRowHandle,
 } from '@ai-pier/core/plugin';
 import {
   parseMatterEnvelope,
@@ -32,6 +34,52 @@ const delegationShortLabel: Record<DelegationStatus, { zh: string; en: string }>
   completed: { zh: '已完成', en: 'Done' },
   cancelled: { zh: '已取消', en: 'Cancelled' },
 };
+
+function delegationPillTone(status: DelegationStatus): SidebarSessionPill['tone'] {
+  if (status === 'active') return 'active';
+  if (status === 'reviewing' || status === 'waiting-approval') return 'warning';
+  if (status === 'needs-human') return 'danger';
+  if (status === 'completed' || status === 'cancelled') return 'muted';
+  return 'neutral';
+}
+
+function HostSessionRow({
+  session,
+  pills,
+  indent,
+  mountSessionRow,
+}: {
+  session: Session;
+  pills?: readonly SidebarSessionPill[];
+  indent?: number;
+  mountSessionRow: PierWebSlotContexts['sidebar.top']['mountSessionRow'];
+}) {
+  const ref = useRef<HTMLLIElement>(null);
+  const handleRef = useRef<SidebarSessionRowHandle | undefined>(undefined);
+  const pillSig = pills?.map((p) => `${p.label}:${p.tone ?? ''}`).join('|') ?? '';
+  const lastSigRef = useRef<string>('');
+  const lastSessionRef = useRef<Session | undefined>(undefined);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const handle = mountSessionRow(el, { session, pills, indent });
+    handleRef.current = handle;
+    lastSessionRef.current = session;
+    lastSigRef.current = `${indent ?? 0}#${pillSig}`;
+    return () => {
+      handle.dispose();
+      handleRef.current = undefined;
+    };
+  }, [mountSessionRow]);
+  useLayoutEffect(() => {
+    const sig = `${indent ?? 0}#${pillSig}`;
+    if (lastSessionRef.current === session && lastSigRef.current === sig) return;
+    lastSessionRef.current = session;
+    lastSigRef.current = sig;
+    handleRef.current?.update({ session, pills, indent });
+  }, [session, indent, pillSig, pills]);
+  return <li ref={ref} className="session-item" />;
+}
 function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   const activeMatters = (mattersWorkspace?.matters ?? []).filter((m) => m.status === 'active');
   const matterById = new Map<string, Matter>(activeMatters.map((m) => [m.id, m]));
@@ -312,11 +360,8 @@ export function register(host: PierWebPluginHost) {
     hasActiveFilter,
     search,
     grouped,
-    dismissible,
-    dismiss,
+    mountSessionRow,
   }: PierWebSlotContexts['sidebar.top']) {
-    const selected = host.getState().selectedSessionId;
-    const onPick = host.selectSession;
     const matterModel = model(workspace!);
     const onCreateInMatter = createSession;
     const onCreateMatter = create;
@@ -331,75 +376,23 @@ export function register(host: PierWebPluginHost) {
         indent?: number;
       },
     ) {
-      const canDismiss = dismissible.has(s.id);
       const del = extra?.delegation ?? matterModel.delegationByChild.get(s.id);
       const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
-      const indentPx = extra?.indent ? Math.min(extra.indent, 4) * 14 : 0;
+      const pills: SidebarSessionPill[] = [];
+      if (extra?.role === 'coordinator') {
+        pills.push({ label: isEn ? 'Lead' : '主控', tone: 'neutral' });
+      }
+      if (del && del.status !== 'completed' && delLabel) {
+        pills.push({ label: delLabel, tone: delegationPillTone(del.status) });
+      }
       return (
-        <li
+        <HostSessionRow
           key={s.id}
-          style={indentPx ? { paddingLeft: indentPx } : undefined}
-          className={
-            'session-item' +
-            (canDismiss ? ' has-dismiss' : '') +
-            (triage === 'attention' ? ' is-attention-mode' : '') +
-            (indentPx ? ' is-delegated-child' : '')
-          }
-        >
-          <button
-            className="session-row"
-            type="button"
-            aria-current={s.id === selected ? 'true' : undefined}
-            data-testid="session-row"
-            data-session-id={s.id}
-            onClick={() => onPick(s.id)}
-          >
-            <span className="row-main">
-              <small>{s.agentLabel ?? s.agent}</small>{' '}
-              <span className="row-title">
-                <strong>{s.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
-              </span>
-              <time className="row-time" dateTime={s.updatedAt}>
-                {new Date(s.updatedAt).toLocaleDateString()}
-              </time>
-            </span>
-            <span className="row-meta">
-              {extra?.role === 'coordinator' && (
-                <span className="matter-role-pill">{isEn ? 'Lead' : '主控'}</span>
-              )}
-              {del && del.status !== 'completed' && delLabel && (
-                <span className={'matter-status-pill is-' + del.status}>{delLabel}</span>
-              )}
-
-              {s.activity.state !== 'idle' && s.activity.state !== 'unknown' && (
-                <small>{s.activity.state}</small>
-              )}
-              {s.pierMcp && <small>MCP</small>}
-              {s.provider && s.provider !== 'native' && (
-                <span className="provider-pill">{s.provider}</span>
-              )}
-              {s.device && <small>{s.device.name}</small>}
-              <span className="row-project" title={s.cwd}>
-                {s.cwd.split('/').pop()}
-              </span>
-            </span>
-          </button>
-          {canDismiss && (
-            <button
-              type="button"
-              className="session-dismiss-btn"
-              aria-label="清理失败状态"
-              title="清理该失败状态，从待介入移除"
-              data-testid="session-dismiss-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                dismiss(s);
-              }}
-            >
-              <Icon name="close" size={12} />
-            </button>
-          )}
-        </li>
+          session={s}
+          pills={pills.length ? pills : undefined}
+          indent={extra?.indent}
+          mountSessionRow={mountSessionRow}
+        />
       );
     }
     function countMatterSubtree(
@@ -583,18 +576,30 @@ export function register(host: PierWebPluginHost) {
 
     return (
       <>
-        {onCreateMatter && (
-          <button
-            type="button"
-            className="icon-button"
-            data-testid="create-matter-btn"
-            onClick={() => onCreateMatter(null)}
-            aria-label={isEn ? 'New Matter' : '新建事项分组'}
-            title={isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'}
-          >
-            <Icon name="folder" size={14} />
-            {isEn ? 'New Matter' : '新建事项'}
-          </button>
+        {!grouped && (
+          <div className="matter-section-bar">
+            <span className="matter-section-label">
+              <span>{isEn ? 'Matters' : '事项'}</span>
+              {matterModel.activeMatters.length > 0 && (
+                <small>{matterModel.activeMatters.length}</small>
+              )}
+            </span>
+            {onCreateMatter && (
+              <button
+                type="button"
+                className="matter-create-btn"
+                data-testid="create-matter-btn"
+                onClick={() => onCreateMatter(null)}
+                aria-label={isEn ? 'New Matter' : '新建事项分组'}
+                title={
+                  isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'
+                }
+              >
+                <Icon name="plus" size={12} />
+                <span>{isEn ? 'New Matter' : '新建事项'}</span>
+              </button>
+            )}
+          </div>
         )}
         {!grouped && matterModel.activeMatters.length > 0 && (
           <div className="matter-tree" data-testid="matter-tree">
