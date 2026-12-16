@@ -27,6 +27,19 @@ const paths = {
       <path d="M1 14h6M9 8h6M17 16h6" />
     </g>
   ),
+  archive: (
+    <g>
+      <rect x="3" y="4" width="18" height="4" rx="1" />
+      <path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
+      <path d="M10 12h4" />
+    </g>
+  ),
+  restore: (
+    <g>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+    </g>
+  ),
 };
 export type IconName = keyof typeof paths;
 

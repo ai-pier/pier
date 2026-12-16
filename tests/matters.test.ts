@@ -929,9 +929,9 @@ test(
     mock.setActivity(workerD.nativeId, 'idle', { assistantReply: 'Attempt 1 output.' });
     await waitFor(() => topRec.received.length === topCountBefore + 1);
 
-    // Round 2: Top M idle again, Worker D runs & finishes -> hits maxAutoRounds (1/1) -> needs-human!
-    mock.setActivity(topRec.nativeId, 'idle');
+    // Round 2: Top M sends Worker D back to work during review, finishes its turn, and Worker D finishes -> hits maxAutoRounds (1/1) -> needs-human!
     mock.setActivity(workerD.nativeId, 'running');
+    mock.setActivity(topRec.nativeId, 'idle');
     mock.setActivity(workerD.nativeId, 'idle', { assistantReply: 'Attempt 2 output.' });
     await waitFor(async () => {
       const ws = await clientApi.mattersWorkspace();
@@ -1583,9 +1583,8 @@ test(
     await page.getByTestId('matter-scope-standalone').click();
     await page.locator('aside.sidebar').getByText('Standalone Debug Session').waitFor();
     await page.locator('aside.sidebar').getByText('独立会话').waitFor();
-    await page
-      .locator('[data-testid="matter-scope-pill"][data-matter-id="' + root.id + '"]')
-      .click();
+    await page.getByTestId('matter-picker-btn').click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${root.id}"]`).click();
 
     // 2. Open the collaborating coordinator session -> <pier-matter> XML is stripped from user bubble!
     await page.locator(`[data-session-id="${createdLead.sessionId}"]`).first().click();
@@ -1672,7 +1671,8 @@ test(
       'Standalone Debug Session',
     );
     assert.equal(await page.locator('[data-testid="thread-matter-badge"]').count(), 0);
-    await page.locator(`[data-testid="matter-scope-pill"][data-matter-id="${root.id}"]`).click();
+    await page.getByTestId('matter-picker-btn').click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${root.id}"]`).click();
     await page.locator(`[data-matter-id="${sub.id}"] .matter-node-add`).first().click();
     await page.getByTestId('new-session-matter-row').waitFor();
     const matterRowIconBox = await page
@@ -1825,16 +1825,17 @@ test(
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
     await page.waitForSelector('[data-testid="matter-scope-bar"]');
 
-    // 1. Attention root (Cockpit Hub) surfaces first with alert signal & live sub-matter auto-expanded
-    const betaPill = page.locator(`[data-testid="matter-scope-pill"][data-matter-id="${beta.id}"]`);
-    await betaPill.locator('.matter-signal.is-alert').waitFor();
+    // 1. Attention root (Cockpit Hub) surfaces first in the fixed dropdown switcher & live sub-matter auto-expands
+    const pickerBtn = page.getByTestId('matter-picker-btn');
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === beta.id);
     await page.locator(`[data-session-id="${betaEscId}"]`).waitFor();
 
-    // 2. 1-click switch to AI Pier Core focuses cleanly: Beta & Standalone hidden, history folded, silent sub collapsed
-    const alphaPill = page.locator(
-      `[data-testid="matter-scope-pill"][data-matter-id="${alpha.id}"]`,
-    );
-    await alphaPill.click();
+    // 2. Switch to AI Pier Core via dropdown: cross-matter alert signal shows Cockpit Hub's 1 alert, Beta & Standalone hidden, history folded, silent sub collapsed
+    await pickerBtn.click();
+    await page.getByTestId('matter-picker-popover').waitFor();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
+    await page.getByTestId('matter-other-signal').getByText('1', { exact: true }).waitFor();
     await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
     assert.equal(await page.locator(`[data-session-id="${betaEscId}"]`).count(), 0);
     assert.equal(
@@ -1869,7 +1870,7 @@ test(
     await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
 
     // 4. All-Matters searchable quick picker filters & jumps directly to a sub-matter in another root
-    await page.getByTestId('matter-picker-btn').click();
+    await pickerBtn.click();
     await page.getByTestId('matter-picker-popover').waitFor();
     await page.getByTestId('matter-picker-search').fill('Needs Review');
     await page
@@ -1879,7 +1880,8 @@ test(
     await page.locator(`[data-session-id="${betaEscId}"]`).waitFor();
 
     // 5. Global search & 待介入 triage break single-matter scope across all matters + standalone
-    await alphaPill.click();
+    await pickerBtn.click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
     await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
     await page.locator('.triage-tab', { hasText: '待介入' }).click();
     await page.getByTestId('matter-global-results').waitFor();
@@ -1895,7 +1897,7 @@ test(
     await page.locator(`[data-session-id="${silentSubId1}"]`).waitFor();
     await page.reload();
     await page.waitForSelector('[data-testid="matter-scope-bar"]');
-    assert.equal(await alphaPill.getAttribute('aria-pressed'), 'true');
+    assert.equal(await pickerBtn.getAttribute('data-active-matter-id'), alpha.id);
     await page.locator(`[data-session-id="${alphaDoneId}"]`).waitFor();
     await page.locator(`[data-session-id="${silentSubId1}"]`).waitFor();
   },
@@ -2501,34 +2503,46 @@ test(
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
     await page.waitForSelector('[data-testid="matter-scope-bar"]');
 
-    // Sidebar 待介入 tab = 3 (2 needs-human + 1 recent failed), Matter pill alert = 3 (no ghost supervisor, no >72h failed)
+    // Sidebar 待介入 tab = 3 (2 needs-human + 1 recent failed), Matter picker alert = 3 (no ghost supervisor, no >72h failed)
     const attentionTab = page.locator('.triage-tab', { hasText: '待介入' });
     await attentionTab.getByText('3', { exact: true }).waitFor();
-    const matterPill = page.locator(
-      `[data-testid="matter-scope-pill"][data-matter-id="${matter.id}"]`,
-    );
-    await matterPill.locator('.matter-signal.is-alert').getByText('3', { exact: true }).waitFor();
+    const expectMatterAlertInPicker = async (expected: number) => {
+      await page.getByTestId('matter-picker-btn').click();
+      await page.getByTestId('matter-picker-popover').waitFor();
+      const item = page.locator(
+        `[data-testid="matter-picker-item"][data-matter-id="${matter.id}"]`,
+      );
+      if (expected > 0) {
+        await item.locator('.matter-alert-pill').getByText(`待介入 ${expected}`).waitFor();
+      } else {
+        await waitFor(async () => (await item.locator('.matter-alert-pill').count()) === 0);
+      }
+      await page.keyboard.press('Escape');
+      await waitFor(async () => (await page.getByTestId('matter-picker-popover').count()) === 0);
+    };
+    await expectMatterAlertInPicker(3);
 
-    // Open 待介入 filter: verify supervisor and stale >72h failed are absent
+    // Open 待介入 filter: verify supervisor and stale >72h failed are absent; scope dropdown reflects total alerts = 3
     await attentionTab.click();
     await page.getByTestId('matter-global-results').waitFor();
+    await page.getByTestId('matter-other-signal').getByText('3', { exact: true }).waitFor();
     assert.equal(await page.locator(`[data-session-id="${supId}"]`).count(), 0);
     assert.equal(await page.locator(`[data-session-id="${staleFailedId}"]`).count(), 0);
     await page.locator(`[data-session-id="${child1Id}"]`).waitFor();
     await page.locator(`[data-session-id="${child2Id}"]`).waitFor();
     await page.locator(`[data-session-id="${recentFailedId}"]`).waitFor();
 
-    // Dismiss recent failed session from sidebar -> both sidebar 待介入 and Matter pill drop from 3 to 2!
+    // Dismiss recent failed session from sidebar -> both sidebar 待介入 and Matter dropdown drop from 3 to 2!
     await page
       .locator('.session-item', { hasText: 'Recent Failed Task (<72h)' })
       .getByTestId('session-dismiss-btn')
       .click();
     await attentionTab.getByText('2', { exact: true }).waitFor();
-    await matterPill.locator('.matter-signal.is-alert').getByText('2', { exact: true }).waitFor();
+    await page.getByTestId('matter-other-signal').getByText('2', { exact: true }).waitFor();
     assert.equal(
       (await client.attention()).total,
       2,
-      'GET /api/attention, sidebar, and matter pill all agree on 2',
+      'GET /api/attention, sidebar, and matter switcher all agree on 2',
     );
 
     // 3. Open supervisor session -> thread.top shows 2 child escalation cards with child links
@@ -2561,7 +2575,7 @@ test(
       return ws.delegations.find((d) => d.id === del1.id)?.status === 'active';
     });
     await attentionTab.getByText('1', { exact: true }).waitFor();
-    await matterPill.locator('.matter-signal.is-alert').getByText('1', { exact: true }).waitFor();
+    await expectMatterAlertInPicker(1);
     assert.equal(await page.getByTestId('thread-escalation-strip').count(), 0);
 
     // 4. Open child 2 and click 「标为已完成」 -> completes delegation and clears 待介入 to 0
@@ -2575,7 +2589,7 @@ test(
       const ws = await matters.mattersWorkspace();
       return ws.delegations.find((d) => d.id === del2.id)?.status === 'completed';
     });
-    await waitFor(async () => (await matterPill.locator('.matter-signal.is-alert').count()) === 0);
+    await expectMatterAlertInPicker(0);
     assert.equal((await client.attention()).total, 0);
 
     // 5. Escalate child 3 twice to test 「恢复托管」, 「取消托管」, and sidebar one-click clear for needs-human
@@ -2624,5 +2638,661 @@ test(
       return ws.delegations.find((d) => d.id === del3.id)?.status === 'cancelled';
     });
     assert.equal((await client.attention()).total, 0);
+  },
+);
+
+test(
+  'Matters sidebar v2: fixed zero-scroll switcher with 10+ matters & Ctrl+J, hover 1-click archive/restore, row ellipsis & right-click menus, standalone assign, and bulk archive idle with undo',
+  { timeout: 90_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-sidebar-v2-'));
+    const mock = createReactiveMockAdapter(dir);
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 60 * 60 * 1000).toISOString();
+
+    const alphaLeadRec = mock.addSession('Alpha Lead Coordinator', { updatedAt: hoursAgo(48) });
+    const alphaFreshRec = mock.addSession('Alpha Fresh Member Task', { updatedAt: hoursAgo(1) });
+    const alphaRunningRec = mock.addSession('Alpha Running Worker', {
+      activity: 'running',
+      updatedAt: hoursAgo(48),
+    });
+    const alphaDelegatedRec = mock.addSession('Alpha Active Delegated Worker', {
+      updatedAt: hoursAgo(48),
+    });
+    const alphaStale1Rec = mock.addSession('Alpha Stale Idle Session 1', {
+      updatedAt: hoursAgo(36),
+    });
+    const alphaStale2Rec = mock.addSession('Alpha Stale Idle Session 2', {
+      updatedAt: hoursAgo(72),
+    });
+    const betaLeadRec = mock.addSession('Beta Lead Coordinator', { updatedAt: hoursAgo(2) });
+    const betaEscRec = mock.addSession('Beta Needs Human Decision', { updatedAt: hoursAgo(1) });
+    const standaloneRec = mock.addSession('Standalone Inbox Session', { updatedAt: hoursAgo(1) });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+
+    // Seed 11 root matters (including long titles) + 1 sub-matter to verify 0 horizontal overflow
+    const alpha = await matters.createMatter({
+      title: 'Alpha Platform Architecture & Long Workspace Name',
+      summary: 'Main workspace',
+    });
+    const alphaSub = await matters.createMatter({
+      title: 'Alpha Frontend Polish',
+      parentId: alpha.id,
+      summary: 'Sub workspace',
+    });
+    const beta = await matters.createMatter({
+      title: 'Beta Release Operations',
+      summary: 'Release workspace',
+    });
+    for (let i = 3; i <= 11; i++) {
+      await matters.createMatter({
+        title: `Workspace Matter ${String(i).padStart(2, '0')} Long Name`,
+      });
+    }
+
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const alphaLeadId = byNative(alphaLeadRec.nativeId);
+    const alphaFreshId = byNative(alphaFreshRec.nativeId);
+    const alphaRunningId = byNative(alphaRunningRec.nativeId);
+    const alphaDelegatedId = byNative(alphaDelegatedRec.nativeId);
+    const alphaStale1Id = byNative(alphaStale1Rec.nativeId);
+    const alphaStale2Id = byNative(alphaStale2Rec.nativeId);
+    const betaLeadId = byNative(betaLeadRec.nativeId);
+    const betaEscId = byNative(betaEscRec.nativeId);
+    const standaloneId = byNative(standaloneRec.nativeId);
+
+    await matters.assignSessionMatter(alpha.id, {
+      sessionId: alphaLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    for (const id of [
+      alphaFreshId,
+      alphaRunningId,
+      alphaDelegatedId,
+      alphaStale1Id,
+      alphaStale2Id,
+    ]) {
+      await matters.assignSessionMatter(alpha.id, {
+        sessionId: id,
+        role: 'member',
+        contextMode: 'organize',
+      });
+    }
+    await matters.createDelegation({
+      matterId: alpha.id,
+      supervisorSessionId: alphaLeadId,
+      childSessionId: alphaDelegatedId,
+      goal: 'Keep active delegation protected from idle archive',
+    });
+
+    await matters.assignSessionMatter(beta.id, {
+      sessionId: betaLeadId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(beta.id, {
+      sessionId: betaEscId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const betaDel = await matters.createDelegation({
+      matterId: beta.id,
+      supervisorSessionId: betaLeadId,
+      childSessionId: betaEscId,
+      goal: 'Approve production cutover',
+    });
+    await matters.escalateDelegation(betaDel.id, {
+      reason: 'Waiting for sign-off on rollout window',
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+
+    // 1. Fixed [独立] + adaptive [📁 Matter ▾ •N] + [+] bar: zero horizontal overflow even with 11 matters
+    const barGeometry = await page.getByTestId('matter-scope-bar').evaluate((el) => {
+      const standalone = el.querySelector<HTMLElement>('[data-testid="matter-scope-standalone"]');
+      const picker = el.querySelector<HTMLElement>('[data-testid="matter-picker-btn"]');
+      const add = el.querySelector<HTMLElement>('[data-testid="create-matter-btn"]');
+      const r = el.getBoundingClientRect();
+      const rs = standalone?.getBoundingClientRect();
+      const rp = picker?.getBoundingClientRect();
+      const ra = add?.getBoundingClientRect();
+      return {
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        height: r.height,
+        standaloneRight: rs?.right ?? 0,
+        pickerLeft: rp?.left ?? 0,
+        pickerRight: rp?.right ?? 0,
+        addLeft: ra?.left ?? 0,
+        sameRow:
+          !!rs && !!rp && !!ra && Math.abs(rs.top - rp.top) <= 2 && Math.abs(rp.top - ra.top) <= 2,
+      };
+    });
+    assert.ok(
+      barGeometry.scrollWidth <= barGeometry.clientWidth,
+      `Scope bar must not horizontally overflow (scroll=${barGeometry.scrollWidth}, client=${barGeometry.clientWidth})`,
+    );
+    assert.ok(
+      barGeometry.height <= 44,
+      `Scope bar must remain single-row (height=${barGeometry.height})`,
+    );
+    assert.ok(barGeometry.sameRow, 'Standalone, picker dropdown, and + button must sit on one row');
+    assert.ok(barGeometry.standaloneRight <= barGeometry.pickerLeft + 1);
+    assert.ok(barGeometry.pickerRight <= barGeometry.addLeft + 1);
+
+    // 2. Beta starts focused (has alert); verify escalated row prioritizes dismiss over quick-archive, while archive remains in ⋯ menu
+    const pickerBtn = page.getByTestId('matter-picker-btn');
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === beta.id);
+    const escRowItem = page
+      .locator('.session-item')
+      .filter({ hasText: 'Beta Needs Human Decision' });
+    await escRowItem.hover();
+    assert.equal(await escRowItem.getByTestId('session-dismiss-btn').count(), 1);
+    assert.equal(await escRowItem.getByTestId('session-quick-archive-btn').count(), 0);
+    await escRowItem.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-archive').waitFor();
+    await page.keyboard.press('Escape');
+
+    // 3. Ctrl+J must NOT hijack focus inside search input, but opens picker outside inputs and supports ArrowDown + Enter
+    const searchInput = page.getByRole('searchbox', { name: '搜索会话' });
+    await searchInput.focus();
+    await page.keyboard.press('Control+j');
+    assert.equal(await page.getByTestId('matter-picker-popover').count(), 0);
+    await searchInput.blur();
+    await page.keyboard.press('Control+j');
+    await page.getByTestId('matter-picker-popover').waitFor();
+    await page.getByTestId('matter-picker-search').fill('Alpha Platform');
+    await page.keyboard.press('Enter');
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
+    // Cross-matter alert signal on dropdown immediately indicates Beta's 1 alert!
+    await page.getByTestId('matter-other-signal').getByText('1', { exact: true }).waitFor();
+
+    // 4. Hover 1-click Archive immediately folds active session into 「已完成与历史」, and hover 1-click Restore brings it back
+    const freshRow = page.locator('.session-item').filter({ hasText: 'Alpha Fresh Member Task' });
+    await freshRow.hover();
+    await freshRow.getByTestId('session-quick-archive-btn').click();
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${alphaFreshId}"]`).count()) === 0,
+    );
+    const histToggle = page.getByTestId('matter-history-toggle');
+    await histToggle.getByText('1', { exact: true }).waitFor();
+    await histToggle.click();
+    const archivedFreshRow = page.locator('.session-item.is-muted-session').filter({
+      hasText: 'Alpha Fresh Member Task',
+    });
+    await archivedFreshRow.waitFor();
+    await archivedFreshRow.hover();
+    await archivedFreshRow.getByTestId('session-quick-restore-btn').click();
+    await waitFor(
+      async () =>
+        (await page
+          .locator('.session-item.is-muted-session')
+          .filter({ hasText: 'Alpha Fresh Member Task' })
+          .count()) === 0,
+    );
+    await page.locator(`[data-session-id="${alphaFreshId}"]`).waitFor();
+
+    // 5. ⋯ menu + Right-click context menu: toggle role, mark done, move to another matter, unassign to standalone
+    await freshRow.hover();
+    await freshRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-toggle-role').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.bindings.find((b) => b.sessionId === alphaFreshId)?.role === 'coordinator';
+    });
+    await freshRow.locator('.sidebar-plugin-pill', { hasText: '主控' }).waitFor();
+
+    // Right-click menu to unset coordinator
+    await page.locator(`[data-session-id="${alphaFreshId}"]`).click({ button: 'right' });
+    await page.getByTestId('session-context-menu').waitFor();
+    await page.getByTestId('session-menu-item-toggle-role').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.bindings.find((b) => b.sessionId === alphaFreshId)?.role === 'member';
+    });
+
+    // Mark done -> moves to Completed & History
+    await page.locator(`[data-session-id="${alphaFreshId}"]`).click({ button: 'right' });
+    await page.getByTestId('session-menu-item-mark-done').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.bindings.find((b) => b.sessionId === alphaFreshId)?.workState === 'done';
+    });
+    const doneFreshRow = page.locator('.session-item.is-muted-session').filter({
+      hasText: 'Alpha Fresh Member Task',
+    });
+    await doneFreshRow.waitFor();
+
+    // Move to Beta Release Operations via ⋯ submenu
+    await doneFreshRow.hover();
+    await doneFreshRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-move-matter').click();
+    await page.getByTestId(`session-menu-item-matter-${beta.id}`).click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.bindings.find((b) => b.sessionId === alphaFreshId)?.matterId === beta.id;
+    });
+
+    // Switch to Beta, unassign that session back to Standalone via ⋯ menu
+    await pickerBtn.click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${beta.id}"]`).click();
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === beta.id);
+    await page.getByTestId('matter-history-toggle').click();
+    const movedRow = page.locator('.session-item').filter({ hasText: 'Alpha Fresh Member Task' });
+    await movedRow.hover();
+    await movedRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-unassign').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return !ws.bindings.some((b) => b.sessionId === alphaFreshId);
+    });
+
+    // 6. Standalone view: fixed [独立] button + right-click「归入事项…」assigns standalone session to Alpha sub-matter
+    await page.getByTestId('matter-scope-standalone').click();
+    await page.locator(`[data-session-id="${standaloneId}"]`).waitFor();
+    await page.locator(`[data-session-id="${alphaFreshId}"]`).waitFor();
+    await page.locator(`[data-session-id="${standaloneId}"]`).click({ button: 'right' });
+    await page.getByTestId('session-menu-item-assign-matter').click();
+    await page.getByTestId(`session-menu-item-matter-${alphaSub.id}`).click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.bindings.find((b) => b.sessionId === standaloneId)?.matterId === alphaSub.id;
+    });
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${standaloneId}"]`).count()) === 0,
+    );
+
+    // 7. Matter Focus Header 「清理 2」 bulk archives ONLY >24h ordinary idle sessions (keeps lead, running, active delegation) + Undo restores them
+    await pickerBtn.click();
+    await page.locator(`[data-testid="matter-picker-item"][data-matter-id="${alpha.id}"]`).click();
+    await waitFor(async () => (await pickerBtn.getAttribute('data-active-matter-id')) === alpha.id);
+    const archiveIdleBtn = page.getByTestId('matter-archive-idle-btn');
+    await archiveIdleBtn.getByText('清理 2').waitFor();
+    await archiveIdleBtn.click();
+
+    await page.getByTestId('matter-archive-toast').waitFor();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      const s1 = ws.bindings.find((b) => b.sessionId === alphaStale1Id)?.workState;
+      const s2 = ws.bindings.find((b) => b.sessionId === alphaStale2Id)?.workState;
+      return s1 === 'archived' && s2 === 'archived';
+    });
+    // Protected sessions remain active (not archived)
+    await page.locator(`[data-session-id="${alphaLeadId}"]`).waitFor();
+    await page.locator(`[data-session-id="${alphaRunningId}"]`).waitFor();
+    await page.locator(`[data-session-id="${alphaDelegatedId}"]`).waitFor();
+    assert.equal(await page.getByTestId('matter-archive-idle-btn').count(), 0);
+
+    // Click Undo in toast -> both stale sessions return to active list
+    await page.getByTestId('matter-archive-undo-btn').click();
+    await waitFor(async () => (await page.getByTestId('matter-archive-toast').count()) === 0);
+    await page.locator(`[data-session-id="${alphaStale1Id}"]`).waitFor();
+    await page.locator(`[data-session-id="${alphaStale2Id}"]`).waitFor();
+    await page.getByTestId('matter-archive-idle-btn').getByText('清理 2').waitFor();
+  },
+);
+
+test(
+  'Reviewing delegation lifecycle: CLI callback hints, auto-settle after supervisor review turn (with negative guards), and archive/done delegation sync in API & Web UI',
+  { timeout: 90_000 },
+  async (t) => {
+    // 1. Callback envelope explicitly documents both MCP and CLI settlement / escalation commands
+    const callbackPrompt = formatMatterCallbackEnvelope([
+      {
+        delegationId: 'del-123',
+        childSessionId: 'codex.child-1',
+        childTitle: 'Worker Child',
+        matterId: 'matter-1',
+        matterTitle: 'AI Pier',
+        goal: 'Finish reviewing fix',
+        status: 'reviewing',
+        autoRounds: 1,
+        maxAutoRounds: 3,
+        digest: 'All checks passed',
+      },
+    ]);
+    assert.match(callbackPrompt, /pier matter delegation <delegationId> --status completed/);
+    assert.match(callbackPrompt, /pier matter memory/);
+    assert.match(callbackPrompt, /pier matter escalate <delegationId> --reason/);
+
+    // 2. Engine auto-settlement state machine + negative guards
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-review-settle-'));
+    const mock = createReactiveMockAdapter(dir);
+    const supRec = mock.addSession('Supervisor Coordinator', { activity: 'idle' });
+    const autoSettleRec = mock.addSession('Auto Settle Child', { activity: 'idle' });
+    const redispatchRec = mock.addSession('Redispatched Child', { activity: 'idle' });
+    const escalateRec = mock.addSession('Escalated Child', { activity: 'idle' });
+    const supFailRec = mock.addSession('Supervisor Fail Child', { activity: 'idle' });
+    const approvalRec = mock.addSession('Waiting Approval Child', { activity: 'idle' });
+    const manualReviewRec = mock.addSession('Manual Review Archive Child', { activity: 'idle' });
+    const manualDoneRec = mock.addSession('Manual Review Done Child', { activity: 'idle' });
+    const manualActiveRec = mock.addSession('Active Delegation Cancel Child', { activity: 'idle' });
+    const noWakeSupRec = mock.addSession('No Wake Supervisor', { activity: 'idle' });
+    const noWakeChildRec = mock.addSession('No Wake Child', { activity: 'idle' });
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const mainMatter = await matters.createMatter({
+      title: 'Review Auto Settle Matter',
+      policy: { autoWakeSupervisors: true },
+    });
+    const noWakeMatter = await matters.createMatter({
+      title: 'Manual Review Only Matter',
+      policy: { autoWakeSupervisors: false },
+    });
+
+    const allSessions = (await client.list()).sessions;
+    const byNative = (nativeId: string) => allSessions.find((s) => s.nativeId === nativeId)!.id;
+    const supId = byNative(supRec.nativeId);
+    const autoSettleId = byNative(autoSettleRec.nativeId);
+    const redispatchId = byNative(redispatchRec.nativeId);
+    const escalateId = byNative(escalateRec.nativeId);
+    const supFailId = byNative(supFailRec.nativeId);
+    const approvalId = byNative(approvalRec.nativeId);
+    const manualReviewId = byNative(manualReviewRec.nativeId);
+    const manualDoneId = byNative(manualDoneRec.nativeId);
+    const manualActiveId = byNative(manualActiveRec.nativeId);
+    const noWakeSupId = byNative(noWakeSupRec.nativeId);
+    const noWakeChildId = byNative(noWakeChildRec.nativeId);
+
+    // 2a. Positive case: child finishes -> reviewing -> callback delivered -> supervisor finishes review turn (idle) -> auto-settled to completed & child workState = done!
+    const delAuto = await matters.createDelegation({
+      matterId: mainMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: autoSettleId,
+      goal: 'Auto settle after supervisor reads callback',
+    });
+    mock.setActivity(autoSettleRec.nativeId, 'running');
+    mock.setActivity(autoSettleRec.nativeId, 'idle', { assistantReply: 'Done and verified.' });
+    await waitFor(() => supRec.received.length === 1);
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delAuto.id)?.status,
+      'reviewing',
+      'delegation stays reviewing while supervisor is still running its review turn',
+    );
+    // Supervisor completes its review turn without calling matter_delegate
+    mock.setActivity(supRec.nativeId, 'idle', { assistantReply: 'Reviewed, moving forward.' });
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === delAuto.id)?.status === 'completed';
+    });
+    assert.equal(
+      (await matters.mattersWorkspace()).bindings.find((b) => b.sessionId === autoSettleId)
+        ?.workState,
+      'done',
+      'member child workState must automatically move from active to done on auto-settlement',
+    );
+
+    // 2b. Negative guard: supervisor re-dispatches child during review turn (child -> running -> active) -> supervisor idle MUST NOT auto-complete!
+    const delRedispatch = await matters.createDelegation({
+      matterId: mainMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: redispatchId,
+      goal: 'Iterate after feedback',
+    });
+    mock.setActivity(redispatchRec.nativeId, 'running');
+    mock.setActivity(redispatchRec.nativeId, 'idle', { assistantReply: 'Draft 1.' });
+    await waitFor(() => supRec.received.length === 2);
+    // Supervisor re-dispatches child while still reviewing
+    mock.setActivity(redispatchRec.nativeId, 'running');
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === delRedispatch.id)?.status === 'active';
+    });
+    mock.setActivity(supRec.nativeId, 'idle', { assistantReply: 'Asked child to fix edge case.' });
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delRedispatch.id)?.status,
+      'active',
+      're-dispatched active delegation must NOT be auto-completed when supervisor goes idle',
+    );
+    await matters.updateDelegation(delRedispatch.id, { status: 'completed' });
+    mock.setActivity(redispatchRec.nativeId, 'idle');
+
+    // 2c. Negative guard: supervisor escalates to needs-human during review turn -> supervisor idle MUST NOT auto-complete!
+    const delEscalate = await matters.createDelegation({
+      matterId: mainMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: escalateId,
+      goal: 'Needs product sign-off',
+    });
+    mock.setActivity(escalateRec.nativeId, 'running');
+    mock.setActivity(escalateRec.nativeId, 'idle', { assistantReply: 'Blocked on decision.' });
+    await waitFor(() => supRec.received.length === 3);
+    await matters.escalateDelegation(delEscalate.id, { reason: 'Needs user choice' });
+    mock.setActivity(supRec.nativeId, 'idle', { assistantReply: 'Escalated to user.' });
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delEscalate.id)?.status,
+      'needs-human',
+      'escalated delegation must NOT be auto-completed when supervisor goes idle',
+    );
+    await matters.updateDelegation(delEscalate.id, { status: 'cancelled' });
+
+    // 2d. Negative guard: supervisor turn FAILS during review -> later idle MUST NOT auto-complete reviewing delegation!
+    const delSupFail = await matters.createDelegation({
+      matterId: mainMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: supFailId,
+      goal: 'Review interrupted by supervisor failure',
+    });
+    mock.setActivity(supFailRec.nativeId, 'running');
+    mock.setActivity(supFailRec.nativeId, 'idle', { assistantReply: 'Child output ready.' });
+    await waitFor(() => supRec.received.length === 4);
+    mock.setActivity(supRec.nativeId, 'failed');
+    await new Promise((r) => setTimeout(r, 240));
+    mock.setActivity(supRec.nativeId, 'running');
+    await new Promise((r) => setTimeout(r, 240));
+    mock.setActivity(supRec.nativeId, 'idle');
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delSupFail.id)?.status,
+      'reviewing',
+      'failed supervisor review turn must NOT auto-complete reviewing delegation',
+    );
+    await matters.updateDelegation(delSupFail.id, { status: 'cancelled' });
+
+    // 2e. Negative guard: waiting-approval callback delivered -> supervisor idle MUST NOT auto-complete!
+    const delApproval = await matters.createDelegation({
+      matterId: mainMatter.id,
+      supervisorSessionId: supId,
+      childSessionId: approvalId,
+      goal: 'Run command needing approval',
+    });
+    mock.setActivity(approvalRec.nativeId, 'waiting-approval');
+    await waitFor(() => supRec.received.length === 5);
+    mock.setActivity(supRec.nativeId, 'idle', { assistantReply: 'Notified user to approve.' });
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delApproval.id)?.status,
+      'waiting-approval',
+      'waiting-approval delegation must NEVER be auto-completed',
+    );
+
+    // 2f. Negative guard: autoWakeSupervisors=false (no callback delivered) -> supervisor idle MUST NOT auto-complete reviewing!
+    const delNoWake = await matters.createDelegation({
+      matterId: noWakeMatter.id,
+      supervisorSessionId: noWakeSupId,
+      childSessionId: noWakeChildId,
+      goal: 'Manual review only',
+    });
+    mock.setActivity(noWakeChildRec.nativeId, 'running');
+    mock.setActivity(noWakeChildRec.nativeId, 'idle', {
+      assistantReply: 'Ready for manual check.',
+    });
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === delNoWake.id)?.status === 'reviewing';
+    });
+    mock.setActivity(noWakeSupRec.nativeId, 'running');
+    await new Promise((r) => setTimeout(r, 240));
+    mock.setActivity(noWakeSupRec.nativeId, 'idle');
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(
+      (await matters.mattersWorkspace()).delegations.find((d) => d.id === delNoWake.id)?.status,
+      'reviewing',
+      'reviewing delegation without delivered callback must remain reviewing',
+    );
+
+    // 3. Backend sync: PATCH workState=done on reviewing child synchronously completes reviewing delegation
+    const delManualDone = await matters.createDelegation({
+      matterId: noWakeMatter.id,
+      supervisorSessionId: noWakeSupId,
+      childSessionId: manualDoneId,
+      goal: 'Done via API sync',
+    });
+    await matters.updateDelegation(delManualDone.id, { status: 'reviewing' });
+    await matters.updateMatterSessionIndex(manualDoneId, { workState: 'done' });
+    const wsAfterDone = await matters.mattersWorkspace();
+    assert.equal(
+      wsAfterDone.delegations.find((d) => d.id === delManualDone.id)?.status,
+      'completed',
+    );
+    assert.equal(wsAfterDone.bindings.find((b) => b.sessionId === manualDoneId)?.workState, 'done');
+
+    // 4. Web UI E2E: 1-click Archive on reviewing row + ⋯ menu explicit 「取消托管并归档」 on active/waiting-approval rows
+    const delManualReview = await matters.createDelegation({
+      matterId: noWakeMatter.id,
+      supervisorSessionId: noWakeSupId,
+      childSessionId: manualReviewId,
+      goal: 'Stuck reviewing child to archive in UI',
+    });
+    await matters.updateDelegation(delManualReview.id, { status: 'reviewing' });
+
+    const delManualActive = await matters.createDelegation({
+      matterId: noWakeMatter.id,
+      supervisorSessionId: noWakeSupId,
+      childSessionId: manualActiveId,
+      goal: 'Active delegation to cancel and archive',
+    });
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector('[data-testid="matter-scope-bar"]');
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${noWakeMatter.id}"]`)
+      .click();
+
+    // Reviewing row shows [待验收], offers 「验收通过并归档」 via ⋯ and hover 1-click archive, and folds straight into 已完成与历史!
+    const reviewRow = page
+      .locator('.session-item')
+      .filter({ hasText: 'Manual Review Archive Child' });
+    await reviewRow.locator('.sidebar-plugin-pill', { hasText: '待验收' }).waitFor();
+    await reviewRow.hover();
+    await reviewRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-archive').getByText('验收通过并归档').waitFor();
+    await page
+      .getByTestId('session-menu-item-mark-done')
+      .getByText('验收通过并标为已完成')
+      .waitFor();
+    await page.keyboard.press('Escape');
+
+    await reviewRow.hover();
+    await reviewRow.getByTestId('session-quick-archive-btn').click();
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${manualReviewId}"]`).count()) === 0,
+    );
+    const wsAfterReviewArchive = await matters.mattersWorkspace();
+    assert.equal(
+      wsAfterReviewArchive.delegations.find((d) => d.id === delManualReview.id)?.status,
+      'completed',
+      '1-click archive on reviewing child must complete reviewing delegation',
+    );
+    assert.equal(
+      wsAfterReviewArchive.bindings.find((b) => b.sessionId === manualReviewId)?.workState,
+      'archived',
+    );
+
+    // Active delegation row omits silent hover archive button, exposes 「取消托管并归档」 in ⋯ menu, cancels delegation & folds cleanly!
+    const activeRow = page
+      .locator('.session-item')
+      .filter({ hasText: 'Active Delegation Cancel Child' });
+    await activeRow.hover();
+    assert.equal(await activeRow.getByTestId('session-quick-archive-btn').count(), 0);
+    await activeRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-archive').getByText('取消托管并归档').waitFor();
+    await page.getByTestId('session-menu-item-archive').click();
+    await waitFor(
+      async () => (await page.locator(`[data-session-id="${manualActiveId}"]`).count()) === 0,
+    );
+    const wsAfterActiveCancel = await matters.mattersWorkspace();
+    assert.equal(
+      wsAfterActiveCancel.delegations.find((d) => d.id === delManualActive.id)?.status,
+      'cancelled',
+    );
+    assert.equal(
+      wsAfterActiveCancel.bindings.find((b) => b.sessionId === manualActiveId)?.workState,
+      'archived',
+    );
+
+    // Switch to mainMatter to verify waiting-approval row exposes 「取消托管并归档」 and NEVER exposes accept/mark-done
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${mainMatter.id}"]`)
+      .click();
+    const approvalRow = page.locator('.session-item').filter({ hasText: 'Waiting Approval Child' });
+    await approvalRow.hover();
+    assert.equal(await approvalRow.getByTestId('session-quick-archive-btn').count(), 0);
+    await approvalRow.getByTestId('session-menu-btn').click();
+    await page.getByTestId('session-menu-item-archive').getByText('取消托管并归档').waitFor();
+    assert.equal(await page.getByTestId('session-menu-item-mark-done').count(), 0);
+    await page.getByTestId('session-menu-item-archive').click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return (
+        ws.delegations.find((d) => d.id === delApproval.id)?.status === 'cancelled' &&
+        ws.bindings.find((b) => b.sessionId === approvalId)?.workState === 'archived'
+      );
+    });
   },
 );

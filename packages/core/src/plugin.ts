@@ -221,11 +221,33 @@ export interface SidebarSessionPill {
   tone?: 'neutral' | 'active' | 'warning' | 'danger' | 'muted';
   title?: string;
 }
+export type SidebarSessionActionIcon =
+  | 'close'
+  | 'check'
+  | 'archive'
+  | 'restore'
+  | 'folder'
+  | 'more'
+  | 'star'
+  | 'logout';
 export interface SidebarSessionAction {
   label: string;
   title?: string;
-  icon?: 'close' | 'check';
+  icon?: SidebarSessionActionIcon;
+  testId?: string;
   onClick(): void;
+}
+export interface SidebarSessionMenuItem {
+  id: string;
+  label: string;
+  description?: string;
+  icon?: SidebarSessionActionIcon;
+  indent?: number;
+  tone?: 'default' | 'danger';
+  disabled?: boolean;
+  dividerBefore?: boolean;
+  children?: readonly SidebarSessionMenuItem[];
+  onSelect?(): void;
 }
 export interface SidebarSessionRowOptions {
   session: Session;
@@ -235,6 +257,8 @@ export interface SidebarSessionRowOptions {
   subtitle?: string;
   subtitleTitle?: string;
   action?: SidebarSessionAction;
+  quickAction?: SidebarSessionAction;
+  menuItems?: readonly SidebarSessionMenuItem[];
 }
 export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
@@ -363,5 +387,11 @@ export interface PierWebPluginHost {
       hasGroups?: boolean;
       suppressStandalone?: boolean;
     },
+  ): () => void;
+  registerSidebarSessionMenuProvider(
+    fn: (
+      session: Session,
+      context: { isEn: boolean },
+    ) => readonly SidebarSessionMenuItem[] | undefined,
   ): () => void;
 }

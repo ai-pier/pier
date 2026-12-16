@@ -23,6 +23,7 @@ import type {
   PierSidePaneVisibilityContext,
   BubblePresentation,
   MentionRank,
+  SidebarSessionMenuItem,
 } from '@ai-pier/core/plugin';
 import { BubbleTransformer } from '@ai-pier/react';
 
@@ -58,6 +59,7 @@ function runtime(initialApi?: PierClient) {
   const transformers = new Set<Callback<'registerBubbleTransformer'>>();
   const rankers = new Set<Callback<'registerMentionRanker'>>();
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
+  const sessionMenuProviders = new Set<Callback<'registerSidebarSessionMenuProvider'>>();
   let state: PierWebState = { sessions: [], devices: [], runtimes: [] };
   let actions: Actions;
   let sidePaneClient: PierSidePaneClient = initialApi
@@ -166,6 +168,11 @@ function runtime(initialApi?: PierClient) {
                 partitioners,
                 (sessions, context) =>
                   safely(id, () => fn(sessions, context)) ?? { hiddenSessionIds: [] },
+              ),
+            registerSidebarSessionMenuProvider: (fn) =>
+              add(
+                sessionMenuProviders,
+                (session, context) => safely(id, () => fn(session, context)) ?? [],
               ),
             registerMentionRanker: (fn) =>
               add(rankers, (opts) => safely(id, () => fn(opts)) ?? new Map()),
@@ -296,6 +303,17 @@ function runtime(initialApi?: PierClient) {
         groups: groups || !!hidden.size,
         suppressStandalone,
       };
+    },
+    sessionMenuItems(
+      session: PierWebState['sessions'][number],
+      context: { isEn: boolean },
+    ): SidebarSessionMenuItem[] {
+      const items: SidebarSessionMenuItem[] = [];
+      for (const fn of sessionMenuProviders) {
+        const contributed = fn(session, context);
+        if (contributed?.length) items.push(...contributed);
+      }
+      return items;
     },
   };
 }

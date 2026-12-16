@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-  type WheelEvent,
-} from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
@@ -17,6 +9,7 @@ import type {
   PierWebSlotContexts,
   PierWebSlot,
   SidebarSessionAction,
+  SidebarSessionMenuItem,
   SidebarSessionPill,
   SidebarSessionRowHandle,
 } from '@ai-pier/core/plugin';
@@ -29,6 +22,7 @@ import {
   type MatterDelegation,
   type MatterSessionBinding,
   type MatterSessionRole,
+  type MatterSessionWorkState,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { MattersClient } from '../client.ts';
@@ -37,9 +31,11 @@ import { Icon } from './Icon.tsx';
 
 const STANDALONE_SCOPE = '__standalone__';
 const SCOPE_STORAGE_KEY = 'pier.matters.sidebar.scope.v1';
+const LAST_MATTER_STORAGE_KEY = 'pier.matters.sidebar.lastMatter.v1';
 const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
 const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
+const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 
 function readStorageString(key: string): string {
   try {
@@ -130,13 +126,46 @@ function isFocusVisibleSession(
 ): boolean {
   if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return true;
   if (isLiveDelegation(delegation)) return true;
-  if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
-    return false;
-  }
   if (binding?.workState === 'done' || binding?.workState === 'archived') {
     return false;
   }
+  if (delegation && (delegation.status === 'completed' || delegation.status === 'cancelled')) {
+    const delEnd = delegation.completedAt || delegation.updatedAt || '';
+    const restoredAfterCompletion =
+      binding?.workState === 'active' &&
+      Boolean(binding.updatedAt) &&
+      Boolean(delEnd) &&
+      binding.updatedAt > delEnd;
+    if (!restoredAfterCompletion) return false;
+  }
   return true;
+}
+
+function isIdleArchivableSession(
+  s: Session,
+  binding: MatterSessionBinding | undefined,
+  delegation: MatterDelegation | undefined,
+  needsHumanIds: ReadonlySet<string>,
+  dismissals: Readonly<Record<string, string>> | undefined,
+  nowMs: number,
+): boolean {
+  if (!binding || binding.role === 'coordinator') return false;
+  if (!isFocusVisibleSession(s, binding, delegation, needsHumanIds, dismissals)) return false;
+  if (isLiveRunning(s) || isLiveAttention(s, needsHumanIds, dismissals)) return false;
+  if (isLiveDelegation(delegation)) return false;
+  if (s.activity.state !== 'idle' && s.activity.state !== 'unknown') return false;
+  const updatedMs = Date.parse(s.updatedAt);
+  return Number.isNaN(updatedMs) || nowMs - updatedMs >= IDLE_ARCHIVE_MS;
+}
+
+function serializeMenuItems(items?: readonly SidebarSessionMenuItem[]): string {
+  if (!items?.length) return '';
+  return items
+    .map(
+      (item) =>
+        `${item.id}:${item.label}:${item.indent ?? 0}:${item.disabled ? 1 : 0}:${item.tone ?? ''}:(${serializeMenuItems(item.children)})`,
+    )
+    .join('|');
 }
 
 function HostSessionRow({
@@ -147,6 +176,8 @@ function HostSessionRow({
   subtitle,
   subtitleTitle,
   action,
+  quickAction,
+  menuItems,
   mountSessionRow,
 }: {
   session: Session;
@@ -156,12 +187,16 @@ function HostSessionRow({
   subtitle?: string;
   subtitleTitle?: string;
   action?: SidebarSessionAction;
+  quickAction?: SidebarSessionAction;
+  menuItems?: readonly SidebarSessionMenuItem[];
   mountSessionRow: PierWebSlotContexts['sidebar.top']['mountSessionRow'];
 }) {
   const ref = useRef<HTMLLIElement>(null);
   const handleRef = useRef<SidebarSessionRowHandle | undefined>(undefined);
   const actionRef = useRef<SidebarSessionAction | undefined>(action);
   actionRef.current = action;
+  const quickActionRef = useRef<SidebarSessionAction | undefined>(quickAction);
+  quickActionRef.current = quickAction;
   const stableAction = useMemo<SidebarSessionAction | undefined>(
     () =>
       action
@@ -169,16 +204,40 @@ function HostSessionRow({
             label: action.label,
             title: action.title,
             icon: action.icon,
+            testId: action.testId,
             onClick: () => actionRef.current?.onClick(),
           }
         : undefined,
-    [action?.label, action?.title, action?.icon, Boolean(action)],
+    [action?.label, action?.title, action?.icon, action?.testId, Boolean(action)],
+  );
+  const stableQuickAction = useMemo<SidebarSessionAction | undefined>(
+    () =>
+      quickAction
+        ? {
+            label: quickAction.label,
+            title: quickAction.title,
+            icon: quickAction.icon,
+            testId: quickAction.testId,
+            onClick: () => quickActionRef.current?.onClick(),
+          }
+        : undefined,
+    [
+      quickAction?.label,
+      quickAction?.title,
+      quickAction?.icon,
+      quickAction?.testId,
+      Boolean(quickAction),
+    ],
   );
   const pillSig = pills?.map((p) => `${p.label}:${p.tone ?? ''}:${p.title ?? ''}`).join('|') ?? '';
   const actionSig = stableAction
-    ? `${stableAction.label}:${stableAction.title ?? ''}:${stableAction.icon ?? ''}`
+    ? `${stableAction.label}:${stableAction.title ?? ''}:${stableAction.icon ?? ''}:${stableAction.testId ?? ''}`
     : '';
-  const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}#${subtitle ?? ''}#${subtitleTitle ?? ''}#${actionSig}`;
+  const quickSig = stableQuickAction
+    ? `${stableQuickAction.label}:${stableQuickAction.title ?? ''}:${stableQuickAction.icon ?? ''}:${stableQuickAction.testId ?? ''}`
+    : '';
+  const menuSig = serializeMenuItems(menuItems);
+  const sig = `${indent ?? 0}#${muted ? 1 : 0}#${pillSig}#${subtitle ?? ''}#${subtitleTitle ?? ''}#${actionSig}#${quickSig}#${menuSig}`;
   const lastSigRef = useRef<string>('');
   const lastSessionRef = useRef<Session | undefined>(undefined);
   useLayoutEffect(() => {
@@ -192,6 +251,8 @@ function HostSessionRow({
       subtitle,
       subtitleTitle,
       action: stableAction,
+      quickAction: stableQuickAction,
+      menuItems,
     });
     handleRef.current = handle;
     lastSessionRef.current = session;
@@ -213,8 +274,21 @@ function HostSessionRow({
       subtitle,
       subtitleTitle,
       action: stableAction,
+      quickAction: stableQuickAction,
+      menuItems,
     });
-  }, [session, sig, pills, indent, muted, subtitle, subtitleTitle, stableAction]);
+  }, [
+    session,
+    sig,
+    pills,
+    indent,
+    muted,
+    subtitle,
+    subtitleTitle,
+    stableAction,
+    stableQuickAction,
+    menuItems,
+  ]);
   return <li ref={ref} className="session-item" />;
 }
 
@@ -418,6 +492,7 @@ export function register(host: PierWebPluginHost) {
 
   // Persistent sidebar scope state shared between SidebarPartitioner and Tree
   let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
+  let lastMatterScope = readStorageString(LAST_MATTER_STORAGE_KEY);
   let drillMatterId = readStorageString(DRILL_STORAGE_KEY);
   let selectionInitialized = false;
   let lastSyncedSessionId = host.getState().selectedSessionId ?? '';
@@ -425,6 +500,10 @@ export function register(host: PierWebPluginHost) {
   function setScope(nextScope: string, nextDrill = '') {
     focusedScope = nextScope;
     drillMatterId = nextDrill;
+    if (nextScope && nextScope !== STANDALONE_SCOPE) {
+      lastMatterScope = nextScope;
+      writeStorageString(LAST_MATTER_STORAGE_KEY, nextScope);
+    }
     writeStorageString(SCOPE_STORAGE_KEY, nextScope);
     writeStorageString(DRILL_STORAGE_KEY, nextDrill);
     host.invalidate();
@@ -520,11 +599,254 @@ export function register(host: PierWebPluginHost) {
           contextMode: 'organize',
         });
       else await client.unassignSessionMatter(sessionId);
-      refresh();
+      await refreshWorkspaceNow();
     } catch {
       error = true;
       host.invalidate();
     }
+  }
+  async function setSessionWorkState(sessionId: string, workState: MatterSessionWorkState) {
+    try {
+      await client.updateMatterSessionIndex(sessionId, { workState });
+      await refreshWorkspaceNow();
+    } catch {
+      error = true;
+      host.invalidate();
+    }
+  }
+  async function settleAndSetWorkState(
+    sessionId: string,
+    workState: MatterSessionWorkState,
+    delegationAction: 'complete' | 'cancel',
+  ) {
+    try {
+      const openForChild = (workspace?.delegations ?? []).filter(
+        (d) =>
+          d.childSessionId === sessionId && d.status !== 'completed' && d.status !== 'cancelled',
+      );
+      if (openForChild.length > 0) {
+        const now = new Date().toISOString();
+        const targetStatus: DelegationStatus =
+          delegationAction === 'complete' ? 'completed' : 'cancelled';
+        await Promise.all(
+          openForChild.map((d) =>
+            client.updateDelegation(d.id, {
+              status: targetStatus,
+              ...(d.status === 'needs-human' &&
+                d.escalation && {
+                  escalation: {
+                    ...d.escalation,
+                    resolvedAt: d.escalation.resolvedAt ?? now,
+                    resolution:
+                      d.escalation.resolution ??
+                      (delegationAction === 'complete'
+                        ? '用户已验收通过并收口'
+                        : '用户已取消托管并归档'),
+                  },
+                }),
+            }),
+          ),
+        );
+      }
+      await client.updateMatterSessionIndex(sessionId, { workState });
+      await refreshWorkspaceNow();
+    } catch {
+      error = true;
+      host.invalidate();
+    }
+  }
+  async function setSessionRole(matterId: string, sessionId: string, role: MatterSessionRole) {
+    try {
+      await client.assignSessionMatter(matterId, {
+        sessionId,
+        role,
+        contextMode: role === 'coordinator' ? 'collaborate' : 'organize',
+      });
+      await refreshWorkspaceNow();
+    } catch {
+      error = true;
+      host.invalidate();
+    }
+  }
+  async function bulkSetSessionWorkState(
+    sessionIds: readonly string[],
+    workState: MatterSessionWorkState,
+  ) {
+    if (!sessionIds.length) return false;
+    try {
+      await Promise.all(sessionIds.map((id) => client.updateMatterSessionIndex(id, { workState })));
+      await refreshWorkspaceNow();
+      return true;
+    } catch {
+      error = true;
+      host.invalidate();
+      return false;
+    }
+  }
+
+  function buildMatterTargetMenuItems(
+    m: MatterModel,
+    excludeMatterId: string | undefined,
+    onPickMatter: (matterId: string) => void,
+  ): SidebarSessionMenuItem[] {
+    const out: SidebarSessionMenuItem[] = [];
+    const walk = (parentId: string, depth: number) => {
+      for (const item of m.childrenByParent.get(parentId) ?? []) {
+        if (item.id !== excludeMatterId) {
+          out.push({
+            id: `matter-${item.id}`,
+            label: item.title,
+            icon: 'folder',
+            ...(depth > 0 && { indent: depth }),
+            onSelect: () => onPickMatter(item.id),
+          });
+        }
+        walk(item.id, depth + 1);
+      }
+    };
+    walk('__root__', 0);
+    return out;
+  }
+
+  function buildSessionMenuItems(
+    m: MatterModel,
+    s: Session,
+    opts: { isEn: boolean; isMuted?: boolean },
+  ): SidebarSessionMenuItem[] {
+    const { isEn, isMuted = false } = opts;
+    const binding = m.bindingBySession.get(s.id);
+    if (!binding) {
+      if (m.activeMatters.length === 0) return [];
+      const targets = buildMatterTargetMenuItems(m, undefined, (targetId) => {
+        void assign(s.id, targetId);
+      });
+      if (!targets.length) return [];
+      return [
+        {
+          id: 'assign-matter',
+          label: isEn ? 'Assign to Matter…' : '归入事项…',
+          icon: 'folder',
+          children: targets,
+        },
+      ];
+    }
+
+    const del = m.delegationByChild.get(s.id);
+    const isReviewing = del?.status === 'reviewing';
+    const isActiveOrApproval = del?.status === 'active' || del?.status === 'waiting-approval';
+    const isNeedsHuman = del?.status === 'needs-human';
+    const isPaused = del?.status === 'paused-by-human';
+    const moveTargets = buildMatterTargetMenuItems(m, binding.matterId, (targetId) => {
+      void assign(s.id, targetId);
+    });
+    const items: SidebarSessionMenuItem[] = [];
+    if (isMuted) {
+      items.push({
+        id: 'restore',
+        label: isEn ? 'Restore to Active' : '恢复活跃',
+        icon: 'restore',
+        onSelect: () => void setSessionWorkState(s.id, 'active'),
+      });
+    } else {
+      if (isReviewing) {
+        items.push(
+          {
+            id: 'archive',
+            label: isEn ? 'Accept & Archive' : '验收通过并归档',
+            icon: 'archive',
+            onSelect: () => void setSessionWorkState(s.id, 'archived'),
+          },
+          {
+            id: 'mark-done',
+            label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
+            icon: 'check',
+            onSelect: () => void setSessionWorkState(s.id, 'done'),
+          },
+        );
+      } else if (isActiveOrApproval || isNeedsHuman) {
+        items.push({
+          id: 'archive',
+          label: isEn ? 'Cancel Delegation & Archive' : '取消托管并归档',
+          icon: 'archive',
+          onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+        });
+        if (del?.status !== 'waiting-approval') {
+          items.push({
+            id: 'mark-done',
+            label: isEn ? 'Accept & Mark Done' : '验收通过并标为已完成',
+            icon: 'check',
+            onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete'),
+          });
+        }
+      } else if (isPaused) {
+        items.push(
+          {
+            id: 'archive',
+            label: isEn ? 'Archive' : '归档',
+            icon: 'archive',
+            onSelect: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+          },
+          {
+            id: 'mark-done',
+            label: isEn ? 'Mark as Done' : '标为已完成',
+            icon: 'check',
+            onSelect: () => void settleAndSetWorkState(s.id, 'done', 'complete'),
+          },
+        );
+      } else {
+        items.push(
+          {
+            id: 'archive',
+            label: isEn ? 'Archive' : '归档',
+            icon: 'archive',
+            onSelect: () => void setSessionWorkState(s.id, 'archived'),
+          },
+          {
+            id: 'mark-done',
+            label: isEn ? 'Mark as Done' : '标为已完成',
+            icon: 'check',
+            onSelect: () => void setSessionWorkState(s.id, 'done'),
+          },
+        );
+      }
+      items.push({
+        id: 'toggle-role',
+        label:
+          binding.role === 'coordinator'
+            ? isEn
+              ? 'Demote from Lead'
+              : '取消主控'
+            : isEn
+              ? 'Set as Lead'
+              : '设为主控',
+        icon: 'star',
+        dividerBefore: true,
+        onSelect: () =>
+          void setSessionRole(
+            binding.matterId,
+            s.id,
+            binding.role === 'coordinator' ? 'member' : 'coordinator',
+          ),
+      });
+    }
+    if (moveTargets.length > 0) {
+      items.push({
+        id: 'move-matter',
+        label: isEn ? 'Move to Matter…' : '移动到其他事项…',
+        icon: 'folder',
+        dividerBefore: isMuted,
+        children: moveTargets,
+      });
+    }
+    items.push({
+      id: 'unassign',
+      label: isEn ? 'Remove from Matter' : '移出事项（回到独立）',
+      icon: 'logout',
+      tone: 'danger',
+      dividerBefore: true,
+      onSelect: () => void assign(s.id, null),
+    });
+    return items;
   }
 
   host.subscribe(() => {
@@ -647,6 +969,23 @@ export function register(host: PierWebPluginHost) {
     };
   });
 
+  host.registerSidebarSessionMenuProvider((session, { isEn }) => {
+    if (!workspace) return [];
+    const m = model(workspace);
+    const binding = m.bindingBySession.get(session.id);
+    const del = m.delegationByChild.get(session.id);
+    const isMuted =
+      !!binding &&
+      !isFocusVisibleSession(
+        session,
+        binding,
+        del,
+        m.needsHumanSessionIds,
+        host.getState().dismissals,
+      );
+    return buildSessionMenuItems(m, session, { isEn, isMuted });
+  });
+
   function mount<K extends PierWebSlot>(
     name: K,
     render: (context: PierWebSlotContexts[K]) => ReactNode,
@@ -744,14 +1083,20 @@ export function register(host: PierWebPluginHost) {
     );
     const [pickerOpen, setPickerOpen] = useState(false);
     const [pickerSearch, setPickerSearch] = useState('');
+    const [pickerActiveIndex, setPickerActiveIndex] = useState(0);
     const [pickerAnchor, setPickerAnchor] = useState<{ top: number; left: number; width: number }>({
       top: 140,
       left: 72,
       width: 300,
     });
+    const [archiveToast, setArchiveToast] = useState<{
+      matterId: string;
+      sessionIds: string[];
+    } | null>(null);
+    const [archivingIdle, setArchivingIdle] = useState(false);
     const scopeBarRef = useRef<HTMLDivElement>(null);
-    const scopePillsRef = useRef<HTMLDivElement>(null);
     const pickerInputRef = useRef<HTMLInputElement>(null);
+    const pickerListRef = useRef<HTMLDivElement>(null);
 
     const rootMatters = matterModel.childrenByParent.get('__root__') ?? [];
     const effectiveScope = resolveEffectiveScope(
@@ -776,7 +1121,7 @@ export function register(host: PierWebPluginHost) {
       return map;
     }, [rootMatters, matterModel, allById, dismissals]);
 
-    // Prioritize matters needing attention or actively running so live telemetry stays visible first.
+    // Prioritize matters needing attention or actively running so live telemetry surfaces first in picker.
     const orderedRoots = useMemo(() => {
       return [...rootMatters].sort((a, b) => {
         const sa = rootStatsMap.get(a.id);
@@ -791,34 +1136,90 @@ export function register(host: PierWebPluginHost) {
       });
     }, [rootMatters, rootStatsMap]);
 
-    const standaloneAllCount = useMemo(
-      () => allSessions.filter((s) => !matterModel.bindingBySession.has(s.id)).length,
+    const standaloneAll = useMemo(
+      () => allSessions.filter((s) => !matterModel.bindingBySession.has(s.id)),
       [allSessions, matterModel],
+    );
+    const standaloneAllCount = standaloneAll.length;
+    const standaloneAttentionCount = useMemo(
+      () =>
+        standaloneAll.filter((s) =>
+          isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals),
+        ).length,
+      [standaloneAll, matterModel, dismissals],
+    );
+    const standaloneRunningCount = useMemo(
+      () => standaloneAll.filter(isLiveRunning).length,
+      [standaloneAll],
     );
     const standaloneFilteredCount = useMemo(
       () => filtered.filter((s) => !matterModel.bindingBySession.has(s.id)).length,
       [filtered, matterModel],
     );
 
-    useEffect(() => {
-      if (!pickerOpen) return;
-      const onKey = (event: KeyboardEvent) => {
-        if (event.key === 'Escape') setPickerOpen(false);
+    interface FlatPickerOption {
+      key: string;
+      kind: 'matter' | 'standalone';
+      matter?: Matter;
+      depth: number;
+      rootId: string;
+      drillId: string;
+      stats?: SubtreeStats;
+      isSelected: boolean;
+    }
+
+    const pickerOptions = useMemo<FlatPickerOption[]>(() => {
+      const q = pickerSearch.trim().toLowerCase();
+      const out: FlatPickerOption[] = [];
+      const collectBranch = (m: Matter, depth: number): FlatPickerOption[] => {
+        const children = matterModel.childrenByParent.get(m.id) ?? [];
+        const childRows = children.flatMap((child) => collectBranch(child, depth + 1));
+        const selfMatches = !q || m.title.toLowerCase().includes(q);
+        if (!selfMatches && childRows.length === 0) return [];
+        const st = computeSubtreeStats(matterModel, m.id, allById, dismissals);
+        const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
+        const isSelected =
+          !hasActiveFilter &&
+          ((depth === 0 && effectiveScope === m.id && !effectiveDrill) ||
+            (depth > 0 && effectiveDrill === m.id));
+        return [
+          {
+            key: m.id,
+            kind: 'matter',
+            matter: m,
+            depth,
+            rootId,
+            drillId: m.id === rootId ? '' : m.id,
+            stats: st,
+            isSelected,
+          },
+          ...childRows,
+        ];
       };
-      window.addEventListener('keydown', onKey);
-      pickerInputRef.current?.focus();
-      return () => window.removeEventListener('keydown', onKey);
-    }, [pickerOpen]);
-
-    // Keep the active scope pill scrolled smoothly into view inside the horizontal strip.
-    useEffect(() => {
-      const strip = scopePillsRef.current;
-      if (!strip || hasActiveFilter) return;
-      const activePill = strip.querySelector<HTMLElement>('[aria-pressed="true"]');
-      activePill?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }, [effectiveScope, hasActiveFilter]);
-
-    if (grouped) return null;
+      for (const root of orderedRoots) {
+        out.push(...collectBranch(root, 0));
+      }
+      if (!q || '独立会话 standalone'.includes(q)) {
+        out.push({
+          key: STANDALONE_SCOPE,
+          kind: 'standalone',
+          depth: 0,
+          rootId: STANDALONE_SCOPE,
+          drillId: '',
+          isSelected: !hasActiveFilter && effectiveScope === STANDALONE_SCOPE,
+        });
+      }
+      return out;
+    }, [
+      pickerSearch,
+      orderedRoots,
+      matterModel,
+      allById,
+      dismissals,
+      hasActiveFilter,
+      effectiveScope,
+      effectiveDrill,
+    ]);
 
     function openPicker() {
       const rect = scopeBarRef.current?.getBoundingClientRect();
@@ -829,8 +1230,85 @@ export function register(host: PierWebPluginHost) {
         setPickerAnchor({ top: Math.min(rect.bottom + 4, window.innerHeight - 160), left, width });
       }
       setPickerSearch('');
-      setPickerOpen((prev) => !prev);
+      setPickerOpen((prev) => {
+        if (!prev) {
+          const curIdx = pickerOptions.findIndex((o) => o.kind === 'matter' && o.isSelected);
+          setPickerActiveIndex(curIdx >= 0 ? curIdx : 0);
+        }
+        return !prev;
+      });
     }
+
+    function selectPickerOption(opt: FlatPickerOption) {
+      setScope(opt.rootId, opt.drillId);
+      setPickerOpen(false);
+    }
+
+    // Global ⌘J / Ctrl+J shortcut to toggle the quick matter switcher safely (never hijacking active inputs).
+    useEffect(() => {
+      if (grouped || rootMatters.length === 0) return;
+      const onGlobalKey = (event: KeyboardEvent) => {
+        if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'j') return;
+        const target = event.target as HTMLElement | null;
+        const isPickerInput = target === pickerInputRef.current;
+        const isEditable =
+          !!target &&
+          !isPickerInput &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable);
+        if (isEditable) return;
+        event.preventDefault();
+        openPicker();
+      };
+      window.addEventListener('keydown', onGlobalKey);
+      return () => window.removeEventListener('keydown', onGlobalKey);
+    }, [grouped, rootMatters.length, pickerOptions]);
+
+    // Keyboard navigation inside the open picker (↑ / ↓ / Enter / Escape).
+    useEffect(() => {
+      if (!pickerOpen) return;
+      pickerInputRef.current?.focus();
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          setPickerOpen(false);
+        } else if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          setPickerActiveIndex((prev) =>
+            pickerOptions.length ? (prev + 1) % pickerOptions.length : 0,
+          );
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          setPickerActiveIndex((prev) =>
+            pickerOptions.length ? (prev - 1 + pickerOptions.length) % pickerOptions.length : 0,
+          );
+        } else if (event.key === 'Enter') {
+          const picked = pickerOptions[pickerActiveIndex];
+          if (picked) {
+            event.preventDefault();
+            selectPickerOption(picked);
+          }
+        }
+      };
+      window.addEventListener('keydown', onKey);
+      return () => window.removeEventListener('keydown', onKey);
+    }, [pickerOpen, pickerOptions, pickerActiveIndex]);
+
+    useEffect(() => {
+      if (!pickerOpen) return;
+      if (pickerActiveIndex === 0 && pickerListRef.current) {
+        pickerListRef.current.scrollTop = 0;
+        return;
+      }
+      const el = pickerListRef.current?.querySelector<HTMLElement>(
+        `[data-picker-index="${pickerActiveIndex}"]`,
+      );
+      el?.scrollIntoView({ block: 'nearest' });
+    }, [pickerOpen, pickerActiveIndex]);
+
+    if (grouped) return null;
 
     function toggleSubMatter(matterId: string, currentlyExpanded: boolean) {
       setSubExpanded((prev) => {
@@ -846,14 +1324,6 @@ export function register(host: PierWebPluginHost) {
         writeStorageMap(HISTORY_EXPANDED_STORAGE_KEY, next);
         return next;
       });
-    }
-
-    function handleScopeWheel(event: WheelEvent<HTMLDivElement>) {
-      const el = event.currentTarget;
-      if (el.scrollWidth <= el.clientWidth) return;
-      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-        el.scrollLeft += event.deltaY;
-      }
     }
 
     function renderSessionItem(
@@ -918,6 +1388,45 @@ export function register(host: PierWebPluginHost) {
             },
           }
         : undefined;
+      const isMuted = Boolean(extra?.muted);
+      const isBlockingDelegation = del?.status === 'active' || del?.status === 'waiting-approval';
+      const quickAction: SidebarSessionAction | undefined =
+        !action && (isMuted || !isBlockingDelegation)
+          ? isMuted
+            ? {
+                label: isEn ? 'Restore to active' : '恢复活跃',
+                title: isEn ? 'Restore back to active list' : '一键恢复到活跃列表',
+                icon: 'restore',
+                testId: 'session-quick-restore-btn',
+                onClick: () => void setSessionWorkState(s.id, 'active'),
+              }
+            : del?.status === 'reviewing'
+              ? {
+                  label: isEn ? 'Accept & Archive' : '验收通过并归档',
+                  title: isEn
+                    ? 'Complete review and archive to Completed & History'
+                    : '验收通过并归档到「已完成与历史」',
+                  icon: 'archive',
+                  testId: 'session-quick-archive-btn',
+                  onClick: () => void setSessionWorkState(s.id, 'archived'),
+                }
+              : del?.status === 'paused-by-human'
+                ? {
+                    label: isEn ? 'Archive' : '归档',
+                    title: isEn ? 'Archive to Completed & History' : '一键归档到「已完成与历史」',
+                    icon: 'archive',
+                    testId: 'session-quick-archive-btn',
+                    onClick: () => void settleAndSetWorkState(s.id, 'archived', 'cancel'),
+                  }
+                : {
+                    label: isEn ? 'Archive' : '归档',
+                    title: isEn ? 'Archive to Completed & History' : '一键归档到「已完成与历史」',
+                    icon: 'archive',
+                    testId: 'session-quick-archive-btn',
+                    onClick: () => void setSessionWorkState(s.id, 'archived'),
+                  }
+          : undefined;
+      const menuItems = buildSessionMenuItems(matterModel, s, { isEn, isMuted });
       return (
         <HostSessionRow
           key={s.id}
@@ -928,6 +1437,8 @@ export function register(host: PierWebPluginHost) {
           subtitle={subtitle}
           subtitleTitle={subtitleTitle}
           action={action}
+          quickAction={quickAction}
+          menuItems={menuItems}
           mountSessionRow={mountSessionRow}
         />
       );
@@ -1054,6 +1565,48 @@ export function register(host: PierWebPluginHost) {
       const childMatters = matterModel.childrenByParent.get(matter.id) ?? [];
       const histOpen = !!historyExpanded[matter.id];
       const memCount = matterModel.memoryCounts[matter.id] ?? 0;
+      const nowMs = Date.now();
+      const idleArchivableIds = (matterModel.bindingsByMatter.get(matter.id) ?? [])
+        .filter((b) => {
+          const s = filteredById.get(b.sessionId);
+          if (!s) return false;
+          const del = matterModel.delegationByChild.get(b.sessionId);
+          return isIdleArchivableSession(
+            s,
+            b,
+            del,
+            matterModel.needsHumanSessionIds,
+            dismissals,
+            nowMs,
+          );
+        })
+        .map((b) => b.sessionId);
+
+      async function handleArchiveIdle() {
+        if (archivingIdle || !idleArchivableIds.length) return;
+        setArchivingIdle(true);
+        const ids = [...idleArchivableIds];
+        try {
+          const ok = await bulkSetSessionWorkState(ids, 'archived');
+          if (ok) {
+            setArchiveToast({ matterId: matter.id, sessionIds: ids });
+          }
+        } finally {
+          setArchivingIdle(false);
+        }
+      }
+
+      async function handleUndoArchiveIdle() {
+        if (!archiveToast?.sessionIds.length || archivingIdle) return;
+        setArchivingIdle(true);
+        const ids = [...archiveToast.sessionIds];
+        try {
+          const ok = await bulkSetSessionWorkState(ids, 'active');
+          if (ok) setArchiveToast(null);
+        } finally {
+          setArchivingIdle(false);
+        }
+      }
 
       return (
         <div className="matter-focus-body" data-testid="matter-node" data-matter-id={matter.id}>
@@ -1097,6 +1650,32 @@ export function register(host: PierWebPluginHost) {
               )}
             </button>
             <div className="matter-focus-actions">
+              {idleArchivableIds.length > 0 && (
+                <button
+                  type="button"
+                  className="matter-focus-btn matter-archive-idle-btn"
+                  data-testid="matter-archive-idle-btn"
+                  disabled={archivingIdle}
+                  title={
+                    isEn
+                      ? `Archive ${idleArchivableIds.length} idle sessions (>24h inactive, excluding leads/live)`
+                      : `一键归档 ${idleArchivableIds.length} 条闲置旧会话（>24小时未更新，保留主控与活跃会话）`
+                  }
+                  aria-label={
+                    isEn
+                      ? `Archive ${idleArchivableIds.length} idle sessions`
+                      : `一键归档 ${idleArchivableIds.length} 条闲置旧会话`
+                  }
+                  onClick={() => void handleArchiveIdle()}
+                >
+                  <Icon name="archive" size={12} />
+                  <span>
+                    {isEn
+                      ? `Clean ${idleArchivableIds.length}`
+                      : `清理 ${idleArchivableIds.length}`}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 className="matter-focus-btn"
@@ -1119,6 +1698,35 @@ export function register(host: PierWebPluginHost) {
               </button>
             </div>
           </div>
+
+          {archiveToast && archiveToast.matterId === matter.id && (
+            <div className="matter-archive-toast" role="status" data-testid="matter-archive-toast">
+              <span>
+                {isEn
+                  ? `Archived ${archiveToast.sessionIds.length} idle session${archiveToast.sessionIds.length > 1 ? 's' : ''}. Restore anytime in Completed & History.`
+                  : `已归档 ${archiveToast.sessionIds.length} 条闲置会话，可随时在「已完成与历史」还原`}
+              </span>
+              <div className="matter-archive-toast-ops">
+                <button
+                  type="button"
+                  className="matter-archive-toast-undo"
+                  data-testid="matter-archive-undo-btn"
+                  disabled={archivingIdle}
+                  onClick={() => void handleUndoArchiveIdle()}
+                >
+                  {isEn ? 'Undo' : '撤销'}
+                </button>
+                <button
+                  type="button"
+                  className="matter-archive-toast-close"
+                  aria-label={isEn ? 'Dismiss notice' : '关闭提示'}
+                  onClick={() => setArchiveToast(null)}
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              </div>
+            </div>
+          )}
 
           {direct.activeNodes.length > 0 && <ul className="session-list">{direct.activeNodes}</ul>}
 
@@ -1351,68 +1959,9 @@ export function register(host: PierWebPluginHost) {
     // Render All-Matters Searchable Quick Picker Popover / Mobile Bottom Sheet
     function renderPickerOverlay() {
       if (!pickerOpen) return null;
-      const q = pickerSearch.trim().toLowerCase();
-
-      const renderPickerTree = (parentId: string, depth: number): ReactNode[] => {
-        const items = matterModel.childrenByParent.get(parentId) ?? [];
-        const out: ReactNode[] = [];
-        for (const m of items) {
-          const childrenNodes = renderPickerTree(m.id, depth + 1);
-          const selfMatches = !q || m.title.toLowerCase().includes(q);
-          if (!selfMatches && childrenNodes.length === 0) continue;
-          const st = computeSubtreeStats(matterModel, m.id, allById, dismissals);
-          const rootId = findRootMatterId(matterModel, m.id) ?? m.id;
-          const isSelected =
-            !hasActiveFilter &&
-            ((depth === 0 && effectiveScope === m.id && !effectiveDrill) ||
-              (depth > 0 && effectiveDrill === m.id));
-          out.push(
-            <button
-              key={m.id}
-              type="button"
-              className={
-                'matter-picker-item' +
-                (depth > 0 ? ' is-sub' : '') +
-                (isSelected ? ' is-selected' : '')
-              }
-              style={depth > 0 ? { paddingLeft: 10 + Math.min(depth, 4) * 14 } : undefined}
-              data-testid="matter-picker-item"
-              data-matter-id={m.id}
-              onClick={() => {
-                setScope(rootId, m.id === rootId ? '' : m.id);
-                setPickerOpen(false);
-              }}
-            >
-              <Icon name="folder" size={13} />
-              <span className="matter-picker-item-title">{m.title}</span>
-              <span className="matter-picker-item-tail">
-                {st.needsHuman > 0 && (
-                  <span className="matter-alert-pill">
-                    {isEn ? `Alert ${st.needsHuman}` : `待介入 ${st.needsHuman}`}
-                  </span>
-                )}
-                {st.running > 0 && (
-                  <span className="matter-signal is-live">
-                    <i aria-hidden="true" />
-                    {st.running}
-                  </span>
-                )}
-                <span className="matter-picker-ratio">
-                  {st.active}/{st.sessions}
-                </span>
-                <span className="matter-picker-check" aria-hidden="true">
-                  {isSelected && <Icon name="check" size={12} />}
-                </span>
-              </span>
-            </button>,
-          );
-          out.push(...childrenNodes);
-        }
-        return out;
-      };
-
-      const treeNodes = renderPickerTree('__root__', 0);
-      const showStandaloneOpt = !q || '独立会话 standalone'.includes(q);
+      const matterOpts = pickerOptions.filter((o) => o.kind === 'matter');
+      const standaloneOptIndex = pickerOptions.findIndex((o) => o.kind === 'standalone');
+      const standaloneOpt = standaloneOptIndex >= 0 ? pickerOptions[standaloneOptIndex] : undefined;
 
       return createPortal(
         <div
@@ -1449,8 +1998,14 @@ export function register(host: PierWebPluginHost) {
                 placeholder={isEn ? 'Filter matters or sub-matters…' : '搜索事项或子事项名称…'}
                 aria-label={isEn ? 'Search matters' : '搜索事项'}
                 value={pickerSearch}
-                onChange={(e) => setPickerSearch(e.target.value)}
+                onChange={(e) => {
+                  setPickerSearch(e.target.value);
+                  setPickerActiveIndex(0);
+                }}
               />
+              <span className="matter-picker-kbd" aria-hidden="true">
+                ⌘J
+              </span>
               <button
                 type="button"
                 className="matter-picker-close"
@@ -1460,46 +2015,89 @@ export function register(host: PierWebPluginHost) {
                 <Icon name="close" size={13} />
               </button>
             </div>
-            <div className="matter-picker-list">
-              {treeNodes.length > 0 ? (
-                treeNodes
+            <div ref={pickerListRef} className="matter-picker-list">
+              {matterOpts.length > 0 ? (
+                matterOpts.map((opt, idx) => {
+                  const m = opt.matter!;
+                  const st = opt.stats!;
+                  const isHighlighted = idx === pickerActiveIndex;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      className={
+                        'matter-picker-item' +
+                        (opt.depth > 0 ? ' is-sub' : '') +
+                        (opt.isSelected ? ' is-selected' : '') +
+                        (isHighlighted ? ' is-highlighted' : '')
+                      }
+                      style={
+                        opt.depth > 0
+                          ? { paddingLeft: 10 + Math.min(opt.depth, 4) * 14 }
+                          : undefined
+                      }
+                      data-testid="matter-picker-item"
+                      data-matter-id={m.id}
+                      data-picker-index={idx}
+                      onMouseEnter={() => setPickerActiveIndex(idx)}
+                      onClick={() => selectPickerOption(opt)}
+                    >
+                      <Icon name="folder" size={13} />
+                      <span className="matter-picker-item-title">{m.title}</span>
+                      <span className="matter-picker-item-tail">
+                        {st.needsHuman > 0 && (
+                          <span className="matter-alert-pill">
+                            {isEn ? `Alert ${st.needsHuman}` : `待介入 ${st.needsHuman}`}
+                          </span>
+                        )}
+                        {st.running > 0 && (
+                          <span className="matter-signal is-live">
+                            <i aria-hidden="true" />
+                            {st.running}
+                          </span>
+                        )}
+                        <span className="matter-picker-ratio">
+                          {st.active}/{st.sessions}
+                        </span>
+                        <span className="matter-picker-check" aria-hidden="true">
+                          {opt.isSelected && <Icon name="check" size={12} />}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })
               ) : (
                 <p className="matter-picker-empty">
                   {isEn ? 'No matching matters.' : '没有匹配的事项'}
                 </p>
               )}
-              {showStandaloneOpt && (
-                <>
-                  <div className="matter-picker-divider" />
-                  <button
-                    type="button"
-                    className={
-                      'matter-picker-item' +
-                      (!hasActiveFilter && effectiveScope === STANDALONE_SCOPE
-                        ? ' is-selected'
-                        : '')
-                    }
-                    data-testid="matter-picker-standalone"
-                    onClick={() => {
-                      setScope(STANDALONE_SCOPE, '');
-                      setPickerOpen(false);
-                    }}
-                  >
-                    <span className="matter-picker-item-title">
-                      {isEn ? 'Standalone Sessions' : '独立会话（未归属事项）'}
-                    </span>
-                    <span className="matter-picker-item-tail">
-                      <span className="matter-picker-ratio">{standaloneAllCount}</span>
-                      <span className="matter-picker-check" aria-hidden="true">
-                        {!hasActiveFilter && effectiveScope === STANDALONE_SCOPE && (
-                          <Icon name="check" size={12} />
-                        )}
-                      </span>
-                    </span>
-                  </button>
-                </>
-              )}
             </div>
+            {standaloneOpt && (
+              <div className="matter-picker-pinned">
+                <button
+                  type="button"
+                  className={
+                    'matter-picker-item' +
+                    (standaloneOpt.isSelected ? ' is-selected' : '') +
+                    (standaloneOptIndex === pickerActiveIndex ? ' is-highlighted' : '')
+                  }
+                  data-testid="matter-picker-standalone"
+                  data-picker-index={standaloneOptIndex}
+                  onMouseEnter={() => setPickerActiveIndex(standaloneOptIndex)}
+                  onClick={() => selectPickerOption(standaloneOpt)}
+                >
+                  <span className="matter-picker-item-title">
+                    {isEn ? 'Standalone Sessions' : '独立会话（未归属事项）'}
+                  </span>
+                  <span className="matter-picker-item-tail">
+                    <span className="matter-picker-ratio">{standaloneAllCount}</span>
+                    <span className="matter-picker-check" aria-hidden="true">
+                      {standaloneOpt.isSelected && <Icon name="check" size={12} />}
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
             <div className="matter-picker-foot">
               <button
                 type="button"
@@ -1523,6 +2121,37 @@ export function register(host: PierWebPluginHost) {
       effectiveScope !== STANDALONE_SCOPE
         ? matterModel.matterById.get(effectiveDrill || effectiveScope)
         : undefined;
+    const isStandaloneActive = !hasActiveFilter && effectiveScope === STANDALONE_SCOPE;
+    const isMatterActive =
+      !hasActiveFilter && effectiveScope !== STANDALONE_SCOPE && !!activeMatterTarget;
+    const lastMatter =
+      lastMatterScope && matterModel.matterById.has(lastMatterScope)
+        ? matterModel.matterById.get(lastMatterScope)
+        : undefined;
+
+    let otherAttention = 0;
+    let otherRunning = 0;
+    let totalMatterAttention = 0;
+    let totalMatterRunning = 0;
+    for (const r of rootMatters) {
+      const st = rootStatsMap.get(r.id);
+      if (!st) continue;
+      totalMatterAttention += st.needsHuman;
+      totalMatterRunning += st.running;
+      if (r.id !== effectiveScope) {
+        otherAttention += st.needsHuman;
+        otherRunning += st.running;
+      }
+    }
+    const badgeAttention = isMatterActive ? otherAttention : totalMatterAttention;
+    const badgeRunning = isMatterActive ? otherRunning : totalMatterRunning;
+    const dropdownLabel = activeMatterTarget
+      ? activeMatterTarget.title
+      : lastMatter
+        ? lastMatter.title
+        : isEn
+          ? `Matters (${rootMatters.length})`
+          : `事项 (${rootMatters.length})`;
 
     return (
       <div className="matter-tree" data-testid="matter-tree">
@@ -1531,81 +2160,94 @@ export function register(host: PierWebPluginHost) {
           className={'matter-scope-bar' + (hasActiveFilter ? ' is-global-filter' : '')}
           data-testid="matter-scope-bar"
         >
-          <div
-            ref={scopePillsRef}
-            className="matter-scope-pills"
-            role="tablist"
-            aria-label={isEn ? 'Matter switcher' : '事项速切条'}
-            onWheel={handleScopeWheel}
+          <button
+            type="button"
+            className={'matter-scope-standalone-btn' + (isStandaloneActive ? ' is-active' : '')}
+            aria-pressed={isStandaloneActive}
+            data-testid="matter-scope-standalone"
+            title={isEn ? 'Standalone sessions' : '未归属任何事项的独立会话'}
+            onClick={() => setScope(STANDALONE_SCOPE, '')}
           >
-            {orderedRoots.map((root) => {
-              const st = rootStatsMap.get(root.id);
-              const isCurrent = !hasActiveFilter && effectiveScope === root.id;
-              return (
-                <button
-                  key={root.id}
-                  type="button"
-                  className={'matter-scope-pill' + (isCurrent ? ' is-active' : '')}
-                  aria-pressed={isCurrent}
-                  data-testid="matter-scope-pill"
-                  data-matter-id={root.id}
-                  title={root.title}
-                  onClick={() => setScope(root.id, '')}
-                >
-                  <span className="matter-scope-pill-label">{root.title}</span>
-                  {(st?.needsHuman ?? 0) > 0 ? (
-                    <span className="matter-signal is-alert">
-                      <i aria-hidden="true" />
-                      {st!.needsHuman}
-                    </span>
-                  ) : (st?.running ?? 0) > 0 ? (
-                    <span className="matter-signal is-live">
-                      <i aria-hidden="true" />
-                      {st!.running}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-            <span className="matter-scope-sep" aria-hidden="true" />
-            <button
-              type="button"
-              className={
-                'matter-scope-pill' +
-                (!hasActiveFilter && effectiveScope === STANDALONE_SCOPE ? ' is-active' : '')
-              }
-              aria-pressed={!hasActiveFilter && effectiveScope === STANDALONE_SCOPE}
-              data-testid="matter-scope-standalone"
-              title={isEn ? 'Standalone sessions' : '未归属任何事项的独立会话'}
-              onClick={() => setScope(STANDALONE_SCOPE, '')}
-            >
-              <span className="matter-scope-pill-label">{isEn ? 'Standalone' : '独立'}</span>
-            </button>
-          </div>
-          <div className="matter-scope-actions">
-            <button
-              type="button"
-              className={'matter-scope-action-btn' + (pickerOpen ? ' is-open' : '')}
-              data-testid="matter-picker-btn"
-              aria-expanded={pickerOpen}
-              aria-label={isEn ? 'All matters quick switcher' : '全部事项速切'}
-              title={isEn ? 'Switch or search all matters' : '搜索并切换全部事项'}
-              onClick={openPicker}
-            >
-              <Icon name="list" size={12} />
-              <span>{rootMatters.length}</span>
-            </button>
-            <button
-              type="button"
-              className="matter-scope-action-btn matter-create-compact"
-              data-testid="create-matter-btn"
-              aria-label={isEn ? 'New Matter' : '新建事项'}
-              title={isEn ? 'New Matter' : '新建事项分组'}
-              onClick={() => create(null)}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          </div>
+            <span>{isEn ? 'Standalone' : '独立'}</span>
+            {!isStandaloneActive && standaloneAttentionCount > 0 ? (
+              <span className="matter-dot-only is-alert" aria-hidden="true" />
+            ) : !isStandaloneActive && standaloneRunningCount > 0 ? (
+              <span className="matter-dot-only is-live" aria-hidden="true" />
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            className={
+              'matter-scope-dropdown' +
+              (isMatterActive ? ' is-active' : '') +
+              (pickerOpen ? ' is-open' : '')
+            }
+            data-testid="matter-picker-btn"
+            data-active-matter-id={activeMatterTarget?.id ?? ''}
+            aria-expanded={pickerOpen}
+            aria-haspopup="dialog"
+            title={
+              activeMatterTarget
+                ? `${activeMatterTarget.title} · ${isEn ? 'Switch matter (⌘J)' : '点击切换事项（⌘J）'}`
+                : isEn
+                  ? 'Switch or search all matters (⌘J)'
+                  : '切换或搜索全部事项（⌘J）'
+            }
+            onClick={openPicker}
+          >
+            <Icon name="folder" size={13} />
+            <span className="matter-scope-dropdown-label">{dropdownLabel}</span>
+            {badgeAttention > 0 ? (
+              <span
+                className="matter-signal is-alert"
+                data-testid="matter-other-signal"
+                title={
+                  isMatterActive
+                    ? isEn
+                      ? `${badgeAttention} alert${badgeAttention > 1 ? 's' : ''} in other matters`
+                      : `其他事项有 ${badgeAttention} 条待介入`
+                    : isEn
+                      ? `${badgeAttention} alert${badgeAttention > 1 ? 's' : ''} in matters`
+                      : `事项中共有 ${badgeAttention} 条待介入`
+                }
+              >
+                <i aria-hidden="true" />
+                {badgeAttention}
+              </span>
+            ) : badgeRunning > 0 ? (
+              <span
+                className="matter-signal is-live"
+                data-testid="matter-other-signal"
+                title={
+                  isMatterActive
+                    ? isEn
+                      ? `${badgeRunning} running in other matters`
+                      : `其他事项有 ${badgeRunning} 条运行中`
+                    : isEn
+                      ? `${badgeRunning} running in matters`
+                      : `事项中共有 ${badgeRunning} 条运行中`
+                }
+              >
+                <i aria-hidden="true" />
+                {badgeRunning}
+              </span>
+            ) : null}
+            <span className="matter-scope-dropdown-chevron" aria-hidden="true">
+              <Icon name="chevronDown" size={12} />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="matter-scope-action-btn matter-create-compact"
+            data-testid="create-matter-btn"
+            aria-label={isEn ? 'New Matter' : '新建事项'}
+            title={isEn ? 'New Matter' : '新建事项分组'}
+            onClick={() => create(null)}
+          >
+            <Icon name="plus" size={12} />
+          </button>
         </div>
 
         {hasActiveFilter ? (

@@ -46,6 +46,7 @@ export class RecursiveDelegationEngine {
   private readonly activityBySession = new Map<string, Activity['state']>();
   private readonly flushTimers = new Map<string, NodeJS.Timeout>();
   private readonly flushing = new Set<string>();
+  private readonly reviewCallbackDelivered = new Map<string, Set<string>>();
   private closed = false;
 
   constructor(store: MattersStore, host: PierPluginServerHost, options?: { coalesceMs?: number }) {
@@ -75,10 +76,31 @@ export class RecursiveDelegationEngine {
     });
   }
 
+  private emitDelegationCompleted(delegation: MatterDelegation, trigger: string) {
+    const matter = this.store.getMatter(delegation.matterId);
+    this.host.emitPluginEvent({
+      type: 'delegation.completed',
+      resourceId: delegation.id,
+      sessionId: delegation.childSessionId,
+      ...(matter?.ownerId && { ownerId: matter.ownerId }),
+      payload: {
+        delegationId: delegation.id,
+        matterId: delegation.matterId,
+        supervisorSessionId: delegation.supervisorSessionId,
+        childSessionId: delegation.childSessionId,
+        status: delegation.status,
+        goal: delegation.goal,
+        ...(delegation.lastSummary && { lastSummary: delegation.lastSummary }),
+        trigger,
+      },
+    });
+  }
+
   close() {
     this.closed = true;
     for (const timer of this.flushTimers.values()) clearTimeout(timer);
     this.flushTimers.clear();
+    this.reviewCallbackDelivered.clear();
   }
 
   /** Called right after dispatching a fresh child session so its first idle transition triggers review. */
@@ -185,7 +207,60 @@ export class RecursiveDelegationEngine {
     }
 
     if (nextState === 'idle' || nextState === 'failed' || nextState === 'interrupted') {
-      // 1. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
+      // 1a. If this supervisor just finished a review turn after receiving reviewing callbacks,
+      //     smoothly settle any still-reviewing delegations that were neither re-dispatched nor escalated.
+      if (nextState === 'idle') {
+        const deliveredReview = this.reviewCallbackDelivered.get(sessionId);
+        const supervisorFinishedTurn =
+          isTerminalTurnEvent(event) || prevState === 'running' || prevState === 'waiting-approval';
+        if (deliveredReview?.size && supervisorFinishedTurn) {
+          this.reviewCallbackDelivered.delete(sessionId);
+          let settledAny = false;
+          for (const delegationId of deliveredReview) {
+            const current = this.store.getDelegation(delegationId);
+            if (
+              !current ||
+              current.supervisorSessionId !== sessionId ||
+              current.status !== 'reviewing' ||
+              current.pendingCallback
+            ) {
+              continue;
+            }
+            const childActivity = this.activityBySession.get(current.childSessionId);
+            if (childActivity === 'running' || childActivity === 'waiting-approval') {
+              continue;
+            }
+            const completed = this.store.transitionDelegation(current.id, {
+              status: 'completed',
+              pendingCallback: false,
+            });
+            if (completed) {
+              const childBinding = this.store.getBinding(current.childSessionId);
+              if (
+                childBinding &&
+                childBinding.role === 'member' &&
+                childBinding.workState === 'active' &&
+                !this.store.listDelegations({
+                  childSessionId: current.childSessionId,
+                  onlyOpen: true,
+                }).length
+              ) {
+                this.store.updateSessionIndex(current.childSessionId, { workState: 'done' });
+              }
+              this.emitDelegationCompleted(completed, 'supervisor_review_turn_idle');
+              settledAny = true;
+            }
+          }
+          if (settledAny) {
+            this.host.notifyWorkspaceChange();
+          }
+        }
+      } else {
+        // Supervisor failed or was interrupted during review — do not auto-settle reviewing delegations.
+        this.reviewCallbackDelivered.delete(sessionId);
+      }
+
+      // 1b. If this session is a supervisor with queued child callbacks, flush once it becomes idle.
       if (nextState === 'idle') {
         const queued = this.store.listDelegations({
           supervisorSessionId: sessionId,
@@ -421,6 +496,15 @@ export class RecursiveDelegationEngine {
       try {
         await this.host.sendSystemMessage(supervisorSessionId, callbackText, randomUUID());
         this.activityBySession.set(supervisorSessionId, 'running');
+        const reviewingIds = items
+          .filter((item) => item.status === 'reviewing')
+          .map((item) => item.delegationId);
+        if (reviewingIds.length > 0) {
+          const tracked =
+            this.reviewCallbackDelivered.get(supervisorSessionId) ?? new Set<string>();
+          for (const id of reviewingIds) tracked.add(id);
+          this.reviewCallbackDelivered.set(supervisorSessionId, tracked);
+        }
         this.host.log('info', 'pier.matters.supervisor_woken', {
           supervisorSessionId,
           delegationCount: items.length,

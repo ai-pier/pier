@@ -968,6 +968,29 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 input.indexedSessionUpdatedAt = live.updatedAt;
               }
               const binding = store.updateSessionIndex(sessionId, input);
+              if (input.workState === 'done' || input.workState === 'archived') {
+                const reviewingDelegations = store.listDelegations({
+                  childSessionId: sessionId,
+                  statuses: ['reviewing'],
+                });
+                for (const del of reviewingDelegations) {
+                  const completed = store.transitionDelegation(del.id, {
+                    status: 'completed',
+                    pendingCallback: false,
+                    lastSummary:
+                      del.lastSummary ??
+                      (input.workState === 'archived'
+                        ? '会话已归档，同步收口待验收托管单。'
+                        : '会话已标为已完成，同步收口待验收托管单。'),
+                  });
+                  if (completed) {
+                    emitDelegationTransitionEvent('delegation.completed', completed, {
+                      trigger:
+                        input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
+                    });
+                  }
+                }
+              }
               host.notifyWorkspaceChange();
               return {
                 binding,

@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { type Agent, type Session } from '@ai-pier/core';
-import type { SidebarSessionRowOptions } from '@ai-pier/core/plugin';
+import type { SidebarSessionMenuItem, SidebarSessionRowOptions } from '@ai-pier/core/plugin';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
 import { centerDeviceLabel, DeviceBadge } from './DeviceBadge.tsx';
@@ -119,6 +119,59 @@ export function Sidebar({
   );
   const [shown, setShown] = useState(100);
   const searchRef = useRef<HTMLInputElement>(null);
+  const [openRowMenu, setOpenRowMenu] = useState<{
+    sessionId: string;
+    x: number;
+    y: number;
+    items: readonly SidebarSessionMenuItem[];
+    submenuPath: string[];
+    filter: string;
+  } | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openRowMenu) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key === 'Escape') setOpenRowMenu(null);
+    }
+    function onPointerDown(event: PointerEvent) {
+      if (rowMenuRef.current && !rowMenuRef.current.contains(event.target as Node)) {
+        setOpenRowMenu(null);
+      }
+    }
+    function onResize() {
+      setOpenRowMenu(null);
+    }
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [openRowMenu]);
+
+  function openSessionMenuAt(
+    sessionId: string,
+    items: readonly SidebarSessionMenuItem[],
+    x: number,
+    y: number,
+  ) {
+    if (!items.length) return;
+    const menuWidth = 224;
+    const estHeight = Math.min(340, items.length * 36 + 24);
+    const clampedX = Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8));
+    const clampedY = Math.max(8, Math.min(y, window.innerHeight - estHeight - 8));
+    setOpenRowMenu({
+      sessionId,
+      x: clampedX,
+      y: clampedY,
+      items,
+      submenuPath: [],
+      filter: '',
+    });
+  }
 
   useEffect(() => {
     if (forcedTriage) {
@@ -292,12 +345,21 @@ export function Sidebar({
 
   function renderSessionItemContent(
     s: Session,
-    rowOptions?: Pick<SidebarSessionRowOptions, 'pills' | 'subtitle' | 'subtitleTitle' | 'action'>,
+    rowOptions?: Pick<
+      SidebarSessionRowOptions,
+      'pills' | 'subtitle' | 'subtitleTitle' | 'action' | 'quickAction' | 'menuItems'
+    >,
   ) {
     const pills = rowOptions?.pills;
     const rowAction = rowOptions?.action;
+    const quickAction = rowOptions?.quickAction;
+    const menuItems = rowOptions?.menuItems ?? plugins.sessionMenuItems(s, { isEn });
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+    const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
+    const showQuickAction = Boolean(!hasPrimaryDismiss && quickAction);
+    const hasMenu = menuItems.length > 0;
+    const isMenuOpenHere = openRowMenu?.sessionId === s.id;
     const hasActiveStatus =
       !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
     const rowTooltip = attentionReasonTooltip(s, rowOptions);
@@ -311,6 +373,11 @@ export function Sidebar({
           data-testid="session-row"
           data-session-id={s.id}
           onClick={() => onPick(s.id)}
+          onContextMenu={(event) => {
+            if (!hasMenu) return;
+            event.preventDefault();
+            openSessionMenuAt(s.id, menuItems, event.clientX, event.clientY);
+          }}
         >
           <span className="row-main">
             <AgentLogo agent={s.agent} label={s.agentLabel} size="sm" decorative />
@@ -361,40 +428,85 @@ export function Sidebar({
             </span>
           )}
         </button>
-        {rowAction ? (
-          <button
-            type="button"
-            className="session-dismiss-btn"
-            aria-label={rowAction.label}
-            title={rowAction.title ?? rowAction.label}
-            data-testid="session-dismiss-btn"
-            onClick={(event) => {
-              event.stopPropagation();
-              rowAction.onClick();
-            }}
-          >
-            <Icon name={rowAction.icon ?? 'close'} size={12} />
-          </button>
-        ) : (
-          canDismiss && (
-            <button
-              type="button"
-              className="session-dismiss-btn"
-              aria-label={isEn ? 'Dismiss failed alert' : '清理失败状态'}
-              title={
-                isEn
-                  ? 'Ignore this failed alert and remove from Attention'
-                  : '清理该失败状态，从待介入移除'
-              }
-              data-testid="session-dismiss-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                onDismissAttention([s]);
-              }}
-            >
-              <Icon name="close" size={12} />
-            </button>
-          )
+        {(hasPrimaryDismiss || showQuickAction || hasMenu) && (
+          <div className={'session-row-actions' + (isMenuOpenHere ? ' is-open' : '')}>
+            {rowAction ? (
+              <button
+                type="button"
+                className="session-dismiss-btn"
+                aria-label={rowAction.label}
+                title={rowAction.title ?? rowAction.label}
+                data-testid={rowAction.testId ?? 'session-dismiss-btn'}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  rowAction.onClick();
+                }}
+              >
+                <Icon name={rowAction.icon ?? 'close'} size={12} />
+              </button>
+            ) : canDismiss ? (
+              <button
+                type="button"
+                className="session-dismiss-btn"
+                aria-label={isEn ? 'Dismiss failed alert' : '清理失败状态'}
+                title={
+                  isEn
+                    ? 'Ignore this failed alert and remove from Attention'
+                    : '清理该失败状态，从待介入移除'
+                }
+                data-testid="session-dismiss-btn"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onDismissAttention([s]);
+                }}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            ) : (
+              showQuickAction &&
+              quickAction && (
+                <button
+                  type="button"
+                  className="session-action-btn session-quick-action-btn"
+                  aria-label={quickAction.label}
+                  title={quickAction.title ?? quickAction.label}
+                  data-testid={quickAction.testId ?? 'session-quick-action-btn'}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    quickAction.onClick();
+                  }}
+                >
+                  <Icon name={quickAction.icon ?? 'archive'} size={12} />
+                </button>
+              )
+            )}
+            {hasMenu && (
+              <button
+                type="button"
+                className={
+                  'session-action-btn session-menu-btn' + (isMenuOpenHere ? ' is-open' : '')
+                }
+                aria-label={isEn ? 'Session actions' : '更多会话操作'}
+                title={isEn ? 'More actions' : '更多操作'}
+                aria-haspopup="menu"
+                aria-expanded={isMenuOpenHere}
+                data-testid="session-menu-btn"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (isMenuOpenHere) {
+                    setOpenRowMenu(null);
+                    return;
+                  }
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const itemRect =
+                    event.currentTarget.closest('.session-item')?.getBoundingClientRect() ?? rect;
+                  openSessionMenuAt(s.id, menuItems, rect.right - 224, itemRect.bottom + 4);
+                }}
+              >
+                <Icon name="more" size={12} />
+              </button>
+            )}
+          </div>
         )}
       </>
     );
@@ -403,12 +515,16 @@ export function Sidebar({
   function renderSessionItem(s: Session) {
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+    const hasMenu = plugins.sessionMenuItems(s, { isEn }).length > 0;
+    const isMenuOpenHere = openRowMenu?.sessionId === s.id;
     return (
       <li
         key={s.id}
         className={
           'session-item' +
           (canDismiss ? ' has-dismiss' : '') +
+          (hasMenu ? ' has-row-menu' : '') +
+          (isMenuOpenHere ? ' is-menu-open' : '') +
           (triage === 'attention' ? ' is-attention-mode' : '')
         }
       >
@@ -423,16 +539,22 @@ export function Sidebar({
       const isDismissed = isSessionAttentionDismissed(s, dismissals);
       const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
       const hasTrailingAction = Boolean(row.options.action || canDismiss);
+      const hasMenu = (row.options.menuItems ?? plugins.sessionMenuItems(s, { isEn })).length > 0;
+      const hasQuickAction = Boolean(!hasTrailingAction && row.options.quickAction);
+      const isMenuOpenHere = openRowMenu?.sessionId === s.id;
       const indentPx = row.options.indent ? Math.min(row.options.indent, 4) * 12 : 0;
       row.container.className =
         'session-item' +
         (hasTrailingAction ? ' has-dismiss' : '') +
+        (hasQuickAction ? ' has-quick-action' : '') +
+        (hasMenu ? ' has-row-menu' : '') +
+        (isMenuOpenHere ? ' is-menu-open' : '') +
         (triage === 'attention' ? ' is-attention-mode' : '') +
         (indentPx ? ' is-nested-session' : '') +
         (row.options.muted ? ' is-muted-session' : '');
       row.container.style.paddingLeft = indentPx ? `${indentPx}px` : '';
     }
-  }, [pluginRows, dismissals, onDismissAttention, triage]);
+  }, [pluginRows, dismissals, onDismissAttention, triage, openRowMenu, plugins, isEn]);
 
   const secondaryFilterCount =
     (activeAgent ? 1 : 0) + (activeDevice !== 'all' ? 1 : 0) + (groupMode !== 'none' ? 1 : 0);
@@ -752,6 +874,8 @@ export function Sidebar({
                   subtitle: row.options.subtitle,
                   subtitleTitle: row.options.subtitleTitle,
                   action: row.options.action,
+                  quickAction: row.options.quickAction,
+                  menuItems: row.options.menuItems,
                 }),
                 row.container,
                 String(row.key),
@@ -840,6 +964,131 @@ export function Sidebar({
       </div>
 
       {demoControls && <div className="side-footer">{demoControls}</div>}
+
+      {openRowMenu &&
+        (() => {
+          let activeItems: readonly SidebarSessionMenuItem[] = openRowMenu.items;
+          let activeParent: SidebarSessionMenuItem | undefined;
+          for (const id of openRowMenu.submenuPath) {
+            const found = activeItems.find((item) => item.id === id);
+            if (found?.children) {
+              activeParent = found;
+              activeItems = found.children;
+            } else {
+              break;
+            }
+          }
+          const q = openRowMenu.filter.trim().toLowerCase();
+          const displayedItems = q
+            ? activeItems.filter((item) =>
+                (item.label + ' ' + (item.description ?? '')).toLowerCase().includes(q),
+              )
+            : activeItems;
+          const showFilter = openRowMenu.submenuPath.length > 0 && activeItems.length > 6;
+          return createPortal(
+            <div
+              ref={rowMenuRef}
+              className="session-context-menu"
+              role="menu"
+              data-testid="session-context-menu"
+              style={{ top: openRowMenu.y, left: openRowMenu.x }}
+            >
+              {activeParent && (
+                <div className="session-context-menu-head">
+                  <button
+                    type="button"
+                    className="session-context-menu-back"
+                    onClick={() =>
+                      setOpenRowMenu((prev) =>
+                        prev
+                          ? { ...prev, submenuPath: prev.submenuPath.slice(0, -1), filter: '' }
+                          : null,
+                      )
+                    }
+                  >
+                    <Icon name="chevronLeft" size={12} />
+                    <span>{activeParent.label}</span>
+                  </button>
+                </div>
+              )}
+              {showFilter && (
+                <div className="session-context-menu-search">
+                  <input
+                    type="search"
+                    autoFocus
+                    placeholder={isEn ? 'Filter…' : '筛选…'}
+                    value={openRowMenu.filter}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setOpenRowMenu((prev) => (prev ? { ...prev, filter: next } : null));
+                    }}
+                  />
+                </div>
+              )}
+              <div className="session-context-menu-list">
+                {displayedItems.length > 0 ? (
+                  displayedItems.map((item) => (
+                    <div key={item.id} className="session-context-menu-entry">
+                      {item.dividerBefore && (
+                        <div className="session-context-menu-sep" role="separator" />
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={item.disabled}
+                        className={
+                          'session-context-menu-item' + (item.tone === 'danger' ? ' is-danger' : '')
+                        }
+                        style={
+                          item.indent
+                            ? { paddingLeft: 10 + Math.min(item.indent, 4) * 14 }
+                            : undefined
+                        }
+                        data-testid={`session-menu-item-${item.id}`}
+                        onClick={() => {
+                          if (item.children?.length) {
+                            setOpenRowMenu((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    submenuPath: [...prev.submenuPath, item.id],
+                                    filter: '',
+                                  }
+                                : null,
+                            );
+                            return;
+                          }
+                          setOpenRowMenu(null);
+                          item.onSelect?.();
+                        }}
+                      >
+                        {item.icon && (
+                          <span className="session-context-menu-icon" aria-hidden="true">
+                            <Icon name={item.icon} size={13} />
+                          </span>
+                        )}
+                        <span className="session-context-menu-copy">
+                          <span className="session-context-menu-label">{item.label}</span>
+                          {item.description && (
+                            <span className="session-context-menu-desc">{item.description}</span>
+                          )}
+                        </span>
+                        {item.children && item.children.length > 0 && (
+                          <span className="session-context-menu-arrow" aria-hidden="true">
+                            <Icon name="chevronRight" size={12} />
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  ))
+                ) : (
+                  <p className="session-context-menu-empty">{isEn ? 'No matches' : '无匹配项'}</p>
+                )}
+              </div>
+            </div>,
+            document.body,
+          );
+        })()}
     </aside>
   );
 }

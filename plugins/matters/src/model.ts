@@ -550,8 +550,8 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
       : []),
     '请用 session_read 或 pier read 核查待验收项，读后用 matter_session_note 或 pier matter note 更新索引。',
     '1) 若有明确可自主修复的缺漏，用 session_send 或 pier send --as-agent 通知子会话继续迭代；',
-    '2) 若已达标，用 matter_delegate(status="completed") 收口并按需用 matter_memory_upsert 沉淀关键结论，若还有后续无歧义步骤可继续派发；',
-    '3) 若需要人工拍板、外部授权或已卡死，请调用 matter_escalate 将背景与建议选项升级给用户。',
+    '2) 若已达标，用 matter_delegate(status="completed") 或 pier matter delegation <delegationId> --status completed 收口并按需用 matter_memory_upsert / pier matter memory 沉淀关键结论，若还有后续无歧义步骤可继续派发；',
+    '3) 若需要人工拍板、外部授权或已卡死，请调用 matter_escalate 或 pier matter escalate <delegationId> --reason ... 将背景与建议选项升级给用户。',
   ].join('\n');
 }
 
