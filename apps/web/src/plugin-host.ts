@@ -736,8 +736,8 @@ export function PluginSlot<K extends PierWebSlot>({
 }: {
   name: K;
   pluginId?: string;
-  context: K extends 'new-session.fields'
-    ? Omit<PierWebSlotContexts['new-session.fields'], 'setPluginData'> & {
+  context: K extends 'new-session.fields' | 'home.context-pills'
+    ? Omit<PierWebSlotContexts[K], 'setPluginData'> & {
         setPluginData(id: string, value: unknown): void;
       }
     : PierWebSlotContexts[K];

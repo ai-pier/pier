@@ -11,5 +11,7 @@ const { metafile } = await build({
   target: 'es2022',
   jsx: 'automatic',
   minify: true,
+  legalComments: 'inline',
+  define: { 'process.env.NODE_ENV': '"production"' },
 });
 await writeFile('dist/web-inputs.json', JSON.stringify(Object.keys(metafile.inputs)));

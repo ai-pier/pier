@@ -243,3 +243,102 @@ test(
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   },
 );
+
+test(
+  'plugin manager confirms conflicting plugin switch and sends replaceConflicts: true atomically',
+  { timeout: 35_000 },
+  async (t) => {
+    const state = await mkdtemp(join(tmpdir(), 'pier-plugin-web-conflict-'));
+    t.after(() => rm(state, { recursive: true, force: true }));
+
+    // Pre-install legacy matters plugin first.
+    await addPluginEntries(state, ['matters'], { env: {} });
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+
+    // Step 1: With matters installed and active, switch to matters-next via confirmation UI.
+    {
+      const journal = new SendJournal(state);
+      const server = buildServer({
+        journal,
+        service: new PierService([], () => true),
+        webRoot: resolve('apps/web/dist'),
+        ...(await loadPluginHost(state, {})),
+      });
+      const page = await browser.newPage({ locale: 'zh-CN' });
+      page.setDefaultTimeout(8000);
+      try {
+        const base = await server.listen({ host: '127.0.0.1', port: 0 });
+        await page.goto(base + '/?view=plugins#token=' + encodeURIComponent(journal.token));
+        const manager = page.getByRole('main', { name: '插件管理' });
+        await manager.waitFor();
+
+        const mattersRow = manager.getByTestId('plugin-matters');
+        const nextRow = manager.getByTestId('plugin-matters-next');
+        await mattersRow.waitFor();
+        await nextRow.waitFor();
+        await nextRow.getByText('与 Matters 互斥', { exact: true }).waitFor();
+
+        // Click install on matters-next -> shows explicit conflict confirmation.
+        await nextRow.getByRole('button', { name: '安装', exact: true }).click();
+        const confirmBox = nextRow.getByTestId('plugin-conflict-confirm');
+        await confirmBox.waitFor();
+        const confirmText = (await confirmBox.textContent()) ?? '';
+        assert.match(confirmText, /Matters/);
+        assert.match(confirmText, /原有数据完整保留/);
+
+        // Cancel works cleanly without touching manifest.
+        await confirmBox.getByRole('button', { name: '取消', exact: true }).click();
+        await nextRow.getByRole('button', { name: '安装', exact: true }).waitFor();
+        assert.equal(await manager.getByText('pier connect --restart', { exact: true }).count(), 0);
+
+        // Re-open and confirm atomic switch with { replaceConflicts: true }.
+        await nextRow.getByRole('button', { name: '安装', exact: true }).click();
+        const installRequest = page.waitForRequest(
+          (req) =>
+            req.method() === 'POST' &&
+            req.url().endsWith('/api/plugin-management/matters-next/install'),
+        );
+        await nextRow
+          .getByTestId('plugin-conflict-confirm')
+          .getByRole('button', { name: '确认切换并安装', exact: true })
+          .click();
+        const req = await installRequest;
+        assert.deepEqual(req.postDataJSON(), { replaceConflicts: true });
+
+        await manager.getByText('pier connect --restart', { exact: true }).waitFor();
+        await nextRow.getByText('重启后启用', { exact: true }).waitFor();
+        await mattersRow.getByText('重启后卸载', { exact: true }).waitFor();
+      } finally {
+        await page.close();
+        await server.close();
+      }
+    }
+
+    // Step 2: After restart, matters-next is active alone without matters.
+    {
+      const journal = new SendJournal(state);
+      const server = buildServer({
+        journal,
+        service: new PierService([], () => true),
+        webRoot: resolve('apps/web/dist'),
+        ...(await loadPluginHost(state, {})),
+      });
+      try {
+        const res = await server.inject({
+          url: '/api/plugins',
+          headers: { authorization: 'Bearer ' + journal.token },
+        });
+        assert.deepEqual(
+          res.json().map((p: { id: string }) => p.id),
+          ['matters-next'],
+        );
+      } finally {
+        await server.close();
+      }
+    }
+  },
+);

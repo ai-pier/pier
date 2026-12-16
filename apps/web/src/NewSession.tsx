@@ -1,8 +1,9 @@
 import { PluginSlot, usePlugins } from './plugin-host.ts';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   agentIdPattern,
+  isReadOnlyPermissionMode,
   nativeProviderId,
   resolveInheritedPermissionMode,
   sessionMentionLimits,
@@ -13,6 +14,7 @@ import {
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { agentName, navigate, problem, saveDraft } from './environment.ts';
+import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { useDictation } from './useDictation.tsx';
 import { MarkdownEditor, type EditorHandle } from './MarkdownEditor.tsx';
@@ -41,6 +43,40 @@ import { pierKeys } from './pier-cache.ts';
 const draftKey = 'ai-pier.draft.new-session';
 const lastAgentKey = 'ai-pier.last-agent';
 const lastPermissionPrefix = 'ai-pier.last-permission.';
+const lastCwdPrefix = 'ai-pier.last-cwd';
+
+export interface CreatedSessionHandoff {
+  sessionId: string;
+  nativeId?: string;
+  requestId: string;
+  text: string;
+  at: string;
+  agent: Agent;
+  agentLabel?: string;
+  cwd: string;
+  mentions?: readonly SessionMention[];
+}
+
+function readLastUsedCwd(deviceId: string): string | undefined {
+  try {
+    const key = deviceId ? `${lastCwdPrefix}.${deviceId}` : lastCwdPrefix;
+    const value = localStorage.getItem(key)?.trim();
+    return value || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveLastUsedCwd(deviceId: string, cwd: string) {
+  try {
+    const trimmed = cwd.trim();
+    if (!trimmed) return;
+    const key = deviceId ? `${lastCwdPrefix}.${deviceId}` : lastCwdPrefix;
+    localStorage.setItem(key, trimmed);
+  } catch {
+    /* Ignore restricted storage environments. */
+  }
+}
 
 function readLastUsedAgent(): Agent | undefined {
   try {
@@ -141,6 +177,8 @@ function aggregateRecentDirs(sessions: readonly Session[], deviceId: string): Re
 }
 
 export function NewSession({
+  mode = 'home',
+  seedNonce = 0,
   client,
   sessions = [],
   editorMarkdown = true,
@@ -154,31 +192,57 @@ export function NewSession({
   demo = false,
   initialPreset = 'standard',
   initialPluginData,
+  preserveForm = false,
   onCreated,
   onManageProviders,
+  onOpenSidebar,
 }: {
+  mode?: 'home';
+  seedNonce?: number;
   client: PierClient;
   sessions?: readonly Session[];
   editorMarkdown?: boolean;
-  initialCwd: string;
+  initialCwd?: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
   preferredAgent?: Agent;
   preferredPermissionMode?: string;
   initialText?: string;
-  close(): void;
+  close?(): void;
   demo?: boolean;
   initialPreset?: CreationPreset;
   initialPluginData?: Record<string, unknown>;
-  onCreated?(sessionId: string): void;
+  preserveForm?: boolean;
+  onCreated?(handoff: CreatedSessionHandoff): void;
   onManageProviders?(): void;
+  onOpenSidebar?(): void;
 }) {
+  const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const key = demo ? draftKey + '.demo' : draftKey;
   const pending = useRef(pendingCreation(key));
   const [deviceId, setDeviceId] = useState(initialDeviceId ?? pending.current?.deviceId ?? '');
   const [selectedAgent, setAgent] = useState<Agent>(initialAgent ?? pending.current?.agent ?? '');
-  const [cwd, setCwd] = useState(pending.current?.cwd ?? initialCwd);
+  const fallbackSessionCwd = useMemo(
+    () => aggregateRecentDirs(sessions, deviceId)[0]?.path ?? '',
+    [sessions, deviceId],
+  );
+  const [cwdTouched, setCwdTouched] = useState(Boolean(initialCwd || pending.current?.cwd));
+  const [cwd, setCwd] = useState(() => {
+    const seededDevice = initialDeviceId ?? pending.current?.deviceId ?? '';
+    return (
+      initialCwd ??
+      pending.current?.cwd ??
+      (!demo ? readLastUsedCwd(seededDevice) : undefined) ??
+      aggregateRecentDirs(sessions, seededDevice)[0]?.path ??
+      ''
+    );
+  });
+  useEffect(() => {
+    if (!cwdTouched && !cwd && fallbackSessionCwd) {
+      setCwd(fallbackSessionCwd);
+    }
+  }, [cwdTouched, cwd, fallbackSessionCwd]);
   const [text, setText] = useState(initialText ?? pending.current?.text ?? '');
   const [permissionMode, setPermissionMode] = useState(pending.current?.permissionMode);
   const [permissionTouched, setPermissionTouched] = useState(
@@ -190,7 +254,9 @@ export function NewSession({
   const [providerId, setProviderId] = useState(pending.current?.providerId ?? nativeProviderId);
   const [providerTouched, setProviderTouched] = useState(Boolean(pending.current?.providerId));
   const [proxyModel, setProxyModel] = useState(pending.current?.proxyModel ?? '');
-  const [pluginData, setData] = useState(initialPluginData ?? pending.current?.pluginData ?? {});
+  const [pluginData, setData] = useState<Record<string, unknown>>(
+    initialPluginData ?? pending.current?.pluginData ?? {},
+  );
   const plugins = usePlugins();
   const [pierMcp, setPierMcp] = useState(
     pending.current?.pierMcp === true || initialPreset !== 'standard',
@@ -348,10 +414,10 @@ export function NewSession({
             currentCwd: cwd.trim(),
             currentDeviceId: deviceId || undefined,
             selectedIds: selectedMentionIds,
-            ranks: plugins.ranks({ pluginData, isEn: false }),
+            ranks: plugins.ranks({ pluginData, isEn }),
           })
         : [],
-    [mentionRange, sessions, cwd, deviceId, selectedMentionIds, plugins, pluginData],
+    [mentionRange, sessions, cwd, deviceId, selectedMentionIds, plugins, pluginData, isEn],
   );
 
   function pickMention(target: Session) {
@@ -385,9 +451,85 @@ export function NewSession({
     if (matchMedia('(pointer:fine)').matches) promptRef.current?.focus();
   }, []);
 
-  function changed() {
+  const changed = useCallback(() => {
     request.current = crypto.randomUUID();
-  }
+  }, []);
+
+  const setScopedPluginData = useCallback(
+    (id: string, value: unknown) => {
+      let updated = false;
+      setData((prev) => {
+        const had = Object.prototype.hasOwnProperty.call(prev, id);
+        if (value === undefined) {
+          if (!had) return prev;
+          updated = true;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        }
+        if (had && JSON.stringify(prev[id]) === JSON.stringify(value)) return prev;
+        updated = true;
+        return { ...prev, [id]: value };
+      });
+      if (updated) changed();
+    },
+    [changed],
+  );
+
+  const enableMcp = useCallback(() => {
+    setPierMcp(true);
+  }, []);
+
+  const disableMcp = useCallback(() => {
+    setPierMcp(false);
+  }, []);
+
+  // Apply subsequent openNewSession / runtime-switch seeds in place without unmounting
+  // so uncommitted draft text, photos, and @mentions survive plugin context attachment from Home.
+  const appliedSeedRef = useRef(seedNonce);
+  useEffect(() => {
+    if (appliedSeedRef.current === seedNonce) return;
+    appliedSeedRef.current = seedNonce;
+    if (initialPluginData !== undefined) {
+      setData(initialPluginData);
+      setPierMcp(initialPreset !== 'standard');
+    } else if (
+      initialText === undefined &&
+      initialAgent === undefined &&
+      initialDeviceId === undefined
+    ) {
+      setData({});
+      setPierMcp(initialPreset !== 'standard');
+    }
+    if (!preserveForm) {
+      if (initialDeviceId !== undefined) setDeviceId(initialDeviceId);
+      if (initialAgent !== undefined) setAgent(initialAgent);
+      else if (preferredAgent) setAgent('');
+      if (initialCwd !== undefined) {
+        setCwd(initialCwd);
+        setCwdTouched(Boolean(initialCwd));
+      }
+      if (preferredPermissionMode !== undefined || initialAgent !== undefined) {
+        setPermissionMode(undefined);
+        setPermissionTouched(false);
+      }
+    }
+    if (initialText !== undefined) setText(initialText);
+    changed();
+    if (matchMedia('(pointer:fine)').matches) promptRef.current?.focus();
+  }, [
+    seedNonce,
+    initialPluginData,
+    initialPreset,
+    initialDeviceId,
+    initialAgent,
+    preferredAgent,
+    preferredPermissionMode,
+    initialCwd,
+    initialText,
+    preserveForm,
+    changed,
+  ]);
 
   function selectRuntime(nextAgent: Agent) {
     if (nextAgent === agent) return;
@@ -400,7 +542,6 @@ export function NewSession({
       setProviderId(nativeProviderId);
     }
     setProxyModel('');
-    setPierMcp(false);
     changed();
   }
 
@@ -430,12 +571,12 @@ export function NewSession({
       (!text.trim() && !photos.length)
     )
       return;
-    if (
-      deviceId
-        ? !text.trim() || !remoteAgents?.includes(agent)
-        : pierMcp && !capabilities.data?.pierMcp
-    )
-      return;
+    if (deviceId && (!text.trim() || !remoteAgents?.includes(agent))) return;
+    const effectivePierMcp = !deviceId && pierMcp && Boolean(capabilities.data?.pierMcp);
+    const submitRequestId = request.current;
+    const submitText = text;
+    const submitCwd = cwd.trim();
+    const submitMentions = mentions.length ? mentions.slice() : undefined;
     setBusy(true);
     setError('');
     try {
@@ -444,15 +585,15 @@ export function NewSession({
         JSON.stringify({
           deviceId,
           agent,
-          cwd: cwd.trim(),
-          text,
+          cwd: submitCwd,
+          text: submitText,
           images: photos,
-          requestId: request.current,
+          requestId: submitRequestId,
           permissionMode: effectivePermissionMode,
           modelSettings,
           providerId: activeProviderId,
           proxyModel,
-          pierMcp,
+          pierMcp: effectivePierMcp,
           mentions,
           pluginData,
         } satisfies PendingCreation),
@@ -471,33 +612,45 @@ export function NewSession({
               ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
             }
           : undefined;
+      const readOnlyPermission = isReadOnlyPermissionMode(effectivePermissionMode);
+      const localMcpAccess = effectivePierMcp
+        ? readOnlyPermission
+          ? ('read' as const)
+          : ('read-write' as const)
+        : undefined;
+      const remoteMcpAccess = readOnlyPermission
+        ? ('read' as const)
+        : (localMcpAccess ?? ('read-write' as const));
       const receipt = deviceId
         ? await client.createWorkspaceSession({
             deviceId,
             agent,
-            cwd: cwd.trim(),
-            text,
-            requestId: request.current,
+            cwd: submitCwd,
+            text: submitText,
+            requestId: submitRequestId,
+            pierMcp: remoteMcpAccess,
             ...(effectiveSettings && { settings: effectiveSettings }),
-            ...(mentions.length && { mentions }),
+            ...(submitMentions && { mentions: submitMentions }),
             pluginData,
           })
-        : await client.create(agent, cwd.trim(), text, request.current, {
+        : await client.create(agent, submitCwd, submitText, submitRequestId, {
             images: await encodeImages(photos),
             settings: effectiveSettings,
-            ...(mentions.length && { mentions }),
-            ...(pierMcp && { pierMcp: 'read-write' }),
+            ...(submitMentions && { mentions: submitMentions }),
+            ...(localMcpAccess && { pierMcp: localMcpAccess }),
             pluginData,
           });
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
       if (!demo) {
         saveLastUsedAgent(agent);
+        saveLastUsedCwd(deviceId, submitCwd);
         if (effectivePermissionMode) saveLastUsedPermission(agent, effectivePermissionMode);
         else if (permissionTouched) saveLastUsedPermission(agent, undefined);
       }
       sessionStorage.removeItem(key);
       await discardImages(photos);
+      setPierMcp(false);
       if (effectiveSettings && !usingProxy) {
         const { provider: _omitProvider, ...replyDraftSettings } = effectiveSettings;
         if (Object.keys(replyDraftSettings).length > 0) {
@@ -507,9 +660,20 @@ export function NewSession({
           });
         }
       }
-      onCreated?.(receipt.sessionId);
+      onCreated?.({
+        sessionId: receipt.sessionId,
+        nativeId: receipt.nativeId,
+        requestId: submitRequestId,
+        text: submitText,
+        at: new Date().toISOString(),
+        agent,
+        agentLabel:
+          selectedRuntime?.label ?? (deviceId ? remote?.creationAgentLabels?.[agent] : undefined),
+        cwd: submitCwd,
+        mentions: submitMentions,
+      });
       navigate(receipt.sessionId);
-      close();
+      close?.();
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
     } catch (cause) {
       setError(problem(cause));
@@ -519,40 +683,36 @@ export function NewSession({
   }
 
   return (
-    <div
-      className="new-session-overlay"
-      role="presentation"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) {
-          sessionStorage.removeItem(key);
-          void discardImages(photos);
-          close();
-        }
-      }}
+    <main
+      className="home-stage"
+      data-mode={mode}
+      data-testid="home-composer"
+      aria-label={isEn ? 'New chat' : '新对话'}
     >
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="new-session-title"
-        className="new-session launch-dialog"
-      >
-        <header className="launch-header">
-          <h2 id="new-session-title">新建会话</h2>
+      {onOpenSidebar && (
+        <div className="home-mobile-bar">
           <button
             type="button"
-            aria-label="关闭"
-            disabled={busy}
-            onClick={() => {
-              sessionStorage.removeItem(key);
-              void discardImages(photos);
-              close();
-            }}
+            className="icon-button home-mobile-menu-btn"
+            data-testid="mobile-sidebar-toggle"
+            aria-label={isEn ? 'Open session list' : '打开会话列表'}
+            title={isEn ? 'Session list' : '会话列表'}
+            onClick={onOpenSidebar}
           >
-            <Icon name="close" size={16} />
+            <Icon name="list" size={16} />
           </button>
-        </header>
+        </div>
+      )}
+
+      <div className="home-col">
+        <PluginSlot name="home.attention" context={{ isEn, locale }} />
+
+        <h1 className="home-title" id="new-session-title">
+          {isEn ? "What's next?" : '接下来推进什么？'}
+        </h1>
 
         <form
+          className="home-form"
           onSubmit={(event) => {
             event.preventDefault();
             void submit();
@@ -574,86 +734,7 @@ export function NewSession({
             }
           }}
         >
-          <div className="launch-location-bar">
-            {(remoteDevices.length > 0 || deviceId) && (
-              <SelectMenu
-                variant="pill"
-                leadingIcon="device"
-                ariaLabel="设备"
-                testId="new-session-device-select"
-                value={deviceId}
-                disabled={busy || !!photos.length}
-                minMenuWidth={172}
-                options={
-                  [
-                    { value: '', label: '本机', dot: 'online' },
-                    ...remoteDevices.map(
-                      ({ id, name }) =>
-                        ({
-                          value: id,
-                          label: name,
-                          dot: 'online',
-                        }) satisfies SelectMenuOption,
-                    ),
-                    ...(deviceId && !remoteAgents
-                      ? [{ value: deviceId, label: '原设备不可用', dot: 'offline' as const }]
-                      : []),
-                  ] satisfies SelectMenuOption[]
-                }
-                onChange={(nextId) => {
-                  setDeviceId(nextId);
-                  const nextRecent = aggregateRecentDirs(sessions, nextId);
-                  setCwd(nextId ? (nextRecent[0]?.path ?? '') : initialCwd);
-                  setPermissionMode(undefined);
-                  setPermissionTouched(false);
-                  setModelSettings(undefined);
-                  if (!providerTouched) {
-                    setProviderId(nativeProviderId);
-                  }
-                  setProxyModel('');
-                  setAgent('');
-                  changed();
-                }}
-              />
-            )}
-
-            <DirectoryPicker
-              client={client}
-              value={cwd}
-              onChange={(nextCwd) => {
-                setCwd(nextCwd);
-                setModelSettings(undefined);
-                changed();
-              }}
-              recent={recentDirs}
-              isRemote={!!deviceId}
-              ariaLabel={deviceId ? '所选设备的工作目录' : '本机工作目录'}
-              placeholder={deviceId ? '选择或输入该设备工作目录…' : '选择或探测本机项目目录…'}
-              disabled={busy}
-            />
-          </div>
-
-          <PluginSlot
-            name="new-session.fields"
-            context={{
-              pluginData,
-              busy,
-              enableMcp() {
-                if (capabilities.data?.pierMcp) setPierMcp(true);
-              },
-              setPluginData(id, value) {
-                setData((prev) => {
-                  const next = { ...prev };
-                  if (value === undefined) delete next[id];
-                  else next[id] = value;
-                  return next;
-                });
-                changed();
-              },
-            }}
-          />
-
-          <div className="launch-composer-box" ref={composerBoxRef}>
+          <div className="launch-composer-box home-composer-box" ref={composerBoxRef}>
             {mentions.length > 0 && (
               <SessionMentionChips
                 mentions={mentions}
@@ -663,7 +744,7 @@ export function NewSession({
               />
             )}
             <label className="sr-only" htmlFor="new-session-prompt">
-              首条消息
+              {isEn ? 'First message' : '首条消息'}
             </label>
             <MarkdownEditor
               ref={promptRef}
@@ -671,19 +752,20 @@ export function NewSession({
               variant="modal"
               id="new-session-prompt"
               ariaLabel="首条消息"
-              rows={4}
+              testId="home-prompt"
+              rows={3}
               value={voice.text}
               readOnly={voice.active}
               disabled={busy}
               acceptsFiles={!deviceId}
-              submitOnEnter={false}
+              submitOnEnter
               mentionTitles={mentionTitles}
               placeholder={
                 voice.active
                   ? ''
-                  : deviceId
-                    ? '输入消息… 输入 @ 可提及关联会话'
-                    : '输入任务或指令，输入 @ 可提及会话，也可粘贴图片…'
+                  : isEn
+                    ? 'Ask a question, share an idea, or describe a task. Type @ to reference sessions…'
+                    : '输入问题、想法或任务，@ 可带入已有会话…'
               }
               onChange={(nextText, caret) => {
                 setText(nextText);
@@ -785,8 +867,8 @@ export function NewSession({
                 {!deviceId && (
                   <label
                     className="compose-attach launch-attach-btn"
-                    title="添加图片"
-                    aria-label="添加图片"
+                    title={isEn ? 'Add image' : '添加图片'}
+                    aria-label={isEn ? 'Add image' : '添加图片'}
                   >
                     <Icon name="plus" size={15} />
                     <input
@@ -807,8 +889,8 @@ export function NewSession({
                       'compose-attach' + (mentionButtonOpen || mentionRange ? ' is-active' : '')
                     }
                     type="button"
-                    aria-label="提及会话"
-                    title="提及关联会话 (@)"
+                    aria-label={isEn ? 'Mention session' : '提及会话'}
+                    title={isEn ? 'Mention session (@)' : '提及关联会话 (@)'}
                     data-testid="new-session-mention-btn"
                     disabled={busy}
                     onClick={() => {
@@ -844,7 +926,7 @@ export function NewSession({
                         : [
                             {
                               id: nativeProviderId,
-                              label: '原生（默认）',
+                              label: isEn ? 'Native (default)' : '原生（默认）',
                               mode: 'native',
                               hasCredentials: true,
                             },
@@ -900,6 +982,7 @@ export function NewSession({
                 <button
                   type="submit"
                   className="send-icon"
+                  data-testid="home-send"
                   aria-label={busy ? '正在创建…' : '创建并发送'}
                   title={busy ? '正在创建…' : '创建并发送'}
                   disabled={
@@ -908,9 +991,7 @@ export function NewSession({
                     !canCreate ||
                     !cwd.trim() ||
                     (!text.trim() && !photos.length) ||
-                    (deviceId
-                      ? !remoteAgents?.includes(agent)
-                      : pierMcp && !capabilities.data?.pierMcp)
+                    (Boolean(deviceId) && !remoteAgents?.includes(agent))
                   }
                 >
                   <Icon name="up" size={15} />
@@ -919,39 +1000,110 @@ export function NewSession({
             </div>
           </div>
 
-          <div className="launch-footer-row">
-            {deviceId ? (
-              <span className="launch-footer-note">
-                <Icon name="network" size={12} />
-                <span>远程会话将自动接入跨设备协作 (MCP)</span>
-              </span>
-            ) : (
-              (capabilities.data?.pierMcp || pierMcp) && (
-                <label className="launch-mcp-toggle">
-                  <input
-                    type="checkbox"
-                    checked={pierMcp}
-                    disabled={busy}
-                    onChange={(event) => {
-                      setPierMcp(event.target.checked);
-                      changed();
-                    }}
-                  />
-                  <span>接入跨设备会话</span>
-                  <small>允许通过 MCP 查找、读取与派发子会话</small>
-                </label>
-              )
+          <div className="home-context-row" data-testid="home-context-row">
+            <div className="home-context-dir">
+              <DirectoryPicker
+                client={client}
+                value={cwd}
+                onChange={(nextCwd) => {
+                  setCwdTouched(true);
+                  setCwd(nextCwd);
+                  setModelSettings(undefined);
+                  changed();
+                }}
+                recent={recentDirs}
+                isRemote={!!deviceId}
+                ariaLabel={deviceId ? '所选设备的工作目录' : '本机工作目录'}
+                placeholder={deviceId ? '选择或输入该设备工作目录…' : '选择或探测本机项目目录…'}
+                disabled={busy}
+              />
+            </div>
+
+            <PluginSlot
+              name="home.context-pills"
+              context={{
+                pluginData,
+                busy,
+                isEn,
+                locale,
+                cwd: cwd.trim() || undefined,
+                agent: agent || undefined,
+                deviceId: deviceId || undefined,
+                text,
+                enableMcp,
+                disableMcp,
+                setPluginData: setScopedPluginData,
+              }}
+            />
+
+            {(remoteDevices.length > 0 || deviceId) && (
+              <SelectMenu
+                variant="pill"
+                leadingIcon="device"
+                ariaLabel={isEn ? 'Device' : '设备'}
+                testId="new-session-device-select"
+                value={deviceId}
+                disabled={busy || !!photos.length}
+                minMenuWidth={172}
+                options={
+                  [
+                    { value: '', label: isEn ? 'Local' : '本机', dot: 'online' },
+                    ...remoteDevices.map(
+                      ({ id, name }) =>
+                        ({
+                          value: id,
+                          label: name,
+                          dot: 'online',
+                        }) satisfies SelectMenuOption,
+                    ),
+                    ...(deviceId && !remoteAgents
+                      ? [
+                          {
+                            value: deviceId,
+                            label: isEn ? 'Device unavailable' : '原设备不可用',
+                            dot: 'offline' as const,
+                          },
+                        ]
+                      : []),
+                  ] satisfies SelectMenuOption[]
+                }
+                onChange={(nextId) => {
+                  setDeviceId(nextId);
+                  setCwdTouched(false);
+                  const nextRecent = aggregateRecentDirs(sessions, nextId);
+                  const remembered = !demo ? readLastUsedCwd(nextId) : undefined;
+                  setCwd(remembered ?? nextRecent[0]?.path ?? '');
+                  setPermissionMode(undefined);
+                  setPermissionTouched(false);
+                  setModelSettings(undefined);
+                  if (!providerTouched) {
+                    setProviderId(nativeProviderId);
+                  }
+                  setProxyModel('');
+                  setAgent('');
+                  changed();
+                }}
+              />
             )}
-            <span className="launch-shortcut-hint">⌘ Enter 发送</span>
           </div>
 
+          <PluginSlot
+            name="new-session.fields"
+            context={{
+              pluginData,
+              busy,
+              enableMcp,
+              setPluginData: setScopedPluginData,
+            }}
+          />
+
           {error && (
-            <p className="problem" role="alert">
+            <p className="problem home-error" role="alert">
               {error}
             </p>
           )}
         </form>
-      </section>
-    </div>
+      </div>
+    </main>
   );
 }

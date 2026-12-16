@@ -899,6 +899,7 @@ test(
     });
 
     await page.goto(baseUrl + '/#token=' + encodeURIComponent(token));
+    await page.locator('[data-testid="session-row"]').first().click();
     await page.waitForSelector('[data-testid="reply-input"]');
     await page.waitForSelector('[data-testid="plugin-sidepane-trigger"][data-plugin="git"]');
 
@@ -1151,9 +1152,10 @@ export default {
     });
 
     await page.goto(baseUrl + '/#token=' + encodeURIComponent(token));
+    await page.locator('[data-testid="session-row"]', { hasText: '普通非 Git 目录会话' }).click();
     await page.waitForSelector('[data-testid="reply-input"]');
 
-    // 1. Default selected session is the non-Git directory -> probe settles to 200 { isGitRepo: false } and Git trigger stays hidden!
+    // 1. Selected non-Git directory session -> probe settles to 200 { isGitRepo: false } and Git trigger stays hidden!
     await page.getByTestId('thread-title').getByText('普通非 Git 目录会话').waitFor();
     await waitFor(() => statusRequests.length >= 1, 'initial non-git status probe completed');
     await delay(200);

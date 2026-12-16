@@ -783,11 +783,13 @@ export interface PierWebSlotContexts {
     setPluginData(value: unknown): void;
     busy: boolean;
     enableMcp(): void;
+    disableMcp?(): void;
     isEn: boolean;
     locale: 'zh' | 'en';
     cwd?: string;
     agent?: Agent;
     deviceId?: string;
+    text?: string;
   };
   'settings.plugin': { isEn: boolean };
   'sidebar.top': {
@@ -849,6 +851,7 @@ export interface PierWebPluginHost {
     pluginData?: Record<string, unknown>;
     titleHint?: string;
     enableMcp?: boolean;
+    sourceSessionId?: string;
   }): void;
   refreshCatalog(): void;
   invalidate(): void;

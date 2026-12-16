@@ -5,6 +5,7 @@ import {
   type Detail,
   type ParsedSessionMention,
   type Session,
+  type SessionMention,
 } from '@ai-pier/core';
 import { ActivityBadge, activityLabel } from './ActivityBadge.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
@@ -59,6 +60,13 @@ interface Jump {
   messageId: string;
 }
 
+export interface InitialSubmissionPreview {
+  requestId: string;
+  text: string;
+  at: string;
+  mentions?: readonly SessionMention[];
+}
+
 export function Transcript({
   detail,
   client,
@@ -66,6 +74,7 @@ export function Transcript({
   earlier,
   toolBodyLoader,
   submissionView,
+  initialSubmission,
   onOpenMention,
   onOpenFile,
 }: {
@@ -77,6 +86,7 @@ export function Transcript({
   earlier?: { load(): void; loading: boolean; error?: string };
   toolBodyLoader?: PierToolBodyLoader;
   submissionView: ReturnType<typeof useSubmissionPreviews>;
+  initialSubmission?: InitialSubmissionPreview;
   onOpenMention?(mention: ParsedSessionMention): void;
   onOpenFile?(ref: FileLinkRef): void;
 }) {
@@ -300,7 +310,9 @@ export function Transcript({
               )}
             </div>
           )}
-          {!messages.length && <p className="empty">这段会话还没有可展示的消息。</p>}
+          {!messages.length && !initialSubmission && (
+            <p className="empty">这段会话还没有可展示的消息。</p>
+          )}
           <MessageFlow
             sessionId={session.id}
             client={client}
@@ -317,6 +329,23 @@ export function Transcript({
             onOpenMention={onOpenMention}
             onOpenFile={onOpenFile}
           />
+          {initialSubmission && !messages.some((m) => m.role === 'user') && (
+            <SubmissionPreview
+              key={initialSubmission.requestId}
+              requestId={initialSubmission.requestId}
+              text={initialSubmission.text}
+              at={initialSubmission.at}
+              accepted
+              mentions={initialSubmission.mentions?.map((m) => ({
+                sessionId: m.sessionId,
+                title: m.title || m.sessionId,
+                agent: m.agent,
+                deviceName: m.deviceName,
+                cwd: m.cwd,
+              }))}
+              onOpenMention={onOpenMention}
+            />
+          )}
           {submissions.map(({ outgoing, at, status }) => (
             <SubmissionPreview
               key={outgoing.requestId}
@@ -378,6 +407,7 @@ export function ThreadHeader({
   showDevice = false,
   onShare,
   sidePaneTriggers,
+  onOpenSidebar,
 }: {
   prompts: Prompts;
   session?: Session;
@@ -389,6 +419,7 @@ export function ThreadHeader({
   showDevice?: boolean;
   onShare?(session: Session): void;
   sidePaneTriggers?: ReactNode;
+  onOpenSidebar?(): void;
 }) {
   const { locale, isEn } = useLocale();
   const directory = useRef<HTMLDetailsElement>(null);
@@ -431,7 +462,7 @@ export function ThreadHeader({
         type="button"
         aria-label="‹ 会话列表"
         title="会话列表"
-        onClick={() => navigate('')}
+        onClick={() => (onOpenSidebar ? onOpenSidebar() : navigate(''))}
       >
         <Icon name="chevronLeft" />
       </button>

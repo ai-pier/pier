@@ -50,6 +50,7 @@ interface Props {
   demoControls?: ReactNode;
   forcedTriage?: TriageFilter;
   onClearForcedTriage?(): void;
+  onCloseMobile?(): void;
 }
 
 export function Sidebar({
@@ -71,6 +72,7 @@ export function Sidebar({
   demoControls,
   forcedTriage,
   onClearForcedTriage,
+  onCloseMobile,
 }: Props) {
   const { locale, isEn } = useLocale();
   const centerLabel = centerDeviceLabel(locale);
@@ -565,6 +567,19 @@ export function Sidebar({
   return (
     <aside aria-label={isEn ? 'Session list' : '会话列表'} className="sidebar">
       <div className="side-tools">
+        <button
+          type="button"
+          className={'sidebar-new-chat-btn' + (!selected ? ' is-home' : '')}
+          data-testid="sidebar-new-chat"
+          aria-current={!selected ? 'page' : undefined}
+          onClick={create}
+        >
+          <span className="sidebar-new-chat-copy">
+            <Icon name="plus" size={14} />
+            <span>{isEn ? 'New chat' : '新对话'}</span>
+          </span>
+        </button>
+
         <div className="section-row">
           <h1>
             <span>{demo || (isEn ? 'Sessions' : '会话')}</span>
@@ -583,10 +598,17 @@ export function Sidebar({
             >
               <Icon name="refresh" size={14} />
             </button>
-            <button type="button" className="btn btn-primary" onClick={create}>
-              <Icon name="plus" size={13} />
-              <span>{isEn ? 'New' : '新建'}</span>
-            </button>
+            {onCloseMobile && (
+              <button
+                type="button"
+                className="icon-button sidebar-mobile-close"
+                onClick={onCloseMobile}
+                aria-label={isEn ? 'Close session list' : '收起会话列表'}
+                title={isEn ? 'Close session list' : '收起会话列表'}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            )}
           </div>
         </div>
 

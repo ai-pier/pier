@@ -192,6 +192,7 @@ test(
         assert.equal(await page.evaluate(() => Reflect.get(window, 'track').readyState), 'live');
       };
       await page.goto(address + '/?open=1#invite=' + journal.issueAccessLink());
+      await page.getByTestId('session-row').first().click();
       const draft = page.getByTestId('reply-input');
       const card = page.getByTestId('question-card');
       const send = card.getByRole('button', { name: '发送' });
@@ -459,22 +460,22 @@ test(
       await page.goBack();
 
       await page.goto(address + '/examples/');
-      await page.getByRole('button', { name: '新建', exact: true }).click();
-      const dialog = page.getByRole('dialog', { name: '新建会话' });
-      const first = dialog.getByLabel('首条消息');
-      const firstMic = dialog.getByRole('button', { name: '语音输入' });
+      const home = page.getByTestId('home-composer');
+      await home.waitFor();
+      const first = home.getByLabel('首条消息');
+      const firstMic = home.getByRole('button', { name: '语音输入' });
       await page.evaluate(() => {
         Reflect.set(window, 'SpeechRecognition', Reflect.get(window, 'webkitSpeechRecognition'));
         Reflect.deleteProperty(window, 'webkitSpeechRecognition');
       });
       await firstMic.click();
-      await dialog.locator('.dictation-wave').waitFor();
+      await home.locator('.dictation-wave').waitFor();
       await dictate('新任务');
       await waitForEditorValue(page, '#new-session-prompt', '新任务');
       assert.equal(await first.isEditable(), false);
       assert.equal(await editorValue(first), '新任务');
       await resume(false);
-      await dialog.getByRole('button', { name: '停止语音输入' }).click();
+      await home.getByRole('button', { name: '停止语音输入' }).click();
       await released();
       await page.waitForFunction(() => {
         const input = document.querySelector<HTMLElement>('#new-session-prompt');
@@ -490,10 +491,10 @@ test(
       assert.equal(await editorValue(first), '新任务');
       await page.evaluate(() => Reflect.set(window, 'SpeechRecognition', undefined));
       assert.equal(await firstMic.count(), 0);
-      assert.ok(await dialog.getByRole('button', { name: '创建并发送' }).isVisible());
+      assert.ok(await home.getByRole('button', { name: '创建并发送' }).isVisible());
       await first.fill('');
       await firstMic.click();
-      await dialog.getByText(/不支持语音识别/).waitFor();
+      await home.getByText(/不支持语音识别/).waitFor();
       assert.ok(await first.isEditable());
     } finally {
       await browser?.close();

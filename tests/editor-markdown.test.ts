@@ -666,12 +666,12 @@ test(
       'plain-text fallback matches both prose and fenced-block @mentions verbatim',
     );
 
-    // NewSession dialog also falls back to native <textarea> when switch is OFF
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '新建会话' });
-    await dialog.locator('textarea#new-session-prompt').waitFor();
-    await dialog.getByRole('button', { name: '关闭' }).click();
-    await dialog.waitFor({ state: 'hidden' });
+    // Home Composer (NewSession) also falls back to native <textarea> when switch is OFF
+    await page.getByTestId('sidebar-new-chat').click();
+    const home = page.getByTestId('home-composer');
+    await home.locator('textarea#new-session-prompt').waitFor();
+    await page.getByTestId('session-row').filter({ hasText: '编辑器验证主会话' }).click();
+    await page.locator('textarea[data-testid="reply-input"]').waitFor();
 
     // Reload persists OFF state
     await page.reload();
@@ -703,19 +703,19 @@ test(
       'thread with Markdown editor and bubbles has zero horizontal overflow on 390px mobile',
     );
 
-    // Verify NewSession in CM6 mode with smart list Enter and mobile zero overflow
+    // Verify Home Composer (NewSession) in CM6 mode with smart list Enter and mobile zero overflow
     await page.setViewportSize({ width: 1280, height: 860 });
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    await dialog.locator('[data-markdown-editor="true"]').waitFor();
-    const modalInput = dialog.getByLabel('首条消息');
-    await modalInput.click();
-    await modalInput.pressSequentially('- 任务一');
-    await modalInput.press('Enter');
-    assert.equal(await editorValue(modalInput), '• 任务一\n- ');
+    await page.getByTestId('sidebar-new-chat').click();
+    await home.locator('[data-markdown-editor="true"]').waitFor();
+    const homeInput = home.getByLabel('首条消息');
+    await homeInput.click();
+    await homeInput.pressSequentially('- 任务一');
+    await homeInput.press('Enter');
+    assert.equal(await editorValue(homeInput), '• 任务一\n- ');
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-      'new session dialog with Markdown editor has zero horizontal overflow on 390px mobile',
+      'home composer with Markdown editor has zero horizontal overflow on 390px mobile',
     );
 
     assert.deepEqual(pageErrors, [], 'zero uncaught page errors');

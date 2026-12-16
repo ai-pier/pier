@@ -91,7 +91,13 @@ export function Composer({
   photosInThread: ReadonlySet<string>;
   example?: { text: string; label: string };
   onManageProviders?(): void;
-  onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
+  onSwitchRuntime?(seed: {
+    deviceId?: string;
+    agent: Agent;
+    cwd?: string;
+    text?: string;
+    permissionMode?: string;
+  }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
   shortcutsActive?: boolean;
@@ -890,6 +896,9 @@ export function Composer({
                               agent: runtimeId,
                               cwd: detail.session.cwd,
                               text: draft.text,
+                              permissionMode:
+                                draft.settings?.permissionMode ??
+                                detail.replySelection?.permissionMode,
                             })
                         : undefined
                     }

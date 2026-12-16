@@ -342,6 +342,7 @@ export function register(host) {
     page.on('pageerror', (err) => errors.push(err.message));
 
     await page.goto(baseUrl + '/#token=' + encodeURIComponent(hub.masterToken));
+    await page.getByTestId('session-row').filter({ hasText: '产物预览主会话' }).click();
     await page.getByTestId('thread-title').getByText('产物预览主会话').waitFor();
 
     // 1. Verify inline file:// chips show basenames only (hide file:// and directory) and line suffix

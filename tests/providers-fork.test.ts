@@ -759,16 +759,15 @@ test('Provider CRUD, Fork switching, 409 fork_required, share isolation, CLI, an
       await page.getByTestId('thread-provider-badge').waitFor();
       assert.equal(await page.getByTestId('thread-provider-badge').textContent(), 'Local Gateway');
 
-      // Verify Runtime quick-switch from unified ExecutionPanel opens NewSession pre-selected on Claude Code
+      // Verify Runtime quick-switch from unified ExecutionPanel opens Home Composer pre-selected on Claude Code
       await page.getByTestId('composer-exec-trigger').click();
       await page.getByTestId('exec-runtime-claude').click();
-      const launchDialog = page.getByRole('dialog', { name: '新建会话' });
-      await launchDialog.waitFor();
+      const homeComposer = page.getByTestId('home-composer');
+      await homeComposer.waitFor();
       assert.match(
-        await launchDialog.getByTestId('new-session-exec-trigger').innerText(),
+        await homeComposer.getByTestId('new-session-exec-trigger').innerText(),
         /Claude Code/,
       );
-      await launchDialog.getByRole('button', { name: '关闭' }).click();
 
       // Open original native Claude session (forkRequiresPrompt: true) -> arm Composer banner -> send
       await page.goto(`${baseUrl}/#session=${encodeURIComponent(claudeSessionId)}`);
@@ -1638,17 +1637,17 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
       await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
       await page.getByTestId('providers-dialog').getByRole('button', { name: '关闭' }).click();
 
-      // 3. Open NewSession -> auto-preselects magpie-codex (Codex) -> switch to Claude -> auto-preselects magpie-claude
-      await page.getByRole('button', { name: '新建', exact: true }).click();
-      const newSessionDialog = page.getByRole('dialog', { name: '新建会话' });
-      await newSessionDialog.waitFor();
+      // 3. Home Composer -> auto-preselects magpie-codex (Codex) -> switch to Claude -> auto-preselects magpie-claude
+      await page.getByTestId('sidebar-new-chat').click();
+      const homeComposer = page.getByTestId('home-composer');
+      await homeComposer.waitFor();
       await page.waitForFunction(() => {
         const text =
           document.querySelector('[data-testid="new-session-exec-trigger"]')?.textContent ?? '';
         return text.includes('Magpie · Codex') || text.includes('Magpie · Claude');
       });
 
-      await newSessionDialog.getByTestId('new-session-exec-trigger').click();
+      await homeComposer.getByTestId('new-session-exec-trigger').click();
       await page.getByTestId('exec-runtime-codex').click();
       await page.getByTestId('exec-provider-default-magpie-codex').waitFor();
       assert.equal(
@@ -1670,7 +1669,7 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
       await page.waitForTimeout(250);
       await maybeShot(page, '06-desktop-1440-dark-newsession-claude-default.png');
 
-      // Mobile 390px Dark check on NewSession
+      // Mobile 390px Dark check on Home Composer
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(150);
       await assertNoHorizontalOverflow(page, 'mobile-390-dark-newsession');
@@ -1680,21 +1679,21 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
 
       // Close execution panel and create Claude session using auto-selected default magpie-claude
       await page.getByRole('button', { name: '完成配置' }).click();
-      const dirInput = newSessionDialog.locator('input[aria-label="本机工作目录"]');
+      const dirInput = homeComposer.locator('input[aria-label="本机工作目录"]');
       await dirInput.fill(projectDir);
       await dirInput.press('Escape');
-      await newSessionDialog.getByLabel('首条消息').fill('UI 默认双协议网关新建 Claude 会话验证');
-      await newSessionDialog.getByRole('button', { name: '创建并发送' }).click();
+      await homeComposer.getByLabel('首条消息').fill('UI 默认双协议网关新建 Claude 会话验证');
+      await homeComposer.getByRole('button', { name: '创建并发送' }).click();
       await page.getByTestId('thread-provider-badge').waitFor();
       assert.equal(
         await page.getByTestId('thread-provider-badge').textContent(),
         'Magpie · Claude',
       );
 
-      // Open NewSession again -> explicitly switch back to Native -> submit -> verify created session is Native!
-      await page.getByRole('button', { name: '新建', exact: true }).click();
-      await newSessionDialog.waitFor();
-      await newSessionDialog.getByTestId('new-session-exec-trigger').click();
+      // Return to Home Composer again -> explicitly switch back to Native -> submit -> verify created session is Native!
+      await page.getByTestId('sidebar-new-chat').click();
+      await homeComposer.waitFor();
+      await homeComposer.getByTestId('new-session-exec-trigger').click();
       await page.getByTestId('exec-runtime-codex').click();
       await page.getByTestId('provider-option-native').click();
       assert.equal(
@@ -1702,11 +1701,11 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
         'true',
       );
       await page.getByRole('button', { name: '完成配置' }).click();
-      const dirInput2 = newSessionDialog.locator('input[aria-label="本机工作目录"]');
+      const dirInput2 = homeComposer.locator('input[aria-label="本机工作目录"]');
       await dirInput2.fill(projectDir);
       await dirInput2.press('Escape');
-      await newSessionDialog.getByLabel('首条消息').fill('UI 手动切回原生新建 Codex 会话');
-      await newSessionDialog.getByRole('button', { name: '创建并发送' }).click();
+      await homeComposer.getByLabel('首条消息').fill('UI 手动切回原生新建 Codex 会话');
+      await homeComposer.getByRole('button', { name: '创建并发送' }).click();
 
       // Wait for navigation to the newly created native Codex session and confirm NO proxy badge
       await page.waitForFunction(() => location.hash.includes('codex-created-'));
