@@ -326,6 +326,7 @@ const [pluginTypes] = generateDtsBundle(
 await writeFile(join(pluginPkg, 'dist/index.d.ts'), pluginTypes);
 await cp(join(pluginRoot, 'dist/web'), join(pluginPkg, 'web'), { recursive: true });
 await copyFile(join(pluginRoot, 'SKILL.md'), join(pluginPkg, 'SKILL.md'));
+await copyFile(join(pluginRoot, 'README.md'), join(pluginPkg, 'README.md'));
 await writeFile(
   join(pluginPkg, 'package.json'),
   JSON.stringify(
@@ -333,6 +334,8 @@ await writeFile(
       name: pluginManifest.name,
       version,
       license: pluginManifest.license,
+      description:
+        'Official PierPlugin v1 capability plugin for AI Pier: recursive Matters, inherited shared memory, session roster index, and multi-coordinator delegation',
       type: 'module',
       pierWeb: '../web/',
       exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },

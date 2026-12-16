@@ -85,7 +85,7 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-插槽还包括 `session.header.actions`、`new-session.fields` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
+插槽还包括 `session.header.actions`、`new-session.fields` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式，避免插件重复手写会话行。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';
@@ -95,4 +95,4 @@ const hub = createPierHub({ stateDir, plugins: [createMattersPlugin()] });
 const workspace = await new MattersClient(client).mattersWorkspace();
 ```
 
-嵌入式 Hub 只使用显式传入的插件。源码运行前执行 `pnpm build`。插件只依赖公开包与通用库。执行 `pnpm pack:distribution` 生成独立压缩包，包含 Node ESM、声明、浏览器资源、Skill 和许可证。发布前用空目录验证无插件、安装、重启后直接访问、两种工具权限、访客隔离、卸载和旧数据迁移。
+嵌入式 Hub 只使用显式传入的插件。源码运行前执行 `pnpm build`。插件只依赖公开包与通用库。执行 `pnpm pack:distribution` 生成独立压缩包，包含 Node ESM、声明、浏览器资源、Skill、README 和许可证。发布前用空目录验证无插件、安装、重启后直接访问、两种工具权限、访客隔离、卸载、旧数据迁移，以及桌面端与移动端浅/深色真实截图目视检查。

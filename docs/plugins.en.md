@@ -85,7 +85,7 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-Other slots are `session.header.actions`, `new-session.fields` and `overlay`. Retain the mounted node and update it via `update(context)`. A field calls `context.setPluginData(value)` to write its own key or passes undefined to clear it. Use `request`, `getState`, `subscribe`, `selectSession`, `openNewSession` and `refreshCatalog` for workspace interactions. Call `invalidate()` when plugin state changes. Register bubble text and pills via `registerBubbleTransformer`, session scores and labels via `registerMentionRanker`, and grouped `hiddenSessionIds` via `registerSidebarPartitioner`.
+Other slots are `session.header.actions`, `new-session.fields` and `overlay`. Retain the mounted node and update it via `update(context)`. When rendering grouped session lists inside `sidebar.top`, call `context.mountSessionRow(li, { session, pills, indent })` to reuse the host's native `AgentLogo`, compact timestamps, activity/MCP/device badges and light/dark styles instead of duplicating session-row markup. A field calls `context.setPluginData(value)` to write its own key or passes undefined to clear it. Use `request`, `getState`, `subscribe`, `selectSession`, `openNewSession` and `refreshCatalog` for workspace interactions. Call `invalidate()` when plugin state changes. Register bubble text and pills via `registerBubbleTransformer`, session scores and labels via `registerMentionRanker`, and grouped `hiddenSessionIds` via `registerSidebarPartitioner`.
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';
@@ -95,4 +95,4 @@ const hub = createPierHub({ stateDir, plugins: [createMattersPlugin()] });
 const workspace = await new MattersClient(client).mattersWorkspace();
 ```
 
-Embedded Hubs use explicitly supplied plugins. Run `pnpm build` before using the source module. Depend on public packages and common libraries only. Run `pnpm pack:distribution` to produce an independent tarball with Node ESM, declarations, browser assets, Skill and license. Verify empty startup, installation, direct consumption after restart, both access modes, guest isolation, removal and migration in isolated directories.
+Embedded Hubs use explicitly supplied plugins. Run `pnpm build` before using the source module. Depend on public packages and common libraries only. Run `pnpm pack:distribution` to produce an independent tarball with Node ESM, declarations, browser assets, Skill, README and license. Before publishing, verify empty startup, installation, direct consumption after restart, both access modes, guest isolation, removal, data migration, and visual desktop/mobile screenshots in both light and dark themes.
