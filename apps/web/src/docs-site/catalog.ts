@@ -1,6 +1,6 @@
 import type { UiLocale } from '../i18n.tsx';
 
-export type DocSlug =
+export type BuiltinDocSlug =
   | 'quick-start'
   | 'workspace'
   | 'plugins'
@@ -14,15 +14,50 @@ export type DocSlug =
   | 'hub-platform'
   | 'development';
 
-export interface DocNavItem {
-  slug: DocSlug;
-  group: 'start' | 'multidevice' | 'customize' | 'platform';
-  title: Record<UiLocale, string>;
-  summary: Record<UiLocale, string>;
-  githubPath: Record<UiLocale, string>;
+export type DocSlug = string;
+
+export type BuiltinDocGroupId = 'start' | 'multidevice' | 'customize' | 'platform';
+export type DocGroupId = string;
+export type OverlayPosition = 'start' | 'end';
+
+export interface DocGroup {
+  id: DocGroupId;
+  label: Record<UiLocale, string>;
 }
 
-export const docGroups: Array<{ id: DocNavItem['group']; label: Record<UiLocale, string> }> = [
+export interface DocNavItem {
+  slug: DocSlug;
+  group: DocGroupId;
+  title: Record<UiLocale, string>;
+  summary: Record<UiLocale, string>;
+  githubPath?: Record<UiLocale, string>;
+  sourceUrl?: Record<UiLocale, string>;
+}
+
+export interface OverlayDocGroup extends DocGroup {
+  position?: OverlayPosition;
+}
+
+export interface OverlayDocItem {
+  slug: DocSlug;
+  group: DocGroupId;
+  title: Record<UiLocale, string>;
+  summary: Record<UiLocale, string>;
+  sourceUrl?: Record<UiLocale, string>;
+}
+
+export interface OverlayQuickStartTab extends QuickStartTab {
+  position?: OverlayPosition;
+}
+
+export interface DocsOverlayManifest {
+  siteBadge?: Record<UiLocale, string>;
+  extraGroups?: OverlayDocGroup[];
+  extraDocs?: OverlayDocItem[];
+  extraQuickStartTabs?: OverlayQuickStartTab[];
+}
+
+export const docGroups: readonly DocGroup[] = [
   { id: 'start', label: { zh: '快速上手', en: 'Getting Started' } },
   { id: 'multidevice', label: { zh: '多设备集中与组网', en: 'Multi-Device & Networking' } },
   { id: 'customize', label: { zh: '自主定制与扩展', en: 'Customization & Extensions' } },
@@ -193,9 +228,9 @@ export const mdFilenameToSlug: Record<string, DocSlug> = {
 export interface QuickStartTab {
   id: string;
   label: Record<UiLocale, string>;
-  note: Record<UiLocale, string>;
+  note?: Record<UiLocale, string>;
   code: Record<UiLocale, string>;
-  docSlug: DocSlug;
+  docSlug?: DocSlug;
 }
 
 export const quickStartTabs: readonly QuickStartTab[] = [
@@ -534,3 +569,156 @@ export const packageMatrix: Array<{
     slug: 'runtime-extensions',
   },
 ];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readLocalizedText(
+  value: unknown,
+  allowEmpty = false,
+): Record<UiLocale, string> | undefined {
+  if (typeof value === 'string') {
+    if (!allowEmpty && !value.trim()) return undefined;
+    return { zh: value, en: value };
+  }
+  if (!isRecord(value)) return undefined;
+  const rawZh = typeof value.zh === 'string' ? value.zh : undefined;
+  const rawEn = typeof value.en === 'string' ? value.en : undefined;
+  const zh = rawZh && rawZh.trim() ? rawZh : rawEn;
+  const en = rawEn && rawEn.trim() ? rawEn : rawZh;
+  if (!allowEmpty && (!zh?.trim() || !en?.trim())) return undefined;
+  return { zh: zh ?? '', en: en ?? '' };
+}
+
+function isHttpUrl(value: unknown): value is string {
+  return typeof value === 'string' && /^https?:\/\//i.test(value.trim());
+}
+
+function readLocalizedUrl(value: unknown): Record<UiLocale, string> | undefined {
+  if (isHttpUrl(value)) {
+    const trimmed = value.trim();
+    return { zh: trimmed, en: trimmed };
+  }
+  if (!isRecord(value)) return undefined;
+  const zh = isHttpUrl(value.zh) ? value.zh.trim() : undefined;
+  const en = isHttpUrl(value.en) ? value.en.trim() : undefined;
+  if (!zh && !en) return undefined;
+  return { zh: (zh ?? en)!, en: (en ?? zh)! };
+}
+
+function readPosition(value: unknown): OverlayPosition {
+  return value === 'end' ? 'end' : 'start';
+}
+
+export function sanitizeDocsOverlay(input: unknown): DocsOverlayManifest | null {
+  if (!isRecord(input)) return null;
+  const siteBadge = readLocalizedText(input.siteBadge);
+
+  const extraGroups: OverlayDocGroup[] = [];
+  if (Array.isArray(input.extraGroups)) {
+    for (const item of input.extraGroups) {
+      if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+      const label = readLocalizedText(item.label);
+      if (!label) continue;
+      extraGroups.push({ id: item.id.trim(), label, position: readPosition(item.position) });
+    }
+  }
+
+  const extraDocs: OverlayDocItem[] = [];
+  if (Array.isArray(input.extraDocs)) {
+    for (const item of input.extraDocs) {
+      if (
+        !isRecord(item) ||
+        typeof item.slug !== 'string' ||
+        !item.slug.trim() ||
+        typeof item.group !== 'string' ||
+        !item.group.trim()
+      ) {
+        continue;
+      }
+      const title = readLocalizedText(item.title);
+      if (!title) continue;
+      const summary = readLocalizedText(item.summary, true) ?? { zh: '', en: '' };
+      const sourceUrl = readLocalizedUrl(item.sourceUrl);
+      extraDocs.push({
+        slug: item.slug.trim(),
+        group: item.group.trim(),
+        title,
+        summary,
+        ...(sourceUrl ? { sourceUrl } : {}),
+      });
+    }
+  }
+
+  const extraQuickStartTabs: OverlayQuickStartTab[] = [];
+  if (Array.isArray(input.extraQuickStartTabs)) {
+    for (const item of input.extraQuickStartTabs) {
+      if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+      const label = readLocalizedText(item.label);
+      const code = readLocalizedText(item.code);
+      if (!label || !code) continue;
+      const note = readLocalizedText(item.note, true);
+      const docSlug =
+        typeof item.docSlug === 'string' && item.docSlug.trim() ? item.docSlug.trim() : undefined;
+      extraQuickStartTabs.push({
+        id: item.id.trim(),
+        label,
+        code,
+        ...(note ? { note } : {}),
+        ...(docSlug ? { docSlug } : {}),
+        position: readPosition(item.position),
+      });
+    }
+  }
+
+  return {
+    ...(siteBadge ? { siteBadge } : {}),
+    extraGroups,
+    extraDocs,
+    extraQuickStartTabs,
+  };
+}
+
+export function mergeDocGroups(overlay?: DocsOverlayManifest | null): readonly DocGroup[] {
+  const extraGroups = overlay?.extraGroups ?? [];
+  if (!extraGroups.length) return docGroups;
+  const startGroups = extraGroups.filter((group) => (group.position ?? 'start') !== 'end');
+  const endGroups = extraGroups.filter((group) => group.position === 'end');
+  return [...startGroups, ...docGroups, ...endGroups];
+}
+
+export function mergeDocCatalog(overlay?: DocsOverlayManifest | null): readonly DocNavItem[] {
+  const extraDocs = overlay?.extraDocs ?? [];
+  if (!extraDocs.length) return docCatalog;
+  const extraGroups = overlay?.extraGroups ?? [];
+  const startGroupOrder = extraGroups
+    .filter((group) => (group.position ?? 'start') !== 'end')
+    .map((group) => group.id);
+  const endGroupOrder = extraGroups
+    .filter((group) => group.position === 'end')
+    .map((group) => group.id);
+  const startGroupSet = new Set(startGroupOrder);
+  const endGroupSet = new Set(endGroupOrder);
+
+  const startDocs = startGroupOrder.flatMap((groupId) =>
+    extraDocs.filter((doc) => doc.group === groupId),
+  );
+  const builtinGroupExtraDocs = extraDocs.filter(
+    (doc) => !startGroupSet.has(doc.group) && !endGroupSet.has(doc.group),
+  );
+  const endDocs = endGroupOrder.flatMap((groupId) =>
+    extraDocs.filter((doc) => doc.group === groupId),
+  );
+  return [...startDocs, ...docCatalog, ...builtinGroupExtraDocs, ...endDocs];
+}
+
+export function mergeQuickStartTabs(
+  overlay?: DocsOverlayManifest | null,
+): readonly QuickStartTab[] {
+  const extraTabs = overlay?.extraQuickStartTabs ?? [];
+  if (!extraTabs.length) return quickStartTabs;
+  const startTabs = extraTabs.filter((tab) => (tab.position ?? 'start') !== 'end');
+  const endTabs = extraTabs.filter((tab) => tab.position === 'end');
+  return [...startTabs, ...quickStartTabs, ...endTabs];
+}

@@ -32,6 +32,14 @@ pnpm --filter @ai-pier/vue pack:portable
 pnpm build:pages
 ```
 
+如需在不 Fork 仓库的前提下叠加团队自定义章节、首页快捷 Tab、徽标与配图，可通过 `--docs-overlay` 指定包含 `overlay.json` 的目录或单个 JSON 文件路径：
+
+```sh
+node apps/web/build.mjs dist/team-docs --showcase --base / --no-sourcemaps --docs-overlay ./team-overlay
+```
+
+`overlay.json` 支持 `siteBadge`、`extraGroups`（`position: "start" | "end"`）、`extraDocs`（相对路径 Markdown 与可选 `sourceUrl`）、`extraQuickStartTabs` 与 `extraImagesDir`，构建时会自动合并写入 `docs-bundle.json`、`docs-overlay.json` 与 `images/` 且不泄露本机绝对路径。
+
 ## 免密发布与协作者自助发包
 
 主仓 `ai-pier/pier` 与运行时扩展仓 `ai-pier/runtime-extensions` 均已接入 npmjs **GitHub Actions OIDC Trusted Publishing**（启用 `id-token: write` 与 `npm publish --provenance` Sigstore 溯源签名），彻底脱离个人 npm 账号绑定：

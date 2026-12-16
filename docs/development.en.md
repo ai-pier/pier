@@ -167,6 +167,14 @@ To build the standalone zero-dependency static showcase for GitHub Pages (automa
 pnpm build:pages
 ```
 
+To overlay team-specific guides, quick-start tabs, site badge, and images onto the static docs portal without forking the repository, pass `--docs-overlay` pointing to a directory containing `overlay.json` (or a direct JSON file path):
+
+```sh
+node apps/web/build.mjs dist/team-docs --showcase --base / --no-sourcemaps --docs-overlay ./team-overlay
+```
+
+`overlay.json` supports `siteBadge`, `extraGroups` (`position: "start" | "end"`), `extraDocs` (relative Markdown files and optional `sourceUrl`), `extraQuickStartTabs`, and `extraImagesDir`, merging them into `docs-bundle.json`, `docs-overlay.json`, and `images/` without exposing local filesystem paths.
+
 ## Debugging Commands
 
 ```sh
