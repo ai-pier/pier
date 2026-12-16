@@ -18,7 +18,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
-import type { FileLinkRef } from '@ai-pier/react';
+import { UserBubbleMarkdown, type FileLinkRef } from '@ai-pier/react';
 import {
   historyLimits,
   type Agent,
@@ -64,6 +64,7 @@ import {
   loadMeshEdges,
   saveAttentionDismissals,
   saveMeshEdges,
+  useEditorMarkdown,
   useSendMode,
   useTheme,
   type MeshEdge,
@@ -100,6 +101,7 @@ type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, SessionL
 function SessionThreadPane({
   api,
   sendMode,
+  editorMarkdown,
   theme,
   lifecycle,
   toolBodyLoader,
@@ -126,6 +128,7 @@ function SessionThreadPane({
 }: {
   api: PierClient;
   sendMode: TurnDelivery['mode'];
+  editorMarkdown: boolean;
   theme: ThemeMode;
   lifecycle: WorkspaceLifecycle;
   toolBodyLoader: { readToolBody(id: string, ref: ToolBodyRef): Promise<any> };
@@ -322,6 +325,7 @@ function SessionThreadPane({
               <Composer
                 id={selected}
                 sendMode={sendMode}
+                editorMarkdown={editorMarkdown}
                 detail={transcript}
                 sessions={catalogSessions}
                 photosInThread={submissionView.photosInThread}
@@ -424,6 +428,7 @@ function Workspace({
   const cache = useQueryClient();
   const { theme, toggle: toggleTheme } = useTheme();
   const sendMode = useSendMode();
+  const editorMarkdown = useEditorMarkdown();
   const lifecycle = useMemo(
     () => createPierLifecycle(api, cache, { scope: pierCacheScope }),
     [api, cache],
@@ -886,6 +891,7 @@ function Workspace({
         <SessionThreadPane
           api={api}
           sendMode={sendMode.mode}
+          editorMarkdown={editorMarkdown.enabled}
           theme={theme}
           lifecycle={lifecycle}
           toolBodyLoader={toolBodyLoader}
@@ -919,234 +925,241 @@ function Workspace({
   );
 
   return (
-    <PluginProvider
-      api={demo ? undefined : api}
-      state={{
-        sessions,
-        selectedSessionId: selected,
-        catalogRevision: catalogData?.catalog?.revision,
-        dismissals,
-      }}
-      actions={{
-        selectSession: openInConsole,
-        refreshCatalog: refresh,
-        openSidePaneTab: openPluginSideTab,
-        openWorkspaceView: selectView,
-        openNewSession(opts) {
-          closeSidePane();
-          setCreationPreset(opts?.enableMcp ? 'mesh' : 'standard');
-          setCreationSeed({ pluginData: opts?.pluginData, text: opts?.titleHint });
-          setCreating(true);
-        },
-      }}
-    >
-      <div className="app-frame">
-        {view !== 'settings' && (
-          <CommandBar
-            view={view}
-            onChangeView={selectView}
-            sessions={sessions}
-            dismissals={dismissals}
-            demo={!!demo}
-            theme={theme}
-            onToggleTheme={toggleTheme}
-            onOpenDevices={() => setShowDevices(true)}
-            onOpenProviders={() => setShowProviders(true)}
-            onOpenProtocol={() => setShowProtocol(true)}
-            onJumpAttention={jumpToAttention}
-          />
-        )}
-
-        <div className="app-main">
-          {demo && (view === 'console' || view === 'mesh') && (
-            <ShowcaseGuide
-              view={view === 'mesh' ? 'mesh' : 'console'}
-              onSelectView={selectView}
-              onOpenProtocol={() => setShowProtocol(true)}
-            />
-          )}
-
-          {view === 'plugins' && (
-            <main className="workspace-page" aria-label={isEn ? 'Plugins' : '插件管理'}>
-              <div className="page-content">
-                <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
-                <PluginManager api={api} />
-              </div>
-            </main>
-          )}
-          {view === 'settings' && (
-            <SettingsPage
-              sendMode={sendMode}
+    <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
+      <PluginProvider
+        api={demo ? undefined : api}
+        state={{
+          sessions,
+          selectedSessionId: selected,
+          catalogRevision: catalogData?.catalog?.revision,
+          dismissals,
+        }}
+        actions={{
+          selectSession: openInConsole,
+          refreshCatalog: refresh,
+          openSidePaneTab: openPluginSideTab,
+          openWorkspaceView: selectView,
+          openNewSession(opts) {
+            closeSidePane();
+            setCreationPreset(opts?.enableMcp ? 'mesh' : 'standard');
+            setCreationSeed({ pluginData: opts?.pluginData, text: opts?.titleHint });
+            setCreating(true);
+          },
+        }}
+      >
+        <div className="app-frame">
+          {view !== 'settings' && (
+            <CommandBar
+              view={view}
+              onChangeView={selectView}
+              sessions={sessions}
+              dismissals={dismissals}
+              demo={!!demo}
               theme={theme}
               onToggleTheme={toggleTheme}
-              onBack={() => (history.state?.fromWorkspace ? history.back() : selectView('console'))}
-              onOpenPlugins={demo ? undefined : () => selectView('plugins')}
+              onOpenDevices={() => setShowDevices(true)}
+              onOpenProviders={() => setShowProviders(true)}
+              onOpenProtocol={() => setShowProtocol(true)}
+              onJumpAttention={jumpToAttention}
             />
           )}
 
-          <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
-            <div
-              className={
-                'shell' +
-                (locationId ? ' has-selection' : '') +
-                (sidePaneOpen ? ' has-side-pane' : '')
-              }
-            >
-              <Sidebar
-                sessions={sessions}
-                selected={selected}
-                onPick={navigate}
-                issues={catalogData?.issues ?? []}
-                loading={catalog.isPending}
-                failure={
-                  catalog.error || refreshCatalog.error
-                    ? problem(catalog.error ?? refreshCatalog.error)
-                    : ''
-                }
-                refresh={refresh}
-                refreshing={refreshCatalog.isPending}
-                create={() => {
-                  setCreationSeed(undefined);
-                  setCreationPreset('standard');
-                  setCreating(true);
-                }}
-                providerLabels={providerLabels}
-                dismissals={dismissals}
-                attentionError={attentionError}
-                onDismissAttention={dismissAttention}
-                onRestoreAttention={restoreAttention}
-                demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
-                demoControls={demoControls}
-                forcedTriage={forcedTriage}
-                onClearForcedTriage={() => setForcedTriage(undefined)}
+          <div className="app-main">
+            {demo && (view === 'console' || view === 'mesh') && (
+              <ShowcaseGuide
+                view={view === 'mesh' ? 'mesh' : 'console'}
+                onSelectView={selectView}
+                onOpenProtocol={() => setShowProtocol(true)}
               />
-              <div className="shell-workspace">
-                <SessionThreadPane
-                  api={api}
-                  sendMode={sendMode.mode}
-                  theme={theme}
-                  lifecycle={lifecycle}
-                  toolBodyLoader={toolBodyLoader}
+            )}
+
+            {view === 'plugins' && (
+              <main className="workspace-page" aria-label={isEn ? 'Plugins' : '插件管理'}>
+                <div className="page-content">
+                  <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
+                  <PluginManager api={api} />
+                </div>
+              </main>
+            )}
+            {view === 'settings' && (
+              <SettingsPage
+                sendMode={sendMode}
+                editorMarkdown={editorMarkdown}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onBack={() =>
+                  history.state?.fromWorkspace ? history.back() : selectView('console')
+                }
+                onOpenPlugins={demo ? undefined : () => selectView('plugins')}
+              />
+            )}
+
+            <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
+              <div
+                className={
+                  'shell' +
+                  (locationId ? ' has-selection' : '') +
+                  (sidePaneOpen ? ' has-side-pane' : '')
+                }
+              >
+                <Sidebar
+                  sessions={sessions}
                   selected={selected}
-                  catalogSessions={sessions}
-                  catalogData={catalogData}
-                  providerLabels={providerLabels}
-                  dismissals={dismissals}
-                  onDismissAttention={dismissAttention}
-                  disconnected={disconnected}
-                  onRefresh={refresh}
-                  demo={demo}
-                  onOpenMesh={demo ? openInMesh : undefined}
-                  onShare={demo ? undefined : setShareTarget}
-                  onManageProviders={() => setShowProviders(true)}
-                  onPreviewSession={openSessionSideTab}
-                  onOpenFile={openArtifactTab}
-                  onMentionSent={handleMentionSent}
-                  shortcutsActive={mainShortcutsActive}
-                  onActivatePane={() => setActivePane('main')}
-                  sidePaneTriggers={
-                    <PluginSidePaneTriggers
-                      session={selectedSession}
-                      locale={locale}
-                      theme={theme}
-                      openEntries={sidePaneEntries}
-                      activeTabId={activeSideTabId}
-                      onOpenPluginTab={openPluginSideTab}
-                    />
+                  onPick={navigate}
+                  issues={catalogData?.issues ?? []}
+                  loading={catalog.isPending}
+                  failure={
+                    catalog.error || refreshCatalog.error
+                      ? problem(catalog.error ?? refreshCatalog.error)
+                      : ''
                   }
-                  onSwitchRuntime={(seed) => {
-                    setCreationSeed(seed);
+                  refresh={refresh}
+                  refreshing={refreshCatalog.isPending}
+                  create={() => {
+                    setCreationSeed(undefined);
                     setCreationPreset('standard');
                     setCreating(true);
                   }}
+                  providerLabels={providerLabels}
+                  dismissals={dismissals}
+                  attentionError={attentionError}
+                  onDismissAttention={dismissAttention}
+                  onRestoreAttention={restoreAttention}
+                  demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
+                  demoControls={demoControls}
+                  forcedTriage={forcedTriage}
+                  onClearForcedTriage={() => setForcedTriage(undefined)}
+                />
+                <div className="shell-workspace">
+                  <SessionThreadPane
+                    api={api}
+                    sendMode={sendMode.mode}
+                    editorMarkdown={editorMarkdown.enabled}
+                    theme={theme}
+                    lifecycle={lifecycle}
+                    toolBodyLoader={toolBodyLoader}
+                    selected={selected}
+                    catalogSessions={sessions}
+                    catalogData={catalogData}
+                    providerLabels={providerLabels}
+                    dismissals={dismissals}
+                    onDismissAttention={dismissAttention}
+                    disconnected={disconnected}
+                    onRefresh={refresh}
+                    demo={demo}
+                    onOpenMesh={demo ? openInMesh : undefined}
+                    onShare={demo ? undefined : setShareTarget}
+                    onManageProviders={() => setShowProviders(true)}
+                    onPreviewSession={openSessionSideTab}
+                    onOpenFile={openArtifactTab}
+                    onMentionSent={handleMentionSent}
+                    shortcutsActive={mainShortcutsActive}
+                    onActivatePane={() => setActivePane('main')}
+                    sidePaneTriggers={
+                      <PluginSidePaneTriggers
+                        session={selectedSession}
+                        locale={locale}
+                        theme={theme}
+                        openEntries={sidePaneEntries}
+                        activeTabId={activeSideTabId}
+                        onOpenPluginTab={openPluginSideTab}
+                      />
+                    }
+                    onSwitchRuntime={(seed) => {
+                      setCreationSeed(seed);
+                      setCreationPreset('standard');
+                      setCreating(true);
+                    }}
+                  />
+                  {sidePaneElement}
+                </div>
+              </div>
+            </Activity>
+
+            {demo && view === 'mesh' && (
+              <div className="shell-workspace">
+                <MeshView
+                  client={api}
+                  sessions={sessions}
+                  edges={meshEdges}
+                  onAddEdge={addMeshEdge}
+                  initialFocusId={meshFocusId}
+                  onInspectThread={openSessionSideTab}
+                  onOpenInConsole={openInConsole}
+                  onCreateSession={() => {
+                    setCreationSeed(undefined);
+                    setCreationPreset('mesh');
+                    setCreating(true);
+                  }}
+                  demo={!!demo}
                 />
                 {sidePaneElement}
               </div>
-            </div>
-          </Activity>
+            )}
 
-          {demo && view === 'mesh' && (
-            <div className="shell-workspace">
-              <MeshView
-                client={api}
-                sessions={sessions}
-                edges={meshEdges}
-                onAddEdge={addMeshEdge}
-                initialFocusId={meshFocusId}
-                onInspectThread={openSessionSideTab}
-                onOpenInConsole={openInConsole}
-                onCreateSession={() => {
-                  setCreationSeed(undefined);
-                  setCreationPreset('mesh');
-                  setCreating(true);
-                }}
-                demo={!!demo}
+            {view !== 'console' && view !== 'mesh' && view !== 'plugins' && view !== 'settings' && (
+              <PluginWorkspaceViewOutlet
+                viewKey={view}
+                locale={locale}
+                theme={theme}
+                onSelectSession={openInConsole}
+                onOpenSidePaneTab={openPluginSideTab}
+                onNavigateView={selectView}
+                sidePaneElement={sidePaneElement}
               />
-              {sidePaneElement}
-            </div>
+            )}
+          </div>
+
+          {shareTarget && (
+            <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
           )}
 
-          {view !== 'console' && view !== 'mesh' && view !== 'plugins' && view !== 'settings' && (
-            <PluginWorkspaceViewOutlet
-              viewKey={view}
-              locale={locale}
-              theme={theme}
-              onSelectSession={openInConsole}
-              onOpenSidePaneTab={openPluginSideTab}
-              onNavigateView={selectView}
-              sidePaneElement={sidePaneElement}
+          {showProtocol && (
+            <ProtocolDrawer
+              view={view === 'mesh' ? 'mesh' : 'console'}
+              onClose={() => setShowProtocol(false)}
+            />
+          )}
+
+          {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
+
+          {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
+
+          <PluginSlot name="overlay" context={{}} />
+
+          {creating && (
+            <NewSession
+              client={api}
+              sessions={sessions}
+              editorMarkdown={editorMarkdown.enabled}
+              demo={!!demo}
+              initialPreset={creationPreset}
+              initialDeviceId={creationSeed?.deviceId}
+              initialAgent={creationSeed?.agent}
+              preferredAgent={selectedSession?.agent}
+              preferredPermissionMode={selectedDetailData?.replySelection?.permissionMode}
+              initialText={creationSeed?.text}
+              initialPluginData={creationSeed?.pluginData}
+              initialCwd={
+                creationSeed?.cwd ??
+                (selectedSession?.device ? undefined : selectedSession?.cwd) ??
+                sessions.find((item) => !item.device && item.cwd)?.cwd ??
+                ''
+              }
+              close={() => {
+                setCreationSeed(undefined);
+                setCreating(false);
+              }}
+              onManageProviders={() => setShowProviders(true)}
+              onCreated={() => {
+                setCreationSeed(undefined);
+                if (view !== 'console') selectView('console');
+              }}
             />
           )}
         </div>
-
-        {shareTarget && (
-          <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
-        )}
-
-        {showProtocol && (
-          <ProtocolDrawer
-            view={view === 'mesh' ? 'mesh' : 'console'}
-            onClose={() => setShowProtocol(false)}
-          />
-        )}
-
-        {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
-
-        {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
-
-        <PluginSlot name="overlay" context={{}} />
-
-        {creating && (
-          <NewSession
-            client={api}
-            sessions={sessions}
-            demo={!!demo}
-            initialPreset={creationPreset}
-            initialDeviceId={creationSeed?.deviceId}
-            initialAgent={creationSeed?.agent}
-            preferredAgent={selectedSession?.agent}
-            preferredPermissionMode={selectedDetailData?.replySelection?.permissionMode}
-            initialText={creationSeed?.text}
-            initialPluginData={creationSeed?.pluginData}
-            initialCwd={
-              creationSeed?.cwd ??
-              (selectedSession?.device ? undefined : selectedSession?.cwd) ??
-              sessions.find((item) => !item.device && item.cwd)?.cwd ??
-              ''
-            }
-            close={() => {
-              setCreationSeed(undefined);
-              setCreating(false);
-            }}
-            onManageProviders={() => setShowProviders(true)}
-            onCreated={() => {
-              setCreationSeed(undefined);
-              if (view !== 'console') selectView('console');
-            }}
-          />
-        )}
-      </div>
-    </PluginProvider>
+      </PluginProvider>
+    </UserBubbleMarkdown.Provider>
   );
 }
 

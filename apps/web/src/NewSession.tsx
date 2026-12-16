@@ -15,6 +15,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import { agentName, navigate, problem, saveDraft } from './environment.ts';
 import { Icon } from './Icon.tsx';
 import { useDictation } from './useDictation.tsx';
+import { MarkdownEditor, type EditorHandle } from './MarkdownEditor.tsx';
 import { ExecutionPanel, type RuntimeChoice } from './ExecutionPanel.tsx';
 import { DirectoryPicker, type RecentDirectory } from './DirectoryPicker.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
@@ -142,6 +143,7 @@ function aggregateRecentDirs(sessions: readonly Session[], deviceId: string): Re
 export function NewSession({
   client,
   sessions = [],
+  editorMarkdown = true,
   initialCwd,
   initialDeviceId,
   initialAgent,
@@ -157,6 +159,7 @@ export function NewSession({
 }: {
   client: PierClient;
   sessions?: readonly Session[];
+  editorMarkdown?: boolean;
   initialCwd: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
@@ -316,7 +319,7 @@ export function NewSession({
   const [error, setError] = useState('');
   const request = useRef(pending.current?.requestId ?? crypto.randomUUID());
   const pendingFiles = useRef(false);
-  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const promptRef = useRef<EditorHandle>(null);
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const voice = useDictation(
     promptRef,
@@ -331,6 +334,11 @@ export function NewSession({
 
   const sessionsById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
   const selectedMentionIds = useMemo(() => new Set(mentions.map((m) => m.sessionId)), [mentions]);
+  const mentionTitles = useMemo(
+    () =>
+      mentions.map((m) => m.title || sessionsById.get(m.sessionId)?.title || '').filter(Boolean),
+    [mentions, sessionsById],
+  );
   const hasMentionSupport = sessions.length > 0;
   const inlineCandidates = useMemo(
     () =>
@@ -347,13 +355,14 @@ export function NewSession({
   );
 
   function pickMention(target: Session) {
-    const caret = promptRef.current?.selectionStart ?? text.length;
+    const caret = promptRef.current?.getCaret() ?? text.length;
     const { nextText, nextCaret } = insertMentionIntoText(
       text,
       mentionRange,
       caret,
       target.title || target.id,
     );
+    promptRef.current?.queueCaret(nextCaret);
     setText(nextText);
     setMentions((prev) =>
       prev.some((m) => m.sessionId === target.id)
@@ -364,12 +373,7 @@ export function NewSession({
     setMentionButtonOpen(false);
     setMentionIndex(0);
     changed();
-    requestAnimationFrame(() => {
-      if (promptRef.current) {
-        promptRef.current.focus();
-        promptRef.current.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
+    promptRef.current?.focus();
   }
 
   function removeMention(targetSessionId: string) {
@@ -661,14 +665,19 @@ export function NewSession({
             <label className="sr-only" htmlFor="new-session-prompt">
               首条消息
             </label>
-            <textarea
+            <MarkdownEditor
               ref={promptRef}
+              markdown={editorMarkdown}
+              variant="modal"
               id="new-session-prompt"
-              aria-label="首条消息"
+              ariaLabel="首条消息"
               rows={4}
               value={voice.text}
               readOnly={voice.active}
               disabled={busy}
+              acceptsFiles={!deviceId}
+              submitOnEnter={false}
+              mentionTitles={mentionTitles}
               placeholder={
                 voice.active
                   ? ''
@@ -676,9 +685,7 @@ export function NewSession({
                     ? '输入消息… 输入 @ 可提及关联会话'
                     : '输入任务或指令，输入 @ 可提及会话，也可粘贴图片…'
               }
-              onChange={(event) => {
-                const nextText = event.target.value;
-                const caret = event.currentTarget.selectionStart ?? nextText.length;
+              onChange={(nextText, caret) => {
                 setText(nextText);
                 changed();
                 if (hasMentionSupport) {
@@ -690,52 +697,43 @@ export function NewSession({
                   }
                 }
               }}
-              onClick={(event) => {
+              onSelectionChange={(currentText, caret) => {
                 if (!hasMentionSupport) return;
-                const caret =
-                  event.currentTarget.selectionStart ?? event.currentTarget.value.length;
-                setMentionRange(findActiveMentionQuery(event.currentTarget.value, caret));
+                setMentionRange(findActiveMentionQuery(currentText, caret));
               }}
-              onKeyDown={(event) => {
-                if (mentionRange && hasMentionSupport) {
-                  if (event.key === 'ArrowDown' && inlineCandidates.length) {
-                    event.preventDefault();
-                    setMentionIndex((prev) => (prev + 1) % inlineCandidates.length);
-                    return;
-                  }
-                  if (event.key === 'ArrowUp' && inlineCandidates.length) {
-                    event.preventDefault();
-                    setMentionIndex(
-                      (prev) => (prev - 1 + inlineCandidates.length) % inlineCandidates.length,
-                    );
-                    return;
-                  }
-                  if (
-                    (event.key === 'Enter' || event.key === 'Tab') &&
-                    !event.nativeEvent.isComposing &&
-                    inlineCandidates.length > 0
-                  ) {
-                    event.preventDefault();
-                    const picked =
-                      inlineCandidates[Math.min(mentionIndex, inlineCandidates.length - 1)];
-                    if (picked) pickMention(picked);
-                    return;
-                  }
-                  if (event.key === 'Escape') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setMentionRange(null);
-                    return;
-                  }
+              onSubmit={() => void submit()}
+              onMentionKeyDown={(event) => {
+                if (!mentionRange || !hasMentionSupport) return false;
+                if (event.key === 'ArrowDown' && inlineCandidates.length) {
+                  event.preventDefault();
+                  setMentionIndex((prev) => (prev + 1) % inlineCandidates.length);
+                  return true;
+                }
+                if (event.key === 'ArrowUp' && inlineCandidates.length) {
+                  event.preventDefault();
+                  setMentionIndex(
+                    (prev) => (prev - 1 + inlineCandidates.length) % inlineCandidates.length,
+                  );
+                  return true;
                 }
                 if (
-                  !event.nativeEvent.isComposing &&
-                  event.key === 'Enter' &&
-                  (event.metaKey || event.ctrlKey)
+                  (event.key === 'Enter' || event.key === 'Tab') &&
+                  !event.isComposing &&
+                  inlineCandidates.length > 0
                 ) {
                   event.preventDefault();
-                  void submit();
+                  const picked =
+                    inlineCandidates[Math.min(mentionIndex, inlineCandidates.length - 1)];
+                  if (picked) pickMention(picked);
+                  return true;
                 }
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setMentionRange(null);
+                  return true;
+                }
+                return false;
               }}
             />
             {hasMentionSupport && (

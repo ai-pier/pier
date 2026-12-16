@@ -1,12 +1,28 @@
-import { createContext, useContext } from 'react';
+import {
+  createContext,
+  Fragment,
+  isValidElement,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import type { BubblePresentation } from '@ai-pier/core/plugin';
+import { parseMentionEnvelope, type Message, type ParsedSessionMention } from '@ai-pier/core';
+import { HighlightedCode } from './HighlightedCode.tsx';
+import { cardReply } from './rich-content/action.ts';
+import { Disclosure } from './Steps.tsx';
+import { webLink } from './view-data.ts';
+
 export const BubbleTransformer = createContext<(text: string) => BubblePresentation>((text) => ({
   text,
 }));
-import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { parseMentionEnvelope, type Message, type ParsedSessionMention } from '@ai-pier/core';
-import { cardReply } from './rich-content/action.ts';
-import { Disclosure } from './Steps.tsx';
+
+export const UserBubbleMarkdown = createContext(false);
 
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',
@@ -21,6 +37,7 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
   hourCycle: 'h23',
 });
+
 function Stamp({ at, pinned }: { at: string; pinned: boolean }) {
   const d = new Date(at);
   if (!Number.isFinite(d.getTime())) return null;
@@ -42,23 +59,72 @@ function mentionTooltip(mention: ParsedSessionMention): string {
   return parts.join('\n');
 }
 
-function renderInlineMentions(
-  body: string,
-  mentions: readonly ParsedSessionMention[],
-  onOpenMention?: (mention: ParsedSessionMention) => void,
-): { nodes: ReactNode; matchedIds: Set<string> } {
-  const matchedIds = new Set<string>();
-  const named = mentions.filter((m) => m.title.trim().length > 0);
-  if (!body || !named.length) return { nodes: body, matchedIds };
+interface MentionMatcher {
+  byToken: ReadonlyMap<string, ParsedSessionMention>;
+  source: string;
+}
 
+function buildMentionMatcher(mentions: readonly ParsedSessionMention[]): MentionMatcher | null {
+  const named = mentions.filter((m) => m.title.trim().length > 0);
+  if (!named.length) return null;
   // Sort longest title first so prefix overlaps resolve to the most specific title.
   const ordered = [...named].sort((a, b) => b.title.length - a.title.length);
   const byToken = new Map<string, ParsedSessionMention>();
+  const tokens: string[] = [];
   for (const item of ordered) {
     const token = '@' + item.title;
-    if (!byToken.has(token)) byToken.set(token, item);
+    if (!byToken.has(token)) {
+      byToken.set(token, item);
+      tokens.push(escapeRegex(token));
+    }
   }
-  const pattern = new RegExp(ordered.map((item) => escapeRegex('@' + item.title)).join('|'), 'g');
+  return { byToken, source: tokens.join('|') };
+}
+
+function renderMentionNode(
+  target: ParsedSessionMention,
+  token: string,
+  key: string | undefined,
+  onOpenMention?: (mention: ParsedSessionMention) => void,
+): ReactNode {
+  const title = mentionTooltip(target);
+  if (onOpenMention) {
+    return (
+      <button
+        key={key}
+        type="button"
+        className="flow-mention-inline is-interactive"
+        data-testid="message-mention"
+        data-session-id={target.sessionId}
+        title={title}
+        onClick={() => onOpenMention(target)}
+      >
+        <span>{token}</span>
+      </button>
+    );
+  }
+  return (
+    <span
+      key={key}
+      className="flow-mention-inline"
+      data-testid="message-mention"
+      data-session-id={target.sessionId}
+      title={title}
+    >
+      <span>{token}</span>
+    </span>
+  );
+}
+
+function renderInlineMentions(
+  body: string,
+  matcher: MentionMatcher | null,
+  onOpenMention?: (mention: ParsedSessionMention) => void,
+): { nodes: ReactNode; matchedIds: Set<string> } {
+  const matchedIds = new Set<string>();
+  if (!body || !matcher) return { nodes: body, matchedIds };
+
+  const pattern = new RegExp(matcher.source, 'g');
   const parts: ReactNode[] = [];
   let cursor = 0;
   let match: RegExpExecArray | null;
@@ -68,37 +134,10 @@ function renderInlineMentions(
       parts.push(body.slice(cursor, match.index));
     }
     const token = match[0];
-    const target = byToken.get(token);
+    const target = matcher.byToken.get(token);
     if (target) {
       matchedIds.add(target.sessionId);
-      const title = mentionTooltip(target);
-      if (onOpenMention) {
-        parts.push(
-          <button
-            key={`m-${idx++}`}
-            type="button"
-            className="flow-mention-inline is-interactive"
-            data-testid="message-mention"
-            data-session-id={target.sessionId}
-            title={title}
-            onClick={() => onOpenMention(target)}
-          >
-            <span>{token}</span>
-          </button>,
-        );
-      } else {
-        parts.push(
-          <span
-            key={`m-${idx++}`}
-            className="flow-mention-inline"
-            data-testid="message-mention"
-            data-session-id={target.sessionId}
-            title={title}
-          >
-            <span>{token}</span>
-          </span>,
-        );
-      }
+      parts.push(renderMentionNode(target, token, `m-${idx++}`, onOpenMention));
     } else {
       parts.push(token);
     }
@@ -111,6 +150,177 @@ function renderInlineMentions(
     matchedIds,
   };
 }
+
+interface MdastNode {
+  type: string;
+  value?: string;
+  data?: {
+    hName?: string;
+    hProperties?: Record<string, string>;
+  };
+  children?: MdastNode[];
+}
+
+const skipMentionParents = new Set(['code', 'inlineCode', 'link', 'linkReference', 'html']);
+const skipBreakParents = new Set(['code', 'inlineCode', 'html']);
+
+function createRemarkUserMentions(matcher: MentionMatcher | null, matchedIds: Set<string>) {
+  return () => (tree: MdastNode) => {
+    if (!matcher) return;
+    const walk = (node: MdastNode) => {
+      if (!Array.isArray(node.children) || skipMentionParents.has(node.type)) return;
+      const nextChildren: MdastNode[] = [];
+      let changed = false;
+      for (const child of node.children) {
+        if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('@')) {
+          const pattern = new RegExp(matcher.source, 'g');
+          const text = child.value;
+          let cursor = 0;
+          let match: RegExpExecArray | null;
+          let matchedAny = false;
+          while ((match = pattern.exec(text)) !== null) {
+            const token = match[0];
+            const target = matcher.byToken.get(token);
+            if (!target) continue;
+            matchedIds.add(target.sessionId);
+            matchedAny = true;
+            if (match.index > cursor) {
+              nextChildren.push({ type: 'text', value: text.slice(cursor, match.index) });
+            }
+            nextChildren.push({
+              type: 'pierMention',
+              data: {
+                hName: 'pier-mention',
+                hProperties: { dataMentionToken: token },
+              },
+              children: [{ type: 'text', value: token }],
+            });
+            cursor = match.index + token.length;
+          }
+          if (matchedAny) {
+            if (cursor < text.length) {
+              nextChildren.push({ type: 'text', value: text.slice(cursor) });
+            }
+            changed = true;
+            continue;
+          }
+        }
+        walk(child);
+        nextChildren.push(child);
+      }
+      if (changed) node.children = nextChildren;
+    };
+    walk(tree);
+  };
+}
+
+function remarkSoftBreaks() {
+  return (tree: MdastNode) => {
+    const walk = (node: MdastNode) => {
+      if (!Array.isArray(node.children) || skipBreakParents.has(node.type)) return;
+      const nextChildren: MdastNode[] = [];
+      let changed = false;
+      for (const child of node.children) {
+        if (
+          child.type === 'text' &&
+          typeof child.value === 'string' &&
+          child.value.includes('\n')
+        ) {
+          const segments = child.value.split(/\r?\n/);
+          for (let i = 0; i < segments.length; i++) {
+            if (segments[i]) nextChildren.push({ type: 'text', value: segments[i] });
+            if (i < segments.length - 1) nextChildren.push({ type: 'break' });
+          }
+          changed = true;
+          continue;
+        }
+        walk(child);
+        nextChildren.push(child);
+      }
+      if (changed) node.children = nextChildren;
+    };
+    walk(tree);
+  };
+}
+
+function UserCodeBlock({ children }: { children?: ReactNode }) {
+  if (
+    !isValidElement<{ children?: unknown; className?: string }>(children) ||
+    typeof children.props.children !== 'string'
+  ) {
+    return <pre>{children}</pre>;
+  }
+  const code = children.props.children.replace(/\n$/, '');
+  const language =
+    children.props.className?.match(/(?:^|\s)language-([^\s]+)/)?.[1]?.toLowerCase() || '';
+  return (
+    <div className="flow-user-code">
+      {language && <span className="flow-user-code-lang">{language}</span>}
+      <pre>
+        <HighlightedCode language={language} code={code} settled />
+      </pre>
+    </div>
+  );
+}
+
+function UserMarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const external = webLink(href);
+  if (external) {
+    return (
+      <a href={external} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    );
+  }
+  return <span>{children}</span>;
+}
+
+function UserMarkdownImage({ alt, src }: { alt?: string; src?: string }) {
+  const external = webLink(src);
+  if (external) {
+    return (
+      <span className="flow-recorded-image">
+        <a href={external} target="_blank" rel="noopener noreferrer">
+          查看图片{alt ? ' · ' + alt : ''}
+        </a>
+      </span>
+    );
+  }
+  return <span className="flow-recorded-image">{'［图片' + (alt ? ' · ' + alt : '') + '］'}</span>;
+}
+
+interface UserMentionContextValue {
+  matcher: MentionMatcher | null;
+  onOpenMention?: (mention: ParsedSessionMention) => void;
+}
+
+const UserMentionContext = createContext<UserMentionContextValue>({ matcher: null });
+
+function UserMarkdownMention({
+  'data-mention-token': dataToken,
+  children,
+}: {
+  'data-mention-token'?: string;
+  children?: ReactNode;
+}) {
+  const { matcher, onOpenMention } = useContext(UserMentionContext);
+  const token = dataToken || (typeof children === 'string' ? children : '');
+  const target = token ? matcher?.byToken.get(token) : undefined;
+  if (!target) return <span>{children}</span>;
+  return renderMentionNode(target, token, undefined, onOpenMention);
+}
+
+type UserMarkdownComponents = Components & {
+  'pier-mention'?: typeof UserMarkdownMention;
+};
+
+const userMarkdownComponents: UserMarkdownComponents = {
+  pre: UserCodeBlock,
+  a: UserMarkdownLink,
+  img: UserMarkdownImage,
+  input: ({ checked }) => <input type="checkbox" checked={!!checked} disabled />,
+  'pier-mention': UserMarkdownMention,
+};
 
 export function UserBubble({
   messages,
@@ -125,6 +335,7 @@ export function UserBubble({
   onOpenMention?(mention: ParsedSessionMention): void;
   pinnedTime?: boolean;
 }) {
+  const markdownEnabled = useContext(UserBubbleMarkdown);
   const text = messages
     .filter((m) => !m.presentation)
     .map((m) => m.text)
@@ -144,11 +355,41 @@ export function UserBubble({
     seenIds.add(item.sessionId);
     mergedMentions.push(item);
   }
-  const { nodes: renderedBody, matchedIds } = renderInlineMentions(
-    body,
-    mergedMentions,
-    onOpenMention,
+
+  const mentionKey = mergedMentions.map((m) => `${m.sessionId}\0${m.title}`).join('\n');
+  const matcher = useMemo(() => buildMentionMatcher(mergedMentions), [mentionKey]);
+
+  const mentionContext = useMemo(() => ({ matcher, onOpenMention }), [matcher, onOpenMention]);
+
+  const markdownResult = useMemo(() => {
+    if (!markdownEnabled) return null;
+    const matchedIds = new Set<string>();
+    const element = Markdown({
+      children: body,
+      components: userMarkdownComponents as Components,
+      remarkPlugins: [remarkGfm, createRemarkUserMentions(matcher, matchedIds), remarkSoftBreaks],
+      urlTransform: defaultUrlTransform,
+    });
+    return { element, matchedIds };
+  }, [markdownEnabled, body, matcher]);
+
+  const plainResult = useMemo(
+    () => (markdownEnabled ? null : renderInlineMentions(body, matcher, onOpenMention)),
+    [markdownEnabled, body, matcher, onOpenMention],
   );
+
+  const matchedIds = markdownEnabled
+    ? (markdownResult?.matchedIds ?? new Set<string>())
+    : (plainResult?.matchedIds ?? new Set<string>());
+
+  const renderedBody: ReactNode = markdownEnabled ? (
+    <UserMentionContext.Provider value={mentionContext}>
+      {markdownResult?.element}
+    </UserMentionContext.Provider>
+  ) : (
+    plainResult?.nodes
+  );
+
   const trailingMentions = mergedMentions.filter((m) => !matchedIds.has(m.sessionId));
 
   const ref = useRef<HTMLDivElement>(null);
@@ -168,7 +409,8 @@ export function UserBubble({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [body]);
+  }, [body, markdownEnabled]);
+
   const first = messages[0];
   return (
     <article
@@ -180,7 +422,12 @@ export function UserBubble({
       {(body || trailingMentions.length > 0) && (
         <div className="flow-user-bubble">
           {body && (
-            <div className="flow-user-words" data-folded={(long && !open) || undefined} ref={ref}>
+            <div
+              className={'flow-user-words' + (markdownEnabled ? ' is-markdown' : '')}
+              data-folded={(long && !open) || undefined}
+              data-markdown={markdownEnabled ? 'true' : undefined}
+              ref={ref}
+            >
               {renderedBody}
             </div>
           )}

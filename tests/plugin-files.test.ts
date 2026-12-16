@@ -23,6 +23,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { PierError, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import {
   createFilesPlugin,
@@ -824,16 +825,16 @@ test(
     await page.locator('[data-testid="files-quote-btn"]').click();
 
     // Assert Composer draft contains file:// link with #L1-L3 and code snippet, AND send = 0!
-    const composerTextarea = page.locator('textarea#reply');
+    const composerTextarea = page.locator('#reply');
     await waitFor(
       async () => {
-        const val = await composerTextarea.inputValue();
+        const val = await editorRawValue(composerTextarea);
         return val.includes('file://') && val.includes('#L1-L3');
       },
       'composer textarea receives file:// quote draft',
       5_000,
     );
-    const draftVal = await composerTextarea.inputValue();
+    const draftVal = await editorRawValue(composerTextarea);
     assert.match(draftVal, /\[app\.ts\]\(file:\/\/.+src\/app\.ts#L1-L3\)/);
     assert.match(draftVal, /export function greet/);
     await delay(200);

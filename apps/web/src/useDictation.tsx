@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { Icon } from './Icon.tsx';
+import type { EditorHandle } from './MarkdownEditor.tsx';
 
 interface Recognition {
   lang: string;
@@ -99,7 +100,7 @@ function DictationWave({
 let recording: Recognition | undefined;
 
 export function useDictation(
-  field: RefObject<HTMLTextAreaElement | null>,
+  field: RefObject<EditorHandle | null>,
   value: string,
   commit: (text: string) => void,
   disabled: boolean,
@@ -117,7 +118,7 @@ export function useDictation(
   }, [disabled, value]);
 
   useLayoutEffect(() => {
-    if (preview && field.current) field.current.scrollTop = field.current.scrollHeight;
+    if (preview && field.current) field.current.scrollToBottom();
   }, [preview, field]);
 
   async function start() {
@@ -193,8 +194,9 @@ export function useDictation(
       } else if (field.current === input) {
         commit(transcript);
         requestAnimationFrame(() => {
-          if (field.current === input && input.value === transcript)
-            input.setSelectionRange(transcript.length, transcript.length);
+          if (field.current === input && input.getValue() === transcript) {
+            input.setCaret(transcript.length);
+          }
         });
       }
     };

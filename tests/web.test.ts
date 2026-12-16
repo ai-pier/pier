@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import { editorValue } from './fixtures/editor.ts';
 import { PierError } from '../packages/core/src/index.ts';
 import type {
   Adapter,
@@ -315,7 +316,7 @@ test(
       await row('登录排查').click();
       await page.getByTestId('read-only').waitFor();
       await row('报表修改').click();
-      assert.equal(await input.inputValue(), '按月份分组');
+      assert.equal(await editorValue(input), '按月份分组');
       const picker = page.getByTestId('composer-exec-trigger');
       assert.match(await picker.innerText(), /original\/model-id/);
       await picker.click();
@@ -359,7 +360,7 @@ test(
         'a pending submission has no confirmed reply to wait for',
       );
       assert.equal(await page.getByText('等待本轮结果…', { exact: true }).count(), 0);
-      assert.equal(await input.inputValue(), '', 'submitted text leaves the input immediately');
+      assert.equal(await editorValue(input), '', 'submitted text leaves the input immediately');
       assert.equal(await input.isDisabled(), true);
       assert.equal(await input.getAttribute('placeholder'), '');
       assert.equal(await page.getByTestId('submission-preview').getByText('按月份分组').count(), 1);
@@ -403,7 +404,7 @@ test(
 
       await row('报表修改').click();
       await page.getByTestId('transcript').getByText('按月份完成分组。', { exact: true }).waitFor();
-      assert.equal(await input.inputValue(), '');
+      assert.equal(await editorValue(input), '');
       assert.match(await picker.innerText(), /Fixture Model\s*高/);
       await page.reload();
       await page.getByTestId('transcript').getByText('按月份完成分组。', { exact: true }).waitFor();
@@ -435,7 +436,7 @@ test(
       await page.getByTestId('send').click();
       await page.getByRole('alert').filter({ hasText: '原生客户端拒绝了消息' }).waitFor();
       assert.equal(
-        await input.inputValue(),
+        await editorValue(input),
         '验证失败后保留',
         'failed submissions restore the original draft',
       );
@@ -444,12 +445,12 @@ test(
       await page.getByTestId('send').click();
       const unknown = page.getByRole('alert').filter({ hasText: '未收到原生回执' });
       await unknown.waitFor();
-      assert.equal(await input.inputValue(), '验证结果未知');
+      assert.equal(await editorValue(input), '验证结果未知');
       await page.reload();
       await unknown.waitFor();
-      assert.equal(await input.inputValue(), '验证结果未知');
+      assert.equal(await editorValue(input), '验证结果未知');
       await unknown.getByRole('button', { name: '已核对未送达，重新编辑' }).click();
-      assert.equal(await input.inputValue(), '验证结果未知');
+      assert.equal(await editorValue(input), '验证结果未知');
       assert.equal(sent.length, 1, 'confirming an unknown delivery does not resend automatically');
 
       claudeState = 'occupied';
@@ -474,7 +475,7 @@ test(
       await page
         .getByText('会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送')
         .waitFor({ state: 'detached' });
-      assert.equal(await draft.inputValue(), '等待之后继续');
+      assert.equal(await editorValue(draft), '等待之后继续');
       assert.equal(await page.getByTestId('send').isEnabled(), true);
       assert.equal(sent.length, 1, 'the draft was not sent automatically');
 

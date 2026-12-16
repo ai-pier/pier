@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { chromium } from 'playwright';
+import { editorValue, waitForEditorValue } from './fixtures/editor.ts';
 import { PierClient, pierMcpServers } from '../packages/sdk/src/index.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -415,12 +416,8 @@ test(
     );
     await hubPage.getByText('原设备已离线，当前显示已读取的会话记录。', { exact: true }).waitFor();
     await hubPage.getByTestId('transcript').getByText('Laptop updated', { exact: true }).waitFor();
-    await hubPage.waitForFunction(
-      () =>
-        document.querySelector<HTMLTextAreaElement>('[data-testid="reply-input"]')?.value ===
-        'held remote',
-    );
-    assert.equal(await replyInput.inputValue(), 'held remote');
+    await waitForEditorValue(hubPage, '[data-testid="reply-input"]', 'held remote');
+    assert.equal(await editorValue(replyInput), 'held remote');
     assert.equal(await hubPage.getByTestId('send').isDisabled(), true);
     const reconciliation = hubPage.waitForResponse(
       async (response) =>
@@ -438,10 +435,7 @@ test(
       if (!nodeFinished) await delay(50);
     }
     assert.equal(nodeFinished, true);
-    await hubPage.waitForFunction(
-      () =>
-        document.querySelector<HTMLTextAreaElement>('[data-testid="reply-input"]')?.value === '',
-    );
+    await waitForEditorValue(hubPage, '[data-testid="reply-input"]', '');
     await hubPage.getByText('等待确认送达', { exact: true }).waitFor({ state: 'detached' });
     assert.equal(sends, 3, 'receipt reconciliation never resends the original message');
     await until(() => center.hub.online(remote.store.id), 'reconnected after uncertain send');

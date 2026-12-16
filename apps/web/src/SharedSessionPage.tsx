@@ -8,6 +8,7 @@ import {
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
+import { UserBubbleMarkdown } from '@ai-pier/react';
 import { createPierLifecycle, isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo, BrandMark } from './AgentLogo.tsx';
@@ -15,7 +16,7 @@ import { Composer } from './Composer.tsx';
 import { Icon } from './Icon.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { Transcript, userPrompts } from './Thread.tsx';
-import { useTheme } from './orchestration.ts';
+import { useEditorMarkdown, useTheme } from './orchestration.ts';
 import { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import {
@@ -174,6 +175,7 @@ function SharedSessionReader({
   client,
   queries,
   theme,
+  editorMarkdown,
   onToggleTheme,
   onRevoked,
   onSignOut,
@@ -183,6 +185,7 @@ function SharedSessionReader({
   client: PierClient;
   queries: QueryClient;
   theme: 'light' | 'dark';
+  editorMarkdown: boolean;
   onToggleTheme(): void;
   onRevoked(): void;
   onSignOut(): void;
@@ -370,6 +373,7 @@ function SharedSessionReader({
                 {grant.mode === 'reply' ? (
                   <Composer
                     id={grant.sessionId}
+                    editorMarkdown={editorMarkdown}
                     detail={transcript}
                     photosInThread={submissionView.photosInThread}
                     canReview={false}
@@ -403,6 +407,7 @@ function SharedSessionReader({
 
 export function SharedSessionPage({ shareId }: { shareId: string }) {
   const { theme, toggle: toggleTheme } = useTheme();
+  const editorMarkdown = useEditorMarkdown();
   const [grant, setGrant] = useState<StoredShareAccess | undefined>(() =>
     readShareSession(shareId),
   );
@@ -442,24 +447,27 @@ export function SharedSessionPage({ shareId }: { shareId: string }) {
 
   return (
     <QueryClientProvider key={grant.token} client={connection.queries}>
-      <SharedSessionReader
-        shareId={shareId}
-        grant={grant}
-        client={connection.client}
-        queries={connection.queries}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onRevoked={() => {
-          clearShareSession(shareId);
-          setGrant(undefined);
-          setNotice('分享链接已失效或密码已更改，请重新输入密码。');
-        }}
-        onSignOut={() => {
-          clearShareSession(shareId);
-          setGrant(undefined);
-          setNotice('');
-        }}
-      />
+      <UserBubbleMarkdown.Provider value={editorMarkdown.enabled}>
+        <SharedSessionReader
+          shareId={shareId}
+          grant={grant}
+          client={connection.client}
+          queries={connection.queries}
+          theme={theme}
+          editorMarkdown={editorMarkdown.enabled}
+          onToggleTheme={toggleTheme}
+          onRevoked={() => {
+            clearShareSession(shareId);
+            setGrant(undefined);
+            setNotice('分享链接已失效或密码已更改，请重新输入密码。');
+          }}
+          onSignOut={() => {
+            clearShareSession(shareId);
+            setGrant(undefined);
+            setNotice('');
+          }}
+        />
+      </UserBubbleMarkdown.Provider>
     </QueryClientProvider>
   );
 }
