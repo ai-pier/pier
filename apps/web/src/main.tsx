@@ -844,6 +844,7 @@ function Workspace({
             initialPreset={creationPreset}
             initialDeviceId={creationSeed?.deviceId}
             initialAgent={creationSeed?.agent}
+            preferredAgent={selectedSession?.agent}
             initialText={creationSeed?.text}
             initialPluginData={creationSeed?.pluginData}
             initialCwd={

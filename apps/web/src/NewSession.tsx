@@ -36,6 +36,24 @@ import {
 import { pierKeys } from './pier-cache.ts';
 
 const draftKey = 'ai-pier.draft.new-session';
+const lastAgentKey = 'ai-pier.last-agent';
+
+function readLastUsedAgent(): Agent | undefined {
+  try {
+    const value = localStorage.getItem(lastAgentKey)?.trim();
+    return value && agentIdPattern.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveLastUsedAgent(agent: Agent) {
+  try {
+    if (agent && agentIdPattern.test(agent)) localStorage.setItem(lastAgentKey, agent);
+  } catch {
+    /* Ignore restricted storage environments. */
+  }
+}
 
 type CreationPreset = 'standard' | 'mesh';
 
@@ -102,6 +120,7 @@ export function NewSession({
   initialCwd,
   initialDeviceId,
   initialAgent,
+  preferredAgent,
   initialText,
   close,
   demo = false,
@@ -115,6 +134,7 @@ export function NewSession({
   initialCwd: string;
   initialDeviceId?: string;
   initialAgent?: Agent;
+  preferredAgent?: Agent;
   initialText?: string;
   close(): void;
   demo?: boolean;
@@ -177,9 +197,14 @@ export function NewSession({
       ? activeRuntimes.map(({ id }) => id)
       : (remoteAgents ?? [])
     : activeRuntimes.map(({ id }) => id);
+  const rememberedAgent = useMemo(() => (demo ? undefined : readLastUsedAgent()), [demo]);
   const agent = choices.includes(selectedAgent)
     ? selectedAgent
-    : selectedAgent || choices.find((id) => id === 'codex') || choices[0] || '';
+    : selectedAgent ||
+      (preferredAgent && choices.includes(preferredAgent) ? preferredAgent : undefined) ||
+      (rememberedAgent && choices.includes(rememberedAgent) ? rememberedAgent : undefined) ||
+      choices[0] ||
+      '';
   const canCreate = choices.includes(agent);
   const selectedRuntime = activeRuntimes.find(({ id }) => id === agent);
   const supportedWireApis = selectedRuntime?.supportedWireApis;
@@ -287,6 +312,7 @@ export function NewSession({
   function selectRuntime(nextAgent: Agent) {
     if (nextAgent === agent) return;
     setAgent(nextAgent);
+    if (!demo) saveLastUsedAgent(nextAgent);
     setPermissionMode(undefined);
     setModelSettings(undefined);
     setProviderId(nativeProviderId);
@@ -376,6 +402,7 @@ export function NewSession({
           });
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');
+      if (!demo) saveLastUsedAgent(agent);
       sessionStorage.removeItem(key);
       await discardImages(photos);
       if (effectiveSettings && !usingProxy)
