@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import {
+  compareMatterTimestamps,
   delegationStatuses,
   matterContextModes,
   matterDefaultPermissionModes,
@@ -94,6 +95,8 @@ interface BindingRow {
   tags_json: string | null;
   work_state: MatterSessionBinding['workState'];
   last_digest: string | null;
+  last_reply_at: string | null;
+  last_reply_preview: string | null;
   indexed_session_updated_at: string | null;
   indexed_at: string | null;
   indexed_by: string | null;
@@ -247,6 +250,8 @@ function mapBinding(row: BindingRow): MatterSessionBinding {
     ...(row.summary && { summary: row.summary }),
     ...(row.tags_json && { tags: JSON.parse(row.tags_json) }),
     ...(row.last_digest && { lastDigest: row.last_digest }),
+    ...(row.last_reply_at && { lastReplyAt: row.last_reply_at }),
+    ...(row.last_reply_preview && { lastReplyPreview: row.last_reply_preview }),
     ...(row.indexed_session_updated_at && {
       indexedSessionUpdatedAt: row.indexed_session_updated_at,
     }),
@@ -489,6 +494,8 @@ export class MattersStore {
       work_state:
         "TEXT NOT NULL DEFAULT 'active' CHECK(work_state IN ('active','done','archived'))",
       last_digest: 'TEXT',
+      last_reply_at: 'TEXT',
+      last_reply_preview: 'TEXT',
       indexed_session_updated_at: 'TEXT',
       indexed_at: 'TEXT',
       indexed_by: 'TEXT',
@@ -850,6 +857,29 @@ export class MattersStore {
       .prepare('UPDATE matter_sessions SET last_digest=?,updated_at=? WHERE session_id=?')
       .run(digest.slice(0, matterLimits.sessionDigestChars), new Date().toISOString(), sessionId);
     if (result.changes) this.touch();
+  }
+
+  recordSessionReply(sessionId: string, replyAt: string, preview: string): boolean {
+    const existing = this.getBinding(sessionId);
+    if (!existing) return false;
+    const cleanAt = replyAt.trim();
+    const cleanPreview = preview.trim().slice(0, matterLimits.replyPreviewChars);
+    if (!cleanAt || !cleanPreview) return false;
+    if (existing.lastReplyAt) {
+      const cmp = compareMatterTimestamps(cleanAt, existing.lastReplyAt);
+      if (cmp < 0) return false;
+      if (cmp === 0 && existing.lastReplyPreview === cleanPreview) return false;
+    }
+    const result = this.db
+      .prepare(
+        'UPDATE matter_sessions SET last_reply_at=?, last_reply_preview=?, updated_at=? WHERE session_id=?',
+      )
+      .run(cleanAt, cleanPreview, new Date().toISOString(), sessionId);
+    if (Number(result.changes) > 0) {
+      this.touch();
+      return true;
+    }
+    return false;
   }
 
   getIntroductionState(sessionId: string): { signature?: string; requestId?: string } {

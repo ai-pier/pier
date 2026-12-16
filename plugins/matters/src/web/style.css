@@ -59,7 +59,7 @@
   gap: 4px;
 }
 
-/* Sticky Fixed Zero-Scroll Top Scope Bar: [独立] [📁 Matter ▾ •N] [+] */
+/* Sticky Fixed Zero-Scroll Top Scope Bar: [独立] [主控] [📁 Matter ▾ •N] [+] */
 .matter-scope-bar {
   position: sticky;
   top: -8px;
@@ -70,19 +70,21 @@
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   overflow: hidden;
 }
 
 .matter-scope-bar.is-global-filter .matter-scope-standalone-btn,
+.matter-scope-bar.is-global-filter .matter-scope-coordinators-btn,
 .matter-scope-bar.is-global-filter .matter-scope-dropdown {
   opacity: 0.72;
 }
 
-.matter-scope-standalone-btn {
+.matter-scope-standalone-btn,
+.matter-scope-coordinators-btn {
   flex: 0 0 auto;
   height: 28px;
-  padding: 0 9px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
@@ -91,7 +93,7 @@
   font-weight: 500;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   white-space: nowrap;
   transition:
     background 120ms ease,
@@ -100,13 +102,15 @@
 }
 
 @media (hover: hover) {
-  .matter-scope-standalone-btn:hover {
+  .matter-scope-standalone-btn:hover,
+  .matter-scope-coordinators-btn:hover {
     background: var(--bg-hover);
     color: var(--ink-primary);
   }
 }
 
-.matter-scope-standalone-btn.is-active {
+.matter-scope-standalone-btn.is-active,
+.matter-scope-coordinators-btn.is-active {
   background: var(--bg-elevated);
   border-color: var(--border-default);
   color: var(--ink-primary);
@@ -125,6 +129,10 @@
   background: var(--dot-attention);
 }
 
+.matter-dot-only.is-unread {
+  background: var(--dot-mesh, #3b82f6);
+}
+
 .matter-dot-only.is-live {
   background: var(--dot-running);
 }
@@ -133,7 +141,7 @@
   flex: 1;
   min-width: 0;
   height: 28px;
-  padding: 0 7px 0 8px;
+  padding: 0 6px 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: transparent;
@@ -142,7 +150,7 @@
   font-weight: 550;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   text-align: left;
   transition:
     background 120ms ease,
@@ -860,6 +868,7 @@
 
 @media (max-width: 760px) {
   .matter-scope-standalone-btn,
+  .matter-scope-coordinators-btn,
   .matter-scope-dropdown {
     height: 31px;
     font-size: 12.5px;
@@ -933,6 +942,33 @@
   font-weight: 600;
   color: var(--ink-muted);
   letter-spacing: 0.02em;
+}
+
+/* Cross-Matter Coordinators View & Unread Reply Dot */
+.matter-coordinators-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-item[data-coord-unread='true'] .row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-item[data-coord-unread='true'] .row-title::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dot-mesh, #3b82f6);
+  flex-shrink: 0;
+}
+
+.session-item[data-coord-unread='true'] .row-title strong {
+  font-weight: 650;
+  min-width: 0;
 }
 
 .session-item.is-delegated-child > .session-row {

@@ -36,6 +36,7 @@ export const matterLimits = {
   maxSessionTags: 8,
   sessionTagChars: 40,
   sessionDigestChars: 400,
+  replyPreviewChars: 100,
   titleChars: 120,
   summaryChars: 2000,
   memoryTitleChars: 120,
@@ -200,6 +201,8 @@ export interface MatterSessionBinding extends MatterSessionIndex {
   role: MatterSessionRole;
   contextMode: MatterContextMode;
   introducedSignature?: string;
+  lastReplyAt?: string;
+  lastReplyPreview?: string;
   joinedAt: string;
   updatedAt: string;
 }

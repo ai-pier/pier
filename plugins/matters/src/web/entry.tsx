@@ -14,6 +14,7 @@ import type {
   SidebarSessionRowHandle,
 } from '@ai-pier/core/plugin';
 import {
+  compareMatterTimestamps,
   parseMatterEnvelope,
   parseMatterCallbackEnvelope,
   type CreateMatterContext,
@@ -30,11 +31,14 @@ import { MatterDrawer } from './MatterDrawer.tsx';
 import { Icon } from './Icon.tsx';
 
 const STANDALONE_SCOPE = '__standalone__';
+const COORDINATORS_SCOPE = '__coordinators__';
 const SCOPE_STORAGE_KEY = 'pier.matters.sidebar.scope.v1';
 const LAST_MATTER_STORAGE_KEY = 'pier.matters.sidebar.lastMatter.v1';
 const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
 const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
+const COORD_READ_STORAGE_KEY = 'pier.matters.coordReadAt.v1';
+const LAST_SESSION_BY_SCOPE_KEY = 'pier.matters.lastSessionByScope.v1';
 const IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 const ACTION_ERROR_AUTO_DISMISS_MS = 8_000;
 const TOAST_EXIT_MS = 220;
@@ -151,6 +155,46 @@ function writeStorageMap(key: string, value: Record<string, boolean>) {
   }
 }
 
+function readStorageStringMap(key: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeStorageStringMap(key: string, value: Record<string, string>) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+function maxTimestamp(a?: string, b?: string): string {
+  if (!a) return b ?? '';
+  if (!b) return a;
+  return compareMatterTimestamps(a, b) >= 0 ? a : b;
+}
+
+function isCoordinatorUnread(
+  binding: MatterSessionBinding,
+  readMap: Readonly<Record<string, string>>,
+): boolean {
+  if (binding.role !== 'coordinator' || !binding.lastReplyAt) return false;
+  const cursor = readMap[binding.sessionId];
+  if (!cursor) return false;
+  return compareMatterTimestamps(binding.lastReplyAt, cursor) > 0;
+}
+
 const delegationShortLabel: Record<DelegationStatus, { zh: string; en: string }> = {
   active: { zh: '托管中', en: 'Active' },
   reviewing: { zh: '待验收', en: 'Review' },
@@ -251,6 +295,8 @@ function HostSessionRow({
   pills,
   indent,
   muted,
+  unread,
+  onRowClick,
   subtitle,
   subtitleTitle,
   action,
@@ -262,6 +308,8 @@ function HostSessionRow({
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;
+  unread?: boolean;
+  onRowClick?: () => void;
   subtitle?: string;
   subtitleTitle?: string;
   action?: SidebarSessionAction;
@@ -367,7 +415,22 @@ function HostSessionRow({
     stableQuickAction,
     menuItems,
   ]);
-  return <li ref={ref} className="session-item" />;
+  return (
+    <li
+      ref={ref}
+      className="session-item"
+      data-coord-unread={unread ? 'true' : undefined}
+      onClick={
+        onRowClick
+          ? (event) => {
+              if ((event.target as HTMLElement | null)?.closest('.session-row')) {
+                onRowClick();
+              }
+            }
+          : undefined
+      }
+    />
+  );
 }
 
 function model(mattersWorkspace: MatterWorkspaceSnapshot) {
@@ -457,6 +520,21 @@ function getMatterAncestors(m: MatterModel, matterId: string): Matter[] {
     curId = item.parentId;
   }
   return path;
+}
+
+function collectActiveSubtreeIds(m: MatterModel, matterId: string): Set<string> {
+  const ids = new Set<string>();
+  if (!m.matterById.has(matterId)) return ids;
+  const queue = [matterId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (ids.has(cur)) continue;
+    ids.add(cur);
+    for (const child of m.childrenByParent.get(cur) ?? []) {
+      queue.push(child.id);
+    }
+  }
+  return ids;
 }
 
 interface SubtreeStats {
@@ -688,22 +766,178 @@ export function register(host: PierWebPluginHost) {
     }, delay);
   }
 
-  // Persistent sidebar scope state shared between SidebarPartitioner and Tree
+  // Persistent sidebar scope, coordinator read cursors, and per-scope last-opened session memory
   let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
   let lastMatterScope = readStorageString(LAST_MATTER_STORAGE_KEY);
   let drillMatterId = readStorageString(DRILL_STORAGE_KEY);
+  const coordReadAt: Record<string, string> = readStorageStringMap(COORD_READ_STORAGE_KEY);
+  let coordReadVersion = 0;
+  const lastSessionByScope: Record<string, string> =
+    readStorageStringMap(LAST_SESSION_BY_SCOPE_KEY);
   let selectionInitialized = false;
   let lastSyncedSessionId = host.getState().selectedSessionId ?? '';
 
-  function setScope(nextScope: string, nextDrill = '') {
+  function syncCoordReadCursors(explicitReadSessionId?: string): boolean {
+    if (!workspace) return false;
+    const m = model(workspace);
+    const state = host.getState();
+    const sessionById = new Map(state.sessions.map((s) => [s.id, s]));
+    const visibleNow = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const activeSelected = visibleNow ? (state.selectedSessionId ?? '') : '';
+    let changed = false;
+    for (const b of m.bindingBySession.values()) {
+      if (b.role !== 'coordinator') continue;
+      const session = sessionById.get(b.sessionId);
+      const existing = coordReadAt[b.sessionId];
+      // Initialize baseline on first sight so pre-existing coordinators do not flash blue dots on upgrade.
+      if (!existing) {
+        const baseline = b.lastReplyAt || session?.updatedAt || b.updatedAt;
+        if (baseline) {
+          coordReadAt[b.sessionId] = baseline;
+          changed = true;
+        }
+        continue;
+      }
+      if (
+        (b.sessionId === activeSelected || b.sessionId === explicitReadSessionId) &&
+        b.lastReplyAt &&
+        compareMatterTimestamps(b.lastReplyAt, existing) > 0
+      ) {
+        coordReadAt[b.sessionId] = b.lastReplyAt;
+        changed = true;
+      }
+    }
+    if (changed) {
+      coordReadVersion += 1;
+      writeStorageStringMap(COORD_READ_STORAGE_KEY, coordReadAt);
+    }
+    return changed;
+  }
+
+  function markCoordinatorRead(sessionId: string) {
+    if (syncCoordReadCursors(sessionId)) {
+      host.invalidate();
+    }
+  }
+
+  function recordSessionForScope(sessionId: string) {
+    if (!sessionId || !workspace) return;
+    const m = model(workspace);
+    const binding = m.bindingBySession.get(sessionId);
+    let changed = false;
+    if (binding) {
+      for (const anc of getMatterAncestors(m, binding.matterId)) {
+        if (lastSessionByScope[anc.id] !== sessionId) {
+          lastSessionByScope[anc.id] = sessionId;
+          changed = true;
+        }
+      }
+    } else if (host.getState().sessions.some((s) => s.id === sessionId)) {
+      if (lastSessionByScope[STANDALONE_SCOPE] !== sessionId) {
+        lastSessionByScope[STANDALONE_SCOPE] = sessionId;
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeStorageStringMap(LAST_SESSION_BY_SCOPE_KEY, lastSessionByScope);
+    }
+  }
+
+  function resolveAutoSessionForTarget(
+    m: MatterModel,
+    targetScope: string,
+    sessions: readonly Session[],
+  ): string | undefined {
+    const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    if (targetScope === STANDALONE_SCOPE) {
+      const rememberedId = lastSessionByScope[STANDALONE_SCOPE];
+      if (rememberedId && sessionById.has(rememberedId) && !m.bindingBySession.has(rememberedId)) {
+        return rememberedId;
+      }
+      const standalones = sessions
+        .filter((s) => !m.bindingBySession.has(s.id))
+        .sort(
+          (a, b) =>
+            compareMatterTimestamps(b.updatedAt ?? '', a.updatedAt ?? '') ||
+            a.id.localeCompare(b.id),
+        );
+      return standalones[0]?.id;
+    }
+    if (!m.matterById.has(targetScope)) return undefined;
+    const subtree = collectActiveSubtreeIds(m, targetScope);
+    // 1. Restore last opened session if still in this matter's active subtree and not archived.
+    const rememberedId = lastSessionByScope[targetScope];
+    if (rememberedId) {
+      const rememberedBinding = m.bindingBySession.get(rememberedId);
+      if (
+        rememberedBinding &&
+        subtree.has(rememberedBinding.matterId) &&
+        rememberedBinding.workState !== 'archived' &&
+        sessionById.has(rememberedId)
+      ) {
+        return rememberedId;
+      }
+    }
+    const candidates: Array<{ binding: MatterSessionBinding; session: Session }> = [];
+    for (const mid of subtree) {
+      for (const b of m.bindingsByMatter.get(mid) ?? []) {
+        if (b.workState === 'archived') continue;
+        const s = sessionById.get(b.sessionId);
+        if (s) candidates.push({ binding: b, session: s });
+      }
+    }
+    if (candidates.length === 0) return undefined;
+    // 2. Fallback to the most recently active unarchived coordinator (lastReplyAt || updatedAt desc).
+    const coordinators = candidates
+      .filter((c) => c.binding.role === 'coordinator')
+      .sort(
+        (a, b) =>
+          compareMatterTimestamps(
+            b.binding.lastReplyAt || b.session.updatedAt || '',
+            a.binding.lastReplyAt || a.session.updatedAt || '',
+          ) || a.session.id.localeCompare(b.session.id),
+      );
+    if (coordinators.length > 0) return coordinators[0].session.id;
+    // 3. Fallback to the most recently active unarchived member session.
+    const members = [...candidates].sort((a, b) => {
+      const aActive = a.binding.workState === 'active' ? 1 : 0;
+      const bActive = b.binding.workState === 'active' ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return (
+        compareMatterTimestamps(b.session.updatedAt ?? '', a.session.updatedAt ?? '') ||
+        a.session.id.localeCompare(b.session.id)
+      );
+    });
+    return members[0]?.session.id;
+  }
+
+  function setScope(nextScope: string, nextDrill = '', options?: { autoSelect?: boolean }) {
     focusedScope = nextScope;
     drillMatterId = nextDrill;
-    if (nextScope && nextScope !== STANDALONE_SCOPE) {
+    if (nextScope && nextScope !== STANDALONE_SCOPE && nextScope !== COORDINATORS_SCOPE) {
       lastMatterScope = nextScope;
       writeStorageString(LAST_MATTER_STORAGE_KEY, nextScope);
     }
     writeStorageString(SCOPE_STORAGE_KEY, nextScope);
     writeStorageString(DRILL_STORAGE_KEY, nextDrill);
+    if (options?.autoSelect && workspace && nextScope !== COORDINATORS_SCOPE) {
+      const isSplitPane = typeof window === 'undefined' || window.innerWidth > 760;
+      if (isSplitPane) {
+        const targetKey = nextDrill || nextScope;
+        const m = model(workspace);
+        const state = host.getState();
+        const pickedId = resolveAutoSessionForTarget(m, targetKey, state.sessions);
+        if (pickedId) {
+          selectionInitialized = true;
+          lastSyncedSessionId = pickedId;
+          recordSessionForScope(pickedId);
+          syncCoordReadCursors(pickedId);
+          if (pickedId !== state.selectedSessionId) {
+            host.selectSession(pickedId);
+          }
+        }
+      }
+    }
     host.invalidate();
   }
 
@@ -716,6 +950,7 @@ export function register(host: PierWebPluginHost) {
     const roots = m.childrenByParent.get('__root__') ?? [];
     if (roots.length === 0) return STANDALONE_SCOPE;
     if (focusedScope === STANDALONE_SCOPE) return STANDALONE_SCOPE;
+    if (focusedScope === COORDINATORS_SCOPE) return COORDINATORS_SCOPE;
     if (focusedScope && m.matterById.has(focusedScope)) {
       return findRootMatterId(m, focusedScope) ?? roots[0].id;
     }
@@ -1076,31 +1311,58 @@ export function register(host: PierWebPluginHost) {
     const nextSelected = state.selectedSessionId ?? '';
     if (!nextSelected) {
       lastSyncedSessionId = '';
+      if (workspace && syncCoordReadCursors()) {
+        host.invalidate();
+      }
       return;
     }
     if (!selectionInitialized) {
       selectionInitialized = true;
       lastSyncedSessionId = nextSelected;
+      if (workspace) {
+        recordSessionForScope(nextSelected);
+        if (syncCoordReadCursors()) host.invalidate();
+      }
       return;
     }
     if (nextSelected !== lastSyncedSessionId && workspace) {
       lastSyncedSessionId = nextSelected;
+      recordSessionForScope(nextSelected);
+      const cursorChanged = syncCoordReadCursors(nextSelected);
       const m = model(workspace);
-      if ((m.childrenByParent.get('__root__')?.length ?? 0) === 0) return;
+      if ((m.childrenByParent.get('__root__')?.length ?? 0) === 0) {
+        if (cursorChanged) host.invalidate();
+        return;
+      }
       const binding = m.bindingBySession.get(nextSelected);
       if (binding) {
-        const rootId = findRootMatterId(m, binding.matterId);
         if (
-          rootId &&
-          (focusedScope !== rootId || (drillMatterId && drillMatterId !== binding.matterId))
+          focusedScope === COORDINATORS_SCOPE &&
+          binding.role === 'coordinator' &&
+          binding.workState !== 'archived'
         ) {
+          if (cursorChanged) host.invalidate();
+          return;
+        }
+        const rootId = findRootMatterId(m, binding.matterId);
+        const insideDrillSubtree =
+          !!drillMatterId && collectActiveSubtreeIds(m, drillMatterId).has(binding.matterId);
+        if (rootId && (focusedScope !== rootId || (drillMatterId && !insideDrillSubtree))) {
           setScope(rootId, '');
+          return;
         }
       } else if (state.sessions.some((s) => s.id === nextSelected)) {
         if (focusedScope !== STANDALONE_SCOPE) {
           setScope(STANDALONE_SCOPE, '');
+          return;
         }
       }
+      if (cursorChanged) host.invalidate();
+      return;
+    }
+    if (workspace) {
+      recordSessionForScope(nextSelected);
+      if (syncCoordReadCursors()) host.invalidate();
     }
   });
 
@@ -1175,7 +1437,7 @@ export function register(host: PierWebPluginHost) {
       hasRoots &&
       !filterCtx?.hasActiveFilter &&
       effective !== STANDALONE_SCOPE &&
-      m.matterById.has(effective);
+      (effective === COORDINATORS_SCOPE || m.matterById.has(effective));
     return {
       hiddenSessionIds: m.bindingBySession.keys(),
       attentionSessionIds: m.needsHumanSessionIds,
@@ -1319,6 +1581,9 @@ export function register(host: PierWebPluginHost) {
     if (disposed || typeof document === 'undefined' || document.visibilityState !== 'visible') {
       return;
     }
+    if (syncCoordReadCursors()) {
+      host.invalidate();
+    }
     if (pendingHiddenQueryRefresh || consecutiveQueryFailures > 0 || error?.source === 'query') {
       pendingHiddenQueryRefresh = false;
       clearQueryRetryTimer();
@@ -1342,6 +1607,11 @@ export function register(host: PierWebPluginHost) {
   const unsubscribe = workspaceQuery.subscribe((result) => {
     if (result.data !== undefined) {
       workspace = result.data;
+      const currentSelected = host.getState().selectedSessionId;
+      if (currentSelected) {
+        recordSessionForScope(currentSelected);
+      }
+      syncCoordReadCursors();
     }
     if (result.isSuccess) {
       consecutiveQueryFailures = 0;
@@ -1442,6 +1712,7 @@ export function register(host: PierWebPluginHost) {
     );
     const effectiveDrill =
       effectiveScope !== STANDALONE_SCOPE &&
+      effectiveScope !== COORDINATORS_SCOPE &&
       drillMatterId &&
       matterModel.matterById.has(drillMatterId) &&
       findRootMatterId(matterModel, drillMatterId) === effectiveScope
@@ -1490,6 +1761,58 @@ export function register(host: PierWebPluginHost) {
     const standaloneFilteredCount = useMemo(
       () => filtered.filter((s) => !matterModel.bindingBySession.has(s.id)).length,
       [filtered, matterModel],
+    );
+
+    const activeCoordinatorEntries = useMemo(() => {
+      const entries: Array<{
+        session: Session;
+        binding: MatterSessionBinding;
+        matter: Matter;
+        attention: boolean;
+        unread: boolean;
+        running: boolean;
+      }> = [];
+      for (const b of matterModel.bindingBySession.values()) {
+        if (b.role !== 'coordinator' || b.workState === 'archived') continue;
+        const matter = matterModel.matterById.get(b.matterId);
+        const s = allById.get(b.sessionId);
+        if (!matter || !s) continue;
+        entries.push({
+          session: s,
+          binding: b,
+          matter,
+          attention: isLiveAttention(s, matterModel.needsHumanSessionIds, dismissals),
+          unread: isCoordinatorUnread(b, coordReadAt),
+          running: isLiveRunning(s),
+        });
+      }
+      entries.sort((a, b) => {
+        const tier = (entry: (typeof entries)[number]) =>
+          entry.attention ? 0 : entry.unread ? 1 : entry.running ? 2 : 3;
+        const tierDiff = tier(a) - tier(b);
+        if (tierDiff !== 0) return tierDiff;
+        const timeA = maxTimestamp(a.binding.lastReplyAt, a.session.updatedAt);
+        const timeB = maxTimestamp(b.binding.lastReplyAt, b.session.updatedAt);
+        return compareMatterTimestamps(timeB, timeA) || a.session.id.localeCompare(b.session.id);
+      });
+      return entries;
+    }, [matterModel, allById, dismissals, workspace, selectedSessionId, coordReadVersion]);
+
+    const coordinatorsAttentionCount = useMemo(
+      () => activeCoordinatorEntries.filter((e) => e.attention).length,
+      [activeCoordinatorEntries],
+    );
+    const coordinatorsUnreadCount = useMemo(
+      () => activeCoordinatorEntries.filter((e) => e.unread).length,
+      [activeCoordinatorEntries],
+    );
+    const coordinatorsRunningCount = useMemo(
+      () => activeCoordinatorEntries.filter((e) => e.running).length,
+      [activeCoordinatorEntries],
+    );
+    const visibleCoordinatorEntries = useMemo(
+      () => activeCoordinatorEntries.filter((e) => filteredById.has(e.session.id)),
+      [activeCoordinatorEntries, filteredById],
     );
 
     interface FlatPickerOption {
@@ -1575,7 +1898,7 @@ export function register(host: PierWebPluginHost) {
     }
 
     function selectPickerOption(opt: FlatPickerOption) {
-      setScope(opt.rootId, opt.drillId);
+      setScope(opt.rootId, opt.drillId, { autoSelect: true });
       setPickerOpen(false);
     }
 
@@ -1669,6 +1992,9 @@ export function register(host: PierWebPluginHost) {
         indent?: number;
         muted?: boolean;
         matterTag?: string;
+        replyPreview?: string;
+        unread?: boolean;
+        onRowClick?: () => void;
       },
     ) {
       const del = extra?.delegation ?? matterModel.delegationByChild.get(s.id);
@@ -1705,12 +2031,12 @@ export function register(host: PierWebPluginHost) {
           ...(pillTitle && { title: pillTitle }),
         });
       }
-      const subtitle = primaryEsc ? escReason : undefined;
+      const subtitle = primaryEsc ? escReason : extra?.replyPreview || undefined;
       const subtitleTitle = primaryEsc
         ? isEn
           ? `Decision needed: ${escReason}`
           : `待人工拍板：${escReason}`
-        : undefined;
+        : extra?.replyPreview || undefined;
       const action: SidebarSessionAction | undefined = primaryEsc
         ? {
             label: isEn ? 'Clear decision alert' : '解除待拍板告警',
@@ -1769,6 +2095,8 @@ export function register(host: PierWebPluginHost) {
           pills={pills.length ? pills : undefined}
           indent={extra?.indent}
           muted={extra?.muted}
+          unread={extra?.unread}
+          onRowClick={extra?.onRowClick}
           subtitle={subtitle}
           subtitleTitle={subtitleTitle}
           action={action}
@@ -1957,7 +2285,9 @@ export function register(host: PierWebPluginHost) {
                     type="button"
                     className="matter-crumb-btn"
                     onClick={() =>
-                      setScope(effectiveScope, anc.id === effectiveScope ? '' : anc.id)
+                      setScope(effectiveScope, anc.id === effectiveScope ? '' : anc.id, {
+                        autoSelect: true,
+                      })
                     }
                   >
                     {anc.title}
@@ -2151,7 +2481,7 @@ export function register(host: PierWebPluginHost) {
                       data-testid="matter-sub-drill"
                       title={isEn ? `Focus into ${sub.title}` : `下钻聚焦「${sub.title}」`}
                       aria-label={isEn ? `Focus ${sub.title}` : `下钻聚焦 ${sub.title}`}
-                      onClick={() => setScope(effectiveScope, sub.id)}
+                      onClick={() => setScope(effectiveScope, sub.id, { autoSelect: true })}
                     >
                       <Icon name="arrowRight" size={11} />
                     </button>
@@ -2196,7 +2526,7 @@ export function register(host: PierWebPluginHost) {
                           className="matter-grandchild-link"
                           data-testid="matter-sub-drill"
                           data-matter-id={gc.id}
-                          onClick={() => setScope(effectiveScope, gc.id)}
+                          onClick={() => setScope(effectiveScope, gc.id, { autoSelect: true })}
                         >
                           <Icon name="folder" size={12} />
                           <span className="matter-sub-title">{gc.title}</span>
@@ -2265,7 +2595,9 @@ export function register(host: PierWebPluginHost) {
                     key={m.id}
                     type="button"
                     className="matter-quick-jump-row"
-                    onClick={() => setScope(rootId, m.id === rootId ? '' : m.id)}
+                    onClick={() =>
+                      setScope(rootId, m.id === rootId ? '' : m.id, { autoSelect: true })
+                    }
                   >
                     <Icon name="folder" size={12} />
                     <span>{m.title}</span>
@@ -2452,13 +2784,45 @@ export function register(host: PierWebPluginHost) {
       );
     }
 
+    function renderCoordinatorsView() {
+      if (visibleCoordinatorEntries.length === 0) {
+        return (
+          <p className="matter-node-empty" data-testid="matter-coordinators-empty">
+            {isEn ? 'No active coordinator sessions yet.' : '当前各活跃事项暂无主控会话'}
+          </p>
+        );
+      }
+      return (
+        <div className="matter-coordinators-list" data-testid="matter-coordinators-list">
+          <div className="session-section-divider">
+            <span>{isEn ? 'Coordinators' : '主控会话'}</span>
+            <small>{visibleCoordinatorEntries.length}</small>
+          </div>
+          <ul className="session-list">
+            {visibleCoordinatorEntries.map(({ session, binding, matter, unread }) =>
+              renderSessionItem(session, {
+                matterTag: matter.title,
+                replyPreview: binding.lastReplyPreview,
+                unread,
+                onRowClick: () => markCoordinatorRead(session.id),
+              }),
+            )}
+          </ul>
+        </div>
+      );
+    }
+
     const activeMatterTarget =
-      effectiveScope !== STANDALONE_SCOPE
+      effectiveScope !== STANDALONE_SCOPE && effectiveScope !== COORDINATORS_SCOPE
         ? matterModel.matterById.get(effectiveDrill || effectiveScope)
         : undefined;
     const isStandaloneActive = !hasActiveFilter && effectiveScope === STANDALONE_SCOPE;
+    const isCoordinatorsActive = !hasActiveFilter && effectiveScope === COORDINATORS_SCOPE;
     const isMatterActive =
-      !hasActiveFilter && effectiveScope !== STANDALONE_SCOPE && !!activeMatterTarget;
+      !hasActiveFilter &&
+      effectiveScope !== STANDALONE_SCOPE &&
+      effectiveScope !== COORDINATORS_SCOPE &&
+      !!activeMatterTarget;
     const lastMatter =
       lastMatterScope && matterModel.matterById.has(lastMatterScope)
         ? matterModel.matterById.get(lastMatterScope)
@@ -2488,6 +2852,31 @@ export function register(host: PierWebPluginHost) {
           ? `Matters (${rootMatters.length})`
           : `事项 (${rootMatters.length})`;
 
+    const coordDotTone =
+      coordinatorsAttentionCount > 0
+        ? 'alert'
+        : coordinatorsUnreadCount > 0
+          ? 'unread'
+          : coordinatorsRunningCount > 0
+            ? 'live'
+            : null;
+    const coordBtnTitle =
+      coordinatorsAttentionCount > 0
+        ? isEn
+          ? `Coordinator sessions across matters (${coordinatorsAttentionCount} needing attention)`
+          : `跨事项主控会话（${coordinatorsAttentionCount} 条待介入）`
+        : coordinatorsUnreadCount > 0
+          ? isEn
+            ? `Coordinator sessions across matters (${coordinatorsUnreadCount} new repl${coordinatorsUnreadCount > 1 ? 'ies' : 'y'})`
+            : `跨事项主控会话（${coordinatorsUnreadCount} 条新回复）`
+          : coordinatorsRunningCount > 0
+            ? isEn
+              ? `Coordinator sessions across matters (${coordinatorsRunningCount} running)`
+              : `跨事项主控会话（${coordinatorsRunningCount} 个运行中）`
+            : isEn
+              ? 'Coordinator sessions across active matters'
+              : '跨全部活跃事项的主控会话';
+
     return (
       <div className="matter-tree" data-testid="matter-tree">
         <div
@@ -2501,7 +2890,7 @@ export function register(host: PierWebPluginHost) {
             aria-pressed={isStandaloneActive}
             data-testid="matter-scope-standalone"
             title={isEn ? 'Standalone sessions' : '未归属任何事项的独立会话'}
-            onClick={() => setScope(STANDALONE_SCOPE, '')}
+            onClick={() => setScope(STANDALONE_SCOPE, '', { autoSelect: true })}
           >
             <span>{isEn ? 'Standalone' : '独立'}</span>
             {!isStandaloneActive && standaloneAttentionCount > 0 ? (
@@ -2509,6 +2898,25 @@ export function register(host: PierWebPluginHost) {
             ) : !isStandaloneActive && standaloneRunningCount > 0 ? (
               <span className="matter-dot-only is-live" aria-hidden="true" />
             ) : null}
+          </button>
+
+          <button
+            type="button"
+            className={'matter-scope-coordinators-btn' + (isCoordinatorsActive ? ' is-active' : '')}
+            aria-pressed={isCoordinatorsActive}
+            data-testid="matter-scope-coordinators"
+            title={coordBtnTitle}
+            onClick={() => setScope(COORDINATORS_SCOPE, '')}
+          >
+            <span>{isEn ? 'Leads' : '主控'}</span>
+            {coordDotTone && (
+              <span
+                className={'matter-dot-only is-' + coordDotTone}
+                data-testid="matter-coordinators-dot"
+                data-tone={coordDotTone}
+                aria-hidden="true"
+              />
+            )}
           </button>
 
           <button
@@ -2593,6 +3001,8 @@ export function register(host: PierWebPluginHost) {
               {isEn ? 'No standalone sessions.' : '当前没有未归属事项的独立会话'}
             </p>
           ) : null
+        ) : effectiveScope === COORDINATORS_SCOPE ? (
+          renderCoordinatorsView()
         ) : activeMatterTarget ? (
           renderFocusedMatter(activeMatterTarget)
         ) : null}
