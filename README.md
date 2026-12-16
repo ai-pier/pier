@@ -277,19 +277,19 @@ See [examples/README.md](./examples/README.md) for how to run each script agains
 
 Full bilingual documentation is indexed in [docs/README.md](./docs/README.md):
 
-| Topic                                      | English                                                                | 简体中文                                                         |
-| ------------------------------------------ | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Using the Workspace & Sharing**          | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
-| **Recursive Matters, Memory & Delegation** | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
-| **Multi-Device Hub & Pairing**             | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
-| **Zero-Server Personal Hub (Tailscale)**   | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
-| **CLI, MCP & HTTP API Reference**          | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
-| **Agent CLI Skill (`ai-pier`)**            | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
-| **Architecture, Lifecycle & Embedding**    | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
-| **Runtime Extensions (Protocol v1)**       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
-| **Provider & CLI Extensions (Plugins)**    | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
-| **Development, Testing & Packaging**       | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
-| **Package Naming & Scope Boundaries**      | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
+| Topic                                          | English                                                                | 简体中文                                                         |
+| ---------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Using the Workspace & Sharing**              | [docs/workspace.en.md](./docs/workspace.en.md)                         | [docs/workspace.md](./docs/workspace.md)                         |
+| **Recursive Matters, Memory & Delegation**     | [docs/matters.en.md](./docs/matters.en.md)                             | [docs/matters.md](./docs/matters.md)                             |
+| **Multi-Device Hub & Pairing**                 | [docs/multi-device.en.md](./docs/multi-device.en.md)                   | [docs/multi-device.md](./docs/multi-device.md)                   |
+| **Zero-Server Personal Hub (Tailscale)**       | [docs/zero-server-tailscale.en.md](./docs/zero-server-tailscale.en.md) | [docs/zero-server-tailscale.md](./docs/zero-server-tailscale.md) |
+| **CLI, MCP & HTTP API Reference**              | [docs/api.en.md](./docs/api.en.md)                                     | [docs/api.md](./docs/api.md)                                     |
+| **Agent CLI Skill (`ai-pier`)**                | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)                   | [skills/ai-pier/SKILL.md](./skills/ai-pier/SKILL.md)             |
+| **Architecture, Lifecycle & Embedding**        | [docs/architecture.md](./docs/architecture.md)                         | [docs/integration.md](./docs/integration.md)                     |
+| **Runtime Extensions (Protocol v1)**           | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       |
+| **Provider & CLI Extensions (Plugins)**        | [docs/extensions.en.md](./docs/extensions.en.md)                       | [docs/extensions.md](./docs/extensions.md)                       |
+| **Development, Testing, Packaging & Releases** | [docs/development.en.md](./docs/development.en.md)                     | [docs/development.md](./docs/development.md)                     |
+| **Package Naming & Scope Boundaries**          | —                                                                      | [docs/naming.md](./docs/naming.md)                               |
 
 ---
 

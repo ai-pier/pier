@@ -79,3 +79,13 @@ export default {
 - 如果支持给原生会话注入 MCP，用绑定提供的 `sessionMcp(source)` 取得宿主登记和服务器配置。设备中心无需了解具体运行时的启动格式。
 
 核心安装包可通过 `pnpm pack:distribution` 生成。构建独立扩展时使用生成的 `ai-pier-core-*.tgz`，或参考通用仓库里的构建脚本。已有 Pi 或 OpenCode 的宿主也能按同一契约实现自己的原生路由。 [Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md) · [OpenCode API](https://opencode.ai/docs/api/)
+
+## 发布官方运行时扩展包
+
+[`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) 通过 `.github/workflows/release.yml` 基于 npmjs **GitHub Actions OIDC Trusted Publishing**（带 `--provenance`）自动发包，任意拥有该仓库 `write` 权限的协作者合入 `main` 后均可自助触发（无需 `npm login`、Token 或 2FA）：
+
+- **单包 / 全量 Tag**：推送 `codex-v<semver>`、`claude-v<semver>`、`agy-v<semver>`、`agy-app-v<semver>` 分别发布对应扩展包，或推送 `v<semver>` 以同一版本号发布全部 4 个包（正式版入 `latest`，含 `-rc.1`/`-beta.1` 的预发布版入 `next`，已发布版本自动幂等跳过）。
+- **手动触发与演练**：执行 `gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false`（设 `dry_run=true` 可先跑全套校验与 `--dry-run`）。
+- **联动顺序与并发限制**：涉及 `@ai-pier/core` 契约变更时，请**先合入并发布主仓 `ai-pier/pier`**，再触发扩展仓发布；多包独立发版时请**逐个或每次最多 2 个**触发，避免触发 GitHub 单次推 > 3 个 tag 抑制或 `concurrency` 队列取消中间任务。
+
+完整双仓发包命令、队列说明与全新包名首次绑定（Bootstrap）步骤见[开发、测试与免密发布](./development.md#免密发布与协作者自助发包)。

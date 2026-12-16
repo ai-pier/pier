@@ -20,7 +20,7 @@ AI Pier 是**开放的多设备 Agent 指挥作战与会话协同底座**。以�
 | **Architecture, Lifecycle & Custom Platforms** / 架构设计、生命周期与嵌入扩展                     | [architecture.md](./architecture.md)                         | [integration.md](./integration.md)                     |
 | **Runtime Extensions (Protocol v1)** / 运行时扩展与协议 v1                                        | [runtime-extensions.en.md](./runtime-extensions.en.md)       | [runtime-extensions.md](./runtime-extensions.md)       |
 | **Provider & CLI Extensions** / 代理网关与 CLI 插件扩展指南                                       | [extensions.en.md](./extensions.en.md)                       | [extensions.md](./extensions.md)                       |
-| **Development, Testing & Packaging** / 开发、测试与构建打包                                       | [development.en.md](./development.en.md)                     | [development.md](./development.md)                     |
+| **Development, Testing, Packaging & Releases** / 开发、测试、打包与免密发包                       | [development.en.md](./development.en.md)                     | [development.md](./development.md)                     |
 | **Package Naming & Scope Boundaries** / 包命名与迁移边界                                          | —                                                            | [naming.md](./naming.md)                               |
 
 ## Package Guides & Runnable Examples · 包文档与代码示例

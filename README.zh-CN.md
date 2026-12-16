@@ -288,7 +288,7 @@ pier share revoke "$SESSION_ID" "$SHARE_ID"
 | **架构设计、生命周期与嵌入指南**    | [docs/integration.md](./docs/integration.md)                     | [docs/architecture.md](./docs/architecture.md)                         |
 | **运行时扩展（协议 v1）**           | [docs/runtime-extensions.md](./docs/runtime-extensions.md)       | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md)       |
 | **代理网关与 CLI 插件扩展指南**     | [docs/extensions.md](./docs/extensions.md)                       | [docs/extensions.en.md](./docs/extensions.en.md)                       |
-| **开发、测试与打包验证**            | [docs/development.md](./docs/development.md)                     | [docs/development.en.md](./docs/development.en.md)                     |
+| **开发、测试、打包与免密发包**      | [docs/development.md](./docs/development.md)                     | [docs/development.en.md](./docs/development.en.md)                     |
 | **包命名与扩展边界**                | [docs/naming.md](./docs/naming.md)                               | —                                                                      |
 
 ---

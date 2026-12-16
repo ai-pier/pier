@@ -75,3 +75,13 @@ export default {
 - Required adapter methods: `list`, `lookup`, `read`, `send`.
 - Optional capabilities declared dynamically per runtime: `create`, `createModels`, `replyModels`, `permissionModes`, `interrupt`, `readHistory`, `readToolBody`, `readImage`, `readHtml`, `inspectApprovals`, `decideApproval`, `observe`, `close`, `supportsImageInput`, and `supportsPierMcp`.
 - When supporting dynamic MCP injection for collaborative sessions, call `sessionMcp(source)` to obtain the daemon's stdio MCP server config and per-session access persistence without coupling to daemon internals.
+
+## Publishing Official Runtime Extension Packages
+
+[`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) publishes to npmjs via `.github/workflows/release.yml` using **GitHub Actions OIDC Trusted Publishing** (`--provenance`). Any collaborator with repository `write` permission can self-service publish after merging to `main` — no `npm login`, personal npm token, or 2FA required:
+
+- **Per-package or unified tags**: Push `codex-v<semver>`, `claude-v<semver>`, `agy-v<semver>`, or `agy-app-v<semver>` to release individual adapters at independent versions, or push `v<semver>` to publish all 4 packages together (stable versions → `latest`, prereleases such as `-rc.1`/`-beta.1` → `next`, already-published versions skipped idempotently).
+- **Manual dispatch & dry run**: Run `gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false` (set `dry_run=true` to test verification and `npm publish --dry-run` first).
+- **Ordering & concurrency limits**: When `@ai-pier/core` contracts change, **merge and publish `ai-pier/pier` first** before releasing `ai-pier/runtime-extensions`. When releasing multiple adapters independently, push or trigger **one at a time or at most 2 per batch** to stay within GitHub's 3-tag push limit and the workflow's `concurrency` queue.
+
+See [Development, Testing & Automated Releases](./development.en.md#automated-oidc-releases-and-collaborator-publishing) for full commands, concurrency details, and new-package bootstrap steps.
