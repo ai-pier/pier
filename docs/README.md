@@ -12,16 +12,16 @@ AI Pier 是**开放的多设备 Agent 指挥作战与会话协同底座**。以�
 
 | Topic / 主题                                                                           | English                                                      | 简体中文                                               |
 | -------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------ |
-| **Workspace, Three Views & Single-Session Sharing** / 工作区、三大视角与单会话分享     | [workspace.en.md](./workspace.en.md)                         | [workspace.md](./workspace.md)                         |
-| **PierPlugin v1** / 全栈插件开发标准                                                   | [plugins.en.md](./plugins.en.md)                             | [plugins.md](./plugins.md)                             |
+| **Workspace, Tools Menu, Gateways & Sharing** / 工作区、工具菜单、通道与单会话分享     | [workspace.en.md](./workspace.en.md)                         | [workspace.md](./workspace.md)                         |
+| **PierPlugin v1 & 8 Official Plugins** / 全栈插件标准与 8 大官方插件                   | [plugins.en.md](./plugins.en.md)                             | [plugins.md](./plugins.md)                             |
 | **Matters, Shared Memory & Coordinator Playbook** / 事项、共享记忆与主控协调器最佳实践 | [matters.en.md](./matters.en.md)                             | [matters.md](./matters.md)                             |
-| **Multi-Device Hub & Pairing** / 多设备汇总中心与配对                                  | [multi-device.en.md](./multi-device.en.md)                   | [multi-device.md](./multi-device.md)                   |
+| **Multi-Device Hub, Pairing & Subpath Proxy** / 多设备汇总中心、配对与子路径反代       | [multi-device.en.md](./multi-device.en.md)                   | [multi-device.md](./multi-device.md)                   |
 | **Zero-Server Personal Hub (Tailscale)** / 零服务器个人多设备方案（Tailscale）         | [zero-server-tailscale.en.md](./zero-server-tailscale.en.md) | [zero-server-tailscale.md](./zero-server-tailscale.md) |
 | **CLI, MCP & HTTP API Reference** / CLI、MCP 与 HTTP 接口参考                          | [api.en.md](./api.en.md)                                     | [api.md](./api.md)                                     |
 | **Agent CLI Skill (`ai-pier`)** / Agent 专用 CLI 技能说明                              | [skills/ai-pier/SKILL.md](../skills/ai-pier/SKILL.md)        | [skills/ai-pier/SKILL.md](../skills/ai-pier/SKILL.md)  |
-| **Architecture, Lifecycle & Custom Platforms** / 架构设计、生命周期与嵌入扩展          | [architecture.md](./architecture.md)                         | [integration.md](./integration.md)                     |
+| **Architecture, Lifecycle & React/Vue Embed** / 架构设计、生命周期与组件嵌入           | [architecture.md](./architecture.md)                         | [integration.md](./integration.md)                     |
 | **Runtime Extensions (Protocol v1)** / 运行时扩展与协议 v1                             | [runtime-extensions.en.md](./runtime-extensions.en.md)       | [runtime-extensions.md](./runtime-extensions.md)       |
-| **Provider & CLI Extensions** / 代理网关与 CLI 插件扩展指南                            | [extensions.en.md](./extensions.en.md)                       | [extensions.md](./extensions.md)                       |
+| **Provider Gateways, Defaults & CLI Extensions** / 模型通道、默认网关与 CLI 扩展指南   | [extensions.en.md](./extensions.en.md)                       | [extensions.md](./extensions.md)                       |
 | **Development, Testing, Packaging & Releases** / 开发、测试、打包与免密发包            | [development.en.md](./development.en.md)                     | [development.md](./development.md)                     |
 | **Package Naming & Scope Boundaries** / 包命名与迁移边界                               | —                                                            | [naming.md](./naming.md)                               |
 

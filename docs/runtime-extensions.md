@@ -52,6 +52,19 @@ pier runtime remove codex
 
 自建工作台可以用 `PierClient.runtimes()` 读取本机的运行时 ID、显示名和新建能力。`workspaceDevices()` 返回远端设备能新建的协作来源及其显示名。启用 MCP 后，原生运行时会按自己的审批设置处理写入请求。
 
+## 官方运行时能力对齐（`v0.11`）
+
+4 大官方运行时（`@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`）已完成核心控制与时间线语义对齐：
+
+| 运行时包                   | `v0.11` 关键能力对齐                                                                                                             |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `@ai-pier/runtime-codex`   | 新增标准 **`read-only`** 权限模式（与服务端 `maxPermissionMode` 只读权限上限锁和最低只读权限层级对齐），支持零消息 `thread/fork` |
+| `@ai-pier/runtime-claude`  | 支持 `plan` / `ask` / `auto` / `full-access` 权限模式、带首条指令的 `--resume --fork-session` 与代理通道隔离注入                 |
+| `@ai-pier/runtime-agy`     | 支持原生 ACP **`session/fork`**（无损分叉会话，兼容只读 Fork 与权限锁）、流式增量、图片输入与动态 MCP                            |
+| `@ai-pier/runtime-agy-app` | 开箱只读发现；启用内置 Sidecar `agentapi` 桥接后支持续聊、新建、图片落盘传递与跨会话 MCP                                         |
+
+- **4 大运行时统一时间线语义**：所有官方适配器统一按 `@ai-pier/core` 时间线契约输出消息——支持**图文同气泡**连贯展示，并精准区分 `phase: 'commentary'`（过程思考/旁白，折叠归入「已工作」过程步骤）与 `phase: 'final_answer'`（顶层正式回复；同一 `turnId` 下包含多段 `final_answer` 或后台任务唤醒回复时，自动按段独立顶层直显，不再被折叠吞没）。
+
 ## 编写扩展
 
 扩展是由设备管理员显式启用的本地 ESM 模块。默认导出实现 `@ai-pier/core/runtime` 的 [RuntimeExtension](../packages/core/src/runtime.ts)。当前协议版本为 `1`。模块应返回一个含适配器和稳定来源实例的绑定。

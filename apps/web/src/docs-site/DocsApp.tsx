@@ -412,11 +412,13 @@ export function DocsApp() {
           {/* Hero */}
           <section className="landing-hero">
             <div className="hero-eyebrow">
+              <span>v0.11</span>
+              <span>·</span>
+              <span>{isEn ? '8 Official Cross-Device Plugins' : '8 大官方跨设备插件'}</span>
+              <span>·</span>
               <span>npx -y @ai-pier/setup</span>
               <span>·</span>
               <span>HTTP / SSE / MCP / WSS</span>
-              <span>·</span>
-              <span>React 19 &amp; Vue 3</span>
               <span>·</span>
               <span>MIT Open Source</span>
             </div>
@@ -425,8 +427,8 @@ export function DocsApp() {
             </h1>
             <p className="hero-lead">
               {isEn
-                ? 'Unify native Codex, Claude Code & Agy sessions across your Mac and Linux devboxes. Pass context across machines with @session mentions, pair effortlessly over Tailscale or pinned WSS, embed React/Vue UI, or throw our UI away to build your own Agent platform.'
-                : '把分散在 Mac 与多台 Linux 开发机上的 Codex、Claude Code、Agy 原生会话统一接入。支持跨设备 @session 直接传递上下文、零服务器 Tailscale 组网、自主定制开发与企业级平台化集中托管——自带样板间可开箱即用，也可完全丢弃自建。'}
+                ? 'Unify native Codex, Claude Code & Agy sessions across your Mac and Linux devboxes — plus 8 official cross-device plugins (Matters, Terminal, Preview, Files, Git, Screen, Cron & Usage). Start in 1 command, embed React 19 / Vue 3 primitives, or build your own Agent platform.'
+                : '把分散在 Mac 与多台 Linux 开发机上的 Codex、Claude Code、Agy 原生会话统一接入，并配备 8 大官方跨设备插件（事项、终端、预览、文件、Git、远程桌面、定时任务、Token 统计）。1 行开箱即用，也可按需嵌入 React/Vue 组件或完全自建平台。'}
             </p>
             <div className="hero-cta-row">
               <a
@@ -506,18 +508,18 @@ export function DocsApp() {
             </div>
           </section>
 
-          {/* 5 Core User Journeys */}
+          {/* 6 Core User Journeys */}
           <section className="landing-section">
             <div className="section-head">
               <h2>
                 {isEn
-                  ? 'Five Complete Guides — From Personal Setup to Platform Scale'
-                  : '五大核心场景指南 — 从个人开箱到团队平台化'}
+                  ? 'Six Complete Guides — From 1-Minute Setup & 8 Plugins to Platform Scale'
+                  : '六大核心场景指南 — 从 1 分钟开箱、8 大插件到团队平台化'}
               </h2>
               <p>
                 {isEn
-                  ? 'Everything you need to run out of the box, federate devices, expose privately via Tailscale, customize with extensions, or centralize for your org.'
-                  : '清晰回答如何开箱使用、如何多设备集中、如何使用 Tailscale、如何自主定制开发、以及如何实现企业平台化集中。'}
+                  ? 'Everything you need to start out of the box, unlock the v0.11 cross-device plugin workbench, federate machines, expose via Tailscale, customize with extensions, or centralize for your org.'
+                  : '清晰回答如何 1 行开箱、用好 v0.11 8 大跨设备插件工作台、多机联邦汇总、Tailscale 零服务器直连、自主定制开发与企业平台化托管。'}
               </p>
             </div>
 

@@ -55,11 +55,29 @@ flowchart LR
 
 ## 接入现有界面
 
-| 已有条件                                     | 接入粒度                                                                                                                                            |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 宿主已有会话导航，想接入整段消息时间线       | 使用 React 或 Vue `MessageFlow`，传入稳定会话 ID、`messages`、`turns` 与当前运行状态。宿主通过 React `renderers` 或 Vue 作用域插槽定制内容。        |
-| 宿主已有聊天布局和分页，想替换正文和工作过程 | Vue 用 `MessageBlock` 展示单条输出，用 `WorkDisclosure`、`WorkSteps` 和 `RunningBar` 组合折叠、工具列表和执行状态。由宿主接入继续输入、中断或审批。 |
-| 宿主要自己绘制消息                           | 在 workspace 用 `@ai-pier/core/timeline` 的 `selectExchanges`、`groupWorkSteps` 得到分段和步骤，自行渲染交互。                                      |
+| 已有条件                                      | 接入粒度                                                                                                                                                                                  |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 想几行代码嵌入完整实时会话面板（React / Vue） | 使用 `@ai-pier/react` 或 `@ai-pier/vue` 的 `<PierSessionPicker />` + `<PierSessionEmbed />`（支持 `onOpenFile`、`enableDeliveryControls`、`enableQuestions` 与 `<PierQuestionCard />`）。 |
+| 宿主已有会话导航，想接入整段消息时间线        | 使用 React 或 Vue `MessageFlow`，传入稳定会话 ID、`messages`、`turns` 与当前运行状态。宿主通过 React `renderers` 或 Vue 作用域插槽定制内容。                                              |
+| 宿主已有聊天布局和分页，想替换正文和工作过程  | Vue 用 `MessageBlock` 展示单条输出，用 `WorkDisclosure`、`WorkSteps` 和 `RunningBar` 组合折叠、工具列表和执行状态。由宿主接入继续输入、中断或审批。                                       |
+| 宿主要自己绘制消息                            | 在 workspace 用 `@ai-pier/core/timeline` 的 `selectExchanges`、`groupWorkSteps` 得到分段和步骤，自行渲染交互。                                                                            |
+
+### 嵌入式 `<PierSessionEmbed />` 全能力对齐（React 19 & Vue 3，RFC-4）
+
+`@ai-pier/react` 与 `@ai-pier/vue` 提供的开箱组件 `<PierSessionEmbed />` 已完成功能对齐，所有高级交互均采用渐进式开关（默认 `false`，保持轻量嵌入零破坏兼容）：
+
+- **`onOpenFile` 透传**：React 通过 `onOpenFile={(ref) => ...}`、Vue 通过 `onOpenFile` prop 或 `@open-file` 事件接收解析后的 `FileLinkRef`（`path`、`name`、`startLine`、`endLine`、`rawHref`），点击对话中的 `file://` 内联文件芯片即可直接打开 `<PierArtifactPreview />` 或宿主自有文件抽屉。
+- **运行中投递控制（`enableDeliveryControls`）**：开启后在会话运行中支持切换 `steer`（插话引导当前轮）与 `queue`（排队待发），并展示可折叠的 `queuedMessages` 待发消息预览条。
+- **原生提问答题卡（`enableQuestions` 与独立 `<PierQuestionCard />`）**：开启 `enableQuestions` 后自动渲染 `detail.pendingQuestions`（单选、多选与自定义填写，通过 `client.answerQuestion` 提交）；宿主也可直接从 `@ai-pier/react` 或 `@ai-pier/vue` 独立导入 **`<PierQuestionCard />`**（支持 `request` / `requests`、`sessionId`、`client` / `onSubmit`、`collapsible`、`locale`、`embedded`）嵌入自定义页面。
+- **向上滚动无感加载历史与多段正式回复直显**：向上滚至顶部自动分页加载更早历史并保持零跳动锚定；底层 `@ai-pier/core/timeline`（`selectExchanges`）会自动把同一 `turnId` 下的多段 `phase: 'final_answer'` 正式回复切分为独立顶层对话分段，而 `enableReplyControls` 同步展示标准 `read-only` 权限模式标签。
+
+### 多租户 Hub、权限锁与子路径反代集成（RFC-1 / 3 / 6）
+
+在自有 Node 24 BFF 中通过 `@ai-pier/hub`（`createPierHub`）集成多租户托管中心时：
+
+- **只读 Fork 与不可突破权限锁（RFC-1）**：`HubSessionAction` 新增 `'fork-readonly'`；创建或 Fork 会话传入 `maxPermissionMode` 写入服务端持久上限锁，后续任何越权发送、Fork 或审批均返回 `403 permission_locked`。
+- **临时 / 隐藏会话与委托归属（RFC-3）**：`client.create` / `client.fork` 支持 `visibility: 'hidden'`、`ephemeral: true` 与 `delegatedOwnerId`；默认目录自动过滤隐藏会话，按租户权限传入 `client.list({ includeHidden: true })` / `client.refreshCatalog({ includeHidden: true })` 查询。
+- **同域子路径反代（RFC-6）**：为 `createPierHub({ publicBasePath: '/pier-hub', trustForwardedPrefix: true })`（或环境变量 `PIER_PUBLIC_BASE_PATH` / `PIER_TRUST_FORWARDED_PREFIX`）配置路径前缀后，插件资源 Cookie `pier_assets` 自动适配 `Path=/pier-hub/api/plugins/` 与 `; Secure`；采集节点 `hubOrigin` 同样原生支持 `https://host.example/pier-hub` 路径前缀。
 
 跨仓接入时可从源码构建 `@ai-pier/vue` 安装包，并导入其 `styles.css`。Vue 依赖最低为 3.3.8，富内容渲染使用 React 19 运行时。开发者可单独使用 `@ai-pier/sdk` 连接会话与设备服务。[Vue 接入示例](../packages/vue/README.md) · [React 接入示例](../packages/react/README.md) · [SDK 使用说明](../packages/sdk/README.md)
 
@@ -113,7 +131,7 @@ const detail = await queryClient.fetchQuery(pier.detailOptions(sessionId));
 
 业务卡片使用 `presentation.kind: 'card'`。`card` 包含 `type`、`version`、`summary` 和 JSON `data`。Vue 用 `createPierCards` 按 `(type, version)` 注册渲染器，`app.use` 设置应用默认值，也可通过 `extensions` 为某个会话提供配置。没有对应渲染器时显示 `summary`。例如，宿主可注册 `team.approval` 第 1 版，把 `sessionId`、`messageId` 和审核数据交给自己的组件，点击确认时调用宿主已有的权限校验和命令入口。已有互动卡片协议则通过 `CardHost` 把回复和打开动作交给宿主。
 
-在宿主的主题容器设置 `--pier-*` 变量，使用宿主已有的消息行和交互控件承接插槽。图片通过 `TurnImages` 和实现 `PierImageLoader` 的客户端鉴权读取缩略图与原图。HTML 预览资产由 `buildHtmlRuntime` 在构建时部署，宿主需配置静态资产路径和 CSP。Vue 的 `MessageBlock` 可以显式设 `htmlRuntimeAssets`，HTML 单块和原生可视化也可以由宿主单独组合 `HtmlPreview`。[Vue 扩展示例](../packages/vue/README.md#保留现有会话框架的接入) · [HTML 运行时说明](../packages/react/README.md#可交互卡片与-html)
+在宿主的主题容器设置 `--pier-*` 变量，使用宿主已有的消息行和交互控件承接插槽。图片通过 `TurnImages` 和实现 `PierImageLoader` 的客户端鉴权读取缩略图与原图。HTML 预览资产由 `buildHtmlRuntime` 在构建时部署，宿主需配置静态资产路径和 CSP。Vue 的 `MessageBlock` 可以显式设 `htmlRuntimeAssets`，HTML 单块和原生可视化也可以由宿主单独组合 `HtmlPreview`。[Vue 扩展示例](../packages/vue/README.zh-CN.md#保留现有会话框架的接入) · [HTML 运行时说明](../packages/react/README.zh-CN.md#可交互卡片与-html)
 
 ### 选用 Codex 启动配置
 

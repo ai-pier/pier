@@ -99,6 +99,42 @@ pier provider extension remove /abs/path/to/my-gateway-ext.mjs
 
 > 说明：同时安装多个扩展目标时不可共用 `--options`，如需传参请单独执行 `add`；`provider-extensions.json` 向后兼容旧版 `{ module, options }` 条目，并可选持久化 `id`、`label`、`package`、`version`、`registry`（已脱敏去除凭据）与 `installDir`。
 
+### 按协议默认模型网关（Default Provider per `wireApi`）与开源双协议快捷模板
+
+除扩展挂载与单个通道配置外，Pier 支持按 `wireApi` 协议（`openai-responses` / `anthropic-messages` / `openai-chat`）设置**默认模型网关**，并提供常见开源双协议网关的一键添加模板：
+
+- **按协议默认网关（绝不劫持既有原生会话）**：
+  - **Web 界面**：在左侧「通道」弹窗中，对任意代理网关点击**星标**即可设为对应协议的默认网关（或随时一键取消星标恢复走原生）。新建 Codex（`openai-responses`）或 Claude Code（`anthropic-messages`）会话时，系统自动选用该协议的默认网关；既有原生会话的运行绑定保持绝对不变，用户也可以在新建或切换时随时一键切回 **Native**。
+  - **HTTP / SDK / MCP**：通过 `GET /api/providers/defaults` 与 `PUT /api/providers/defaults/:wireApi`（请求体 `{ "providerId": "<id>" | null }`，均支持 `?deviceId=<id>` 操作远端设备）读写默认网关；SDK 提供 `client.providerDefaults()` / `client.setProviderDefault(wireApi, providerId)`；MCP 的 `providers_list` 同步返回 `defaults`，`provider_upsert` 支持传 `setDefault: true | false`。
+  - **CLI 命令**：
+
+```sh
+# 查看当前各 wireApi 协议的默认网关
+pier provider default
+
+# 将已配置的代理通道设为对应 wireApi 的默认网关（或添加时直接带 --default）
+pier provider default litellm-codex
+pier provider add litellm-codex \
+  --label "LiteLLM (Codex)" \
+  --wire-api openai-responses \
+  --base-url http://127.0.0.1:4000/v1 \
+  --verify --default
+
+# 清除单个协议或全部协议的默认网关，一键切回 Native 原生默认
+pier provider default --clear openai-responses
+pier provider default --clear
+
+# 操作配对远程设备的默认网关（均支持 --json）
+pier provider default --device "$DEVICE_ID" --json
+```
+
+- **开源双协议网关快捷模板（一键添加 Codex + Claude 双通道）**：
+  - 在 Web「通道」弹窗切换至双协议快捷模式，可直接选用内置模板一键生成配对的 `openai-responses`（自动拼接 `/v1`）与 `anthropic-messages` 两条通道：
+    - **Magpie**：默认 `http://127.0.0.1:3425`
+    - **CLIProxyAPI**：默认 `http://127.0.0.1:8317`
+    - **LiteLLM**：默认 `http://127.0.0.1:4000`
+    - **自定义双协议网关**：填入任意支持 Responses + Messages 的本地或远程地址，一次保存即可同时服务 Codex CLI 与 Claude Code。
+
 ### 跨协议翻译器预留接口（`ProviderTranslator`）
 
 当你的上游网关只暴露一种协议（例如 `openai-chat`），但目标运行时需要另一种协议（例如 `anthropic-messages`）时，可在 `create()` 的 `translators` 数组中注册翻译器：

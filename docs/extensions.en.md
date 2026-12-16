@@ -99,6 +99,42 @@ pier provider extension remove /abs/path/to/my-gateway-ext.mjs
 
 > Note: `--options` can only be used with a single target per `add` command. `provider-extensions.json` remains 100% compatible with legacy `{ module, options }` entries while optionally persisting `id`, `label`, `package`, `version`, credential-stripped `registry`, and `installDir`.
 
+### Per-`wireApi` Default Model Gateways & Dual-Protocol Quick Templates
+
+Beyond custom and extension-managed gateways, Pier supports setting a **default model gateway per `wireApi`** (`openai-responses` / `anthropic-messages` / `openai-chat`) alongside one-click dual-protocol templates for popular open-source local gateways:
+
+- **Per-Protocol Default Gateways (Never Hijacks Existing Native Sessions)**:
+  - **Web UI**: Open **Gateways (`通道`)** in the left rail and click the **star** icon on any proxy gateway to make it the default for its `wireApi` (or click again to revert to Native). Newly created Codex CLI (`openai-responses`) and Claude Code (`anthropic-messages`) sessions automatically route to the starred default gateway, while **existing native sessions are never hijacked**, and you can switch any new session back to **Native** in one click.
+  - **HTTP / SDK / MCP**: Read and update defaults via `GET /api/providers/defaults` and `PUT /api/providers/defaults/:wireApi` (`{ "providerId": "<id>" | null }`, both supporting `?deviceId=<id>` for paired remote machines). `@ai-pier/sdk` exposes `client.providerDefaults()` and `client.setProviderDefault(wireApi, providerId)`. MCP's `providers_list` includes `defaults`, and `provider_upsert` accepts optional `setDefault: true | false`.
+  - **CLI**:
+
+```sh
+# Inspect active default gateway per wireApi
+pier provider default
+
+# Star an existing proxy provider as default for its wireApi (or pass --default during add)
+pier provider default litellm-codex
+pier provider add litellm-codex \
+  --label "LiteLLM (Codex)" \
+  --wire-api openai-responses \
+  --base-url http://127.0.0.1:4000/v1 \
+  --verify --default
+
+# Clear one wireApi or all wireApis to revert back to Native
+pier provider default --clear openai-responses
+pier provider default --clear
+
+# Manage defaults on a paired remote device (supports --json)
+pier provider default --device "$DEVICE_ID" --json
+```
+
+- **Open-Source Dual-Protocol Quick Templates (One-Click Codex + Claude Setup)**:
+  - Switch to Dual-Protocol mode inside the Web **Gateways** dialog to create paired `openai-responses` (`/v1` derived automatically) and `anthropic-messages` profiles from a single base URL:
+    - **Magpie**: default `http://127.0.0.1:3425`
+    - **CLIProxyAPI**: default `http://127.0.0.1:8317`
+    - **LiteLLM**: default `http://127.0.0.1:4000`
+    - **Custom Dual-Protocol Gateway**: point to any local or remote gateway supporting both Responses and Messages APIs.
+
 ### Cross-Protocol Translator Hook (`ProviderTranslator`)
 
 When an upstream gateway speaks one wire format (e.g. `openai-chat`) and a runtime expects another (e.g. `anthropic-messages`), contribute a translator in `create()`:

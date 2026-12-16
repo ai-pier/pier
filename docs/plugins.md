@@ -4,26 +4,26 @@
 
 Pier 核心底座（`@ai-pier/cli`、`createPierHub`、`Dockerfile.hub`）默认加载 **0 个能力插件**。使用一键引导 `npx -y @ai-pier/setup` 时，默认会自动为你安装推荐官方插件（`matters`、`terminal`、`preview`）并同步 Skill（传 `--minimal` 或 `--no-plugins` 可保持核心 0 插件）。一个独立插件包可以同时提供 HTTP 路由、会话钩子、MCP 工具、CLI 命令、Skill 章节和浏览器界面。只安装可信代码，插件与宿主共享 Node 进程或浏览器源。原生会话仍归所属运行时及其配置档案管理。
 
-## 官方插件矩阵（8 个独立包）
+## 官方插件矩阵（8 大内置别名插件）
 
 全部 8 个官方插件均遵循 `PierPlugin v1` 标准，零硬编码耦合、按需独立安装。一行装齐全部官方插件：
 
 ```sh
-pier plugin add matters terminal preview usage files git screen cron
+pier plugin add matters terminal preview files git screen cron usage
 pier connect --restart
 pier skill install --target all
 ```
 
-| 短名别名   | npm 包名                   | 一句话能力说明                                                                                           |
-| ---------- | -------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `matters`  | `@ai-pier/plugin-matters`  | 递归多级事项、祖先共享记忆、会话花名册索引与多主控非阻塞派发协作                                         |
-| `terminal` | `@ai-pier/plugin-terminal` | 基于 `node()` + `openDeviceStream` 与 xterm.js 的跨设备交互式 PTY 终端（右侧 `workbench.sidePane` 标签） |
-| `preview`  | `@ai-pier/plugin-preview`  | 基于无头 Chromium 与回环防 SSRF 保护的跨设备浏览器与本地服务预览，支持一键元素/截图回填 Composer         |
-| `usage`    | `@ai-pier/plugin-usage`    | 跨设备多渠道 Token 用量与成本联邦统计（覆盖 Claude Code / Codex / Agy，提供工作区视图及 React/Vue 看板） |
-| `files`    | `@ai-pier/plugin-files`    | 跨设备工作区文件树、全文检索与安全文本编辑（`realpath` 沙箱隔离与乐观锁校验，挂载于右侧边栏）            |
-| `git`      | `@ai-pier/plugin-git`      | 跨设备 Git 状态、统一 Diff 审阅、暂存与本地提交，支持行级批注回填 Composer 草稿                          |
-| `screen`   | `@ai-pier/plugin-screen`   | 零入站端口出站 WSS 隧道的跨设备回环 VNC/RFB 3.8 桌面观测与交互控制，支持服务端只读过滤与一键截图进草稿   |
-| `cron`     | `@ai-pier/plugin-cron`     | 零依赖 5 段式 Cron 与一次性定时任务调度器（SQLite 持久化、防重入锁、安全会话派发与独立工作区管理视图）   |
+| 短名别名   | npm 包名                   | 定位与核心能力                                                                                                                | CLI 命令        | MCP 工具与 Skill                                                                     | 跨设备与工作台位置                                                                                                        |
+| ---------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `matters`  | `@ai-pier/plugin-matters`  | 递归多级事项、祖先继承共享记忆、托管验收、零手工自举（`pier matter start` / `matter_bootstrap`）、主控 Tab 与待拍板决策卡     | `pier matter`   | 10 个 `matter_*` MCP 工具（2 读 + 8 写）；合并入 `ai-pier` Skill                     | 全工作区跨设备会话编排；侧栏事项树 + 顶部待拍板行动卡                                                                     |
+| `terminal` | `@ai-pier/plugin-terminal` | 基于 `xterm.js` 与零原生 C++ 编译 PTY 桥接的交互式终端，支持将终端输出一键回传输入框草稿                                      | `pier terminal` | 合并入 `ai-pier` Skill                                                               | 支持本地与跨设备（`node()` + 出站 `openDeviceStream`）；右侧工作台「工具」                                                |
+| `preview`  | `@ai-pier/plugin-preview`  | 本地与跨设备 Dev Server 无头 Chromium 浏览器预览（回环防 SSRF + 无 Chromium 沙箱降级）+ 选元素 / 截图一键回传输入框草稿       | `pier preview`  | 5 个 `preview_*` MCP 工具；合并入 `ai-pier` Skill                                    | 支持本地与跨设备（`node()` 代理 + 帧流隧道）；右侧工作台「工具」                                                          |
+| `files`    | `@ai-pier/plugin-files`    | 工作区文件树浏览、全文搜索与安全文本编辑（`realpath` 沙箱防穿越 + `expectedMtimeMs` 乐观锁 + 一键引用行范围进草稿）           | `pier files`    | 3 个只读 MCP（`files_tree`/`files_read`/`files_search`）；独立 `ai-pier-files` Skill | 支持本地与跨设备（同构 `node()` RPC）；右侧工作台「工具」                                                                 |
+| `git`      | `@ai-pier/plugin-git`      | Git 状态查看、统一 Diff 评审、行级批注回传输入框草稿与本地提交（`execFile` 零 Shell 注入，永不自动 push）                     | `pier git`      | 3 个只读 MCP（`git_status`/`git_diff`/`git_log`）；独立 `pier-git` Skill             | 支持本地与跨设备（同构 `node()` RPC）；右侧工作台「工具」（非 Git 目录通过 `watchVisibility` 自动隐藏）                   |
+| `screen`   | `@ai-pier/plugin-screen`   | 跨设备只读 / 交互式远程桌面观测（VNC over 出站 WSS，兼容 RFB 3.3/3.7/3.8，loopback-only 防 SSRF，服务端只读过滤，截图进草稿） | `pier screen`   | 独立 `pier-screen` Skill                                                             | 支持本地与跨设备（`node()` + 出站 `openDeviceStream`）；右侧工作台「工具」                                                |
+| `cron`     | `@ai-pier/plugin-cron`     | 零依赖 5 字段 Cron（支持 IANA 时区/DST）与一次性定时任务，SQLite 持久化、防重入锁、支持唤醒已有或安全新建会话                 | `pier cron`     | 6 个 `cron_*` MCP 工具（2 读 + 4 写）；独立 `pier-cron` Skill                        | 支持唤醒/派发任意在线设备会话；左栏主导航视图（`placement: 'primary'`）                                                   |
+| `usage`    | `@ai-pier/plugin-usage`    | 覆盖 Claude Code / Codex / Agy 的多通道 & 跨设备联邦 Token 用量统计（零密钥/正文读取，4+2 正交指标）                          | `pier usage`    | 3 个只读 MCP（`usage_summary`/`usage_timeseries`/`usage_session`）；合并入 Skill     | 支持本地与跨设备增量联邦（`node()` RPC）；左栏「更多」与 `⌘K`（`placement: 'secondary'`）+ React `/ui` 与 Vue `/vue` 看板 |
 
 ## 安装与迁移
 
@@ -31,7 +31,7 @@ pier skill install --target all
 
 ```sh
 # 一行装齐全部 8 个官方插件（也可按需只挑其中几个短名）
-pier plugin add matters terminal preview usage files git screen cron
+pier plugin add matters terminal preview files git screen cron usage
 pier connect --restart
 pier skill install --target all
 ```
@@ -58,7 +58,7 @@ pier matter list
 
 ## 实现一个包
 
-以 [公开契约](../packages/core/src/plugin.ts) 为准，从 `@ai-pier/core/plugin` 或 `@ai-pier/core/runtime` 导入。默认导出版本 1 对象。ID 匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`，工具名匹配 `^[a-z][a-z0-9_]{1,63}$`。重复 ID、重名工具、错误版本或缺失资源会阻止启动。
+以 [公开契约](../packages/core/src/plugin.ts) 为准，从 `@ai-pier/core/plugin` 或 `@ai-pier/core/runtime` 导入。默认导出版本 1 对象。ID 匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`，工具名匹配 `^[a-z][a-z0-9_]{1,63}$`。在 `pier serve` 启动阶段，**单插件故障完全隔离**：无论是模块解析/导入失败、`node(host)` 异常、`server(host)` 抛错、路由注册失败还是非法契约/重复 ID，宿主都会自动回滚该插件的部分注册（Prompt 贡献者、路由、WebSocket、Attention 提供方）、记录结构化 `pier.plugin.load_failed` 警告日志并跳过故障插件，绝不拖垮主服务或其他健康插件；管理员可通过 `GET /api/plugins/diagnostics`（以及 `pier status` / `pier doctor` 的 `pluginIssues` 字段）随时查看加载状态与修复提示。
 
 ```ts
 import type { PierPlugin } from '@ai-pier/core/plugin';
@@ -104,13 +104,14 @@ export default {
 
 ## 发现与权限
 
-| 接口                                                | 行为                                                                                                            |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `GET /api/plugins`                                  | `PierClient.plugins()` 返回摘要数组，包含路由标志、工具数、CLI、Web 和 Skill 标志，以及可选资源 URL。           |
-| `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` 仅列出插件工具。只读过滤写工具，`read-write` 返回全部。                              |
-| `POST /api/agent/tools/:toolName?access=read-write` | 请求体为参数对象。核心工具优先，参数错误返回 400，越权返回 403。原有 `POST /api/agent-tools` 继续支持核心工具。 |
+| 接口                                                | 行为                                                                                                                                                                                                                                             |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /api/plugins`                                  | `PierClient.plugins()` 返回摘要数组，包含路由标志、工具数、CLI、Web、Node、WebSocket 和 Skill 标志，以及可选资源 URL。                                                                                                                           |
+| `GET /api/plugins/diagnostics`                      | 仅管理员可用：返回 `{ loaded: string[], failures: PluginLoadFailure[] }`，列出已成功加载的插件 ID 以及 `resolve`/`load`/`node`/`server` 各阶段被隔离跳过的单插件故障详情与修复建议（`pier status` 与 `pier doctor` 自动汇总为 `pluginIssues`）。 |
+| `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` 仅列出插件工具。只读过滤写工具，`read-write` 返回全部。                                                                                                                                                               |
+| `POST /api/agent/tools/:toolName?access=read-write` | 请求体为参数对象。核心工具优先，参数错误返回 400，越权返回 403。原有 `POST /api/agent-tools` 继续支持核心工具。                                                                                                                                  |
 
-插件路由和资源仅向工作区管理员开放，分享访客无权访问。MCP 启动时按访问模式发现工具，保留插件声明的 JSON Schema。核心只读 7 个、读写 16 个。安装 Matters 后分别为 9 个和 25 个。
+插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现所有已安装插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 9 个、读写 26 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
 
 ## 浏览器与发布
 
@@ -130,7 +131,12 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-插槽还包括 `session.header.actions`、`thread.top`、`new-session.fields`、`workbench.sidePane` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。此外，浏览器宿主提供 `registerSidePaneTab` / `openSidePaneTab` 注册右侧常驻工具栏标签（如 `terminal`、`preview`、`files`、`git`、`screen`），以及 `registerWorkspaceView` / `openWorkspaceView` 注册顶层工作区主视图（如 `usage` 用量看板、`cron` 定时任务管理）。在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式，避免插件重复手写会话行。右侧工作台插件与浏览器宿主支持 `appendComposerContext({ text, markdown, images, focus, sessionId })` 安全追加草稿文本与图片附件并聚焦输入框（仅填草稿、绝不静默自动发送），以及 `registerCommand(...)` / `getRegisteredCommands()` 注册全局通用命令项与快捷键（由 `CommandBar` 命令面板统一消费，0 插件态零渲染开销）。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
+插槽还包括 `session.header.actions`、`thread.top`、`new-session.fields`、`workbench.sidePane` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。此外，浏览器宿主在 `v0.11` 提供完整的跨设备工作台与导航扩展原语：
+
+- **右侧工作台标签与动态显隐（`registerSidePaneTab` + `watchVisibility`）**：通过 `registerSidePaneTab` / `openSidePaneTab` 注册右侧常驻工具栏标签（如 `terminal`、`preview`、`files`、`git`、`screen`）。当同时存在 2 个及以上可见侧栏标签时，对话顶栏会自动收拢为一个紧凑的「**工具 ⌄**」下拉菜单（带已打开数量徽标）。标签可同时声明同步 `isVisible(ctx)` 与异步响应式 `watchVisibility(ctx, notify)`（并可调用 `host.invalidateSidePaneTabs()`），例如 `@ai-pier/plugin-git` 异步探测当前会话 `cwd` 是否为 Git 仓库并在非 Git 目录下自动隐藏入口。
+- **顶层工作区主/次视图分层（`registerWorkspaceView({ placement })`）**：通过 `registerWorkspaceView` / `openWorkspaceView` 注册全屏工作区视图。`placement: 'primary'`（默认，左栏主导航最多展示 3 项，如 `cron` 定时任务）直接显示在左栏主视图区；`placement: 'secondary'`（如 `usage` Token 用量看板，以及超出主区上限的视图）自动收纳至左栏底部「**更多**」菜单并注册进 `⌘K` / `Ctrl+K` 命令面板，保持左栏极简清爽。
+- **安全草稿上下文回传（`appendComposerContext`）与全局命令（`registerCommand`）**：右侧工作台上下文与浏览器宿主均提供 `appendComposerContext({ text, markdown, images, focus, sessionId })`，供终端输出、浏览器选元素/截图、文件行范围引用、Git Diff 行级批注、远程桌面截图安全追加草稿并聚焦输入框（严格仅填草稿、绝不静默自动发送）；通过 `registerCommand(...)` / `getRegisteredCommands()` 注册的命令与快捷键由 `CommandBar` 命令面板（`⌘K` / `Mod+Shift+P`）统一消费，0 插件态零渲染开销。
+- **侧栏复用与协作钩子**：在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 `undefined` 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作，数据变更后调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';

@@ -91,12 +91,22 @@ pier read --workspace "$SESSION_ID"
 - 读取、续聊、审批和中断到原设备执行。中心保存请求 ID 与转发路由，原设备保存操作结果。原生项目目录、会话占用、模型和权限限制继续适用。[运行时扩展](./runtime-extensions.md)
 - 每台节点各有配对凭证。中心保存凭证哈希，节点的本机状态目录包含自己的凭证。设备链路使用 WebSocket 和 JSON-RPC。浏览器用 SSE 接收会话事件。
 
-## 生产托管与 SQLite WAL 运维
+## 生产托管、同域子路径反代与 SQLite WAL 运维
 
-通过 `Dockerfile.hub` 部署托管汇总中心时，建议遵循以下生产实践（完整配置示例见 [`packages/hub/README.md`](../packages/hub/README.md)）：
+通过 `Dockerfile.hub` 或嵌入式 `@ai-pier/hub` 部署托管汇总中心时，建议遵循以下生产实践（完整配置示例见 [`packages/hub/README.md`](../packages/hub/README.md)）：
 
-- **健康探针**：服务暴露只读无鉴权探针 `GET /healthz`（进程存活与版本号）和 `GET /readyz`（检查核心 SQLite 存储就绪状态，停机排空或存储不可用时返回 `503`）。`Dockerfile.hub` 已内置基于 `/healthz` 的 `HEALTHCHECK`。
-- **配置化插件与 Webhook 安全头白名单**：默认加载 0 插件；构建镜像时可通过 `--build-arg PIER_PLUGINS=@ai-pier/plugin-matters` 预装并在运行期通过 `-e PIER_PLUGINS=...` 按需启用。如需将灰度泳道或链路追踪头透传至同步鉴权 Webhook，可通过 `PIER_WEBHOOK_FORWARD_HEADERS` 指定白名单（系统硬编码屏蔽 `authorization`、`cookie`、`host`、`content-length`、`transfer-encoding`、`connection`、`x-forwarded-*` 及 `x-pier-*` 等敏感头）。
+- **完整同域子路径反代支持（`hubOrigin` 路径前缀 + Cookie 自动适配，RFC-6）**：
+  - 当汇总中心挂载在同域子路径下（例如反代将 `https://host.example/pier-hub/api/*` 剥离前缀转发到 Hub 的 `/api/*`），设备入网的 `hubOrigin` 原生支持携带路径前缀：
+    ```sh
+    pier pair-code --origin https://host.example/pier-hub
+    npx -y @ai-pier/setup --hub https://host.example/pier-hub --pair <CODE>
+    # 或已装 CLI 时：pier connect --hub https://host.example/pier-hub --pair <CODE>
+    ```
+    节点会自动在 `<prefix>/api/device-link` 与 `<prefix>/api/device-stream` 上建立控制与数据流 WSS 隧道。
+  - Hub 侧请设置环境变量 **`PIER_PUBLIC_BASE_PATH=/pier-hub`**（嵌入式使用 `createPierHub({ publicBasePath: '/pier-hub' })`），使插件资源短时 Cookie `pier_assets` 自动输出 `Path=/pier-hub/api/plugins/`，避免同域子路径下插件脚本与样式鉴权失败。
+  - 若反代动态注入 `X-Forwarded-Prefix` 与 `X-Forwarded-Proto`，可显式开启 **`PIER_TRUST_FORWARDED_PREFIX=true`**（或 `createPierHub({ trustForwardedPrefix: true })`，默认关闭 `false`），Hub 会自动校验前缀合法性（非法值安全回退至静态配置）并在 `X-Forwarded-Proto: https` 时为 `pier_assets` 自动附加 `; Secure`。
+- **健康探针与插件诊断**：服务暴露只读无鉴权探针 `GET /healthz`（进程存活与版本号）和 `GET /readyz`（检查核心 SQLite 存储就绪状态，停机排空或存储不可用时返回 `503`）。`Dockerfile.hub` 已内置基于 `/healthz` 的 `HEALTHCHECK`。管理员可通过 `GET /api/plugins/diagnostics` 核查已加载插件与被隔离的单插件启动异常。
+- **配置化插件与 Webhook 安全头白名单**：默认加载 0 插件；构建镜像时可通过 `--build-arg PIER_PLUGINS=@ai-pier/plugin-matters`（或任意组合的 8 大官方 `@ai-pier/plugin-*` 包）预装并在运行期通过 `-e PIER_PLUGINS=...` 按需启用。如需将灰度泳道或链路追踪头透传至同步鉴权 Webhook，可通过 `PIER_WEBHOOK_FORWARD_HEADERS` 指定白名单（系统硬编码屏蔽 `authorization`、`cookie`、`host`、`content-length`、`transfer-encoding`、`connection`、`x-forwarded-*` 及 `x-pier-*` 等敏感头）。
 - **优雅停机与 SQLite WAL Checkpoint**：将 `PIER_STATE_DIR`（默认 `/data/state`）挂载到单写者本地块存储（避免 NFS/SMB 多写者共享 WAL）。`Dockerfile.hub` 直接以 PID 1 运行 `pier serve`，收到 `SIGTERM` / `SIGINT` 后 `/readyz` 立即切为 `503`，关闭活跃连接并对 `devices.sqlite`、`journal.sqlite`、`events.sqlite` 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 后干净退出（Kubernetes 建议设置 `terminationGracePeriodSeconds >= 30`）。
 - **在线热备份**：运行期间切勿直接 `cp` 活跃 `.sqlite` 文件（未 checkpoint 的 `.sqlite-wal` 会导致副本损坏），应使用 SQLite 在线备份命令生成一致性快照：
 

@@ -19,8 +19,8 @@ All `pier` subcommands print structured JSON to `stdout` (diagnostic hints go to
 Before running commands against a custom port or state directory, check whether the user or environment sets `PIER_PORT` (default `4477`) and `PIER_STATE_DIR` (default `~/.local/state/ai-pier`).
 
 ```sh
-pier status           # Daemon running state, PID, role (hub/node), paired devices, tailscaleOrigin
-pier doctor           # Registered runtimes (canCreate), session counts per runtime, source issues
+pier status           # Daemon running state, PID, role (hub/node), paired devices, tailscaleOrigin, pluginIssues
+pier doctor           # Registered runtimes (canCreate), session counts per runtime, source issues & pluginIssues
 pier workspace-devices # Online devices across hub + nodes and each device's creationAgents
 ```
 
@@ -56,9 +56,29 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
   pier fork "$SESSION_ID" --provider gw [--text "Continue on proxy gateway"]
   ```
 
-## 3. Optional plugins
+## 3. Optional Official Plugins (`PierPlugin v1`)
 
-Use `pier plugin list` to inspect installed plugins, `pier plugin add <package-or-path>` to install trusted code, and `pier plugin remove <id>` to unregister it. Restart a running daemon with `pier connect --restart`. Run `pier skill print` to read installed playbooks.
+Pier loads zero plugins by default. Install any subset of the **8 built-in official plugin aliases** (or any trusted npm package / tarball / ESM path) in one line, then reload the background daemon (`pier connect --restart`) if the plugin declares `server` or `web` capabilities:
+
+```sh
+pier plugin list
+pier plugin add matters terminal preview files git screen cron usage
+pier plugin remove <id>
+pier connect --restart
+```
+
+| Alias      | Package                    | Key CLI / MCP / Skill                                                                                        |
+| ---------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `matters`  | `@ai-pier/plugin-matters`  | Recursive Matters, shared memory, zero-friction `pier matter start` / `matter_bootstrap`, 10 `matter_*` MCP  |
+| `terminal` | `@ai-pier/plugin-terminal` | Cross-device `xterm.js` PTY terminal (`pier terminal devices\|shells\|list\|close`)                          |
+| `preview`  | `@ai-pier/plugin-preview`  | Cross-device loopback Dev Server headless preview (`pier preview`, 5 `preview_*` MCP tools)                  |
+| `files`    | `@ai-pier/plugin-files`    | Cross-device sandboxed file tree/search/edit (`pier files`, `files_*` MCP, standalone `ai-pier-files` Skill) |
+| `git`      | `@ai-pier/plugin-git`      | Cross-device Git diff review & local commit (`pier git`, `git_*` MCP, standalone `pier-git` Skill)           |
+| `screen`   | `@ai-pier/plugin-screen`   | Cross-device loopback VNC/RFB 3.3–3.8 observer (`pier screen status`, standalone `pier-screen` Skill)        |
+| `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron & one-shot scheduler (`pier cron`, 6 `cron_*` MCP tools, standalone `pier-cron` Skill)          |
+| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device Token analytics (`pier usage`, 3 `usage_*` MCP tools)                           |
+
+Single-plugin startup failures are isolated automatically without crashing `pier serve`; check `pier status` / `pier doctor` (`pluginIssues`) or `GET /api/plugins/diagnostics`. Run `pier skill print` to read installed combined playbooks (and look for standalone skills `ai-pier-files`, `pier-git`, `pier-screen`, `pier-cron`).
 
 ## 4. MCP vs. CLI Selection
 
@@ -80,8 +100,14 @@ pier open --tailscale --print
 pier pair-code [--origin https://pier.example]
 pier connect --hub https://pier.example --pair ABCD-EFGH
 
-# Model providers & single-session password sharing
-pier provider list | pier provider add <id> --wire-api openai-responses --base-url ... --verify
+# Model providers, per-wireApi default gateways & one-command provider extensions
+pier provider list
+pier provider add <id> --wire-api openai-responses --base-url ... --verify [--default]
+pier provider default [providerId] [--clear [wireApi]] [--device <deviceId>] [--json]
+pier provider extension add <npm-pkg|local.tgz|local-path> [--registry <url>] [--upgrade]
+pier provider extension list | pier provider extension remove <id|pkg|path>
+
+# Single-session password sharing
 pier share create "$SESSION_ID" --mode read-only --ttl 24
 pier share revoke "$SESSION_ID" "$SHARE_ID"
 

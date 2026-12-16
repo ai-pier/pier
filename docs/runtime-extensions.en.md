@@ -49,6 +49,19 @@ Official `@ai-pier/runtime-*` packages automatically fall back to `https://regis
 
 Restart the daemon and run `pier doctor` to verify loaded runtimes, session counts, and capabilities.
 
+## Official Runtime Capability Alignment (`v0.11`)
+
+All four official runtimes (`@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, and `@ai-pier/runtime-agy-app`) are aligned on core controls and unified timeline semantics:
+
+| Runtime Package            | `v0.11` Capability Alignment                                                                                                                    |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ai-pier/runtime-codex`   | Adds standard **`read-only`** permission mode (aligning with server-enforced `maxPermissionMode` read-only locks), plus zero-turn `thread/fork` |
+| `@ai-pier/runtime-claude`  | Supports `plan` / `ask` / `auto` / `full-access` permission modes, prompt-bearing `--resume --fork-session`, and isolated proxy gateway env     |
+| `@ai-pier/runtime-agy`     | Adds native ACP **`session/fork`** (enabling native Fork and read-only fork), streaming deltas, image attachments, and dynamic MCP              |
+| `@ai-pier/runtime-agy-app` | Zero-config read-only discovery; enable bundled Sidecar `agentapi` bridge for replies, session creation, image handoff, and MCP                 |
+
+- **Unified 4-Runtime Timeline Semantics**: All four adapters normalize messages to the same `@ai-pier/core` contract — rendering **text + images together inside the same bubble** and distinguishing `phase: 'commentary'` (folded into collapsible work steps) from `phase: 'final_answer'` (surfaced as top-level formal replies; multiple `final_answer` wakeups under the same `turnId` are split into independent top-level exchanges rather than folded under "Worked").
+
 ## Authoring a Custom `RuntimeExtension`
 
 Export a default object satisfying `RuntimeExtension` from `@ai-pier/core/runtime`:

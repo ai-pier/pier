@@ -80,12 +80,21 @@ pier read --workspace "$SESSION_ID"
 - **Recovery & Replay**: Reconnecting nodes resume from their acknowledged event cursor or publish a fresh baseline if past the retention window. Operations in flight across a disconnect resolve idempotently via `requestId`.
 - **Disconnect / Revocation**: Stop and unpair cleanly on a node via `pier disconnect --stop`, or revoke any node from the hub's **Devices** panel (`pier revoke-device <deviceId>`). Each node holds an independent credential whose hash is stored on the hub.
 
-## Production Hosting & SQLite WAL Operations
+## Production Hosting, Subpath Reverse Proxy & SQLite WAL Operations
 
-When deploying a managed Hub via `Dockerfile.hub` (see [`packages/hub/README.md`](../packages/hub/README.md) for full options):
+When deploying a managed Hub via `Dockerfile.hub` or embedded `@ai-pier/hub` (see [`packages/hub/README.md`](../packages/hub/README.md) for full options):
 
-- **Health Probes**: `GET /healthz` (unauthenticated liveness + version) and `GET /readyz` (unauthenticated readiness checking SQLite stores; returns `503` while shutting down or when storage is unavailable). `Dockerfile.hub` ships with a built-in `/healthz` `HEALTHCHECK`.
-- **Configurable Plugins & Webhook Header Allowlist**: Zero plugins are loaded by default; pre-install optional `PierPlugin v1` packages with `--build-arg PIER_PLUGINS=...` and enable them at runtime via `PIER_PLUGINS`. Use `PIER_WEBHOOK_FORWARD_HEADERS` to allowlist safe tracing/canary headers on outbound auth/enroll/ACL webhooks (sensitive headers including `authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`, `connection`, `x-forwarded-*`, and `x-pier-*` are unconditionally blocked).
+- **Full Same-Origin Subpath Reverse Proxy Support (`hubOrigin` Path Prefix + Cookie Adaptation, RFC-6)**:
+  - When hosting the Hub under a same-origin subpath (e.g. a reverse proxy stripping `/pier-hub` from `https://host.example/pier-hub/api/*` → `/api/*`), `hubOrigin` natively preserves the path prefix for pairing and outbound WSS tunnels (`/api/device-link` and `/api/device-stream`):
+    ```sh
+    pier pair-code --origin https://host.example/pier-hub
+    npx -y @ai-pier/setup --hub https://host.example/pier-hub --pair <CODE>
+    # Or when @ai-pier/cli is already installed: pier connect --hub https://host.example/pier-hub --pair <CODE>
+    ```
+  - On the Hub, configure **`PIER_PUBLIC_BASE_PATH=/pier-hub`** (or `createPierHub({ publicBasePath: '/pier-hub' })`) so the short-lived `pier_assets` cookie automatically emits `Path=/pier-hub/api/plugins/` for browser plugin bundles.
+  - When a trusted reverse proxy injects `X-Forwarded-Prefix` and `X-Forwarded-Proto`, explicitly enable **`PIER_TRUST_FORWARDED_PREFIX=true`** (or `createPierHub({ trustForwardedPrefix: true })`, default `false`). Invalid or unsafe prefixes are safely ignored and fall back to the static base path, while `X-Forwarded-Proto: https` automatically appends `; Secure` to `pier_assets`.
+- **Health Probes & Plugin Diagnostics**: `GET /healthz` (unauthenticated liveness + version) and `GET /readyz` (unauthenticated readiness checking SQLite stores; returns `503` while shutting down or when storage is unavailable). `Dockerfile.hub` ships with a built-in `/healthz` `HEALTHCHECK`. Administrators can inspect loaded plugins and isolated startup failures via `GET /api/plugins/diagnostics`.
+- **Configurable Plugins & Webhook Header Allowlist**: Zero plugins are loaded by default; pre-install any subset of the 8 official `@ai-pier/plugin-*` packages with `--build-arg PIER_PLUGINS=...` and enable them at runtime via `PIER_PLUGINS`. Use `PIER_WEBHOOK_FORWARD_HEADERS` to allowlist safe tracing/canary headers on outbound auth/enroll/ACL webhooks (sensitive headers including `authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`, `connection`, `x-forwarded-*`, and `x-pier-*` are unconditionally blocked).
 - **Graceful Shutdown & WAL Checkpoint**: Mount `PIER_STATE_DIR` (`/data/state`) on a single-writer local/block volume (avoid NFS/SMB for SQLite WAL). `Dockerfile.hub` runs `pier serve` directly as PID 1 so `SIGTERM` / `SIGINT` flips `/readyz` to `503`, closes active streams, and runs `PRAGMA wal_checkpoint(TRUNCATE)` on `devices.sqlite`, `journal.sqlite`, and `events.sqlite` before exiting (set Kubernetes `terminationGracePeriodSeconds >= 30`).
 - **Online Hot Backups**: Never copy active `.sqlite` files directly with `cp`; use SQLite's online backup API while the Hub is running:
 
