@@ -116,6 +116,11 @@ export interface PierPluginServerHost {
   readSessionConfiguration(
     sessionId: string,
   ): Promise<Pick<Detail, 'session' | 'provider' | 'replySelection'>>;
+  /** Inspect creation capabilities (such as Pier MCP support) for a target runtime on local or remote device. */
+  creationCapabilities(
+    agent: Agent,
+    deviceId?: string,
+  ): Promise<{ pierMcp: boolean }> | { pierMcp: boolean };
   /** Dispatch a system-originated callback message to a local or remote session without triggering human takeover. */
   sendSystemMessage(sessionId: string, text: string, requestId: string): Promise<Receipt>;
   /** Create a local or remote native session via Pier's standard creation pipeline. */

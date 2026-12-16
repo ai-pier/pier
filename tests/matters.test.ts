@@ -1381,6 +1381,86 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
 });
 
 test(
+  'Matter dispatch adapts pierMcp for runtimes without dynamic MCP (e.g. desktop app adapters) while still rejecting explicit unsupported pierMcp',
+  { timeout: 30_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-nomcp-'));
+    const mock = createReactiveMockAdapter(dir);
+    const desktopAdapter = { ...mock.adapter, agent: 'agy-app', supportsPierMcp: false };
+    const leadRec = mock.addSession('Desktop Coordinator', { activity: 'idle' });
+    mock.selections.set(leadRec.nativeId, { model: 'gemini-4-neon', effort: 'xhigh' });
+    const service = new PierService(
+      [{ adapter: desktopAdapter, source: dir, label: 'Agy App' }],
+      () => true,
+    );
+    const journal = new SendJournal(dir);
+    const daemon = buildServer({
+      service,
+      journal,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const port = new URL(base).port;
+    const env = { ...process.env, PIER_STATE_DIR: dir, PIER_PORT: port };
+    t.after(async () => {
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    await execFileAsync(
+      process.execPath,
+      [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
+      { env },
+    );
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const root = await matters.createMatter({ title: 'Desktop Matter' });
+    const leadId = (await service.list()).sessions.find((s) => s.nativeId === leadRec.nativeId)!.id;
+    await matters.assignSessionMatter(root.id, { sessionId: leadId, role: 'coordinator' });
+
+    // 1. CLI `pier matter dispatch` omitting --mcp succeeds on agy-app and inherits model/effort
+    const cliOut = await execFileAsync(
+      process.execPath,
+      [
+        cliEntry,
+        'matter',
+        'dispatch',
+        root.id,
+        '--supervisor',
+        leadId,
+        '--goal',
+        'Run desktop task',
+        '--text',
+        'Execute desktop task cleanly',
+      ],
+      { env },
+    );
+    const cliReceipt = JSON.parse(cliOut.stdout) as { sessionId: string; nativeId: string };
+    assert.ok(cliReceipt.sessionId.startsWith('agy-app.'));
+    assert.deepEqual(mock.creations.get(cliReceipt.nativeId), {
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+    });
+    const createdRec = mock.sessions.get(cliReceipt.nativeId);
+    assert.ok(createdRec);
+    assert.match(createdRec.messages[0].text, new RegExp(`pier matter show ${root.id}`));
+
+    // 2. Explicit pierMcp: 'read-write' on unsupported runtime still fails with 409 pier_mcp_unavailable
+    await assert.rejects(
+      matters.dispatchMatterSession({
+        matterId: root.id,
+        supervisorSessionId: leadId,
+        goal: 'Should reject explicit MCP',
+        text: 'Reject me',
+        pierMcp: 'read-write',
+        requestId: randomUUID(),
+      }),
+      { code: 'pier_mcp_unavailable', status: 409 },
+    );
+  },
+);
+
+test(
   'Web UI Playwright E2E: side-by-side Matter tree + standalone sessions, MatterDrawer, and stripped <pier-matter> bubbles',
   { timeout: 60_000 },
   async (t) => {

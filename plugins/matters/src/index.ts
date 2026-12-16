@@ -860,7 +860,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               goal,
               acceptanceCriteria,
               childRole = 'member',
-              pierMcp = 'read-write',
+              pierMcp,
               maxAutoRounds,
               requestId = randomUUID(),
             } = req.body;
@@ -877,11 +877,18 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 throw error;
               }
             }
+            const target = dispatchTarget(req.body, lead);
+            const effectivePierMcp =
+              pierMcp !== undefined
+                ? pierMcp
+                : (await host.creationCapabilities(target.agent, target.deviceId)).pierMcp
+                  ? 'read-write'
+                  : undefined;
             const receipt = await host.createSession({
-              ...dispatchTarget(req.body, lead),
+              ...target,
               text,
               requestId,
-              pierMcp,
+              ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
               pluginData: {
                 matters: {
                   matterId,

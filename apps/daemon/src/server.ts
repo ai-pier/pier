@@ -812,6 +812,16 @@ export function buildServer({
           : replySelection;
       return { session, provider, replySelection: current };
     },
+    creationCapabilities(agent, deviceId) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(deviceId && deviceId !== localDeviceId);
+      if (isTargetRemote) {
+        return {
+          pierMcp: Boolean(hub?.pierCreationSources(deviceId!).some((s) => s.agent === agent)),
+        };
+      }
+      return service.creationCapabilities(agent);
+    },
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
     },

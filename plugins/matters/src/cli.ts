@@ -132,9 +132,9 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--effort <effort>', '思考深度')
     .option('--permission-mode <mode>', '权限模式')
     .addOption(
-      new Option('--mcp <mode>', 'Pier MCP 访问模式')
-        .choices([...pierMcpAccessModes])
-        .default('read-write'),
+      new Option('--mcp <mode>', 'Pier MCP 访问模式（省略时按目标运行时能力自动启用）').choices([
+        ...pierMcpAccessModes,
+      ]),
     )
     .option('--max-auto-rounds <n>', '自动推进轮次上限', (value) => {
       const rounds = Number(value);
@@ -155,7 +155,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           supervisor?: string;
           role: MatterSessionRole;
           device?: string;
-          mcp: PierMcpAccess;
+          mcp?: PierMcpAccess;
           maxAutoRounds?: number;
           requestId?: string;
         },

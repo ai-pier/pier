@@ -430,7 +430,7 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
     );
   } else {
     lines.push(
-      '[hint] 你处于事项协作模式（执行成员）：推进当前目标时如发现与既有背景冲突或遇到阻塞/需拍板问题，请明确说明卡点与建议选项。',
+      `[hint] 你处于事项协作模式（执行成员，当前未挂载 Pier MCP）：需要项目背景或已定决策时可用 \`pier matter show ${info.matterId}\` 按需读取继承记忆；推进当前目标时如发现与既有背景冲突或遇到阻塞/需拍板问题，请明确说明卡点与建议选项。`,
     );
   }
   const block = `${MATTER_OPEN}\n${lines.join('\n')}\n${MATTER_CLOSE}`;
