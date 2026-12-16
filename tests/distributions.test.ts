@@ -91,6 +91,10 @@ test(
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.js',
       'node_modules/@ai-pier/plugin-matters/dist/ui/index.d.ts',
       'node_modules/@ai-pier/plugin-matters/dist/ui/matter-panel.css',
+      ...['matters', 'terminal', 'preview'].flatMap((id) => [
+        'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
+        'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
+      ]),
     ]) {
       assert.equal(existsSync(join(directory, rel)), true, `missing packed asset: ${rel}`);
     }
@@ -126,7 +130,6 @@ test(
       '@ai-pier/vue must never bundle PierMatterPanel',
     );
     const bin = join(directory, 'node_modules/.bin/pier');
-    assert.match(await exec(bin, ['--help']), /start.*启动工作区/);
     await writeFile(
       join(directory, 'consumer.mts'),
       `
@@ -281,7 +284,12 @@ test(
       ? await client.registerDevice((await text(process.stdin)).trim())
       : action === 'invite'
         ? await client.deviceInvitation(process.argv[3])
-        : await client.workspaceDevices({ ifRevision: process.argv[3] });
+        : action === 'plugins'
+          ? await client.requestJson(
+              '/api/plugin-management' + (process.argv[3] ? '/matters/' + process.argv[3] : ''),
+              process.argv[3] ? { method: 'POST' } : {},
+            )
+          : await client.workspaceDevices({ ifRevision: process.argv[3] });
     console.log(JSON.stringify(result));
   `,
     );
@@ -311,8 +319,11 @@ test(
       assert.ok(addr && typeof addr !== 'string');
       await new Promise<void>((resolve) => reservation.close(() => resolve()));
       const env: NodeJS.ProcessEnv = {
-        ...process.env,
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => !key.startsWith('PIER_')),
+        ),
         ...profiles,
+        HOME: base,
         PIER_PORT: String(addr.port),
         PIER_STATE_DIR: join(base, 'state'),
         PIER_PROJECTS: JSON.stringify([base]),
@@ -320,8 +331,6 @@ test(
       };
       // This test exercises installed device tooling without launching the host's native Codex.
       env.PIER_CODEX_ENDPOINT = 'unix://' + join(base, 'inactive-codex.sock');
-      delete env.PIER_PUBLIC_CERT;
-      delete env.PIER_RUNTIME_CONFIG;
       return { env, url: `http://127.0.0.1:${addr.port}` };
     }
     async function start(env: NodeJS.ProcessEnv, closeInput: boolean) {
@@ -336,6 +345,7 @@ test(
 
     const center = await profile('center');
     const node = await profile('node');
+    assert.match(await exec(bin, ['--help'], center.env), /start.*启动工作区/);
     await start(center.env, true);
     const remote = await start(node.env, true);
     const consumer = (env: NodeJS.ProcessEnv, args: string[], stdin?: string) =>
@@ -377,11 +387,33 @@ test(
     const catalog = JSON.parse(await exec(bin, ['list'], node.env));
     assert.deepEqual(catalog.issues, []);
 
+    const plugins = async (action?: 'install' | 'remove') =>
+      JSON.parse(await consumer(node.env, action ? ['plugins', action] : ['plugins']));
+    const available = await plugins();
+    assert.deepEqual(
+      available.plugins.map((p: { id: string }) => p.id),
+      ['matters', 'terminal', 'preview'],
+    );
+    assert.ok((await plugins('install')).restartRequired);
+    // The consumer also installed @ai-pier/plugin-matters. Ensure the CLI used its own bundle.
+    const registration = JSON.parse(await exec(bin, ['plugin', 'list'], node.env)).entries[0];
+    assert.ok(registration.module.endsWith(join('@ai-pier/cli/plugins/matters/dist/index.js')));
     remote.child.kill('SIGINT');
     assert.equal((await remote.closed)[0], 0);
     await until(async () => (await workspace()).devices[0]?.online === false);
-    await start(node.env, false);
+    const restarted = await start(node.env, false);
     await until(async () => (await workspace()).devices[0]?.online === true);
     assert.equal((await workspace()).devices[0].id, deviceId);
+
+    const active = (await plugins()).plugins.filter((p: { active: boolean }) => p.active);
+    assert.deepEqual(
+      active.map((p: { id: string }) => p.id),
+      ['matters'],
+    );
+    assert.ok((await plugins('remove')).restartRequired);
+    restarted.child.kill('SIGINT');
+    assert.equal((await restarted.closed)[0], 0);
+    await start(node.env, false);
+    assert.deepEqual(await plugins(), available);
   },
 );

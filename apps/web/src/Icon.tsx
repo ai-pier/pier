@@ -1,4 +1,12 @@
 const paths = {
+  plugins: (
+    <g>
+      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+      <path d="M17.5 3v7M14 6.5h7" />
+    </g>
+  ),
   settings: (
     <g>
       <circle cx="12" cy="12" r="3" />
@@ -99,6 +107,7 @@ const paths = {
       <path d="M10.3 3.9 2.6 17.3A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.7L13.7 3.9a2 2 0 0 0-3.4 0Z" />
     </g>
   ),
+  arrowLeft: <path d="M19 12H5m6-6-6 6 6 6" />,
   arrowRight: <path d="M5 12h14M13 6l6 6-6 6" />,
   close: <path d="M18 6 6 18M6 6l12 12" />,
   copy: (

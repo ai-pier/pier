@@ -146,6 +146,10 @@ pier skill install [--target agents|claude|codex|all]
 
 `POST /api/matters/dispatch` accepts `matterId`, `goal`, `text` and optional overrides. Without a supervisor the CLI needs `--agent` and uses the working directory. CLI text defaults to the goal, MCP access to read-write. Changing runtime or device isolates settings, changing provider resets model and effort, changing model resets effort. Admin callers can send `actor: "agent"` to `POST /api/sessions/:id/messages`.
 
+### Plugin management
+
+On CLI workspaces, administrators can fetch the inventory and restart status with `GET /api/plugin-management`. See [PierPlugin v1](./plugins.en.md#discovery-and-authorization) for installation and removal.
+
 ## MCP Tools
 
 Register `pier mcp` as a stdio MCP server in your agent host. Pass `--access read` for read-only discovery, or `--access read-write` for cross-session messaging, image forwarding, and hierarchical session creation.

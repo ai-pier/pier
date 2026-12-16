@@ -300,6 +300,7 @@ export interface PierSidePaneTabRegistration {
   mount(container: HTMLElement, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
 export interface PierWebSlotContexts {
+  'settings.plugin': { isEn: boolean };
   'sidebar.top': {
     sessions: readonly Session[];
     selectedSessionId?: string;

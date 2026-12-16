@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useMemo } from 'react';
 import type { Session } from '@ai-pier/core';
 import { BrandMark } from './AgentLogo.tsx';
 import { isStandaloneShowcase } from './environment.ts';
@@ -8,9 +8,8 @@ import { usePlugins } from './plugin-host.ts';
 import {
   isAttentionSession,
   isRunningSession,
-  type useSendMode,
   type ThemeMode,
-  type WorkspaceView,
+  type WorkspacePage,
 } from './orchestration.ts';
 
 export function CommandBar({
@@ -20,19 +19,17 @@ export function CommandBar({
   dismissals,
   demo,
   theme,
-  sendMode,
   onToggleTheme,
   onOpenDevices,
   onOpenProviders,
   onOpenProtocol,
 }: {
-  view: WorkspaceView;
-  onChangeView(view: WorkspaceView): void;
+  view: WorkspacePage;
+  onChangeView(view: WorkspacePage): void;
   sessions: readonly Session[];
   dismissals?: Readonly<Record<string, string>>;
   demo?: boolean;
   theme: ThemeMode;
-  sendMode: ReturnType<typeof useSendMode>;
   onToggleTheme(): void;
   onOpenDevices(): void;
   onOpenProviders(): void;
@@ -46,7 +43,7 @@ export function CommandBar({
     (s) => isAttentionSession(s, dismissals) || partition.attention.has(s.id),
   );
   const hasRunning = sessions.some(isRunningSession);
-  const settings = useRef<HTMLDialogElement>(null);
+  const settingsLabel = isEn ? 'Settings' : '设置';
 
   return (
     <nav className="nav-rail" aria-label={isEn ? 'Primary navigation' : '主导航'}>
@@ -90,44 +87,24 @@ export function CommandBar({
           <Icon name="network" size={16} />
           <span className="rail-label">{isEn ? 'Mesh' : '协作网'}</span>
         </button>
+
+        {plugins.api && (
+          <button
+            type="button"
+            role="tab"
+            className="rail-btn"
+            aria-selected={view === 'plugins'}
+            aria-label={isEn ? 'Plugins' : '插件管理'}
+            title={isEn ? 'Manage plugins' : '插件管理'}
+            onClick={() => onChangeView('plugins')}
+          >
+            <Icon name="plugins" size={16} />
+            <span className="rail-label">{isEn ? 'Plugins' : '插件'}</span>
+          </button>
+        )}
       </div>
 
       <div className="nav-rail-spacer" />
-
-      <dialog className="modal-card workspace-settings" aria-label="设置" ref={settings}>
-        <header>
-          <h2>设置</h2>
-          <button type="button" aria-label="关闭设置" onClick={() => settings.current?.close()}>
-            <Icon name="close" size={16} />
-          </button>
-        </header>
-        <fieldset>
-          <legend>任务运行时发送消息</legend>
-          <label>
-            <input
-              type="radio"
-              name="send-mode"
-              checked={sendMode.mode === 'steer'}
-              onChange={() => sendMode.change('steer')}
-            />
-            <span>
-              引导<small>立即补充到当前任务。</small>
-            </span>
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="send-mode"
-              checked={sendMode.mode === 'queue'}
-              onChange={() => sendMode.change('queue')}
-            />
-            <span>
-              排队<small>等当前任务结束后再发送。</small>
-            </span>
-          </label>
-        </fieldset>
-        <p>保存在当前浏览器。仅支持一种方式时，自动使用该方式。</p>
-      </dialog>
 
       <div className="nav-rail-group">
         <button
@@ -171,13 +148,12 @@ export function CommandBar({
         <button
           type="button"
           className="rail-btn"
-          onClick={() => settings.current?.showModal()}
-          aria-label="设置"
-          aria-haspopup="dialog"
-          title="设置"
+          onClick={() => onChangeView('settings')}
+          aria-label={settingsLabel}
+          title={settingsLabel}
         >
           <Icon name="settings" size={16} />
-          <span className="rail-label">设置</span>
+          <span className="rail-label">{settingsLabel}</span>
         </button>
 
         <button

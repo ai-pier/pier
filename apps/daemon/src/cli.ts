@@ -2,7 +2,9 @@ import {
   addPluginEntries,
   removePluginEntry,
   listPluginEntries,
+  loadPluginHost,
   loadServerPlugins,
+  type PluginManagement,
 } from './plugins.ts';
 import { execSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -173,6 +175,7 @@ program
     let shuttingDown = false;
     const app = buildServer({
       plugins,
+      pluginManagement,
       service,
       journal,
       providers,
@@ -1260,6 +1263,7 @@ shareCommand
     output(await client().revokeSessionShare(sessionId, shareId)),
   );
 let plugins: Awaited<ReturnType<typeof loadServerPlugins>> = [];
+let pluginManagement: PluginManagement | undefined;
 type SkillTargetName = 'agents' | 'claude' | 'codex';
 interface SkillFingerprint {
   cli: string;
@@ -1466,7 +1470,7 @@ program
   });
 try {
   if (!['plugin', 'extension'].includes(process.argv[2])) {
-    plugins = await loadServerPlugins(config.state, process.env);
+    ({ plugins, pluginManagement } = await loadPluginHost(config.state));
     const context = {
       program,
       client,

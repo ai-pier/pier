@@ -6,6 +6,10 @@ The Pier core substrate (`@ai-pier/cli`, `createPierHub`, `Dockerfile.hub`) load
 
 ## Install and migrate
 
+In CLI workspaces, administrators can review installed and available plugins in **Plugins** and confirm installation or removal of Matters, Terminal and Preview. Web installation uses bundled code only. Manage externally loaded plugins through their original configuration. After registration changes, restart the service, refresh the page and reconnect MCP. Removal preserves plugin data.
+
+To expose a **Configure** button, call `host.registerSlot('settings.plugin', mount)`. The host mounts only the selected plugin and provides `{ isEn }`. The plugin handles its own settings and persistence.
+
 Easiest way: let your Agent install and reload them, or run in your terminal:
 
 ```sh
@@ -75,6 +79,8 @@ export default {
 | `GET /api/plugins`                                  | `PierClient.plugins()` returns summaries with route availability, tool count, CLI, Web and Skill flags and optional asset URLs.                                           |
 | `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` lists plugin tools only. Read mode excludes write tools. Use `read-write` for all tools.                                                       |
 | `POST /api/agent/tools/:toolName?access=read-write` | Send an argument object. Core names take precedence. Invalid input returns 400 and forbidden writes return 403. The original `POST /api/agent-tools` supports core calls. |
+
+Administrators can fetch `{ plugins, restartRequired }` with `GET /api/plugin-management`. Each entry reports manifest registration (`installed`), runtime status (`active`) and whether the UI can change registration (`managed`). Send an empty-body `POST` to `/api/plugin-management/:id/install` or `/api/plugin-management/:id/remove` for an updated inventory. Embedded applications register plugins directly.
 
 Plugin routes and assets require workspace administrator access. Share guests cannot access them. MCP discovers tools at startup for its access mode and preserves plugin JSON Schemas. Core offers 7 read or 16 read-write tools. With Matters these counts become 9 and 25.
 

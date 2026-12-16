@@ -60,6 +60,8 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
 
 Use `pier plugin list` to inspect installed plugins, `pier plugin add <package-or-path>` to install trusted code, and `pier plugin remove <id>` to unregister it. Restart a running daemon with `pier connect --restart`. Run `pier skill print` to read installed playbooks.
 
+On CLI workspaces, administrators can also manage bundled plugins in **Plugins**. After changing the installed set, restart the daemon, refresh the browser and reconnect MCP. Plugin-specific settings are available under **Configure** when the active plugin provides them.
+
 ## 4. MCP vs. CLI Selection
 
 - Prefer available MCP tools for session operations.

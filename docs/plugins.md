@@ -6,6 +6,10 @@ Pier 核心底座（`@ai-pier/cli`、`createPierHub`、`Dockerfile.hub`）默认
 
 ## 安装与迁移
 
+在 CLI 工作区，管理员可从左侧导航栏的「插件」查看已安装和可安装的插件，在确认后安装或卸载官方 Matters、Terminal 和 Preview。Web 安装使用 CLI 随附的代码，不接受任意包名或路径。外部配置加载的插件由原配置管理。变更登记后，重启服务并刷新网页，重新连接 MCP。卸载保留插件数据。
+
+插件通过 `host.registerSlot('settings.plugin', mount)` 提供「配置」入口。宿主只挂载当前选中的插件，传入 `{ isEn }`，插件自行管理设置的读写。
+
 最省心方式：直接让 Agent 帮你安装并重载，或在终端一键运行：
 
 ```sh
@@ -75,6 +79,8 @@ export default {
 | `GET /api/plugins`                                  | `PierClient.plugins()` 返回摘要数组，包含路由标志、工具数、CLI、Web 和 Skill 标志，以及可选资源 URL。           |
 | `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` 仅列出插件工具。只读过滤写工具，`read-write` 返回全部。                              |
 | `POST /api/agent/tools/:toolName?access=read-write` | 请求体为参数对象。核心工具优先，参数错误返回 400，越权返回 403。原有 `POST /api/agent-tools` 继续支持核心工具。 |
+
+管理员可用 `GET /api/plugin-management` 查询 `{ plugins, restartRequired }`。每项的 `installed`、`active`、`managed` 分别表示清单已登记、当前正在运行、可从 Web 安装或卸载。向 `/api/plugin-management/:id/install` 或 `/api/plugin-management/:id/remove` 发送空请求体的 `POST`，返回更新后的清单。嵌入式 Hub 由宿主直接注册插件。
 
 插件路由和资源仅向工作区管理员开放，分享访客无权访问。MCP 启动时按访问模式发现工具，保留插件声明的 JSON Schema。核心只读 7 个、读写 16 个。安装 Matters 后分别为 9 个和 25 个。
 

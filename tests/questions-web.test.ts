@@ -199,9 +199,10 @@ test(
       const stop = page.getByRole('button', { name: '停止语音输入' });
       const submit = page.getByTestId('send');
       const settings = page.getByRole('button', { name: '设置', exact: true });
-      const preferences = page.getByRole('dialog', { name: '设置' });
-      const steer = preferences.getByRole('radio', { name: /引导/ });
-      const queue = preferences.getByRole('radio', { name: /排队/ });
+      const preferences = page.getByRole('main', { name: '设置' });
+      const delivery = preferences.getByRole('radiogroup', { name: '后续消息处理方式' });
+      const steer = delivery.getByRole('radio', { name: /引导/ });
+      const queue = delivery.getByRole('radio', { name: /排队/ });
       await draft.fill('已有内容');
       assert.equal(await mic.count(), 0);
       assert.equal(await submit.getAttribute('aria-label'), '发送');
@@ -324,7 +325,7 @@ test(
       await settings.click();
       assert.ok(await steer.isChecked());
       await queue.check();
-      await page.keyboard.press('Escape');
+      await page.goBack();
       await preferences.waitFor({ state: 'hidden' });
       assert.ok(await card.isVisible());
       assert.equal(await card.getByRole('textbox').inputValue(), '明天');
@@ -355,7 +356,9 @@ test(
       await draft.fill('下一轮再开始');
       await settings.click();
       assert.ok(await queue.isChecked(), 'delivery mode survives reload');
-      await preferences.getByRole('button', { name: '关闭设置' }).click();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.getByRole('button', { name: '返回应用' }).click();
+      await draft.waitFor();
       assert.equal(await draft.inputValue(), '下一轮再开始');
       await submit.click();
       await page.getByTestId('reply-queue').locator('summary').getByText('下一轮再开始').waitFor();
@@ -442,7 +445,7 @@ test(
       assert.deepEqual(sends, ['普通草稿23', '仅支持引导']);
       await settings.click();
       assert.ok(await queue.isChecked(), 'a steer-only session keeps the queue preference');
-      await page.keyboard.press('Escape');
+      await page.goBack();
 
       await page.goto(address + '/examples/');
       await page.getByRole('button', { name: '新建', exact: true }).click();
