@@ -25,7 +25,13 @@ import {
   type ScreenTargetsResponse,
   type ScreenTicketResponse,
 } from '../plugins/screen/src/index.ts';
-import { desEncryptBlock, vncEncryptChallenge } from '../plugins/screen/src/web/des.ts';
+import {
+  desDecryptBlock,
+  desEncryptBlock,
+  vncDeobfuscatePasswd,
+  vncEncryptChallenge,
+  vncObfuscatePasswd,
+} from '../plugins/screen/src/web/des.ts';
 import { keyboardEventToKeysym } from '../plugins/screen/src/web/keysym.ts';
 import { negotiateRfbMinor, parseRfbVersionBanner } from '../plugins/screen/src/web/rfb-client.ts';
 import {
@@ -37,6 +43,7 @@ import {
   parseLsofListenOutput,
   parseProcNetTcp,
 } from '../plugins/screen/src/passive-detect.ts';
+import { loadLocalVncPasswdSync } from '../plugins/screen/src/vnc-auto-auth.ts';
 
 const run = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -1147,6 +1154,7 @@ test(
           detectPorts,
           detectTimeoutMs: 250,
           detectCacheTtlMs: 10_000,
+          autoVncPasswd: false,
         }),
       ],
       bindings: [
@@ -1385,6 +1393,7 @@ test(
             allowedPorts,
             detectPorts,
             detectTimeoutMs: 250,
+            autoVncPasswd: false,
           },
         },
       ]),
@@ -1928,6 +1937,7 @@ export default {
               rfb37NonePort,
             ],
             detectTimeoutMs: 250,
+            autoVncPasswd: false,
           },
         },
       ]),
@@ -2427,5 +2437,196 @@ export default {
     t.diagnostic(
       `[perf] Playwright real-browser Screen E2E: uiOpenToFirstFrame=${uiFirstFrameMs.toFixed(1)}ms clientFirstFrameBadge=${firstFrameBadge?.trim()} pageErrors=0 consoleErrors=0`,
     );
+  },
+);
+
+test(
+  'host-side transparent ~/.vnc/passwd auto-auth: golden TigerVNC vector, 0600 guard, RFB 3.8 & 3.3 zero-prompt read-only tunnel, and mismatch fallback',
+  { timeout: 60_000 },
+  async (t: TestContext) => {
+    // 1. Golden TigerVNC `vncpasswd -f` vector ("test1234" -> 70685069802a5e92) + DES round-trip
+    const goldenHex = '70685069802a5e92';
+    const goldenBytes = Buffer.from(goldenHex, 'hex');
+    assert.equal(vncDeobfuscatePasswd(goldenBytes), 'test1234');
+    assert.equal(Buffer.from(vncObfuscatePasswd('test1234')).toString('hex'), goldenHex);
+    const sampleBlock = Buffer.from('0123456789abcdef', 'hex');
+    const sampleKey = Buffer.from('133457799bbcdff1', 'hex');
+    assert.deepEqual(
+      Buffer.from(desDecryptBlock(desEncryptBlock(sampleBlock, sampleKey), sampleKey)),
+      sampleBlock,
+    );
+
+    const workDir = await mkdtemp(join(tmpdir(), 'pier-screen-autoauth-'));
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    // 2. Owner-only 0600 file permission enforcement
+    const badPermPath = join(workDir, 'passwd-0644');
+    await writeFile(badPermPath, goldenBytes, { mode: 0o644 });
+    if (typeof process.getuid === 'function') {
+      assert.equal(
+        loadLocalVncPasswdSync(badPermPath),
+        null,
+        'Group/world-readable passwd file must be refused',
+      );
+    }
+
+    const goodPasswdPath = join(workDir, 'passwd-0600');
+    await writeFile(goodPasswdPath, goldenBytes, { mode: 0o600 });
+    const loaded = loadLocalVncPasswdSync(goodPasswdPath);
+    assert.ok(loaded);
+    assert.equal(loaded.password, 'test1234');
+
+    // 3. Real RFB 3.8 + RFB 3.3 VncAuth servers + mismatched server
+    const rfb38Auth = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'AutoAuth RFB 3.8',
+      protocolVersion: '3.8',
+      password: 'test1234',
+    });
+    const rfb33Auth = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'AutoAuth RFB 3.3',
+      protocolVersion: '3.3',
+      password: 'test1234',
+    });
+    const rfbMismatch = new MockRfbServer({
+      width: 160,
+      height: 120,
+      name: 'Mismatch VncAuth',
+      protocolVersion: '3.8',
+      password: 'other-pw',
+    });
+    const [p38, p33, pMismatch] = await Promise.all([
+      rfb38Auth.listen(),
+      rfb33Auth.listen(),
+      rfbMismatch.listen(),
+    ]);
+    t.after(() => Promise.all([rfb38Auth.close(), rfb33Auth.close(), rfbMismatch.close()]));
+
+    const stateDir = join(workDir, 'state');
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    const session: NativeSession = {
+      nativeId: 'autoauth-sess',
+      title: 'AutoAuth Session',
+      cwd: workDir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+    };
+    const hub = await createPierHub({
+      stateDir,
+      name: 'AutoAuth Hub',
+      plugins: [
+        createScreenPlugin({
+          allowedPorts: [p38, p33, pMismatch],
+          detectPorts: [p38, p33, pMismatch],
+          autoVncPasswd: goodPasswdPath,
+        }),
+      ],
+      bindings: [
+        {
+          adapter: {
+            agent: 'codex',
+            list: async () => [session],
+            lookup: async () => session,
+            read: async () => ({
+              session,
+              messages: [],
+              access: { mode: 'reply' as const },
+            }),
+            send: async () => ({ nativeId: 'autoauth-sess' }),
+          },
+          source: workDir,
+          label: 'Codex',
+        },
+      ],
+    });
+    t.after(() => hub.close());
+    const hubUrl = await hub.listen({ host: '127.0.0.1', port: 0 });
+    const hubApi = new PierClient({ baseUrl: hubUrl, token: hub.masterToken });
+    const screenApi = new ScreenClient(hubApi);
+    const sessionId = (await hubApi.list()).sessions[0]!.id;
+    const wsBase = hubUrl.replace(/^http/, 'ws') + '/api/plugins/screen/ws';
+    const fbuReq = Buffer.from([3, 0, 0, 0, 0, 0, 0x00, 0xa0, 0x00, 0x78]);
+    const smuggledKey = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x41]);
+    const expectedFrameBytes = 4 + 12 + 160 * 120 * 4;
+
+    // 3a. RFB 3.8: host transparently solves VncAuth; browser receives SecurityType=None (1) + SecurityResult=OK + ServerInit!
+    {
+      const ticket = await screenApi.issueTicket({ sessionId, port: p38, readOnly: true });
+      const ws = await connectWsOpen(`${wsBase}?ticket=${ticket.ticket}`, { Origin: hubUrl });
+      const reader = new WsBinaryReader(ws);
+      assert.equal((await reader.readExact(12)).toString('ascii'), 'RFB 003.008\n');
+      ws.send(Buffer.from('RFB 003.008\n', 'ascii'));
+      const secOffer = await reader.readExact(2);
+      assert.deepEqual([...secOffer], [1, 1], 'Browser must receive None (1) after host auto-auth');
+      ws.send(Buffer.from([1])); // Browser selects None
+      assert.equal((await reader.readExact(4)).readUInt32BE(0), 0); // SecurityResult OK
+      ws.send(Buffer.from([1])); // ClientInit
+      const initHdr = await reader.readExact(24);
+      const desktopName = (await reader.readExact(initHdr.readUInt32BE(20))).toString('utf8');
+      assert.equal(desktopName, 'AutoAuth RFB 3.8');
+      ws.send(Buffer.concat([fbuReq, smuggledKey, fbuReq]));
+      assert.equal((await reader.readExact(expectedFrameBytes))[0], 0);
+      assert.equal((await reader.readExact(expectedFrameBytes))[0], 0);
+      assert.equal(rfb38Auth.receivedKeys.length, 0, 'Read-only filter must still strip keys');
+      ws.close(1000, 'done 3.8 auto-auth');
+      await waitFor(() => rfb38Auth.activeConnections.size === 0, 'rfb38Auth closed');
+    }
+
+    // 3b. RFB 3.3: host transparently solves VncAuth; browser receives uint32 None (1) -> ClientInit -> ServerInit!
+    {
+      const ticket = await screenApi.issueTicket({ sessionId, port: p33, readOnly: true });
+      const ws = await connectWsOpen(`${wsBase}?ticket=${ticket.ticket}`, { Origin: hubUrl });
+      const reader = new WsBinaryReader(ws);
+      assert.equal((await reader.readExact(12)).toString('ascii'), 'RFB 003.003\n');
+      ws.send(Buffer.from('RFB 003.003\n', 'ascii'));
+      assert.equal((await reader.readExact(4)).readUInt32BE(0), 1); // None
+      ws.send(Buffer.from([1])); // ClientInit directly (RFB 3.3 None skips SecurityResult)
+      const initHdr = await reader.readExact(24);
+      const desktopName = (await reader.readExact(initHdr.readUInt32BE(20))).toString('utf8');
+      assert.equal(desktopName, 'AutoAuth RFB 3.3');
+      ws.close(1000, 'done 3.3 auto-auth');
+      await waitFor(() => rfb33Auth.activeConnections.size === 0, 'rfb33Auth closed');
+    }
+
+    // 3c. Mismatch: wrong ~/.vnc/passwd fails once -> records mismatch cache -> next connection goes straight to manual VncAuth!
+    {
+      const ticket1 = await screenApi.issueTicket({ sessionId, port: pMismatch, readOnly: true });
+      const ws1 = await connectWsOpen(`${wsBase}?ticket=${ticket1.ticket}`, { Origin: hubUrl });
+      const reader1 = new WsBinaryReader(ws1);
+      assert.equal((await reader1.readExact(12)).toString('ascii'), 'RFB 003.008\n');
+      ws1.send(Buffer.from('RFB 003.008\n', 'ascii'));
+      assert.equal((await reader1.readExact(1))[0], 0, 'Mismatch must emit count=0 failure reason');
+      const reasonLen = (await reader1.readExact(4)).readUInt32BE(0);
+      const reasonText = (await reader1.readExact(reasonLen)).toString('utf8');
+      assert.match(reasonText, /~\/\.vnc\/passwd/);
+      ws1.close(1000, 'done mismatch');
+      await waitFor(() => rfbMismatch.activeConnections.size === 0, 'rfbMismatch 1 closed');
+
+      // Second connection skips cached mismatched ~/.vnc/passwd and exposes VncAuth (2) for manual password!
+      const ticket2 = await screenApi.issueTicket({ sessionId, port: pMismatch, readOnly: true });
+      const ws2 = await connectWsOpen(`${wsBase}?ticket=${ticket2.ticket}`, { Origin: hubUrl });
+      const reader2 = new WsBinaryReader(ws2);
+      assert.equal((await reader2.readExact(12)).toString('ascii'), 'RFB 003.008\n');
+      ws2.send(Buffer.from('RFB 003.008\n', 'ascii'));
+      const secOffer2 = await reader2.readExact(2);
+      assert.deepEqual(
+        [...secOffer2],
+        [1, 2],
+        'Second connect must bypass mismatched auto-auth for manual VncAuth',
+      );
+      ws2.send(Buffer.from([2]));
+      const challenge = await reader2.readExact(16);
+      ws2.send(Buffer.from(vncEncryptChallenge(challenge, 'other-pw')));
+      assert.equal((await reader2.readExact(4)).readUInt32BE(0), 0);
+      ws2.send(Buffer.from([1]));
+      const initHdr = await reader2.readExact(24);
+      const desktopName = (await reader2.readExact(initHdr.readUInt32BE(20))).toString('utf8');
+      assert.equal(desktopName, 'Mismatch VncAuth');
+      ws2.close(1000, 'done manual fallback');
+      await waitFor(() => rfbMismatch.activeConnections.size === 0, 'rfbMismatch 2 closed');
+    }
   },
 );

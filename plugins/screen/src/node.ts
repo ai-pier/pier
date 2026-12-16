@@ -24,6 +24,7 @@ import {
   type ScreenTarget,
 } from './model.ts';
 import { detectPassiveLoopbackListeners } from './passive-detect.ts';
+import { loadLocalVncPasswdSync, RfbAutoAuthInterceptor } from './vnc-auto-auth.ts';
 
 function asOptionalObject(params: unknown): Record<string, unknown> {
   if (params === undefined || params === null) return {};
@@ -207,6 +208,11 @@ export function registerScreenNode(
     throw new Error('Invalid screen plugin option: detectMode');
   }
   const detectMode: 'passive' | 'tcp' = rawDetectMode;
+  const rawAutoVncPasswd = options.autoVncPasswd ?? host.config.autoVncPasswd ?? true;
+  if (typeof rawAutoVncPasswd !== 'boolean' && typeof rawAutoVncPasswd !== 'string') {
+    throw new Error('Invalid screen plugin option: autoVncPasswd');
+  }
+  const autoVncPasswd: boolean | string = rawAutoVncPasswd;
   const connectTimeoutMs = resolveBoundedIntOption(
     options.connectTimeoutMs,
     host.config.connectTimeoutMs,
@@ -220,6 +226,7 @@ export function registerScreenNode(
   const activeProbeSockets = new Set<Socket>();
   const detectCache = new Map<string, CachedDetectEntry>();
   const inFlightDetects = new Map<string, Promise<DetectScanPayload>>();
+  const autoAuthMismatchCache = new Set<string>();
   let closed = false;
 
   const cloneDetectResult = (deviceId: string, payload: DetectScanPayload): ScreenDetectResult => ({
@@ -374,6 +381,15 @@ export function registerScreenNode(
         throw err;
       }
 
+      const localPasswd = loadLocalVncPasswdSync(autoVncPasswd);
+      const mismatchKey = localPasswd
+        ? `${targetHost}:${targetPort}:${localPasswd.mtimeMs}`
+        : undefined;
+      let autoAuth: RfbAutoAuthInterceptor | null =
+        localPasswd && mismatchKey && !autoAuthMismatchCache.has(mismatchKey)
+          ? new RfbAutoAuthInterceptor(localPasswd.password)
+          : null;
+
       const tcp = createConnection({
         host: targetHost,
         port: targetPort,
@@ -410,6 +426,8 @@ export function registerScreenNode(
         offDrain?.();
         offBackpressure?.();
         offClose?.();
+        autoAuth?.destroy();
+        autoAuth = null;
         activeSockets.delete(tcp);
         tcp.removeAllListeners();
         if (!tcp.destroyed) {
@@ -417,6 +435,20 @@ export function registerScreenNode(
         }
         if (!stream.closed) {
           stream.close(closeCode, closeReason);
+        }
+      };
+
+      const sendToStream = (buf: Buffer): boolean => {
+        if (buf.byteLength === 0 || tornDown || stream.closed) return true;
+        return stream.send(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+      };
+
+      const writeToTcp = (buf: Buffer): void => {
+        if (buf.byteLength === 0 || tornDown || tcp.destroyed) return;
+        const ok = tcp.write(buf);
+        if ((!ok || tcp.writableLength >= highWaterBytes) && !streamPaused) {
+          streamPaused = true;
+          stream.pause();
         }
       };
 
@@ -438,7 +470,29 @@ export function registerScreenNode(
           return;
         }
         try {
-          const ok = stream.send(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          if (autoAuth) {
+            const step = autoAuth.onServerBytes(chunk);
+            if (step.authMismatch && mismatchKey) {
+              autoAuthMismatchCache.add(mismatchKey);
+              host.log('debug', 'pier.screen.auto_auth_mismatch', {
+                deviceId: ctx.deviceId,
+                port: targetPort,
+              });
+            }
+            for (const sBuf of step.toServer) writeToTcp(sBuf);
+            let backpressured = false;
+            for (const cBuf of step.toClient) {
+              if (!sendToStream(cBuf)) backpressured = true;
+            }
+            if (autoAuth.isPassthrough()) {
+              autoAuth = null;
+            }
+            if (backpressured && !tcp.destroyed) {
+              tcp.pause();
+            }
+            return;
+          }
+          const ok = sendToStream(chunk);
           if (!ok && !tcp.destroyed) {
             tcp.pause();
           }
@@ -475,11 +529,18 @@ export function registerScreenNode(
             ? Buffer.from(data, 'utf8')
             : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
         if (buf.byteLength === 0) return;
-        const ok = tcp.write(buf);
-        if ((!ok || tcp.writableLength >= highWaterBytes) && !streamPaused) {
-          streamPaused = true;
-          stream.pause();
+        if (autoAuth) {
+          const step = autoAuth.onClientBytes(buf);
+          for (const sBuf of step.toServer) writeToTcp(sBuf);
+          for (const cBuf of step.toClient) {
+            if (!sendToStream(cBuf) && !tcp.destroyed) tcp.pause();
+          }
+          if (autoAuth.isPassthrough()) {
+            autoAuth = null;
+          }
+          return;
         }
+        writeToTcp(buf);
       });
 
       tcp.on('drain', () => {

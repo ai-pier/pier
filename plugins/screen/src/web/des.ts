@@ -192,8 +192,7 @@ function feistel(right32: Uint8Array, subkey48: Uint8Array): Uint8Array {
   return permuteBitArray(sOut, P);
 }
 
-/** Standard FIPS 46-3 DES ECB single 8-byte block encryption. */
-export function desEncryptBlock(block8: Uint8Array, key8: Uint8Array): Uint8Array {
+function desRunBlock(block8: Uint8Array, key8: Uint8Array, decrypt: boolean): Uint8Array {
   if (block8.byteLength !== 8 || key8.byteLength !== 8) {
     throw new Error('DES block and key must each be exactly 8 bytes');
   }
@@ -203,7 +202,7 @@ export function desEncryptBlock(block8: Uint8Array, key8: Uint8Array): Uint8Arra
   let right = permuted.subarray(32, 64);
 
   for (let round = 0; round < 16; round++) {
-    const f = feistel(right, subkeys[round]);
+    const f = feistel(right, subkeys[decrypt ? 15 - round : round]);
     const nextRight = new Uint8Array(32);
     for (let i = 0; i < 32; i++) {
       nextRight[i] = left[i] ^ f[i];
@@ -227,6 +226,16 @@ export function desEncryptBlock(block8: Uint8Array, key8: Uint8Array): Uint8Arra
   return out;
 }
 
+/** Standard FIPS 46-3 DES ECB single 8-byte block encryption. */
+export function desEncryptBlock(block8: Uint8Array, key8: Uint8Array): Uint8Array {
+  return desRunBlock(block8, key8, false);
+}
+
+/** Standard FIPS 46-3 DES ECB single 8-byte block decryption. */
+export function desDecryptBlock(block8: Uint8Array, key8: Uint8Array): Uint8Array {
+  return desRunBlock(block8, key8, true);
+}
+
 function reverseByteBits(byte: number): number {
   let b = byte & 0xff;
   let out = 0;
@@ -235,6 +244,59 @@ function reverseByteBits(byte: number): number {
     b >>= 1;
   }
   return out;
+}
+
+/** Standard fixed VNC passwd file obfuscation key (RFB / d3des convention). */
+const VNC_PASSWD_FIXED_KEY = new Uint8Array([23, 82, 107, 6, 35, 78, 88, 7]);
+
+function buildVncFixedKey(): Uint8Array {
+  const key = new Uint8Array(8);
+  for (let i = 0; i < 8; i++) {
+    key[i] = reverseByteBits(VNC_PASSWD_FIXED_KEY[i]);
+  }
+  return key;
+}
+
+/** Encrypt a plaintext VNC password into the standard 8-byte `~/.vnc/passwd` format. */
+export function vncObfuscatePasswd(password: string): Uint8Array {
+  const plain = new Uint8Array(8);
+  const len = Math.min(password.length, 8);
+  for (let i = 0; i < len; i++) {
+    plain[i] = password.charCodeAt(i) & 0xff;
+  }
+  const key = buildVncFixedKey();
+  try {
+    return desEncryptBlock(plain, key);
+  } finally {
+    plain.fill(0);
+    key.fill(0);
+  }
+}
+
+/** Decode the first 8 bytes of a standard `~/.vnc/passwd` file in memory. */
+export function vncDeobfuscatePasswd(obfuscated: Uint8Array): string {
+  if (obfuscated.byteLength < 8) {
+    throw new Error('VNC passwd payload must be at least 8 bytes');
+  }
+  const key = buildVncFixedKey();
+  const clear = desDecryptBlock(obfuscated.subarray(0, 8), key);
+  try {
+    let end = clear.byteLength;
+    for (let i = 0; i < clear.byteLength; i++) {
+      if (clear[i] === 0) {
+        end = i;
+        break;
+      }
+    }
+    let out = '';
+    for (let i = 0; i < end; i++) {
+      out += String.fromCharCode(clear[i]);
+    }
+    return out;
+  } finally {
+    key.fill(0);
+    clear.fill(0);
+  }
 }
 
 /**

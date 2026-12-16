@@ -215,14 +215,14 @@ function getCopy(isEn: boolean) {
 
 const STARTUP_SNIPPETS = [
   {
-    id: 'x11vnc',
-    label: 'Linux X11 (x11vnc)',
-    cmd: 'x11vnc -localhost -display :0 -rfbport 5900 -shared',
+    id: 'tigervnc',
+    label: 'Linux Headless (TigerVNC · Loopback)',
+    cmd: 'tigervncserver -localhost yes -SecurityTypes None :1',
   },
   {
-    id: 'tigervnc',
-    label: 'Linux Headless (TigerVNC)',
-    cmd: 'tigervncserver -localhost yes :1',
+    id: 'x11vnc',
+    label: 'Linux X11 (x11vnc · Loopback)',
+    cmd: 'x11vnc -localhost -nopw -display :0 -rfbport 5900 -shared',
   },
   {
     id: 'wayvnc',

@@ -33,6 +33,8 @@ export interface ScreenPluginOptions {
   detectCacheTtlMs?: number;
   /** Port discovery mode: 'passive' reads OS listening tables with 0 TCP handshakes (default); 'tcp' probes RFB banners directly. */
   detectMode?: 'passive' | 'tcp';
+  /** Automatically answer local VNC Auth using same-UID 0600 `~/.vnc/passwd` on the target host (default true; pass false to disable or a file path to override). */
+  autoVncPasswd?: boolean | string;
   /** TCP connect timeout to loopback VNC server in ms. */
   connectTimeoutMs?: number;
   /** Hub -> DeviceNode RPC timeout in ms. */
