@@ -26,6 +26,11 @@ import {
   type ToolBodyRef,
 } from '@ai-pier/core';
 import { PierService, type Binding } from '@ai-pier/core/service';
+import type {
+  PierDeviceCapabilities,
+  PierDevicePluginDescriptor,
+  PierDeviceStream,
+} from '@ai-pier/core/plugin';
 import { z } from 'zod';
 import { DeviceHub, parseRemote, remoteSession } from './device-hub.ts';
 import {
@@ -469,5 +474,39 @@ export class FederatedService extends PierService {
     return this.hub.call(ref.device, method, { id: ref.session, requestId, ...payload }, () => {
       this.hub.store.registerOperation(requestId, ref.device, ref.session, kind, payload);
     });
+  }
+  remoteDevicePlugins(deviceId: string): readonly PierDevicePluginDescriptor[] {
+    return this.hub.devicePlugins(deviceId);
+  }
+  remoteDeviceCapabilities(deviceId: string): PierDeviceCapabilities {
+    return this.hub.deviceCapabilities(deviceId);
+  }
+  callRemoteDevicePlugin<T = unknown>(
+    deviceId: string,
+    input: {
+      pluginId: string;
+      callerPluginId: string;
+      method: string;
+      params?: unknown;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<T> {
+    return this.hub.callPlugin<T>(deviceId, input);
+  }
+  openRemoteDeviceStream(
+    deviceId: string,
+    input: {
+      pluginId: string;
+      callerPluginId: string;
+      streamType: string;
+      params?: Record<string, unknown>;
+      maxBufferedBytes?: number;
+      idleTimeoutMs?: number;
+      connectTimeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<PierDeviceStream> {
+    return this.hub.openDeviceStream(deviceId, input);
   }
 }

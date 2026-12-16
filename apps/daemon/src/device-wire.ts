@@ -15,6 +15,11 @@ import {
   historyLimits,
   nativeIdPattern,
 } from '@ai-pier/core';
+import {
+  pluginIdPattern,
+  pluginMethodNamePattern,
+  pluginStreamTypePattern,
+} from '@ai-pier/core/plugin';
 import { z } from 'zod';
 
 export const maxDeviceFrame = 24 * 1024 * 1024;
@@ -26,6 +31,45 @@ export const pierCreationSource = z.strictObject({
   source: z.string().regex(sourceIdPattern),
   label: z.string().min(1).max(80).optional(),
 });
+export const devicePluginDescriptorSchema = z
+  .object({
+    id: z.string().regex(pluginIdPattern),
+    version: z.string().min(1).max(64),
+    methods: z.array(z.string().regex(pluginMethodNamePattern)).max(128).optional(),
+    streams: z.array(z.string().regex(pluginStreamTypePattern)).max(64).optional(),
+  })
+  .strict();
+export const deviceCapabilitiesSchema = z
+  .object({
+    pluginCall: z.boolean().optional(),
+    deviceStream: z.boolean().optional(),
+  })
+  .passthrough();
+export const pluginCallSchema = z
+  .object({
+    pluginId: z.string().regex(pluginIdPattern),
+    callerPluginId: z.string().regex(pluginIdPattern),
+    method: z.string().regex(pluginMethodNamePattern),
+    params: z.unknown().optional(),
+  })
+  .strict();
+export const pluginOpenStreamSchema = z
+  .object({
+    streamId: uuid,
+    ticket: z.string().min(16).max(256),
+    pluginId: z.string().regex(pluginIdPattern),
+    callerPluginId: z.string().regex(pluginIdPattern),
+    streamType: z.string().regex(pluginStreamTypePattern),
+    params: z.record(z.string(), z.unknown()).optional(),
+    maxBufferedBytes: z
+      .number()
+      .int()
+      .min(4096)
+      .max(8 * 1024 * 1024)
+      .optional(),
+    idleTimeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+  })
+  .strict();
 export const toolBodies = z.literal('on-demand');
 export const toolBodyRef = z.object({
   turnId: z.string().min(1).max(256),
@@ -274,6 +318,9 @@ export function fromRpc(error: unknown, operationDispatched = false): never {
       d.status <= 599
     )
       throw new PierError(d.code, error.message, d.status);
+  }
+  if (error instanceof ResponseError && error.code === -32601) {
+    throw new PierError('method_not_supported', '目标设备版本不支持此操作。', 501);
   }
   if (operationDispatched)
     throw new PierError('delivery_unknown', '与原设备的连接已断开，等待确认送达状态。', 502);

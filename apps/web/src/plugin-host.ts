@@ -11,6 +11,9 @@ import {
 } from 'react';
 import type { PierClient } from '@ai-pier/sdk';
 import type {
+  PierComposerContextPayload,
+  PierRegisteredCommand,
+  PierWebCommand,
   PierWebPluginHost,
   PierWebState,
   PierWebMount,
@@ -29,6 +32,7 @@ import type {
   SidebarSessionMenuItem,
 } from '@ai-pier/core/plugin';
 import { BubbleTransformer } from '@ai-pier/react';
+import { appendComposerDraft } from './composer-draft.ts';
 
 type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
 type Actions = Pick<
@@ -58,6 +62,53 @@ function safely<T>(id: string, fn: () => T) {
     report(id);
   }
 }
+function isMacPlatform(): boolean {
+  return typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || '');
+}
+function matchesShortcut(event: KeyboardEvent, shortcut: string): boolean {
+  const parts = shortcut
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!parts.length) return false;
+  let needMod = false;
+  let needCtrl = false;
+  let needMeta = false;
+  let needAlt = false;
+  let needShift = false;
+  let keyToken = '';
+  for (const raw of parts) {
+    const lower = raw.toLowerCase();
+    if (lower === 'mod' || lower === 'cmdorctrl') needMod = true;
+    else if (lower === 'ctrl' || lower === 'control') needCtrl = true;
+    else if (lower === 'meta' || lower === 'cmd' || lower === 'command') needMeta = true;
+    else if (lower === 'alt' || lower === 'option') needAlt = true;
+    else if (lower === 'shift') needShift = true;
+    else keyToken = lower;
+  }
+  if (!keyToken) return false;
+  const isMac = isMacPlatform();
+  const expectMeta = needMeta || (needMod && isMac);
+  const expectCtrl = needCtrl || (needMod && !isMac);
+  if (
+    event.metaKey !== expectMeta ||
+    event.ctrlKey !== expectCtrl ||
+    event.altKey !== needAlt ||
+    event.shiftKey !== needShift
+  ) {
+    return false;
+  }
+  const eventKey = event.key.toLowerCase();
+  if (eventKey === keyToken) return true;
+  if (keyToken.length === 1 && event.code.toLowerCase() === `key${keyToken}`) return true;
+  return false;
+}
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
 function runtime(initialApi?: PierClient) {
   let version = 0;
   let sidePaneSequence = 0;
@@ -67,6 +118,7 @@ function runtime(initialApi?: PierClient) {
   const slots = new Set<Slot>();
   const sidePaneTabs = new Set<RegisteredSidePaneTab>();
   const workspaceViews = new Set<RegisteredWorkspaceView>();
+  const commands = new Set<PierRegisteredCommand>();
   const transformers = new Set<Callback<'registerBubbleTransformer'>>();
   const rankers = new Set<Callback<'registerMentionRanker'>>();
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
@@ -84,6 +136,69 @@ function runtime(initialApi?: PierClient) {
   function invalidate() {
     version++;
     views.forEach((fn) => fn());
+  }
+  function registerCommandEntry(
+    pluginId: string,
+    command: PierWebCommand,
+    cleanup?: Set<() => void>,
+  ): () => void {
+    const commandId = command?.id?.trim();
+    const title = command?.title?.trim();
+    if (!commandId || !title || typeof command.run !== 'function') {
+      throw new Error('Command requires id, title, and run()');
+    }
+    const key = `${pluginId}:${commandId}`;
+    if ([...commands].some((entry) => entry.key === key)) {
+      throw new Error('Duplicate plugin command');
+    }
+    const registered: PierRegisteredCommand = {
+      ...command,
+      id: commandId,
+      title,
+      key,
+      pluginId,
+      ...(command.when && { when: () => safely(pluginId, command.when!) === true }),
+      run: () => {
+        try {
+          const result = command.run();
+          if (result && typeof (result as Promise<void>).catch === 'function') {
+            return (result as Promise<void>).catch(() => {
+              report(pluginId);
+            });
+          }
+          return result;
+        } catch {
+          report(pluginId);
+        }
+      },
+    };
+    commands.add(registered);
+    const remove = () => {
+      commands.delete(registered);
+      cleanup?.delete(remove);
+      invalidate();
+    };
+    cleanup?.add(remove);
+    invalidate();
+    return remove;
+  }
+  function getRegisteredCommands(options?: {
+    includeUnavailable?: boolean;
+  }): readonly PierRegisteredCommand[] {
+    const all = [...commands];
+    if (options?.includeUnavailable) return all;
+    return all.filter((cmd) => !cmd.when || cmd.when());
+  }
+  function appendComposerContext(
+    payload: PierComposerContextPayload,
+    fallbackSessionId?: string,
+  ): Promise<void> {
+    const targetSessionId =
+      payload?.sessionId?.trim() ||
+      fallbackSessionId?.trim() ||
+      state.selectedSessionId?.trim() ||
+      '';
+    return appendComposerDraft(targetSessionId, payload);
   }
   function start(api: PierClient, cache: QueryClient) {
     sidePaneClient = {
@@ -193,6 +308,12 @@ function runtime(initialApi?: PierClient) {
               );
               actions.openWorkspaceView(direct?.key ?? viewId);
             },
+            appendComposerContext: (payload) => appendComposerContext(payload),
+            registerCommand(command) {
+              if (signal.aborted) throw new Error('Workspace closed');
+              return registerCommandEntry(id, command, cleanup);
+            },
+            getRegisteredCommands,
             registerBubbleTransformer: (fn) =>
               add(transformers, (text) => safely(id, () => fn(text)) ?? { text }),
             registerSidebarPartitioner: (fn) =>
@@ -264,7 +385,12 @@ function runtime(initialApi?: PierClient) {
     slots,
     sidePaneTabs,
     workspaceViews,
+    commands,
     getSidePaneClient: () => sidePaneClient,
+    appendComposerContext,
+    registerPluginCommand: (pluginId: string, command: PierWebCommand) =>
+      registerCommandEntry(pluginId, command),
+    getRegisteredCommands,
     listWorkspaceViews(): RegisteredWorkspaceView[] {
       return [...workspaceViews].sort(
         (a, b) => (a.view.order ?? 100) - (b.view.order ?? 100) || a.sequence - b.sequence,
@@ -376,6 +502,28 @@ export function PluginProvider({
   useEffect(() => api && host.start(api, cache), [api, host, cache]);
   const version = useSyncExternalStore(host.subscribe, host.snapshot);
   const transform = useMemo(() => host.transform.bind(host), [version, host]);
+  const hasShortcutCommands = useMemo(
+    () => [...host.commands].some((cmd) => Boolean(cmd.shortcut?.trim())),
+    [version, host],
+  );
+  useEffect(() => {
+    if (!hasShortcutCommands) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const editable = isEditableTarget(event.target);
+      for (const cmd of host.getRegisteredCommands()) {
+        if (!cmd.shortcut?.trim()) continue;
+        if (editable && !event.altKey && !event.ctrlKey && !event.metaKey) continue;
+        if (matchesShortcut(event, cmd.shortcut)) {
+          event.preventDefault();
+          void cmd.run();
+          return;
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hasShortcutCommands, host]);
   return createElement(
     Context.Provider,
     { value: host },
@@ -411,13 +559,31 @@ export function PluginSidePaneTabMount({
   context,
 }: {
   entry: RegisteredSidePaneTab;
-  context: PierSidePaneContext;
+  context: Omit<PierSidePaneContext, 'registerCommand'>;
 }) {
+  const plugins = usePlugins();
   const node = useRef<HTMLDivElement>(null);
   const handle = useRef<PierSidePaneCleanup>(undefined);
+  const commandDisposers = useRef<Set<() => void>>(new Set());
+  const registerCommand = useMemo(
+    () => (command: PierWebCommand) => {
+      const dispose = plugins.registerPluginCommand(entry.pluginId, command);
+      const wrapped = () => {
+        commandDisposers.current.delete(wrapped);
+        dispose();
+      };
+      commandDisposers.current.add(wrapped);
+      return wrapped;
+    },
+    [plugins, entry.pluginId],
+  );
+  const fullContext: PierSidePaneContext = {
+    ...context,
+    registerCommand,
+  };
   useLayoutEffect(() => {
     if (!node.current) return;
-    handle.current = safely(entry.pluginId, () => entry.tab.mount(node.current!, context));
+    handle.current = safely(entry.pluginId, () => entry.tab.mount(node.current!, fullContext));
     return () => {
       const current = handle.current;
       handle.current = undefined;
@@ -426,12 +592,16 @@ export function PluginSidePaneTabMount({
       } else if (current && typeof current === 'object') {
         safely(entry.pluginId, () => current.dispose?.());
       }
+      for (const dispose of [...commandDisposers.current]) {
+        safely(entry.pluginId, dispose);
+      }
+      commandDisposers.current.clear();
     };
   }, [entry]);
   useLayoutEffect(() => {
     const current = handle.current;
     if (current && typeof current === 'object') {
-      safely(entry.pluginId, () => current.update?.(context));
+      safely(entry.pluginId, () => current.update?.(fullContext));
     }
   });
   return createElement('div', {

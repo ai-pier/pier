@@ -60,20 +60,31 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type {
+  ConsumedPluginStreamTicket,
+  IssuedPluginStreamTicket,
   PierPlugin,
+  PierPluginDeviceInfo,
   PierPluginServerHost,
+  PierPluginWebSocketConnection,
+  PierPluginWebSocketHandler,
   PluginAttentionProvider,
+  PluginPrincipal,
+  PluginResourceAction,
   PluginRouteOptions,
+  PluginStreamTicketOptions,
+  PluginWebSocketHandle,
+  PluginWebSocketOptions,
 } from '@ai-pier/core/plugin';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
 import { accessLinkPattern, type SendJournal, type ShareGrant } from './journal.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
 import websocket from '@fastify/websocket';
-import { DeviceHub, parseRemote } from './device-hub.ts';
+import { DeviceHub, parseRemote, type PendingDeviceStream } from './device-hub.ts';
 import { FederatedService } from './federated-service.ts';
 import { hubOrigin, maxDeviceFrame } from './device-wire.ts';
 import type { DeviceNode } from './device-node.ts';
+import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import { enrollWithHub, invitationLink, joinHub, pairWithCode } from './device-pairing.ts';
 import { channel } from 'node:diagnostics_channel';
 import {
@@ -622,8 +633,30 @@ export function buildServer({
   const events = new EventStore(journal.directory);
   const shutdown = new AbortController();
   const directory = new SessionDirectory(events, service, shutdown.signal);
+  const localDeviceId = hub?.store.id ?? hostname();
+  const localDeviceName = hub?.store.name ?? hostname();
+  const localNodeRuntime = new NodePluginRuntime({
+    deviceId: localDeviceId,
+    deviceName: localDeviceName,
+    stateDir: journal.directory,
+    plugins,
+    log(level, msg, fields) {
+      if (fields) app.log[level](fields, msg);
+      else app.log[level](msg);
+    },
+  });
+  const pluginAllowCallFrom = new Map<string, ReadonlySet<string>>();
+  for (const plugin of plugins) {
+    if (plugin?.id && plugin.allowPluginCallFrom?.length) {
+      pluginAllowCallFrom.set(plugin.id, new Set(plugin.allowPluginCallFrom));
+    }
+  }
   hub?.bindEvents(events);
   node?.bindEvents(events, directory);
+  node?.bindNodePlugins(localNodeRuntime);
+  // Register @fastify/websocket once at root scope so /api/device-link, /api/device-stream,
+  // and plugin WebSocket routes share a single HTTP upgrade listener without double-routing.
+  app.register(websocket, { options: { maxPayload: maxDeviceFrame } });
   const reclassified = events.alignSourceAgents(service.sourceAgents);
   if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
   const observer = new NativeObserver(events, service, app.log);
@@ -665,6 +698,207 @@ export function buildServer({
     allowUserPrincipals: boolean;
     authenticateRequest?: PluginRouteOptions['authenticateRequest'];
   }> = [];
+  interface ActivePluginWsEntry {
+    principal: PluginPrincipal;
+    getDeviceId(): string | undefined;
+    metadata?: Readonly<Record<string, unknown>>;
+    revoke(code: number, reason: string): void;
+  }
+  interface ExtensionWebSocketRegistration {
+    pluginId: string;
+    path: string;
+    fullUrl: string;
+    handler: PierPluginWebSocketHandler;
+    allowUserPrincipals: boolean;
+    requireTicket: boolean;
+    ticketQueryParam: string;
+    resourceAction: PluginResourceAction;
+    allowOfflineDevice: boolean;
+    authorize?: PluginWebSocketOptions['authorize'];
+    activeConnections: Set<ActivePluginWsEntry>;
+  }
+  const extensionWebSocketRegistrations: ExtensionWebSocketRegistration[] = [];
+  const pluginWsRoutes = new Map<string, ExtensionWebSocketRegistration>();
+  const activePluginWsConnections = new Set<ActivePluginWsEntry>();
+  const wsConsumedTickets = new WeakMap<object, ConsumedPluginStreamTicket>();
+  const pluginStreamTickets = new Map<string, ConsumedPluginStreamTicket>();
+  const DEFAULT_WS_TICKET_TTL_MS = 30_000;
+  const MAX_PENDING_WS_TICKETS = 4096;
+  const forbiddenWsQueryTokenKeys = new Set([
+    'token',
+    'access_token',
+    'auth',
+    'authorization',
+    'master_token',
+    'session_token',
+    'api_key',
+    'apikey',
+    'key',
+  ]);
+  const unsubscribeDeviceDisconnect = hub?.onDeviceDisconnect((disconnectedDeviceId) => {
+    for (const entry of [...activePluginWsConnections]) {
+      if (entry.getDeviceId() === disconnectedDeviceId) {
+        entry.revoke(4001, 'device offline');
+      }
+    }
+  });
+  function pruneExpiredStreamTickets() {
+    const now = Date.now();
+    for (const [key, value] of pluginStreamTickets.entries()) {
+      if (value.expiresAt <= now) pluginStreamTickets.delete(key);
+    }
+  }
+  function normalizePluginWsPath(
+    pluginId: string,
+    rawPath: string,
+  ): {
+    apiPath: string;
+    fullUrl: string;
+  } {
+    if (typeof rawPath !== 'string') {
+      throw new PierError('invalid_request', 'WebSocket 路径必须是字符串。', 400);
+    }
+    const trimmed = rawPath.trim().replace(/^\/+/, '');
+    if (
+      !trimmed ||
+      trimmed.includes('..') ||
+      trimmed.includes('?') ||
+      trimmed.includes('#') ||
+      /\s/.test(trimmed) ||
+      trimmed === 'web' ||
+      trimmed.startsWith('web/')
+    ) {
+      throw new PierError('invalid_request', `无效的插件 WebSocket 路径: ${rawPath}`, 400);
+    }
+    const apiPath = `/plugins/${encodeURIComponent(pluginId)}/${trimmed}`;
+    return { apiPath, fullUrl: '/api' + apiPath };
+  }
+  function issuePluginStreamTicket(
+    pluginId: string,
+    options?: PluginStreamTicketOptions,
+  ): IssuedPluginStreamTicket {
+    if (options?.request) {
+      if (shareGrants.has(options.request as object)) {
+        throw new PierError('share_scope_denied', '外部分享凭证无权签发数据流连接凭证。', 403);
+      }
+    }
+    let principal: PluginPrincipal | undefined;
+    if (options?.request) {
+      principal = principals.get(options.request as object);
+      if (!principal) {
+        throw new PierError('unauthorized', '签发连接凭证需要已认证用户身份。', 401);
+      }
+    } else if (options?.principal) {
+      if (
+        !options.principal.id?.trim() ||
+        (options.principal.role !== 'admin' && options.principal.role !== 'user')
+      ) {
+        throw new PierError('invalid_request', '无效的主体身份。', 400);
+      }
+      principal = { ...options.principal };
+    } else {
+      principal = { id: 'admin', role: 'admin' };
+    }
+    let metadata: Readonly<Record<string, unknown>> | undefined;
+    if (options?.metadata !== undefined) {
+      if (
+        !options.metadata ||
+        Object.getPrototypeOf(options.metadata) !== Object.prototype ||
+        Buffer.byteLength(JSON.stringify(options.metadata)) > 16_384
+      ) {
+        throw new PierError(
+          'invalid_request',
+          'ticket metadata 须为不超过 16 KiB 的 JSON 对象。',
+          400,
+        );
+      }
+      metadata = Object.freeze(
+        JSON.parse(JSON.stringify(options.metadata)) as Record<string, unknown>,
+      );
+    }
+    const ttlMs =
+      options?.ttlMs === undefined ? DEFAULT_WS_TICKET_TTL_MS : Math.trunc(options.ttlMs);
+    if (!Number.isFinite(ttlMs) || ttlMs < 1_000 || ttlMs > DEFAULT_WS_TICKET_TTL_MS) {
+      throw new PierError('invalid_request', 'ticket ttlMs 须为 1000 至 30000 毫秒。', 400);
+    }
+    pruneExpiredStreamTickets();
+    if (pluginStreamTickets.size >= MAX_PENDING_WS_TICKETS) {
+      throw new PierError('too_many_tickets', '待消费连接凭证数量已达上限。', 429);
+    }
+    const now = Date.now();
+    const expiresAt = now + ttlMs;
+    const ticket = randomBytes(32).toString('base64url');
+    pluginStreamTickets.set(ticket, {
+      pluginId,
+      principal,
+      ...(options?.resource && { resource: { ...options.resource } }),
+      ...(options?.deviceId && { deviceId: options.deviceId }),
+      ...(metadata && { metadata }),
+      issuedAt: now,
+      expiresAt,
+    });
+    return {
+      ticket,
+      expiresAt: new Date(expiresAt).toISOString(),
+      ttlMs,
+    };
+  }
+  function consumePluginStreamTicket(
+    pluginId: string,
+    ticket: string,
+  ): ConsumedPluginStreamTicket | undefined {
+    if (!ticket || typeof ticket !== 'string') return undefined;
+    const entry = pluginStreamTickets.get(ticket);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      pluginStreamTickets.delete(ticket);
+      return undefined;
+    }
+    if (entry.pluginId !== pluginId) return undefined;
+    pluginStreamTickets.delete(ticket);
+    return entry;
+  }
+  function assertPluginCallScope(callerPluginId: string, targetPluginId: string) {
+    if (callerPluginId === targetPluginId) return;
+    if (pluginAllowCallFrom.get(targetPluginId)?.has(callerPluginId)) return;
+    throw new PierError(
+      'plugin_scope_denied',
+      `插件 ${callerPluginId} 无权调用设备插件 ${targetPluginId}。`,
+      403,
+    );
+  }
+  async function assertPluginDeviceAccess(pluginId: string, request: unknown, deviceId: string) {
+    if (request === undefined) return;
+    if (shareGrants.has(request as object)) {
+      throw new PierError('share_scope_denied', '外部分享凭证无权访问跨设备插件能力。', 403);
+    }
+    const principal = principals.get(request as object);
+    if (!principal) {
+      throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
+    }
+    if (principal.role === 'admin') return;
+    if (deviceId === localDeviceId) {
+      const ok = await authorizePluginResource(pluginId, request, 'write', {
+        type: 'device',
+        id: localDeviceId,
+      });
+      if (!ok) {
+        throw new PierError('device_access_denied', '无权访问汇总中心本机设备。', 403);
+      }
+      return;
+    }
+    const target = hub?.store.get(deviceId);
+    if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+    if (target.ownerId === principal.id) return;
+    const ok = await authorizePluginResource(pluginId, request, 'write', {
+      type: 'device',
+      id: deviceId,
+      ...(target.ownerId && { ownerId: target.ownerId }),
+    });
+    if (!ok) {
+      throw new PierError('device_access_denied', '无权访问该设备。', 403);
+    }
+  }
   const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
   const pluginRouteAuthenticators = new Map<
     string,
@@ -844,6 +1078,12 @@ export function buildServer({
     PierPluginServerHost,
     | 'registerAgentTool'
     | 'registerRoutes'
+    | 'registerWebSocket'
+    | 'issueStreamTicket'
+    | 'consumeStreamTicket'
+    | 'listDevices'
+    | 'callDevicePlugin'
+    | 'openDeviceStream'
     | 'getRequestPrincipal'
     | 'authorizeResource'
     | 'authorizeSession'
@@ -1196,9 +1436,9 @@ export function buildServer({
         };
       },
     );
-    app.register(async (scope) => {
-      await scope.register(websocket, { options: { maxPayload: maxDeviceFrame } });
-      scope.get(
+    const pendingDeviceStreamByReq = new WeakMap<object, PendingDeviceStream>();
+    app.register(async (wsScope) => {
+      wsScope.get(
         '/api/device-link',
         {
           websocket: true,
@@ -1218,6 +1458,44 @@ export function buildServer({
         },
         (socket, req) => {
           void hub.attach(String(req.headers['x-pier-device']), socket, executeAgentTool);
+        },
+      );
+      wsScope.get(
+        '/api/device-stream',
+        {
+          websocket: true,
+          onRequest: async (req) => {
+            const id = req.headers['x-pier-device'];
+            const auth = req.headers.authorization;
+            if (
+              typeof id !== 'string' ||
+              !auth?.startsWith('Bearer ') ||
+              !hub.store.authorized(id, auth.slice(7))
+            )
+              throw new PierError('unauthorized', '设备凭证无效。', 401);
+            if (hub.store.joined())
+              throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
+            if (!req.ws)
+              throw new PierError('upgrade_required', '此接口仅支持 WebSocket 升级连接。', 426);
+            const headerTicket = req.headers['x-pier-stream-ticket'];
+            const queryTicket = (req.query as Record<string, unknown> | undefined)?.ticket;
+            const ticket =
+              typeof headerTicket === 'string'
+                ? headerTicket
+                : typeof queryTicket === 'string'
+                  ? queryTicket
+                  : '';
+            const pending = hub.consumeDeviceStreamTicket(ticket, id);
+            pendingDeviceStreamByReq.set(req, pending);
+          },
+        },
+        (socket, req) => {
+          const pending = pendingDeviceStreamByReq.get(req);
+          if (!pending) {
+            socket.close(4001, 'invalid stream ticket');
+            return;
+          }
+          hub.attachDeviceStream(pending, socket);
         },
       );
     });
@@ -1400,6 +1678,222 @@ export function buildServer({
         authenticateRequest: options?.authenticateRequest,
       });
     },
+    registerWebSocket(pluginId, path, handler, options) {
+      if (typeof handler !== 'function') {
+        throw new Error(`Invalid WebSocket handler for plugin ${pluginId}`);
+      }
+      const { apiPath, fullUrl } = normalizePluginWsPath(pluginId, path);
+      if (extensionWebSocketRegistrations.some((reg) => reg.fullUrl === fullUrl)) {
+        throw new Error(`Duplicate plugin WebSocket route: ${fullUrl}`);
+      }
+      const ticketQueryParam = options?.ticketQueryParam?.trim() || 'ticket';
+      if (forbiddenWsQueryTokenKeys.has(ticketQueryParam.toLowerCase())) {
+        throw new Error(`Invalid ticketQueryParam name: ${ticketQueryParam}`);
+      }
+      const activeConnections = new Set<ActivePluginWsEntry>();
+      const registration: ExtensionWebSocketRegistration = {
+        pluginId,
+        path: apiPath,
+        fullUrl,
+        handler,
+        allowUserPrincipals: options?.allowUserPrincipals === true,
+        requireTicket: options?.requireTicket !== false,
+        ticketQueryParam,
+        resourceAction: options?.resourceAction ?? 'read',
+        allowOfflineDevice: options?.allowOfflineDevice === true,
+        authorize: options?.authorize,
+        activeConnections,
+      };
+      extensionWebSocketRegistrations.push(registration);
+      return {
+        revoke(filter, reason = 'connection revoked') {
+          let closedCount = 0;
+          for (const entry of [...activeConnections]) {
+            const match =
+              !filter ||
+              filter({
+                principal: entry.principal,
+                deviceId: entry.getDeviceId(),
+                metadata: entry.metadata,
+              });
+            if (match) {
+              entry.revoke(4003, reason);
+              closedCount++;
+            }
+          }
+          return closedCount;
+        },
+        activeCount() {
+          return activeConnections.size;
+        },
+      };
+    },
+    issueStreamTicket(pluginId, options) {
+      return issuePluginStreamTicket(pluginId, options);
+    },
+    consumeStreamTicket(pluginId, ticket) {
+      return consumePluginStreamTicket(pluginId, ticket);
+    },
+    async listDevices(options) {
+      await localNodeRuntime.init();
+      let principal: HubPrincipal | undefined;
+      if (options?.request !== undefined) {
+        if (shareGrants.has(options.request as object)) {
+          throw new PierError('share_scope_denied', '外部分享凭证无权列举设备。', 403);
+        }
+        principal = principals.get(options.request as object);
+        if (!principal) {
+          throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
+        }
+      }
+      const ownerScope = principal?.role === 'user' ? principal.id : options?.ownerId;
+      const result: PierPluginDeviceInfo[] = [];
+      if (principal?.role !== 'user' && !options?.ownerId) {
+        result.push({
+          id: localDeviceId,
+          name: localDeviceName,
+          role: 'hub',
+          local: true,
+          online: true,
+          platform: `${process.platform}/${process.arch}`,
+          nodeVersion: process.version,
+          plugins: localNodeRuntime.descriptors(),
+          capabilities: {
+            pluginCall: true,
+            deviceStream: true,
+            historyWindows: true,
+            lazyToolBodies: true,
+            creationControls: true,
+            artifacts: true,
+          },
+        });
+      }
+      if (hub) {
+        for (const d of hub.store.list(ownerScope)) {
+          result.push({
+            id: d.id,
+            name: d.name,
+            role: 'node',
+            local: false,
+            online: hub.online(d.id),
+            ...(d.ownerId && { ownerId: d.ownerId }),
+            ...(d.platform && { platform: d.platform }),
+            ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
+            ...(d.lastSeen && { lastSeen: d.lastSeen }),
+            plugins: hub.devicePlugins(d.id),
+            capabilities: hub.deviceCapabilities(d.id),
+          });
+        }
+      }
+      return result;
+    },
+    async callDevicePlugin(callerPluginId, deviceId, pluginId, method, params, options) {
+      if (typeof deviceId !== 'string' || !deviceId.trim()) {
+        throw new PierError('invalid_request', 'deviceId 不能为空。', 400);
+      }
+      assertPluginCallScope(callerPluginId, pluginId);
+      await assertPluginDeviceAccess(callerPluginId, options?.request, deviceId);
+      if (deviceId === localDeviceId) {
+        const timeoutMs =
+          options?.timeoutMs === undefined
+            ? 30_000
+            : Math.max(100, Math.min(300_000, Math.trunc(options.timeoutMs)));
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            throw new PierError('plugin_call_aborted', '插件调用已取消。', 499);
+          }
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          return await new Promise((resolve, reject) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              reject(new PierError('plugin_call_timeout', '本机插件调用超时。', 504));
+            }, timeoutMs);
+            timer.unref();
+            localNodeRuntime
+              .callMethod({
+                pluginId,
+                callerPluginId,
+                method,
+                params,
+                signal: controller.signal,
+              })
+              .then((value) => resolve(value as never), reject);
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+          options?.signal?.removeEventListener('abort', onAbort);
+        }
+      }
+      if (!hub) {
+        throw new PierError('device_not_found', '设备不存在。', 404);
+      }
+      if (service instanceof FederatedService) {
+        return service.callRemoteDevicePlugin(deviceId, {
+          pluginId,
+          callerPluginId,
+          method,
+          params,
+          timeoutMs: options?.timeoutMs,
+          signal: options?.signal,
+        });
+      }
+      return hub.callPlugin(deviceId, {
+        pluginId,
+        callerPluginId,
+        method,
+        params,
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      });
+    },
+    async openDeviceStream(callerPluginId, deviceId, options) {
+      if (typeof deviceId !== 'string' || !deviceId.trim()) {
+        throw new PierError('invalid_request', 'deviceId 不能为空。', 400);
+      }
+      const targetPluginId = options.pluginId ?? callerPluginId;
+      assertPluginCallScope(callerPluginId, targetPluginId);
+      await assertPluginDeviceAccess(callerPluginId, options.request, deviceId);
+      if (deviceId === localDeviceId) {
+        return localNodeRuntime.openLocalStream({
+          pluginId: targetPluginId,
+          callerPluginId,
+          streamType: options.streamType,
+          params: options.params,
+          maxBufferedBytes: options.maxBufferedBytes,
+          idleTimeoutMs: options.idleTimeoutMs,
+        });
+      }
+      if (!hub) {
+        throw new PierError('device_not_found', '设备不存在。', 404);
+      }
+      if (service instanceof FederatedService) {
+        return service.openRemoteDeviceStream(deviceId, {
+          pluginId: targetPluginId,
+          callerPluginId,
+          streamType: options.streamType,
+          params: options.params,
+          maxBufferedBytes: options.maxBufferedBytes,
+          idleTimeoutMs: options.idleTimeoutMs,
+          connectTimeoutMs: options.connectTimeoutMs,
+          signal: options.signal,
+        });
+      }
+      return hub.openDeviceStream(deviceId, {
+        pluginId: targetPluginId,
+        callerPluginId,
+        streamType: options.streamType,
+        params: options.params,
+        maxBufferedBytes: options.maxBufferedBytes,
+        idleTimeoutMs: options.idleTimeoutMs,
+        connectTimeoutMs: options.connectTimeoutMs,
+        signal: options.signal,
+      });
+    },
     getRequestPrincipal(request) {
       if (!request || typeof request !== 'object') return undefined;
       return principals.get(request);
@@ -1467,9 +1961,125 @@ export function buildServer({
   }
   app.register(
     async (api) => {
+      async function authenticatePluginWebSocketRequest(
+        req: FastifyRequest,
+        wsReg: ExtensionWebSocketRegistration,
+      ) {
+        const originCheck = checkRequestOrigin(req, allowedOrigins);
+        if (
+          !originCheck.allowed ||
+          (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
+        ) {
+          throw new PierError('origin_denied', 'WebSocket 请求来源未在允许列表中。', 403);
+        }
+        const queryObj = (req.query ?? {}) as Record<string, unknown>;
+        for (const key of Object.keys(queryObj)) {
+          if (forbiddenWsQueryTokenKeys.has(key.toLowerCase())) {
+            throw new PierError(
+              'query_token_forbidden',
+              'WebSocket URL 查询参数禁止传递长期访问凭证，请改用一次性短时 ticket。',
+              401,
+            );
+          }
+        }
+        const header = req.headers.authorization ?? '';
+        const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+        if (bearer && journal.resolveShareSession(bearer)) {
+          throw new PierError('share_scope_denied', '外部分享凭证无权访问插件 WebSocket。', 403);
+        }
+        if (!req.ws) {
+          throw new PierError('upgrade_required', '此接口仅支持 WebSocket 升级连接。', 426);
+        }
+        const rawTicket = queryObj[wsReg.ticketQueryParam];
+        let consumed: ConsumedPluginStreamTicket | undefined;
+        if (rawTicket !== undefined) {
+          if (typeof rawTicket !== 'string') {
+            throw new PierError('invalid_stream_ticket', '一次性连接凭证格式无效。', 401);
+          }
+          consumed = consumePluginStreamTicket(wsReg.pluginId, rawTicket);
+          if (!consumed) {
+            throw new PierError(
+              'invalid_stream_ticket',
+              '一次性连接凭证无效、已过期或已使用。',
+              401,
+            );
+          }
+          principals.set(req, consumed.principal);
+          wsConsumedTickets.set(req, consumed);
+        } else if (wsReg.requireTicket) {
+          throw new PierError('missing_stream_ticket', '缺少一次性 WebSocket 连接凭证。', 401);
+        } else {
+          const authorization = Buffer.from(header);
+          const validMaster =
+            authorization.length === expected.length && timingSafeEqual(authorization, expected);
+          const validService = !validMaster && matchesServiceToken(header, serviceTokens);
+          if (validMaster || validService || (bearer && journal.hasPasswordSession(bearer))) {
+            principals.set(req, { id: 'admin', role: 'admin' });
+          } else {
+            const resolved = policy?.resolvePrincipal
+              ? await policy.resolvePrincipal(req)
+              : undefined;
+            if (!resolved) {
+              throw new PierError('unauthorized', 'WebSocket 连接未通过身份认证。', 401);
+            }
+            principals.set(req, resolved);
+          }
+        }
+        const principal = principals.get(req);
+        if (!principal) {
+          throw new PierError('unauthorized', 'WebSocket 连接未通过身份认证。', 401);
+        }
+        if (principal.role !== 'admin' && !wsReg.allowUserPrincipals) {
+          throw new PierError('forbidden', '此插件 WebSocket 仅限工作区管理员访问。', 403);
+        }
+        if (consumed?.resource && principal.role === 'user') {
+          const allowed = await authorizePluginResource(
+            wsReg.pluginId,
+            req,
+            wsReg.resourceAction,
+            consumed.resource,
+          );
+          if (!allowed) {
+            throw new PierError('forbidden', '无权访问目标插件资源。', 403);
+          }
+        }
+        if (consumed?.deviceId) {
+          await assertPluginDeviceAccess(wsReg.pluginId, req, consumed.deviceId);
+          if (
+            !wsReg.allowOfflineDevice &&
+            consumed.deviceId !== localDeviceId &&
+            !hub?.online(consumed.deviceId)
+          ) {
+            throw new PierError('device_offline', '目标设备未在线。', 503);
+          }
+        }
+        if (wsReg.authorize) {
+          let allowed = false;
+          try {
+            allowed =
+              (await wsReg.authorize({
+                request: req,
+                principal,
+                ...(consumed && { ticket: consumed }),
+                authorizeResource: (action, resource) =>
+                  authorizePluginResource(wsReg.pluginId, req, action, resource),
+              })) === true;
+          } catch {
+            allowed = false;
+          }
+          if (!allowed) {
+            throw new PierError('forbidden', 'WebSocket 访问未获授权。', 403);
+          }
+        }
+      }
       api.addHook('onRequest', async (req) => {
         if (!checkRequestOrigin(req, allowedOrigins).allowed) {
           throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
+        }
+        const wsReg = req.routeOptions.url ? pluginWsRoutes.get(req.routeOptions.url) : undefined;
+        if (wsReg) {
+          await authenticatePluginWebSocketRequest(req, wsReg);
+          return;
         }
         const header = req.headers.authorization ?? '';
         const authorization = Buffer.from(header);
@@ -1880,15 +2490,20 @@ export function buildServer({
                 connection: node?.status() ?? 'disconnected',
               },
             }),
-            devices: hub.store.list(ownerScope).map((d) => ({
-              id: d.id,
-              name: d.name,
-              ...(d.ownerId && { ownerId: d.ownerId }),
-              ...(d.platform && { platform: d.platform }),
-              ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
-              lastSeen: d.lastSeen,
-              online: hub.online(d.id),
-            })),
+            devices: hub.store.list(ownerScope).map((d) => {
+              const online = hub.online(d.id);
+              const devicePlugins = online ? hub.devicePlugins(d.id) : [];
+              return {
+                id: d.id,
+                name: d.name,
+                ...(d.ownerId && { ownerId: d.ownerId }),
+                ...(d.platform && { platform: d.platform }),
+                ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
+                lastSeen: d.lastSeen,
+                online,
+                ...(devicePlugins.length > 0 && { plugins: devicePlugins }),
+              };
+            }),
           };
         });
         api.post<{ Body: { origin: string } }>(
@@ -3285,6 +3900,7 @@ export function buildServer({
           return { ok: true };
         },
       );
+      await localNodeRuntime.init();
       await registry.register(api, extensionHost, pluginBindings, requireAdmin, dispatchCore);
       for (const reg of extensionRouteRegistrations) {
         await api.register(async (extApi) => {
@@ -3318,6 +3934,131 @@ export function buildServer({
           reg.register(extApi);
         });
       }
+      for (const wsReg of extensionWebSocketRegistrations) {
+        pluginWsRoutes.set(wsReg.fullUrl, wsReg);
+        api.get(wsReg.path, { websocket: true }, (socket, req) => {
+          const principal = principals.get(req);
+          const ticket = wsConsumedTickets.get(req);
+          if (!principal) {
+            socket.close(4001, 'unauthorized');
+            return;
+          }
+          let boundDeviceId = ticket?.deviceId;
+          let closed = false;
+          let closeInfo: { code?: number; reason?: string; revoked: boolean } | undefined;
+          const abortController = new AbortController();
+          const closeListeners = new Set<
+            (info: { code?: number; reason?: string; revoked: boolean }) => void
+          >();
+          const finish = (info: { code?: number; reason?: string; revoked: boolean }) => {
+            if (closed) return;
+            closed = true;
+            closeInfo = info;
+            wsReg.activeConnections.delete(activeEntry);
+            activePluginWsConnections.delete(activeEntry);
+            abortController.abort();
+            const listeners = [...closeListeners];
+            closeListeners.clear();
+            for (const listener of listeners) {
+              try {
+                listener(info);
+              } catch {
+                /* isolate close listener errors */
+              }
+            }
+          };
+          const closeSocket = (code = 1000, reason?: string, revoked = false) => {
+            const validCode = code >= 1000 && code <= 4999 ? code : 1000;
+            try {
+              if (socket.readyState === socket.OPEN) {
+                socket.close(validCode, reason?.slice(0, 120));
+              } else if (socket.readyState === socket.CONNECTING) {
+                socket.terminate();
+              }
+            } catch {
+              try {
+                socket.terminate();
+              } catch {
+                /* ignore */
+              }
+            }
+            finish({ code: validCode, reason, revoked });
+          };
+          const activeEntry: ActivePluginWsEntry = {
+            principal,
+            getDeviceId: () => boundDeviceId,
+            metadata: ticket?.metadata,
+            revoke: (code, reason) => closeSocket(code, reason, true),
+          };
+          wsReg.activeConnections.add(activeEntry);
+          activePluginWsConnections.add(activeEntry);
+          socket.once('close', (code, reasonBuf) => {
+            const reason = reasonBuf?.length ? reasonBuf.toString('utf8') : undefined;
+            finish({ code, reason, revoked: false });
+          });
+          socket.on('error', () => {
+            finish({ code: 1011, reason: 'socket error', revoked: false });
+          });
+          const conn: PierPluginWebSocketConnection = {
+            socket,
+            request: req,
+            principal,
+            ...(ticket && { ticket }),
+            get deviceId() {
+              return boundDeviceId;
+            },
+            signal: abortController.signal,
+            close(code = 1000, reason?: string) {
+              closeSocket(code, reason, false);
+            },
+            onClose(listener) {
+              if (closed) {
+                listener(closeInfo ?? { revoked: false });
+                return () => {};
+              }
+              closeListeners.add(listener);
+              return () => {
+                closeListeners.delete(listener);
+              };
+            },
+            bindDevice(deviceId: string) {
+              boundDeviceId = deviceId;
+              if (
+                deviceId !== localDeviceId &&
+                hub &&
+                !hub.online(deviceId) &&
+                !wsReg.allowOfflineDevice
+              ) {
+                closeSocket(4001, 'device offline', true);
+              }
+            },
+          };
+          try {
+            const pending = wsReg.handler(conn);
+            if (pending && typeof (pending as Promise<void>).catch === 'function') {
+              void (pending as Promise<void>).catch((err) => {
+                req.log.warn(
+                  {
+                    plugin: wsReg.pluginId,
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                  'pier.plugin.ws_handler_failed',
+                );
+                closeSocket(1011, 'handler error', false);
+              });
+            }
+          } catch (err) {
+            req.log.warn(
+              {
+                plugin: wsReg.pluginId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              'pier.plugin.ws_handler_failed',
+            );
+            closeSocket(1011, 'handler error', false);
+          }
+        });
+      }
     },
     { prefix: '/api' },
   );
@@ -3328,8 +4069,15 @@ export function buildServer({
   }
   app.addHook('onClose', async () => {
     try {
+      unsubscribeDeviceDisconnect?.();
+      for (const entry of [...activePluginWsConnections]) {
+        entry.revoke(1001, 'server stopping');
+      }
+      activePluginWsConnections.clear();
+      pluginStreamTickets.clear();
       await registry.close(app);
       await node?.close();
+      await localNodeRuntime.close();
       await observer.close();
       await service.close();
       await hub?.close();

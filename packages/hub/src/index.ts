@@ -305,6 +305,10 @@ export interface CreatePierNodeOptions {
   name?: string;
   /** Local runtime adapters exposed by this device node. */
   bindings: Binding[];
+  /** Optional plugins providing `node()` RPC methods or stream handlers on this device node. */
+  plugins?: readonly PierPlugin[];
+  /** Optional per-plugin configuration objects keyed by plugin ID for `node()` hooks. */
+  pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   /** Optional project visibility predicate (defaults to allow all). */
   visible?: (session: { cwd: string }) => boolean;
   /** Optional environment variables for provider credential lookup. */
@@ -353,7 +357,10 @@ export function createPierNode(options: CreatePierNodeOptions): PierNodeInstance
   const shutdown = new AbortController();
   const directory = new SessionDirectory(events, service, shutdown.signal);
   const observer = new NativeObserver(events, service, options.logger ?? noopLogger);
-  const node = new DeviceNode(store, service, journal, providers);
+  const node = new DeviceNode(store, service, journal, providers, {
+    ...(options.plugins && { plugins: options.plugins }),
+    ...(options.pluginConfigs && { pluginConfigs: options.pluginConfigs }),
+  });
   node.bindEvents(events, directory);
 
   let observing = false;

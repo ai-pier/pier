@@ -18,6 +18,8 @@ export const pluginProtocolVersion = 1;
 export const pluginIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const pluginToolNamePattern = /^[a-z][a-z0-9_]{1,63}$/;
 export const pluginSkillNamePattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const pluginMethodNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
+export const pluginStreamTypePattern = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 export type PierPluginCliContext = CliExtensionContext;
 export type { CliExtensionContext };
 
@@ -113,15 +115,149 @@ export interface PierPluginWebAsset {
   entryFile: string;
   cssFile?: string;
 }
+export interface PierDevicePluginDescriptor {
+  id: string;
+  version: string;
+  methods?: readonly string[];
+  streams?: readonly string[];
+}
+export interface PierDeviceCapabilities {
+  pluginCall?: boolean;
+  deviceStream?: boolean;
+  historyWindows?: boolean;
+  lazyToolBodies?: boolean;
+  creationControls?: boolean;
+  artifacts?: boolean;
+}
+export interface PierPluginDeviceInfo {
+  id: string;
+  name: string;
+  role: 'hub' | 'node';
+  local: boolean;
+  online: boolean;
+  ownerId?: string;
+  platform?: string;
+  nodeVersion?: string;
+  lastSeen?: string;
+  plugins: readonly PierDevicePluginDescriptor[];
+  capabilities: PierDeviceCapabilities;
+}
+export interface PierNodeMethodContext {
+  readonly pluginId: string;
+  readonly method: string;
+  readonly callerPluginId: string;
+  readonly deviceId: string;
+  readonly signal: AbortSignal;
+}
+export type PierNodeMethodHandler<TParams = unknown, TResult = unknown> = (
+  params: TParams,
+  ctx: PierNodeMethodContext,
+) => TResult | Promise<TResult>;
+export type PierStreamData = Uint8Array | string;
+export interface PierStreamControlMessage {
+  type: string;
+  payload?: Record<string, unknown>;
+}
+export interface PierDeviceStreamCloseInfo {
+  code?: number;
+  reason?: string;
+  error?: Error;
+}
+export interface PierDeviceStream {
+  readonly streamId: string;
+  readonly deviceId: string;
+  readonly pluginId: string;
+  readonly streamType: string;
+  /** Backpressure high-water mark in bytes (default 512 KiB). */
+  readonly maxBufferedBytes: number;
+  /** Current approximate outbound buffered bytes queued toward the peer. */
+  readonly bufferedBytes: number;
+  /** True when outbound buffering has reached or exceeded `maxBufferedBytes` or peer paused delivery. */
+  readonly backpressured: boolean;
+  /** True once the stream has closed. */
+  readonly closed: boolean;
+  /**
+   * Enqueue a binary or text frame. Returns `true` when below the backpressure threshold,
+   * or `false` when callers should pause and await `waitForDrain()` / `onDrain()`.
+   */
+  send(data: PierStreamData): boolean;
+  /** Enqueue an out-of-band JSON control/metadata frame without colliding with binary/text data. */
+  sendControl(message: PierStreamControlMessage): boolean;
+  /** Resolves once outbound buffering drops below the low-water mark (rejects if closed or aborted). */
+  waitForDrain(signal?: AbortSignal): Promise<void>;
+  /** Subscribe to inbound binary (`Uint8Array`) or text (`string`) data frames. */
+  onData(listener: (data: PierStreamData) => void): () => void;
+  /** Subscribe to inbound JSON control/metadata frames. */
+  onControl(listener: (message: PierStreamControlMessage) => void): () => void;
+  /** Subscribe to drain notifications emitted after backpressure clears. */
+  onDrain(listener: () => void): () => void;
+  /** Subscribe to backpressure state transitions (`true` = paused, `false` = resumed). */
+  onBackpressure(listener: (paused: boolean) => void): () => void;
+  /** Subscribe to stream close (invoked at most once; immediately if already closed). */
+  onClose(listener: (info: PierDeviceStreamCloseInfo) => void): () => void;
+  /** Signal flow-control backpressure to pause inbound delivery from the peer. */
+  pause(): void;
+  /** Resume inbound delivery and signal flow-control credit to the peer. */
+  resume(): void;
+  /** Close the duplex stream cleanly (idempotent). */
+  close(code?: number, reason?: string): void;
+}
+export interface PierNodeStreamContext {
+  readonly pluginId: string;
+  readonly streamType: string;
+  readonly callerPluginId: string;
+  readonly deviceId: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly signal: AbortSignal;
+}
+export type PierNodeStreamHandler = (
+  stream: PierDeviceStream,
+  ctx: PierNodeStreamContext,
+) => void | Promise<void>;
+export interface PierLocalPathInfo {
+  exists: boolean;
+  isFile: boolean;
+  isDirectory: boolean;
+  realPath?: string;
+}
+export interface PierNodePluginHost {
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly stateDir: string;
+  readonly config: Readonly<Record<string, unknown>>;
+  /** Register an RPC method handler for this plugin on the local Hub or remote Node. */
+  registerMethod<TParams = unknown, TResult = unknown>(
+    method: string,
+    handler: PierNodeMethodHandler<TParams, TResult>,
+  ): void;
+  /** Register an on-demand duplex data-stream handler for `openDeviceStream`. */
+  registerStreamHandler(streamType: string, handler: PierNodeStreamHandler): void;
+  /** Resolve and validate a local path (optionally confined inside `rootDir`) without mutating disk. */
+  resolveLocalPath(targetPath: string, rootDir?: string): string;
+  /** Read-only inspection of a local path's existence, type, and canonical real path. */
+  inspectLocalPath(targetPath: string): Promise<PierLocalPathInfo>;
+  log(
+    level: 'debug' | 'info' | 'warn' | 'error',
+    msg: string,
+    fields?: Record<string, unknown>,
+  ): void;
+}
+export type PierNodePluginCleanup =
+  | void
+  | (() => void | Promise<void>)
+  | { close?(): void | Promise<void> };
 export interface PierPlugin {
   protocolVersion: typeof pluginProtocolVersion;
   id: string;
   name: string;
   version?: string;
   description?: string;
+  /** Optional explicit allowlist of other plugin IDs permitted to invoke this plugin's `node()` RPC/streams. */
+  allowPluginCallFrom?: readonly string[];
   server?(
     host: PierPluginServerHost,
   ): void | { close?(): void | Promise<void> } | Promise<void | { close?(): void | Promise<void> }>;
+  node?(host: PierNodePluginHost): PierNodePluginCleanup | Promise<PierNodePluginCleanup>;
   cli?(context: PierPluginCliContext): void | Promise<void>;
   skill?: string | (() => string | Promise<string>);
   /** Lightweight summary appended to ai-pier/SKILL.md instead of full `skill` when provided. */
@@ -136,7 +272,15 @@ export interface PierPluginSummary extends Pick<
   PierPlugin,
   'id' | 'name' | 'version' | 'description'
 > {
-  capabilities: { routes: boolean; mcpTools: number; cli: boolean; web: boolean; skill: boolean };
+  capabilities: {
+    routes: boolean;
+    mcpTools: number;
+    cli: boolean;
+    web: boolean;
+    skill: boolean;
+    node?: boolean;
+    websockets?: boolean;
+  };
   web?: { entryUrl: string; cssUrl?: string };
 }
 export interface PluginPrincipal {
@@ -188,12 +332,170 @@ export interface PluginEventInput {
   ownerId?: string;
   payload?: Record<string, unknown>;
 }
+export interface ListDevicesOptions {
+  /** Optional HTTP request used to apply multi-tenant caller scoping. */
+  request?: unknown;
+  /** Optional owner filter for remote devices. */
+  ownerId?: string;
+}
+export interface CallDevicePluginOptions {
+  /** Optional HTTP request used for multi-tenant device authorization. */
+  request?: unknown;
+  /** Optional RPC timeout in milliseconds (default 30_000). */
+  timeoutMs?: number;
+  /** Optional AbortSignal to cancel waiting for the RPC result. */
+  signal?: AbortSignal;
+}
+export interface OpenDeviceStreamOptions {
+  /** Target plugin ID on the device (defaults to the calling plugin's own ID). */
+  pluginId?: string;
+  /** Stream handler type registered via `node()`'s `registerStreamHandler(streamType, ...)`. */
+  streamType: string;
+  /** Optional small JSON-serializable parameters passed to the Node stream handler (<= 64 KiB). */
+  params?: Record<string, unknown>;
+  /** Backpressure high-water mark in bytes (default 512 KiB, range 4 KiB .. 8 MiB). */
+  maxBufferedBytes?: number;
+  /** Idle timeout in milliseconds before reclaiming an inactive tunnel (default 300_000; 0 disables). */
+  idleTimeoutMs?: number;
+  /** Connection handshake timeout in milliseconds for remote outbound tunnels (default 15_000). */
+  connectTimeoutMs?: number;
+  /** Optional HTTP request used for multi-tenant device authorization. */
+  request?: unknown;
+  /** Optional AbortSignal to abort stream establishment. */
+  signal?: AbortSignal;
+}
+export interface PluginStreamTicketOptions {
+  /** Authenticated HTTP request used to bind the ticket to the caller principal. */
+  request?: unknown;
+  /** Explicit principal when minting from a non-HTTP server context. */
+  principal?: PluginPrincipal;
+  /** Optional plugin-owned resource descriptor enforced against `authorizeResource`. */
+  resource?: PluginResourceDescriptor;
+  /** Optional device ID; when bound, device disconnect closes any active WS using this ticket. */
+  deviceId?: string;
+  /** Optional small JSON-safe plugin metadata attached to the one-time ticket. */
+  metadata?: Record<string, unknown>;
+  /** One-time ticket TTL in milliseconds (default 30_000, max 30_000). */
+  ttlMs?: number;
+}
+export interface IssuedPluginStreamTicket {
+  ticket: string;
+  expiresAt: string;
+  ttlMs: number;
+}
+export interface ConsumedPluginStreamTicket {
+  pluginId: string;
+  principal: PluginPrincipal;
+  resource?: PluginResourceDescriptor;
+  deviceId?: string;
+  metadata?: Readonly<Record<string, unknown>>;
+  issuedAt: number;
+  expiresAt: number;
+}
+export interface PluginWebSocketAuthorizeContext {
+  readonly request: unknown;
+  readonly principal: PluginPrincipal;
+  readonly ticket?: ConsumedPluginStreamTicket;
+  authorizeResource(
+    action: PluginResourceAction,
+    resource: PluginResourceDescriptor,
+  ): Promise<boolean>;
+}
+export interface PluginWebSocketOptions {
+  /**
+   * Allow authenticated `role: 'user'` principals to connect to this WebSocket route.
+   * Defaults to `false` (admin-only, fail-closed). External share tokens are always rejected with 403.
+   */
+  allowUserPrincipals?: boolean;
+  /**
+   * Require a one-time short-lived stream ticket (`?ticket=...`) on upgrade (default `true`).
+   * Long-lived tokens in URL query parameters are ALWAYS rejected regardless of this option.
+   */
+  requireTicket?: boolean;
+  /** Query parameter name carrying the one-time stream ticket (default `'ticket'`). */
+  ticketQueryParam?: string;
+  /** Resource action checked when a ticket carries a `resource` for a `role: 'user'` caller (default `'read'`). */
+  resourceAction?: PluginResourceAction;
+  /** Permit connecting even if `ticket.deviceId` is currently offline (default `false`). */
+  allowOfflineDevice?: boolean;
+  /** Optional per-connection authorization hook invoked before HTTP 101 upgrade. Return `false` to reject with 403. */
+  authorize?: (ctx: PluginWebSocketAuthorizeContext) => boolean | Promise<boolean>;
+}
+export interface PierPluginWebSocketConnection {
+  /** Underlying `ws.WebSocket` instance for this upgraded client connection. */
+  readonly socket: unknown;
+  /** Underlying Fastify upgrade request. */
+  readonly request: unknown;
+  /** Authenticated caller principal (admin or user; never a share guest). */
+  readonly principal: PluginPrincipal;
+  /** Consumed one-time ticket payload, when authenticated via stream ticket. */
+  readonly ticket?: ConsumedPluginStreamTicket;
+  /** Bound device ID (from ticket or `bindDevice`), if any. */
+  readonly deviceId?: string;
+  /** Aborted when the socket closes, is revoked, its bound device disconnects, or the Hub shuts down. */
+  readonly signal: AbortSignal;
+  /** Immediately close/revoke this WebSocket connection. */
+  close(code?: number, reason?: string): void;
+  /** Register a close/revocation callback (invoked at most once; immediately if already closed). */
+  onClose(
+    listener: (info: { code?: number; reason?: string; revoked: boolean }) => void,
+  ): () => void;
+  /** Dynamically associate this connection with a deviceId so device offline closes it immediately. */
+  bindDevice(deviceId: string): void;
+}
+export type PierPluginWebSocketHandler = (
+  connection: PierPluginWebSocketConnection,
+) => void | Promise<void>;
+export interface PluginWebSocketHandle {
+  /** Immediately close active connections matching `filter` (or all active connections if omitted). */
+  revoke(
+    filter?: (info: {
+      principal: PluginPrincipal;
+      deviceId?: string;
+      metadata?: Readonly<Record<string, unknown>>;
+    }) => boolean,
+    reason?: string,
+  ): number;
+  /** Current number of active connections on this registered WebSocket route. */
+  activeCount(): number;
+}
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
   registerAgentTool(tool: PluginAgentToolDefinition): void;
   /** Mount extension HTTP routes inside the authenticated Pier /api scope. */
   registerRoutes(register: (api: unknown) => void, options?: PluginRouteOptions): void;
+  /**
+   * Mount a plugin-scoped WebSocket endpoint at `/api/plugins/<pluginId>/<path>` with enforced
+   * Origin checks, one-time 30s WS tickets, multi-tenant ACL isolation, and revocation/offline teardown.
+   */
+  registerWebSocket(
+    path: string,
+    handler: PierPluginWebSocketHandler,
+    options?: PluginWebSocketOptions,
+  ): PluginWebSocketHandle;
+  /** Mint a one-time short-lived (<= 30s) stream ticket scoped to this plugin. */
+  issueStreamTicket(options?: PluginStreamTicketOptions): IssuedPluginStreamTicket;
+  /** Atomically consume a one-time stream ticket belonging to this plugin (returns undefined if invalid/expired/reused). */
+  consumeStreamTicket(ticket: string): ConsumedPluginStreamTicket | undefined;
+  /** List the local Hub and paired remote devices with online state, announced `plugins`, and capabilities. */
+  listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
+  /**
+   * Invoke a `node()`-registered plugin RPC method on the local Hub or a paired remote DeviceNode.
+   * Local and remote devices share the exact same contract.
+   */
+  callDevicePlugin<TResult = unknown>(
+    deviceId: string,
+    pluginId: string,
+    method: string,
+    params?: unknown,
+    options?: CallDevicePluginOptions,
+  ): Promise<TResult>;
+  /**
+   * Open an on-demand duplex data stream to a `node()`-registered stream handler on the local Hub
+   * (in-memory direct pair) or a remote DeviceNode (dedicated outbound WSS tunnel at `/api/device-stream`).
+   */
+  openDeviceStream(deviceId: string, options: OpenDeviceStreamOptions): Promise<PierDeviceStream>;
   /** Read the authenticated caller principal for a route request, if present. */
   getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
   /**
@@ -300,6 +602,7 @@ export interface PierPluginServerHost {
     fields?: Record<string, unknown>,
   ): void;
 }
+export type PierPluginHost = PierPluginServerHost;
 
 export interface PierWebState {
   sessions: readonly Session[];
@@ -365,6 +668,31 @@ export interface PierSidePaneClient {
     options?: { signal?: AbortSignal },
   ): Promise<SessionArtifact>;
 }
+export interface PierComposerContextImage {
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+export interface PierComposerContextPayload {
+  text?: string;
+  markdown?: string;
+  images?: readonly PierComposerContextImage[];
+  focus?: boolean;
+  sessionId?: string;
+}
+export interface PierWebCommand {
+  id: string;
+  title: string;
+  subtitle?: string;
+  shortcut?: string;
+  group?: string;
+  when?: () => boolean;
+  run: () => void | Promise<void>;
+}
+export interface PierRegisteredCommand extends PierWebCommand {
+  key: string;
+  pluginId: string;
+}
 export interface PierSidePaneContext {
   sessionId?: string;
   deviceId?: string;
@@ -374,6 +702,10 @@ export interface PierSidePaneContext {
   theme: 'light' | 'dark';
   isActive: boolean;
   close(): void;
+  /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
+  appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
+  /** Register a global workspace command (automatically disposed when this pane unmounts). */
+  registerCommand(command: PierWebCommand): () => void;
 }
 export type PierSidePaneVisibilityContext = Pick<
   PierSidePaneContext,
@@ -486,6 +818,14 @@ export interface PierWebPluginHost {
   openSidePaneTab(tabId: string): void;
   registerWorkspaceView(view: PierWorkspaceViewRegistration): () => void;
   openWorkspaceView(viewId: string): void;
+  /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
+  appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
+  /** Register a global workspace command available to the CommandBar palette and shortcut dispatcher. */
+  registerCommand(command: PierWebCommand): () => void;
+  /** Return currently registered global workspace commands (filtered by `when()` unless `includeUnavailable` is true). */
+  getRegisteredCommands(options?: {
+    includeUnavailable?: boolean;
+  }): readonly PierRegisteredCommand[];
   registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
   registerMentionRanker(
     fn: (context: {

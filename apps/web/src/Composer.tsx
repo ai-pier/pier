@@ -15,7 +15,12 @@ import {
 } from '@ai-pier/core';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { agentName, loadDraft, navigate, problem, readToken, saveDraft } from './environment.ts';
+import { agentName, loadDraft, navigate, problem, readToken } from './environment.ts';
+import {
+  composerFocusEvent,
+  subscribeComposerDraft,
+  writeComposerDraft,
+} from './composer-draft.ts';
 
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
@@ -45,15 +50,8 @@ import {
 } from './SessionMentionPicker.tsx';
 import { pierKeys } from './pier-cache.ts';
 
-const draftEvent = 'pier-draft';
-function subscribe(listener: () => void) {
-  window.addEventListener(draftEvent, listener);
-  return () => window.removeEventListener(draftEvent, listener);
-}
-function write(id: string, draft: ReturnType<typeof loadDraft>) {
-  saveDraft(id, draft);
-  window.dispatchEvent(new Event(draftEvent));
-}
+const subscribe = subscribeComposerDraft;
+const write = writeComposerDraft;
 function settleDraft(id: string, requestId: string) {
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
@@ -132,6 +130,23 @@ export function Composer({
     setMentionRange(null);
     setMentionButtonOpen(false);
     setMentionIndex(0);
+  }, [id]);
+
+  useEffect(() => {
+    const onFocusRequest = (event: Event) => {
+      const targetId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (targetId && targetId !== id) return;
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el || el.disabled) return;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+        el.scrollTop = el.scrollHeight;
+      });
+    };
+    window.addEventListener(composerFocusEvent, onFocusRequest);
+    return () => window.removeEventListener(composerFocusEvent, onFocusRequest);
   }, [id]);
 
   const sessionsById = useMemo(() => new Map((sessions ?? []).map((s) => [s.id, s])), [sessions]);

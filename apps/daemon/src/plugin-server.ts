@@ -7,9 +7,17 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError, replyImageLimits, type PierMcpAccess } from '@ai-pier/core';
 import {
   pluginToolNamePattern,
+  type CallDevicePluginOptions,
+  type ConsumedPluginStreamTicket,
+  type IssuedPluginStreamTicket,
+  type ListDevicesOptions,
+  type OpenDeviceStreamOptions,
+  type PierDeviceStream,
   type PierPlugin,
+  type PierPluginDeviceInfo,
   type PierPluginSummary,
   type PierPluginServerHost,
+  type PierPluginWebSocketHandler,
   type PluginAgentToolDescriptor,
   type PluginAgentToolDefinition,
   type PluginAttentionProvider,
@@ -19,6 +27,9 @@ import {
   type PluginResourceDescriptor,
   type PluginRouteOptions,
   type PluginSessionAction,
+  type PluginStreamTicketOptions,
+  type PluginWebSocketHandle,
+  type PluginWebSocketOptions,
 } from '@ai-pier/core/plugin';
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
@@ -81,6 +92,31 @@ export interface PluginHostBindings {
     register: (api: unknown) => void,
     options?: PluginRouteOptions,
   ): void;
+  registerWebSocket(
+    pluginId: string,
+    path: string,
+    handler: PierPluginWebSocketHandler,
+    options?: PluginWebSocketOptions,
+  ): PluginWebSocketHandle;
+  issueStreamTicket(
+    pluginId: string,
+    options?: PluginStreamTicketOptions,
+  ): IssuedPluginStreamTicket;
+  consumeStreamTicket(pluginId: string, ticket: string): ConsumedPluginStreamTicket | undefined;
+  listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
+  callDevicePlugin<TResult = unknown>(
+    callerPluginId: string,
+    deviceId: string,
+    pluginId: string,
+    method: string,
+    params?: unknown,
+    options?: CallDevicePluginOptions,
+  ): Promise<TResult>;
+  openDeviceStream(
+    callerPluginId: string,
+    deviceId: string,
+    options: OpenDeviceStreamOptions,
+  ): Promise<PierDeviceStream>;
   getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
   authorizeResource(
     pluginId: string,
@@ -123,6 +159,12 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
         PierPluginServerHost,
         | 'registerAgentTool'
         | 'registerRoutes'
+        | 'registerWebSocket'
+        | 'issueStreamTicket'
+        | 'consumeStreamTicket'
+        | 'listDevices'
+        | 'callDevicePlugin'
+        | 'openDeviceStream'
         | 'getRequestPrincipal'
         | 'authorizeResource'
         | 'authorizeSession'
@@ -137,15 +179,19 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
     ) {
       for (const plugin of plugins) {
         await validatePlugin(plugin);
+        if (plugin.node !== undefined && typeof plugin.node !== 'function') {
+          throw new Error('Invalid PierPlugin v1 node hook: ' + plugin.id);
+        }
         const { id, name, version, description, web } = plugin;
         if (summaries.some((s) => s.id === id)) throw new Error('Duplicate plugin: ' + id);
         const base = assetRoot + encodeURIComponent(id) + '/web/';
-        const capabilities = {
+        const capabilities: PierPluginSummary['capabilities'] = {
           routes: false,
           mcpTools: 0,
           cli: !!plugin.cli,
           web: !!web,
           skill: !!plugin.skill,
+          ...(plugin.node && { node: true }),
         };
         if (web) assets.set(id, { ...web });
         summaries.push({
@@ -168,6 +214,26 @@ export function pluginServer(plugins: readonly PierPlugin[], token: string) {
             capabilities.routes = true;
             if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
             bindings.registerRoutes(id, register, options);
+          },
+          registerWebSocket(path, handler, options) {
+            capabilities.websockets = true;
+            if (options?.allowUserPrincipals) userEnabledPlugins.add(id);
+            return bindings.registerWebSocket(id, path, handler, options);
+          },
+          issueStreamTicket(options) {
+            return bindings.issueStreamTicket(id, options);
+          },
+          consumeStreamTicket(ticket) {
+            return bindings.consumeStreamTicket(id, ticket);
+          },
+          listDevices(options) {
+            return bindings.listDevices(options);
+          },
+          callDevicePlugin(deviceId, pluginId, method, params, options) {
+            return bindings.callDevicePlugin(id, deviceId, pluginId, method, params, options);
+          },
+          openDeviceStream(deviceId, options) {
+            return bindings.openDeviceStream(id, deviceId, options);
           },
           getRequestPrincipal(request) {
             return bindings.getRequestPrincipal(request);

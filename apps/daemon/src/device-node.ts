@@ -12,6 +12,7 @@ import {
   type TurnDelivery,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
+import type { PierPlugin } from '@ai-pier/core/plugin';
 import { z } from 'zod';
 import type { SendJournal } from './journal.ts';
 import type { ProviderStore } from './provider-store.ts';
@@ -24,6 +25,14 @@ import type { AgentToolCall } from './agent-tools.ts';
 import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
 import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
 import {
+  DEFAULT_MAX_STREAMS_PER_DEVICE,
+  normalizeIdleTimeoutMs,
+  normalizeMaxBufferedBytes,
+  validateStreamParams,
+  WebSocketDeviceStream,
+} from './device-stream.ts';
+import { NodePluginRuntime } from './node-plugin-runtime.ts';
+import {
   connection,
   fromRpc,
   hubOrigin,
@@ -32,6 +41,8 @@ import {
   imagesSchema,
   localSessionId,
   maxDeviceFrame,
+  pluginCallSchema,
+  pluginOpenStreamSchema,
   requestId,
   rpcError,
   settingsSchema,
@@ -39,12 +50,28 @@ import {
   toolBodyRef,
 } from './device-wire.ts';
 
+export interface DeviceNodeOptions {
+  plugins?: readonly PierPlugin[];
+  pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  maxStreams?: number;
+  log?: (
+    level: 'debug' | 'info' | 'warn' | 'error',
+    msg: string,
+    fields?: Record<string, unknown>,
+  ) => void;
+}
+
 /** A node connects outward; all source operations still run in its own local service and journal. */
 export class DeviceNode {
   private readonly store: DevicesStore;
   private readonly service: PierService;
   private readonly journal: SendJournal;
   private readonly providers?: ProviderStore;
+  private readonly maxStreams: number;
+  private readonly logFn?: DeviceNodeOptions['log'];
+  private nodePlugins?: NodePluginRuntime;
+  private ownsNodePlugins = false;
+  private readonly activeStreams = new Set<WebSocketDeviceStream>();
   private socket?: WebSocket;
   private rpc?: MessageConnection;
   private timer?: NodeJS.Timeout;
@@ -57,6 +84,7 @@ export class DeviceNode {
   private agentTools = false;
   private workspaceDiscovery = false;
   private workspaceSessionCreation = false;
+  private deviceStreams = false;
   private pumping = false;
   private closed = false;
   private started = false;
@@ -81,11 +109,47 @@ export class DeviceNode {
     service: PierService,
     journal: SendJournal,
     providers?: ProviderStore,
+    options?: DeviceNodeOptions,
   ) {
     this.store = store;
     this.service = service;
     this.journal = journal;
     this.providers = providers;
+    this.maxStreams = options?.maxStreams ?? DEFAULT_MAX_STREAMS_PER_DEVICE * 2;
+    this.logFn = options?.log;
+    if (options?.plugins?.length) {
+      this.nodePlugins = new NodePluginRuntime({
+        deviceId: store.id,
+        deviceName: store.name,
+        stateDir: journal.directory,
+        plugins: options.plugins,
+        pluginConfigs: options.pluginConfigs,
+        maxStreams: this.maxStreams,
+        log: this.logFn,
+      });
+      this.ownsNodePlugins = true;
+    }
+  }
+  bindNodePlugins(runtime: NodePluginRuntime) {
+    this.nodePlugins = runtime;
+    this.ownsNodePlugins = false;
+  }
+  activeStreamCount(): number {
+    return this.activeStreams.size;
+  }
+  supportsDeviceStreams(): boolean {
+    return this.deviceStreams;
+  }
+  private async ensureNodePlugins(): Promise<void> {
+    if (this.nodePlugins) {
+      await this.nodePlugins.init();
+    }
+  }
+  private teardownActiveStreams(code = 4001, reason = 'device link closed') {
+    for (const stream of [...this.activeStreams]) {
+      stream.terminate(code, reason);
+    }
+    this.activeStreams.clear();
   }
   bindEvents(events: EventStore, directory: SessionDirectory) {
     this.events = events;
@@ -148,12 +212,14 @@ export class DeviceNode {
     this.rpc?.dispose();
     this.rpc = undefined;
     this.ready = false;
+    this.teardownActiveStreams(4001, 'device leaving hub');
     old?.close(1000, 'device leaving hub');
     this.store.leave();
     this.started = false;
     this.setConnectionState('disconnected');
   }
   async start() {
+    await this.ensureNodePlugins();
     const hub = this.store.joined();
     if (!hub || this.started) return;
     if (!this.events || !this.directory)
@@ -165,6 +231,7 @@ export class DeviceNode {
   /** Re-establish connection using updated credentials (e.g. after direct re-enrollment). */
   async reconnect() {
     if (this.closed) return;
+    await this.ensureNodePlugins();
     if (!this.started) {
       await this.start();
       return;
@@ -180,6 +247,7 @@ export class DeviceNode {
     this.rpc?.dispose();
     this.rpc = undefined;
     this.ready = false;
+    this.teardownActiveStreams(4001, 'device reconnecting');
     old?.terminate();
     this.attempts = 0;
     this.connect();
@@ -223,6 +291,7 @@ export class DeviceNode {
       this.rpc?.dispose();
       this.rpc = undefined;
       this.ready = false;
+      this.teardownActiveStreams(4001, 'device link closed');
       clearTimeout(this.eventTimer);
       this.eventTimer = undefined;
       this.socket = undefined;
@@ -308,6 +377,7 @@ export class DeviceNode {
           agentTools: z.boolean().optional(),
           workspaceDiscovery: z.boolean().optional(),
           workspaceSessionCreation: z.boolean().optional(),
+          deviceStreams: z.boolean().optional(),
         })
         .safeParse(value);
       if (!ready.success || ready.data.hubId !== hubId) {
@@ -319,6 +389,7 @@ export class DeviceNode {
         this.agentTools = ready.data.agentTools === true;
         this.workspaceDiscovery = ready.data.workspaceDiscovery === true;
         this.workspaceSessionCreation = ready.data.workspaceSessionCreation === true;
+        this.deviceStreams = ready.data.deviceStreams === true;
         this.setConnectionState('connected');
         this.scheduleEvents(0);
       }
@@ -336,29 +407,186 @@ export class DeviceNode {
       });
     };
     const session = z.object({ id: localSessionId }).strict();
-    serve('identity', z.object({}).strict(), async () => ({
-      deviceId: this.store.id,
-      hubId,
-      version: 1,
-      platform: `${process.platform}/${process.arch}`,
-      nodeVersion: process.version,
-      historyWindows: true,
-      lazyToolBodies: true,
-      creationControls: true,
-      artifacts: true,
-      creationSources: this.service
-        .pierCreationSources()
-        .map(({ agent, source }) => ({ agent, source })),
-      runtimeLabels: Object.fromEntries(
-        this.service.runtimeSources().map(({ id, label }) => [id, label]),
-      ),
-      runtimeWireApis: Object.fromEntries(
-        this.service
-          .runtimeSources()
-          .filter((rt) => rt.supportedWireApis?.length)
-          .map(({ id, supportedWireApis }) => [id, [...supportedWireApis!]]),
-      ),
-    }));
+    serve('identity', z.object({}).strict(), async () => {
+      await this.ensureNodePlugins();
+      return {
+        deviceId: this.store.id,
+        hubId,
+        version: 1,
+        platform: `${process.platform}/${process.arch}`,
+        nodeVersion: process.version,
+        historyWindows: true,
+        lazyToolBodies: true,
+        creationControls: true,
+        artifacts: true,
+        creationSources: this.service
+          .pierCreationSources()
+          .map(({ agent, source }) => ({ agent, source })),
+        runtimeLabels: Object.fromEntries(
+          this.service.runtimeSources().map(({ id, label }) => [id, label]),
+        ),
+        runtimeWireApis: Object.fromEntries(
+          this.service
+            .runtimeSources()
+            .filter((rt) => rt.supportedWireApis?.length)
+            .map(({ id, supportedWireApis }) => [id, [...supportedWireApis!]]),
+        ),
+        plugins: this.nodePlugins?.descriptors() ?? [],
+        capabilities: {
+          pluginCall: true,
+          deviceStream: true,
+        },
+      };
+    });
+    serve('plugin.call', pluginCallSchema, async (p) => {
+      await this.ensureNodePlugins();
+      if (!this.nodePlugins) {
+        throw new PierError(
+          'plugin_unavailable_on_device',
+          `目标设备未安装或未启用插件 ${p.pluginId}。`,
+          501,
+        );
+      }
+      return this.nodePlugins.callMethod({
+        pluginId: p.pluginId,
+        callerPluginId: p.callerPluginId,
+        method: p.method,
+        params: p.params,
+      });
+    });
+    serve('plugin.openStream', pluginOpenStreamSchema, async (p) => {
+      await this.ensureNodePlugins();
+      if (!this.nodePlugins) {
+        throw new PierError(
+          'plugin_unavailable_on_device',
+          `目标设备未安装或未启用插件 ${p.pluginId}。`,
+          501,
+        );
+      }
+      const handler = this.nodePlugins.resolveStreamHandler(
+        p.pluginId,
+        p.callerPluginId,
+        p.streamType,
+      );
+      if (this.activeStreams.size >= this.maxStreams) {
+        throw new PierError('device_stream_limit', '该设备并发数据流隧道数已达上限。', 429);
+      }
+      const hub = this.store.joined();
+      if (!hub || this.closed || !this.ready) {
+        throw new PierError('device_offline', '设备未连接到汇总中心。', 503);
+      }
+      const validatedParams = validateStreamParams(p.params);
+      const maxBufferedBytes = normalizeMaxBufferedBytes(p.maxBufferedBytes);
+      const idleTimeoutMs = normalizeIdleTimeoutMs(p.idleTimeoutMs);
+      const url = new URL(hubOrigin(hub.origin));
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      url.pathname = '/api/device-stream';
+      const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
+      const streamSocket = new WebSocket(url, {
+        ...(agent && { agent }),
+        headers: {
+          Authorization: 'Bearer ' + hub.token,
+          'X-Pier-Device': this.store.id,
+          'X-Pier-Stream-Ticket': p.ticket,
+        },
+        maxPayload: maxDeviceFrame,
+        handshakeTimeout: 10_000,
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          streamSocket.off('open', onOpen);
+          streamSocket.off('unexpected-response', onUnexpected);
+          streamSocket.off('error', onError);
+          streamSocket.off('close', onClose);
+          if (err) {
+            agent?.destroy();
+            try {
+              streamSocket.terminate();
+            } catch {
+              /* ignore */
+            }
+            reject(err);
+          } else {
+            resolve();
+          }
+        };
+        const onOpen = () => finish();
+        const onUnexpected = (_req: unknown, res: { statusCode?: number; resume(): void }) => {
+          const status = res.statusCode ?? 502;
+          res.resume();
+          finish(
+            new PierError(
+              status === 401 || status === 403 ? 'invalid_stream_ticket' : 'stream_connect_failed',
+              `汇总中心拒绝数据流连接（HTTP ${status}）。`,
+              status >= 400 && status <= 599 ? status : 502,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          finish(new PierError('stream_connect_failed', err.message || '数据流连接失败。', 502));
+        };
+        const onClose = () => {
+          finish(new PierError('stream_connect_failed', '数据流连接在建立前关闭。', 502));
+        };
+        streamSocket.once('open', onOpen);
+        streamSocket.once('unexpected-response', onUnexpected);
+        streamSocket.once('error', onError);
+        streamSocket.once('close', onClose);
+      });
+
+      if (this.closed || !this.ready) {
+        agent?.destroy();
+        streamSocket.terminate();
+        throw new PierError('device_offline', '设备控制链路已中断。', 503);
+      }
+
+      const abortController = new AbortController();
+      let streamRef: WebSocketDeviceStream | undefined;
+      const stream = new WebSocketDeviceStream({
+        streamId: p.streamId,
+        deviceId: this.store.id,
+        pluginId: p.pluginId,
+        streamType: p.streamType,
+        socket: streamSocket,
+        maxBufferedBytes,
+        idleTimeoutMs,
+        onCleanup: () => {
+          if (streamRef) this.activeStreams.delete(streamRef);
+          agent?.destroy();
+          abortController.abort();
+        },
+      });
+      streamRef = stream;
+      this.activeStreams.add(stream);
+      try {
+        const pending = handler(stream, {
+          pluginId: p.pluginId,
+          streamType: p.streamType,
+          callerPluginId: p.callerPluginId,
+          deviceId: this.store.id,
+          params: validatedParams,
+          signal: abortController.signal,
+        });
+        if (pending && typeof (pending as Promise<void>).catch === 'function') {
+          void (pending as Promise<void>).catch((err) => {
+            this.logFn?.('warn', 'pier.device_node.stream_handler_failed', {
+              plugin: p.pluginId,
+              streamType: p.streamType,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            stream.close(1011, 'stream handler failed');
+          });
+        }
+      } catch (err) {
+        stream.close(1011, 'stream handler failed');
+        throw err;
+      }
+      return { ok: true, streamId: p.streamId };
+    });
     serve(
       'create',
       collaborativeCreationSchema.extend({ session: localSessionId }),
@@ -634,7 +862,11 @@ export class DeviceNode {
     this.closed = true;
     clearTimeout(this.timer);
     clearTimeout(this.eventTimer);
+    this.teardownActiveStreams(1001, 'node stopping');
     this.socket?.close(1001, 'node stopping');
     this.rpc?.dispose();
+    if (this.ownsNodePlugins) {
+      await this.nodePlugins?.close();
+    }
   }
 }

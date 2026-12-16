@@ -55,6 +55,11 @@ export default {
 - 每次 `server(host)` 为该实例构造依赖，从 `host.stateDir` 恢复持久化状态，校验 `host.options`。通过 `registerRoutes` 在已鉴权的 Fastify 作用域注册相对路径，例如 `/example` 会成为 `/api/example`。工具用 `ctx.request({ method, url, payload })` 调用同一 HTTP 处理链。返回的 `close()` 负责注销监听器、清理定时器和关闭数据库。
 - `PierClient.create` 和 `host.createSession` 接受 `pluginData`，顶层必须为普通 JSON 对象，序列化上限 64 KiB。插件读取自己的键，例如 `{ matters: { matterId, role: 'coordinator' } }`。在 `registerCreatePromptContributor` 中先校验，未参与时原样返回文本。在 `onSessionCreated` 中按请求和会话标识幂等写入。使用 `registerSendPromptContributor` 的 `onDelivered` 确认投递后再记录一次性状态。
 - 使用 `onEvent`、`onHumanSend` 观察活动与人工接管。通过 `listSessions`、`readSession`、`readSessionConfiguration`、`sendSystemMessage` 访问原生能力。变更后调用 `notifyWorkspaceChange()`。日志只记录来源、操作标识和结果。
+- 跨设备与实时流底座：
+  - `node(host)` 在本机 Hub 与远端 `DeviceNode` 上 100% 同构运行，通过 `host.registerMethod(method, handler)` 与 `host.registerStreamHandler(streamType, handler)` 注册设备侧 RPC 与双向数据流处理器，并提供只读路径辅助 `resolveLocalPath` / `inspectLocalPath`。远端节点在握手时自动通告可选 `plugins` 与 `capabilities`（严格向后兼容未通告插件的旧节点）。
+  - Hub 侧 `host.listDevices()` 返回本机 Hub 与已配对远端设备的在线状态、`plugins` 能力列表与协议能力位；`host.callDevicePlugin(deviceId, pluginId, method, params, options?)` 在本机直接分发、在远端透明经 `plugin.call` RPC 路由，并强制校验 `pluginId` 归属与多租户隔离。
+  - Hub 侧 `host.registerWebSocket(path, handler, options?)` 挂载 `/api/plugins/<pluginId>/<path>`，内置强制 `Origin` 校验（防 CSWSH）、一次性 30s 短时 WS Ticket（`issueStreamTicket` / `consumeStreamTicket`，禁止在 URL query 中传递长期凭证）、`allowUserPrincipals` / `authorizeResource` 隔离（外部 Share Token 恒拒 403）及设备离线/吊销秒级断开回调。
+  - Hub 侧 `host.openDeviceStream(deviceId, { pluginId, streamType, params, maxBufferedBytes? })` 为本机直连内存双工流、为远端节点签发一次性 30s `streamTicket` 并由远端反向发起独立出站 WSS 连接到 `/api/device-stream`（不占用 JSON-RPC 控制面），内置默认 512 KiB 发送队列背压控制、单设备并发上限（默认 8）、心跳与空闲回收，以及设备断连秒级销毁。
 - `cli(ctx)` 通过 Commander 根命令 `ctx.program` 挂载命令，复用 `ctx.client()`、`ctx.output()` 与 `ctx.pluginDataDir(pluginId)`。
   - **独立隔离数据目录**：调用 `ctx.pluginDataDir(pluginId)` 返回并确保权限为 `0700` 的 `<stateDir>/plugin-data/<pluginId>` 目录（严格校验 `pluginId` 防路径穿越），用于存放凭据、缓存或审计日志，避免污染 `plugins.json`。
   - **按命令懒加载与单插件故障隔离**：`pier plugin add` 时自动探测并缓存插件注册的顶层子命令名到 `plugins.json` 的 `commands` 字段。执行常规 `pier <subcommand>` 时仅按目标子命令动态 `import()` 匹配插件（其余插件零导入、零冷启动开销；缺 `commands` 的旧条目自动回退全量加载）。单个插件加载或 `cli()` 初始化失败时仅输出 `stderr` 诊断警告并隔离跳过，绝不击穿 `pier status`/`list`/`--help` 或其他正常插件；仅在调用该故障插件自身子命令时返回非零退出码。
@@ -93,7 +98,7 @@ export function register(host: PierWebPluginHost) {
 }
 ```
 
-插槽还包括 `session.header.actions`、`new-session.fields` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式，避免插件重复手写会话行。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
+插槽还包括 `session.header.actions`、`new-session.fields`、`workbench.sidePane` 和 `overlay`。保留挂载节点，使用 `update(context)` 增量更新。在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式，避免插件重复手写会话行。右侧工作台插件与浏览器宿主支持 `appendComposerContext({ text, markdown, images, focus, sessionId })` 安全追加草稿文本与图片附件并聚焦输入框（仅填草稿、绝不静默自动发送），以及 `registerCommand(...)` / `getRegisteredCommands()` 注册全局通用命令项与快捷键（由 `CommandBar` 命令面板统一消费，0 插件态零渲染开销）。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 undefined 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作。插件数据改变时调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';

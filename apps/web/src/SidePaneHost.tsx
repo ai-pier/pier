@@ -293,6 +293,8 @@ export function SidePaneHost({
               theme,
               isActive,
               close: () => onCloseTab(entry.id),
+              appendComposerContext: (payload) =>
+                plugins.appendComposerContext(payload, currentSession?.id),
             }}
           />
         ),
