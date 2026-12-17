@@ -25,15 +25,15 @@ import {
   settingsSchema,
   type Creation,
   type Delegation,
-  type DispatchMode,
 } from './model.ts';
 import { MattersStore } from './store.ts';
 import { buildCoordinatorColdStartPrompt } from './cold-start.ts';
 import { intakePrompt, supportsIntake } from './intake.ts';
 import { Grouping, type IntakeRecord } from './grouping.ts';
 import { DelegationEngine } from './engine.ts';
+import { emitDelegation, emitMemoryUpserted } from './events.ts';
 import { resolveDispatch } from './dispatch.ts';
-import { cleanupWorktree, type WorktreeInfo } from './worktree.ts';
+import { cleanupWorktree } from './worktree.ts';
 import {
   assertLocalCoordinator,
   assertLocalDeviceId,
@@ -82,15 +82,19 @@ export async function registerMattersServer(
     id: string,
     context: Creation,
     requestId: string,
-    target: { cwd: string; deviceId?: string; mode?: DispatchMode; worktree?: WorktreeInfo },
+    target: Parameters<MattersStore['createDelegation']>[1] & {
+      agent: string;
+      settings?: { provider?: string };
+      isMixedRuntime?: boolean;
+    },
   ) {
     const { matterId, goal, supervisorSessionId } = context;
-    return store.transaction(() => {
+    const result = store.transaction(() => {
       const prior = store.getBinding(id);
       if (prior) {
         if (prior.introducedRequestId !== requestId || prior.matterId !== matterId)
           throw new PierError('session_assigned', '该会话已绑定。', 409);
-        return { binding: prior, delegation: store.forChild(id) };
+        return { binding: prior, delegation: store.forChild(id), created: false };
       }
       const binding = store.assign(
         id,
@@ -118,8 +122,17 @@ export async function registerMattersServer(
               target,
             )
           : undefined;
-      return { binding: indexed, delegation };
+      return { binding: indexed, delegation, created: true };
     });
+    if (result.created && result.delegation) {
+      emitDelegation(host, result.delegation, {
+        type: 'delegation.dispatched',
+        agent: target.agent,
+        provider: target.settings?.provider,
+        isMixedRuntime: target.isMixedRuntime,
+      });
+    }
+    return result;
   }
   host.registerSessionCreationHook?.(({ requestId, agent, cwd, text, pluginData }) => {
     const mode = intakeMode.safeParse(pluginData?.['matters-next']);
@@ -255,6 +268,7 @@ export async function registerMattersServer(
         : undefined;
       return { matter, memory, binding };
     });
+    if (memory) emitMemoryUpserted(host, matter.id);
     if (!shouldLaunch) return { matter, memory, binding, coordinatorSessionId };
     const effectivePrompt = trimmedPrompt
       ? trimmedPrompt
@@ -352,6 +366,7 @@ export async function registerMattersServer(
     }
     const { binding, delegation } = attach(sessionId(receipt), context, requestId, {
       ...target,
+      isMixedRuntime: target.agent !== lead.session.agent,
       mode,
       worktree,
     });
@@ -489,13 +504,15 @@ export async function registerMattersServer(
       context(params.id, query),
     );
     api.get<Route>(root + '/matters/:id/memory', async ({ params }) => memory(params.id));
-    api.put<Route>(root + '/matters/:id/memory/:key', async ({ params, body }) => ({
-      memory: store.upsertMemory(
+    api.put<Route>(root + '/matters/:id/memory/:key', async ({ params, body }) => {
+      const memory = store.upsertMemory(
         params.id,
         parse(memoryKeySchema, params.key),
         parse(memorySchema, body),
-      ),
-    }));
+      );
+      emitMemoryUpserted(host, memory.matterId);
+      return { memory };
+    });
     api.delete<Route>(root + '/matters/:id/memory/:key', async ({ params }) => ({
       deleted: store.deleteMemory(params.id, parse(memoryKeySchema, params.key)),
     }));
@@ -531,9 +548,15 @@ export async function registerMattersServer(
     }));
     api.post(root + '/delegations', async (req) => {
       const input = parse(createDelegationSchema, req.body);
-      await supervisor(input.matterId, input.supervisorSessionId);
+      const lead = await supervisor(input.matterId, input.supervisorSessionId);
       const { session } = await host.readSessionConfiguration(input.childSessionId);
       const d = store.createDelegation(input, { cwd: session.cwd, deviceId: session.device?.id });
+      emitDelegation(host, d, {
+        type: 'delegation.dispatched',
+        agent: session.agent,
+        provider: session.provider,
+        isMixedRuntime: session.agent !== lead.session.agent,
+      });
       await engine.refresh(d.id);
       return { delegation: store.requireDelegation(d.id) };
     });

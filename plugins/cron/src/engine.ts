@@ -648,17 +648,24 @@ export class CronEngine {
         ...(job.ownerId ? { ownerId: job.ownerId } : {}),
         payload: {
           jobId: job.id,
-          jobName: job.name,
           runId: run.id,
           trigger: run.trigger,
           status: run.status,
           ...(run.requestId ? { requestId: run.requestId } : {}),
           ...(run.durationMs !== null ? { durationMs: run.durationMs } : {}),
-          ...(run.error ? { error: run.error } : {}),
         },
       });
+      if (type !== 'job.skipped' && run.durationMs !== null) {
+        const ok = type === 'job.succeeded';
+        this.host.emitPluginEvent({
+          type: 'job.triggered',
+          resourceId: job.id,
+          ...(job.ownerId && { ownerId: job.ownerId }),
+          payload: { jobId: job.id, kind: job.kind, ok, durationMs: run.durationMs },
+        });
+      }
     } catch {
-      // Never let event listener errors destabilize the scheduler.
+      this.host.log('warn', 'pier.cron.event_failed', { jobId: job.id, type });
     }
   }
 

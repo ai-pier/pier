@@ -87,6 +87,18 @@ export function isPierPluginCliError(value: unknown): value is PierPluginCliErro
     typeof candidate.exitCode === 'number'
   );
 }
+/** Completion metadata only. Access is the tool's declared permission requirement. */
+export interface AgentToolCallEvent {
+  readonly toolName: string;
+  readonly pluginId?: string;
+  readonly access: PierMcpAccess;
+  readonly sessionId?: string;
+  readonly durationMs: number;
+  readonly ok: boolean;
+  readonly errorCode?: string;
+  readonly at: string;
+}
+
 export interface PluginAgentToolDescriptor {
   name: string;
   title: string;
@@ -598,8 +610,12 @@ export interface PierPluginServerHost {
   listRuntimeRoots(): PluginRuntimeRoot[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
   registerAttentionProvider(provider: PluginAttentionProvider): void;
-  /** Emit a plugin-scoped event (`plugin.<pluginId>.<type>`) to Hub webhooks and SSE listeners. */
+  /** Publish metadata only. Never include content, paths, credentials or tool arguments/results. */
   emitPluginEvent(event: PluginEventInput): void;
+  /** Observe committed plugin events, including those emitted by this plugin. */
+  onPluginEvent?(listener: (event: PierEvent) => void): () => void;
+  /** Observe completed HTTP agent tool calls without their inputs or results. */
+  onAgentToolCall?(listener: (event: AgentToolCallEvent) => void): () => void;
   /** Subscribe to Pier's durable native event stream (running/idle/approval/failed transitions). */
   onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
   /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */

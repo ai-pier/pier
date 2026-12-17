@@ -1,6 +1,7 @@
 import { historyLimits, PierError, type PierEvent, type Receipt } from '@ai-pier/core';
 import type { HumanSendLifecycleEvent, PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { Delegation, Review } from './model.ts';
+import { emitDelegation } from './events.ts';
 import { MattersStore, type DelegationInput } from './store.ts';
 import {
   blockingList,
@@ -381,12 +382,16 @@ export class DelegationEngine {
       .join('\n');
   }
   private acknowledge(d: Delegation, receipt: Receipt) {
-    d.pendingCallback = false;
-    if (d.callbackKind === 'revise') {
-      d.autoRounds++;
-      this.delivered(d, d.callbackRequestId!, receipt);
-    } else if (receipt.turnStatus === 'failed') intervene(d, '主控验收回调执行失败。');
-    this.save(d);
+    const revise = d.callbackKind === 'revise';
+    this.store.transaction(() => {
+      d.pendingCallback = false;
+      if (revise) {
+        d.autoRounds++;
+        this.delivered(d, d.callbackRequestId!, receipt);
+      } else if (receipt.turnStatus === 'failed') intervene(d, '主控验收回调执行失败。');
+      this.save(d);
+    });
+    if (revise) emitDelegation(this.host, d, { type: 'delegation.followup' });
   }
   private async flush(id: string, attempt = 0) {
     if (this.stopped) return;
@@ -422,7 +427,7 @@ export class DelegationEngine {
       const receipt = await this.host.sendSystemMessage(target, this.message(d), requestId);
       const fresh = current();
       if (fresh) {
-        this.store.transaction(() => this.acknowledge(fresh, receipt));
+        this.acknowledge(fresh, receipt);
         if (d.callbackKind === 'revise') this.observe(id);
       }
     } catch (error) {
@@ -490,8 +495,7 @@ export class DelegationEngine {
       const fresh = this.store.requireDelegation(id);
       if (fresh.callbackRequestId !== requestId) return;
       if (op?.sessionId === target && op.state === 'completed' && op.receipt) {
-        if (fresh.pendingCallback)
-          this.store.transaction(() => this.acknowledge(fresh, op.receipt!));
+        if (fresh.pendingCallback) this.acknowledge(fresh, op.receipt);
       } else if (!op && fresh.pendingCallback) {
         if (fresh.callbackKind === 'revise') await this.flush(id);
       } else if (fresh.pendingCallback || op) {
