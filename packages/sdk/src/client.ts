@@ -1,0 +1,509 @@
+import type { Conversation } from '@ai-pier/core/agent-view';
+import type { Agent, ReplyImage } from '@ai-pier/core';
+import type {
+  Approval,
+  CreateSessionShareInput,
+  Decision,
+  Detail,
+  DetailReadOptions,
+  PierMcpAccess,
+  HistoryPage,
+  HistoryRequest,
+  IssueSessionGrantInput,
+  IssuedSessionGrant,
+  LiveConversation,
+  Operation,
+  QuestionResponse,
+  Receipt,
+  ReplyModels,
+  ReplySettings,
+  TurnDelivery,
+  PermissionMode,
+  SessionArtifact,
+  SessionGrantSummary,
+  SessionMention,
+  SessionRenameResult,
+  SessionShare,
+  SessionShareStatus,
+  SessionStatusSummary,
+  SessionVisibility,
+  SessionWaitResult,
+  SessionWaitUntil,
+  ShareLoginResult,
+  ToolBody,
+  ToolBodyRef,
+} from '@ai-pier/core';
+import type { PeerMessageReplyMode } from '@ai-pier/core';
+import { WorkspaceClient, type ConversationRead } from './workspace-client.ts';
+import { PierClientError } from './transport.ts';
+export interface CreateSessionOptions {
+  images?: readonly ReplyImage[];
+  settings?: ReplySettings;
+  mentions?: readonly SessionMention[];
+  pierMcp?: PierMcpAccess;
+  pluginData?: Record<string, unknown>;
+  /** Optional immutable server-enforced permission mode ceiling (e.g. `'read-only'`, `'plan'`, `'ask'`). */
+  maxPermissionMode?: string;
+  /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
+  visibility?: SessionVisibility;
+  /** Marks the session as temporary/ephemeral. */
+  ephemeral?: boolean;
+  /** Optional delegated principal ID for restricted read-only access (admin only on create). */
+  delegatedOwnerId?: string;
+}
+
+export interface ForkSessionOptions {
+  text?: string;
+  images?: readonly ReplyImage[];
+  settings?: ReplySettings;
+  mentions?: readonly SessionMention[];
+  pierMcp?: PierMcpAccess;
+  /** Optional immutable server-enforced permission mode ceiling for the forked session. */
+  maxPermissionMode?: string;
+  /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
+  visibility?: SessionVisibility;
+  /** Marks the forked session as temporary/ephemeral. */
+  ephemeral?: boolean;
+  /** Optional delegated principal ID (admin, or self for read-only fork). */
+  delegatedOwnerId?: string;
+  signal?: AbortSignal;
+}
+
+export class PierClient extends WorkspaceClient {
+  /** Reuse this transport and authorization only within the configured origin. */
+  withBaseUrl(baseUrl: string): PierClient {
+    const origin = globalThis.location?.href ?? 'http://localhost/';
+    const target = new URL(baseUrl || '/', origin);
+    if (
+      target.origin !== new URL(this.base || '/', origin).origin ||
+      target.search ||
+      target.hash ||
+      target.username ||
+      target.password
+    ) {
+      throw new Error('Expected a base URL on the client origin');
+    }
+    return new PierClient({ baseUrl, token: this.token, fetch: this.transport });
+  }
+
+  listSessionShares(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<SessionShare[]>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares',
+      options,
+    );
+  }
+  createSessionShare(
+    sessionId: string,
+    input: CreateSessionShareInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.request<SessionShare>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares',
+      {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          password: input.password,
+          ...(input.mode !== undefined && { mode: input.mode }),
+          ...(input.ttlHours !== undefined && { ttlHours: input.ttlHours }),
+        }),
+      },
+    );
+  }
+  updateSessionSharePassword(
+    sessionId: string,
+    shareId: string,
+    password: string,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.request<{ ok: true }>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares/' + encodeURIComponent(shareId),
+      {
+        ...options,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      },
+    );
+  }
+  revokeSessionShare(sessionId: string, shareId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<{ ok: true }>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/shares/' + encodeURIComponent(shareId),
+      { ...options, method: 'DELETE' },
+    );
+  }
+  issueSessionGrant(
+    sessionId: string,
+    input: IssueSessionGrantInput = {},
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.request<IssuedSessionGrant>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/grants',
+      {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(input.mode !== undefined && { mode: input.mode }),
+          ...(input.ttlSeconds !== undefined && { ttlSeconds: input.ttlSeconds }),
+          ...(input.subject !== undefined && { subject: input.subject }),
+        }),
+      },
+    );
+  }
+  listSessionGrants(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<SessionGrantSummary[]>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/grants',
+      options,
+    );
+  }
+  revokeSessionGrant(sessionId: string, grantId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<{ ok: true }>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/grants/' + encodeURIComponent(grantId),
+      { ...options, method: 'DELETE' },
+    );
+  }
+  waitSession(
+    sessionId: string,
+    options: {
+      until?: SessionWaitUntil;
+      afterCursor?: number;
+      timeoutSeconds?: number;
+      signal?: AbortSignal;
+    } = {},
+  ) {
+    return this.request<SessionWaitResult>(
+      '/api/sessions/' + encodeURIComponent(sessionId) + '/wait',
+      {
+        signal: options.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(options.until !== undefined && { until: options.until }),
+          ...(options.afterCursor !== undefined && { afterCursor: options.afterCursor }),
+          ...(options.timeoutSeconds !== undefined && { timeoutSeconds: options.timeoutSeconds }),
+        }),
+      },
+    );
+  }
+  shareStatus(shareId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<SessionShareStatus>(
+      '/api/shares/' + encodeURIComponent(shareId) + '/status',
+      options,
+      true,
+    );
+  }
+  loginShare(shareId: string, password: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<ShareLoginResult>(
+      '/api/shares/' + encodeURIComponent(shareId) + '/login',
+      {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      },
+      true,
+    );
+  }
+  async html(id: string, key: string, options: { signal?: AbortSignal } = {}) {
+    const result = await this.request<{ html: string }>(
+      '/api/sessions/' + encodeURIComponent(id) + '/visualizations/' + encodeURIComponent(key),
+      options,
+    );
+    return result.html;
+  }
+  readArtifact(sessionId: string, filePath: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<SessionArtifact>(
+      '/api/sessions/' +
+        encodeURIComponent(sessionId) +
+        '/artifact?path=' +
+        encodeURIComponent(filePath),
+      { signal: options.signal },
+    );
+  }
+  async image(
+    id: string,
+    key: string,
+    options: { size?: 'thumb' | 'full'; signal?: AbortSignal } = {},
+  ) {
+    const path =
+      '/api/sessions/' +
+      encodeURIComponent(id) +
+      '/images/' +
+      encodeURIComponent(key) +
+      '?size=' +
+      (options.size === 'full' ? 'full' : 'thumb');
+    return (await this.response(path, { signal: options.signal })).blob();
+  }
+  /** Batch-fetch live online/activity status for a set of bound session IDs (max 100). */
+  async sessionStatuses(
+    sessionIds: readonly string[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SessionStatusSummary[]> {
+    const res = await this.request<{ statuses: SessionStatusSummary[] }>('/api/sessions/status', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionIds: [...sessionIds] }),
+    });
+    return res.statuses;
+  }
+  renameSession(
+    sessionId: string,
+    title: string | null,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SessionRenameResult> {
+    return this.request<SessionRenameResult>('/api/sessions/' + encodeURIComponent(sessionId), {
+      signal: options.signal,
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+  }
+  sessionPermissionModes(id: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<PermissionMode[]>(
+      '/api/sessions/' + encodeURIComponent(id) + '/permission-modes',
+      options,
+    );
+  }
+  create(
+    agent: Agent,
+    cwd: string,
+    text: string,
+    requestId: string,
+    options: CreateSessionOptions,
+  ): Promise<Receipt>;
+  create(
+    agent: Agent,
+    cwd: string,
+    text: string,
+    requestId: string,
+    images?: readonly ReplyImage[],
+    settings?: ReplySettings,
+  ): Promise<Receipt>;
+  create(
+    agent: Agent,
+    cwd: string,
+    text: string,
+    requestId: string,
+    options?: CreateSessionOptions | readonly ReplyImage[],
+    legacySettings?: ReplySettings,
+  ) {
+    const creation: CreateSessionOptions =
+      options && !Array.isArray(options)
+        ? (options as CreateSessionOptions)
+        : { images: options as readonly ReplyImage[] | undefined, settings: legacySettings };
+    const {
+      images,
+      settings,
+      mentions,
+      pierMcp,
+      pluginData,
+      maxPermissionMode,
+      visibility,
+      ephemeral,
+      delegatedOwnerId,
+    } = creation;
+    return this.request<Receipt>('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent,
+        cwd,
+        text,
+        requestId,
+        ...(images?.length && { images }),
+        ...(settings && { settings }),
+        ...(mentions?.length && { mentions }),
+        ...(pierMcp && { pierMcp }),
+        ...(maxPermissionMode !== undefined && { maxPermissionMode }),
+        ...(visibility !== undefined && { visibility }),
+        ...(ephemeral !== undefined && { ephemeral }),
+        ...(delegatedOwnerId !== undefined && { delegatedOwnerId }),
+        pluginData,
+      }),
+    });
+  }
+  fork(id: string, requestId: string, options: ForkSessionOptions = {}) {
+    return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/fork', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requestId,
+        ...(options.text !== undefined && { text: options.text }),
+        ...(options.images?.length && { images: options.images }),
+        ...(options.settings && { settings: options.settings }),
+        ...(options.mentions?.length && { mentions: options.mentions }),
+        ...(options.pierMcp && { pierMcp: options.pierMcp }),
+        ...(options.maxPermissionMode !== undefined && {
+          maxPermissionMode: options.maxPermissionMode,
+        }),
+        ...(options.visibility !== undefined && { visibility: options.visibility }),
+        ...(options.ephemeral !== undefined && { ephemeral: options.ephemeral }),
+        ...(options.delegatedOwnerId !== undefined && {
+          delegatedOwnerId: options.delegatedOwnerId,
+        }),
+      }),
+    }).catch((error: unknown) => {
+      if (error instanceof PierClientError || options.signal?.aborted) throw error;
+      throw new PierClientError(
+        'delivery_unknown',
+        '未收到 Fork 回执，请核对原会话与会话列表。',
+        502,
+        requestId,
+      );
+    });
+  }
+  async readConversation(
+    id: string,
+    options: { turns?: number; ifRevision?: string; signal?: AbortSignal } = {},
+  ): Promise<ConversationRead> {
+    const { turns, ifRevision, signal } = options;
+    if (ifRevision !== undefined && !/^[0-9a-f]{64}$/.test(ifRevision))
+      throw new TypeError('ifRevision 必须是上一次读取返回的 revision');
+    const path =
+      '/api/sessions/' +
+      encodeURIComponent(id) +
+      '/conversation' +
+      (turns === undefined ? '' : '?turns=' + encodeURIComponent(turns));
+    const res = await this.response(
+      path,
+      {
+        signal,
+        headers: ifRevision === undefined ? undefined : { 'If-None-Match': '"' + ifRevision + '"' },
+      },
+      ifRevision !== undefined,
+    );
+    const revision = /^"([0-9a-f]{64})"$/.exec(res.headers.get('etag') ?? '')?.[1];
+    if (!revision || (res.status === 304 && revision !== ifRevision))
+      throw new PierClientError(
+        'invalid_revision',
+        '会话读取回执缺少有效的版本标识',
+        502,
+        res.headers.get('x-request-id') ?? undefined,
+      );
+    return res.status === 304
+      ? { changed: false, revision }
+      : { changed: true, revision, conversation: (await res.json()) as Conversation };
+  }
+  read(
+    id: string,
+    { recentTurns, toolBodies, signal }: DetailReadOptions & { signal?: AbortSignal } = {},
+  ) {
+    const query = new URLSearchParams();
+    if (recentTurns !== undefined) query.set('turns', String(recentTurns));
+    if (toolBodies) query.set('toolBodies', toolBodies);
+    return this.request<Detail>(
+      '/api/sessions/' + encodeURIComponent(id) + (query.size ? '?' + query : ''),
+      { signal },
+    );
+  }
+  readHistory(
+    id: string,
+    { before, turns, toolBodies, signal }: HistoryRequest & { signal?: AbortSignal },
+  ) {
+    const query = new URLSearchParams({ before, turns: String(turns) });
+    if (toolBodies) query.set('toolBodies', toolBodies);
+    return this.request<HistoryPage>(
+      '/api/sessions/' + encodeURIComponent(id) + '/history?' + query,
+      { signal },
+    );
+  }
+  readToolBody(
+    id: string,
+    { turnId, itemId, revision }: ToolBodyRef,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    const query = new URLSearchParams({ turnId, itemId, revision });
+    return this.request<ToolBody>(
+      '/api/sessions/' + encodeURIComponent(id) + '/tool-body?' + query,
+      options,
+    );
+  }
+  readLive(id: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<LiveConversation>(
+      '/api/sessions/' + encodeURIComponent(id) + '/live',
+      options,
+    );
+  }
+  replyModels(id: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<ReplyModels>(
+      '/api/sessions/' + encodeURIComponent(id) + '/models',
+      options,
+    );
+  }
+  approvals(id: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<Approval[]>(
+      '/api/sessions/' + encodeURIComponent(id) + '/approvals/inspect',
+      { ...options, method: 'POST' },
+    );
+  }
+  async decide(id: string, key: string, decision: Decision, requestId = crypto.randomUUID()) {
+    await this.request('/api/sessions/' + encodeURIComponent(id) + '/approvals/decision', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, decision, requestId }),
+    });
+  }
+  answerQuestion(id: string, response: QuestionResponse, requestId: string) {
+    return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/questions/answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...response, requestId }),
+    });
+  }
+  interrupt(id: string, turnId: string, requestId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/interrupt', {
+      ...options,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turnId, requestId }),
+    });
+  }
+  operation(requestId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<Operation>('/api/operations/' + encodeURIComponent(requestId), options);
+  }
+  send(
+    id: string,
+    text: string,
+    requestId: string,
+    options: {
+      signal?: AbortSignal;
+      images?: readonly ReplyImage[];
+      delivery?: TurnDelivery;
+      settings?: ReplySettings;
+      mentions?: readonly SessionMention[];
+      actor?: 'agent';
+      /** Public sender ID. With a sender, replyMode defaults to caller-waits. */
+      fromSessionId?: string;
+      replyMode?: PeerMessageReplyMode;
+    } = {},
+  ) {
+    return this.request<Receipt>('/api/sessions/' + encodeURIComponent(id) + '/messages', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        requestId,
+        ...(options.actor && { actor: options.actor }),
+        fromSessionId: options.fromSessionId,
+        replyMode: options.replyMode,
+        ...(options.images?.length && { images: options.images }),
+        ...(options.settings && { settings: options.settings }),
+        ...(options.mentions?.length && { mentions: options.mentions }),
+        ...(options.delivery && { delivery: options.delivery }),
+      }),
+    }).catch((error: unknown) => {
+      if (error instanceof PierClientError || options.signal?.aborted) throw error;
+      throw new PierClientError(
+        'delivery_unknown',
+        '未收到投递回执，等待确认送达状态。',
+        502,
+        requestId,
+      );
+    });
+  }
+}

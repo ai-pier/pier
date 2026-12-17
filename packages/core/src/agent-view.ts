@@ -1,5 +1,8 @@
 import {
   agentName,
+  parsePromptEnvelopes,
+  type ParsedSessionMention,
+  type PeerMessageMeta,
   type Agent,
   type Detail,
   type Message,
@@ -173,6 +176,8 @@ export interface ConversationMessage {
   phase?: Message['phase'];
   status?: StepStatus;
   truncated?: true;
+  peer?: PeerMessageMeta;
+  mentions?: ParsedSessionMention[];
   provisional?: true;
   provisionalFrom?: 'mid-message';
 }
@@ -260,7 +265,8 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         remaining,
         words ? conversationLimits.charactersPerMessage : conversationLimits.charactersPerStep,
       );
-      const content = clipped(compactText(m), budget);
+      const prompt = m.role === 'user' && !p ? parsePromptEnvelopes(m.text) : undefined;
+      const content = clipped(prompt?.peer ? prompt.text : compactText(m), budget);
       if (!content.text && content.truncated) continue;
       remaining -= content.text.length;
       selected.set(m, {
@@ -272,6 +278,10 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         ...(m.provisional && { provisional: true as const }),
         ...(m.provisionalFrom && { provisionalFrom: m.provisionalFrom }),
         ...((p?.kind === 'tool' || p?.kind === 'notice') && p.status && { status: p.status }),
+        ...(prompt?.peer && {
+          peer: prompt.peer,
+          ...(prompt.mentions.length && { mentions: prompt.mentions }),
+        }),
         ...content,
       });
     }

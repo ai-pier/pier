@@ -1,3 +1,4 @@
+import { PeerBadge } from './PeerBadge.tsx';
 import {
   createContext,
   Fragment,
@@ -12,7 +13,7 @@ import {
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { BubblePresentation } from '@ai-pier/core/plugin';
-import { parseMentionEnvelope, type Message, type ParsedSessionMention } from '@ai-pier/core';
+import { parsePromptEnvelopes, type Message, type ParsedSessionMention } from '@ai-pier/core';
 import { HighlightedCode } from './HighlightedCode.tsx';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
@@ -326,12 +327,14 @@ export function UserBubble({
   messages,
   attachments,
   mentions: explicitMentions,
+  onPreviewSession,
   onOpenMention,
   pinnedTime = false,
 }: {
   messages: readonly Message[];
   attachments?: ReactNode;
   mentions?: readonly ParsedSessionMention[];
+  onPreviewSession?(sessionId: string): void;
   onOpenMention?(mention: ParsedSessionMention): void;
   pinnedTime?: boolean;
 }) {
@@ -344,7 +347,7 @@ export function UserBubble({
   const rawBody = card?.text ?? text;
   const transform = useContext(BubbleTransformer);
   const transformed = transform(rawBody);
-  const parsed = parseMentionEnvelope(transformed.text);
+  const parsed = parsePromptEnvelopes(transformed.text);
   const inner = parsed.text === transformed.text ? undefined : transform(parsed.text);
   const body = inner?.text ?? parsed.text;
   const pills = [...(transformed.pills ?? []), ...(inner?.pills ?? [])];
@@ -419,8 +422,15 @@ export function UserBubble({
       data-role="user"
       data-message-id={first.id}
     >
-      {(body || trailingMentions.length > 0) && (
+      {(parsed.peer || body || trailingMentions.length > 0) && (
         <div className="flow-user-bubble">
+          {parsed.peer && (
+            <PeerBadge
+              peer={parsed.peer}
+              onPreviewSession={onPreviewSession}
+              onOpenMention={onOpenMention}
+            />
+          )}
           {body && (
             <div
               className={'flow-user-words' + (markdownEnabled ? ' is-markdown' : '')}

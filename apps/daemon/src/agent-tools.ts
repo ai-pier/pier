@@ -3,6 +3,8 @@ import type { FastifyInstance, InjectOptions } from 'fastify';
 import { z } from 'zod';
 import {
   agentIdPattern,
+  peerMessageReplyModes,
+  peerSessionIdPattern,
   pierMcpAccessModes,
   PierError,
   providerIdPattern,
@@ -118,6 +120,17 @@ export const agentToolInputs = {
   }),
   session_send: z.strictObject({
     sessionId,
+    fromSessionId: z
+      .string()
+      .regex(peerSessionIdPattern)
+      .optional()
+      .describe('发送方的完整工作区会话 ID。省略时使用已绑定的本机会话。'),
+    replyMode: z
+      .enum(peerMessageReplyModes)
+      .optional()
+      .describe(
+        'caller-waits（有来源时默认）由发送方等待并读取；send-back 需提供来源，回传一次时用 none；none 单向通知，禁止自动回传。',
+      ),
     text: z.string().max(64_000).default(''),
     images: imagesSchema,
     settings: settingsSchema.optional(),
@@ -434,17 +447,11 @@ export function createAgentToolExecutor(
           break;
         }
         case 'session_send': {
-          const { sessionId: id, text, images, settings, mentions, requestId: reqId } = call.args;
+          const { sessionId: id, ...payload } = call.args;
           request = {
             method: 'POST',
             url: '/api/sessions/' + encodeURIComponent(id) + '/messages',
-            payload: {
-              text,
-              requestId: reqId,
-              ...(images?.length && { images }),
-              ...(settings && { settings }),
-              ...(mentions?.length && { mentions }),
-            },
+            payload,
           };
           break;
         }

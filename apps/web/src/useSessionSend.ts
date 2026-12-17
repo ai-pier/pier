@@ -2,7 +2,7 @@ import { useLayoutEffect, useState } from 'react';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import type { PierClient, ReplySettings } from '@ai-pier/sdk';
 import {
-  parseMentionEnvelope,
+  parsePromptEnvelopes,
   type Detail,
   type Receipt,
   type ReplyImage,
@@ -38,13 +38,15 @@ function legacyOpeningInput(messages: Detail['messages'], turnId: string, outgoi
     (m) =>
       m.turnId === turnId && m.role === 'user' && m.sourceMessageId === opening.sourceMessageId,
   );
+  const actual = parsePromptEnvelopes(
+    input
+      .filter((m) => !m.presentation)
+      .map((m) => m.text)
+      .join('\n'),
+  );
   if (
-    parseMentionEnvelope(
-      input
-        .filter((m) => !m.presentation)
-        .map((m) => m.text)
-        .join('\n'),
-    ).text === parseMentionEnvelope(outgoing.text).text &&
+    !actual.peer &&
+    actual.text === parsePromptEnvelopes(outgoing.text).text &&
     input.filter((m) => m.presentation?.kind === 'attachment').length ===
       (outgoing.images?.length ?? 0)
   )

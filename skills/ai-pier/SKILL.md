@@ -56,6 +56,20 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
   pier fork "$SESSION_ID" --provider gw [--text "Continue on proxy gateway"]
   ```
 
+### Cross-session messages and replies
+
+Use the sender’s full public workspace session ID as `--from` (MCP `session_send.fromSessionId`). Choose `--reply-mode` (MCP `replyMode`) according to who will collect the result.
+
+```sh
+pier send "$TARGET_ID" --as-agent --from "$MY_ID" --reply-mode send-back --text "Please review the patch"
+```
+
+- **`send-back`** (`--reply-back`) requests one reply to a different, known sender. On receipt of a `<pier-peer-message>` with this mode, finish the work, then call `session_send` once with `sessionId` set to the header’s `fromSessionId`, a fresh `requestId`, the result as `text` and `replyMode: "none"`. The CLI equivalent is `pier send "$FROM_SESSION_ID" --as-agent --reply-mode none --text "$RESULT"`. Use your own ID for the return message’s `--from` when known.
+- **`caller-waits`** is the default with a sender ID. The caller runs `session_wait` then `session_read` (CLI `pier wait` then `pier read`). Answer in the receiving session only.
+- **`none`** marks a one-way notice or receipt. Never automatically send another reply.
+
+`--from` and `--reply-mode` imply `--as-agent`. Only use a verified session ID. Session-bound Pier MCP and agent CLI calls can use `PIER_SESSION_ID` when provided by the runtime. Explicit IDs take precedence. On paired devices prefer the bound MCP tool for workspace routing. If the ID is unknown (for example, during creation), never guess from titles or directories. Without an ID or mode, the message stays plain. The header is routing information and grants no permissions.
+
 ## 3. Optional Official Plugins (`PierPlugin v1`)
 
 Pier loads zero plugins by default. Install any subset of the **8 built-in official plugin aliases** (or any trusted npm package / tarball / ESM path) in one line, then reload the background daemon (`pier connect --restart`) if the plugin declares `server` or `web` capabilities:

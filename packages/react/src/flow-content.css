@@ -1,0 +1,557 @@
+:where(:root) {
+  --pier-preset-canvas: #f7f7f9;
+  --pier-preset-user-fill: #dceaff;
+  --pier-preset-user-radius: 12px;
+  --pier-preset-user-padding: 10px 16px;
+}
+
+:where([data-pier-ui]) {
+  min-width: 0;
+  color: var(--pier-text, #17171b);
+  font-family: var(
+    --pier-font,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif
+  );
+  font-size: 15px;
+  line-height: 1.5;
+  text-align: start;
+}
+:where([data-pier-ui], [data-pier-ui] *) {
+  box-sizing: border-box;
+}
+:where([data-pier-ui]) :is(button, input, select, textarea) {
+  font-family: inherit;
+}
+:where([data-pier-ui]) :is(button, summary, [role='button'], a):focus-visible {
+  outline: 2px solid var(--pier-focus, #376fcb);
+  outline-offset: 2px;
+}
+:where([data-pier-ui]) :is(pre, code) {
+  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
+}
+:where([data-pier-ui]) .entry-assistant {
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-step {
+  margin: 8px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-disclosure,
+:where([data-pier-ui]) .flow-notice,
+:where([data-pier-ui]) .flow-redacted,
+:where([data-pier-ui]) .flow-attachment {
+  color: var(--pier-text, #17171b);
+  font-size: 13px;
+  border-left: 2px solid var(--pier-border, #dcdde2);
+  padding: 4px 0 4px 12px;
+}
+:where([data-pier-ui]) .flow-disclosure > summary,
+:where([data-pier-ui]) .flow-chart summary,
+:where([data-pier-ui]) .flow-diagram summary,
+:where([data-pier-ui]) .flow-card details > summary {
+  cursor: pointer;
+  padding: 4px 0;
+  line-height: 1.55;
+}
+:where([data-pier-ui]) .flow-disclosure > summary strong {
+  font-weight: 600;
+}
+:where([data-pier-ui])
+  .flow-disclosure:where(:not(.flow-tool, .flow-command-run, .flow-plan-compact))
+  > summary
+  > :not(:first-child),
+:where([data-pier-ui]) .flow-attachment > :not(:first-child) {
+  margin-left: 8px;
+}
+:where([data-pier-ui]) .flow-inside {
+  padding: 8px 0 4px 12px;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-inside p {
+  margin: 0.3em 0;
+}
+:where([data-pier-ui]) .flow-value > small,
+:where([data-pier-ui]) .flow-facts,
+:where([data-pier-ui]) .flow-redacted,
+:where([data-pier-ui]) .flow-attachment small,
+:where([data-pier-ui]) .flow-file small,
+:where([data-pier-ui]) .flow-plan small,
+:where([data-pier-ui]) .flow-code > div,
+:where([data-pier-ui]) .flow-card small {
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-value {
+  margin: 4px 0 8px;
+}
+:where([data-pier-ui]) .flow-inside pre,
+:where([data-pier-ui]) .flow-card pre,
+:where([data-pier-ui]) .flow-diagram pre {
+  font-size: 12px;
+  line-height: 1.65;
+  background: var(--pier-code-fill, #f0f1f4);
+  padding: 10px 12px;
+  margin: 4px 0;
+  overflow: auto;
+  max-height: 24rem;
+  border-radius: 6px;
+}
+:where([data-pier-ui]) .flow-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pier-muted, #696a73);
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-status-running {
+  color: #255c78;
+}
+:where([data-pier-ui]) .flow-status-completed {
+  color: #426847;
+}
+:where([data-pier-ui]) .flow-status-failed,
+:where([data-pier-ui]) .flow-status-interrupted {
+  color: var(--pier-error, #984133);
+}
+:where([data-pier-ui]) .flow-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  font-size: 11px;
+}
+:where([data-pier-ui]) .flow-filename {
+  font-family: monospace;
+}
+:where([data-pier-ui]) .flow-changes .flow-file {
+  margin: 6px 0;
+  border-left-color: var(--pier-border, #dcdde2);
+}
+:where([data-pier-ui]) .flow-diff span {
+  display: block;
+  min-height: 1em;
+  white-space: pre;
+  line-height: 1.5;
+}
+:where([data-pier-ui]) .flow-diff .added {
+  background: #e0eee1;
+  color: #265639;
+}
+:where([data-pier-ui]) .flow-diff .removed {
+  background: #f5e3df;
+  color: #844737;
+}
+:where([data-pier-ui]) .flow-diff .hunk {
+  color: #416781;
+}
+:where([data-pier-ui]) .flow-lines {
+  white-space: pre-wrap;
+}
+:where([data-pier-ui]) .flow-plan,
+:where([data-pier-ui]) .flow-card {
+  margin: 10px 0;
+  background: var(--pier-subtle-fill, #f7f7f9);
+  border: 1px solid var(--pier-border, #dcdde2);
+  border-radius: 8px;
+  padding: 12px 16px;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan {
+  margin: 6px 0;
+  background: var(--pier-surface-elevated, var(--pier-subtle-fill, #f7f7f9));
+  border-radius: 10px;
+  padding: 11px 14px;
+}
+:where([data-pier-ui]) .flow-card-row,
+:where([data-pier-ui]) .flow-stat {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+:where([data-pier-ui]) .flow-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pier-text, #17171b);
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan-title-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pier-muted, #696a73);
+  flex: none;
+}
+:where([data-pier-ui]) .flow-plan-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--pier-subtle-fill, #f0f1f4);
+  color: var(--pier-muted, #696a73);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-plan-pill.is-skipped,
+:where([data-pier-ui]) .flow-plan-pill.is-cancelled {
+  color: var(--pier-muted, #696a73);
+  opacity: 0.9;
+}
+:where([data-pier-ui]) .flow-plan-pill.is-failed {
+  background: var(--pier-danger-bg, #fef2f2);
+  color: var(--pier-danger, #dc2626);
+}
+:where([data-pier-ui]) .flow-plan-progress {
+  display: flex;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--pier-border, #dcdde2) 85%, transparent);
+  margin-top: 8px;
+}
+:where([data-pier-ui]) .flow-plan-progress-seg {
+  height: 100%;
+  transition: width 180ms ease;
+}
+:where([data-pier-ui]) .flow-plan-progress-seg.is-completed {
+  background: var(--pier-success, #047857);
+}
+:where([data-pier-ui]) .flow-plan-progress-seg.is-skipped {
+  background: color-mix(in srgb, var(--pier-muted, #696a73) 45%, transparent);
+}
+:where([data-pier-ui]) .flow-plan-progress-seg.is-failed {
+  background: var(--pier-danger, #dc2626);
+}
+:where([data-pier-ui]) .flow-plan-note {
+  margin-top: 8px;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan-note .markdown {
+  font-size: 13px;
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-plan-note .markdown > :first-child {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-plan-note .markdown > :last-child {
+  margin-bottom: 0;
+}
+:where([data-pier-ui]) .flow-plan-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid color-mix(in srgb, var(--pier-border, #dcdde2) 65%, transparent);
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.48;
+}
+:where([data-pier-ui]) .flow-plan-item:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+:where([data-pier-ui]) .flow-plan-item:last-child {
+  padding-bottom: 0;
+}
+:where([data-pier-ui]) .flow-plan-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 19px;
+  flex: none;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-plan-item-icon[data-plan-status='completed'] {
+  color: var(--pier-success, #047857);
+}
+:where([data-pier-ui]) .flow-plan-item-icon[data-plan-status='in_progress'] {
+  color: var(--pier-info, #2563eb);
+}
+:where([data-pier-ui]) .flow-plan-item-icon[data-plan-status='failed'] {
+  color: var(--pier-danger, #dc2626);
+}
+:where([data-pier-ui]) .flow-plan-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.7px solid color-mix(in srgb, var(--pier-info, #2563eb) 28%, transparent);
+  border-top-color: var(--pier-info, #2563eb);
+  animation: ai-pier-work-spin 0.85s linear infinite;
+  flex: none;
+}
+:where([data-pier-ui]) .flow-plan-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: var(--pier-text, #17171b);
+}
+:where([data-pier-ui]) .flow-plan-item[data-plan-status='completed'] .flow-plan-item-text {
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-plan-item[data-plan-status='in_progress'] .flow-plan-item-text {
+  font-weight: 500;
+  color: var(--pier-text, #17171b);
+}
+:where([data-pier-ui]) .flow-plan-item[data-plan-status='skipped'] .flow-plan-item-text {
+  color: var(--pier-muted, #696a73);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+:where([data-pier-ui]) .flow-plan-item[data-plan-status='cancelled'] .flow-plan-item-text {
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-plan-item-status {
+  flex: none;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  padding: 1px 6px;
+  border-radius: 5px;
+  white-space: nowrap;
+  color: var(--pier-muted, #696a73);
+  margin-top: 1px;
+}
+:where([data-pier-ui]) .flow-plan-item-status[data-plan-status='in_progress'] {
+  background: var(--pier-info-bg, rgba(37, 99, 235, 0.1));
+  color: var(--pier-info, #2563eb);
+}
+:where([data-pier-ui]) .flow-plan-item-status[data-plan-status='completed'] {
+  background: var(--pier-success-bg, #ecfdf5);
+  color: var(--pier-success, #047857);
+}
+:where([data-pier-ui]) .flow-plan-item-status[data-plan-status='failed'] {
+  background: var(--pier-danger-bg, #fef2f2);
+  color: var(--pier-danger, #dc2626);
+}
+:where([data-pier-ui]) .flow-plan-item-status[data-plan-status='skipped'],
+:where([data-pier-ui]) .flow-plan-item-status[data-plan-status='cancelled'] {
+  background: var(--pier-subtle-fill, #f0f1f4);
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-plan-compact {
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-plan-compact > summary {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  color: var(--pier-work-ink, var(--pier-muted, #525252));
+  font-size: 13.5px;
+  line-height: 1.5;
+  text-align: start;
+  user-select: none;
+  list-style: none;
+  transition: background-color 150ms;
+}
+:where([data-pier-ui]) .flow-plan-compact > summary::-webkit-details-marker {
+  display: none;
+}
+:where([data-pier-ui]) .flow-plan-compact > summary:hover {
+  background-color: var(--pier-tool-hover, var(--pier-hover-fill, #ececec));
+}
+:where([data-pier-ui]) .flow-plan-compact > summary:focus-visible {
+  outline: 2px solid var(--pier-focus, #0285ff);
+  outline-offset: 1px;
+}
+:where([data-pier-ui]) .flow-plan-compact[open] > summary .flow-step-chevron svg {
+  transform: rotate(90deg);
+}
+:where([data-pier-ui]) .flow-plan-compact-icon[data-plan-status='completed'] {
+  color: var(--pier-success, #047857);
+}
+:where([data-pier-ui]) .flow-plan-compact-icon[data-plan-status='failed'] {
+  color: var(--pier-danger, #dc2626);
+}
+:where([data-pier-ui]) .flow-plan-compact-verb,
+:where([data-pier-ui]) .flow-plan-compact-count,
+:where([data-pier-ui]) .flow-plan-compact-sep {
+  flex: none;
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .flow-plan-compact-count {
+  font-variant-numeric: tabular-nums;
+}
+:where([data-pier-ui]) .flow-plan-compact-sep {
+  opacity: 0.6;
+}
+:where([data-pier-ui]) .flow-plan-compact-focus {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-plan-compact > .flow-inside {
+  margin: 4px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--pier-border, #e4e4e9);
+  border-radius: 8px;
+  background: var(--pier-surface-elevated, var(--pier-subtle-fill, #f7f7f9));
+}
+:where([data-pier-ui]) .flow-plan-compact > .flow-inside > .flow-plan-list:first-child {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-plan-compact > .flow-inside > .flow-plan-note:first-child {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-questions ul {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+:where([data-pier-ui]) .flow-questions li span {
+  display: block;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-attachment a {
+  color: var(--pier-link, #345f9c);
+}
+:where([data-pier-ui]) .flow-code {
+  border: 1px solid var(--pier-border, #dcdde2);
+  background: var(--pier-subtle-fill, #f7f7f9);
+  border-radius: 7px;
+  margin: 0.7em 0;
+  overflow: hidden;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-code > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  font-size: 11px;
+}
+:where([data-pier-ui]) .flow-code > div > span {
+  margin-right: auto;
+}
+:where([data-pier-ui]) .flow-code button {
+  color: inherit;
+  background: none;
+  font: inherit;
+  border: none;
+  padding: 3px;
+  cursor: pointer;
+}
+:where([data-pier-ui]) .markdown .flow-code > pre {
+  margin: 0;
+  border-radius: 0;
+}
+:where([data-pier-ui]) .flow-card section + section {
+  margin-top: 10px;
+  border-top: 1px solid var(--pier-border, #dcdde2);
+  padding-top: 8px;
+}
+:where([data-pier-ui]) .flow-card-row {
+  padding: 6px 0;
+}
+:where([data-pier-ui]) .flow-card-row > span > span,
+:where([data-pier-ui]) .flow-metric > *,
+:where([data-pier-ui]) .flow-stat span,
+:where([data-pier-ui]) .flow-recorded-control > span {
+  display: block;
+}
+:where([data-pier-ui]) .flow-card-row small {
+  margin-left: 7px;
+}
+:where([data-pier-ui]) .flow-card-row > span > span,
+:where([data-pier-ui]) .flow-metric span,
+:where([data-pier-ui]) .flow-card figcaption {
+  font-size: 12px;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-metric {
+  padding: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+:where([data-pier-ui]) .flow-metric strong {
+  font-size: 1.55em;
+  line-height: 1.4;
+}
+:where([data-pier-ui]) .flow-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: 10px;
+}
+:where([data-pier-ui]) .flow-recorded-control {
+  border-left: 2px solid var(--pier-border, #dcdde2);
+  padding-left: 9px;
+}
+:where([data-pier-ui]) .flow-chart,
+:where([data-pier-ui]) .flow-diagram {
+  margin: 0.75em 0;
+  min-width: 0;
+}
+:where([data-pier-ui]) .flow-chart summary,
+:where([data-pier-ui]) .flow-diagram summary {
+  font-size: 12px;
+  color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .flow-canvas {
+  width: 100%;
+  height: clamp(10rem, 24vw, 16rem);
+  position: relative;
+}
+:where([data-pier-ui]) .flow-diagram > img {
+  max-width: 100%;
+  max-height: 45rem;
+  display: block;
+  margin: 0 auto;
+}
+:where([data-pier-ui]) .markdown math[display='block'] {
+  display: block;
+  overflow-x: auto;
+  padding-block: 4px;
+}
+@media (max-width: 600px) {
+  :where([data-pier-ui]) .flow-inside {
+    padding-left: 3px;
+  }
+  :where([data-pier-ui]) .flow-plan,
+  :where([data-pier-ui]) .flow-card {
+    padding: 10px 12px;
+  }
+  :where([data-pier-ui]) .flow-plan-compact > .flow-inside {
+    margin: 4px 0;
+    padding: 8px 10px;
+  }
+}

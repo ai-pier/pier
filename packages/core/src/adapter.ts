@@ -1,0 +1,221 @@
+import type {
+  TurnSummary,
+  Agent,
+  Message,
+  NativeSession,
+  Session,
+  Access,
+  LiveVersion,
+  NativeToolBody,
+  ToolBodyRef,
+  PierError,
+  ProviderWireApi,
+} from './index.ts';
+import type {
+  ReplySettings,
+  ReplyImage,
+  ReplyModels,
+  Approval,
+  Decision,
+  QuestionResponse,
+  PendingQuestion,
+  PermissionMode,
+} from './replies.ts';
+export const historyLimits = { recentTurns: 4, maxTurns: 20, cursorLength: 512 } as const;
+export interface TranscriptReadOptions {
+  toolBodies?: 'on-demand';
+}
+export interface DetailReadOptions extends TranscriptReadOptions {
+  recentTurns?: number;
+}
+export interface HistoryRequest extends TranscriptReadOptions {
+  turns: number;
+  before: string;
+}
+export interface TranscriptPage {
+  messages: Message[];
+  turns?: TurnSummary[];
+  /** The next exclusive cursor toward older history, issued by the source. */
+  history?: { before?: string };
+}
+export interface HistoryPage extends TranscriptPage {
+  sessionId: string;
+}
+export interface NativeHistoryPage extends TranscriptPage {
+  source: Pick<NativeSession, 'nativeId' | 'cwd'>;
+}
+export interface TurnDelivery {
+  mode: 'steer' | 'queue';
+  turnId: string;
+}
+export interface NativeDetail extends TranscriptPage {
+  /** Only the origin may offer delivery to an active turn or its native queue. */
+  steerableTurnId?: string;
+  queueableTurnId?: string;
+  queuedMessages?: { id: string; text: string; clientMessageId: string }[];
+  /** Only requests this source can currently answer, independent of ordinary message access. */
+  pendingQuestions?: PendingQuestion[];
+  interruptibleTurnId?: string;
+  canReview?: boolean;
+  canConfigureReply?: boolean;
+  canFork?: boolean;
+  forkRequiresPrompt?: boolean;
+  provider?: string;
+  replySelection?: ReplySettings;
+  /** Model reported by the most recent native assistant response. */
+  lastReplyModel?: string;
+  resumesOnSend?: boolean;
+  session: NativeSession;
+  access: Access;
+}
+export interface Detail extends Omit<NativeDetail, 'session'> {
+  acceptsImages: boolean;
+  session: Session;
+  /** Live projection already incorporated in this history snapshot. */
+  liveVersion?: LiveVersion;
+}
+export interface ObservedTurn {
+  id: string;
+  revision: string;
+}
+export interface HistoryObservationRequest {
+  checkpoint?: readonly ObservedTurn[];
+  changedTurns: readonly string[];
+  rewritten: boolean;
+}
+export interface HistoryObservation {
+  /** Authoritative inventory of all native turns and the subset whose messages were read. */
+  turns: ObservedTurn[];
+  readTurns: string[];
+}
+export interface NativeObservation {
+  detail: NativeDetail;
+  history?: HistoryObservation;
+}
+export interface Receipt {
+  nativeId: string;
+  queuedId?: string;
+  turnId?: string;
+  sessionId?: string;
+  /** Client message identity supplied to the source for correlation with history. */
+  clientMessageId?: string;
+  /** The message was delivered, but the originating runtime reported a failed turn. */
+  turnStatus?: 'failed';
+}
+export const pierMcpAccessModes = ['read', 'read-write'] as const;
+export type PierMcpAccess = (typeof pierMcpAccessModes)[number];
+export interface StdioMcpServer {
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+export interface SessionMcpScope {
+  requestId?: string;
+  nativeId?: string;
+  sessionId?: string;
+  restrictedPluginId?: string;
+}
+/** The host resolves launch configuration and owns the persisted choice for each native session. */
+export interface SessionMcpProvider {
+  servers(access: PierMcpAccess, scope?: SessionMcpScope): Record<string, StdioMcpServer>;
+  remember(nativeId: string, access: PierMcpAccess, scope?: SessionMcpScope): void;
+  access(nativeId: string): PierMcpAccess | undefined;
+}
+export interface NativeTransition {
+  type:
+    | 'turn.started'
+    | 'turn.completed'
+    | 'turn.failed'
+    | 'turn.interrupted'
+    | 'item.started'
+    | 'item.completed';
+  turnId: string;
+  itemId?: string;
+  nativeType?: string;
+}
+export interface NativeChange {
+  transition?: NativeTransition;
+  liveText?: NativeLiveText;
+  changedTurn?: string;
+  historyRewritten?: boolean;
+  nativeId: string;
+  scope: 'session' | 'messages';
+}
+/** A cumulative observation on a single ordered native connection. */
+export interface NativeLiveText {
+  turnId: string;
+  itemId: string;
+  observerId: string;
+  fromStart: boolean;
+  text: string;
+  phase?: Message['phase'];
+}
+export type NativeStreamUpdate =
+  | { type: 'start'; messageId: string; text?: string }
+  | { type: 'delta'; messageId: string; text: string }
+  | { type: 'complete'; messageId: string; sourceMessageId: string }
+  | { type: 'turnFailed'; turnId: string }
+  | { type: 'interrupted' };
+/** Indexed reads enumerate registered sessions. Reconciliation can also discover native history files. */
+export type CatalogScan = 'indexed' | 'reconcile';
+export interface ForkAdapterOptions {
+  text?: string;
+  images?: readonly ReplyImage[];
+  settings?: ReplySettings;
+  pierMcp?: PierMcpAccess;
+  requestId?: string;
+  onStream?: (nativeId: string, update: NativeStreamUpdate) => void;
+}
+export interface Adapter {
+  readonly supportsTurnDelivery?: boolean;
+  readonly supportsPierMcp?: boolean;
+  readonly supportedWireApis?: readonly ProviderWireApi[];
+  readonly forkRequiresPrompt?: boolean;
+  pierMcpAccess?(nativeId: string): PierMcpAccess | undefined;
+  sessionProvider?(nativeId: string): string | undefined;
+  fork?(nativeId: string, options: ForkAdapterOptions): Promise<Receipt>;
+  create?(
+    cwd: string,
+    text: string,
+    images?: readonly ReplyImage[],
+    settings?: ReplySettings,
+    options?: {
+      pierMcp?: PierMcpAccess;
+      requestId?: string;
+      onStream?: (nativeId: string, update: NativeStreamUpdate) => void;
+    },
+  ): Promise<Receipt>;
+  permissionModes?(): Promise<PermissionMode[]>;
+  createModels?(cwd: string): Promise<ReplyModels>;
+  observe?(listener: (hint: NativeChange) => void): Promise<() => void>;
+  readHtml?(nativeId: string, key: string): Promise<string>;
+  readImage?(nativeId: string, key: string): Promise<Uint8Array>;
+  interrupt?(nativeId: string, turnId: string): Promise<void>;
+  readonly supportsImageInput?: boolean;
+  readonly agent: Agent;
+  /** Use reportIssue for an incomplete native catalog. Without it, incomplete discovery must fail explicitly. */
+  list(reportIssue?: (error: PierError) => void, scan?: CatalogScan): Promise<NativeSession[]>;
+  /** Resolve authoritative identity and project scope without materializing history or activity. */
+  locate?(nativeId: string): Promise<Pick<NativeSession, 'nativeId' | 'cwd'>>;
+  lookup(nativeId: string): Promise<NativeSession>;
+  read(nativeId: string, options?: DetailReadOptions): Promise<NativeDetail>;
+  readObserved?(nativeId: string, request: HistoryObservationRequest): Promise<NativeObservation>;
+  readHistory?(nativeId: string, options: HistoryRequest): Promise<NativeHistoryPage>;
+  readToolBody?(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody>;
+  replyModels?(nativeId: string): Promise<ReplyModels>;
+  send(
+    nativeId: string,
+    text: string,
+    images?: readonly ReplyImage[],
+    settings?: ReplySettings,
+    context?: {
+      requestId: string;
+      delivery?: TurnDelivery;
+      onStream?: (update: NativeStreamUpdate) => void;
+    },
+  ): Promise<Receipt>;
+  inspectApprovals?(nativeId: string): Promise<Approval[]>;
+  decideApproval?(nativeId: string, key: string, decision: Decision): Promise<void>;
+  answerQuestion?(nativeId: string, response: QuestionResponse, requestId: string): Promise<void>;
+  close?(): Promise<void>;
+}

@@ -165,7 +165,11 @@ importers:
         specifier: 3.5.46
         version: 3.5.46(typescript@5.9.3)
 
-  packages/core: {}
+  packages/core:
+    dependencies:
+      entities:
+        specifier: 7.0.1
+        version: 7.0.1
 
   packages/hub:
     dependencies:

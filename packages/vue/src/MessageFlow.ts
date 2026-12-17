@@ -79,6 +79,7 @@ export const MessageFlow = defineComponent({
     turns: Array as PropType<MessageFlowProps['turns']>,
     client: Object as PropType<MessageFlowProps['client']>,
     toolBodyLoader: Object as PropType<MessageFlowProps['toolBodyLoader']>,
+    onPreviewSession: Function as PropType<MessageFlowProps['onPreviewSession']>,
     onOpenMention: Function as PropType<MessageFlowProps['onOpenMention']>,
     onOpenFile: Function as PropType<MessageFlowProps['onOpenFile']>,
   },
@@ -122,6 +123,7 @@ export const MessageFlow = defineComponent({
         // A class-based SDK client can use JavaScript private fields, which a proxy cannot access.
         client: props.client && toRaw(props.client),
         toolBodyLoader: props.toolBodyLoader && toRaw(props.toolBodyLoader),
+        onPreviewSession: props.onPreviewSession,
         onOpenMention: props.onOpenMention,
         onOpenFile: props.onOpenFile,
         messages: messages.value,
