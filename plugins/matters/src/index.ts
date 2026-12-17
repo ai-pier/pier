@@ -39,6 +39,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
   return {
     protocolVersion: pluginProtocolVersion,
     id: 'matters',
+    exclusiveCapabilities: ['session-grouping'],
     name: 'Recursive Matters, Memory & Delegation',
     description: 'Group sessions, share inherited memory and coordinate delegated work.',
     version: manifest.version,
@@ -275,6 +276,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         {
           allowUserPrincipals: true,
           allowRequestAs: [
+            { method: 'GET', path: '/matters/sessions/:sessionId/role' },
             { method: 'POST', path: '/matters/dispatch' },
             { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
           ],

@@ -21,6 +21,7 @@ function compileEventTypeMatcher(types: readonly string[]): (type: string) => bo
 
 export function createPluginSubscriptions({
   hub,
+  registry,
   localDeviceId,
   app,
   events,
@@ -28,21 +29,22 @@ export function createPluginSubscriptions({
 }: HookContext) {
   const watchEventUnsubscribes = new Set<() => void>();
   const workspaceChangeListeners = new Set<(ws: PluginWorkspaceInfo) => void>();
-  let cachedWorkspaceInfo: PluginWorkspaceInfo = { id: localDeviceId, role: 'hub' };
-  function applyWorkspaceInfo(joined: { id: string } | undefined, notify: boolean) {
-    if (!hub) return;
-    const next: PluginWorkspaceInfo = {
-      id: hub.store.id,
-      role: joined ? 'node' : 'hub',
-      ...(joined && { hubId: joined.id }),
+  let joinedHubId: string | undefined;
+  function workspace(): PluginWorkspaceInfo {
+    const sessionGroupingPluginId = registry.sessionGroupingPluginId();
+    return {
+      id: localDeviceId,
+      role: joinedHubId ? 'node' : 'hub',
+      ...(joinedHubId && { hubId: joinedHubId }),
+      ...(sessionGroupingPluginId && { sessionGroupingPluginId }),
     };
-    if (
-      next.id === cachedWorkspaceInfo.id &&
-      next.role === cachedWorkspaceInfo.role &&
-      next.hubId === cachedWorkspaceInfo.hubId
-    )
-      return;
-    cachedWorkspaceInfo = next;
+  }
+  let lastWorkspaceSnapshot = JSON.stringify(workspace());
+  function publishWorkspaceInfo(notify = true) {
+    const next = workspace();
+    const serialized = JSON.stringify(next);
+    if (serialized === lastWorkspaceSnapshot) return;
+    lastWorkspaceSnapshot = serialized;
     if (!notify) return;
     for (const listener of [...workspaceChangeListeners]) {
       try {
@@ -57,16 +59,16 @@ export function createPluginSubscriptions({
   }
   async function syncWorkspaceInfo(notify: boolean): Promise<void> {
     if (!hub) return;
-    applyWorkspaceInfo(await hub.store.joined(), notify);
+    joinedHubId = (await hub.store.joined())?.id;
+    publishWorkspaceInfo(notify);
   }
   const unsubscribeStoreJoin = hub?.store.onJoinChange?.((joined) => {
-    applyWorkspaceInfo(joined, true);
+    joinedHubId = joined?.id;
+    publishWorkspaceInfo();
   });
 
   const methods: Pick<PluginServerHost, 'workspace' | 'onWorkspaceChange' | 'watchEvents'> = {
-    workspace() {
-      return cachedWorkspaceInfo;
-    },
+    workspace,
     onWorkspaceChange(listener) {
       workspaceChangeListeners.add(listener);
       return () => {
@@ -178,5 +180,5 @@ export function createPluginSubscriptions({
     unsubscribeStoreJoin?.();
     workspaceChangeListeners.clear();
   }
-  return { methods, syncWorkspaceInfo, closePluginSubscriptions };
+  return { methods, syncWorkspaceInfo, publishWorkspaceInfo, closePluginSubscriptions };
 }

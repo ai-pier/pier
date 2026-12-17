@@ -16,7 +16,12 @@ import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises'
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { PierService } from '../packages/core/src/service.ts';
-import { PierError, type Detail, type PierEvent } from '../packages/core/src/index.ts';
+import {
+  PierError,
+  type AttentionSnapshot,
+  type Detail,
+  type PierEvent,
+} from '../packages/core/src/index.ts';
 import type {
   HumanSendLifecycleEvent,
   PierPluginServerHost,
@@ -41,6 +46,7 @@ async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
   const sent: { sessionId: string; text: string; requestId: string }[] = [];
   const operations = new Map<string, PluginOperationRecord>();
   const details = new Map<string, Detail>();
+  const escalations: PierEvent[] = [];
   const checks: string[] = [];
   function session(id: string, agent = 'codex', directory = cwd!) {
     const detail: Detail = {
@@ -69,6 +75,7 @@ async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
   let createdListener!: Parameters<PierPluginServerHost['onSessionCreated']>[0];
   let contributor!: Parameters<PierPluginServerHost['registerCreatePromptContributor']>[0];
   let server!: ReturnType<typeof buildServer>;
+  let pluginHost!: PierPluginServerHost;
   let journal: SendJournal;
   let rejection: PierError | undefined;
   const plugin = createMattersNextPlugin({ worktreeBase: join(stateDir, 'worktrees') });
@@ -81,6 +88,10 @@ async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
         {
           ...plugin,
           server(host) {
+            pluginHost = host;
+            host.onPluginEvent!((e) => {
+              if (e.type === 'plugin.matters-next.delegation.escalated') escalations.push(e);
+            });
             return plugin.server!({
               ...host,
               onEvent(listener) {
@@ -226,6 +237,10 @@ async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
   }
   return {
     stateDir,
+    get runtime() {
+      return { host: pluginHost, journal, server };
+    },
+    escalations,
     api,
     dispatch,
     get,
@@ -273,6 +288,92 @@ const blocker = {
 };
 const accept = { decision: 'accept', summary: 'verified' };
 const revise = { decision: 'revise', summary: 'repair', findings: [blocker] };
+
+test('escalation events and attention share a stable revision until the next escalation', async (t) => {
+  const f = await fixture(t);
+  const { delegation: d } = await f.dispatch();
+  const path = '/delegations/' + d.id;
+  const reason = 'Choose a target';
+  const options = ['main', 'release'];
+  const { delegation } = await f.api('POST', path + '/escalate', { reason, options });
+  const escalationRevision = delegation.reviewRev;
+  assert.equal(delegation.escalation.escalationRevision, escalationRevision);
+  const eventMetadata = {
+    matterId: f.matterId,
+    delegationId: d.id,
+    childSessionId: d.childSessionId,
+    supervisorSessionId: f.supervisorSessionId,
+    escalationRevision,
+  };
+  assert.equal(f.escalations.length, 1);
+  assert.equal(f.escalations[0].resourceId, d.id);
+  assert.equal(f.escalations[0].sessionId, d.childSessionId);
+  assert.deepEqual(f.escalations[0].payload, eventMetadata);
+  assert.equal('goal' in (f.escalations[0].payload ?? {}), false);
+  assert.equal('reason' in (f.escalations[0].payload ?? {}), false);
+  assert.equal('options' in (f.escalations[0].payload ?? {}), false);
+
+  const failure = { type: 'turn.failed', agent: 'codex', sessionId: d.childSessionId } as const;
+  f.emit(failure);
+  f.human({
+    phase: 'delivered',
+    sessionId: d.childSessionId,
+    requestId: randomUUID(),
+    receipt: { nativeId: d.childSessionId, turnId: 'later' },
+  });
+  await f.restart();
+  assert.ok((await f.get(d.id)).reviewRev > escalationRevision);
+  assert.equal(f.escalations.length, 1);
+  const { items } = await f.runtime.host.requestAs<AttentionSnapshot>(
+    { id: 'admin', role: 'admin' },
+    { origin: 'automation', method: 'GET', url: '/api/attention?sessionIds=' + d.childSessionId },
+  );
+  assert.equal(items[0].title, d.goal);
+  assert.equal(items[0].summary, reason);
+  assert.deepEqual(items[0].metadata, { ...eventMetadata, options, matterTitle: 'Pier' });
+  const userAttention = await f.runtime.host.requestAs<AttentionSnapshot>(
+    { id: 'user-1', role: 'user' },
+    { origin: 'automation', method: 'GET', url: '/api/attention?sessionIds=' + d.childSessionId },
+  );
+  assert.deepEqual(userAttention.items, []);
+
+  await f.api('POST', path + '/resume');
+  f.emit(failure);
+  f.emit(failure);
+  const next = await f.get(d.id);
+  assert.equal(f.escalations.length, 2);
+  assert.ok(next.reviewRev > escalationRevision);
+  assert.deepEqual(f.escalations[1].payload, {
+    ...eventMetadata,
+    escalationRevision: next.reviewRev,
+  });
+});
+
+test('a failed SQLite commit publishes no escalation and leaves the input pending', async (t) => {
+  const f = await fixture(t);
+  const { delegation: d } = await f.dispatch();
+  const input = { sessionId: d.childSessionId, requestId: randomUUID() };
+  f.human({ ...input, phase: 'dispatching', textPreview: 'input' });
+  const fail = () => f.human({ ...input, phase: 'failed', code: 'delivery_unknown' });
+  const db = new DatabaseSync(join(f.stateDir, 'matters-next.sqlite'));
+  try {
+    // Defer the violation until COMMIT so the delegation UPDATE itself succeeds.
+    db.exec(`
+      CREATE TABLE deferred_check (id TEXT REFERENCES matters(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER reject_escalation AFTER UPDATE ON matter_delegations
+      WHEN NEW.status='needs-human' BEGIN INSERT INTO deferred_check VALUES ('missing'); END;
+    `);
+    assert.throws(fail, /FOREIGN KEY/);
+    assert.equal((await f.get(d.id)).status, 'active');
+    assert.deepEqual(f.escalations, []);
+    db.exec('DROP TRIGGER reject_escalation');
+    fail();
+    assert.equal((await f.get(d.id)).status, 'needs-human');
+    assert.equal(f.escalations.length, 1);
+  } finally {
+    db.close();
+  }
+});
 
 test('human start, steer and queued inputs invalidate both decisions without takeover or duplicate revisions', async (t) => {
   const f = await fixture(t);
@@ -435,6 +536,10 @@ test('three requested revisions can pass, a fourth or explicit escalation keeps 
     });
     assert.equal(f.sent.length, count);
     assert.equal(delegation.status, decision === 'accept' ? 'completed' : 'needs-human');
+    assert.equal(
+      f.escalations.filter((e) => e.resourceId === id).length,
+      decision === 'accept' ? 0 : 1,
+    );
     assert.equal(reviews.length, decision === 'escalate' ? 1 : 4);
     if (decision !== 'accept') {
       assert.deepEqual(reviews.at(-1).findings, [blocker]);
@@ -545,6 +650,10 @@ test('startup checks persisted callback ids, resends only unstarted operations a
   assert.equal((await f.get(ids[0])).pendingCallback, false);
   assert.equal((await f.get(ids[1])).status, 'needs-human');
   await f.restart();
+  assert.deepEqual(
+    f.escalations.map((e) => e.resourceId),
+    [ids[1]],
+  );
   assert.equal(f.sent.length, 1);
 });
 
@@ -1020,6 +1129,44 @@ test('resume submits a newer completed turn after an earlier delivered input was
   const updated = await f.get(d.id);
   assert.equal(updated.status, 'reviewing');
   assert.equal(updated.resultTurnId, 'turn-fixed');
+});
+
+test('session roles enforce requestAs permissions and restricted callers can only read their own role', async (t) => {
+  const f = await fixture(t);
+  const { delegation } = await f.dispatch();
+  const subCoord = await f.dispatch({ childRole: 'coordinator' });
+  const { host, journal, server } = f.runtime;
+  const path = (id: string) => '/api/matters-next/sessions/' + id + '/role';
+  const readRole = (id: string, role: 'admin' | 'user') =>
+    host.requestAs({ id: role, role }, { origin: 'automation', method: 'GET', url: path(id) });
+  assert.deepEqual(await readRole(f.supervisorSessionId, 'admin'), { role: 'coordinator' });
+  assert.deepEqual(await readRole(delegation.childSessionId, 'admin'), {
+    role: 'member',
+    delegated: true,
+  });
+  assert.deepEqual(await readRole(subCoord.delegation.childSessionId, 'admin'), {
+    role: 'coordinator',
+    delegated: true,
+  });
+  assert.deepEqual(await readRole('unbound', 'admin'), { role: 'standalone' });
+  await assert.rejects(readRole(f.supervisorSessionId, 'user'), { status: 403, code: 'forbidden' });
+
+  const sessionId = delegation.childSessionId;
+  const requestId = randomUUID();
+  await journal.sessionCredentials.create(
+    requestId,
+    { cwd: f.stateDir, kind: 'message', restrictedPluginId: 'matters-next', pierMcp: 'read' },
+    async () => ({ sessionId, nativeId: sessionId }),
+  );
+  const mcp = journal.sessionMcp(f.stateDir, () => ({
+    pier_sessions: { command: process.execPath, args: [] },
+  }));
+  const { env } = mcp.servers('read', { requestId }).pier_sessions;
+  const headers = { 'x-pier-mcp-session-credential': env!.PIER_MCP_SESSION_CREDENTIAL };
+  const own = await server.inject({ url: path(sessionId), headers });
+  assert.deepEqual(own.json(), { role: 'member', delegated: true });
+  const other = await server.inject({ url: path(f.supervisorSessionId), headers });
+  assert.equal(other.statusCode, 403);
 });
 
 test('release workflow PACKAGES includes plugin-matters-next', () => {

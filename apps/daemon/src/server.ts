@@ -9,7 +9,7 @@ import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
 import { createAgentToolExecutor } from './agent-tools.ts';
 import serveStatic from '@fastify/static';
-import { type Session, type SessionList } from '@ai-pier/core';
+import type { SessionList } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
@@ -19,7 +19,7 @@ import {
   type PluginLoadFailure,
   type PluginManagement,
 } from './plugins.ts';
-import { type SessionIsolationMetadata, type SessionPermissionLock } from './journal.ts';
+import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
@@ -212,25 +212,6 @@ function createRuntime({
   const ownsEventBus = !eventBusInput && !storage?.eventBus;
   const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
   const shutdown = new AbortController();
-  function annotateSession(
-    session: Session,
-    isolations: ReadonlyMap<string, SessionIsolationMetadata>,
-    locks: ReadonlyMap<string, SessionPermissionLock>,
-    titles: ReadonlyMap<string, string>,
-  ): Session {
-    const meta = isolations.get(session.id);
-    const lock = locks.get(session.id);
-    const customTitle = titles.get(session.id);
-    if (!meta && !lock && customTitle === undefined) return session;
-    return {
-      ...session,
-      ...(customTitle !== undefined && { title: customTitle, customTitle }),
-      ...(meta && { visibility: meta.visibility }),
-      ...(meta?.ephemeral && { ephemeral: true }),
-      ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
-    };
-  }
-
   async function annotateCatalog<T extends SessionList>(list: T): Promise<T> {
     const [isolations, locks, titles] = await Promise.all([
       journal.allSessionIsolations(),
@@ -240,7 +221,9 @@ function createRuntime({
     if (!isolations.size && !locks.size && !titles.size) return list;
     return {
       ...list,
-      sessions: list.sessions.map((s) => annotateSession(s, isolations, locks, titles)),
+      sessions: list.sessions.map((s) =>
+        annotateSession(s, isolations.get(s.id), locks.get(s.id), titles.get(s.id)),
+      ),
     };
   }
 

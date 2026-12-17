@@ -1,389 +1,53 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
-import type {
-  FeishuAppConfigPublic,
-  FeishuBindingPublic,
-  FeishuDispatchTarget,
-  FeishuDomain,
-  NotifyPreferences,
-  NotifyStatusSnapshot,
-  WebPushSubscriptionPublic,
-} from '../model.ts';
-
-interface WorkspaceDeviceSummary {
-  id: string;
-  name: string;
-  online: boolean;
-  creationAgents?: string[];
-  creationAgentLabels?: Record<string, string>;
-}
-
-function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
-  const padding = '='.repeat((4 - (base64Url.length % 4)) % 4);
-  const base64 = (base64Url + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const raw = window.atob(base64);
-  const buffer = new ArrayBuffer(raw.length);
-  const output = new Uint8Array(buffer);
-  for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i);
-  return output;
-}
-
-function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
-  if (!buf) return '';
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]!);
-  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const data = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function errMsg(err: unknown): string {
-  if (err && typeof err === 'object' && 'message' in err && typeof err.message === 'string') {
-    return err.message;
-  }
-  return String(err);
-}
+import type { FeishuDomain } from '../model.ts';
+import { useNotifySettings } from './useNotifySettings.ts';
 
 export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boolean }) {
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
-  const [prefs, setPrefs] = useState<NotifyPreferences | null>(null);
-  const [status, setStatus] = useState<NotifyStatusSnapshot | null>(null);
-  const [subs, setSubs] = useState<WebPushSubscriptionPublic[]>([]);
-  const [browserSubFingerprint, setBrowserSubFingerprint] = useState<string>('');
-  const [feishuApp, setFeishuApp] = useState<FeishuAppConfigPublic | null>(null);
-  const [feishuBinding, setFeishuBinding] = useState<FeishuBindingPublic | null>(null);
-  const [pairCode, setPairCode] = useState<{ code: string; expiresAt: string } | null>(null);
-  const [devices, setDevices] = useState<WorkspaceDeviceSummary[]>([]);
-
-  // Form states
-  const [thresholdSec, setThresholdSec] = useState('120');
-  const [appId, setAppId] = useState('');
-  const [appSecret, setAppSecret] = useState('');
-  const [domain, setDomain] = useState<FeishuDomain>('feishu');
-  const [targetMode, setTargetMode] = useState<'session' | 'matter'>('session');
-  const [targetDeviceId, setTargetDeviceId] = useState('');
-  const [targetAgent, setTargetAgent] = useState('');
-  const [targetCwd, setTargetCwd] = useState('');
-  const [targetMatterId, setTargetMatterId] = useState('');
-  const [targetSupervisorSessionId, setTargetSupervisorSessionId] = useState('');
-  const [targetMcp, setTargetMcp] = useState<'read' | 'read-write'>('read');
-
-  const pushSupported =
-    typeof window !== 'undefined' &&
-    'serviceWorker' in navigator &&
-    'PushManager' in window &&
-    'Notification' in window;
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [prefRes, subRes, feishuRes, devRes] = await Promise.all([
-        host.request<{ preferences: NotifyPreferences; status: NotifyStatusSnapshot }>(
-          '/api/notify/preferences',
-        ),
-        host.request<{ subscriptions: WebPushSubscriptionPublic[] }>('/api/notify/subscriptions'),
-        host.request<{ app: FeishuAppConfigPublic; binding: FeishuBindingPublic }>(
-          '/api/notify/feishu/binding',
-        ),
-        host
-          .request<{ devices?: WorkspaceDeviceSummary[] }>('/api/workspace/devices')
-          .catch(() => ({ devices: [] })),
-      ]);
-      setPrefs(prefRes.preferences);
-      setStatus(prefRes.status);
-      setThresholdSec(String(Math.round(prefRes.preferences.longTurnThresholdMs / 1000)));
-      setSubs(subRes.subscriptions);
-      setFeishuApp(feishuRes.app);
-      setFeishuBinding(feishuRes.binding);
-      setAppId(feishuRes.app.appId ?? '');
-      setDomain(feishuRes.app.domain ?? 'feishu');
-      setDevices(devRes.devices ?? []);
-      const dt = feishuRes.binding.defaultTarget;
-      if (dt) {
-        setTargetMode(dt.mode);
-        setTargetDeviceId(dt.deviceId ?? '');
-        setTargetAgent(dt.agent ?? '');
-        setTargetCwd(dt.cwd ?? '');
-        setTargetMatterId(dt.mode === 'matter' ? dt.matterId : '');
-        setTargetSupervisorSessionId(dt.mode === 'matter' ? (dt.supervisorSessionId ?? '') : '');
-        setTargetMcp(dt.pierMcp ?? 'read');
-      } else if ((devRes.devices?.length ?? 0) > 0) {
-        const first = devRes.devices![0]!;
-        setTargetDeviceId(first.id);
-        setTargetAgent(first.creationAgents?.[0] ?? '');
-      }
-      if (pushSupported) {
-        try {
-          const reg = await navigator.serviceWorker.getRegistration();
-          const cur = await reg?.pushManager.getSubscription();
-          if (cur?.endpoint && crypto.subtle) {
-            setBrowserSubFingerprint(await sha256Hex(cur.endpoint));
-          } else {
-            setBrowserSubFingerprint('');
-          }
-        } catch {
-          setBrowserSubFingerprint('');
-        }
-      }
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setLoading(false);
-    }
-  }, [host, pushSupported]);
-
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
-
-  const savePrefs = async (patch: Record<string, unknown>) => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await host.request<{
-        preferences: NotifyPreferences;
-        status: NotifyStatusSnapshot;
-      }>('/api/notify/preferences', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      setPrefs(res.preferences);
-      setStatus(res.status);
-      setThresholdSec(String(Math.round(res.preferences.longTurnThresholdMs / 1000)));
-      setFeedback({
-        kind: 'ok',
-        text: isEn ? 'Notification preferences saved.' : '通知偏好已保存。',
-      });
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const currentBrowserSub = browserSubFingerprint
-    ? subs.find((s) => s.endpointFingerprint === browserSubFingerprint && s.active)
-    : undefined;
-
-  const handleToggleBrowserPush = async () => {
-    if (!pushSupported) return;
-    setBusy(true);
-    setFeedback(null);
-    try {
-      if (currentBrowserSub) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        const sub = await reg?.pushManager.getSubscription();
-        if (sub) await sub.unsubscribe().catch(() => undefined);
-        await host.request(
-          '/api/notify/subscriptions/' + encodeURIComponent(currentBrowserSub.id),
-          {
-            method: 'DELETE',
-          },
-        );
-        setBrowserSubFingerprint('');
-        setFeedback({
-          kind: 'ok',
-          text: isEn ? 'Browser push disabled.' : '已关闭当前浏览器推送。',
-        });
-        await loadAll();
-        return;
-      }
-      const perm = await Notification.requestPermission();
-      if (perm !== 'granted') {
-        throw new Error(
-          isEn
-            ? 'Browser notification permission was denied.'
-            : '浏览器未授予通知权限，请在浏览器设置中允许通知。',
-        );
-      }
-      let reg = await navigator.serviceWorker.getRegistration();
-      if (!reg) {
-        reg = await navigator.serviceWorker.register('./sw.js');
-      }
-      const readyReg = await navigator.serviceWorker.ready;
-      const { publicKey } = await host.request<{ publicKey: string }>('/api/notify/push/key');
-      let sub = await readyReg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await readyReg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: base64UrlToUint8Array(publicKey),
-        });
-      }
-      const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
-      const auth = arrayBufferToBase64Url(sub.getKey('auth'));
-      await host.request('/api/notify/subscriptions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          endpoint: sub.endpoint,
-          keys: { p256dh, auth },
-          userAgent: navigator.userAgent.slice(0, 200),
-        }),
-      });
-      setFeedback({
-        kind: 'ok',
-        text: isEn ? 'Browser push enabled.' : '当前浏览器 Web Push 已开启。',
-      });
-      await loadAll();
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSendTest = async (channel: 'web-push' | 'feishu') => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await host.request<{
-        results: Record<string, { delivered: boolean; error?: string; skipped?: boolean }>;
-      }>('/api/notify/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel }),
-      });
-      const r = res.results[channel];
-      if (r?.delivered) {
-        setFeedback({ kind: 'ok', text: isEn ? 'Test notification sent.' : '测试推送已发送。' });
-      } else {
-        setFeedback({
-          kind: 'err',
-          text: r?.error || (isEn ? 'Channel not configured.' : '该通道尚未完成配置或订阅。'),
-        });
-      }
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSaveFeishuApp = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const payload: Record<string, unknown> = { domain };
-      if (appId.trim()) payload.appId = appId.trim();
-      if (appSecret.trim()) payload.appSecret = appSecret.trim();
-      const res = await host.request<{ app: FeishuAppConfigPublic; binding: FeishuBindingPublic }>(
-        '/api/notify/feishu/binding',
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
-      );
-      setFeishuApp(res.app);
-      setFeishuBinding(res.binding);
-      setAppSecret('');
-      setFeedback({
-        kind: 'ok',
-        text: isEn
-          ? 'Feishu app settings saved.'
-          : '飞书应用配置已保存（密钥已按 0600 私有落盘）。',
-      });
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleGeneratePairCode = async () => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await host.request<{ code: string; expiresAt: string }>(
-        '/api/notify/feishu/pair-code',
-        { method: 'POST' },
-      );
-      setPairCode(res);
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleUnbindFeishu = async () => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await host.request<{ deleted: boolean; binding: FeishuBindingPublic }>(
-        '/api/notify/feishu/binding',
-        { method: 'DELETE' },
-      );
-      setFeishuBinding(res.binding);
-      setPairCode(null);
-      setFeedback({ kind: 'ok', text: isEn ? 'Feishu account unbound.' : '已解除飞书账号绑定。' });
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSaveDefaultTarget = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const supId = targetSupervisorSessionId.trim();
-      if (targetMode === 'matter' && !supId && (!targetAgent.trim() || !targetCwd.trim())) {
-        throw new Error(
-          isEn
-            ? 'Agent and working directory are required when no supervisor session is specified.'
-            : '未指定主控会话时，默认事项派单必须填写目标引擎与工作目录。',
-        );
-      }
-      const target: FeishuDispatchTarget =
-        targetMode === 'matter'
-          ? {
-              mode: 'matter',
-              matterId: targetMatterId.trim(),
-              ...(supId ? { supervisorSessionId: supId } : {}),
-              ...(targetDeviceId.trim() ? { deviceId: targetDeviceId.trim() } : {}),
-              ...(targetAgent.trim() ? { agent: targetAgent.trim() } : {}),
-              ...(targetCwd.trim() ? { cwd: targetCwd.trim() } : {}),
-              pierMcp: targetMcp,
-            }
-          : {
-              mode: 'session',
-              deviceId: targetDeviceId.trim(),
-              agent: targetAgent.trim(),
-              cwd: targetCwd.trim(),
-              pierMcp: targetMcp,
-            };
-      const res = await host.request<{ app: FeishuAppConfigPublic; binding: FeishuBindingPublic }>(
-        '/api/notify/feishu/binding',
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ defaultTarget: target }),
-        },
-      );
-      setFeishuBinding(res.binding);
-      setFeedback({
-        kind: 'ok',
-        text: isEn ? 'Default Feishu dispatch target saved.' : '飞书私聊默认派单目标已保存。',
-      });
-    } catch (err) {
-      setFeedback({ kind: 'err', text: errMsg(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  const {
+    loading,
+    busy,
+    setBusy,
+    feedback,
+    prefs,
+    status,
+    subs,
+    browserSubFingerprint,
+    feishuApp,
+    feishuBinding,
+    pairCode,
+    devices,
+    appId,
+    setAppId,
+    appSecret,
+    setAppSecret,
+    domain,
+    setDomain,
+    targetMode,
+    setTargetMode,
+    targetDeviceId,
+    setTargetDeviceId,
+    targetAgent,
+    setTargetAgent,
+    targetCwd,
+    setTargetCwd,
+    targetMatterId,
+    setTargetMatterId,
+    targetSupervisorSessionId,
+    setTargetSupervisorSessionId,
+    targetMcp,
+    setTargetMcp,
+    pushSupported,
+    loadAll,
+    savePrefs,
+    currentBrowserSub,
+    handleToggleBrowserPush,
+    handleSendTest,
+    handleSaveFeishuApp,
+    handleRefreshFeishuStatus,
+    handleGeneratePairCode,
+    handleUnbindFeishu,
+    handleSaveDefaultTarget,
+  } = useNotifySettings(host, isEn);
   if (loading || !prefs || !status) {
     return (
       <div className="notify-settings">
@@ -427,14 +91,14 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               {isEn ? 'Sent' : '已推送'} {status.recentDeliveries.sent}
             </span>
             <span className="notify-pill">
-              {isEn ? 'Silenced in-view' : '在看静默'} {status.recentDeliveries.suppressed}
+              {isEn ? 'Silenced in Pier' : '在 Pier 前静默'} {status.recentDeliveries.suppressed}
             </span>
           </div>
         </div>
         <p className="notify-card-desc">
           {isEn
-            ? 'Active tabs automatically silence outbound alerts for the session you are currently viewing.'
-            : '当前正在聚焦查看的会话会自动静默外发通知（不影响待介入列表），切走后也不会事后补推。'}
+            ? 'While any Pier window is visible and focused, outbound notifications are silenced automatically and never back-pushed after you leave.'
+            : '只要任意 Pier 页面处于前台聚焦状态，外发通知都会自动静默（不影响待介入列表），离开后也不会事后补推。'}
         </p>
       </section>
 
@@ -470,11 +134,11 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
                 isEn ? 'When a delegation needs human input' : 'Matters 升级待人工拍板时触发',
               ],
               [
-                'long_turn',
-                isEn ? 'Long-running Turns' : '长耗时任务终态',
+                'turn_terminal',
+                isEn ? 'Session Final Replies' : '主控与独立会话回复',
                 isEn
-                  ? 'Completed or failed turns above threshold'
-                  : '完成或失败且超过阈值时长时触发',
+                  ? 'Coordinator or standalone session final replies and failures'
+                  : '主控或独立会话输出最终回复（或失败）时推送',
               ],
             ] as const
           ).map(([key, label, sub]) => (
@@ -491,33 +155,6 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               </span>
             </label>
           ))}
-        </div>
-        <div className="notify-actions">
-          <label className="notify-field" style={{ maxWidth: 220 }}>
-            <span>{isEn ? 'Long turn threshold (seconds)' : '长耗时任务阈值（秒，严格大于）'}</span>
-            <input
-              type="number"
-              className="notify-input"
-              min={10}
-              max={86400}
-              value={thresholdSec}
-              onChange={(e) => setThresholdSec(e.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="notify-btn"
-            style={{ marginTop: 18 }}
-            disabled={busy}
-            onClick={() => {
-              const sec = Number(thresholdSec);
-              if (Number.isFinite(sec) && sec >= 10) {
-                void savePrefs({ longTurnThresholdMs: Math.round(sec * 1000) });
-              }
-            }}
-          >
-            {isEn ? 'Save Threshold' : '保存阈值'}
-          </button>
         </div>
       </section>
 
@@ -618,15 +255,27 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             {isEn ? 'Feishu Long Connection' : '飞书长连接与交互卡片'}
           </h3>
           <div className="notify-status-row">
-            <span className={`notify-pill ${feishuApp?.connected ? 'is-ok' : 'is-warn'}`}>
+            <span
+              className={`notify-pill ${
+                feishuApp?.connected
+                  ? 'is-ok'
+                  : feishuApp?.configured && feishuApp?.lastError
+                    ? 'is-danger'
+                    : 'is-warn'
+              }`}
+            >
               {feishuApp?.connected
                 ? isEn
                   ? 'WS Connected'
                   : '长连接在线'
                 : feishuApp?.configured
-                  ? isEn
-                    ? 'Configured (Offline)'
-                    : '已配置（未连接）'
+                  ? feishuApp?.lastError
+                    ? isEn
+                      ? 'Connection Failed'
+                      : '连接异常'
+                    : isEn
+                      ? 'Configured (Offline)'
+                      : '已配置（未连接）'
                   : isEn
                     ? 'Not Configured'
                     : '未配置应用'}
@@ -642,6 +291,14 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             </label>
           </div>
         </div>
+
+        {feishuApp?.configured && !feishuApp.connected && feishuApp.lastError && (
+          <div className="notify-feedback is-err" role="alert">
+            {isEn
+              ? `Feishu connection error: ${feishuApp.lastError}`
+              : `飞书长连接异常：${feishuApp.lastError}`}
+          </div>
+        )}
 
         <form
           onSubmit={(e) => void handleSaveFeishuApp(e)}
@@ -730,16 +387,16 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               >
                 {isEn ? 'Generate Feishu Pair Code' : '生成飞书配对码'}
               </button>
-              <button
-                type="button"
-                className="notify-btn"
-                disabled={busy}
-                onClick={() => void loadAll()}
-              >
-                {isEn ? 'Refresh Binding' : '刷新绑定状态'}
-              </button>
             </>
           )}
+          <button
+            type="button"
+            className="notify-btn"
+            disabled={busy}
+            onClick={() => void handleRefreshFeishuStatus()}
+          >
+            {isEn ? 'Refresh Status' : '刷新连接与绑定状态'}
+          </button>
         </div>
 
         {pairCode && !feishuBinding?.bound && (

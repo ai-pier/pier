@@ -172,6 +172,7 @@ export function createPluginHost(context: HookContext) {
     extensionHost,
     requestAsRoutes: requests.requestAsRoutes,
     syncWorkspaceInfo: subscriptions.syncWorkspaceInfo,
+    publishWorkspaceInfo: subscriptions.publishWorkspaceInfo,
     closePluginSubscriptions: subscriptions.closePluginSubscriptions,
   };
 }

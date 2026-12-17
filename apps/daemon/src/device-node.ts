@@ -1,19 +1,6 @@
 import { channel } from 'node:diagnostics_channel';
-import WebSocket from 'ws';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
-import {
-  agentIdPattern,
-  isPermissionModeWithinCeiling,
-  isReadOnlyPermissionMode,
-  pierMcpAccessModes,
-  PierError,
-  nativeProviderId,
-  providerIdPattern,
-  providerWireApis,
-  type ReplyImage,
-  type ReplySettings,
-  type TurnDelivery,
-} from '@ai-pier/core';
+import { PierError } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { z } from 'zod';
@@ -26,40 +13,24 @@ import type {
   JournalStoreInput,
 } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
-import { validateReplyImages } from './reply-images.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import { pinnedAgent } from './device-tls.ts';
 import type { AgentToolCall } from './agent-tools.ts';
-import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
-import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
-import {
-  DEFAULT_MAX_STREAMS_PER_DEVICE,
-  normalizeIdleTimeoutMs,
-  normalizeMaxBufferedBytes,
-  validateStreamParams,
-  WebSocketDeviceStream,
-} from './device-stream.ts';
+import { DEFAULT_MAX_STREAMS_PER_DEVICE, WebSocketDeviceStream } from './device-stream.ts';
 import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import {
   connection,
   deviceCapabilitiesSchema,
   fromRpc,
   hubWsUrl,
-  historyCursor,
-  historyTurns,
-  imagesSchema,
   localSessionId,
   maxDeviceFrame,
-  pluginCallSchema,
-  pluginOpenStreamSchema,
-  requestId,
-  rpcError,
   rpcFailure,
-  settingsSchema,
-  toolBodies,
-  toolBodyRef,
 } from './device-wire.ts';
+import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
+import { registerDevicePluginHandlers } from './device-node-plugins.ts';
 
+import WebSocket from 'ws';
 export interface DeviceNodeOptions {
   plugins?: readonly PierPlugin[];
   pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
@@ -436,23 +407,7 @@ export class DeviceNode {
         this.scheduleEvents(0);
       }
     });
-    const serve = <T>(
-      name: string,
-      schema: z.ZodType<T>,
-      handler: (args: T) => Promise<unknown>,
-    ) => {
-      rpc.onRequest(name, async (input: unknown) => {
-        const parsed = schema.safeParse(input);
-        if (!parsed.success)
-          throw rpcError(new PierError('invalid_request', '设备请求格式无效。', 400));
-        try {
-          return await handler(parsed.data);
-        } catch (error) {
-          throw rpcError(error);
-        }
-      });
-    };
-    const session = z.object({ id: localSessionId }).strict();
+    const serve = deviceRequestHandler(rpc);
     serve('identity', z.object({}).strict(), async () => {
       await this.ensureNodePlugins();
       return {
@@ -485,499 +440,33 @@ export class DeviceNode {
         },
       };
     });
-    serve('plugin.call', pluginCallSchema, async (p) => {
-      await this.ensureNodePlugins();
-      if (!this.nodePlugins) {
-        throw new PierError(
-          'plugin_unavailable_on_device',
-          `目标设备未安装或未启用插件 ${p.pluginId}。`,
-          501,
-        );
-      }
-      return this.nodePlugins.callMethod({
-        pluginId: p.pluginId,
-        callerPluginId: p.callerPluginId,
-        method: p.method,
-        params: p.params,
-      });
-    });
-    serve('plugin.openStream', pluginOpenStreamSchema, async (p) => {
-      await this.ensureNodePlugins();
-      if (!this.nodePlugins) {
-        throw new PierError(
-          'plugin_unavailable_on_device',
-          `目标设备未安装或未启用插件 ${p.pluginId}。`,
-          501,
-        );
-      }
-      const handler = this.nodePlugins.resolveStreamHandler(
-        p.pluginId,
-        p.callerPluginId,
-        p.streamType,
-      );
-      if (this.activeStreams.size >= this.maxStreams) {
-        throw new PierError('device_stream_limit', '该设备并发数据流隧道数已达上限。', 429);
-      }
-      const hub = await this.store.joined();
-      if (!hub || this.closed || !this.ready) {
-        throw new PierError('device_offline', '设备未连接到汇总中心。', 503);
-      }
-      const validatedParams = validateStreamParams(p.params);
-      const maxBufferedBytes = normalizeMaxBufferedBytes(p.maxBufferedBytes);
-      const idleTimeoutMs = normalizeIdleTimeoutMs(p.idleTimeoutMs);
-      const url = hubWsUrl(hub.origin, '/api/device-stream');
-      const agent = hub.pin ? pinnedAgent(hub.pin) : undefined;
-      const streamSocket = new WebSocket(url, {
-        ...(agent && { agent }),
-        headers: {
-          Authorization: 'Bearer ' + hub.token,
-          'X-Pier-Device': this.store.id,
-          'X-Pier-Stream-Ticket': p.ticket,
-        },
-        maxPayload: maxDeviceFrame,
-        handshakeTimeout: 10_000,
-      });
 
-      const abortController = new AbortController();
-      let streamRef: WebSocketDeviceStream | undefined;
-      const stream = await new Promise<WebSocketDeviceStream>((resolve, reject) => {
-        let settled = false;
-        const finish = (err?: Error, opened?: WebSocketDeviceStream) => {
-          if (settled) return;
-          settled = true;
-          streamSocket.off('open', onOpen);
-          streamSocket.off('unexpected-response', onUnexpected);
-          streamSocket.off('error', onError);
-          streamSocket.off('close', onClose);
-          if (err || !opened) {
-            agent?.destroy();
-            try {
-              streamSocket.terminate();
-            } catch {
-              /* ignore */
-            }
-            reject(err ?? new PierError('stream_connect_failed', '数据流连接失败。', 502));
-          } else {
-            resolve(opened);
-          }
-        };
-        const onOpen = () => {
-          // Attach WebSocketDeviceStream synchronously during 'open' so any WebSocket frames
-          // coalesced with the HTTP 101 response (common behind reverse proxies) are buffered
-          // instead of dropped before listeners bind on the next microtask.
-          const opened = new WebSocketDeviceStream({
-            streamId: p.streamId,
-            deviceId: this.store.id,
-            pluginId: p.pluginId,
-            streamType: p.streamType,
-            socket: streamSocket,
-            maxBufferedBytes,
-            idleTimeoutMs,
-            onCleanup: () => {
-              if (streamRef) this.activeStreams.delete(streamRef);
-              agent?.destroy();
-              abortController.abort();
-            },
-          });
-          streamRef = opened;
-          finish(undefined, opened);
-        };
-        const onUnexpected = (_req: unknown, res: { statusCode?: number; resume(): void }) => {
-          const status = res.statusCode ?? 502;
-          res.resume();
-          finish(
-            new PierError(
-              status === 401 || status === 403 ? 'invalid_stream_ticket' : 'stream_connect_failed',
-              `汇总中心拒绝数据流连接（HTTP ${status}）。`,
-              status >= 400 && status <= 599 ? status : 502,
-            ),
-          );
-        };
-        const onError = (err: Error) => {
-          finish(new PierError('stream_connect_failed', err.message || '数据流连接失败。', 502));
-        };
-        const onClose = () => {
-          finish(new PierError('stream_connect_failed', '数据流连接在建立前关闭。', 502));
-        };
-        streamSocket.once('open', onOpen);
-        streamSocket.once('unexpected-response', onUnexpected);
-        streamSocket.once('error', onError);
-        streamSocket.once('close', onClose);
-      });
-
-      if (this.closed || !this.ready) {
-        stream.terminate(4001, 'device link closed');
-        throw new PierError('device_offline', '设备控制链路已中断。', 503);
-      }
-
-      this.activeStreams.add(stream);
-      try {
-        const pending = handler(stream, {
-          pluginId: p.pluginId,
-          streamType: p.streamType,
-          callerPluginId: p.callerPluginId,
-          deviceId: this.store.id,
-          params: validatedParams,
-          signal: abortController.signal,
-        });
-        if (pending && typeof (pending as Promise<void>).catch === 'function') {
-          void (pending as Promise<void>).catch((err) => {
-            this.logFn?.('warn', 'pier.device_node.stream_handler_failed', {
-              plugin: p.pluginId,
-              streamType: p.streamType,
-              error: err instanceof Error ? err.message : String(err),
-            });
-            stream.close(1011, 'stream handler failed');
-          });
-        }
-      } catch (err) {
-        stream.close(1011, 'stream handler failed');
-        throw err;
-      }
-      return { ok: true, streamId: p.streamId };
-    });
-    serve(
-      'create',
-      collaborativeCreationSchema.extend({ session: localSessionId }),
-      async (input) => {
-        const { session: expectedSession, ...creation } = input;
-        if (!this.events) throw new Error('The node event store is required');
-        return createNativeSession(
-          this.service,
-          this.journal,
-          this.events,
-          creation,
-          expectedSession,
-          this.providers,
-        );
+    registerDevicePluginHandlers(serve, {
+      store: this.store,
+      maxStreams: this.maxStreams,
+      activeStreams: this.activeStreams,
+      logFn: this.logFn,
+      isReady: () => !this.closed && this.ready,
+      getPlugins: async () => {
+        await this.ensureNodePlugins();
+        return this.nodePlugins;
       },
-    );
+    });
+    const node = this;
+    registerDeviceSessionHandlers(serve, {
+      service: this.service,
+      journal: this.journal,
+      providers: this.providers,
+      get events() {
+        return node.events;
+      },
+    });
     serve('list', z.object({}).strict(), async () => {
       if (!this.directory) throw new Error('The node session directory is required');
       const catalog = await this.directory.local();
       if (this.rpc === rpc && !this.ready) this.catalogRevision = catalog.revision;
       return catalog.list;
     });
-    serve(
-      'read',
-      session.extend({ recentTurns: historyTurns.optional(), toolBodies: toolBodies.optional() }),
-      async (p) => {
-        if (!this.events) throw new Error('The node event store is required');
-        const options = { recentTurns: p.recentTurns, toolBodies: p.toolBodies };
-        const detail = await this.events.read(p.id, () => this.service.read(p.id, options));
-        if (!detail.replySelection?.permissionMode) {
-          const remembered = await this.journal.sessionPermissionMode(p.id);
-          if (remembered) {
-            return {
-              ...detail,
-              replySelection: { ...detail.replySelection, permissionMode: remembered },
-            };
-          }
-        }
-        return detail;
-      },
-    );
-    serve(
-      'history',
-      session.extend({
-        turns: historyTurns,
-        before: historyCursor,
-        toolBodies: toolBodies.optional(),
-      }),
-      (p) =>
-        this.service.readHistory(p.id, {
-          before: p.before,
-          turns: p.turns,
-          toolBodies: p.toolBodies,
-        }),
-    );
-    serve('toolBody', session.extend({ ref: toolBodyRef }), (p) =>
-      this.service.readToolBody(p.id, p.ref),
-    );
-    serve('live', session, async (p) => {
-      if (!this.events) throw new Error('The node event store is required');
-      await this.service.authorize(p.id);
-      return await this.events.readLive(p.id);
-    });
-    serve('models', session, async (p) => this.service.replyModels(p.id));
-    serve('permissions', session, async (p) => this.service.sessionPermissionModes(p.id));
-    serve(
-      'createModels',
-      z
-        .object({
-          agent: z.string().regex(agentIdPattern),
-          cwd: z.string().min(1).max(4096),
-          provider: z.string().regex(providerIdPattern).optional(),
-        })
-        .strict(),
-      async (p) => {
-        if (p.provider && p.provider !== nativeProviderId) {
-          if (!this.providers) {
-            throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
-          }
-          return this.providers.replyModels(p.provider);
-        }
-        return this.service.createModels(p.agent, p.cwd);
-      },
-    );
-    serve(
-      'permissionModes',
-      z.object({ agent: z.string().regex(agentIdPattern) }).strict(),
-      async (p) => this.service.permissionModes(p.agent),
-    );
-    serve(
-      'providers',
-      z.object({ wireApi: z.enum(providerWireApis).optional() }).strict(),
-      async (p) =>
-        this.providers
-          ? this.providers.list(p.wireApi ? { wireApis: [p.wireApi] } : undefined)
-          : [
-              {
-                id: nativeProviderId,
-                label: '原生（默认）',
-                mode: 'native' as const,
-                hasCredentials: true,
-              },
-            ],
-    );
-    serve('providerDefaults', z.object({}).strict(), async () =>
-      this.providers ? this.providers.getDefaults() : {},
-    );
-    serve(
-      'setProviderDefault',
-      z
-        .object({
-          wireApi: z.enum(providerWireApis),
-          providerId: z.string().regex(providerIdPattern).nullable(),
-        })
-        .strict(),
-      async (p) => {
-        if (!this.providers) {
-          throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
-        }
-        return this.providers.setDefaultForWireApi(p.wireApi, p.providerId);
-      },
-    );
-    serve(
-      'providerModels',
-      z
-        .object({
-          providerId: z.string().regex(providerIdPattern),
-          refresh: z.boolean().optional(),
-        })
-        .strict(),
-      async (p) => {
-        if (!this.providers) {
-          throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
-        }
-        return this.providers.replyModels(p.providerId, { refresh: p.refresh === true });
-      },
-    );
-    serve(
-      'fork',
-      session.extend({
-        text: z.string().max(64000).optional(),
-        requestId,
-        images: imagesSchema,
-        settings: settingsSchema.optional(),
-        pierMcp: z.enum(pierMcpAccessModes).optional(),
-      }),
-      async (p) => {
-        const parentLock = await this.journal.sessionPermissionLock(p.id);
-        let effectiveSettings = p.settings;
-        if (parentLock) {
-          if (
-            p.settings?.permissionMode &&
-            !isPermissionModeWithinCeiling(p.settings.permissionMode, parentLock.maxPermissionMode)
-          ) {
-            throw new PierError(
-              'permission_locked',
-              '源会话已锁定权限上限，Fork 不得突破该上限。',
-              403,
-            );
-          }
-          if (!p.settings?.permissionMode) {
-            effectiveSettings = { ...p.settings, permissionMode: parentLock.maxPermissionMode };
-          }
-        }
-        const prepared = await this.service.prepareFork(p.id, {
-          text: p.text,
-          images: p.images,
-          settings: effectiveSettings,
-          pierMcp: p.pierMcp,
-          requestId: p.requestId,
-        });
-        const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
-        const receipt = await this.journal.dispatch(
-          prepared.session,
-          p.text ?? '',
-          p.requestId,
-          () =>
-            prepared.deliver((forkedId, update) => {
-              void this.events?.stream(
-                { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },
-                p.requestId,
-                update,
-              );
-            }),
-          {
-            cwd: prepared.cwd,
-            kind: 'fork',
-            images: fingerprints,
-            settings: effectiveSettings,
-            creation: true,
-            sourceSession: p.id,
-            pierMcp: p.pierMcp,
-          },
-        );
-        if (parentLock && receipt.sessionId) {
-          await this.journal.lockSessionPermissionMode(
-            receipt.sessionId,
-            parentLock.maxPermissionMode,
-          );
-        }
-        return receipt;
-      },
-    );
-    serve('html', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({
-      html: await this.service.readHtml(p.id, p.key),
-    }));
-    serve('image', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({
-      data: Buffer.from(await this.service.readImage(p.id, p.key)).toString('base64'),
-    }));
-    serve('readArtifact', session.extend({ path: z.string().min(1).max(4096) }), async (p) =>
-      this.service.readArtifact(p.id, p.path),
-    );
-    serve(
-      'send',
-      session.extend({
-        delivery: z
-          .strictObject({
-            mode: z.enum(['steer', 'queue']),
-            turnId: z.string().min(1).max(256),
-          })
-          .optional(),
-        text: z.string().max(64000),
-        requestId,
-        images: imagesSchema,
-        settings: settingsSchema.optional(),
-      }),
-      async (p: {
-        id: string;
-        text: string;
-        requestId: string;
-        images?: ReplyImage[];
-        settings?: ReplySettings;
-        delivery?: TurnDelivery;
-      }) => {
-        if (!p.text.trim() && !p.images?.length)
-          throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
-        const lock = await this.journal.sessionPermissionLock(p.id);
-        if (
-          lock &&
-          p.settings?.permissionMode &&
-          !isPermissionModeWithinCeiling(p.settings.permissionMode, lock.maxPermissionMode)
-        ) {
-          throw new PierError(
-            'permission_locked',
-            '该会话已锁定权限上限，禁止超出锁定权限模式。',
-            403,
-          );
-        }
-        const rememberedPermission =
-          p.delivery || p.settings?.permissionMode
-            ? undefined
-            : await this.journal.sessionPermissionMode(p.id);
-        const effectivePermission =
-          p.settings?.permissionMode ??
-          (lock
-            ? rememberedPermission &&
-              isPermissionModeWithinCeiling(rememberedPermission, lock.maxPermissionMode)
-              ? rememberedPermission
-              : lock.maxPermissionMode
-            : rememberedPermission);
-        const effectiveSettings =
-          !p.delivery && effectivePermission
-            ? { ...p.settings, permissionMode: effectivePermission }
-            : p.settings;
-        const prepared = await this.service.prepareSend(
-          p.id,
-          p.text,
-          p.images,
-          effectiveSettings,
-          p.requestId,
-          p.delivery,
-        );
-        const images = p.images?.length ? await validateReplyImages(p.images) : undefined;
-        if (!this.events) throw new Error('The node event store is required');
-        const events = this.events;
-        return this.journal.dispatch(
-          p.id,
-          p.text,
-          p.requestId,
-          () =>
-            prepared.deliver((update) => {
-              void events.stream(
-                { id: p.id, cwd: prepared.cwd, agent: prepared.agent },
-                p.requestId,
-                update,
-              );
-            }),
-          {
-            cwd: prepared.cwd,
-            kind: 'message',
-            images,
-            settings: effectiveSettings,
-            delivery: p.delivery,
-          },
-        );
-      },
-    );
-    serve(
-      'interrupt',
-      session.extend({ turnId: z.string().min(1).max(256), requestId }),
-      async (p) => {
-        const prepared = await this.service.prepareInterrupt(p.id, p.turnId);
-        return this.journal.dispatch(p.id, p.turnId, p.requestId, prepared.deliver, {
-          cwd: prepared.cwd,
-          kind: 'interrupt',
-        });
-      },
-    );
-    serve('question', z.looseObject({ id: localSessionId }), async ({ id, ...body }) => {
-      const { requestId, ...response } = parseQuestionSubmission(body);
-      return answerNativeQuestion(this.service, this.journal, id, requestId, response);
-    });
-    serve('inspect', session, async (p) => this.service.inspectApprovals(p.id));
-    serve(
-      'decision',
-      session.extend({
-        key: z.string().min(1).max(4096),
-        decision: z.enum(['accept', 'decline']),
-        requestId,
-      }),
-      async (p) => {
-        const lock = await this.journal.sessionPermissionLock(p.id);
-        if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && p.decision === 'accept') {
-          throw new PierError(
-            'permission_locked',
-            '该会话已锁定为只读权限上限，禁止批准提权或写入操作。',
-            403,
-          );
-        }
-        const prepared = await this.service.prepareDecision(p.id, p.key, p.decision);
-        return this.journal.dispatch(
-          p.id,
-          JSON.stringify([p.key, p.decision]),
-          p.requestId,
-          prepared.deliver,
-          { cwd: prepared.cwd, kind: 'approval' },
-        );
-      },
-    );
-    serve('operation', z.object({ requestId }).strict(), async (p) =>
-      this.journal.operation(p.requestId, (id, cwd) => this.service.authorizeRecord(id, cwd)),
-    );
   }
   async close() {
     this.closed = true;

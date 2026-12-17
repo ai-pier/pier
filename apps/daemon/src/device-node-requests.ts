@@ -1,0 +1,408 @@
+import {
+  agentIdPattern,
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
+  pierMcpAccessModes,
+  PierError,
+  nativeProviderId,
+  providerIdPattern,
+  providerWireApis,
+  type ReplyImage,
+  type ReplySettings,
+  type TurnDelivery,
+} from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import { z } from 'zod';
+import type { EventStorage } from './storage/event-types.ts';
+import type { JournalStorage } from './storage/types.ts';
+import type { ProviderStore } from './provider-store.ts';
+import { validateReplyImages } from './reply-images.ts';
+import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
+import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
+import {
+  connection,
+  historyCursor,
+  historyTurns,
+  imagesSchema,
+  localSessionId,
+  requestId,
+  rpcError,
+  settingsSchema,
+  toolBodies,
+  toolBodyRef,
+} from './device-wire.ts';
+import { annotateSession } from './session-annotations.ts';
+
+export function deviceRequestHandler(rpc: ReturnType<typeof connection>) {
+  const serve = <T>(name: string, schema: z.ZodType<T>, handler: (args: T) => Promise<unknown>) => {
+    rpc.onRequest(name, async (input: unknown) => {
+      const parsed = schema.safeParse(input);
+      if (!parsed.success)
+        throw rpcError(new PierError('invalid_request', '设备请求格式无效。', 400));
+      try {
+        return await handler(parsed.data);
+      } catch (error) {
+        throw rpcError(error);
+      }
+    });
+  };
+
+  return serve;
+}
+export type DeviceRequestHandler = ReturnType<typeof deviceRequestHandler>;
+
+export function registerDeviceSessionHandlers(
+  serve: DeviceRequestHandler,
+  node: {
+    service: PierService;
+    journal: JournalStorage;
+    providers?: ProviderStore;
+    readonly events?: EventStorage;
+  },
+) {
+  const session = z.object({ id: localSessionId }).strict();
+  serve(
+    'create',
+    collaborativeCreationSchema.extend({ session: localSessionId }),
+    async (input) => {
+      const { session: expectedSession, ...creation } = input;
+      if (!node.events) throw new Error('The node event store is required');
+      return createNativeSession(
+        node.service,
+        node.journal,
+        node.events,
+        creation,
+        expectedSession,
+        node.providers,
+      );
+    },
+  );
+  serve(
+    'read',
+    session.extend({ recentTurns: historyTurns.optional(), toolBodies: toolBodies.optional() }),
+    async (p) => {
+      if (!node.events) throw new Error('The node event store is required');
+      const options = { recentTurns: p.recentTurns, toolBodies: p.toolBodies };
+      const detail = await node.events.read(p.id, () => node.service.read(p.id, options));
+      const [remembered, isolation] = await Promise.all([
+        !detail.replySelection?.permissionMode
+          ? node.journal.sessionPermissionMode(p.id)
+          : undefined,
+        node.journal.sessionIsolation(p.id),
+      ]);
+      const nextSession = annotateSession(detail.session, isolation);
+      const nextReplySelection = remembered
+        ? { ...detail.replySelection, permissionMode: remembered }
+        : detail.replySelection;
+      if (nextSession === detail.session && nextReplySelection === detail.replySelection) {
+        return detail;
+      }
+      return {
+        ...detail,
+        session: nextSession,
+        ...(nextReplySelection && { replySelection: nextReplySelection }),
+      };
+    },
+  );
+  serve(
+    'history',
+    session.extend({
+      turns: historyTurns,
+      before: historyCursor,
+      toolBodies: toolBodies.optional(),
+    }),
+    (p) =>
+      node.service.readHistory(p.id, {
+        before: p.before,
+        turns: p.turns,
+        toolBodies: p.toolBodies,
+      }),
+  );
+  serve('toolBody', session.extend({ ref: toolBodyRef }), (p) =>
+    node.service.readToolBody(p.id, p.ref),
+  );
+  serve('live', session, async (p) => {
+    if (!node.events) throw new Error('The node event store is required');
+    await node.service.authorize(p.id);
+    return await node.events.readLive(p.id);
+  });
+  serve('models', session, async (p) => node.service.replyModels(p.id));
+  serve('permissions', session, async (p) => node.service.sessionPermissionModes(p.id));
+  serve(
+    'createModels',
+    z
+      .object({
+        agent: z.string().regex(agentIdPattern),
+        cwd: z.string().min(1).max(4096),
+        provider: z.string().regex(providerIdPattern).optional(),
+      })
+      .strict(),
+    async (p) => {
+      if (p.provider && p.provider !== nativeProviderId) {
+        if (!node.providers) {
+          throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
+        }
+        return node.providers.replyModels(p.provider);
+      }
+      return node.service.createModels(p.agent, p.cwd);
+    },
+  );
+  serve(
+    'permissionModes',
+    z.object({ agent: z.string().regex(agentIdPattern) }).strict(),
+    async (p) => node.service.permissionModes(p.agent),
+  );
+  serve(
+    'providers',
+    z.object({ wireApi: z.enum(providerWireApis).optional() }).strict(),
+    async (p) =>
+      node.providers
+        ? node.providers.list(p.wireApi ? { wireApis: [p.wireApi] } : undefined)
+        : [
+            {
+              id: nativeProviderId,
+              label: '原生（默认）',
+              mode: 'native' as const,
+              hasCredentials: true,
+            },
+          ],
+  );
+  serve('providerDefaults', z.object({}).strict(), async () =>
+    node.providers ? node.providers.getDefaults() : {},
+  );
+  serve(
+    'setProviderDefault',
+    z
+      .object({
+        wireApi: z.enum(providerWireApis),
+        providerId: z.string().regex(providerIdPattern).nullable(),
+      })
+      .strict(),
+    async (p) => {
+      if (!node.providers) {
+        throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
+      }
+      return node.providers.setDefaultForWireApi(p.wireApi, p.providerId);
+    },
+  );
+  serve(
+    'providerModels',
+    z
+      .object({
+        providerId: z.string().regex(providerIdPattern),
+        refresh: z.boolean().optional(),
+      })
+      .strict(),
+    async (p) => {
+      if (!node.providers) {
+        throw new PierError('provider_unavailable', '此节点未启用模型通道管理。', 409);
+      }
+      return node.providers.replyModels(p.providerId, { refresh: p.refresh === true });
+    },
+  );
+  serve(
+    'fork',
+    session.extend({
+      text: z.string().max(64000).optional(),
+      requestId,
+      images: imagesSchema,
+      settings: settingsSchema.optional(),
+      pierMcp: z.enum(pierMcpAccessModes).optional(),
+    }),
+    async (p) => {
+      const parentLock = await node.journal.sessionPermissionLock(p.id);
+      let effectiveSettings = p.settings;
+      if (parentLock) {
+        if (
+          p.settings?.permissionMode &&
+          !isPermissionModeWithinCeiling(p.settings.permissionMode, parentLock.maxPermissionMode)
+        ) {
+          throw new PierError(
+            'permission_locked',
+            '源会话已锁定权限上限，Fork 不得突破该上限。',
+            403,
+          );
+        }
+        if (!p.settings?.permissionMode) {
+          effectiveSettings = { ...p.settings, permissionMode: parentLock.maxPermissionMode };
+        }
+      }
+      const prepared = await node.service.prepareFork(p.id, {
+        text: p.text,
+        images: p.images,
+        settings: effectiveSettings,
+        pierMcp: p.pierMcp,
+        requestId: p.requestId,
+      });
+      const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
+      const receipt = await node.journal.dispatch(
+        prepared.session,
+        p.text ?? '',
+        p.requestId,
+        () =>
+          prepared.deliver((forkedId, update) => {
+            void node.events?.stream(
+              { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },
+              p.requestId,
+              update,
+            );
+          }),
+        {
+          cwd: prepared.cwd,
+          kind: 'fork',
+          images: fingerprints,
+          settings: effectiveSettings,
+          creation: true,
+          sourceSession: p.id,
+          pierMcp: p.pierMcp,
+        },
+      );
+      if (parentLock && receipt.sessionId) {
+        await node.journal.lockSessionPermissionMode(
+          receipt.sessionId,
+          parentLock.maxPermissionMode,
+        );
+      }
+      return receipt;
+    },
+  );
+  serve('html', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({
+    html: await node.service.readHtml(p.id, p.key),
+  }));
+  serve('image', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({
+    data: Buffer.from(await node.service.readImage(p.id, p.key)).toString('base64'),
+  }));
+  serve('readArtifact', session.extend({ path: z.string().min(1).max(4096) }), async (p) =>
+    node.service.readArtifact(p.id, p.path),
+  );
+  serve(
+    'send',
+    session.extend({
+      delivery: z
+        .strictObject({
+          mode: z.enum(['steer', 'queue']),
+          turnId: z.string().min(1).max(256),
+        })
+        .optional(),
+      text: z.string().max(64000),
+      requestId,
+      images: imagesSchema,
+      settings: settingsSchema.optional(),
+    }),
+    async (p: {
+      id: string;
+      text: string;
+      requestId: string;
+      images?: ReplyImage[];
+      settings?: ReplySettings;
+      delivery?: TurnDelivery;
+    }) => {
+      if (!p.text.trim() && !p.images?.length)
+        throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
+      const lock = await node.journal.sessionPermissionLock(p.id);
+      if (
+        lock &&
+        p.settings?.permissionMode &&
+        !isPermissionModeWithinCeiling(p.settings.permissionMode, lock.maxPermissionMode)
+      ) {
+        throw new PierError(
+          'permission_locked',
+          '该会话已锁定权限上限，禁止超出锁定权限模式。',
+          403,
+        );
+      }
+      const rememberedPermission =
+        p.delivery || p.settings?.permissionMode
+          ? undefined
+          : await node.journal.sessionPermissionMode(p.id);
+      const effectivePermission =
+        p.settings?.permissionMode ??
+        (lock
+          ? rememberedPermission &&
+            isPermissionModeWithinCeiling(rememberedPermission, lock.maxPermissionMode)
+            ? rememberedPermission
+            : lock.maxPermissionMode
+          : rememberedPermission);
+      const effectiveSettings =
+        !p.delivery && effectivePermission
+          ? { ...p.settings, permissionMode: effectivePermission }
+          : p.settings;
+      const prepared = await node.service.prepareSend(
+        p.id,
+        p.text,
+        p.images,
+        effectiveSettings,
+        p.requestId,
+        p.delivery,
+      );
+      const images = p.images?.length ? await validateReplyImages(p.images) : undefined;
+      if (!node.events) throw new Error('The node event store is required');
+      const events = node.events;
+      return node.journal.dispatch(
+        p.id,
+        p.text,
+        p.requestId,
+        () =>
+          prepared.deliver((update) => {
+            void events.stream(
+              { id: p.id, cwd: prepared.cwd, agent: prepared.agent },
+              p.requestId,
+              update,
+            );
+          }),
+        {
+          cwd: prepared.cwd,
+          kind: 'message',
+          images,
+          settings: effectiveSettings,
+          delivery: p.delivery,
+        },
+      );
+    },
+  );
+  serve(
+    'interrupt',
+    session.extend({ turnId: z.string().min(1).max(256), requestId }),
+    async (p) => {
+      const prepared = await node.service.prepareInterrupt(p.id, p.turnId);
+      return node.journal.dispatch(p.id, p.turnId, p.requestId, prepared.deliver, {
+        cwd: prepared.cwd,
+        kind: 'interrupt',
+      });
+    },
+  );
+  serve('question', z.looseObject({ id: localSessionId }), async ({ id, ...body }) => {
+    const { requestId, ...response } = parseQuestionSubmission(body);
+    return answerNativeQuestion(node.service, node.journal, id, requestId, response);
+  });
+  serve('inspect', session, async (p) => node.service.inspectApprovals(p.id));
+  serve(
+    'decision',
+    session.extend({
+      key: z.string().min(1).max(4096),
+      decision: z.enum(['accept', 'decline']),
+      requestId,
+    }),
+    async (p) => {
+      const lock = await node.journal.sessionPermissionLock(p.id);
+      if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && p.decision === 'accept') {
+        throw new PierError(
+          'permission_locked',
+          '该会话已锁定为只读权限上限，禁止批准提权或写入操作。',
+          403,
+        );
+      }
+      const prepared = await node.service.prepareDecision(p.id, p.key, p.decision);
+      return node.journal.dispatch(
+        p.id,
+        JSON.stringify([p.key, p.decision]),
+        p.requestId,
+        prepared.deliver,
+        { cwd: prepared.cwd, kind: 'approval' },
+      );
+    },
+  );
+  serve('operation', z.object({ requestId }).strict(), async (p) =>
+    node.journal.operation(p.requestId, (id, cwd) => node.service.authorizeRecord(id, cwd)),
+  );
+}

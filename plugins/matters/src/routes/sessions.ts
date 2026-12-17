@@ -123,6 +123,36 @@ export function registerSessionRoutes(
     },
   );
 
+  async function readableBinding(req: unknown, sessionId: string) {
+    const binding = await store.getBinding(sessionId);
+    if (!binding) {
+      assertNoMatterGrant(req);
+      return;
+    }
+    await assertMatterAccess(req, 'read', await store.requireMatter(binding.matterId));
+    return binding;
+  }
+
+  api.get<{ Params: { sessionId: string } }>(
+    '/matters/sessions/:sessionId/role',
+    { schema: { params: sessionIdParams } },
+    async (req) => {
+      const binding = await readableBinding(req, req.params.sessionId);
+      if (!binding) return { role: 'standalone' as const };
+      const delegated =
+        (
+          await store.listDelegations({
+            childSessionId: req.params.sessionId,
+            onlyOpen: true,
+          })
+        ).length > 0;
+      return {
+        role: binding.role === 'coordinator' ? 'coordinator' : 'member',
+        ...(delegated && { delegated: true }),
+      };
+    },
+  );
+
   api.get<{ Params: { sessionId: string }; Querystring: RosterQuery }>(
     '/matters/sessions/:sessionId/context',
     {
@@ -132,12 +162,8 @@ export function registerSessionRoutes(
       },
     },
     async (req) => {
-      const binding = await store.getBinding(req.params.sessionId);
-      if (!binding) {
-        assertNoMatterGrant(req);
-        return { bound: false, sessionId: req.params.sessionId };
-      }
-      await assertMatterAccess(req, 'read', await store.requireMatter(binding.matterId));
+      const binding = await readableBinding(req, req.params.sessionId);
+      if (!binding) return { bound: false, sessionId: req.params.sessionId };
       const context = await buildMatterContext(
         binding.matterId,
         req.params.sessionId,

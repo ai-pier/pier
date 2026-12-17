@@ -65,9 +65,18 @@ export type {
   PluginManagementIssue,
 };
 
-export const builtinPluginAliases = {
+const builtinGroupingAliases = {
   matters: '@ai-pier/plugin-matters',
   'matters-next': '@ai-pier/plugin-matters-next',
+};
+
+// Retire this adapter once all supported built-in versions declare session-grouping.
+export function isBuiltinGroupingPlugin(id: string) {
+  return Object.hasOwn(builtinGroupingAliases, id);
+}
+
+export const builtinPluginAliases = {
+  ...builtinGroupingAliases,
   terminal: '@ai-pier/plugin-terminal',
   preview: '@ai-pier/plugin-preview',
   usage: '@ai-pier/plugin-usage',

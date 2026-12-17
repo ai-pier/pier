@@ -9,6 +9,7 @@ import {
 } from '@ai-pier/core';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
+import { annotateSession } from '../session-annotations.ts';
 import type { ServerRuntime } from '../server.ts';
 export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
   async function applyRememberedPermissionMode(
@@ -74,15 +75,7 @@ export function createSessionState({ service, hub, journal, events, directory }:
       journal.sessionTitle(sessionId),
       archiveScope !== undefined && journal.isSessionArchived(sessionId, archiveScope),
     ]);
-    if (!meta && !lock && customTitle === undefined && !archived) return session;
-    return {
-      ...session,
-      ...(archived && { archived: true }),
-      ...(customTitle !== undefined && { title: customTitle, customTitle }),
-      ...(meta && { visibility: meta.visibility }),
-      ...(meta?.ephemeral && { ephemeral: true }),
-      ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
-    };
+    return annotateSession(session, meta, lock, customTitle, archived);
   }
 
   async function withRememberedPermission(

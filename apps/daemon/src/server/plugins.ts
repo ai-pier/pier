@@ -31,6 +31,7 @@ export async function registerPluginRoutes(
     extensionHost,
     requestAsRoutes,
     syncWorkspaceInfo,
+    publishWorkspaceInfo,
     pluginBindings,
   }: ServerContext,
 ) {
@@ -132,6 +133,7 @@ export async function registerPluginRoutes(
       }
     });
   }
+  publishWorkspaceInfo();
   for (const wsReg of extensionWebSocketRegistrations) {
     pluginWsRoutes.set(wsReg.fullUrl, wsReg);
     api.get(wsReg.path, { websocket: true }, (socket, req) => {

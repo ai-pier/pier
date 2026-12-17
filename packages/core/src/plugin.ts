@@ -389,7 +389,7 @@ export interface PierPluginServerHost {
   readonly options: Readonly<Record<string, unknown>>;
   /** Current workspace identity and role (`hub` or paired `node`). */
   workspace(): PluginWorkspaceInfo;
-  /** Subscribe to runtime workspace role transitions (join/leave hub). */
+  /** Subscribe to workspace changes, including role and session grouping plugin changes. */
   onWorkspaceChange(listener: (ws: PluginWorkspaceInfo) => void): () => void;
   /** Derive a durable workspace subject reference from an authenticated request (never guests or webhooks). */
   captureSubject(request: unknown): PluginSubject | undefined;

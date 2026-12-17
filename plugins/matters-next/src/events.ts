@@ -6,7 +6,8 @@ export function emitDelegation(
   d: Delegation,
   event:
     | { type: 'delegation.dispatched'; agent?: string; provider?: string; isMixedRuntime?: boolean }
-    | { type: 'delegation.followup' },
+    | { type: 'delegation.followup' }
+    | { type: 'delegation.escalated' },
 ) {
   host.emitPluginEvent({
     type: event.type,
@@ -17,15 +18,16 @@ export function emitDelegation(
       delegationId: d.id,
       childSessionId: d.childSessionId,
       supervisorSessionId: d.supervisorSessionId,
-      maxAutoRounds: d.maxAutoRounds,
-      ...(event.type === 'delegation.followup'
-        ? { round: d.autoRounds }
-        : {
-            ...(event.agent && { agent: event.agent }),
-            ...(event.provider && { provider: event.provider }),
-            ...(event.isMixedRuntime !== undefined && { isMixedRuntime: event.isMixedRuntime }),
-            isCrossDevice: !!d.deviceId,
-          }),
+      ...(event.type === 'delegation.escalated'
+        ? { escalationRevision: d.escalation?.escalationRevision ?? d.reviewRev }
+        : { maxAutoRounds: d.maxAutoRounds }),
+      ...(event.type === 'delegation.followup' && { round: d.autoRounds }),
+      ...(event.type === 'delegation.dispatched' && {
+        ...(event.agent && { agent: event.agent }),
+        ...(event.provider && { provider: event.provider }),
+        ...(event.isMixedRuntime !== undefined && { isMixedRuntime: event.isMixedRuntime }),
+        isCrossDevice: !!d.deviceId,
+      }),
     },
   });
 }

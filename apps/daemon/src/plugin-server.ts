@@ -40,6 +40,7 @@ import { normalizePublicBasePath } from './config.ts';
 import { agentToolCalls, pluginSubscriptions } from './plugin-observers.ts';
 import {
   formatPluginRemediationHint,
+  isBuiltinGroupingPlugin,
   pluginConflictFailure,
   validatePlugin,
   type PluginLoadFailure,
@@ -225,6 +226,7 @@ export function pluginServer(
   const staticBasePath = normalizePublicBasePath(options?.publicBasePath);
   const trustForwardedPrefix = options?.trustForwardedPrefix === true;
   const summaries: PierPluginSummary[] = [];
+  let groupingPluginId: string | undefined;
   const failuresList: PluginLoadFailure[] = [];
   const assets = new Map<string, NonNullable<PierPlugin['web']>>();
   const userEnabledPlugins = new Set<string>();
@@ -400,6 +402,12 @@ export function pluginServer(
             }),
           });
           active.push(plugin);
+          const declaresGrouping = plugin.exclusiveCapabilities?.includes('session-grouping');
+          if (declaresGrouping || isBuiltinGroupingPlugin(id)) {
+            if (!declaresGrouping)
+              api.log.warn({ pluginId: id }, 'pier.plugin.legacy_session_grouping');
+            groupingPluginId = id;
+          }
           closers.push({ id, unsubscribe: subscriptions.close, close: () => handle?.close?.() });
         } catch (error) {
           subscriptions.close();
@@ -562,10 +570,14 @@ export function pluginServer(
     loadedIds(): string[] {
       return summaries.map((s) => s.id);
     },
+    sessionGroupingPluginId(): string | undefined {
+      return groupingPluginId;
+    },
     failures(): readonly PluginLoadFailure[] {
       return [...failuresList];
     },
     unsubscribe(pluginId: string) {
+      if (groupingPluginId === pluginId) groupingPluginId = undefined;
       closers.find((entry) => entry.id === pluginId)?.unsubscribe();
     },
     async close(api: FastifyInstance) {

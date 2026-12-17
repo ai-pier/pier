@@ -6,6 +6,7 @@ import {
   PierError,
   historyLimits,
   nativeIdPattern,
+  sessionVisibilities,
 } from '@ai-pier/core';
 import {
   pluginIdPattern,
@@ -125,6 +126,8 @@ export const sessionSchema = z
     title: z.string().max(10000),
     cwd: z.string().max(4096),
     updatedAt: z.string().max(100),
+    visibility: z.enum(sessionVisibilities).optional(),
+    ephemeral: z.boolean().optional(),
     activity: z
       .object({
         state: z.enum([
