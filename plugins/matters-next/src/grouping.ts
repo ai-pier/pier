@@ -2,8 +2,9 @@ import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { PierError, type PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import { parse, routeSchema, type MatterSettings, type Route } from './model.ts';
+import { parse, routeSchema, type Delegation, type MatterSettings, type Route } from './model.ts';
 import type { MattersStore } from './store.ts';
+import { emitDelegation } from './events.ts';
 import { gitCommonDir } from './worktree.ts';
 
 export interface ProjectRoot {
@@ -269,7 +270,8 @@ export class Grouping {
       )
         throw new PierError('invalid_target', '目标会话不可用。', 409);
     }
-    return this.store.transaction(() => {
+    let delegation: Delegation | undefined;
+    const result = this.store.transaction(() => {
       const i = this.byRequest(initial.requestId);
       if (
         i.inputRev !== initial.inputRev ||
@@ -310,10 +312,12 @@ export class Grouping {
         i.duplicateSessionId = choice.duplicateSessionId;
         i.targetMatterId = matterId;
       } else {
-        this.bind(i, i.sessionId, choice);
+        delegation = this.bind(i, i.sessionId, choice);
       }
       return this.store.saveIntake(i);
     });
+    if (delegation) emitDelegation(this.host, delegation, { type: 'delegation.dispatched' });
+    return result;
   }
 
   private bind(i: IntakeRecord, sessionId: string, choice: Route) {
@@ -365,6 +369,7 @@ export class Grouping {
         { cwd: i.cwd },
       );
       i.createdDelegationId = d.id;
+      return d;
     }
   }
 

@@ -3,40 +3,27 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
-import { hasIconName, Icon } from './Icon.tsx';
+import { Icon } from './Icon.tsx';
 import { PluginSlot, usePlugins } from './plugin-host.ts';
 
-interface PluginIssue {
-  error: string;
-  hint?: string;
-  stage?: string;
+import type {
+  PluginManagementEntry as PluginEntry,
+  PluginManagementInventory as Inventory,
+} from '../../daemon/src/plugin-management.ts';
+import { PluginSourcesPanel } from './PluginSourcesPanel.tsx';
+import { PluginRow } from './PluginRow.tsx';
+
+interface Request {
+  path: string;
+  method?: 'DELETE';
+  body?: object;
+  revision?: string;
+  onSuccess?: () => void;
 }
 
-interface PluginEntry {
-  id: string;
-  name: string;
-  version?: string;
-  description?: string;
-  conflicts?: readonly string[];
-  exclusiveCapabilities?: readonly string[];
-  conflictingInstalledIds?: readonly string[];
-  display?: { icon: string; name: string; zh: string; en: string };
-  installed: boolean;
-  active: boolean;
-  managed: boolean;
-  official: boolean;
-  hasServer?: boolean;
-  hasWeb?: boolean;
-  hasNode?: boolean;
-  cliOnly?: boolean;
-  commands?: readonly string[];
-  issue?: PluginIssue;
-}
-
-interface Inventory {
-  plugins: PluginEntry[];
-  restartRequired: boolean;
-  issues?: PluginIssue[];
+export interface Controls {
+  busy: boolean;
+  submit: (request: Request) => void;
 }
 
 type InventoryResult = { kind: 'ok'; data: Inventory } | { kind: 'unavailable'; status: 403 | 404 };
@@ -48,11 +35,10 @@ const queryKey = ['plugin-management'];
 const isInstalled = (p: PluginEntry) => p.installed || (p.active && !p.managed) || Boolean(p.issue);
 
 export function PluginManager({ api }: { api: PierClient }) {
-  const { isEn, locale, pick } = useLocale();
+  const { isEn, pick } = useLocale();
   const host = usePlugins();
   const cache = useQueryClient();
   const [editing, setEditing] = useState('');
-  const [confirming, setConfirming] = useState<PluginEntry>();
   const busy = useIsMutating({ mutationKey: queryKey }) > 0;
   const inventory = useQuery({
     queryKey,
@@ -68,6 +54,11 @@ export function PluginManager({ api }: { api: PierClient }) {
       }
     },
     retry: false,
+    refetchInterval: (query) =>
+      query.state.data?.kind === 'ok' &&
+      query.state.data.data.sources?.some((source) => source.enabled)
+        ? 15 * 60_000
+        : false,
   });
   const managementUnavailable = inventory.data?.kind === 'unavailable';
   const visiblePlugins = useQuery({
@@ -78,29 +69,22 @@ export function PluginManager({ api }: { api: PierClient }) {
   });
   const change = useMutation({
     mutationKey: queryKey,
-    mutationFn: ({
-      plugin,
-      replaceConflicts,
-    }: {
-      plugin: PluginEntry;
-      replaceConflicts?: boolean;
-    }) =>
-      api.requestJson<Inventory>(
-        '/api/plugin-management/' +
-          encodeURIComponent(plugin.id) +
-          (plugin.installed ? '/remove' : '/install'),
-        !plugin.installed && replaceConflicts
-          ? {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ replaceConflicts: true }),
-            }
-          : { method: 'POST' },
-      ),
+    mutationFn: ({ path, method, body, revision }: Request) =>
+      api.requestJson<Inventory>('/api/plugin-management/' + path, {
+        method: method ?? 'POST',
+        headers: {
+          ...(body && { 'Content-Type': 'application/json' }),
+          ...(revision && { 'If-Match': '"' + revision + '"' }),
+        },
+        body: body && JSON.stringify(body),
+      }),
     onMutate: () => cache.cancelQueries({ queryKey }),
-    onSuccess: (next) => cache.setQueryData<InventoryResult>(queryKey, { kind: 'ok', data: next }),
-    onSettled: () => setConfirming(undefined),
+    onSuccess: (next, request) => {
+      cache.setQueryData<InventoryResult>(queryKey, { kind: 'ok', data: next });
+      request.onSuccess?.();
+    },
   });
+  const controls = { busy, submit: change.mutate };
 
   if (inventory.isPending)
     return <div role="status">{isEn ? 'Loading plugins…' : '正在加载插件…'}</div>;
@@ -207,10 +191,10 @@ export function PluginManager({ api }: { api: PierClient }) {
     );
   }
 
-  const { plugins, restartRequired, issues } = inventory.data.data;
+  const { plugins, sources, restartRequired, issues } = inventory.data.data;
   const configurable = (p: PluginEntry) =>
     p.active && isInstalled(p) && !p.issue && host.hasSlot('settings.plugin', p.id);
-  const selected = plugins.find((p) => p.id === editing && configurable(p));
+  const selected = plugins.find((p) => p.id === editing && isInstalled(p));
   if (selected) {
     return (
       <>
@@ -227,177 +211,33 @@ export function PluginManager({ api }: { api: PierClient }) {
             {selected.display?.name ?? selected.name} {isEn ? 'settings' : '配置'}
           </h2>
         </div>
-        <PluginSlot name="settings.plugin" pluginId={selected.id} context={{ isEn }} />
+        {configurable(selected) ? (
+          <PluginSlot name="settings.plugin" pluginId={selected.id} context={{ isEn }} />
+        ) : (
+          <div className="plugin-manager">
+            <p>
+              {pick(
+                '此插件当前没有可用的设置面板。可在主机的 plugins.json 中编辑此条目的 options。',
+                'No settings panel is active. Edit this plugin’s options in plugins.json on the host.',
+              )}
+            </p>
+            <code>{selected.id}</code>
+          </div>
+        )}
       </>
     );
   }
 
   function row(p: PluginEntry) {
-    const name = p.display?.name ?? p.name;
-    const description = p.display?.[locale] ?? p.description;
-    const iconName = hasIconName(p.display?.icon) ? p.display.icon : 'layers';
-    const confirm = p.managed && p.id === confirming?.id && p.installed === confirming.installed;
-    const action = p.installed ? pick('卸载', 'Uninstall') : pick('安装', 'Install');
-    const cliReady = Boolean(p.cliOnly && isInstalled(p) && !p.issue);
-    const conflictIds = !p.installed ? (p.conflictingInstalledIds ?? []) : [];
-    const conflictEntries = conflictIds.map((id) => plugins.find((item) => item.id === id));
-    const conflictNames = conflictIds.map((id, idx) => {
-      const target = conflictEntries[idx];
-      return target?.display?.name ?? target?.name ?? id;
-    });
-    const unmanagedConflictNames = conflictIds.flatMap((id, idx) => {
-      const target = conflictEntries[idx];
-      return target && !target.managed ? [conflictNames[idx]] : [];
-    });
-    const hasConflict = conflictNames.length > 0;
-    const hasUnmanagedConflict = unmanagedConflictNames.length > 0;
     return (
-      <li key={p.id} data-testid={'plugin-' + p.id} className="plugin-item">
-        <div className="plugin-summary">
-          <Icon name={iconName} size={17} />
-          <div>
-            <div className="plugin-title-row">
-              <strong>{name}</strong>
-              {p.version && <small>{p.version}</small>}
-              {p.issue && (
-                <span className="plugin-badge is-error">
-                  {pick('启动隔离 · 存在故障', 'Isolated · Load failed')}
-                </span>
-              )}
-              {cliReady && (
-                <span className="plugin-badge is-active">
-                  {pick('已启用 · CLI / Skill', 'Enabled · CLI / Skill')}
-                </span>
-              )}
-              {hasConflict && (
-                <span className="plugin-badge is-conflict">
-                  {pick(
-                    '与 ' + conflictNames.join('、') + ' 互斥',
-                    'Replaces ' + conflictNames.join(', '),
-                  )}
-                </span>
-              )}
-            </div>
-            {description ? (
-              <p>{description}</p>
-            ) : (
-              cliReady &&
-              p.commands &&
-              p.commands.length > 0 && (
-                <p>
-                  {pick('CLI 命令：', 'CLI commands: ')}
-                  {p.commands.map((cmd) => 'pier ' + cmd).join(' · ')}
-                </p>
-              )
-            )}
-            {p.issue ? (
-              <div className="plugin-issue" role="alert">
-                <Icon name="alert" size={14} />
-                <div>
-                  <span>{p.issue.error}</span>
-                  {p.issue.hint && <small>{p.issue.hint}</small>}
-                </div>
-              </div>
-            ) : cliReady ? (
-              !p.managed && <small>{pick('由外部配置管理', 'Managed externally')}</small>
-            ) : !p.managed ? (
-              <small>
-                {isInstalled(p)
-                  ? p.installed && !p.active
-                    ? pick(
-                        '重启后启用 · 由外部配置管理',
-                        'Starts after restart · Managed externally',
-                      )
-                    : pick('由外部配置管理', 'Managed externally')
-                  : pick('当前安装包未提供此插件', 'Unavailable in this distribution')}
-              </small>
-            ) : (
-              p.installed !== p.active && (
-                <small>
-                  {p.installed
-                    ? pick('重启后启用', 'Starts after restart')
-                    : pick('重启后卸载', 'Stops after restart')}
-                </small>
-              )
-            )}
-          </div>
-        </div>
-        {confirm ? (
-          <div
-            className={'plugin-confirm' + (hasConflict ? ' is-conflict' : '')}
-            data-testid={hasConflict ? 'plugin-conflict-confirm' : undefined}
-          >
-            {busy ? (
-              <span role="status">{isEn ? 'Updating plugin…' : '正在更新插件…'}</span>
-            ) : (
-              <>
-                <span>
-                  {hasUnmanagedConflict
-                    ? isEn
-                      ? `Cannot switch automatically: ${unmanagedConflictNames.join(', ')} is managed externally. Remove it from its external configuration first, then install ${name}.`
-                      : `无法自动切换：冲突插件（${unmanagedConflictNames.join('、')}）由外部配置管理，请先通过原配置移除后再安装 ${name}。`
-                    : hasConflict
-                      ? isEn
-                        ? `Installing ${name} will disable conflicting plugin (${conflictNames.join(', ')}). Existing data stays intact so you can switch back anytime without loss. Takes effect after restart.`
-                        : `安装 ${name} 将停用互斥的旧插件（${conflictNames.join('、')}）。原有数据完整保留、不受影响，随时可无损切回。重启服务后生效。`
-                      : isEn
-                        ? action + ' ' + name + ' for this workspace? Requires a restart.'
-                        : '确定为当前工作区' + action + ' ' + name + '？重启服务后生效。'}
-                </span>
-                <div className="plugin-actions">
-                  <button className="btn" type="button" onClick={() => setConfirming(undefined)}>
-                    {isEn ? 'Cancel' : '取消'}
-                  </button>
-                  {!hasUnmanagedConflict && (
-                    <button
-                      className="btn btn-primary"
-                      type="button"
-                      onClick={() => change.mutate({ plugin: p, replaceConflicts: hasConflict })}
-                    >
-                      {hasConflict
-                        ? isEn
-                          ? 'Confirm switch & install'
-                          : '确认切换并安装'
-                        : isEn
-                          ? 'Confirm ' + action.toLowerCase()
-                          : '确认' + action}
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="plugin-actions">
-            {configurable(p) && (
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => {
-                  setConfirming(undefined);
-                  setEditing(p.id);
-                }}
-              >
-                {isEn ? 'Configure' : '配置'}
-              </button>
-            )}
-            {p.managed && (
-              <button
-                type="button"
-                className={p.installed ? 'btn btn-ghost' : 'btn'}
-                disabled={busy}
-                onClick={() => {
-                  change.reset();
-                  setConfirming(p);
-                }}
-              >
-                {action}
-              </button>
-            )}
-          </div>
-        )}
-      </li>
+      <PluginRow
+        key={[p.id, p.installed, p.enabled, p.revision].join('/')}
+        plugin={p}
+        plugins={plugins}
+        sources={sources}
+        {...controls}
+        configure={p.installed || configurable(p) ? () => setEditing(p.id) : undefined}
+      />
     );
   }
 
@@ -405,6 +245,8 @@ export function PluginManager({ api }: { api: PierClient }) {
   const available = plugins.filter((p) => !isInstalled(p));
   return (
     <div className="plugin-manager">
+      {sources && <PluginSourcesPanel sources={sources} {...controls} />}
+      {busy && <div role="status">{pick('正在更新…', 'Updating…')}</div>}
       {restartRequired && (
         <div className="plugin-restart" role="status">
           {isEn ? 'Run ' : '在服务所在设备上执行 '}

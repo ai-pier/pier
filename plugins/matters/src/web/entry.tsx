@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
 import { isAttentionSession, type Session } from '@ai-pier/core';
@@ -2747,7 +2746,8 @@ export function register(host: PierWebPluginHost) {
       const standaloneOptIndex = pickerOptions.findIndex((o) => o.kind === 'standalone');
       const standaloneOpt = standaloneOptIndex >= 0 ? pickerOptions[standaloneOptIndex] : undefined;
 
-      return createPortal(
+      // Keep the fixed picker inside the slot so it inherits the embedding sidebar's theme.
+      return (
         <div
           className="matter-picker-backdrop"
           role="presentation"
@@ -2896,8 +2896,7 @@ export function register(host: PierWebPluginHost) {
               </button>
             </div>
           </div>
-        </div>,
-        document.body,
+        </div>
       );
     }
 

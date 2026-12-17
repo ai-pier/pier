@@ -107,6 +107,7 @@ import type {
   ToolBodyRef,
   UpsertProviderInput,
 } from '@ai-pier/core';
+export * from './plugins.ts';
 export { pierMcpServers } from './mcp-config.ts';
 export type { PierMcpConfigOptions } from './mcp-config.ts';
 export {
@@ -317,6 +318,26 @@ export class PierClient {
     this.base = (options.baseUrl ?? '').replace(/\/+$/, '');
     this.token = options.token ?? '';
     this.transport = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  }
+
+  get baseUrl(): string {
+    return this.base;
+  }
+
+  /** Reuse this transport and authorization only within the configured origin. */
+  withBaseUrl(baseUrl: string): PierClient {
+    const origin = globalThis.location?.href ?? 'http://localhost/';
+    const target = new URL(baseUrl || '/', origin);
+    if (
+      target.origin !== new URL(this.base || '/', origin).origin ||
+      target.search ||
+      target.hash ||
+      target.username ||
+      target.password
+    ) {
+      throw new Error('Expected a base URL on the client origin');
+    }
+    return new PierClient({ baseUrl, token: this.token, fetch: this.transport });
   }
 
   private async response(

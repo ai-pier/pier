@@ -29,7 +29,7 @@ pier skill install --target all
 
 ## Install and migrate
 
-In CLI workspaces, administrators can review installed and available plugins in **Plugins** and confirm installation or removal of Matters, Terminal and Preview. Web installation uses bundled code only. Manage externally loaded plugins through their original configuration. After registration changes, restart the service, refresh the page and reconnect MCP. Removal preserves plugin data.
+Administrators can subscribe to catalogs, install, configure, enable, disable and uninstall plugins in **Plugins**. Web installation accepts IDs bundled with the CLI or listed by an enabled subscription. Register other npm names and local paths through the CLI.
 
 To expose a **Configure** button, call `host.registerSlot('settings.plugin', mount)`. The host mounts only the selected plugin and provides `{ isEn }`. The plugin handles its own settings and persistence.
 
@@ -52,7 +52,7 @@ pier skill print
 pier matter list
 ```
 
-The built-in aliases `matters`, `terminal`, `preview`, `usage`, `files`, `git`, `screen`, and `cron` resolve to `@ai-pier/plugin-*`. Restarting a running daemon is only required when a plugin declares `server` or `web` capabilities (`restartRequired: true`); pure CLI + Skill plugins return `restartRequired: false` and do not require a daemon restart. Relaunch a foreground `pier serve` manually. Reconnect MCP, reload the workspace, and run `pier skill status` or `pier skill install` to verify or sync local Skills. Keep the original state directory to migrate `matters.sqlite` in place. Run `pier plugin remove matters` and restart to disable it: plugin state under `plugin-data/<id>` and databases remain on disk, while unreferenced `<stateDir>/plugin-packages/install-*` directories are automatically reclaimed.
+Changes to plugins with `server`, `web` or `node` hooks may return `restartRequired: true`. Restart the daemon, reload the workspace and reconnect MCP. Relaunch a foreground `pier serve` manually. Pure CLI / Skill changes take effect immediately (`restartRequired: false`). Use `pier skill status` or `pier skill install` to check or sync local Skills. Keep the original state directory to migrate `matters.sqlite` in place. Uninstalling with `pier plugin remove matters` unregisters the plugin and reclaims unreferenced `<stateDir>/plugin-packages/install-*` directories. Plugin data and external source files remain intact.
 
 `pier plugin add <targets...>` accepts npm names with optional versions, local tarballs, package directories and ESM files. Supply `--options '{"coalesceMs":250}'` for a single target. Use `--registry <url>` to select a private or custom npm registry and `--upgrade` to reinstall; the saved `registry` is persisted in `plugins.json` and automatically reused on subsequent `--upgrade` runs when `--registry` is omitted. Failed `npm install` calls emit a redacted diagnostic summary (clearly distinguishing 401/403 private registry auth failures, 404 package not found, and network timeouts without ever printing tokens or passwords). npm packages and tarballs install under `<stateDir>/plugin-packages/` with lifecycle scripts disabled. Local files and directories register an absolute entry path. Remove by ID or path. The default manifest is `<stateDir>/plugins.json`. To override it set `PIER_PLUGINS_CONFIG` to an absolute path. A minimal manifest looks like this.
 
@@ -61,6 +61,65 @@ The built-in aliases `matters`, `terminal`, `preview`, `usage`, `files`, `git`, 
 ```
 
 If an entry breaks, repair the module or use `pier plugin list` and remove it. CLI-only extensions still use `pier extension` and `cli-extensions.json`. Native runtime and provider integrations use [RuntimeExtension](./runtime-extensions.en.md) and [ProviderExtension](./extensions.en.md).
+
+### Disable and re-enable
+
+```sh
+pier plugin disable matters
+pier plugin list
+pier plugin enable matters
+pier plugin enable matters-next --replace-conflicts
+```
+
+`pier plugin list` shows the effective `enabled` value. An omitted field or `true` in `plugins.json` enables the plugin. `pier plugin disable <id>` writes `false` and preserves the registration, `options`, `source`, `registry`, installed package and `plugin-data/<id>`. New processes skip the import. CLI commands disappear immediately. Restore the plugin with `pier plugin enable <id> [--replace-conflicts]`. Include the ID when writing a disabled entry by hand so Pier can identify it without importing it.
+
+Only enabled plugins participate in conflict checks. A declaration in either plugin’s `conflicts` or a shared `exclusiveCapabilities` value requires confirmation. The last example assumes Matters Next is installed and disables Matters. Run `pier plugin enable matters --replace-conflicts` to switch back. Modules injected via `PIER_PLUGINS` are read-only. Change their external configuration first.
+
+### Subscribe to plugin catalogs
+
+```sh
+pier plugin source add github:acme/pier-plugins --name Acme --kind community
+pier plugin source add https://plugins.example.org/catalog.json --kind internal
+pier plugin source list
+pier plugin source refresh
+pier plugin source remove github:acme/pier-plugins
+```
+
+`pier plugin source add <url-or-github-shorthand> [--name <label>] [--kind community|internal|official]` accepts HTTPS URLs. Test mirrors may use `http://127.0.0.1` or `http://localhost`. Pier blocks cloud metadata addresses, redirects and embedded login credentials. Administrators assign the source label (default `community`). It does not verify the publisher. Remove a source by ID, URL or GitHub shorthand. Installed plugins remain manageable.
+
+`github:<owner>/<repo>[@<ref>][/<path>]` defaults to `catalog.json` on `main`. For example, `github:acme/pier-plugins@stable/registry/catalog.json` reads `https://raw.githubusercontent.com/acme/pier-plugins/stable/registry/catalog.json`. Once contributors merge a new entry into that file, subscribers see it on the next refresh.
+
+Pier stores subscriptions in `<stateDir>/plugin-sources.json` (mode `0600`) and catalogs in `<stateDir>/plugin-catalog-cache.json`. Reads refresh caches older than 15 minutes. Click **Refresh catalogs** or run `pier plugin source refresh` to force a refresh. Each source has a 10-second timeout and a 512 KiB response limit. On failure, Pier shows the last successful catalog and `lastError`. Installation from that source resumes after a successful refresh.
+
+#### catalog.json v1
+
+```json
+{
+  "catalogVersion": 1,
+  "name": "Acme",
+  "updatedAt": "2026-12-01T12:00:00Z",
+  "plugins": [
+    {
+      "id": "release-notes",
+      "name": "Release Notes",
+      "description": "Read release notes from the CLI.",
+      "descriptionZh": "从命令行查阅发版记录。",
+      "version": "1.2.0",
+      "package": "@acme/pier-release-notes@1.2.0",
+      "registry": "https://npm.example.org/",
+      "homepage": "https://github.com/acme/pier-plugins",
+      "author": "Acme",
+      "tags": ["cli"],
+      "conflicts": ["legacy-notes"],
+      "exclusiveCapabilities": ["release-notes"]
+    }
+  ]
+}
+```
+
+The root requires `catalogVersion: 1`, `name` and a `plugins` array. The optional `updatedAt` is an ISO 8601 timestamp with a time zone. Each plugin requires `id`, `name` and `package`. All other fields are optional. Both levels reject unknown fields. IDs must be unique within a catalog, match `^[a-z0-9][a-z0-9._-]{0,63}$` and equal the module’s exported ID. Use an npm package name with an optional scope, version or tag. Paths and tarballs are prohibited. Pin the version in `package` for reproducibility. The separate `version` is for display. Use HTTP(S) URLs for `registry` and `homepage`. Pier combines conflicts with those exported by the plugin.
+
+**Refreshing only reads metadata.** Check the source, package and registry before confirming installation. Omitting `registry` uses the host’s npm configuration. Installation disables lifecycle scripts and imports plugin code to validate its exports. The code runs with host process permissions.
 
 ## Build a package
 
@@ -93,6 +152,8 @@ export default {
 - Construct dependencies per `server(host)` invocation. Restore persistent state from `host.stateDir` and validate `host.options`. Use `registerRoutes` to register Fastify routes in the authenticated API scope. For example, `/example` becomes `/api/example`. Tools can use `ctx.request({ method, url, payload })` to invoke the same HTTP handlers. Return a `close()` method to unsubscribe, clear timers and close databases.
 - Both `PierClient.create` and `host.createSession` accept `pluginData`, a plain JSON object of up to 64 KiB serialized. Read your own key, for example `{ matters: { matterId, role: 'coordinator' } }`. Validate before native creation in `registerCreatePromptContributor`. Return unchanged text for unrelated sessions. In `onSessionCreated` persist results idempotently by request and session IDs. Record one-time effects in the `onDelivered` callback of `registerSendPromptContributor`.
 - Observe native activities and human takeover via `onEvent` and `onHumanSend`. Use `listSessions`, `readSession`, `readSessionConfiguration` and `sendSystemMessage` for session operations. Call `notifyWorkspaceChange()` after changes. Log source, operation ID and outcome only.
+- The optional read-only hook `host.onPluginEvent?.(listener)` receives live, committed `plugin.<pluginId>.<type>` events, including your own. `onEvent` still excludes plugin events. Emit only metadata such as IDs, enums and counts. Never include content, paths, tool inputs or outputs, or credentials.
+- `host.onAgentToolCall?.(listener)` observes registered tools on `/api/agent-tools` and `/api/agent/tools/:toolName`. Each completion reports the tool name, declared access, duration, outcome, optional error code and ISO timestamp. Plugin tools include `pluginId`. A trusted caller may supply `sessionId`. Both hooks return an unsubscribe function and detach automatically on initialization failure or shutdown. Listener errors only produce warnings.
 - Cross-device execution and real-time streaming substrate:
   - `node(host)` runs isomorphically on both the local Hub and remote `DeviceNode` instances. Register device-local RPC handlers with `host.registerMethod(method, handler)` and duplex data-stream handlers with `host.registerStreamHandler(streamType, handler)`, alongside read-only path helpers `resolveLocalPath` and `inspectLocalPath`. Remote nodes advertise optional `plugins` and `capabilities` during handshake while remaining strictly backwards-compatible with legacy nodes.
   - On the Hub, `host.listDevices()` returns the local Hub and paired remote devices with online state, announced `plugins`, and capabilities. `host.callDevicePlugin(deviceId, pluginId, method, params, options?)` dispatches locally on the Hub or transparently over federated `plugin.call` RPC on remote nodes, enforcing strict `pluginId` ownership and multi-tenant isolation.
@@ -117,9 +178,41 @@ export default {
 | `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` lists plugin tools only. Read mode excludes write tools. Use `read-write` for all tools.                                                                                                                                                                 |
 | `POST /api/agent/tools/:toolName?access=read-write` | Send an argument object. Core names take precedence. Invalid input returns 400 and forbidden writes return 403. The original `POST /api/agent-tools` supports core calls.                                                                                                           |
 
-On CLI workspaces, administrators can also use the dedicated **Settings** and **Plugins** pages or `GET /api/plugin-management` to fetch `{ plugins, restartRequired, issues? }`. Each entry reports manifest registration (`installed`), runtime status (`active`), whether the UI can install/remove one of the 8 CLI-bundled official plugins (`managed`), pure CLI/Skill plugins (`cliOnly`, shown as **Enabled · CLI / Skill** immediately without requiring a daemon restart), and any isolated single-plugin fault details (`issue`). Send an empty-body `POST` to `/api/plugin-management/:id/install` or `/api/plugin-management/:id/remove` for an updated inventory. Embedded applications register plugins directly.
+Workspace administrators can fetch `{ plugins, sources, restartRequired, issues? }` from `GET /api/plugin-management`. Entries distinguish registration (`installed`), desired state (`enabled`), current runtime state (`active`) and management access (`managed`). The `originKind` is `official`, `community`, `internal` or `local`. Catalog plugins keep package and source details in `catalogSource`. The following operations are relative to `/api/plugin-management` and return updated inventory. Embedded hosts register plugins directly.
+
+- `POST /sources` takes `{ url, name?, kind? }` and fetches the catalog. `POST /sources/refresh` refreshes enabled sources. `DELETE /sources/:sourceId` unsubscribes.
+- `POST /:id/install` optionally takes `{ sourceId?, replaceConflicts? }`. Bundled IDs are reserved. Specify `sourceId` when multiple sources list the same ID. The UI sends the confirmed catalog revision via `If-Match` and requires renewed confirmation after a change.
+- `POST /:id/enable` optionally accepts `{ replaceConflicts?: boolean }`. Setting it to `true` also disables conflicting managed plugins. Send an empty body to `POST /:id/disable` or `POST /:id/remove`. Members and share credentials receive 403. Changes to externally injected modules return 409.
 
 Plugin routes and assets require workspace administrator access by default (opt into multi-tenant `role: 'user'` callers via `allowUserPrincipals` + `authorizeResource`). External share guests are unconditionally rejected (`403`). MCP discovers tools at startup for its access mode and preserves plugin JSON Schemas. Core offers 7 read or 16 read-write tools; installing `matters` brings those counts to 9 read and 26 read-write (installing `preview`, `files`, `git`, `cron`, or `usage` likewise merges their respective MCP tools).
+
+## Embedding the browser host
+
+Use `createPierWebPluginHost(client, options?)` from `@ai-pier/sdk` or `@ai-pier/sdk/plugins`. Each plugin receives its own `PierWebPluginHost` facade during registration.
+
+```ts
+import { PierClient } from '@ai-pier/sdk';
+import { createPierWebPluginHost } from '@ai-pier/sdk/plugins';
+
+const client = new PierClient({ token, baseUrl: '/pier-hub' });
+const host = createPierWebPluginHost(client, {
+  allowPlugins: ['files', 'git', 'usage', 'screen'],
+  denyPlugins: ['screen'],
+  actions: { getState, subscribe, appendComposerContext: appendLocalDraft },
+});
+await host.ready;
+const ctx = { sessionId, cwd, locale: 'en', theme: 'light' } as const;
+const stop = host.watchVisibility(ctx);
+const render = () => drawTools(host.visibleSidePaneTabs(ctx), host.getSnapshot().failures);
+const off = host.subscribe(render);
+render();
+// On teardown call off(), stop() and host.dispose().
+```
+
+- Omit `allowPlugins` to accept the server-authorized list. An empty array excludes every plugin. Denials take priority before any JS or CSS loads. Only load trusted plugins because their code executes in the page.
+- Discovery uses the client's credentials. A same-origin `options.baseUrl` overrides the prefix for discovery, assets and plugin API calls. Preserve Host and strip the prefix at the proxy. Configure `publicBasePath: '/pier-hub'` on the Hub so the short-lived HttpOnly cookie reaches `/pier-hub/api/plugins/<id>/web/entry.js` and optional `style.css`.
+- Supply `selectSession`, `openNewSession`, `refreshCatalog`, `openSidePaneTab`, `openWorkspaceView`, `appendComposerContext`, `getState` and `subscribe` as needed through `actions`. Draft callbacks must only append local draft content. An optional `eventStream` shares SSE. Import, registration and mount failures remove the affected plugin's contributions and record a plugin ID and phase in `failures`.
+- React 19 and Vue 3 export `<PierPluginHost>`, `usePierPluginHost()`, `<PierPluginSlot>`, `<PierToolsMenu>` and `<PierSidePane>`. Filter slots with `pluginId`, pass the corresponding `PierWebSlotContexts` value, and use `setPluginData(pluginId, value)` for form slots. The pane mounts the tab and its plugin's `workbench.sidePane` slot together. Unmounting releases pane commands and DOM handles. Custom layouts can pass an `entry` and `context` directly to `<PierPluginWorkspaceView>` or `<PierPluginSidePaneTab>`. See the [embedding example](architecture.md#browser-plugin-host-rfc-7-phase-1).
 
 ## Browser and distribution
 

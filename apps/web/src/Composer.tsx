@@ -1,4 +1,4 @@
-import { usePlugins } from './plugin-host.ts';
+import { useMentionPlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -180,7 +180,7 @@ export function Composer({
     [draft.mentions, sessionsById],
   );
   const hasMentionSupport = !!sessions && sessions.some((s) => s.id !== id);
-  const plugins = usePlugins();
+  const plugins = useMentionPlugins();
   const inlineCandidates = useMemo(
     () =>
       mentionRange && sessions
@@ -191,7 +191,7 @@ export function Composer({
             currentCwd: detail.session.cwd,
             currentDeviceId: detail.session.device?.id,
             selectedIds: selectedMentionIds,
-            ranks: plugins.ranks({ excludeSessionId: id, isEn }),
+            ranks: plugins?.ranks({ excludeSessionId: id, isEn }),
           })
         : [],
     [

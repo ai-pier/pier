@@ -107,7 +107,7 @@ test('compatible official plugins install offline, serialize changes and take ef
   );
 });
 
-test('admin may unregister official CLI installations but cannot change env or custom plugins', async (t) => {
+test('admin may unregister CLI installations including local overrides, but cannot change env plugins', async (t) => {
   const { state, file, env, start } = await fixture(t);
   const custom = join(state, 'custom.mjs');
   await writeFile(custom, "export default { protocolVersion: 1, id: 'terminal', name: 'Local' }");
@@ -122,7 +122,7 @@ test('admin may unregister official CLI installations but cannot change env or c
   for (const p of res.json().plugins) {
     if (['matters', 'terminal', 'preview'].includes(p.id)) {
       assert.equal(p.active, true, p.id);
-      assert.equal(p.managed, p.id === 'matters', p.id);
+      assert.equal(p.managed, p.id !== 'preview', p.id);
       assert.equal(p.installed, p.id !== 'preview', p.id);
     } else {
       assert.equal(p.active, false, p.id);
@@ -130,11 +130,14 @@ test('admin may unregister official CLI installations but cannot change env or c
       assert.equal(p.managed, true, p.id);
     }
   }
-  for (const id of ['terminal', 'preview']) {
-    for (const action of ['install', 'remove']) {
-      assert.equal((await request('/' + id + '/' + action)).statusCode, 409);
-    }
+  for (const action of ['install', 'remove', 'enable', 'disable']) {
+    assert.equal((await request('/preview/' + action)).statusCode, 409);
   }
+  assert.equal((await request('/terminal/install')).statusCode, 409);
+  assert.equal(
+    res.json().plugins.find((p: { id: string }) => p.id === 'terminal').originKind,
+    'local',
+  );
   const removed = await request('/matters/remove');
   assert.equal(removed.statusCode, 200, removed.body);
   assert.equal(removed.json().restartRequired, true);
@@ -142,6 +145,8 @@ test('admin may unregister official CLI installations but cannot change env or c
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0].options.secret, 'do-not-expose');
   assert.equal(remaining[0].module, custom);
+  assert.equal((await request('/terminal/remove')).statusCode, 200);
+  assert.match(await readFile(custom, 'utf8'), /Local/);
 });
 
 test('pure CLI plugins report active CLI/Skill state immediately without restart', async (t) => {

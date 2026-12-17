@@ -1,0 +1,365 @@
+import type {
+  BubblePresentation,
+  MentionRank,
+  PierRegisteredCommand,
+  PierSidePaneTabRegistration,
+  PierSidePaneVisibilityContext,
+  PierWebCommand,
+  PierWebMount,
+  PierWebPluginHost,
+  PierWebSlot,
+  PierWebState,
+  PierWorkspaceViewRegistration,
+  SidebarSessionMenuItem,
+} from '@ai-pier/core/plugin';
+import { createPluginScope, type PluginScope } from './web-plugin-scope.ts';
+
+type Callback<K extends keyof PierWebPluginHost> = Parameters<PierWebPluginHost[K]>[0];
+export interface RegisteredWebSlot {
+  id: string;
+  name: PierWebSlot;
+  mount: PierWebMount<unknown>;
+}
+export interface RegisteredSidePaneTab {
+  key: string;
+  pluginId: string;
+  tab: PierSidePaneTabRegistration;
+  sequence: number;
+}
+export interface RegisteredWorkspaceView {
+  key: string;
+  pluginId: string;
+  view: PierWorkspaceViewRegistration;
+  sequence: number;
+}
+export interface PierWebPluginFailure {
+  pluginId: string;
+  phase: string;
+}
+
+type Bridge = Pick<
+  PierWebPluginHost,
+  | 'request'
+  | 'getState'
+  | 'selectSession'
+  | 'openNewSession'
+  | 'refreshCatalog'
+  | 'appendComposerContext'
+  | 'openSidePaneTab'
+  | 'openWorkspaceView'
+  | 'invalidate'
+>;
+
+export function createPluginRegistry(
+  bridge: Bridge,
+  report: (pluginId: string, phase: string) => void,
+  removeTab: (key: string) => void,
+) {
+  const { invalidate } = bridge;
+  const scopes = new Map<string, PluginScope>();
+  const listeners = new Set<() => void>();
+  const watchers = new Set<{
+    watch(entry: RegisteredSidePaneTab): void;
+    unwatch(entry: RegisteredSidePaneTab): void;
+  }>();
+  const slots = new Set<RegisteredWebSlot>();
+  const sidePaneTabs = new Set<RegisteredSidePaneTab>();
+  const workspaceViews = new Set<RegisteredWorkspaceView>();
+  const commands = new Set<PierRegisteredCommand>();
+  const transformers = new Set<Callback<'registerBubbleTransformer'>>();
+  const rankers = new Set<Callback<'registerMentionRanker'>>();
+  const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
+  const sessionMenuProviders = new Set<Callback<'registerSidebarSessionMenuProvider'>>();
+  let sequence = 0;
+
+  function registerPluginCommand(pluginId: string, command: PierWebCommand) {
+    const scope = scopes.get(pluginId);
+    if (!scope) throw new Error('Plugin scope closed');
+    scope.assertActive();
+    const id = command?.id?.trim();
+    const title = command?.title?.trim();
+    if (!id || !title || typeof command.run !== 'function') {
+      throw new Error('Command requires id, title, and run()');
+    }
+    const key = `${pluginId}:${id}`;
+    if ([...commands].some((entry) => entry.key === key))
+      throw new Error('Duplicate plugin command');
+    const registered: PierRegisteredCommand = {
+      ...command,
+      id,
+      title,
+      pluginId,
+      key,
+      ...(command.when && { when: () => scope.guard('when', command.when!) === true }),
+      run: () =>
+        scope.guard('command', () =>
+          Promise.resolve(command.run()).catch(() => scope.fail('command')),
+        ),
+    };
+    commands.add(registered);
+    const off = scope.own(() => {
+      commands.delete(registered);
+      invalidate();
+    });
+    invalidate();
+    return off;
+  }
+
+  function getRegisteredCommands(options?: { includeUnavailable?: boolean }) {
+    return [...commands].filter(
+      (command) =>
+        (options?.includeUnavailable || !command.when || command.when()) && commands.has(command),
+    );
+  }
+
+  function watchVisibility(ctx: PierSidePaneVisibilityContext) {
+    const disposers = new Map<RegisteredSidePaneTab, () => void>();
+    const watch = (entry: RegisteredSidePaneTab) => {
+      const dispose = entry.tab.watchVisibility?.(ctx, invalidate);
+      if (dispose) disposers.set(entry, dispose);
+    };
+    const unwatch = (entry: RegisteredSidePaneTab) => {
+      disposers.get(entry)?.();
+      disposers.delete(entry);
+    };
+    const watcher = { watch, unwatch };
+    watchers.add(watcher);
+    sidePaneTabs.forEach(watch);
+    return () => {
+      watchers.delete(watcher);
+      disposers.forEach((dispose) => dispose());
+      disposers.clear();
+    };
+  }
+
+  function create(id: string) {
+    if (scopes.has(id)) throw new Error('Duplicate web plugin');
+    const scope = createPluginScope((phase) => report(id, phase));
+    scopes.set(id, scope);
+    scope.own(() => scopes.delete(id));
+    function add<T>(set: Set<T>, item: T, onRemove?: () => void) {
+      scope.assertActive();
+      set.add(item);
+      const off = scope.own(() => {
+        set.delete(item);
+        onRemove?.();
+        invalidate();
+      });
+      invalidate();
+      return off;
+    }
+
+    const host: PierWebPluginHost = {
+      getState: bridge.getState,
+      async request<T>(path: string, init?: RequestInit) {
+        scope.assertActive();
+        return bridge.request<T>(path, { ...init, signal: scope.signal(init?.signal) });
+      },
+      async appendComposerContext(payload) {
+        scope.assertActive();
+        await bridge.appendComposerContext(payload);
+      },
+      selectSession(sessionId) {
+        scope.assertActive();
+        bridge.selectSession(sessionId);
+      },
+      openNewSession(opts) {
+        scope.assertActive();
+        bridge.openNewSession(opts);
+      },
+      refreshCatalog() {
+        scope.assertActive();
+        bridge.refreshCatalog();
+      },
+      invalidate: () => scope.guard('invalidate', invalidate),
+      invalidateSidePaneTabs: () => scope.guard('invalidate', invalidate),
+      subscribe(fn) {
+        scope.assertActive();
+        const cb = () => {
+          scope.guard('subscribe', fn);
+        };
+        listeners.add(cb);
+        return scope.own(() => listeners.delete(cb));
+      },
+      registerSlot(name, mount) {
+        if ([...slots].some((slot) => slot.id === id && slot.name === name))
+          throw new Error('Duplicate plugin slot');
+        return add(slots, { id, name, mount: scope.mount(mount as PierWebMount<unknown>) });
+      },
+      registerSidePaneTab(tab) {
+        const tabId = tab?.id?.trim();
+        if (!tabId || typeof tab.mount !== 'function') throw new Error('Invalid side pane tab');
+        const key = `${id}:${tabId}`;
+        if ([...sidePaneTabs].some((entry) => entry.key === key))
+          throw new Error('Duplicate plugin side pane tab');
+        const entry: RegisteredSidePaneTab = {
+          key,
+          pluginId: id,
+          sequence: ++sequence,
+          tab: {
+            ...tab,
+            id: tabId,
+            mount: scope.mount(tab.mount),
+            isVisible: (ctx) =>
+              !tab.isVisible || scope.guard('isVisible', () => tab.isVisible!(ctx)) === true,
+            watchVisibility(ctx, notify) {
+              if (!tab.watchVisibility) return;
+              let listening = true;
+              const dispose = scope.guard('watchVisibility', () =>
+                tab.watchVisibility!(ctx, () => {
+                  if (listening && scope.active()) notify();
+                }),
+              );
+              return scope.own(() => {
+                listening = false;
+                dispose?.();
+              });
+            },
+          },
+        };
+        const off = add(sidePaneTabs, entry, () => {
+          watchers.forEach(({ unwatch }) => unwatch(entry));
+          removeTab(key);
+        });
+        watchers.forEach(({ watch }) => watch(entry));
+        return off;
+      },
+      openSidePaneTab(tabId) {
+        scope.assertActive();
+        const direct = [...sidePaneTabs].find(
+          (entry) => entry.key === tabId || (entry.pluginId === id && entry.tab.id === tabId),
+        );
+        bridge.openSidePaneTab(direct?.key ?? `${id}:${tabId}`);
+      },
+      registerWorkspaceView(view) {
+        const viewId = view?.id?.trim();
+        if (!viewId || typeof view.mount !== 'function') throw new Error('Invalid workspace view');
+        const key = `${id}:${viewId}`;
+        if ([...workspaceViews].some((entry) => entry.key === key))
+          throw new Error('Duplicate plugin workspace view');
+        return add(workspaceViews, {
+          key,
+          pluginId: id,
+          sequence: ++sequence,
+          view: { ...view, id: viewId, mount: scope.mount(view.mount) },
+        });
+      },
+      openWorkspaceView(viewId) {
+        scope.assertActive();
+        const direct = [...workspaceViews].find(
+          (entry) => entry.key === viewId || (entry.pluginId === id && entry.view.id === viewId),
+        );
+        bridge.openWorkspaceView(direct?.key ?? viewId);
+      },
+      registerCommand(command) {
+        scope.assertActive();
+        return registerPluginCommand(id, command);
+      },
+      getRegisteredCommands,
+      registerBubbleTransformer: (fn) =>
+        add(transformers, (text) => scope.guard('transform', () => fn(text)) ?? { text }),
+      registerSidebarPartitioner: (fn) =>
+        add(
+          partitioners,
+          (sessions, context) =>
+            scope.guard('partition', () => fn(sessions, context)) ?? { hiddenSessionIds: [] },
+        ),
+      registerSidebarSessionMenuProvider: (fn) =>
+        add(
+          sessionMenuProviders,
+          (session, context) => scope.guard('sessionMenu', () => fn(session, context)) ?? [],
+        ),
+      registerMentionRanker: (fn) =>
+        add(rankers, (opts) => scope.guard('rank', () => fn(opts)) ?? new Map()),
+    };
+    return { scope, host };
+  }
+
+  return {
+    create,
+    publish: () => listeners.forEach((fn) => fn()),
+    stop() {
+      scopes.forEach((scope) => scope.stop());
+      watchers.clear();
+    },
+    pluginIds: () => [...scopes.keys()],
+    slots,
+    sidePaneTabs,
+    workspaceViews,
+    commands,
+    methods: {
+      watchVisibility,
+      registerPluginCommand,
+      getRegisteredCommands,
+      hasSlot(name: PierWebSlot, pluginId: string) {
+        return [...slots].some((slot) => slot.name === name && slot.id === pluginId);
+      },
+      listWorkspaceViews() {
+        return [...workspaceViews].sort(
+          (a, b) => (a.view.order ?? 100) - (b.view.order ?? 100) || a.sequence - b.sequence,
+        );
+      },
+      getWorkspaceView(key: string) {
+        return [...workspaceViews].find((entry) => entry.key === key || entry.view.id === key);
+      },
+      visibleSidePaneTabs(ctx: PierSidePaneVisibilityContext) {
+        return [...sidePaneTabs]
+          .filter((entry) => entry.tab.isVisible?.(ctx) && sidePaneTabs.has(entry))
+          .sort((a, b) => (a.tab.order ?? 100) - (b.tab.order ?? 100) || a.sequence - b.sequence);
+      },
+      getSidePaneTab(key: string) {
+        return [...sidePaneTabs].find((entry) => entry.key === key || entry.tab.id === key);
+      },
+      transform(raw: string): BubblePresentation {
+        let text = raw;
+        const pills: NonNullable<BubblePresentation['pills']> = [];
+        for (const fn of transformers) {
+          const result = fn(text);
+          text = result.text;
+          if (result.pills) pills.push(...result.pills);
+        }
+        return { text, pills };
+      },
+      ranks(context: Parameters<Callback<'registerMentionRanker'>>[0]) {
+        const ranks = new Map<string, MentionRank>();
+        for (const fn of rankers)
+          for (const [id, item] of fn(context))
+            ranks.set(id, { ...item, score: item.score + (ranks.get(id)?.score ?? 0) });
+        return ranks;
+      },
+      partition(sessions: PierWebState['sessions'], context?: { hasActiveFilter: boolean }) {
+        const hidden = new Set<string>(),
+          attention = new Set<string>(),
+          labels = new Map<string, string>();
+        let groups = false;
+        let suppressStandalone = false;
+        for (const fn of partitioners) {
+          const result = fn(sessions, context);
+          for (const id of result.hiddenSessionIds) hidden.add(id);
+          for (const id of result.attentionSessionIds ?? []) attention.add(id);
+          for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
+          groups ||= !!result.hasGroups;
+          suppressStandalone ||= !!result.suppressStandalone;
+        }
+        return {
+          hidden,
+          attention,
+          labels,
+          groups: groups || !!hidden.size,
+          suppressStandalone,
+        };
+      },
+      sessionMenuItems(
+        session: PierWebState['sessions'][number],
+        context: { isEn: boolean },
+      ): SidebarSessionMenuItem[] {
+        const items: SidebarSessionMenuItem[] = [];
+        for (const fn of sessionMenuProviders) {
+          const contributed = fn(session, context);
+          if (contributed?.length) items.push(...contributed);
+        }
+        return items;
+      },
+    },
+  };
+}

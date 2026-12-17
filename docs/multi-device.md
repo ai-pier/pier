@@ -91,6 +91,12 @@ pier read --workspace "$SESSION_ID"
 - 读取、续聊、审批和中断到原设备执行。中心保存请求 ID 与转发路由，原设备保存操作结果。原生项目目录、会话占用、模型和权限限制继续适用。[运行时扩展](./runtime-extensions.md)
 - 每台节点各有配对凭证。中心保存凭证哈希，节点的本机状态目录包含自己的凭证。设备链路使用 WebSocket 和 JSON-RPC。浏览器用 SSE 接收会话事件。
 
+## 跨设备读取大型会话
+
+节点和中心在每次连接时协商 `chunkedRpc`。双方支持时，超过 1 MiB 的 JSON-RPC 响应按序分片，单次上限为 64 MiB（按完整响应的 UTF-8 字节数计算）。每条连接的发送和接收各有 128 MiB 的分片缓冲额度。首片到达后 60 秒内未收齐会返回 `504 rpc_chunk_timeout` 并释放该请求的缓冲区。
+
+升级节点后，即使中心尚未升级，节点也会在发送前检查大小。未协商分片时，响应上限为 8 MiB。超过适用上限会返回 `413 payload_too_large`。可用 `GET /api/sessions/:id?toolBodies=on-demand` 按需加载工具正文，或用 `?turns=2`（SDK 的 `recentTurns`）读取最近两轮。旧节点仍需升级，才能保护它发出的响应。
+
 ## 生产托管、同域子路径反代与 SQLite WAL 运维
 
 通过 `Dockerfile.hub` 或嵌入式 `@ai-pier/hub` 部署托管汇总中心时，建议遵循以下生产实践（完整配置示例见 [`packages/hub/README.md`](../packages/hub/README.md)）：

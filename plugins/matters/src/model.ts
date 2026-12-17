@@ -40,6 +40,7 @@ export const matterLimits = {
   replyPreviewChars: 100,
   titleChars: 120,
   summaryChars: 2000,
+  envelopeMemoryKeys: 12,
   memoryTitleChars: 120,
   memoryContentChars: 16_000,
   goalChars: 1000,
@@ -509,7 +510,9 @@ export function formatMatterEnvelope(text: string, info: MatterEnvelopeInfo): st
   if (info.acceptanceCriteria)
     lines.push(`acceptance=${cleanInline(info.acceptanceCriteria, 240)}`);
   if (info.memoryKeys?.length) {
-    lines.push(`memory_keys=${info.memoryKeys.slice(0, 12).join(', ')}`);
+    lines.push(
+      `memory_keys=${info.memoryKeys.slice(0, matterLimits.envelopeMemoryKeys).join(', ')}`,
+    );
   }
   if (info.role === 'coordinator') {
     if (info.hasMcp) {

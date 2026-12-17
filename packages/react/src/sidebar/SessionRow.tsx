@@ -1,0 +1,295 @@
+import { useLayoutEffect } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  agentName,
+  isSessionAttentionDismissed,
+  isDismissibleAttention,
+  isRecentFailedSession,
+  type Session,
+} from '@ai-pier/core';
+import type { SidebarSessionRowOptions, SidebarSessionMenuItem } from '@ai-pier/core/plugin';
+import type { PierWebPluginRuntime } from '@ai-pier/sdk';
+import { Icon } from './Icon.tsx';
+import { AgentLogo } from './AgentLogo.tsx';
+import { ActivityBadge, DeviceBadge, CollaborationBadge } from './Badges.tsx';
+import { basenameOf } from '../primitives/shared.ts';
+import type { PierSessionSidebarProps } from './types.ts';
+import type { useRowMenu } from './RowMenu.tsx';
+
+const dates = {
+  en: new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }),
+  zh: new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' }),
+};
+const time = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+function displayTime(stamp: string, locale: 'zh' | 'en') {
+  const at = new Date(stamp);
+  if (Number.isNaN(at.getTime())) return '';
+  return at.toDateString() === new Date().toDateString()
+    ? time.format(at)
+    : dates[locale].format(at);
+}
+
+export interface RowContext {
+  props: PierSessionSidebarProps;
+  host?: PierWebPluginRuntime;
+  attention: ReadonlySet<string>;
+  attentionMode: boolean;
+  dismissals?: PierSessionSidebarProps['dismissals'];
+  onDismissAttention?: PierSessionSidebarProps['onDismissAttention'];
+  onRenameSession?: (session: Session) => void;
+  menu: ReturnType<typeof useRowMenu>;
+}
+
+export function SessionRow({
+  options: rowOptions,
+  context,
+  container,
+}: {
+  options: SidebarSessionRowOptions;
+  context: RowContext;
+  container?: HTMLElement;
+}) {
+  const {
+    host,
+    attention,
+    attentionMode,
+    dismissals,
+    onDismissAttention,
+    onRenameSession,
+    menu,
+    props,
+  } = context;
+  const {
+    locale = 'zh',
+    providerLabels,
+    selectedSessionId: selected,
+    onSelectSession: onPick,
+    renderSessionExtra,
+  } = props;
+  const { openRowMenu, setOpenRowMenu, openSessionMenuAt } = menu;
+  const isEn = locale === 'en';
+  const s = rowOptions.session;
+  function attentionReasonTooltip(
+    s: Session,
+    rowOptions?: Pick<SidebarSessionRowOptions, 'pills' | 'subtitle' | 'subtitleTitle'>,
+  ): string | undefined {
+    const reasons: string[] = [];
+    const pillReasons = (rowOptions?.pills ?? []).map((p) => p.title).filter(Boolean) as string[];
+    if (pillReasons.length) reasons.push(...pillReasons);
+    else if (rowOptions?.subtitleTitle || rowOptions?.subtitle) {
+      reasons.push(rowOptions.subtitleTitle || rowOptions.subtitle || '');
+    }
+    const dismissed = isSessionAttentionDismissed(s, dismissals);
+    if (s.activity.state === 'waiting-approval') {
+      reasons.push(isEn ? 'Waiting for approval' : '等待审批');
+    } else if (s.activity.state === 'waiting-input') {
+      reasons.push(isEn ? 'Waiting for your answer' : '等待提问回复');
+    } else if (s.activity.state === 'failed' && !dismissed && isRecentFailedSession(s)) {
+      reasons.push(isEn ? 'Last turn failed' : '执行失败');
+    }
+    if (!reasons.length) return undefined;
+    const prefix = isEn ? 'Needs Attention: ' : '待介入原因：';
+    return prefix + [...new Set(reasons)].join(' · ');
+  }
+
+  function buildSessionMenuItems(
+    s: Session,
+    rawItems?: readonly SidebarSessionMenuItem[],
+  ): readonly SidebarSessionMenuItem[] {
+    const contributed = rawItems ?? host?.sessionMenuItems(s, { isEn }) ?? [];
+    const pluginItems = props.sessionMenuItems
+      ? [...contributed, ...props.sessionMenuItems(s)]
+      : contributed;
+    if (!onRenameSession) return pluginItems;
+    const renameItem: SidebarSessionMenuItem = {
+      id: 'rename',
+      label: isEn ? 'Rename' : '重命名',
+      icon: 'pencil',
+      onSelect: () => onRenameSession(s),
+    };
+    if (!pluginItems.length) return [renameItem];
+    const [first, ...rest] = pluginItems;
+    return [renameItem, { ...first, dividerBefore: true }, ...rest];
+  }
+  const pills = rowOptions?.pills;
+  const rowAction = rowOptions?.action;
+  const quickAction = rowOptions?.quickAction;
+  const menuItems = buildSessionMenuItems(s, rowOptions?.menuItems);
+  const isDismissed = isSessionAttentionDismissed(s, dismissals);
+  const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+  const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
+  const showQuickAction = Boolean(!hasPrimaryDismiss && quickAction);
+  const hasMenu = menuItems.length > 0;
+  const isMenuOpenHere = openRowMenu?.sessionId === s.id;
+  const hasActiveStatus =
+    !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
+  const rowTooltip = attentionReasonTooltip(s, rowOptions);
+
+  const indent = Math.min(rowOptions.indent ?? 0, 4) * 12;
+  const className =
+    'session-item' +
+    (hasPrimaryDismiss ? ' has-dismiss' : '') +
+    (showQuickAction ? ' has-quick-action' : '') +
+    (hasMenu ? ' has-row-menu' : '') +
+    (isMenuOpenHere ? ' is-menu-open' : '') +
+    (attentionMode ? ' is-attention-mode' : '') +
+    (indent ? ' is-nested-session' : '') +
+    (rowOptions.muted ? ' is-muted-session' : '');
+  useLayoutEffect(() => {
+    if (!container) return;
+    container.className = className;
+    container.style.paddingLeft = indent ? indent + 'px' : '';
+  }, [container, className, indent]);
+  const content = (
+    <>
+      <button
+        className="session-row"
+        type="button"
+        aria-current={s.id === selected ? 'true' : undefined}
+        title={rowTooltip}
+        data-testid="session-row"
+        data-session-id={s.id}
+        onClick={() => onPick(s.id)}
+        onContextMenu={(event) => {
+          if (!hasMenu) return;
+          event.preventDefault();
+          openSessionMenuAt(s.id, menuItems, event.clientX, event.clientY);
+        }}
+      >
+        <span className="row-main">
+          <AgentLogo agent={s.agent} label={s.agentLabel} size="sm" decorative />
+          <span className="row-title">
+            <strong>{s.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
+          </span>
+          <time className="row-time" dateTime={s.updatedAt}>
+            {displayTime(s.updatedAt, locale)}
+          </time>
+        </span>
+        <span className="row-meta">
+          {pills?.map((pill, index) => (
+            <span
+              key={`${pill.label}-${index}`}
+              className={'sidebar-plugin-pill is-' + (pill.tone ?? 'neutral')}
+              title={pill.title}
+            >
+              {pill.label}
+            </span>
+          ))}
+          {hasActiveStatus && <ActivityBadge locale={locale} activity={s.activity} compact />}
+          {s.pierMcp && <CollaborationBadge locale={locale} access={s.pierMcp} />}
+          {s.provider && s.provider !== 'native' && (
+            <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>
+          )}
+          {s.device && (
+            <>
+              <DeviceBadge locale={locale} device={s.device} />
+              <span className="meta-sep" aria-hidden="true">
+                ·
+              </span>
+            </>
+          )}
+          {s.cwd ? (
+            <span className="row-project" title={s.cwd}>
+              {basenameOf(s.cwd)}
+            </span>
+          ) : (
+            <span>{agentName(s.agent, s.agentLabel)}</span>
+          )}
+        </span>
+        {renderSessionExtra && <span className="pier-session-extra">{renderSessionExtra(s)}</span>}
+        {rowOptions.subtitle && (
+          <span
+            className={'row-subtitle' + (attention.has(s.id) ? ' is-attention' : '')}
+            title={rowOptions.subtitleTitle ?? rowOptions.subtitle}
+          >
+            {rowOptions.subtitle}
+          </span>
+        )}
+      </button>
+      {(hasPrimaryDismiss || showQuickAction || hasMenu) && (
+        <div className={'session-row-actions' + (isMenuOpenHere ? ' is-open' : '')}>
+          {rowAction ? (
+            <button
+              type="button"
+              className="session-dismiss-btn"
+              aria-label={rowAction.label}
+              title={rowAction.title ?? rowAction.label}
+              data-testid={rowAction.testId ?? 'session-dismiss-btn'}
+              onClick={(event) => {
+                event.stopPropagation();
+                rowAction.onClick();
+              }}
+            >
+              <Icon name={rowAction.icon ?? 'close'} size={12} />
+            </button>
+          ) : canDismiss ? (
+            <button
+              type="button"
+              className="session-dismiss-btn"
+              aria-label={isEn ? 'Dismiss failed alert' : '清理失败状态'}
+              title={
+                isEn
+                  ? 'Ignore this failed alert and remove from Attention'
+                  : '清理该失败状态，从待介入移除'
+              }
+              data-testid="session-dismiss-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                onDismissAttention([s]);
+              }}
+            >
+              <Icon name="close" size={12} />
+            </button>
+          ) : (
+            showQuickAction &&
+            quickAction && (
+              <button
+                type="button"
+                className="session-action-btn session-quick-action-btn"
+                aria-label={quickAction.label}
+                title={quickAction.title ?? quickAction.label}
+                data-testid={quickAction.testId ?? 'session-quick-action-btn'}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  quickAction.onClick();
+                }}
+              >
+                <Icon name={quickAction.icon ?? 'archive'} size={12} />
+              </button>
+            )
+          )}
+          {hasMenu && (
+            <button
+              type="button"
+              className={'session-action-btn session-menu-btn' + (isMenuOpenHere ? ' is-open' : '')}
+              aria-label={isEn ? 'Session actions' : '更多会话操作'}
+              title={isEn ? 'More actions' : '更多操作'}
+              aria-haspopup="menu"
+              aria-expanded={isMenuOpenHere}
+              data-testid="session-menu-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (isMenuOpenHere) {
+                  setOpenRowMenu(null);
+                  return;
+                }
+                const rect = event.currentTarget.getBoundingClientRect();
+                const itemRect =
+                  event.currentTarget.closest('.session-item')?.getBoundingClientRect() ?? rect;
+                openSessionMenuAt(s.id, menuItems, rect.right - 224, itemRect.bottom + 4);
+              }}
+            >
+              <Icon name="more" size={12} />
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  return container ? createPortal(content, container) : <li className={className}>{content}</li>;
+}

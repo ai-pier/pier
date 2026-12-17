@@ -87,6 +87,18 @@ export function isPierPluginCliError(value: unknown): value is PierPluginCliErro
     typeof candidate.exitCode === 'number'
   );
 }
+/** Completion metadata only. Access is the tool's declared permission requirement. */
+export interface AgentToolCallEvent {
+  readonly toolName: string;
+  readonly pluginId?: string;
+  readonly access: PierMcpAccess;
+  readonly sessionId?: string;
+  readonly durationMs: number;
+  readonly ok: boolean;
+  readonly errorCode?: string;
+  readonly at: string;
+}
+
 export interface PluginAgentToolDescriptor {
   name: string;
   title: string;
@@ -123,6 +135,7 @@ export interface PierDevicePluginDescriptor {
   streams?: readonly string[];
 }
 export interface PierDeviceCapabilities {
+  chunkedRpc?: boolean;
   pluginCall?: boolean;
   deviceStream?: boolean;
   historyWindows?: boolean;
@@ -647,8 +660,12 @@ export interface PierPluginServerHost {
   listRuntimeRoots(): PluginRuntimeRoot[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
   registerAttentionProvider(provider: PluginAttentionProvider): void;
-  /** Emit a plugin-scoped event (`plugin.<pluginId>.<type>`) to Hub webhooks and SSE listeners. */
+  /** Publish metadata only. Never include content, paths, credentials or tool arguments/results. */
   emitPluginEvent(event: PluginEventInput): void;
+  /** Observe committed plugin events, including those emitted by this plugin. */
+  onPluginEvent?(listener: (event: PierEvent) => void): () => void;
+  /** Observe completed HTTP agent tool calls without their inputs or results. */
+  onAgentToolCall?(listener: (event: AgentToolCallEvent) => void): () => void;
   /** Subscribe to Pier's durable native event stream (running/idle/approval/failed transitions). */
   onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
   /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
@@ -794,6 +811,9 @@ export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
   dispose(): void;
 }
+// Resolve the DOM constructor even when a bundled adapter inlines React's empty HTMLElement interface.
+type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
+
 export interface PierSidePaneClient {
   request<T = unknown>(path: string, init?: RequestInit): Promise<T>;
   readArtifact?(
@@ -861,7 +881,7 @@ export interface PierSidePaneTabRegistration {
    * Call `notify()` when asynchronous capability probes resolve so the host re-evaluates `isVisible(ctx)`.
    */
   watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
-  mount(container: HTMLElement, ctx: PierSidePaneContext): PierSidePaneCleanup;
+  mount(container: PierWebContainer, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
 export interface PierWorkspaceViewContext {
   client: PierSidePaneClient;
@@ -890,7 +910,7 @@ export interface PierWorkspaceViewRegistration {
    */
   placement?: 'primary' | 'secondary';
   keepMounted?: boolean;
-  mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
+  mount(container: PierWebContainer, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {
   'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
@@ -921,7 +941,7 @@ export interface PierWebSlotContexts {
     dismissible: ReadonlySet<string>;
     dismiss(session: Session): void;
     mountSessionRow(
-      container: HTMLElement,
+      container: PierWebContainer,
       options: SidebarSessionRowOptions,
     ): SidebarSessionRowHandle;
   };
@@ -946,7 +966,7 @@ export interface PierWebSlotContexts {
 }
 export type PierWebSlot = keyof PierWebSlotContexts;
 export type PierWebMount<C> = (
-  container: HTMLElement,
+  container: PierWebContainer,
   context: C,
 ) => void | { update?(context: C): void; dispose?(): void };
 export interface BubblePresentation {

@@ -161,18 +161,6 @@ export function onNavigate(callback: () => void): () => void {
 }
 
 export { agentName } from '@ai-pier/core';
-const date = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
-const time = new Intl.DateTimeFormat('zh-CN', {
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-export function displayTime(stamp?: string): string {
-  if (!stamp) return '';
-  const at = new Date(stamp);
-  if (Number.isNaN(at.getTime())) return '';
-  return at.toDateString() === new Date().toDateString() ? time.format(at) : date.format(at);
-}
 export function problem(error: unknown) {
   if (error instanceof PierClientError) {
     if (error.status === 401)

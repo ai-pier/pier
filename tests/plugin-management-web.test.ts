@@ -313,7 +313,8 @@ test(
 
         await manager.getByText('pier connect --restart', { exact: true }).waitFor();
         await nextRow.getByText('重启后启用', { exact: true }).waitFor();
-        await mattersRow.getByText('重启后卸载', { exact: true }).waitFor();
+        await mattersRow.getByText('重启后停用', { exact: true }).waitFor();
+        await mattersRow.getByText('已停用', { exact: true }).waitFor();
       } finally {
         await page.close();
         await server.close();

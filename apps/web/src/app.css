@@ -2,6 +2,7 @@
 @import '@ai-pier/react/styles.css';
 @import './design-system.css';
 @import './workspace.css';
+@import './plugin-manager.css';
 @import './node-redirect.css';
 @import './side-pane.css';
 @import './docs-site/showcase/showcase-workbench.css';

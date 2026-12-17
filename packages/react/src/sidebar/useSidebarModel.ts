@@ -1,0 +1,191 @@
+import { useMemo, useState, useEffect } from 'react';
+import {
+  agentName,
+  isAttentionSession,
+  isDismissibleAttention,
+  isRecentFailedSession,
+  isSessionAttentionDismissed,
+  type Agent,
+  type Session,
+} from '@ai-pier/core';
+import type { PierWebPluginRuntime } from '@ai-pier/sdk';
+import { basenameOf } from '../primitives/shared.ts';
+import { centerDeviceLabel } from './Badges.tsx';
+import type { PierSessionSidebarProps, GroupMode, TriageFilter } from './types.ts';
+import type { useSidebarData } from './useSidebarData.ts';
+
+function isRunningSession(session: Session) {
+  return session.activity.state === 'running';
+}
+
+const unpartitioned = {
+  hidden: new Set<string>(),
+  attention: new Set<string>(),
+  labels: new Map<string, string>(),
+  groups: false,
+  suppressStandalone: false,
+};
+
+export function useSidebarModel(
+  { locale = 'zh', forcedTriage, onClearForcedTriage }: PierSessionSidebarProps,
+  { sessions, devices, issues, dismissals }: ReturnType<typeof useSidebarData>,
+  host?: PierWebPluginRuntime,
+) {
+  const isEn = locale === 'en';
+  const centerLabel = centerDeviceLabel(locale);
+  const [agent, setAgent] = useState<Agent>('');
+  const [device, setDevice] = useState('all');
+  const [search, setSearch] = useState('');
+  const [triage, setTriage] = useState<TriageFilter>('all');
+  const [groupMode, setGroupMode] = useState<GroupMode>('none');
+  const [shown, setShown] = useState(100);
+  useEffect(() => {
+    if (forcedTriage) {
+      setTriage(forcedTriage);
+      onClearForcedTriage?.();
+    }
+  }, [forcedTriage, onClearForcedTriage]);
+  const deviceEntries = useMemo(() => {
+    const map = new Map<string, { name: string; online: boolean }>();
+    for (const { device: d } of sessions) {
+      if (d) map.set(d.id, { name: d.name, online: d.online });
+    }
+    for (const d of devices) map.set(d.id, d);
+    return map;
+  }, [sessions, devices]);
+
+  const activeDevice = device === 'center' || deviceEntries.has(device) ? device : 'all';
+
+  const sourceNames = useMemo(() => {
+    const labels = new Map<Agent, string>();
+    for (const session of sessions)
+      labels.set(session.agent, agentName(session.agent, session.agentLabel));
+    for (const issue of issues)
+      if (!labels.has(issue.agent)) labels.set(issue.agent, agentName(issue.agent));
+    return labels;
+  }, [sessions, issues]);
+
+  const activeAgent = sourceNames.has(agent) ? agent : '';
+  const hasActiveFilter =
+    !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
+
+  const version = host?.getSnapshot().version;
+  const partition = useMemo(
+    () =>
+      host?.getSnapshot().pluginIds.length
+        ? host.partition(sessions, { hasActiveFilter })
+        : unpartitioned,
+    [sessions, host, version, hasActiveFilter],
+  );
+
+  const isSessionAttention = (s: Session) =>
+    isAttentionSession(s, dismissals) || partition.attention.has(s.id);
+
+  const attentionCount = useMemo(
+    () => sessions.filter((s) => isSessionAttention(s)).length,
+    [sessions, dismissals, partition.attention],
+  );
+  const dismissedCount = useMemo(
+    () =>
+      sessions.filter((s) => isRecentFailedSession(s) && isSessionAttentionDismissed(s, dismissals))
+        .length,
+    [sessions, dismissals],
+  );
+  const runningCount = useMemo(() => sessions.filter(isRunningSession).length, [sessions]);
+
+  const filtered = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (activeAgent && s.agent !== activeAgent) return false;
+      if (activeDevice !== 'all' && (s.device?.id ?? 'center') !== activeDevice) return false;
+      if (triage === 'attention' && !isSessionAttention(s)) return false;
+      if (triage === 'running' && !isRunningSession(s)) return false;
+      if (!needle) return true;
+      return [
+        s.title,
+        s.cwd,
+        s.id,
+        s.nativeId,
+        agentName(s.agent, s.agentLabel),
+        s.device?.name ?? centerLabel,
+        partition.labels.get(s.id) ?? '',
+      ].some((field) => field.toLowerCase().includes(needle));
+    });
+  }, [sessions, activeAgent, search, activeDevice, triage, dismissals, centerLabel, partition]);
+
+  const dismissibleInAttention = useMemo(
+    () =>
+      triage === 'attention'
+        ? filtered.filter(
+            (s) =>
+              isRecentFailedSession(s) &&
+              isDismissibleAttention(s) &&
+              !isSessionAttentionDismissed(s, dismissals),
+          )
+        : [],
+    [triage, filtered, dismissals],
+  );
+
+  const groups = useMemo(() => {
+    if (groupMode === 'none') {
+      return filtered.length ? [{ key: 'all', title: '', items: filtered }] : [];
+    }
+    const buckets = new Map<string, { title: string; items: Session[] }>();
+    for (const s of filtered) {
+      const key =
+        groupMode === 'space'
+          ? s.cwd || (isEn ? 'No workspace' : '未指定工作区')
+          : (s.device?.id ?? 'center');
+      const title =
+        groupMode === 'space' ? basenameOf(s.cwd) || key : (s.device?.name ?? centerLabel);
+      const existing = buckets.get(key);
+      if (existing) existing.items.push(s);
+      else buckets.set(key, { title, items: [s] });
+    }
+    return [...buckets.entries()]
+      .map(([key, value]) => ({ key, title: value.title, items: value.items }))
+      .sort((a, b) => {
+        const aLive = a.items.some((s) => isSessionAttention(s) || isRunningSession(s)) ? 1 : 0;
+        const bLive = b.items.some((s) => isSessionAttention(s) || isRunningSession(s)) ? 1 : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        return b.items.length - a.items.length;
+      });
+  }, [filtered, groupMode, dismissals, partition.attention, isEn, centerLabel]);
+
+  const partitioned = groupMode === 'none' && partition.groups;
+  const standaloneFiltered = partitioned
+    ? filtered.filter((s) => !partition.hidden.has(s.id))
+    : filtered;
+  const hasMore = partitioned
+    ? !partition.suppressStandalone && standaloneFiltered.length > shown
+    : groups.some((g) => g.items.length > shown);
+
+  return {
+    groupMode,
+    setGroupMode,
+    activeAgent,
+    setAgent,
+    activeDevice,
+    setDevice,
+    centerLabel,
+    deviceEntries,
+    triage,
+    setTriage,
+    search,
+    setSearch,
+    shown,
+    setShown,
+    sourceNames,
+    hasActiveFilter,
+    partition,
+    partitioned,
+    standaloneFiltered,
+    hasMore,
+    filtered,
+    groups,
+    attentionCount,
+    dismissedCount,
+    runningCount,
+    dismissibleInAttention,
+  };
+}

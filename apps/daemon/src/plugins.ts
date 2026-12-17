@@ -1,11 +1,9 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
-import { mkdir, readdir, readFile, writeFile, stat, rename, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, stat, rename } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { Command } from 'commander';
 import { z } from 'zod';
 import {
@@ -17,13 +15,27 @@ import {
 } from '@ai-pier/core/plugin';
 import {
   createPluginManagement,
-  pluginDeclarations,
-  pluginsConflict,
   type PluginManagement,
   type PluginManagementEntry,
   type PluginManagementInventory,
   type PluginManagementIssue,
 } from './plugin-management.ts';
+import { pluginDeclarations, pluginMetadata, pluginsConflict } from './plugin-metadata.ts';
+import { catalogSourceSchema } from './plugin-catalog.ts';
+import {
+  cleanupUnusedInstallDirs,
+  installPackage,
+  redactSecrets,
+  sanitizeRegistryUrl,
+} from './plugin-packages.ts';
+import {
+  resolvePackageEntry,
+  resolveRegisteredOptions,
+  NPM_SPEC_PATTERN,
+  splitNpmSpec,
+} from './runtimes.ts';
+
+export { cleanupUnusedInstallDirs, redactSecrets, sanitizeRegistryUrl };
 
 export type {
   PluginManagement,
@@ -31,12 +43,6 @@ export type {
   PluginManagementInventory,
   PluginManagementIssue,
 };
-import {
-  resolvePackageEntry,
-  resolveRegisteredOptions,
-  NPM_SPEC_PATTERN,
-  splitNpmSpec,
-} from './runtimes.ts';
 
 export const builtinPluginAliases = {
   matters: '@ai-pier/plugin-matters',
@@ -66,6 +72,15 @@ const capabilityNames = z.array(z.string().trim().min(1));
 const entrySchema = z.strictObject({
   id: z.string().regex(pluginIdPattern).optional(),
   module: z.string().refine(isAbsolute),
+  enabled: z.boolean().optional(),
+  catalogSource: catalogSourceSchema.optional(),
+  details: z
+    .strictObject({
+      name: z.string(),
+      version: z.string().optional(),
+      description: z.string().optional(),
+    })
+    .optional(),
   source: z.string().optional(),
   options: z.record(z.string(), z.unknown()).optional(),
   registry: registryUrlSchema.optional(),
@@ -118,8 +133,6 @@ export interface LoadedPluginsResult {
 
 const managedSkillMarkerPattern =
   /<!--\s*pier-managed-skill:\s*plugin=([a-z0-9][a-z0-9._-]{0,63})@(\S+)\s*-->/;
-const defaultInstallTimeoutMs = 120_000;
-
 export function formatManagedSkillMarker(pluginId: string, version?: string): string {
   return `<!-- pier-managed-skill: plugin=${pluginId}@${version ?? '0.0.0'} -->`;
 }
@@ -291,116 +304,6 @@ export function ensurePluginDataDir(stateDir: string, pluginId: string): string 
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   return dir;
-}
-
-export function sanitizeRegistryUrl(raw: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error('Invalid registry URL: ' + redactSecrets(raw));
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Registry URL must use http:// or https://');
-  }
-  parsed.username = '';
-  parsed.password = '';
-  return parsed.href;
-}
-
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, '$1<redacted>@')
-    .replace(/(https?:\/\/)([^@\s/]+)@/gi, '$1<redacted>@')
-    .replace(/(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s'",;]+/gi, '$1<redacted>')
-    .replace(/(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<redacted>')
-    .replace(
-      /((?:_authToken|_auth|_password|password|passwd|auth_token|access_token|token|secret|api[_-]?key)\s*[:=]\s*)[^\s'",;&]+/gi,
-      '$1<redacted>',
-    )
-    .replace(
-      /([?&](?:token|access_token|auth|key|password|secret|sig|signature)=)[^&\s'"]+/gi,
-      '$1<redacted>',
-    )
-    .replace(
-      /\b(?:npm_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g,
-      '<redacted>',
-    );
-}
-
-function summarizeNpmStderr(raw: string): string {
-  const redacted = redactSecrets(raw);
-  const lines = redacted
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(
-      (line) =>
-        line.length > 0 &&
-        !/^npm (?:notice|warn)\b/i.test(line) &&
-        !/^A complete log of this run can be found in:/i.test(line),
-    );
-  const errorLines = lines.filter((line) => /^npm (?:error|ERR!)\b/i.test(line));
-  const selected = (errorLines.length ? errorLines : lines).slice(0, 6);
-  const joined = selected.join(' | ');
-  return joined.length > 420 ? joined.slice(0, 417) + '...' : joined;
-}
-
-function formatNpmInstallError(
-  source: string,
-  registry: string | undefined,
-  error: unknown,
-): string {
-  const errObj = error as {
-    stderr?: unknown;
-    stdout?: unknown;
-    message?: unknown;
-    code?: unknown;
-    killed?: unknown;
-  };
-  const stderr = typeof errObj?.stderr === 'string' ? errObj.stderr : '';
-  const stdout = typeof errObj?.stdout === 'string' ? errObj.stdout : '';
-  const message = typeof errObj?.message === 'string' ? errObj.message : String(error ?? '');
-  const combined = `${stderr}\n${stdout}\n${message}`;
-  const summary = summarizeNpmStderr(stderr || stdout || message);
-  const safeSource = redactSecrets(source);
-  const safeRegistry = registry ? sanitizeRegistryUrl(registry) : undefined;
-  const regSuffix = safeRegistry ? ` (${safeRegistry})` : '';
-
-  if (
-    /\bE401\b|\bE403\b|401 Unauthorized|403 Forbidden|Unable to authenticate|\bENEEDAUTH\b|need auth/i.test(
-      combined,
-    )
-  ) {
-    return (
-      `Plugin install failed for ${safeSource}: private registry authentication failed (401/403)${regSuffix}. ` +
-      `Check npm login / .npmrc credentials.` +
-      (summary ? ` Details: ${summary}` : '')
-    );
-  }
-  if (/\bE404\b|404 Not Found|is not in this registry/i.test(combined)) {
-    return (
-      `Plugin install failed for ${safeSource}: package not found (404)${regSuffix}. ` +
-      `Check package name, version, and --registry.` +
-      (summary ? ` Details: ${summary}` : '')
-    );
-  }
-  if (
-    Boolean(errObj?.killed) ||
-    errObj?.code === 'ETIMEDOUT' ||
-    /\bETIMEDOUT\b|\bESOCKETTIMEDOUT\b|\bECONNREFUSED\b|\bENOTFOUND\b|\bEAI_AGAIN\b|\bECONNRESET\b|\bERR_SOCKET_TIMEOUT\b|network timeout|fetch failed|timed out/i.test(
-      combined,
-    )
-  ) {
-    return (
-      `Plugin install failed for ${safeSource}: network timeout or registry unreachable${regSuffix}. ` +
-      `Check network connectivity and proxy settings.` +
-      (summary ? ` Details: ${summary}` : '')
-    );
-  }
-  return (
-    `Plugin install failed for ${safeSource}${regSuffix}. Check package, registry and PierPlugin v1 export.` +
-    (summary ? ` Details: ${summary}` : '')
-  );
 }
 
 export function pluginsFile(state: string, env = process.env) {
@@ -751,9 +654,10 @@ export async function loadPluginHost(state: string, env: NodeJS.ProcessEnv = pro
       readEntries,
       readEntriesIsolated,
       saveEntries: save,
+      unregister,
       loadEntry: load,
       probeCommands: probePluginCommands,
-      redactSecrets,
+      validateSkills: resolvePluginSkillBundles,
     }),
   };
 }
@@ -763,7 +667,8 @@ async function loadPluginsDetailed(
   env: NodeJS.ProcessEnv = process.env,
   opts: { command?: string } = {},
 ): Promise<LoadedPluginsDetailed> {
-  const { entries, failures } = await readEntriesIsolated(state, env);
+  const { entries: manifest, failures } = await readEntriesIsolated(state, env);
+  const entries = manifest.filter((entry) => entry.enabled !== false);
   const envSpecs = (env.PIER_PLUGINS ?? '')
     .split(',')
     .map((item) => item.trim())
@@ -783,7 +688,7 @@ async function loadPluginsDetailed(
     skippedCount = entries.length - selectedEntries.length;
   } else {
     selectedEntries = [...entries];
-    const seenModules = new Set(entries.map((entry) => entry.module));
+    const seenModules = new Set(manifest.map((entry) => entry.module));
     for (const spec of envSpecs) {
       try {
         const modulePath = await resolveEnvPluginModule(spec);
@@ -808,7 +713,10 @@ async function loadPluginsDetailed(
   const blocked = new Map<string, PierPlugin>();
   for (const entry of selectedEntries) {
     try {
-      const plugin = await load(entry);
+      const loaded = await load(entry);
+      const plugin = entry.catalogSource
+        ? { ...loaded, ...pluginDeclarations(loaded, entry) }
+        : loaded;
       if (plugins.some((p) => p.id === plugin.id)) {
         failures.push({
           id: plugin.id,
@@ -820,13 +728,13 @@ async function loadPluginsDetailed(
         });
         continue;
       }
+      origins.set(plugin.id, entry);
       const conflict = pluginConflictFailure(plugins, plugin, entry);
       if (conflict) {
         failures.push(conflict);
         blocked.set(plugin.id, plugin);
         continue;
       }
-      origins.set(plugin.id, entry);
       if (entry.commands) pluginCommands.set(plugin.id, entry.commands);
       const options = Object.freeze(entry.options ?? {});
       plugins.push({
@@ -853,7 +761,7 @@ async function loadPluginsDetailed(
     failures,
     lazy: canLazy,
     skippedCount,
-    entries,
+    entries: manifest,
     origins,
     envModules,
     blocked,
@@ -863,7 +771,12 @@ async function loadPluginsDetailed(
 export async function listPluginEntries(state: string, env = process.env) {
   const { file, entries } = await readEntries(state, env);
   const summaries = [];
-  for (const { options, ...entry } of entries) {
+  for (const { options, details, enabled = true, ...fields } of entries) {
+    const entry = { ...fields, enabled };
+    if (!enabled) {
+      summaries.push({ ...entry, ...details });
+      continue;
+    }
     try {
       const { name, id, version } = await load(entry);
       summaries.push({ ...entry, name, id, version });
@@ -893,46 +806,6 @@ type InstallOptions = {
   env?: NodeJS.ProcessEnv;
 };
 
-function resolveInstallTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const raw = env.PIER_PLUGIN_INSTALL_TIMEOUT_MS?.trim();
-  if (!raw) return defaultInstallTimeoutMs;
-  const parsed = Number(raw);
-  if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 600_000) return parsed;
-  return defaultInstallTimeoutMs;
-}
-
-export async function cleanupUnusedInstallDirs(
-  state: string,
-  entries: readonly PluginManifestEntry[],
-): Promise<string[]> {
-  const root = join(state, 'plugin-packages');
-  if (!existsSync(root)) return [];
-  const rootAbs = resolve(root);
-  const activeModules = entries.map((entry) => resolve(entry.module));
-  let dirents;
-  try {
-    dirents = await readdir(rootAbs, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const removed: string[] = [];
-  for (const dirent of dirents) {
-    if (!dirent.isDirectory() || dirent.isSymbolicLink() || !dirent.name.startsWith('install-')) {
-      continue;
-    }
-    const installDir = resolve(rootAbs, dirent.name);
-    const inUse = activeModules.some((mod) => {
-      const rel = relative(installDir, mod);
-      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-    });
-    if (!inUse) {
-      await rm(installDir, { recursive: true, force: true });
-      removed.push(installDir);
-    }
-  }
-  return removed;
-}
-
 async function install(
   state: string,
   target: string,
@@ -947,63 +820,10 @@ async function install(
     };
   if (!local && !NPM_SPEC_PATTERN.test(source))
     throw new Error('Invalid plugin package or missing local module');
-  const root = join(state, 'plugin-packages');
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  // Isolate each install so a failed upgrade cannot replace a registered module.
-  const dir = await mkdtemp(join(root, 'install-'));
-  const env = opts.env ?? process.env;
-  try {
-    await writeFile(join(dir, 'package.json'), '{"private":true}');
-    try {
-      await promisify(execFile)(
-        process.platform === 'win32' ? 'npm.cmd' : 'npm',
-        [
-          'install',
-          '--prefix',
-          dir,
-          '--no-audit',
-          '--no-fund',
-          '--ignore-scripts',
-          '--save-exact',
-          ...(opts.registry ? ['--registry', opts.registry] : []),
-          source,
-        ],
-        {
-          env,
-          maxBuffer: 10 * 1024 * 1024,
-          timeout: resolveInstallTimeoutMs(env),
-        },
-      );
-    } catch (npmError) {
-      throw new Error(formatNpmInstallError(source, opts.registry, npmError));
-    }
-    const names = Object.keys(
-      JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).dependencies ?? {},
-    );
-    if (names.length !== 1 || !NPM_SPEC_PATTERN.test(names[0])) {
-      throw new Error(
-        'Plugin install failed for ' +
-          redactSecrets(source) +
-          '. Installed package manifest must declare a single valid dependency.',
-      );
-    }
-    const entry: PluginManifestEntry = {
-      module: await resolvePackageEntry(join(dir, 'node_modules', names[0])),
-      source,
-    };
-    const plugin = await load(entry);
-    await resolvePluginSkillBundles(plugin);
+  return installPackage(state, source, opts, async (entry) => {
+    await resolvePluginSkillBundles(await load(entry));
     return entry;
-  } catch (error) {
-    await rm(dir, { recursive: true, force: true });
-    throw error instanceof Error
-      ? error
-      : new Error(
-          'Plugin install failed for ' +
-            redactSecrets(source) +
-            '. Check package, registry and PierPlugin v1 export.',
-        );
-  }
+  });
 }
 
 export async function addPluginEntries(
@@ -1075,9 +895,14 @@ export async function addPluginEntries(
     const prevEntry = i >= 0 ? entries[i] : undefined;
     const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
     const commands = await probePluginCommands(plugin, state, effectiveOptions, env);
-    const hasServer = typeof plugin.server === 'function';
-    const hasWeb = Boolean(plugin.web);
-    const hasNode = typeof plugin.node === 'function';
+    const entryRegistry =
+      savedRegistry ?? (prevEntry?.registry && !isLocalPath ? prevEntry.registry : undefined);
+    const fromCatalog =
+      prevEntry?.catalogSource &&
+      prevEntry.source === next.source &&
+      prevEntry.registry === entryRegistry;
+    const metadata = pluginMetadata(plugin, fromCatalog ? prevEntry : undefined);
+    const { hasServer, hasWeb, hasNode } = metadata;
     if (
       hasServer ||
       hasWeb ||
@@ -1088,19 +913,15 @@ export async function addPluginEntries(
     ) {
       restartRequired = true;
     }
-    const entryRegistry =
-      savedRegistry ?? (prevEntry?.registry && !isLocalPath ? prevEntry.registry : undefined);
     const entry: PluginManifestEntry = {
-      id,
       module: next.module,
-      ...pluginDeclarations(plugin),
+      ...metadata,
+      ...(prevEntry?.enabled !== undefined && { enabled: prevEntry.enabled }),
+      ...(fromCatalog && { catalogSource: prevEntry.catalogSource }),
       ...(next.source !== undefined && { source: next.source }),
       ...(effectiveOptions !== undefined && { options: effectiveOptions }),
       ...(entryRegistry !== undefined && { registry: entryRegistry }),
       ...(commands !== undefined && { commands }),
-      hasServer,
-      hasWeb,
-      hasNode,
     };
     if (i >= 0) entries[i] = entry;
     else entries.push(entry);
@@ -1124,6 +945,19 @@ export async function addPluginEntries(
     restartRequired,
     ...(cleanedInstallDirs.length > 0 && { cleanedInstallDirs }),
   };
+}
+
+async function unregister(
+  state: string,
+  file: string,
+  entries: PluginManifestEntry[],
+  entry: PluginManifestEntry,
+) {
+  const index = entries.indexOf(entry);
+  if (index < 0) throw new Error('Plugin registration changed');
+  entries.splice(index, 1);
+  await save(file, entries);
+  return cleanupUnusedInstallDirs(state, entries);
 }
 
 export async function removePluginEntry(state: string, target: string, env = process.env) {
@@ -1150,7 +984,8 @@ export async function removePluginEntry(state: string, target: string, env = pro
   const removedEntry = entries[index];
   let removedId = removedEntry.id ?? detectedId;
   let restartRequired: boolean;
-  if (
+  if (removedEntry.enabled === false) restartRequired = false;
+  else if (
     removedEntry.hasServer !== undefined ||
     removedEntry.hasWeb !== undefined ||
     removedEntry.hasNode !== undefined
@@ -1168,16 +1003,14 @@ export async function removePluginEntry(state: string, target: string, env = pro
       restartRequired = true;
     }
   }
-  if (!removedId) {
+  if (!removedId && removedEntry.enabled !== false) {
     try {
       removedId = (await load(removedEntry)).id;
     } catch (error) {
       if (error instanceof PluginLoadError) removedId = error.pluginId;
     }
   }
-  entries.splice(index, 1);
-  await save(file, entries);
-  const cleanedInstallDirs = await cleanupUnusedInstallDirs(state, entries);
+  const cleanedInstallDirs = await unregister(state, file, entries, removedEntry);
   return {
     file,
     removed: target,

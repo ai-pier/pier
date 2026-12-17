@@ -107,6 +107,8 @@ test(
       .map((name) => join(root, 'dist/packages', `ai-pier-${name}-${version}.tgz`));
     await exec('npm', ['install', '--no-audit', '--no-fund', '@types/react@^19', ...artifacts]);
     for (const rel of [
+      'node_modules/@ai-pier/sdk/plugins.js',
+      'node_modules/@ai-pier/sdk/plugins.d.ts',
       'node_modules/@ai-pier/sdk/vite.js',
       'node_modules/@ai-pier/sdk/vite.d.ts',
       'node_modules/@ai-pier/sdk/assets/pier-html/worker.js',
@@ -180,6 +182,14 @@ test(
       readFile(join(directory, 'node_modules/@ai-pier/plugin-matters/dist/ui/index.js'), 'utf8'),
     ]);
     for (const sym of [
+      'PierPluginHost',
+      'usePierPluginHost',
+      'PierPluginSlot',
+      'PierPluginSidePaneTab',
+      'PierPluginWorkspaceView',
+      'PierToolsMenu',
+      'PierSessionSidebar',
+      'PierSidePane',
       'PierAttentionList',
       'PierDevicesPanel',
       'PierDirectoryPicker',
@@ -205,6 +215,16 @@ test(
       /\bPierMatterPanel\b/,
       '@ai-pier/vue must never bundle PierMatterPanel',
     );
+    for (const framework of ['react', 'vue']) {
+      for (const file of ['primitives.css', 'styles.css']) {
+        const css = await readFile(
+          join(directory, 'node_modules/@ai-pier', framework, file),
+          'utf8',
+        );
+        assert.match(css, /\.pier-session-sidebar\b/);
+        assert.match(css, /\.pier-rename-dialog\b/);
+      }
+    }
     const bin = join(directory, 'node_modules/.bin/pier');
     await writeFile(
       join(directory, 'consumer.mts'),
@@ -213,6 +233,7 @@ test(
     import { openLocalPier } from '@ai-pier/sdk/local';
     import { createSharedEventStream, type PierClient, type SharedEventStream } from '@ai-pier/sdk';
     import { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
+    import { createPierWebPluginHost } from '@ai-pier/sdk/plugins';
     import {
       pierHtmlRuntime as sdkVitePlugin,
       pierHtmlRuntimePlugin as sdkVitePluginAlias,
@@ -234,6 +255,12 @@ test(
       type SqlExecutor,
     } from '@ai-pier/hub';
     import type {
+      PierPluginHostProps as ReactHostProps,
+      PierSidePaneProps as ReactPaneProps,
+      PierToolsMenuProps as ReactToolsProps,
+      PierSessionSidebar as ReactSidebar,
+      PierSessionSidebarProps as ReactSidebarProps,
+      PierSessionSidebarClient as ReactSidebarClient,
       PierAttentionList as ReactAttentionList,
       PierDevicesPanel as ReactDevicesPanel,
       PierDirectoryPicker as ReactDirectoryPicker,
@@ -252,6 +279,13 @@ test(
     } from '@ai-pier/react';
     import { pierHtmlRuntime as reactVitePlugin } from '@ai-pier/react/vite';
     import type {
+      PierPluginHostProps as VueHostProps,
+      PierSidePaneProps as VuePaneProps,
+      PierToolsMenuProps as VueToolsProps,
+      PierSessionSidebar as VueSidebar,
+      PierSessionSidebarProps as VueSidebarProps,
+      PierSessionSidebarClient as VueSidebarClient,
+      PierSessionSidebarSlots as VueSidebarSlots,
       PierAttentionList as VueAttentionList,
       PierDevicesPanel as VueDevicesPanel,
       PierDirectoryPicker as VueDirectoryPicker,
@@ -318,6 +352,24 @@ test(
     const nextPlugin: PierPlugin = createMattersNextPlugin();
     void [pluginOptions, nextPlugin, new MattersClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
+    const webHost = createPierWebPluginHost(client, { autoStart: false });
+    const _hostProps: ReactHostProps & VueHostProps = { host: webHost };
+    const _paneProps: ReactPaneProps & VuePaneProps = { host: webHost, pluginTabs: webHost.sidePaneTabs };
+    const _toolsProps: ReactToolsProps & VueToolsProps = { host: webHost, sessionId: 'test' };
+    const sharedClient: ReactSidebarClient & VueSidebarClient = client;
+    const sidebarProps: VueSidebarProps = {
+      host: webHost, client:sharedClient, eventStream:createSharedEventStream(client),
+      locale:'zh',theme:'dark',sessions:[], selectedSessionId:'test',
+      onSelectSession(id){void id;},
+      onNewSession(seed){void seed?.pluginData;},
+      onRenameSession(id,title){void [id,title];},
+    };
+    const reactSidebar:ReactSidebarProps = { ...sidebarProps,
+      headerExtra:'Header',footerExtra:'Footer',renderSessionExtra:session=>session.id };
+    const vueSlots:VueSidebarSlots = {
+      'session-extra':({session})=>session.id, 'header-extra':()=>'Header', 'footer-extra':()=>'Footer',
+    };
+    void [reactSidebar,vueSlots];
     const _reactEmbedCheck: ReactEmbedProps = {
       client,
       sessionId: 'test',
@@ -375,6 +427,8 @@ test(
     };
     const _matterPanelCheck: PierMatterPanelProps = { client, locale: 'zh' };
     type _ExportedComponentsCheck = [
+      typeof ReactSidebar,
+      typeof VueSidebar,
       typeof ReactAttentionList,
       typeof ReactDevicesPanel,
       typeof ReactDirectoryPicker,

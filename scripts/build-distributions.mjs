@@ -71,7 +71,7 @@ async function includeNotices(inputs, baseDir, targetDir) {
   }
 }
 
-const sdkEntries = ['index', 'lifecycle', 'local'];
+const sdkEntries = ['index', 'plugins', 'lifecycle', 'local'];
 await build({
   absWorkingDir: root,
   entryPoints: Object.fromEntries(sdkEntries.map((name) => [name, `packages/sdk/src/${name}.ts`])),
@@ -93,11 +93,16 @@ await build({
   platform: 'node',
   target: 'node24',
 });
-const [indexTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
+const [indexTypes, sdkPluginTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
   [
     {
       filePath: join(root, 'packages/sdk/src/index.ts'),
       libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+    },
+    {
+      filePath: join(root, 'packages/sdk/src/plugins.ts'),
+      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+      output: { exportReferencedTypes: false },
     },
     {
       filePath: join(root, 'packages/sdk/src/lifecycle.ts'),
@@ -115,6 +120,7 @@ const [indexTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
   { preferredConfigPath: join(root, 'packages/sdk/tsconfig.package.json') },
 );
 await writeFile(join(sdk, 'index.d.ts'), indexTypes);
+await writeFile(join(sdk, 'plugins.d.ts'), sdkPluginTypes);
 await writeFile(join(sdk, 'lifecycle.d.ts'), lifecycleTypes);
 await writeFile(join(sdk, 'vite.d.ts'), viteTypes);
 await writeFile(
@@ -821,6 +827,30 @@ await writeFile(
 const vueRoot = join(root, 'packages/vue');
 run(node, ['build-package.mjs'], vueRoot, { ...process.env, PIER_PACKAGE_VERSION: version });
 const vuePkg = join(vueRoot, 'dist/package');
+
+// Fail before packing if either public entry loses the sidebar or its scoped styles.
+for (const [pkg, framework] of [
+  [reactPkg, 'react'],
+  [vuePkg, 'vue'],
+]) {
+  const declarations = await readFile(join(pkg, 'index.d.ts'), 'utf8');
+  for (const name of [
+    'PierSessionSidebar',
+    'PierSessionSidebarProps',
+    'PierSessionSidebarClient',
+    ...(framework === 'vue' ? ['PierSessionSidebarSlots'] : []),
+  ]) {
+    if (!new RegExp('\\b' + name + '\\b').test(declarations)) {
+      throw new Error('@ai-pier/' + framework + ' missing declaration for ' + name);
+    }
+  }
+  for (const file of ['styles.css', 'primitives.css']) {
+    const css = await readFile(join(pkg, file), 'utf8');
+    if (!css.includes('.pier-session-sidebar')) {
+      throw new Error('@ai-pier/' + framework + '/' + file + ' missing session sidebar');
+    }
+  }
+}
 
 const setupRoot = join(root, 'packages/setup');
 const setupManifest = JSON.parse(await readFile(join(setupRoot, 'package.json'), 'utf8'));

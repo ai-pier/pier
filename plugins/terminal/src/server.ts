@@ -1157,7 +1157,6 @@ export function registerTerminalServer(
             ...(tracked.sessionId && { sessionId: tracked.sessionId }),
             ownerId: tracked.ownerId,
             payload: {
-              cwd: tracked.cwd,
               backend: tracked.backend,
               deviceId: tracked.deviceId,
             },

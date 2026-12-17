@@ -1,3 +1,4 @@
+import { channel } from 'node:diagnostics_channel';
 import WebSocket from 'ws';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
 import {
@@ -41,6 +42,7 @@ import {
 import { NodePluginRuntime } from './node-plugin-runtime.ts';
 import {
   connection,
+  deviceCapabilitiesSchema,
   fromRpc,
   hubWsUrl,
   historyCursor,
@@ -52,6 +54,7 @@ import {
   pluginOpenStreamSchema,
   requestId,
   rpcError,
+  rpcFailure,
   settingsSchema,
   toolBodies,
   toolBodyRef,
@@ -87,6 +90,7 @@ export class DeviceNode {
   private eventTimer?: NodeJS.Timeout;
   private cursor = 0;
   private catalogRevision = 0;
+  private blockedRevision?: number;
   private ready = false;
   private agentTools = false;
   private workspaceDiscovery = false;
@@ -341,11 +345,17 @@ export class DeviceNode {
     )
       return;
     this.pumping = true;
+    let revision = this.catalogRevision;
     try {
+      if (this.blockedRevision !== undefined) {
+        if (!(await events.catalogAfter(this.blockedRevision))) return;
+        this.blockedRevision = undefined;
+      }
       const { head, reset, rows: page } = await events.replay(this.cursor);
       if (this.cursor > head) throw new Error('Device event history moved backwards');
       if (reset !== undefined) {
         const catalog = await directory.local();
+        revision = catalog.revision;
         await rpc.sendRequest('catalog', {
           ...catalog.list,
           eventBaseline: { epoch: events.epoch, cursor: reset },
@@ -362,6 +372,7 @@ export class DeviceNode {
         const catalog = await events.catalogAfter(this.catalogRevision);
         if (catalog) {
           const latest = directory.scoped(catalog);
+          revision = latest.revision;
           await rpc.sendRequest('catalog', latest.list);
           if (this.rpc !== rpc) return;
           this.catalogRevision = latest.revision;
@@ -373,7 +384,21 @@ export class DeviceNode {
           await this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
         }
       }
-    } catch {
+    } catch (error) {
+      if (this.rpc !== rpc) return;
+      const failure = rpcFailure(error);
+      if (failure?.code === 'payload_too_large') {
+        // Reconnecting cannot shrink an oversized publication. Keep the last
+        // acknowledged cursor and wait for a new source revision.
+        this.blockedRevision = revision;
+        channel('ai-pier.device.sync').publish({
+          deviceId: this.store.id,
+          revision,
+          cursor: this.cursor,
+          code: failure.code,
+        });
+        return;
+      }
       // A dropped link leaves the last acknowledged cursor unchanged; reconnect starts from it.
       socket.terminate();
     } finally {
@@ -381,7 +406,11 @@ export class DeviceNode {
       this.scheduleEvents();
     }
   }
-  private handlers(rpc: MessageConnection, hubId: string) {
+  private handlers(rpc: ReturnType<typeof connection>, hubId: string) {
+    rpc.onNotification('capabilities', (input: unknown) => {
+      const capabilities = deviceCapabilitiesSchema.safeParse(input);
+      if (capabilities.success && capabilities.data.chunkedRpc === true) rpc.enableChunkedRpc();
+    });
     rpc.onNotification('ready', (value: unknown) => {
       const ready = z
         .object({
@@ -398,6 +427,7 @@ export class DeviceNode {
       }
       if (this.rpc === rpc) {
         this.ready = true;
+        this.blockedRevision = undefined;
         this.agentTools = ready.data.agentTools === true;
         this.workspaceDiscovery = ready.data.workspaceDiscovery === true;
         this.workspaceSessionCreation = ready.data.workspaceSessionCreation === true;
@@ -406,7 +436,11 @@ export class DeviceNode {
         this.scheduleEvents(0);
       }
     });
-    const serve = (name: string, schema: z.ZodType, handler: (args: any) => Promise<unknown>) => {
+    const serve = <T>(
+      name: string,
+      schema: z.ZodType<T>,
+      handler: (args: T) => Promise<unknown>,
+    ) => {
       rpc.onRequest(name, async (input: unknown) => {
         const parsed = schema.safeParse(input);
         if (!parsed.success)
@@ -445,6 +479,7 @@ export class DeviceNode {
         ),
         plugins: this.nodePlugins?.descriptors() ?? [],
         capabilities: {
+          chunkedRpc: true,
           pluginCall: true,
           deviceStream: true,
         },

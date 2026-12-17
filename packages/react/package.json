@@ -13,7 +13,9 @@
     "./vite": {
       "types": "./vite.d.mts",
       "import": "./vite.mjs"
-    }
+    },
+    "./workbench.css": "./src/sidebar/workbench.css",
+    "./workbench": "./src/sidebar/workbench.ts"
   },
   "peerDependencies": {
     "react": "^19.0.0",
@@ -22,6 +24,7 @@
   "dependencies": {
     "@ai-pier/core": "workspace:*",
     "@ai-pier/sdk": "workspace:*",
+    "@floating-ui/react": "^0.27.20",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "chart.js": "4.5.1",
     "esbuild": "0.27.2",

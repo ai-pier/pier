@@ -29,7 +29,7 @@ pier skill install --target all
 
 ## 安装与迁移
 
-在 CLI 工作区，管理员可从左侧导航栏的「插件」查看已安装和可安装的插件，在确认后安装或卸载官方 Matters、Terminal 和 Preview。Web 安装使用 CLI 随附的代码，不接受任意包名或路径。外部配置加载的插件由原配置管理。变更登记后，重启服务并刷新网页，重新连接 MCP。卸载保留插件数据。
+管理员可在「插件」中订阅目录、安装、配置、开启、停用或卸载插件。Web 安装仅接受 CLI 随附的官方插件 ID 和已启用订阅源中列出的 ID。任意包名或本地路径请通过 CLI 登记。
 
 插件通过 `host.registerSlot('settings.plugin', mount)` 提供「配置」入口。宿主只挂载当前选中的插件，传入 `{ isEn }`，插件自行管理设置的读写。
 
@@ -52,7 +52,7 @@ pier skill print
 pier matter list
 ```
 
-`matters`、`terminal`、`preview`、`usage`、`files`、`git`、`screen`、`cron` 分别对应 `@ai-pier/plugin-*` 的内置短名别名。仅当插件声明了 `server` 或 `web` 能力且已有后台服务运行时才需要重启（`restartRequired: true`）；纯 CLI + Skill 插件安装或卸载返回 `restartRequired: false`，无需重启守护进程。前台进程需重新启动 `pier serve`。重新连接 MCP、刷新工作台，或用 `pier skill status` / `pier skill install` 检查并同步本地 Skill。升级旧版时使用相同状态目录，插件会原地升级 `matters.sqlite`。运行 `pier plugin remove matters` 后重启即可停用：插件业务数据（如 `plugin-data/<id>` 或数据库）保留，不再被任何条目引用的旧 `<stateDir>/plugin-packages/install-*` 目录会自动回收。
+带 `server`、`web` 或 `node` 的插件变更后，若 `restartRequired: true`，请重启服务并刷新工作台、重新连接 MCP。前台进程需重新启动 `pier serve`。纯 CLI / Skill 插件立即生效（`restartRequired: false`）。用 `pier skill status` / `pier skill install` 检查或同步本地 Skill。升级时沿用原状态目录，插件会原地升级 `matters.sqlite`。卸载命令 `pier plugin remove matters` 移除登记并回收不再引用的 `<stateDir>/plugin-packages/install-*` 目录，保留业务数据和外部源码。
 
 `pier plugin add <targets...>` 接受 npm 包名（可带版本）、本地压缩包、带 package.json 的目录或 ESM 文件。对单个目标可传 `--options '{"coalesceMs":250}'`。用 `--registry <url>` 指定私有或自定义 npm 仓库，`--upgrade` 重新安装；已保存的 `registry` 会持久化到 `plugins.json`，后续执行 `--upgrade` 时若未显式传 `--registry` 会自动沿用。`npm install` 失败时会输出脱敏后的关键诊断摘要（区分 401/403 私有源鉴权失败、404 包不存在与网络超时，绝不泄露 Token 或密码）。npm 包和压缩包安装在 `<stateDir>/plugin-packages/`，安装脚本禁用。目录和文件直接登记绝对入口路径。移除可传 ID 或路径。清单默认是 `<stateDir>/plugins.json`，可用绝对路径 `PIER_PLUGINS_CONFIG` 覆盖。最小清单如下。
 
@@ -61,6 +61,65 @@ pier matter list
 ```
 
 模块失效时修复路径，或使用 `pier plugin list` 定位后移除。单层 CLI 扩展仍使用 `pier extension` 和 `cli-extensions.json`。适配原生会话与模型通道分别使用 [RuntimeExtension](./runtime-extensions.md) 和 [ProviderExtension](./extensions.md)。
+
+### 停用和重新开启
+
+```sh
+pier plugin disable matters
+pier plugin list
+pier plugin enable matters
+pier plugin enable matters-next --replace-conflicts
+```
+
+`pier plugin list` 显示每个条目的 `enabled`。在 `plugins.json` 中省略该字段或写 `true` 表示启用。运行 `pier plugin disable <id>` 会写入 `false`，保留条目、`options`、`source`、`registry`、已下载的包和 `plugin-data/<id>`。停用后新进程跳过插件导入，CLI 子命令立即消失。用 `pier plugin enable <id> [--replace-conflicts]` 恢复。手写停用条目时请同时填写 `id`，以便无需导入就能识别插件。
+
+只有启用的插件参与互斥判断。若两个插件通过 `conflicts` 指向对方，或声明了同一项 `exclusiveCapabilities`，切换前需要确认。以上最后一行假定已安装 Matters Next，会停用互斥的 Matters。切回时运行 `pier plugin enable matters --replace-conflicts`。通过 `PIER_PLUGINS` 注入的模块只读，需先调整外部配置。
+
+### 订阅插件目录
+
+```sh
+pier plugin source add github:acme/pier-plugins --name Acme --kind community
+pier plugin source add https://plugins.example.org/catalog.json --kind internal
+pier plugin source list
+pier plugin source refresh
+pier plugin source remove github:acme/pier-plugins
+```
+
+`pier plugin source add <url-or-github-shorthand> [--name <label>] [--kind community|internal|official]` 接受 HTTPS 地址。测试镜像可用 `http://127.0.0.1` 或 `http://localhost`。禁止云元数据地址、重定向和带登录凭据的 URL。来源类型默认 `community`，是管理员设置的标签，不代表身份认证。移除时可传源 ID、URL 或 GitHub 简写，已安装的插件仍可管理。
+
+`github:<owner>/<repo>[@<ref>][/<path>]` 默认读取 `main` 分支根目录的 `catalog.json`。例如 `github:acme/pier-plugins@stable/registry/catalog.json` 会读取 `https://raw.githubusercontent.com/acme/pier-plugins/stable/registry/catalog.json`。贡献者将插件条目合入对应文件后，订阅者在下次刷新即可看到新插件。
+
+订阅保存在 `<stateDir>/plugin-sources.json`（权限 `0600`），缓存保存在 `<stateDir>/plugin-catalog-cache.json`。读取目录时会刷新超过 15 分钟的缓存。也可以点击「刷新目录」或执行 `pier plugin source refresh` 强制刷新。每个源限时 10 秒，响应体最多 512 KiB。拉取失败时展示上次成功的目录和 `lastError`，刷新成功前暂停从该源安装。
+
+#### catalog.json v1
+
+```json
+{
+  "catalogVersion": 1,
+  "name": "Acme",
+  "updatedAt": "2026-12-01T12:00:00Z",
+  "plugins": [
+    {
+      "id": "release-notes",
+      "name": "Release Notes",
+      "description": "Read release notes from the CLI.",
+      "descriptionZh": "从命令行查阅发版记录。",
+      "version": "1.2.0",
+      "package": "@acme/pier-release-notes@1.2.0",
+      "registry": "https://npm.example.org/",
+      "homepage": "https://github.com/acme/pier-plugins",
+      "author": "Acme",
+      "tags": ["cli"],
+      "conflicts": ["legacy-notes"],
+      "exclusiveCapabilities": ["release-notes"]
+    }
+  ]
+}
+```
+
+顶层必须有 `catalogVersion: 1`、`name` 和 `plugins` 数组。`updatedAt` 可选，采用带时区的 ISO 8601 时间。每项必填 `id`、`name`、`package`，其余字段可选。两层均拒绝未知字段。目录内 ID 唯一，匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`，必须等于模块导出的 ID。`package` 使用 npm 包名，可带作用域、版本或标签，禁止本地路径和压缩包。建议在 `package` 中固定版本，`version` 仅用于展示。`registry` 与 `homepage` 使用 HTTP(S) URL。互斥声明与插件导出的声明合并。
+
+**刷新只读取元数据。** 确认安装前请核对来源、包名和 npm 仓库。未指定 `registry` 时沿用宿主的 npm 配置。安装禁用生命周期脚本，但会导入插件校验导出，代码可使用宿主进程的权限。
 
 ## 实现一个包
 
@@ -93,6 +152,8 @@ export default {
 - 每次 `server(host)` 为该实例构造依赖，从 `host.stateDir` 恢复持久化状态，校验 `host.options`。通过 `registerRoutes` 在已鉴权的 Fastify 作用域注册相对路径，例如 `/example` 会成为 `/api/example`。工具用 `ctx.request({ method, url, payload })` 调用同一 HTTP 处理链。返回的 `close()` 负责注销监听器、清理定时器和关闭数据库。
 - `PierClient.create` 和 `host.createSession` 接受 `pluginData`，顶层必须为普通 JSON 对象，序列化上限 64 KiB。插件读取自己的键，例如 `{ matters: { matterId, role: 'coordinator' } }`。在 `registerCreatePromptContributor` 中先校验，未参与时原样返回文本。在 `onSessionCreated` 中按请求和会话标识幂等写入。使用 `registerSendPromptContributor` 的 `onDelivered` 确认投递后再记录一次性状态。
 - 使用 `onEvent`、`onHumanSend` 观察活动与人工接管。通过 `listSessions`、`readSession`、`readSessionConfiguration`、`sendSystemMessage` 访问原生能力。变更后调用 `notifyWorkspaceChange()`。日志只记录来源、操作标识和结果。
+- 可选只读钩子 `host.onPluginEvent?.(listener)` 实时接收已落盘的 `plugin.<pluginId>.<type>` 事件（含自身）。`onEvent` 仍排除插件事件。发布者应只传标识、枚举和计数等元数据，禁止携带正文、路径、工具输入输出或密钥。
+- `host.onAgentToolCall?.(listener)` 观察 `/api/agent-tools` 和 `/api/agent/tools/:toolName` 的已注册工具调用。每次完成时提供工具名、声明权限、耗时、结果、可选错误码和 ISO 时间戳。仅插件工具有 `pluginId`，可信调用会话可提供 `sessionId`。两个钩子均返回退订函数，初始化失败或关闭时自动清理，监听异常只记警告。
 - 跨设备与实时流底座：
   - `node(host)` 在本机 Hub 与远端 `DeviceNode` 上 100% 同构运行，通过 `host.registerMethod(method, handler)` 与 `host.registerStreamHandler(streamType, handler)` 注册设备侧 RPC 与双向数据流处理器，并提供只读路径辅助 `resolveLocalPath` / `inspectLocalPath`。远端节点在握手时自动通告可选 `plugins` 与 `capabilities`（严格向后兼容未通告插件的旧节点）。
   - Hub 侧 `host.listDevices()` 返回本机 Hub 与已配对远端设备的在线状态、`plugins` 能力列表与协议能力位；`host.callDevicePlugin(deviceId, pluginId, method, params, options?)` 在本机直接分发、在远端透明经 `plugin.call` RPC 路由，并强制校验 `pluginId` 归属与多租户隔离。
@@ -117,9 +178,41 @@ export default {
 | `GET /api/agent/tools?access=read`                  | `pluginAgentTools(access)` 仅列出插件工具。只读过滤写工具，`read-write` 返回全部。                                                                                                                                                               |
 | `POST /api/agent/tools/:toolName?access=read-write` | 请求体为参数对象。核心工具优先，参数错误返回 400，越权返回 403。原有 `POST /api/agent-tools` 继续支持核心工具。                                                                                                                                  |
 
-在 CLI 工作区，管理员还可通过独立「**设置**」与「**插件管理**」页面或 `GET /api/plugin-management` 查询 `{ plugins, restartRequired, issues? }`。每项的 `installed`、`active`、`managed`、`cliOnly`、`issue` 分别表示清单已登记、当前正在运行、可从 Web 端安装或卸载随 CLI 打包的 8 大官方插件、纯 CLI / Skill 插件（安装后即刻生效，展示为「已启用 · CLI / Skill」，无需重启服务）以及单插件启动故障隔离详情与修复建议。向 `/api/plugin-management/:id/install` 或 `/api/plugin-management/:id/remove` 发送空请求体的 `POST`，返回更新后的清单。嵌入式 Hub 由宿主直接注册插件。
+仅工作区管理员可使用 `GET /api/plugin-management` 获取 `{ plugins, sources, restartRequired, issues? }`。条目区分已登记（`installed`）、期望启用（`enabled`）、当前运行（`active`）和可管理（`managed`）。`originKind` 为 `official`、`community`、`internal` 或 `local`，目录插件的 `catalogSource` 记录来源和包信息。以下写操作均相对于 `/api/plugin-management`，返回更新后的清单。嵌入式 Hub 由宿主直接注册插件。
 
-插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现所有已安装插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 9 个、读写 26 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
+- `POST /sources` 接受 `{ url, name?, kind? }` 并拉取目录。`POST /sources/refresh` 刷新全部已启用源。`DELETE /sources/:sourceId` 取消订阅。
+- `POST /:id/install` 可传 `{ sourceId?, replaceConflicts? }`。内置 ID 保留给 CLI 随附插件。多个源提供同一 ID 时必须指定 `sourceId`。Web 用 `If-Match` 携带确认时的目录条目版本，变更后需要重新确认。
+- `POST /:id/enable` 可传 `{ replaceConflicts?: boolean }`。设为 `true` 时同时停用互斥的受管插件。`POST /:id/disable` 和 `POST /:id/remove` 使用空请求体。普通用户和分享凭据返回 403，修改外部注入的模块返回 409。
+
+插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现已启用插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 9 个、读写 26 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
+
+## 浏览器宿主接入
+
+`@ai-pier/sdk` 根入口与 `@ai-pier/sdk/plugins` 均导出 `createPierWebPluginHost(client, options?)`。它返回浏览器宿主实例。每个插件的 `register(host)` 接收独立的 `PierWebPluginHost` 接口。
+
+```ts
+import { PierClient } from '@ai-pier/sdk';
+import { createPierWebPluginHost } from '@ai-pier/sdk/plugins';
+
+const client = new PierClient({ token, baseUrl: '/pier-hub' });
+const host = createPierWebPluginHost(client, {
+  allowPlugins: ['files', 'git', 'usage', 'screen'],
+  denyPlugins: ['screen'],
+  actions: { getState, subscribe, appendComposerContext: appendLocalDraft },
+});
+await host.ready;
+const ctx = { sessionId, cwd, locale: 'zh', theme: 'light' } as const;
+const stop = host.watchVisibility(ctx);
+const render = () => drawTools(host.visibleSidePaneTabs(ctx), host.getSnapshot().failures);
+const off = host.subscribe(render);
+render();
+// 页面销毁时调用 off()、stop()、host.dispose()
+```
+
+- 不传 `allowPlugins` 即允许服务端授权列表中的全部插件，空数组禁用全部，`denyPlugins` 优先。过滤发生在加载资源之前。只加载可信插件，插件脚本与页面共享执行环境。
+- 发现请求使用客户端凭据。可通过同源 `options.baseUrl` 覆盖默认前缀。反代应保留原始 Host，剥离路径前缀，Hub 配置 `publicBasePath: '/pier-hub'`。浏览器使用短时 HttpOnly Cookie 加载 `/pier-hub/api/plugins/<id>/web/entry.js` 和可选的 `style.css`。
+- `actions` 可提供 `selectSession`、`openNewSession`、`refreshCatalog`、`openSidePaneTab`、`openWorkspaceView`、`appendComposerContext`、`getState` 与 `subscribe`。草稿回调只追加内容，禁止自动发送。可选 `eventStream` 复用现有 SSE。导入、注册或挂载失败会撤销该插件贡献，在 `failures` 中记录插件 ID 与阶段。
+- React 19 和 Vue 3 均提供 `<PierPluginHost>`、`usePierPluginHost()`、`<PierPluginSlot>`、`<PierToolsMenu>` 和 `<PierSidePane>`。用 `name="settings.plugin"` 与 `pluginId` 限定配置槽，按 `PierWebSlotContexts` 传上下文。表单槽的 `setPluginData(pluginId, value)` 由组件绑定插件 ID。面板同步挂载对应 Tab 和同插件的 `workbench.sidePane`，卸载时清理命令和 DOM。自定义布局还可用 `<PierPluginWorkspaceView>` 和 `<PierPluginSidePaneTab>` 传入注册项 `entry` 和挂载上下文 `context`。[查看双端示例](integration.md#在现有工作台加载浏览器插件rfc-7-phase-1)。
 
 ## 浏览器与发布
 

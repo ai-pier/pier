@@ -1,3 +1,4 @@
+import { pluginCommands } from './plugin-commands.ts';
 import {
   addPluginEntries,
   ensurePluginDataDir,
@@ -84,6 +85,7 @@ import {
   readLiveDaemonPid,
   stopBackgroundDaemon,
 } from './daemon-control.ts';
+import { restartBackgroundDaemon, restartCommand, runRestartHandoff } from './daemon-restart.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import {
   createTailscaleOriginSuggester,
@@ -122,10 +124,17 @@ const program = new Command()
     ].join('\n'),
   );
 const config = configuration();
+const daemonOptions = { stateDir: config.state, port: config.port, host: config.host };
 const base = 'http://127.0.0.1:' + config.port;
 const client = () => openLocalPier();
 const output = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
+program
+  .command(restartCommand, { hidden: true })
+  .option('--execute')
+  .action((opts: { execute?: boolean }) =>
+    runRestartHandoff(process.argv[1], daemonOptions, !!opts.execute),
+  );
 program
   .command('serve')
   .description('启动本地 HTTP 与 Web 服务')
@@ -289,18 +298,9 @@ program
       waitOnline?: number;
       restart?: boolean;
     }) => {
-      if (opts.restart) {
-        await stopBackgroundDaemon(config.state);
-        if (await isLocalDaemonReachable(config.port)) {
-          throw new Error(
-            `端口 ${config.port} 上仍有非后台托管的 Pier 进程在运行，请手动重启该进程（例如 Ctrl+C 后重新执行 pier serve）。`,
-          );
-        }
-      }
-      const daemon = await ensureBackgroundDaemon(process.argv[1], {
-        stateDir: config.state,
-        port: config.port,
-      });
+      const daemon = opts.restart
+        ? await restartBackgroundDaemon(process.argv[1], daemonOptions)
+        : await ensureBackgroundDaemon(process.argv[1], daemonOptions);
       const local = client();
       let enrollment: object | undefined;
       if (opts.invitation) {
@@ -399,14 +399,17 @@ program
   .option('--stop', '同时停止本机后台 Pier 守护进程')
   .action(async (opts: { stop?: boolean }) => {
     let left = false;
-    if (await isLocalDaemonReachable(config.port)) {
-      const workspace = await client().devices();
-      if (workspace.role === 'node') {
-        await client().leaveDevice({ force: true });
-        left = true;
+    const disconnect = async () => {
+      if (await isLocalDaemonReachable(config.port)) {
+        const workspace = await client().devices();
+        if (workspace.role === 'node') {
+          await client().leaveDevice({ force: true });
+          left = true;
+        }
       }
-    }
-    const stopped = opts.stop ? await stopBackgroundDaemon(config.state) : undefined;
+    };
+    const stopped = opts.stop ? await stopBackgroundDaemon(config.state, disconnect) : undefined;
+    if (!opts.stop) await disconnect();
     output({
       ok: true,
       disconnected: left,
@@ -443,10 +446,7 @@ exposeCommand
     async (opts: { httpsPort?: number; force?: boolean; start?: boolean; pairCode?: boolean }) => {
       const daemon =
         opts.start !== false
-          ? await ensureBackgroundDaemon(process.argv[1], {
-              stateDir: config.state,
-              port: config.port,
-            })
+          ? await ensureBackgroundDaemon(process.argv[1], daemonOptions)
           : undefined;
       const exposed = await enableTailscaleServe(config.port, {
         httpsPort: opts.httpsPort,
@@ -1766,6 +1766,7 @@ async function removeManagedPluginSkills(removedPluginId: string): Promise<strin
   return removed;
 }
 const pluginCommand = program.command('plugin').description('管理全栈插件（plugins.json）');
+pluginCommands(pluginCommand, config.state, output);
 pluginCommand.command('list').action(async () => output(await listPluginEntries(config.state)));
 async function syncSkillsAfterPluginChange(opts: {
   mode: 'add' | 'remove';
@@ -2143,6 +2144,7 @@ function formatPluginCliErrorPayload(err: {
 try {
   const firstArg = process.argv[2];
   const skipPluginInit =
+    firstArg === restartCommand ||
     (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
     firstArg === 'plugin' ||
     firstArg === 'extension' ||
