@@ -73,6 +73,7 @@ export function sessionSummaryHash(session: Session): string {
     session.device?.id,
     session.device?.name,
     session.device?.online,
+    session.device?.maintenance,
     ...(session.pierMcp ? [session.pierMcp] : []),
   ]);
 }

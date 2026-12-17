@@ -308,6 +308,7 @@ function createRuntime({
     observer.start();
   });
   app.addHook('preClose', async () => {
+    events.stopStreams?.();
     shutdown.abort();
   });
   const expected = Buffer.from('Bearer ' + journal.token);
@@ -383,6 +384,9 @@ function createRuntime({
     isShuttingDown,
     journal,
     serverVersion,
+    maintenanceListeners: new Set<
+      (notice?: import('@ai-pier/core').DeviceMaintenance) => Promise<void>
+    >(),
     allowedOrigins,
     serviceTokens,
     providerStore,

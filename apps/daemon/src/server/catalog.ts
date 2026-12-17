@@ -137,6 +137,7 @@ export function registerCatalogRoutes(
               id: found.device.id,
               name: found.device.name,
               online: found.device.online,
+              maintenance: storedDevice?.maintenance,
               ...(storedDevice?.platform && { platform: storedDevice.platform }),
             },
           }),

@@ -44,8 +44,10 @@ export interface PierDevice {
   nodeVersion?: string;
   lastSeen?: string;
   online: boolean;
+  maintenance?: import('@ai-pier/core').DeviceMaintenance;
 }
 export interface PierWorkspace {
+  maintenance?: import('@ai-pier/core').DeviceMaintenance;
   id: string;
   name: string;
   role: 'hub' | 'node';
@@ -99,6 +101,7 @@ export interface PierSubscriptionOptions {
   after?: number;
   session?: string;
   onReady?: (cursor: number, reset: boolean) => void;
+  onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
@@ -221,6 +224,12 @@ export class WorkspaceClient extends PierTransport {
     stream.addEventListener('plugin', (e) =>
       options.onPluginEvent?.(JSON.parse(e.data) as PierEvent),
     );
+    stream.addEventListener('maintenance', (e) => {
+      const { notice } = JSON.parse(e.data) as {
+        notice: import('@ai-pier/core').DeviceMaintenance | null;
+      };
+      options.onMaintenance?.(notice ?? undefined);
+    });
     stream.addEventListener('catalog', (e) => {
       const { revision } = JSON.parse(e.data) as { revision: number };
       if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);

@@ -28,6 +28,7 @@ export interface PairedDevice {
   ownerId?: string;
   platform?: string;
   nodeVersion?: string;
+  maintenance?: import('@ai-pier/core').DeviceMaintenance;
   lastSeen?: string;
   sessions: Session[];
   issues: SessionList['issues'];
@@ -124,6 +125,7 @@ export interface DevicesStorage {
   ): Promise<{ hubId: string; ownerId?: string }>;
   authorized(id: string, token: string): Promise<boolean>;
   snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void>;
+  setMaintenance(id: string, value?: PairedDevice['maintenance']): Promise<void>;
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
   pruneOffline(
     maxAgeMs: number,
@@ -370,6 +372,7 @@ export type DevicesStoreInput =
       ): MaybePromise<{ hubId: string; ownerId?: string }>;
       authorized(id: string, token: string): MaybePromise<boolean>;
       snapshot(id: string, sessions: Session[], issues: SessionList['issues']): MaybePromise<void>;
+      setMaintenance(id: string, value?: PairedDevice['maintenance']): MaybePromise<void>;
       updateMetadata(
         id: string,
         meta: { platform?: string; nodeVersion?: string },

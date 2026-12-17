@@ -53,6 +53,7 @@ export interface SharedEventSubscriptionOptions {
   /** Optional cursor hint used only if the shared stream has not established a cursor yet. */
   after?: number;
   onReady?: (cursor: number, reset: boolean) => void;
+  onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
@@ -64,6 +65,7 @@ interface SubscriberEntry {
   sessions?: ReadonlySet<string>;
   types?: ReadonlySet<EventKind>;
   onReady?: (cursor: number, reset: boolean) => void;
+  onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
@@ -200,6 +202,7 @@ export class SharedEventStream {
       types: typeList.length ? new Set(typeList) : undefined,
       onReady: options.onReady,
       onCatalog: options.onCatalog,
+      onMaintenance: options.onMaintenance,
       onPluginEvent: options.onPluginEvent,
       onError: options.onError,
       onStateChange: options.onStateChange,
@@ -384,6 +387,11 @@ export class SharedEventStream {
               if (!this.subscribers.has(sub)) continue;
               this.invokeCallback(() => sub.onReady?.(cursor, reset));
             }
+          },
+          onMaintenance: (notice) => {
+            if (gen !== this.generation || this.disposed) return;
+            for (const sub of this.subscribers)
+              this.invokeCallback(() => sub.onMaintenance?.(notice));
           },
           onCatalog: (revision) => {
             if (gen !== this.generation || this.disposed) return;

@@ -21,6 +21,8 @@ import { PierClient, PierClientError } from '@ai-pier/sdk';
 import { SubmissionPreview, UserBubbleMarkdown, type FileLinkRef } from '@ai-pier/react';
 import {
   historyLimits,
+  maintenanceLabel,
+  duringMaintenance,
   type Agent,
   type Detail,
   type ParsedSessionMention,
@@ -297,7 +299,8 @@ function SessionThreadPane({
       )}
       {offline && current && (
         <p role="status" className="connection-note">
-          原设备已离线，当前显示已读取的会话记录。
+          {maintenanceLabel(listed?.device?.maintenance, isEn) || '原设备已离线'}
+          ，当前显示已读取的会话记录。
         </p>
       )}
       <ThreadHeader
@@ -420,7 +423,8 @@ function SessionThreadPane({
             ? detail.isPending
               ? '正在读取会话…'
               : offline
-                ? '原设备已离线，连接后可读取会话。'
+                ? maintenanceLabel(listed?.device?.maintenance, isEn) ||
+                  '原设备已离线，连接后可读取会话。'
                 : '暂时无法打开这段会话。'
             : '选择一段会话，查看历史和最新进展。'}
         </div>
@@ -509,7 +513,7 @@ function Workspace({
     }),
     [cache, lifecycle],
   );
-  const disconnected = usePierEvents(lifecycle);
+  const { disconnected, maintenance } = usePierEvents(lifecycle);
   const locationId = useSyncExternalStore(onNavigate, sessionInUrl);
   const catalog = useQuery(lifecycle.catalogOptions());
   const refreshCatalog = useMutation({
@@ -1009,7 +1013,7 @@ function Workspace({
           providerLabels={providerLabels}
           dismissals={dismissals}
           onDismissAttention={dismissAttention}
-          disconnected={disconnected}
+          disconnected={disconnected && !duringMaintenance(maintenance)}
           onRefresh={refresh}
           demo={demo}
           onShare={demo ? undefined : setShareTarget}
@@ -1063,6 +1067,15 @@ function Workspace({
         }}
       >
         <div className="app-frame">
+          {maintenance && (!disconnected || duringMaintenance(maintenance)) && (
+            <p role="status" className="connection-note maintenance-note">
+              {disconnected
+                ? isEn
+                  ? 'Upgrading and restarting, reconnecting automatically…'
+                  : '正在升级重启，自动重连中…'
+                : maintenanceLabel(maintenance, isEn)}
+            </p>
+          )}
           {view !== 'settings' && (
             <CommandBar
               view={view}
@@ -1163,7 +1176,7 @@ function Workspace({
                       providerLabels={providerLabels}
                       dismissals={dismissals}
                       onDismissAttention={dismissAttention}
-                      disconnected={disconnected}
+                      disconnected={disconnected && !duringMaintenance(maintenance)}
                       onRefresh={refresh}
                       demo={demo}
                       onShare={demo ? undefined : setShareTarget}

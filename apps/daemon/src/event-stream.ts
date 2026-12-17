@@ -52,6 +52,8 @@ export function eventRoutes(
   canReceiveEvent?: (req: FastifyRequest, sessionId: string, cwd: string) => MaybePromise<boolean>,
   canReceivePluginEvent?: (req: FastifyRequest, event: PierEvent) => MaybePromise<boolean>,
   eventBus?: HubEventBus,
+  maintenanceListeners?: Set<(notice?: import('@ai-pier/core').DeviceMaintenance) => Promise<void>>,
+  readMaintenance?: () => import('@ai-pier/core').DeviceMaintenance | undefined,
 ) {
   const store = asEventStorage(storeInput);
   api.get<{ Querystring: { after?: string; session?: string } }>(
@@ -89,7 +91,14 @@ export function eventRoutes(
         id: String(cursor),
         data: { cursor },
       });
+      const announce = async (notice?: import('@ai-pier/core').DeviceMaintenance) => {
+        if (!signal.aborted && reply.sse.isConnected)
+          await reply.sse.send({ event: 'maintenance', data: { notice: notice ?? null } });
+      };
+      maintenanceListeners?.add(announce);
       try {
+        const current = readMaintenance?.();
+        if (current) await announce(current);
         while (!signal.aborted && reply.sse.isConnected) {
           if (isAuthorized && !(await isAuthorized(req))) break;
           if (!req.query.session) {
@@ -132,6 +141,8 @@ export function eventRoutes(
         }
       } catch (error) {
         if (!signal.aborted) throw error;
+      } finally {
+        maintenanceListeners?.delete(announce);
       }
     },
   );

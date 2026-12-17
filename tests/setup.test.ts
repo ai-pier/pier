@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +13,7 @@ import { openLocalPier } from '../packages/sdk/src/local.ts';
 const installer = fileURLToPath(new URL('../packages/setup/install.sh', import.meta.url));
 const cliArtifact = fileURLToPath(
   new URL(
-    '../dist/packages/ai-pier-' + (process.env.PIER_PACKAGE_VERSION || '0.1.0') + '.tgz',
+    '../dist/packages/ai-pier-cli-' + (process.env.PIER_PACKAGE_VERSION || '0.1.0') + '.tgz',
     import.meta.url,
   ),
 );
@@ -43,6 +43,8 @@ test(
     async function profile(name: string, path?: string) {
       const directory = join(root, name);
       await mkdir(directory);
+      // A parent project must not capture the staging install.
+      await writeFile(join(directory, 'package.json'), '{"private":true}\n');
       const profiles = Object.fromEntries(
         ['PIER_CLAUDE_HOME', 'CODEX_HOME'].map((key) => [key, join(directory, key)]),
       );
@@ -106,6 +108,11 @@ test(
         210_000,
         () => output,
       );
+      assert.equal(
+        await readFile(join(data.directory, 'package.json'), 'utf8'),
+        '{"private":true}\n',
+      );
+      await assert.rejects(lstat(join(data.directory, 'node_modules')), { code: 'ENOENT' });
       return { child, closed, output };
     }
 

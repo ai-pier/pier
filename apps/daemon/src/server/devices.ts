@@ -1,3 +1,4 @@
+import { localNotice } from '../upgrade-state.ts';
 import {
   PierError,
   type DeviceEnrollInput,
@@ -11,9 +12,30 @@ import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
 export function registerDeviceRoutes(
   api: FastifyInstance,
-  { hub, node, suggestOrigin, events, principals, requireAdmin }: ServerContext,
+  {
+    hub,
+    node,
+    suggestOrigin,
+    events,
+    principals,
+    requireAdmin,
+    journal,
+    maintenanceListeners,
+  }: ServerContext,
 ) {
   if (hub) {
+    // Only the local upgrade owner writes the file. Never accept a status from an HTTP body.
+    api.post('/devices/maintenance', async (req) => {
+      requireAdmin(req);
+      const notice = localNotice(journal.directory);
+      const [delivered, link] = await Promise.all([
+        Promise.allSettled([...maintenanceListeners].map((send) => send(notice))),
+        (await hub.store.joined()) ? node?.announceMaintenance(notice) : undefined,
+      ]);
+      for (const result of delivered)
+        if (result.status === 'rejected') api.log.debug('pier.maintenance.sse_disconnected');
+      return { link, ...(notice && { maintenance: notice }) };
+    });
     api.get('/devices', async (req) => {
       const principal = principals.get(req);
       const ownerScope = principal?.role === 'user' ? principal.id : undefined;
@@ -21,6 +43,7 @@ export function registerDeviceRoutes(
       const suggestedOrigin =
         !joined && suggestOrigin ? await suggestOrigin().catch(() => undefined) : undefined;
       return {
+        maintenance: localNotice(journal.directory),
         id: hub.store.id,
         name: hub.store.name,
         role: joined ? 'node' : 'hub',
@@ -43,6 +66,7 @@ export function registerDeviceRoutes(
             ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
             lastSeen: d.lastSeen,
             online,
+            ...(d.maintenance && { maintenance: d.maintenance }),
             ...(devicePlugins.length > 0 && { plugins: devicePlugins }),
           };
         }),

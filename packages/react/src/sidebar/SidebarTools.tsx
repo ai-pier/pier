@@ -1,3 +1,4 @@
+import { maintenanceLabel } from '@ai-pier/core';
 import { useMemo, useRef, useState, useEffect } from 'react';
 import { Icon } from './Icon.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
@@ -93,7 +94,9 @@ export function SidebarTools({
         value: id,
         label: info.name,
         dot: info.online ? 'online' : 'offline',
-        badge: info.online ? undefined : isEn ? 'Offline' : '离线',
+        badge:
+          maintenanceLabel(info.maintenance, isEn) ||
+          (info.online ? undefined : isEn ? 'Offline' : '离线'),
       });
     }
     return opts;

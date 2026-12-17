@@ -16,6 +16,7 @@ import { z } from 'zod';
 
 export { maxDeviceFrame } from './device-chunking.ts';
 export { connection, fromRpc, rpcError, rpcFailure } from './device-rpc.ts';
+export { maintenanceSchema } from './upgrade-state.ts';
 export const uuid = z.string().uuid();
 export const localSessionId = z.string().regex(localSessionIdPattern).max(146);
 export const requestId = uuid;

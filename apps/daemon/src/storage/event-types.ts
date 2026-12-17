@@ -67,6 +67,7 @@ export interface EventReplayResult {
 }
 
 export interface EventStorage {
+  stopStreams?(): void;
   readonly epoch: string;
   subscribe(listener: EventStoreListener): () => void;
   subscribeDirectoryChanges?(listener: (revision: number) => void): () => void;

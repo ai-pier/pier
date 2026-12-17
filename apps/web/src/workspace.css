@@ -939,6 +939,20 @@
   position: relative;
 }
 
+.connection-note.maintenance-note {
+  position: fixed;
+  z-index: 1100;
+  top: max(8px, env(safe-area-inset-top));
+  inset-inline: 12px;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  overflow-wrap: anywhere;
+  border: 1px solid var(--tone-attention-border);
+  border-radius: var(--radius-sm);
+  pointer-events: none;
+}
+
 .connection-note {
   margin: 0;
   padding: 6px 16px;

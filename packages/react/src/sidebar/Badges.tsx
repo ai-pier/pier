@@ -1,3 +1,4 @@
+import { maintenanceLabel } from '@ai-pier/core';
 import type { Activity, PierMcpAccess, Session } from '@ai-pier/core';
 import type { PierLocale } from '../primitives/shared.ts';
 
@@ -59,20 +60,23 @@ export function DeviceBadge({
   device?: Session['device'];
 }) {
   const isEn = locale === 'en';
-  const state = device?.sourceUnavailable
-    ? isEn
-      ? 'Snapshot'
-      : '历史快照'
-    : device && !device.online
+  const state =
+    maintenanceLabel(device?.maintenance, isEn) ||
+    (device?.sourceUnavailable
       ? isEn
-        ? 'Offline'
-        : '离线'
-      : '';
+        ? 'Snapshot'
+        : '历史快照'
+      : device && !device.online
+        ? isEn
+          ? 'Offline'
+          : '离线'
+        : '');
   const label = device?.name ?? centerDeviceLabel(locale);
   return (
     <span
       className="device-badge"
       data-remote={device ? '' : undefined}
+      data-maintenance={device?.maintenance?.state}
       data-stale={state ? '' : undefined}
       data-testid="session-device"
       title={

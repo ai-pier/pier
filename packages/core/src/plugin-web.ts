@@ -2,7 +2,12 @@ import type { Agent, Session, SessionArtifact, RuntimeSource } from './index.ts'
 export interface PierWebState {
   sessions: readonly Session[];
   selectedSessionId?: string;
-  devices: readonly { id: string; name: string; online: boolean }[];
+  devices: readonly {
+    id: string;
+    name: string;
+    online: boolean;
+    maintenance?: import('./maintenance.ts').DeviceMaintenance;
+  }[];
   catalogRevision?: number;
   runtimes: readonly RuntimeSource[];
   dismissals?: Readonly<Record<string, string>>;

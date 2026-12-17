@@ -54,6 +54,11 @@ function mapLiveItem(row: LiveItemRow): StoredLiveItem {
  * (`stream`, `nativeText`, `readLive`, `read`, `overlay`) for `PostgresEventStorage`.
  */
 export abstract class PostgresEventLiveStorage {
+  private streamsStopped = false;
+  stopStreams() {
+    this.streamsStopped = true;
+  }
+  protected closed = false;
   protected readonly runner: PgRunner;
   protected readonly tables: PostgresEventTableNames;
   protected readonly listeners = new Set<EventStoreListener>();
@@ -210,6 +215,7 @@ export abstract class PostgresEventLiveStorage {
     request: string,
     update: NativeStreamUpdate,
   ): Promise<void> {
+    if (this.streamsStopped || this.closed) return;
     await this.txWithNotifications(async (tx, batch) => {
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
         await tx.query(

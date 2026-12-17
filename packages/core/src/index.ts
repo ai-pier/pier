@@ -1,6 +1,7 @@
 import type { Detail, NativeTransition, PierMcpAccess, Receipt } from './adapter.ts';
 import type { ProviderWireApi } from './providers.ts';
 export * from './error.ts';
+export * from './maintenance.ts';
 export * from './peer-message.ts';
 export * from './replies.ts';
 export * from './adapter.ts';
@@ -153,6 +154,7 @@ export interface Session extends NativeSession {
     id: string;
     name: string;
     online: boolean;
+    maintenance?: import('./maintenance.ts').DeviceMaintenance;
     lastSeen?: string;
     sourceUnavailable?: boolean;
   };
@@ -476,6 +478,7 @@ export interface SessionStatusSummary {
     id: string;
     name: string;
     online: boolean;
+    maintenance?: import('./maintenance.ts').DeviceMaintenance;
     platform?: string;
   };
 }

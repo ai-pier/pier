@@ -302,6 +302,14 @@ async function runSymmetricStorageContract(
       (err: unknown) => err instanceof PierError && err.code === 'device_owner_conflict',
     );
 
+    const maintenance = {
+      state: 'upgrading',
+      fromVersion: '1.0.0',
+      targetVersion: '2.0.0',
+      expectedReturnSec: 180,
+      at: new Date().toISOString(),
+    } as const;
+    await storage.devices.setMaintenance(aliceDeviceId, maintenance);
     // Metadata, snapshots (preserving failed-agent sessions), list filtering, rename.
     await storage.devices.updateMetadata(aliceDeviceId, {
       platform: 'linux/x64',
@@ -322,6 +330,11 @@ async function runSymmetricStorageContract(
     assert.equal(aliceFetched.nodeVersion, 'v24.17.0');
     assert.equal(aliceFetched.sessions.length, 2);
     assert.equal(aliceFetched.issues.length, 1);
+    assert.deepEqual(aliceFetched.maintenance, maintenance);
+    assert.deepEqual((await storage.devices.list('alice'))[0].maintenance, maintenance);
+    assert.equal((await storage.devices.list('bob'))[0].maintenance, undefined);
+    await storage.devices.setMaintenance(aliceDeviceId, undefined);
+    assert.equal((await storage.devices.get(aliceDeviceId))?.maintenance, undefined);
 
     assert.equal((await storage.devices.list()).length, 2);
     assert.deepEqual(
@@ -690,7 +703,7 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded versions 1, 2, and 3 in the custom schema.
+    // Verify migration ledger recorded versions 1 through 4 in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -700,6 +713,7 @@ test(
         { version: 1, name: '001_phase1_devices_and_journal' },
         { version: 2, name: '002_phase2_events' },
         { version: 3, name: '003_session_titles' },
+        { version: 4, name: '004_device_maintenance' },
       ],
     );
 

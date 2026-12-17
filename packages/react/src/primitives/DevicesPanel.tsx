@@ -1,3 +1,4 @@
+import { maintenanceLabel, maintenanceExpiry, duringMaintenance } from '@ai-pier/core';
 import { useCallback, useEffect, useState } from 'react';
 import type { DevicePairCodeResult, RuntimeSource } from '@ai-pier/core';
 import type {
@@ -187,19 +188,34 @@ export function PierDevicesPanel({
       }, 300);
     };
     if (eventStream) {
-      const stop = eventStream.subscribe(() => {}, { onCatalog: schedule });
+      const stop = eventStream.subscribe(() => {}, {
+        onCatalog: schedule,
+        onMaintenance: schedule,
+      });
       return () => {
         if (timer) clearTimeout(timer);
         stop();
       };
     }
     if (!client.subscribe) return;
-    const stop = client.subscribe(() => {}, { onCatalog: schedule });
+    const stop = client.subscribe(() => {}, { onCatalog: schedule, onMaintenance: schedule });
     return () => {
       if (timer) clearTimeout(timer);
       stop();
     };
   }, [live, eventStream, client, load]);
+
+  useEffect(() => {
+    const expires =
+      workspace?.devices.flatMap(({ maintenance: m }) => (m ? [maintenanceExpiry(m)] : [])) ?? [];
+    if (workspace?.maintenance) expires.push(maintenanceExpiry(workspace.maintenance));
+    if (!expires.length || !live) return;
+    const timer = setTimeout(
+      () => void load(true),
+      Math.max(1000, Math.min(...expires) - Date.now() + 100),
+    );
+    return () => clearTimeout(timer);
+  }, [workspace, live, load]);
 
   const handleGeneratePairCode = async () => {
     if (!client.createDevicePairCode || generatingPair) return;
@@ -279,7 +295,9 @@ export function PierDevicesPanel({
 
   const devices = workspace?.devices ?? [];
   const onlineRemoteCount = devices.filter((d) => d.online).length;
-  const offlineRemoteCount = devices.length - onlineRemoteCount;
+  const offlineRemoteCount = devices.filter(
+    (d) => !d.online && !duringMaintenance(d.maintenance),
+  ).length;
   const canGeneratePair =
     allowPairCode && workspace?.role === 'hub' && Boolean(client.createDevicePairCode);
 
@@ -291,6 +309,9 @@ export function PierDevicesPanel({
       className={className ? `pier-card ${className}` : 'pier-card'}
       aria-label={isEn ? 'Devices & Runtimes' : '设备与运行时'}
     >
+      {workspace?.maintenance && (
+        <p role="status">{maintenanceLabel(workspace.maintenance, isEn)}</p>
+      )}
       {showHeader && (
         <header className="pier-card-head">
           <div className="pier-card-head-title">
@@ -476,13 +497,14 @@ export function PierDevicesPanel({
                                 <span
                                   className={`pier-tag ${dev.online ? 'is-success' : 'is-muted'}`}
                                 >
-                                  {dev.online
-                                    ? isEn
-                                      ? 'Online'
-                                      : '在线'
-                                    : isEn
-                                      ? 'Offline'
-                                      : '离线'}
+                                  {maintenanceLabel(dev.maintenance, isEn) ||
+                                    (dev.online
+                                      ? isEn
+                                        ? 'Online'
+                                        : '在线'
+                                      : isEn
+                                        ? 'Offline'
+                                        : '离线')}
                                 </span>
                               </button>
                               <div className="pier-device-actions">

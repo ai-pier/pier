@@ -1,3 +1,4 @@
+import { localNotice, interruptedUpgrade, readUpgrade } from './upgrade-state.ts';
 import { type PluginLoadFailure } from './plugins.ts';
 import { execSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,6 +24,13 @@ import {
 
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
+export async function reportOfflineMaintenance({ config, output }: CliContext) {
+  const maintenance = localNotice(config.state);
+  if (!maintenance || (await isLocalDaemonReachable(config.port))) return false;
+  output({ running: false, maintenance, upgrade: readUpgrade(config.state) });
+  process.exitCode = 1;
+  return true;
+}
 export function registerWorkspaceCommands(cli: CliContext) {
   const { program, config, base, client, output, daemonOptions, cliVersion } = cli;
   program
@@ -44,6 +52,20 @@ export function registerWorkspaceCommands(cli: CliContext) {
     return '';
   }
 
+  program
+    .command('upgrade')
+    .description('升级 npm 全局 CLI 或切换到指定入口，验证失败自动还原并唤醒旧版')
+    .option('--entry <path>', '已准备好的目标 CLI 脚本路径（需指定目标版本）')
+    .option('--target-version <version>', '目标版本号，默认 latest')
+    .action(async ({ entry, targetVersion }: { entry?: string; targetVersion?: string }) => {
+      if (entry && !targetVersion) throw new InvalidArgumentError('--entry 需要 --target-version');
+      output(
+        await restartBackgroundDaemon(process.argv[1], daemonOptions, {
+          entry,
+          version: targetVersion ?? 'latest',
+        }),
+      );
+    });
   program
     .command('connect')
     .description('一键后台启动本机 Pier 守护进程并接入汇总中心（不占用当前终端）')
@@ -71,9 +93,10 @@ export function registerWorkspaceCommands(cli: CliContext) {
         waitOnline?: number;
         restart?: boolean;
       }) => {
-        const daemon = opts.restart
-          ? await restartBackgroundDaemon(process.argv[1], daemonOptions)
-          : await ensureBackgroundDaemon(process.argv[1], daemonOptions);
+        const daemon =
+          opts.restart || interruptedUpgrade(config.state)
+            ? await restartBackgroundDaemon(process.argv[1], daemonOptions)
+            : await ensureBackgroundDaemon(process.argv[1], daemonOptions);
         const local = client();
         let enrollment: object | undefined;
         if (opts.invitation) {
@@ -127,6 +150,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
       if (!reachable) {
         output({
           running: false,
+          maintenance: localNotice(config.state),
           version: cliVersion,
           ...(pid && { pid }),
           port: config.port,
@@ -159,6 +183,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
         deviceName: workspace.name,
         ...(tailscaleOrigin && { tailscaleOrigin }),
         ...(workspace.hub && { hub: workspace.hub }),
+        maintenance: workspace.maintenance,
         devices: workspace.devices,
         runtimes: runtimes.map((r) => ({ id: r.id, label: r.label })),
         sessionCount: list.sessions.length,
@@ -322,7 +347,9 @@ export function registerWorkspaceCommands(cli: CliContext) {
   program
     .command('devices')
     .description('列出工作区设备与连接状态')
-    .action(async () => output(await client().devices()));
+    .action(async () => {
+      if (!(await reportOfflineMaintenance(cli))) output(await client().devices());
+    });
   program
     .command('revoke-device <deviceId>')
     .description('从汇总中心移除一个配对设备')
