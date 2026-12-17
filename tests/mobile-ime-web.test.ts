@@ -416,7 +416,9 @@ for (const editContext of [true, false]) {
         '你好',
       );
       await page.getByTestId('send').tap();
-      await page.locator('#reply[data-empty=true]').waitFor();
+      // awaitingDelivery clears the editor while temporarily locking it (which detaches EditContext);
+      // wait until delivery settles and the editor unlocks before inspecting EditContext.
+      await page.locator('#reply[data-empty=true]:not([aria-disabled=true])').waitFor();
       assert.deepEqual(sent, ['你好']);
       if (editContext) {
         const state = await reply.evaluate((el) => {
