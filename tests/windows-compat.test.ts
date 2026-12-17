@@ -350,7 +350,7 @@ test(
   'Windows installer pairs via an offline CLI fixture and the installed pier.cmd uses the selected Node',
   { skip: process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' },
   async (t) => {
-    const root = await temporary(t);
+    const root = await realpath(await temporary(t));
     const cli = join(root, 'apps', 'daemon', 'src');
     await mkdir(cli, { recursive: true });
     await writeFile(
