@@ -70,7 +70,7 @@ test('install.ps1 stays ASCII and PowerShell 5.1 compatible with pinned x64 and 
   assert.match(source, /SHASUMS256\.txt/);
   assert.match(
     source,
-    /Get-FileHash -LiteralPath \$archive -Algorithm SHA256[\s\S]+Expand-Archive/,
+    /SHA256\]::Create\(\)[\s\S]+Get-Sha256Hex \$archive[\s\S]+Expand-ZipArchive \$archive \$stage/,
   );
   assert.match(source, /\$env:LOCALAPPDATA 'ai-pier'/);
   assert.match(source, /DoNotExpandEnvironmentNames/);
@@ -362,12 +362,15 @@ test(
       `require('node:fs').writeFileSync(process.env.REPORT,JSON.stringify([process.execPath,...process.argv.slice(2)]));`,
     );
     const { stdout } = await runNpm(['pack', '--quiet', '--ignore-scripts'], { cwd: root });
-    const env = {
+    const env: NodeJS.ProcessEnv = {
       ...process.env,
       LOCALAPPDATA: root,
       PIER_CLI_PACKAGE: join(root, stdout.trim()),
       REPORT: join(root, 'calls.json'),
     };
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === 'psmodulepath') delete env[key];
+    }
     await run(
       'powershell.exe',
       [

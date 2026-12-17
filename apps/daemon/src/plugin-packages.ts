@@ -125,14 +125,21 @@ function resolveInstallTimeoutMs(env: NodeJS.ProcessEnv): number {
   return defaultInstallTimeoutMs;
 }
 
+async function canonicalCleanupPath(target: string): Promise<string> {
+  const abs = await realpath(target).catch(() => resolve(target));
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
 export async function cleanupUnusedInstallDirs(
   state: string,
   entries: readonly PluginManifestEntry[],
 ): Promise<string[]> {
   const root = join(state, 'plugin-packages');
   if (!existsSync(root)) return [];
-  const rootAbs = resolve(root);
-  const activeModules = entries.map((entry) => resolve(entry.module));
+  const rootAbs = await realpath(root).catch(() => resolve(root));
+  const activeModules = await Promise.all(
+    entries.map((entry) => canonicalCleanupPath(entry.module)),
+  );
   const dirents = await readdir(rootAbs, { withFileTypes: true });
   const removed: string[] = [];
   for (const dirent of dirents) {
@@ -140,8 +147,9 @@ export async function cleanupUnusedInstallDirs(
       continue;
     }
     const installDir = resolve(rootAbs, dirent.name);
+    const installCanonical = await canonicalCleanupPath(installDir);
     const inUse = activeModules.some((mod) => {
-      const rel = relative(installDir, mod);
+      const rel = relative(installCanonical, mod);
       return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
     });
     if (!inUse) {

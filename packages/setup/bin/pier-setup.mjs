@@ -224,6 +224,12 @@ export function runSetupCli(argv = process.argv.slice(2), env = process.env, dep
   try {
     childEnv.PIER_SETUP_META_FILE = metaFile;
     childEnv.PIER_SETUP_INSTALL_ONLY = '1';
+    if (windows) {
+      // Avoid PowerShell 7's PSModulePath shadowing Windows PowerShell 5.1 built-in modules.
+      for (const key of Object.keys(childEnv)) {
+        if (key.toLowerCase() === 'psmodulepath') delete childEnv[key];
+      }
+    }
 
     // Use -File with fixed switches only. Values (including URLs) are already
     // in the installer's environment. Pairing secrets only go to the CLI.
