@@ -1,6 +1,6 @@
 import { computed, defineComponent, h, type PropType } from 'vue';
 import type { Message } from '@ai-pier/core';
-import { groupWorkSteps } from '@ai-pier/core/timeline';
+import { groupWorkSteps, isStepsPlan, supersededPlanIds } from '@ai-pier/core/timeline';
 import { WorkSteps as ReactWorkSteps, type PierToolBodyLoader } from '@ai-pier/react';
 import { slotNode, wrapReactComponent } from './bridge.ts';
 import { MessageBlock } from './MessageBlock.ts';
@@ -17,11 +17,13 @@ export const WorkSteps = defineComponent({
   },
   setup(props) {
     const entries = computed(() => groupWorkSteps([...props.messages]));
+    const superseded = computed(() => supersededPlanIds(props.messages));
     const renderStep = (message: Message, active: boolean) =>
       slotNode(() =>
         h(MessageBlock, {
           message,
-          active,
+          active: isStepsPlan(message) ? props.live : active,
+          compact: superseded.value.has(message.id),
           sessionId: props.sessionId,
           toolBodyLoader: props.toolBodyLoader,
         }),

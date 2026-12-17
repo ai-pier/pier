@@ -21,6 +21,7 @@ import { PierClient, PierClientError, type SharedEventStream } from '@ai-pier/sd
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
 import { RunningBar } from './RunningBar.tsx';
+import { PlanDock } from './PlanDock.tsx';
 import {
   ACCEPT_COMPOSER_IMAGES,
   addMentionItem,
@@ -1272,6 +1273,16 @@ export function PierSessionEmbed({
           </div>
         ) : null}
       </div>
+
+      {detail && (
+        <PlanDock
+          sessionId={detail.session.id}
+          messages={projectedMessages}
+          turns={projectedTurns}
+          active={Boolean(isRunning)}
+          locale={locale}
+        />
+      )}
 
       {canReply && approvals.length > 0 && (
         <div

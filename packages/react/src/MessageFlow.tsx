@@ -196,7 +196,12 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
         renderers?.plan,
         scope,
         { message, presentation: p },
-        <PlanStep plan={p} text={text} active={live} />,
+        <PlanStep
+          plan={p}
+          text={text}
+          active={p.steps?.length ? scope.exchange.live : live}
+          compact={scope.exchange.supersededPlanIds.has(message.id)}
+        />,
       );
       break;
     case 'notice':

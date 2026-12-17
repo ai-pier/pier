@@ -17,7 +17,7 @@ import {
   isPierAccessDenied,
   visiblePierData,
 } from '@ai-pier/sdk/lifecycle';
-import { MessageFlow, RunningBar } from '@ai-pier/vue';
+import { MessageFlow, PlanDock, RunningBar } from '@ai-pier/vue';
 import { historyLimits, type ToolBodyRef } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { pierCacheScope } from './pier-cache.ts';
@@ -350,6 +350,13 @@ const Session = defineComponent({
                     },
                     '回到最新消息',
                   ),
+                !deviceOffline &&
+                  h(PlanDock, {
+                    sessionId: session.id,
+                    messages: data.messages,
+                    turns: data.turns,
+                    active: session.activity.state === 'running',
+                  }),
                 !deviceOffline && h(RunningBar, { activity: session.activity, turns: data.turns }),
               ]),
             ]
