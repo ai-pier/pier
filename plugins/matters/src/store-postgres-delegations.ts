@@ -505,52 +505,60 @@ export abstract class PostgresMattersDelegationsBase {
     patch: DelegationTransitionPatch,
   ): Promise<MatterDelegation | undefined> {
     this.ensureOpen();
-    const current = await this.getDelegation(id);
-    if (!current) return undefined;
-    const status = patch.status ?? current.status;
-    const autoRounds = patch.autoRounds ?? current.autoRounds;
-    const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
-    const lastSummary =
-      patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
-    let escalation = current.escalation;
-    if (patch.escalation === null) escalation = undefined;
-    else if (patch.escalation !== undefined) escalation = patch.escalation;
-    const escalationRevision = patch.bumpEscalationRevision
-      ? current.escalationRevision + 1
-      : current.escalationRevision;
-    if (patch.bumpEscalationRevision && escalation) {
-      escalation = { ...escalation, escalationRevision };
-    }
-    const clearClaim = Boolean(patch.bumpEscalationRevision) || status !== 'needs-human';
-    const pendingCallback =
-      patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
-    const now = new Date().toISOString();
-    const isTerminal = status === 'completed' || status === 'cancelled';
-    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
-    const res = await this.db.query<DelegationRow>(
-      `UPDATE ${this.tables.delegations}
-          SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
-              escalation_json = $5, escalation_revision = $6,
-              escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
-              pending_callback = $8, updated_at = $9, completed_at = $10
-        WHERE id = $11
-       RETURNING *`,
-      [
-        status,
-        autoRounds,
-        lastChildActivity,
-        lastSummary,
-        escalation ? JSON.stringify(escalation) : null,
-        escalationRevision,
-        clearClaim,
-        pendingCallback,
-        now,
-        completedAt,
-        id,
-      ],
-    );
-    this.touch();
-    return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+    const updated = await this.db.transaction(async (tx) => {
+      const rowRes = await tx.query<DelegationRow>(
+        `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const row = rowRes.rows[0];
+      if (!row) return undefined;
+      const current = mapDelegation(row);
+      const status = patch.status ?? current.status;
+      const autoRounds = patch.autoRounds ?? current.autoRounds;
+      const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
+      const lastSummary =
+        patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
+      let escalation = current.escalation;
+      if (patch.escalation === null) escalation = undefined;
+      else if (patch.escalation !== undefined) escalation = patch.escalation;
+      const escalationRevision = patch.bumpEscalationRevision
+        ? current.escalationRevision + 1
+        : current.escalationRevision;
+      if (patch.bumpEscalationRevision && escalation) {
+        escalation = { ...escalation, escalationRevision };
+      }
+      const clearClaim = Boolean(patch.bumpEscalationRevision) || status !== 'needs-human';
+      const pendingCallback =
+        patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
+      const now = new Date().toISOString();
+      const isTerminal = status === 'completed' || status === 'cancelled';
+      const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+      const res = await tx.query<DelegationRow>(
+        `UPDATE ${this.tables.delegations}
+            SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
+                escalation_json = $5, escalation_revision = $6,
+                escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $8, updated_at = $9, completed_at = $10
+          WHERE id = $11
+         RETURNING *`,
+        [
+          status,
+          autoRounds,
+          lastChildActivity,
+          lastSummary,
+          escalation ? JSON.stringify(escalation) : null,
+          escalationRevision,
+          clearClaim,
+          pendingCallback,
+          now,
+          completedAt,
+          id,
+        ],
+      );
+      return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+    });
+    if (updated) this.touch();
+    return updated;
   }
 
   async claimEscalationResolution(

@@ -902,6 +902,32 @@ function Workspace({
 
   const clearCreatedHandoff = useCallback(() => setCreatedHandoff(undefined), []);
 
+  const openInConsole = useCallback(
+    (sessionId: string) => {
+      closeSideTab(`session:${sessionId}`);
+      setMobileSidebarOpen(false);
+      navigate(sessionId);
+      selectView('console');
+    },
+    [closeSideTab, navigate, selectView],
+  );
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; sessionId?: unknown } | null;
+      if (
+        data?.type === 'pier:open-session' &&
+        typeof data.sessionId === 'string' &&
+        data.sessionId
+      ) {
+        openInConsole(data.sessionId);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, [openInConsole]);
+
   if (catalog.error instanceof PierClientError && catalog.error.status === 401)
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
@@ -911,13 +937,6 @@ function Workspace({
       void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
     }
   };
-
-  function openInConsole(sessionId: string) {
-    closeSideTab(`session:${sessionId}`);
-    setMobileSidebarOpen(false);
-    navigate(sessionId);
-    selectView('console');
-  }
 
   function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
     if (step.targetView === 'console') {
@@ -982,22 +1001,6 @@ function Workspace({
     sidePaneEntries.find((item) => item.id === activeSideTabId) ?? sidePaneEntries[0];
   const sidePaneHasActiveSession = sidePaneOpen && activeSideEntry?.kind === 'session';
   const mainShortcutsActive = !sidePaneHasActiveSession || activePane === 'main';
-
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-    const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: unknown; sessionId?: unknown } | null;
-      if (
-        data?.type === 'pier:open-session' &&
-        typeof data.sessionId === 'string' &&
-        data.sessionId
-      ) {
-        openInConsole(data.sessionId);
-      }
-    };
-    navigator.serviceWorker.addEventListener('message', onMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
-  }, [openInConsole]);
 
   const sidePaneElement = (
     <SidePaneHost

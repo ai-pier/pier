@@ -1706,15 +1706,18 @@ export function buildServer({
           do {
             dirty = false;
             if (!initialized) {
-              const bounds = await (initBoundsPromise ?? events.bounds());
-              if (closed) return;
-              if (needsResetNotice) {
-                cursor = bounds.last;
-              } else if (firstSeenLiveCursor !== undefined) {
-                cursor = Math.min(bounds.last, firstSeenLiveCursor - 1);
-              } else {
-                cursor = bounds.last;
+              let bounds: { first: number; last: number };
+              try {
+                bounds = await (initBoundsPromise ?? (initBoundsPromise = events.bounds()));
+              } catch (err) {
+                initBoundsPromise = undefined;
+                throw err;
               }
+              if (closed) return;
+              cursor =
+                firstSeenLiveCursor !== undefined
+                  ? Math.min(bounds.last, firstSeenLiveCursor - 1)
+                  : bounds.last;
               initialized = true;
             }
             if (needsResetNotice) {
@@ -1754,19 +1757,28 @@ export function buildServer({
           if (!closed && dirty) queueMicrotask(() => void pump());
         }
       };
-      const unsubscribeStore = events.subscribe(({ event }) => {
+      const wakeFromCursor = (eventCursor?: number) => {
         if (closed) return;
-        if (!initialized && firstSeenLiveCursor === undefined) {
-          firstSeenLiveCursor = event.cursor;
+        if (eventCursor !== undefined) {
+          if (!initialized && firstSeenLiveCursor === undefined) {
+            firstSeenLiveCursor = eventCursor;
+          }
+          if (initialized && eventCursor <= cursor) return;
         }
-        if (initialized && event.cursor <= cursor) return;
         dirty = true;
         if (!pumping) queueMicrotask(() => void pump());
+      };
+      const unsubscribeStore = events.subscribe(({ event }) => wakeFromCursor(event.cursor));
+      const unsubscribeBus = eventBus.subscribe((message) => {
+        if (message.type === 'event.appended') {
+          wakeFromCursor(message.cursor);
+        }
       });
       const stop = () => {
         if (closed) return;
         closed = true;
         unsubscribeStore();
+        unsubscribeBus();
         watchEventUnsubscribes.delete(stop);
       };
       watchEventUnsubscribes.add(stop);
@@ -1785,7 +1797,7 @@ export function buildServer({
             if (dirty && !pumping) queueMicrotask(() => void pump());
           },
           () => {
-            /* handled on next pump */
+            initBoundsPromise = undefined;
           },
         );
       }

@@ -85,6 +85,8 @@ test(
       'git',
       'screen',
       'cron',
+      'notify',
+      'sync',
     ];
     const allPackageNames = [
       'core',

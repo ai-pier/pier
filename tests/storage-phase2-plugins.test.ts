@@ -348,21 +348,46 @@ async function runMattersStoreContract(
     });
     assert.equal(updatedDel?.autoRounds, 1);
 
-    // Symmetric escalation revision + claim/release/complete contract across SQLite & PostgreSQL
-    const escalated = await store.transitionDelegation(del.id, {
-      status: 'needs-human',
-      bumpEscalationRevision: true,
-      escalation: {
-        reason: 'Approve rollout?',
-        options: ['Proceed', 'Hold'],
-        raisedBy: 'codex.lead',
-        raisedAt: '2026-01-01T00:06:00.000Z',
-      },
-    });
-    assert.equal(escalated?.escalationRevision, 1);
+    // Symmetric escalation revision (including concurrent escalations) + claim/release/complete contract across SQLite & PostgreSQL
+    const [escA, escB] = await Promise.all([
+      store.transitionDelegation(del.id, {
+        status: 'needs-human',
+        bumpEscalationRevision: true,
+        escalation: {
+          reason: 'Approve rollout A?',
+          options: ['Proceed', 'Hold'],
+          raisedBy: 'codex.lead',
+          raisedAt: '2026-01-01T00:06:00.000Z',
+        },
+      }),
+      store.transitionDelegation(del.id, {
+        status: 'needs-human',
+        bumpEscalationRevision: true,
+        escalation: {
+          reason: 'Approve rollout B?',
+          options: ['Proceed', 'Hold'],
+          raisedBy: 'codex.lead',
+          raisedAt: '2026-01-01T00:06:01.000Z',
+        },
+      }),
+    ]);
+    const escRevs = [escA?.escalationRevision ?? 0, escB?.escalationRevision ?? 0].sort(
+      (a, b) => a - b,
+    );
+    assert.deepEqual(escRevs, [1, 2], 'concurrent escalations must allocate distinct revisions');
+    await assert.rejects(
+      async () =>
+        await store.claimEscalationResolution(del.id, {
+          escalationRevision: 1,
+          optionIndex: 0,
+          target: 'child',
+          requestId: randomUUID(),
+        }),
+      /升级版本已变更/,
+    );
     const req1 = randomUUID();
     const firstClaim = await store.claimEscalationResolution(del.id, {
-      escalationRevision: 1,
+      escalationRevision: 2,
       optionIndex: 0,
       target: 'child',
       requestId: req1,
@@ -370,24 +395,24 @@ async function runMattersStoreContract(
     assert.equal(firstClaim.kind, 'claimed');
     assert.equal(firstClaim.optionText, 'Proceed');
     const dupClaim = await store.claimEscalationResolution(del.id, {
-      escalationRevision: 1,
+      escalationRevision: 2,
       optionIndex: 1,
       target: 'child',
       requestId: randomUUID(),
     });
     assert.equal(dupClaim.kind, 'existing_claim');
     assert.equal(dupClaim.claim.requestId, req1);
-    await store.releaseEscalationClaim(del.id, 1, req1, 'child', 0);
+    await store.releaseEscalationClaim(del.id, 2, req1, 'child', 0);
     const req2 = randomUUID();
     const secondClaim = await store.claimEscalationResolution(del.id, {
-      escalationRevision: 1,
+      escalationRevision: 2,
       optionIndex: 1,
       target: 'supervisor',
       requestId: req2,
     });
     assert.equal(secondClaim.kind, 'claimed');
     const settled = await store.completeEscalationResolution(del.id, {
-      escalationRevision: 1,
+      escalationRevision: 2,
       requestId: req2,
       target: 'supervisor',
       optionIndex: 1,
@@ -397,7 +422,7 @@ async function runMattersStoreContract(
     assert.equal(settled.delegation.status, 'active');
     assert.equal(settled.delegation.escalation?.resolvedRequestId, req2);
     const replayClaim = await store.claimEscalationResolution(del.id, {
-      escalationRevision: 1,
+      escalationRevision: 2,
       optionIndex: 1,
       target: 'supervisor',
       requestId: req2,
