@@ -350,7 +350,7 @@ export function MarkdownEditor({
     );
     pendingCaretRef.current = null;
     textareaRef.current.setSelectionRange(nextHead, nextHead);
-  }, [markdown, value]);
+  }, [markdown, value, readOnly]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;
