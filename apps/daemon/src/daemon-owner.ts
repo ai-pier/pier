@@ -46,25 +46,35 @@ function identity(pid: number) {
     const text = execFileSync(
       'powershell.exe',
       [
+        '-NoLogo',
         '-NoProfile',
         '-NonInteractive',
+        '-InputFormat',
+        'None',
         '-Command',
         `$ErrorActionPreference='Stop'
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"
         if ($null -ne $p) {
-          @{CreationDate=$p.CreationDate.ToUniversalTime().Ticks.ToString();CommandLine=$p.CommandLine} | ConvertTo-Json -Compress
+          @{CreationDate=$p.CreationDate.ToUniversalTime().Ticks.ToString();CommandLine=[string]$p.CommandLine} | ConvertTo-Json -Compress
         }`,
       ],
-      { encoding: 'utf8', timeout: 8000, windowsHide: true, env },
+      {
+        encoding: 'utf8',
+        timeout: 15_000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      },
     );
     if (!text.trim()) return { started: undefined, entry: undefined };
     const info = z
       .object({ CreationDate: z.string(), CommandLine: z.string() })
       .parse(JSON.parse(text));
+    const parsedEntry = windowsServeEntry(info.CommandLine);
     return {
       started: info.CreationDate,
-      entry: windowsServeEntry(info.CommandLine),
+      entry: parsedEntry ? resolve(parsedEntry) : undefined,
     };
   }
   const ps = (field: string) =>
@@ -138,6 +148,9 @@ export function managedOwner(
     return owner;
   }
   if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
-  if (owner.pid === pid && owner.started === current.started && owner.entry === current.entry)
-    return owner;
+  const sameEntry =
+    process.platform === 'win32'
+      ? resolve(owner.entry).toLowerCase() === resolve(current.entry).toLowerCase()
+      : owner.entry === current.entry;
+  if (owner.pid === pid && owner.started === current.started && sameEntry) return owner;
 }

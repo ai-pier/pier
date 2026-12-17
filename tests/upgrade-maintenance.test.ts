@@ -34,7 +34,11 @@ function state(): UpgradeState {
 
 test('lease survives storage restart, expires on time, excludes pruning and never exposes local errors', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-lease-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  let fresh: DevicesStore | undefined;
+  t.after(async () => {
+    fresh?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   saveUpgrade(dir, { ...state(), lastError: 'sensitive detail' });
   const notice = localNotice(dir)!;
   assert.ok(!JSON.stringify(notice).includes('sensitive'));
@@ -45,8 +49,7 @@ test('lease survives storage restart, expires on time, excludes pruning and neve
   store.enroll(id, 'test node', randomUUID());
   store.setMaintenance(id, notice);
   store.close();
-  const fresh = new DevicesStore(dir);
-  t.after(() => fresh.close());
+  fresh = new DevicesStore(dir);
   assert.deepEqual(fresh.get(id)?.maintenance, notice);
   assert.deepEqual(
     fresh.pruneOffline(0, () => false),
