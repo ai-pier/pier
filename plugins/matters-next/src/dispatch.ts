@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { z } from 'zod';
 import {
+  isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
   PierError,
   resolveInheritedPermissionMode,
@@ -66,10 +67,30 @@ export async function resolveDispatch(
     throw new PierError('pier_mcp_unavailable', '此来源不支持在新会话中接入 Pier MCP。', 409);
   }
   const modes = await host.permissionModes(agent, deviceId);
-  const sourceMode = explicit.permissionMode ?? lead.replySelection?.permissionMode;
-  if (mode !== 'work' || isReadOnlyPermissionMode(sourceMode)) {
+  const leadCeiling = lead.replySelection?.permissionMode;
+  if (
+    explicit.permissionMode &&
+    leadCeiling &&
+    !isPermissionModeWithinCeiling(explicit.permissionMode, leadCeiling)
+  ) {
+    throw new PierError(
+      'permission_locked',
+      '派发请求的权限模式不能高于主控会话当前权限上限。',
+      403,
+    );
+  }
+  const sourceMode = explicit.permissionMode ?? leadCeiling;
+  if (
+    mode !== 'work' ||
+    isReadOnlyPermissionMode(sourceMode) ||
+    isReadOnlyPermissionMode(leadCeiling)
+  ) {
     const ceiling =
-      mode === 'work' && sourceMode ? sourceMode : mode === 'plan' ? 'plan' : 'read-only';
+      mode === 'work'
+        ? (sourceMode ?? leadCeiling ?? 'read-only')
+        : mode === 'plan'
+          ? 'plan'
+          : 'read-only';
     const permission = resolvePermissionModeForCeiling(ceiling, modes);
     if (!permission)
       throw new PierError('permission_mode_unavailable', '目标运行时不支持只读权限。', 409);
@@ -79,7 +100,9 @@ export async function resolveDispatch(
       throw new PierError('permission_mode_unavailable', '目标运行时不支持此权限模式。', 409);
     }
   } else {
-    const inheritedMode = resolveInheritedPermissionMode(sourceMode, modes);
+    const inheritedMode = leadCeiling
+      ? resolvePermissionModeForCeiling(leadCeiling, modes)
+      : resolveInheritedPermissionMode(sourceMode, modes);
     if (inheritedMode) reply.permissionMode = inheritedMode;
   }
 

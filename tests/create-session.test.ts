@@ -145,6 +145,11 @@ test(
     await execPanel.getByRole('button', { name: 'Fixture Model' }).click();
     await execPanel.getByRole('button', { name: '高', exact: true }).click();
     await page.keyboard.press('Escape');
+    const mcp = home.getByRole('switch', { name: /接入跨设备会话/ });
+    await mcp.waitFor();
+    assert.equal(await mcp.getAttribute('aria-checked'), 'false');
+    await mcp.click();
+    assert.equal(await mcp.getAttribute('aria-checked'), 'true');
     await home.getByLabel('首条消息').fill('Please inspect this screenshot.');
     await home.locator('input[type=file]').setInputFiles({
       name: 'screen.png',
@@ -171,7 +176,7 @@ test(
     assert.equal(saved[0].mode, 'bypassPermissions');
     assert.equal(saved[0].model, 'fixture-model');
     assert.equal(saved[0].effort, 'high');
-    assert.equal(saved[0].pierMcp, undefined);
+    assert.equal(saved[0].pierMcp, 'read-write');
     const id = new URL(page.url()).hash.match(/session=([^&]+)/)?.[1];
     assert.ok(id);
     const client = new PierClient({ baseUrl, token: journal.token });
@@ -179,6 +184,7 @@ test(
     const receipt = await client.create('workflow', root, submitted.text, submitted.requestId, {
       images: submitted.images,
       settings: submitted.settings,
+      pierMcp: 'read-write',
     });
     assert.equal(receipt.sessionId, decodeURIComponent(id));
     assert.equal(saved.length, 1);

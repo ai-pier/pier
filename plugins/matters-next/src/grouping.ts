@@ -4,7 +4,7 @@ import { PierError, type PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { parse, routeSchema, type MatterSettings, type Route } from './model.ts';
 import type { MattersStore } from './store.ts';
-import { git } from './worktree.ts';
+import { gitCommonDir } from './worktree.ts';
 
 export interface ProjectRoot {
   matterId: string;
@@ -41,18 +41,21 @@ export interface IntakeRecord {
 }
 
 function projectRoot(path: string) {
+  if (!isAbsolute(path)) return;
+  let displayPath: string;
   try {
-    if (!isAbsolute(path) || !statSync(path).isDirectory()) return;
-    const displayPath = realpathSync(path);
-    try {
-      const common = git(displayPath, 'rev-parse', '--path-format=absolute', '--git-common-dir');
-      return { displayPath, rootKey: realpathSync(common), git: true };
-    } catch (error) {
-      if (error instanceof PierError && error.code === 'not_a_git_repo')
-        return { displayPath, rootKey: displayPath, git: false };
-    }
+    if (!statSync(path).isDirectory()) return;
+    displayPath = realpathSync(path);
   } catch {
     // Unavailable directories cannot establish a project identity.
+    return;
+  }
+  try {
+    return { displayPath, rootKey: gitCommonDir(displayPath), git: true };
+  } catch (error) {
+    if (error instanceof PierError && error.code === 'not_a_git_repo')
+      return { displayPath, rootKey: displayPath, git: false };
+    throw error;
   }
 }
 

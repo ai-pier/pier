@@ -16,13 +16,20 @@ import type {
   MatterSettings,
   Note,
   Review,
-  ReviewRecord,
 } from './model.ts';
 import type { IntakeRecord, ProjectRoot } from './grouping.ts';
 import type { WorktreeInfo } from './worktree.ts';
+import { initializeMattersSchema, OPEN_DELEGATION_SQL, queryRows } from './store-schema.ts';
+import {
+  insertDelegationReview,
+  listDelegationInputs,
+  listDelegationReviews,
+  putDelegationInput,
+  saveDelegationRow,
+} from './store-delegations.ts';
 
 export const mattersDatabase = 'matters-next.sqlite';
-const open = "status NOT IN ('completed','cancelled')";
+const open = OPEN_DELEGATION_SQL;
 const now = () => new Date().toISOString();
 
 export interface DelegationInput {
@@ -48,85 +55,7 @@ export class MattersStore {
     const path = join(stateDir, mattersDatabase);
     this.db = new DatabaseSync(path);
     chmodSync(path, 0o600);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
-      CREATE TABLE IF NOT EXISTS matters (
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL,
-        parent_id TEXT REFERENCES matters(id), status TEXT NOT NULL DEFAULT 'active',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS matter_project_roots (
-        matter_id TEXT REFERENCES matters(id) ON DELETE CASCADE, root_key TEXT NOT NULL,
-        display_path TEXT NOT NULL, added_at TEXT NOT NULL, added_by_request_id TEXT,
-        PRIMARY KEY(matter_id,root_key));
-      CREATE INDEX IF NOT EXISTS matter_root_lookup ON matter_project_roots(root_key);
-      CREATE TABLE IF NOT EXISTS matter_intake_records (
-        request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
-        granularity TEXT NOT NULL, decision TEXT, pending_json TEXT, target_matter_id TEXT,
-        target_supervisor_id TEXT, duplicate_session_id TEXT, created_matter_id TEXT, created_title TEXT,
-        created_delegation_id TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
-        suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone INTEGER NOT NULL DEFAULT 0,
-        input_rev INTEGER NOT NULL DEFAULT 0, manual_override INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS matter_intake_interruptions (
-        session_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS matter_memory (
-        matter_id TEXT REFERENCES matters(id) ON DELETE CASCADE, key TEXT, title TEXT NOT NULL,
-        content TEXT NOT NULL, updated_by TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(matter_id,key));
-      CREATE TABLE IF NOT EXISTS matter_sessions (
-        session_id TEXT PRIMARY KEY, matter_id TEXT NOT NULL REFERENCES matters(id),
-        role TEXT NOT NULL, context_mode TEXT NOT NULL, work_state TEXT NOT NULL DEFAULT 'active',
-        summary TEXT, tags_json TEXT, indexed_at TEXT, indexed_by TEXT, indexed_session_updated_at TEXT,
-        introduced_request_id TEXT);
-      CREATE INDEX IF NOT EXISTS matter_roster ON matter_sessions(matter_id);
-      CREATE TABLE IF NOT EXISTS matter_settings (
-        id INTEGER PRIMARY KEY CHECK(id=1), auto_group_enabled INTEGER NOT NULL DEFAULT 1,
-        auto_group_granularity TEXT NOT NULL DEFAULT 'project', dispatch_profiles_json TEXT NOT NULL DEFAULT '{}');
-      INSERT OR IGNORE INTO matter_settings(id) VALUES (1);
-      CREATE TABLE IF NOT EXISTS matter_delegations (
-        id TEXT PRIMARY KEY, matter_id TEXT NOT NULL REFERENCES matters(id),
-        supervisor_session_id TEXT NOT NULL, child_session_id TEXT NOT NULL, goal TEXT NOT NULL,
-        acceptance_criteria TEXT, status TEXT NOT NULL DEFAULT 'active',
-        auto_rounds INTEGER NOT NULL DEFAULT 0, max_auto_rounds INTEGER NOT NULL DEFAULT 3,
-        input_rev INTEGER NOT NULL DEFAULT 1, result_rev INTEGER NOT NULL DEFAULT 0, result_turn_id TEXT,
-        review_rev INTEGER NOT NULL DEFAULT 0, reviewed_result_rev INTEGER NOT NULL DEFAULT 0,
-        reviewed_result_turn_id TEXT,
-        callback_request_id TEXT, callback_kind TEXT, pending_callback INTEGER NOT NULL DEFAULT 0,
-        last_child_activity TEXT, last_summary TEXT, escalation_json TEXT,
-        dispatch_mode TEXT NOT NULL DEFAULT 'work', cwd TEXT NOT NULL, device_id TEXT,
-        worktree_path TEXT, worktree_branch TEXT, worktree_repo_root TEXT, worktree_managed INTEGER NOT NULL DEFAULT 0,
-        worktree_base_branch TEXT, worktree_base_commit TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-      CREATE UNIQUE INDEX IF NOT EXISTS one_supervisor ON matter_delegations(child_session_id) WHERE ${open};
-      CREATE INDEX IF NOT EXISTS supervisor ON matter_delegations(supervisor_session_id) WHERE ${open};
-      CREATE TABLE IF NOT EXISTS matter_delegation_inputs (
-        delegation_id TEXT REFERENCES matter_delegations(id), request_id TEXT, state TEXT NOT NULL,
-        delivery TEXT NOT NULL, turn_id TEXT, queued_id TEXT, client_message_id TEXT, text_preview TEXT,
-        PRIMARY KEY(delegation_id,request_id));
-      CREATE TABLE IF NOT EXISTS matter_delegation_reviews (
-        delegation_id TEXT REFERENCES matter_delegations(id), round INTEGER NOT NULL, review_rev INTEGER NOT NULL,
-        decision TEXT NOT NULL, summary TEXT NOT NULL, findings_json TEXT NOT NULL,
-        revision_message TEXT, options_json TEXT, created_at TEXT NOT NULL,
-        PRIMARY KEY(delegation_id,round), UNIQUE(delegation_id, review_rev));
-    `);
-    try {
-      this.db.exec('ALTER TABLE matter_project_roots ADD COLUMN added_by_request_id TEXT');
-    } catch {
-      // Column already exists on fresh or migrated databases.
-    }
-    try {
-      this.db.exec(`
-        ALTER TABLE matter_delegations ADD COLUMN reviewed_result_turn_id TEXT;
-        UPDATE matter_delegations
-        SET reviewed_result_turn_id = result_turn_id
-        WHERE reviewed_result_turn_id IS NULL
-          AND result_turn_id IS NOT NULL
-          AND reviewed_result_rev > 0
-          AND reviewed_result_rev = result_rev;
-      `);
-    } catch {
-      // Column already exists on fresh or migrated databases.
-    }
+    initializeMattersSchema(this.db);
   }
 
   close() {
@@ -148,30 +77,7 @@ export class MattersStore {
 
   // SQL column names map directly to API fields. JSON columns carry structured values.
   private rows<T>(sql: string, ...params: SQLInputValue[]): T[] {
-    return this.db
-      .prepare(sql)
-      .all(...params)
-      .map((row) => {
-        const data: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(row)) {
-          if (value === null && key !== 'parent_id') continue;
-          const name = key
-            .replace(/_json$/, '')
-            .replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-          data[name] = key.endsWith('_json')
-            ? JSON.parse(String(value))
-            : [
-                  'pending_callback',
-                  'auto_group_enabled',
-                  'worktree_managed',
-                  'locked_standalone',
-                  'manual_override',
-                ].includes(key)
-              ? Boolean(value)
-              : value;
-        }
-        return data as T;
-      });
+    return queryRows<T>(this.db, sql, ...params);
   }
 
   settings(patch?: Partial<MatterSettings>): MatterSettings {
@@ -639,79 +545,21 @@ export class MattersStore {
     });
   }
   save(d: Delegation) {
-    d.updatedAt = now();
-    this.db
-      .prepare(
-        `UPDATE matter_delegations SET status=?,auto_rounds=?,input_rev=?,result_rev=?,result_turn_id=?,
-      review_rev=?,reviewed_result_rev=?,reviewed_result_turn_id=?,callback_request_id=?,callback_kind=?,pending_callback=?,last_child_activity=?,
-      last_summary=?,escalation_json=?,worktree_managed=?,updated_at=? WHERE id=?`,
-      )
-      .run(
-        d.status,
-        d.autoRounds,
-        d.inputRev,
-        d.resultRev,
-        d.resultTurnId ?? null,
-        d.reviewRev,
-        d.reviewedResultRev,
-        d.reviewedResultTurnId ?? null,
-        d.callbackRequestId ?? null,
-        d.callbackKind ?? null,
-        +d.pendingCallback,
-        d.lastChildActivity ?? null,
-        d.lastSummary ?? null,
-        d.escalation ? JSON.stringify(d.escalation) : null,
-        +d.worktreeManaged,
-        d.updatedAt,
-        d.id,
-      );
-    return d;
+    return saveDelegationRow(this.db, d, now());
   }
   inputs(id: string) {
-    return this.rows<DelegationInput>(
-      'SELECT * FROM matter_delegation_inputs WHERE delegation_id=?',
-      id,
-    );
+    return listDelegationInputs(this.db, id);
   }
   putInput(id: string, i: DelegationInput) {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO matter_delegation_inputs
-      (delegation_id,request_id,state,delivery,turn_id,queued_id,client_message_id,text_preview) VALUES(?,?,?,?,?,?,?,?)`,
-      )
-      .run(
-        id,
-        i.requestId,
-        i.state,
-        i.delivery,
-        i.turnId ?? null,
-        i.queuedId ?? null,
-        i.clientMessageId ?? null,
-        i.textPreview ?? null,
-      );
+    putDelegationInput(this.db, id, i);
   }
   clearInputs(id: string) {
     this.db.prepare('DELETE FROM matter_delegation_inputs WHERE delegation_id=?').run(id);
   }
   reviews(id: string) {
-    return this.rows<ReviewRecord>(
-      'SELECT * FROM matter_delegation_reviews WHERE delegation_id=? ORDER BY round',
-      id,
-    );
+    return listDelegationReviews(this.db, id);
   }
   addReview(id: string, r: Review) {
-    this.db
-      .prepare(`INSERT INTO matter_delegation_reviews VALUES(?,?,?,?,?,?,?,?,?)`)
-      .run(
-        id,
-        this.reviews(id).length + 1,
-        r.reviewRev,
-        r.decision,
-        r.summary,
-        JSON.stringify(r.findings ?? []),
-        r.revisionMessage ?? null,
-        JSON.stringify(r.options ?? []),
-        now(),
-      );
+    insertDelegationReview(this.db, id, r, now());
   }
 }

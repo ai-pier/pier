@@ -226,7 +226,7 @@ test('replaceConflicts refuses to overwrite unmanaged conflicting plugins and al
 
   // 3. Managed plugin already uninstalled (still active until restart) does not block installing its replacement.
   const managedState = await temporaryState(t);
-  await addPluginEntries(managedState, ['matters'], { env: {} });
+  await addPluginEntries(managedState, [resolve('plugins/matters')], { env: {} });
   const managedHost = await loadPluginHost(managedState, {});
   await managedHost.pluginManagement({ id: 'matters', action: 'remove' });
   const afterInstall = await managedHost.pluginManagement({

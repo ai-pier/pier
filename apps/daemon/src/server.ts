@@ -1011,6 +1011,9 @@ export function buildServer({
     const route = req.method + ':' + req.routeOptions.url;
     const owner = (req.routeOptions.config as { [routeOwner]?: string })?.[routeOwner];
     if (owner === caller.restrictedPluginId) {
+      if (caller.access === 'read' && req.method !== 'GET') {
+        throw new PierError('forbidden', '只读会话凭据不允许执行写操作。', 403);
+      }
       pluginAuthenticated.set(req, caller.restrictedPluginId);
     } else if (route !== 'GET:/api/agent/tools' && route !== 'POST:/api/agent/tools/:toolName') {
       throw new PierError('forbidden', '会话凭据仅允许访问所属插件。', 403);
@@ -1067,6 +1070,7 @@ export function buildServer({
   ) {
     if (
       !pluginData ||
+      input.pierMcp ||
       principals.get(req)?.role !== 'admin' ||
       isInternalAgentToolRequest(req.headers) ||
       !service.creationCapabilities(input.agent).pierMcp
@@ -1990,9 +1994,16 @@ export function buildServer({
     async createSession(pluginId, input) {
       const localDeviceId = hub?.store.id ?? hostname();
       const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
-      const restricted = input.restrictedMcp || !!trustedCallers.get(input.request as object);
+      const trustedCaller = input.request ? trustedCallers.get(input.request as object) : undefined;
+      const restricted = input.restrictedMcp || !!trustedCaller;
       if (restricted && isTargetRemote)
         throw new PierError('forbidden', '受限插件会话只能在本机创建。', 403);
+      if (
+        trustedCaller?.access === 'read' &&
+        !isReadOnlyPermissionMode(input.settings?.permissionMode)
+      ) {
+        throw new PierError('forbidden', '只读会话凭据不允许创建可写会话。', 403);
+      }
       if (input.request) {
         const caller = principals.get(input.request as object);
         if (caller?.role === 'user') {
@@ -2013,7 +2024,9 @@ export function buildServer({
         input.request,
       );
       const restrictedAccess: PierMcpAccess | undefined = restricted
-        ? input.pierMcp === 'read' || isReadOnlyPermissionMode(input.settings?.permissionMode)
+        ? input.pierMcp === 'read' ||
+          trustedCaller?.access === 'read' ||
+          isReadOnlyPermissionMode(input.settings?.permissionMode)
           ? 'read'
           : 'read-write'
         : input.pierMcp;

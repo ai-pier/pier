@@ -424,7 +424,8 @@ test(
     t.after(() => rm(state, { recursive: true, force: true }));
 
     // Initialize a real Git repo so dispatched worker gets a real managed worktree.
-    git(repoDir, 'init', '-b', 'main');
+    git(repoDir, 'init');
+    git(repoDir, 'symbolic-ref', 'HEAD', 'refs/heads/main');
     writeFileSync(join(repoDir, 'README.md'), '# Sample\n');
     git(repoDir, 'add', 'README.md');
     git(repoDir, 'commit', '-m', 'init');

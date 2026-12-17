@@ -401,10 +401,19 @@ test('read-only restricted sessions preserve access ceiling, cannot hijack organ
     reviewerCred,
     403,
   );
-  await f.call(
+  const corePutErr = (await f.call(
     'PUT',
     `/matters/${matterId}/memory/audit`,
     { title: 't', content: 'c' },
+    reviewerCred,
+    403,
+  )) as { code: string; message: string };
+  assert.equal(corePutErr.code, 'forbidden');
+  assert.match(corePutErr.message, /只读会话凭据/);
+  await f.call(
+    'POST',
+    '/dispatch',
+    { matterId, goal: 'escalate from readonly' },
     reviewerCred,
     403,
   );

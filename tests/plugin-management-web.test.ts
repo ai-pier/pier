@@ -252,7 +252,7 @@ test(
     t.after(() => rm(state, { recursive: true, force: true }));
 
     // Pre-install legacy matters plugin first.
-    await addPluginEntries(state, ['matters'], { env: {} });
+    await addPluginEntries(state, [resolve('plugins/matters')], { env: {} });
 
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,

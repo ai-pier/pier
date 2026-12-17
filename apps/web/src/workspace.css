@@ -6812,6 +6812,43 @@
   background: var(--bg-elevated);
 }
 
+.home-mcp-pill {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.home-mcp-pill:hover:not(:disabled) {
+  border-color: var(--border-default);
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.home-mcp-pill.is-active {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-default));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-subtle));
+  color: var(--accent);
+}
+
+.home-mcp-pill:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .home-error {
   margin: 12px 2px 0;
 }

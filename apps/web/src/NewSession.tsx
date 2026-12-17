@@ -1064,6 +1064,30 @@ export function NewSession({
               }}
             />
 
+            {!deviceId && capabilities.data?.pierMcp && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={pierMcp}
+                aria-label={isEn ? 'Cross-device Pier MCP' : '接入跨设备会话（Pier MCP）'}
+                title={
+                  isEn
+                    ? 'Allow this session to read and collaborate with sessions across devices via Pier MCP'
+                    : '允许此会话通过 Pier MCP 读写其他设备上的会话'
+                }
+                className={'home-mcp-pill' + (pierMcp ? ' is-active' : '')}
+                data-testid="home-mcp-toggle"
+                disabled={busy}
+                onClick={() => {
+                  setPierMcp((prev) => !prev);
+                  changed();
+                }}
+              >
+                <Icon name="network" size={13} />
+                <span>{isEn ? 'Cross-device MCP' : '跨设备 MCP'}</span>
+              </button>
+            )}
+
             {(remoteDevices.length > 0 || deviceId) && (
               <SelectMenu
                 variant="pill"

@@ -162,8 +162,9 @@ export class MattersWebStore {
           });
           this.host.invalidate();
         } while (this.pendingWorkspaceRefresh && !this.disposed);
-      } catch {
-        // Keep previous snapshot on transient errors.
+      } catch (err) {
+        // Keep previous snapshot on transient errors, but surface diagnostics in console.
+        console.warn('[matters-next] workspace refresh failed:', err);
       } finally {
         this.inflightWorkspace = undefined;
       }
@@ -181,7 +182,8 @@ export class MattersWebStore {
   async refreshSettings(): Promise<MatterSettings> {
     try {
       return await this.loadSettingsStrict();
-    } catch {
+    } catch (err) {
+      console.warn('[matters-next] settings refresh failed:', err);
       return this.state.settings ?? DEFAULT_SETTINGS;
     }
   }
@@ -208,7 +210,8 @@ export class MattersWebStore {
       nextMap.set(delegation.id, { stamp, reviews: res.reviews });
       this.emit({ delegationDetails: nextMap });
       return res;
-    } catch {
+    } catch (err) {
+      console.warn('[matters-next] delegation detail refresh failed:', err);
       return undefined;
     } finally {
       this.inflightDelegations.delete(inflightKey);

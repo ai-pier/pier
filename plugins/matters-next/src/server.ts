@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sep } from 'node:path';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
@@ -33,8 +33,14 @@ import { Grouping, type IntakeRecord } from './grouping.ts';
 import { DelegationEngine } from './engine.ts';
 import { resolveDispatch } from './dispatch.ts';
 import { cleanupWorktree, type WorktreeInfo } from './worktree.ts';
-
-type Route = { Params: { id: string; key: string }; Querystring: Record<string, string> };
+import {
+  assertLocalCoordinator,
+  assertLocalDeviceId,
+  authorizeRestrictedRequest,
+  forbidden,
+  type MattersRoute as Route,
+} from './server-auth.ts';
+import { readMatterContext, readMatterMemory } from './server-context.ts';
 const empty = z.strictObject({});
 const root = '/matters-next';
 const intakeMode = z.strictObject({ mode: z.enum(['auto', 'standalone', 'organize']) });
@@ -64,26 +70,6 @@ export async function registerMattersServer(
   await grouping.recover();
   await engine.recover();
   const change = () => host.notifyWorkspaceChange();
-  function assertLocalCoordinator(session: { device?: { id: string; online?: boolean } }) {
-    if (session.device) {
-      throw new PierError(
-        'invalid_supervisor',
-        '暂不支持将远端设备会话设为事项主控，请使用本机会话担任主控（远端会话仍可作为执行子会话）。',
-        409,
-      );
-    }
-  }
-  async function assertLocalDeviceId(deviceId?: string) {
-    if (!deviceId) return;
-    const local = (await host.listDevices()).find((device) => device.local)?.id;
-    if (deviceId !== local) {
-      throw new PierError(
-        'invalid_supervisor',
-        '暂不支持在远端设备上创建事项主控，请使用本机会话担任主控（远端会话仍可作为执行子会话）。',
-        409,
-      );
-    }
-  }
   async function supervisor(matterId: string, id: string) {
     store.requireSupervisor(matterId, id);
     const lead = await host.readSessionConfiguration(id);
@@ -148,7 +134,7 @@ export async function registerMattersServer(
     if (context.role === 'coordinator') {
       const reqDeviceId = (request as { body?: { deviceId?: unknown } } | undefined)?.body
         ?.deviceId;
-      if (typeof reqDeviceId === 'string') await assertLocalDeviceId(reqDeviceId);
+      if (typeof reqDeviceId === 'string') await assertLocalDeviceId(host, reqDeviceId);
     }
     if (context.supervisorSessionId)
       await supervisor(context.matterId, context.supervisorSessionId);
@@ -225,66 +211,9 @@ export async function registerMattersServer(
           })),
   );
 
-  function memory(id: string) {
-    return {
-      matterId: id,
-      own: store.memory(id),
-      ancestors: store
-        .ancestors(id)
-        .map((m) => ({ matterId: m.id, matterTitle: m.title, entries: store.memory(m.id) })),
-    };
-  }
-  async function context(id: string, query: Record<string, string>, focus?: string) {
-    const matter = store.requireMatter(id);
-    const all = store.listMatters();
-    const ids = new Set([id]);
-    if (query.includeDescendants === 'true')
-      for (const parent of ids) for (const m of all) if (m.parentId === parent) ids.add(m.id);
-    const live = new Map((await host.listSessions()).sessions.map((s) => [s.id, s]));
-    const members = store
-      .bindings()
-      .filter((b) => ids.has(b.matterId))
-      .map((b) => {
-        const s = live.get(b.sessionId);
-        const indexStatus = !b.summary
-          ? 'unindexed'
-          : s && s.updatedAt > (b.indexedSessionUpdatedAt ?? '')
-            ? 'stale'
-            : 'fresh';
-        return {
-          ...b,
-          title: s?.title ?? b.sessionId,
-          cwd: s?.cwd,
-          activity: s?.activity,
-          agent: s?.agent,
-          deviceId: s?.device?.id,
-          indexStatus,
-        };
-      });
-    const q = query.query?.toLowerCase();
-    const selected = members.filter(
-      (m) =>
-        (query.onlyActive !== 'true' || m.workState === 'active') &&
-        (!q ||
-          [m.title, m.sessionId, m.summary, m.cwd, ...(m.tags ?? [])].some((v) =>
-            v?.toLowerCase().includes(q),
-          )),
-    );
-    return {
-      matter,
-      ancestors: store.ancestors(id),
-      children: all.filter((m) => m.parentId === id),
-      memory: memory(id),
-      members: selected,
-      rosterSummary: {
-        total: members.length,
-        returned: selected.length,
-        active: members.filter((m) => m.workState === 'active').length,
-      },
-      session: focus ? store.requireBinding(focus) : undefined,
-      delegations: store.listDelegations().filter((d) => ids.has(d.matterId)),
-    };
-  }
+  const memory = (id: string) => readMatterMemory(store, id);
+  const context = (id: string, query: Record<string, string>, focus?: string) =>
+    readMatterContext(store, host, id, query, focus);
 
   async function bootstrap(input: z.infer<typeof bootstrapSchema>, request: unknown) {
     let coordinatorSessionId = input.coordinatorSessionId;
@@ -295,7 +224,7 @@ export async function registerMattersServer(
         throw new PierError('session_assigned', '该会话已归属其他事项。', 409);
     }
     if (input.prompt && input.deviceId) {
-      await assertLocalDeviceId(input.deviceId);
+      await assertLocalDeviceId(host, input.deviceId);
     }
     const { matter, memory, binding } = store.transaction(() => {
       const matter = store.createMatter(input);
@@ -349,7 +278,7 @@ export async function registerMattersServer(
     const { matterId, supervisorSessionId, mode = 'work' } = input;
     const lead = await supervisor(matterId, supervisorSessionId);
     if (input.childRole === 'coordinator' && input.deviceId) {
-      await assertLocalDeviceId(input.deviceId);
+      await assertLocalDeviceId(host, input.deviceId);
     }
     const settings = store.settings();
     const restrictedMcp = !!host.getTrustedCallerSession?.(request);
@@ -447,101 +376,6 @@ export async function registerMattersServer(
     return { delegation: d, worktreePreserved: !removed };
   }
 
-  function forbidden(): never {
-    throw new PierError('forbidden', '无权以该身份执行此操作。', 403);
-  }
-
-  // Use the matched Fastify route, never the raw URL or a model-supplied identity.
-  function authorize(req: FastifyRequest) {
-    const caller = host.getTrustedCallerSession?.(req);
-    if (!caller) return;
-    const { sessionId: self, requestId } = caller;
-    const intake = store.intake(requestId);
-    if (
-      caller.restrictedPluginId !== 'matters-next' ||
-      (intake?.sessionId && intake.sessionId !== self)
-    )
-      forbidden();
-    if (intake?.undoneAt || intake?.lockedStandalone)
-      throw new PierError('collaboration_revoked', '该对话已退出自动协作。', 403);
-    if (caller.access === 'read' && req.method !== 'GET') forbidden();
-    const path = req.method + ' ' + req.routeOptions.url?.slice(('/api' + root).length);
-    const { id } = req.params as Route['Params'];
-    const query = req.query as Route['Querystring'];
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    for (const field of ['sessionId', 'callerSessionId', 'supervisorSessionId']) {
-      for (const value of [body[field], query[field]]) {
-        if (value !== undefined && value !== self) forbidden();
-      }
-    }
-    const binding = self && store.getBinding(self);
-    if (!binding || !self) {
-      if (intake && (path === 'GET /intake/candidates' || path === 'POST /intake/route')) return;
-      forbidden();
-    }
-    const { matterId, role } = binding;
-    if (
-      binding.contextMode !== 'collaborate' ||
-      binding.workState !== 'active' ||
-      store.requireMatter(matterId).status !== 'active'
-    )
-      forbidden();
-    const lead = role === 'coordinator';
-    switch (path) {
-      case 'GET /context':
-      case 'GET /sessions/:id/context':
-      case 'GET /matters/:id/context':
-        if (
-          query.includeDescendants === 'true' ||
-          (id && id !== (path === 'GET /sessions/:id/context' ? self : matterId))
-        )
-          forbidden();
-        return;
-      case 'GET /matters/:id/memory':
-        if (id === matterId) return;
-        break;
-      case 'PATCH /sessions/:id/note':
-        if (id !== self) forbidden();
-        body.indexedBy = self;
-        return;
-      case 'POST /delegations/:id/escalate':
-        if (store.forChild(self)?.id !== id) forbidden();
-        body.callerSessionId = self;
-        return;
-      case 'PUT /matters/:id/memory/:key':
-      case 'DELETE /matters/:id/memory/:key':
-        if (!lead || id !== matterId) forbidden();
-        body.updatedBy = self;
-        return;
-      case 'POST /dispatch':
-      case 'POST /delegations':
-        if (!lead || body.matterId !== matterId || body.deviceId) forbidden();
-        if (path === 'POST /delegations') {
-          const target =
-            typeof body.childSessionId === 'string'
-              ? store.getBinding(body.childSessionId)
-              : undefined;
-          if (
-            !target ||
-            target.matterId !== matterId ||
-            target.contextMode !== 'collaborate' ||
-            target.workState !== 'active'
-          )
-            forbidden();
-        }
-        body.supervisorSessionId = self;
-        return;
-      case 'POST /delegations/:id/review': {
-        const delegation = store.getDelegation(id);
-        if (!lead || delegation?.matterId !== matterId || delegation.supervisorSessionId !== self)
-          forbidden();
-        body.callerSessionId = self;
-        return;
-      }
-    }
-    forbidden();
-  }
-
   async function intakeResult(record: IntakeRecord) {
     if (record.createdDelegationId) await engine.refresh(record.createdDelegationId);
     return {
@@ -556,7 +390,7 @@ export async function registerMattersServer(
 
   host.registerRoutes((raw) => {
     const api = raw as FastifyInstance;
-    api.addHook('preHandler', async (req) => authorize(req));
+    api.addHook('preHandler', async (req) => authorizeRestrictedRequest(store, host, root, req));
     api.addHook('onSend', async (req, res, payload) => {
       if (req.method !== 'GET' && res.statusCode < 400) change();
       return payload;

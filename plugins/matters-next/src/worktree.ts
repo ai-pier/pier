@@ -17,7 +17,7 @@ export interface WorktreeInfo {
 }
 
 export function git(cwd: string, ...args: string[]) {
-  const result = spawnSync('git', ['--no-replace-objects', ...args], {
+  const result = spawnSync('git', ['-c', 'core.quotePath=false', '--no-replace-objects', ...args], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -30,7 +30,7 @@ export function git(cwd: string, ...args: string[]) {
       GIT_INDEX_FILE: undefined,
     },
   });
-  if (result.status === 0) return result.stdout.replace(/\n$/, '');
+  if (result.status === 0) return result.stdout.replace(/\r?\n$/, '');
   if (args[0] === 'merge-base' && result.status === 1) {
     throw new PierError('worktree_unmerged', '工作副本分支尚未合入目标分支。', 409);
   }
@@ -43,22 +43,35 @@ export function git(cwd: string, ...args: string[]) {
   throw new PierError('worktree_git_failed', `无法在 ${cwd} 执行 git ${args[0]}。`, 409);
 }
 
+export function gitCommonDir(dir: string): string {
+  return realpathSync(resolve(dir, git(dir, 'rev-parse', '--git-common-dir')));
+}
+
+function assertSafeGitRef(name: string) {
+  if (!name || name.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(name)) {
+    throw new PierError('invalid_branch', '分支或引用名称格式无效。');
+  }
+}
+
 function worktrees(root: string) {
-  // NUL-delimited paths avoid Git quoting non-ASCII and whitespace-containing names.
-  return git(root, 'worktree', 'list', '--porcelain', '-z')
-    .split('\0\0')
+  // Use standard --porcelain (Git >= 2.7) with core.quotePath=false for Git 2.20 compatibility.
+  return git(root, 'worktree', 'list', '--porcelain')
+    .split(/\r?\n\r?\n/)
     .filter(Boolean)
     .map((entry) => {
-      const [name, ...fields] = entry.split('\0');
+      const lines = entry.split(/\r?\n/).filter(Boolean);
+      const pathLine = lines.find((line) => line.startsWith('worktree '));
       return {
-        path: name.slice('worktree '.length),
-        branch: fields.find((line) => line.startsWith('branch '))?.slice('branch '.length),
+        path: pathLine ? pathLine.slice('worktree '.length) : '',
+        branch: lines.find((line) => line.startsWith('branch '))?.slice('branch '.length),
       };
-    });
+    })
+    .filter((entry) => entry.path);
 }
 
 function resolveBranch(root: string, name: string) {
-  const ref = git(root, 'rev-parse', '--verify', '--symbolic-full-name', '--end-of-options', name);
+  assertSafeGitRef(name);
+  const ref = git(root, 'rev-parse', '--verify', '--symbolic-full-name', name);
   if (!/^refs\/(heads|remotes)\//.test(ref)) {
     throw new PierError('invalid_branch', '请指定本地分支或远程跟踪分支。');
   }
@@ -111,7 +124,8 @@ export function prepareWorktree(input: {
   if (worktree === 'auto' && root !== repoRoot) return unchanged;
 
   const source = input.baseBranch ?? 'HEAD';
-  const baseCommit = git(root, 'rev-parse', '--verify', '--end-of-options', `${source}^{commit}`);
+  assertSafeGitRef(source);
+  const baseCommit = git(root, 'rev-parse', '--verify', `${source}^{commit}`);
   const baseBranch = source === 'HEAD' ? current.branch : resolveBranch(root, source);
   const dirty = git(root, 'status', '--porcelain', '--untracked-files=normal');
   const parent = resolve(
@@ -164,8 +178,7 @@ export function cleanupWorktree(
       !registered.slice(1).some((entry) => entry.path === path && entry.branch === branchRef) ||
       registered.some((entry) => entry.path !== path && entry.branch === branchRef) ||
       git(path, 'rev-parse', '--show-toplevel') !== path ||
-      git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir') !==
-        git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir') ||
+      gitCommonDir(path) !== gitCommonDir(repoRoot) ||
       git(path, 'symbolic-ref', 'HEAD') !== branchRef
     ) {
       throw new PierError('worktree_unmanaged', '该工作副本不属于当前托管单。', 409);

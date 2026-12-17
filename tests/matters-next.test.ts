@@ -631,7 +631,8 @@ function checkoutGit(cwd: string, ...args: string[]) {
 function checkoutFixture(t: import('node:test').TestContext) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pier 项目 ')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  checkoutGit(cwd, 'init', '-b', 'main');
+  checkoutGit(cwd, 'init');
+  checkoutGit(cwd, 'symbolic-ref', 'HEAD', 'refs/heads/main');
   checkoutGit(cwd, 'config', 'user.email', 'pier@example.invalid');
   checkoutGit(cwd, 'config', 'user.name', 'Pier');
   checkoutGit(cwd, 'config', 'commit.gpgSign', 'false');
@@ -685,6 +686,24 @@ test('dispatch applies profiles per mode, enforces read-only review and blind pl
   await dispatch({ settings: { permissionMode: 'read-only' } });
   assert.equal(created.at(-1)!.cwd, cwd);
   assert.equal(checkoutGit(cwd, 'worktree', 'list', '--porcelain').split('worktree ').length, 2);
+});
+
+test('dispatch enforces coordinator permission ceiling and blocks privilege escalation', async (t) => {
+  const cwd = checkoutFixture(t);
+  const f = await fixture(t, { cwd });
+  f.details.get(f.supervisorSessionId)!.replySelection = {
+    model: 'lead',
+    effort: 'high',
+    permissionMode: 'ask-user',
+  };
+  const escalated = await f.dispatch({ settings: { permissionMode: 'full-access' } }, 403);
+  assert.equal(escalated.code, 'permission_locked');
+  assert.equal(f.created.length, 0);
+
+  // Downward override to read-only remains permitted.
+  await f.dispatch({ settings: { permissionMode: 'read-only' } });
+  assert.equal(f.created.at(-1)!.settings?.permissionMode, 'read-only');
+  assert.equal(f.created.at(-1)!.pierMcp, 'read');
 });
 
 test('dispatch isolates writable work before native creation, reuses linked checkouts and removes only owned, unchanged worktrees', async (t) => {
