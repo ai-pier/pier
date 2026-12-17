@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1452,6 +1452,24 @@ test(
           ?.getAttribute('data-active') === 'true',
     );
 
+    // 1b. On mobile viewports (<=760px), opening the session sidebar hides the workspace and MUST deactivate thread.top!
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: '‹ 会话列表' }).click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="thread-active-probe"]')
+          ?.getAttribute('data-active') === 'false',
+    );
+    await page.getByRole('button', { name: '收起会话列表' }).click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="thread-active-probe"]')
+          ?.getAttribute('data-active') === 'true',
+    );
+    await page.setViewportSize({ width: 1280, height: 800 });
+
     // 2. Switching to Settings deactivates/disposes thread.top (no longer active while on settings page)
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('main', { name: '设置' }).waitFor();
@@ -2377,4 +2395,109 @@ test('Matters PATCH emits fresh delegation.escalated when escalationRevision cha
   ).json() as { escalationRevision: number };
   assert.equal(patchedGoal.escalationRevision, 2);
   assert.equal(emitted.filter((e) => e.type === 'delegation.escalated').length, 2);
+});
+
+test('addRuntimeEntries deduplicates multi-instance ACP runtimes in place after runtime-packages directory is cleared and reinstalled', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-reinstall-multi-'));
+  const stateDir = join(root, 'state');
+  const fakeBin = join(root, 'bin');
+  const pkgTemplate = join(root, 'pkg-template');
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(fakeBin, { recursive: true });
+  await mkdir(pkgTemplate, { recursive: true });
+  const pkgJson = JSON.stringify({
+    name: '@ai-pier/runtime-acp',
+    type: 'module',
+    exports: './index.js',
+  });
+  const pkgEntry = `export default {
+  protocolVersion: 1,
+  id: 'acp',
+  label: 'Generic ACP',
+  identify(options) {
+    const preset = typeof options.preset === 'string' ? options.preset : '';
+    const id = 'acp-' + (preset || 'custom');
+    const defaultLabel = preset === 'gemini' ? 'Gemini CLI' : preset === 'opencode' ? 'OpenCode' : id;
+    const label = typeof options.label === 'string' && options.label.trim() ? options.label : defaultLabel;
+    return { id, label };
+  },
+  create({ options }) {
+    const preset = typeof options.preset === 'string' ? options.preset : 'custom';
+    return {
+      source: preset,
+      adapter: {
+        agent: 'acp-' + preset,
+        async list() { return []; },
+        async lookup() { throw new Error('not found'); },
+        async read() { throw new Error('not found'); },
+        async send() { return { nativeId: 'n1' }; },
+      },
+    };
+  },
+};\n`;
+  await writeFile(join(pkgTemplate, 'package.json'), pkgJson);
+  await writeFile(join(pkgTemplate, 'index.js'), pkgEntry);
+
+  // Fake npm binary that installs @ai-pier/runtime-acp from pkgTemplate into --prefix target
+  const fakeNpm = join(fakeBin, 'npm');
+  await writeFile(
+    fakeNpm,
+    `#!/usr/bin/env bash
+set -euo pipefail
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+target="$prefix/node_modules/@ai-pier/runtime-acp"
+mkdir -p "$target"
+cp "${pkgTemplate}/package.json" "$target/package.json"
+cp "${pkgTemplate}/index.js" "$target/index.js"
+`,
+  );
+  await chmod(fakeNpm, 0o755);
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+  };
+  delete env.PIER_RUNTIME_CONFIG;
+
+  // 1. Register both gemini (with custom label) and opencode
+  await addRuntimeEntries(stateDir, ['gemini'], { options: { label: 'Work Gemini' }, env });
+  await addRuntimeEntries(stateDir, ['opencode'], { env });
+
+  // 2. Delete runtime-packages directory to simulate cleared/rebuilt package cache
+  await rm(join(stateDir, 'runtime-packages'), { recursive: true, force: true });
+
+  // 3. Re-add gemini -> reinstalls @ai-pier/runtime-acp and updates existing acp-gemini in place (NO duplicate!)
+  const reinstalled = await addRuntimeEntries(stateDir, ['gemini'], { env });
+  assert.equal(reinstalled.added[0].id, 'acp-gemini');
+  assert.equal(reinstalled.added[0].label, 'Work Gemini');
+  assert.equal(reinstalled.added[0].updated, true);
+
+  const listed = await listRuntimeEntries(stateDir, env);
+  assert.deepEqual(
+    listed.entries.map((entry) => ({ id: entry.id, label: entry.label })),
+    [
+      { id: 'acp-gemini', label: 'Work Gemini' },
+      { id: 'acp-opencode', label: 'OpenCode' },
+    ],
+  );
+
+  // 4. loadRuntimes succeeds cleanly with both deduplicated instances
+  const loaded = await loadRuntimes(stateDir, env, () => ({
+    access: () => undefined,
+    remember: () => {},
+    servers: () => ({}),
+  }));
+  assert.deepEqual(
+    loaded.map((b) => b.adapter.agent),
+    ['acp-gemini', 'acp-opencode'],
+  );
 });

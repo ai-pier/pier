@@ -29,7 +29,7 @@ const SENSITIVE_QUERY_PARAM_PATTERN =
 const SENSITIVE_ARG_FLAG_PATTERN =
   /^--?(?:[a-z0-9._-]+[-_])?(?:password|passwd|pwd|pass|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|passphrase|credential|credentials|auth[-_]?token|bearer[-_]?token)$/i;
 
-const AUTH_HEADER_ENV_REF_PATTERN = /^(?:(?:Bearer|Basic|Token)\s+)?\$\{[A-Z_][A-Z0-9_]*\}$/;
+const AUTH_HEADER_ENV_REF_PATTERN = /^(?:(?:Bearer|Basic|Token)\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
 
 const KNOWN_SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   {
@@ -52,7 +52,7 @@ const KNOWN_SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   },
   {
     name: 'literal_bearer_token',
-    regex: /\bBearer\s+(?!\$\{[A-Z_][A-Z0-9_]*\})[A-Za-z0-9._~+/=-]{12,}\b/,
+    regex: /\bBearer\s+(?!\$\{[A-Za-z_][A-Za-z0-9_]*\})[A-Za-z0-9._~+/=-]{12,}\b/,
   },
 ];
 
@@ -227,14 +227,22 @@ function scanMcpPayload(payload: McpPayload, findings: SecretFinding[]) {
   }
 
   scanUrlForSecrets(payload.url, 'mcp.url', findings);
-  if (
-    payload.bearerTokenEnvVar !== undefined &&
-    !envVarNamePattern.test(payload.bearerTokenEnvVar)
-  ) {
-    findings.push({
-      field: 'mcp.bearerTokenEnvVar',
-      reason: 'bearerTokenEnvVar must be an environment variable name (e.g. MY_API_TOKEN)',
-    });
+  if (payload.bearerTokenEnvVar !== undefined) {
+    if (!envVarNamePattern.test(payload.bearerTokenEnvVar)) {
+      findings.push({
+        field: 'mcp.bearerTokenEnvVar',
+        reason: 'bearerTokenEnvVar must be an environment variable name (e.g. MY_API_TOKEN)',
+      });
+    } else if (
+      detectKnownSecretPattern(payload.bearerTokenEnvVar) ||
+      isHighEntropySecret(payload.bearerTokenEnvVar)
+    ) {
+      findings.push({
+        field: 'mcp.bearerTokenEnvVar',
+        reason:
+          'bearerTokenEnvVar looks like a literal secret instead of an environment variable name',
+      });
+    }
   }
   for (const [headerName, headerVal] of Object.entries(payload.headers ?? {})) {
     if (SENSITIVE_HEADER_PATTERN.test(headerName)) {

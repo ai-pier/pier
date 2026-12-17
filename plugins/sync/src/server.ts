@@ -612,6 +612,7 @@ export function registerSyncServer(
         const hubAssets = store.listAssets(ownerId, { includeDeleted: true });
         const knownAssets = hubAssets.map((a) => ({ kind: a.kind, key: a.key }));
         const expectedHubRevisions = store.getHubRevisionMap(ownerId);
+        const expectedHubDeviceTags: Record<string, string[]> = {};
         const expectedDeviceFileHashes: Record<string, Record<string, string>> = {};
         const expectedDeviceConfigHashes: Record<string, string> = {};
         const deviceReports: SyncPlanDeviceReport[] = [];
@@ -638,16 +639,15 @@ export function registerSyncServer(
               knownAssets,
             });
             const prevState = store.getDeviceState(ownerId, dev.id);
-            const mergedTags = [
-              ...new Set([...scan.deviceTags, ...(prevState?.deviceTags ?? [])]),
-            ].sort();
+            const hubDeviceTags = [...new Set(prevState?.deviceTags ?? [])].sort();
+            const mergedTags = [...new Set([...scan.deviceTags, ...hubDeviceTags])].sort();
 
             store.upsertDeviceState({
               ownerId,
               deviceId: dev.id,
               name: dev.name,
               os: scan.os,
-              deviceTags: prevState?.deviceTags ?? [],
+              deviceTags: hubDeviceTags,
               lastScanAt: scan.scannedAt,
               lastStatus: 'scanned',
               targetsCount: scan.targets.length,
@@ -658,7 +658,7 @@ export function registerSyncServer(
               deviceId: dev.id,
               scan,
               hubAssets,
-              extraDeviceTags: prevState?.deviceTags,
+              extraDeviceTags: hubDeviceTags,
             });
 
             const planned = await callDevice<DevicePlanOutput>(req, dev.id, 'plan', {
@@ -685,6 +685,21 @@ export function registerSyncServer(
               }
             }
 
+            const latestHubTags = [
+              ...new Set(store.getDeviceState(ownerId, dev.id)?.deviceTags ?? []),
+            ].sort();
+            if (
+              latestHubTags.length !== hubDeviceTags.length ||
+              latestHubTags.some((tag, idx) => tag !== hubDeviceTags[idx])
+            ) {
+              throw new PierError(
+                'plan_stale',
+                `设备 ${dev.name} 的 Hub 标签在扫描与预览之间发生变更，请重新生成计划。`,
+                409,
+              );
+            }
+
+            expectedHubDeviceTags[dev.id] = hubDeviceTags;
             expectedDeviceFileHashes[dev.id] = {
               ...scan.fileHashes,
               ...planned.fileHashes,
@@ -762,6 +777,7 @@ export function registerSyncServer(
           items: allItems,
           summary: summarizePlanItems(allItems),
           expectedHubRevisions,
+          expectedHubDeviceTags,
           expectedDeviceFileHashes,
           expectedDeviceConfigHashes,
         };
@@ -799,6 +815,23 @@ export function registerSyncServer(
               throw new PierError(
                 'plan_stale',
                 `Hub 资产 ${k} 在预览后版本已变更，已中止应用，请重新生成同步计划。`,
+                409,
+              );
+            }
+          }
+          for (const [deviceId, expectedTags] of Object.entries(plan.expectedHubDeviceTags ?? {})) {
+            const currentTags = [
+              ...new Set(store.getDeviceState(plan.ownerId, deviceId)?.deviceTags ?? []),
+            ].sort();
+            const normalizedExpected = [...new Set(expectedTags)].sort();
+            if (
+              currentTags.length !== normalizedExpected.length ||
+              currentTags.some((tag, idx) => tag !== normalizedExpected[idx])
+            ) {
+              store.updatePlanStatus(plan.id, 'stale');
+              throw new PierError(
+                'plan_stale',
+                `设备 ${deviceId} 的 Hub 标签在预览后已变更，已中止应用，请重新生成同步计划。`,
                 409,
               );
             }

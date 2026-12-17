@@ -9,6 +9,7 @@ import {
 import { PierError } from '@ai-pier/core';
 import {
   canonicalizePayload,
+  envVarRefInlinePattern,
   envVarRefPattern,
   type McpHttpPayload,
   type McpPayload,
@@ -69,10 +70,10 @@ export function parseJsonMcpServers(rawText: string | null): Record<string, unkn
 
 function mcpUsesEnvVarRef(payload: McpPayload): boolean {
   if (payload.transport === 'stdio') {
-    return Object.values(payload.env ?? {}).some((v) => /\$\{[A-Z_][A-Z0-9_]*\}/.test(v));
+    return Object.values(payload.env ?? {}).some((v) => envVarRefInlinePattern.test(v));
   }
   if (payload.bearerTokenEnvVar) return true;
-  return Object.values(payload.headers ?? {}).some((v) => /\$\{[A-Z_][A-Z0-9_]*\}/.test(v));
+  return Object.values(payload.headers ?? {}).some((v) => envVarRefInlinePattern.test(v));
 }
 
 const MANAGED_JSON_MCP_KEYS = new Set([
@@ -222,7 +223,7 @@ export function fromNativeJsonMcp(
     for (const [k, v] of Object.entries(obj.headers as Record<string, unknown>)) {
       if (typeof v !== 'string') continue;
       if (k.toLowerCase() === 'authorization') {
-        const m = /^Bearer\s+(\$\{[A-Z_][A-Z0-9_]*\})$/.exec(v.trim());
+        const m = /^Bearer\s+(\$\{[A-Za-z_][A-Za-z0-9_]*\})$/.exec(v.trim());
         if (m) {
           const inner = envVarRefPattern.exec(m[1]);
           if (inner) {

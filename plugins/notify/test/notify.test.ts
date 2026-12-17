@@ -2797,3 +2797,173 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
     q_multi: ['DB_PASSWORD=topSecret99', 'cache_node'],
   });
 });
+
+test('escalation v2 without options never backfills v1 options, and Feishu duplicate resolve reports actual settled decision', async (t) => {
+  let resolveReturnValue: unknown = { delegation: { status: 'active' }, duplicate: false };
+  let liveAttention: AttentionSnapshot = {
+    generatedAt: new Date().toISOString(),
+    total: 0,
+    items: [],
+    dismissals: {},
+  };
+  const h = await createHarness({
+    feishuAppId: 'cli_esc_fix',
+    feishuAppSecret: 'sec_esc_fix',
+    requestAsHandler: async (_subject, input) => {
+      if (input.method === 'GET' && input.url === '/api/attention') {
+        return liveAttention;
+      }
+      if (
+        input.method === 'POST' &&
+        /^\/api\/matters\/delegations\/[^/]+\/resolve$/.test(input.url)
+      ) {
+        return resolveReturnValue;
+      }
+      throw new PierError('not_found', `Unexpected ${input.method} ${input.url}`, 404);
+    },
+  });
+  t.after(() => h.cleanup());
+
+  // Pair admin with Feishu
+  const pairRes = await h.app.inject({ method: 'POST', url: '/api/notify/feishu/pair-code' });
+  const tr = h.transports[0]!;
+  await tr.handlers!.onInboundMessage({
+    app_id: 'cli_esc_fix',
+    tenant_key: 't-fix',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin_fix' } },
+    message: {
+      message_id: 'om_pair_fix',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: pairRes.json<{ code: string }>().code }),
+    },
+  });
+
+  // 1) Batch contains v1 escalation (with options) AND v2 escalation (without options),
+  //    while live Attention is already at revision 2 with NO metadata.options -> MUST NOT leak v1 options!
+  liveAttention = {
+    generatedAt: new Date().toISOString(),
+    total: 1,
+    dismissals: {},
+    items: [
+      {
+        id: 'plugin:matters:delegation:del-v2',
+        source: 'matters',
+        reason: 'needs-human',
+        severity: 'urgent',
+        title: 'Release check',
+        summary: 'Revision 2 free-text review',
+        sessionId: 'codex.src.child-v2',
+        resourceId: 'del-v2',
+        parentResourceId: 'mat-v2',
+        at: new Date().toISOString(),
+        dismissible: false,
+        metadata: {
+          matterId: 'mat-v2',
+          matterTitle: 'Release Matter',
+          delegationId: 'del-v2',
+          supervisorSessionId: 'codex.src.sup-v2',
+          childSessionId: 'codex.src.child-v2',
+          status: 'needs-human',
+          escalationRevision: 2,
+          // Intentionally omitted `options` to guard against legacy/older attention providers too.
+        },
+      },
+    ],
+  };
+
+  await h.emitBatch([
+    {
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      pluginId: 'matters',
+      sessionId: 'codex.src.child-v2',
+      resourceId: 'del-v2',
+      payload: {
+        delegationId: 'del-v2',
+        escalationRevision: 1,
+        goal: 'Old v1 goal',
+        reason: 'Old v1 reason',
+        options: ['Stale Option A', 'Stale Option B'],
+      },
+    },
+    {
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      pluginId: 'matters',
+      sessionId: 'codex.src.child-v2',
+      resourceId: 'del-v2',
+      payload: {
+        delegationId: 'del-v2',
+        escalationRevision: 2,
+        goal: 'New v2 goal',
+        reason: 'Revision 2 free-text review',
+      },
+    },
+  ]);
+
+  assert.equal(tr.sentCards.length, 1);
+  const v2CardJson = JSON.stringify(tr.sentCards[0]!.card);
+  assert.ok(!v2CardJson.includes('Stale Option A'), 'v1 option A must never backfill v2 card');
+  assert.ok(!v2CardJson.includes('Stale Option B'), 'v1 option B must never backfill v2 card');
+
+  // 2) Feishu escalation card click whose /resolve returns duplicate:true settled by ANOTHER actor/option/target
+  //    MUST patch the card with the ACTUAL settled decision and target instead of the un-sent clicked option!
+  resolveReturnValue = {
+    duplicate: true,
+    delegation: {
+      id: 'del-race',
+      status: 'active',
+      escalation: {
+        resolution: 'Keep Old Path',
+        resolvedTarget: 'supervisor',
+        resolvedOptionIndex: 0,
+        resolvedRequestId: '00000000-0000-4000-8000-000000000001',
+      },
+    },
+  };
+  const sendRace = await h.handle.feishu.send({
+    principalId: notifyPrincipalKey({ id: 'admin', role: 'admin' }),
+    subject: { id: 'admin', role: 'admin' },
+    category: 'escalation',
+    dedupeKey: 'escalation:del-race:1',
+    sessionId: 'codex.src.child-race',
+    title: 'Race Matter',
+    summary: 'Pick path',
+    escalation: {
+      matterId: 'mat-race',
+      delegationId: 'del-race',
+      supervisorSessionId: 'codex.src.sup-race',
+      childSessionId: 'codex.src.child-race',
+      escalationRevision: 1,
+      goal: 'Pick path',
+      reason: 'Pick path',
+      options: ['Keep Old Path', 'Switch New Path'],
+    },
+  });
+  assert.equal(sendRace.delivered, true);
+  const raceCard = tr.sentCards.at(-1)!;
+  const raceBtnOpt1 = (
+    raceCard.card.elements as Array<{
+      tag: string;
+      actions?: Array<{ value?: { actionId?: string; optionIndex?: number } }>;
+    }>
+  ).find((e) => e.tag === 'action')!.actions![1]!.value!;
+
+  await tr.handlers!.onCardAction({
+    header: { app_id: 'cli_esc_fix', tenant_key: 't-fix' },
+    context: { open_message_id: raceCard.messageId },
+    operator: { open_id: 'ou_admin_fix' },
+    action: { value: raceBtnOpt1 },
+  });
+  await h.handle.feishu.flushPendingActions();
+
+  const patchedRace = tr.patchedCards.at(-1)!;
+  const patchedText = JSON.stringify(patchedRace.card);
+  assert.ok(patchedText.includes('Keep Old Path'), 'card must show actual settled option');
+  assert.ok(patchedText.includes('主控会话'), 'card must show actual settled target');
+  assert.ok(
+    !patchedText.includes('Switch New Path'),
+    'card must NOT claim un-sent option was sent',
+  );
+});

@@ -500,6 +500,20 @@ export async function addRuntimeEntries(
     );
     const normalizedModule = resolve(modulePath);
     const ext = await importRuntimeExtension(normalizedModule);
+    const pkgSegment = packageName ? `/node_modules/${packageName}/` : undefined;
+    for (let idx = 0; idx < entries.length; idx++) {
+      if (existingIds.has(idx)) continue;
+      const item = entries[idx];
+      const matchesTargetPackage =
+        resolve(item.module) === normalizedModule ||
+        (pkgSegment !== undefined && item.module.replaceAll('\\', '/').includes(pkgSegment));
+      if (!matchesTargetPackage) continue;
+      try {
+        existingIds.set(idx, resolveRuntimeIdentity(ext, item.options).id);
+      } catch {
+        /* keep untouched */
+      }
+    }
     const incomingOptions =
       opts.options !== undefined
         ? preset
@@ -508,7 +522,6 @@ export async function addRuntimeEntries(
         : undefined;
     const lookupOptions = incomingOptions ?? (preset ? { ...preset.defaultOptions } : undefined);
     const lookupIdentity = resolveRuntimeIdentity(ext, lookupOptions);
-    const pkgSegment = packageName ? `/node_modules/${packageName}/` : undefined;
     const existingIndex = entries.findIndex(
       (item, idx) =>
         existingIds.get(idx) === lookupIdentity.id ||

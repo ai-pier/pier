@@ -21,6 +21,7 @@ import {
 import { registerCli } from '../src/cli.ts';
 import { scanAssetForSecrets } from '../src/security.ts';
 import { resolveRuntimeTargets } from '../src/writers/index.ts';
+import { fromNativeTomlMcp, renderTomlMcpServerBlock } from '../src/writers/toml.ts';
 import { mcpFormStateToPayload, mcpPayloadToFormState } from '../src/web/mcp-form.ts';
 
 const execFileAsync = promisify(execFile);
@@ -2679,4 +2680,159 @@ test('sync MCP update preserves unmanaged native TOML & JSON fields (disabled_to
   assert.ok(codexRolledBack.includes('@example/mcp@1'));
   assert.ok(codexRolledBack.includes('disabled_tools'));
   assert.ok(codexRolledBack.includes('startup_timeout_sec = 45'));
+});
+
+test('round-2 merge fixes: Codex TOML lowercase POSIX env_vars round-trip + fail-closed invalid refs + Hub deviceTags plan_stale guard', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-sync-r2-merge-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. Lowercase POSIX env vars (http_proxy, no_proxy, lowercase bearer/header refs) round-trip losslessly!
+  const stdioParsed = fromNativeTomlMcp(
+    {
+      command: 'npx',
+      args: ['-y', '@example/proxy-mcp'],
+      env_vars: ['http_proxy', 'no_proxy', 'API_KEY'],
+    },
+    '/home/tester',
+  );
+  assert.deepEqual(stdioParsed, {
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@example/proxy-mcp'],
+    env: {
+      API_KEY: '${API_KEY}',
+      http_proxy: '${http_proxy}',
+      no_proxy: '${no_proxy}',
+    },
+  });
+  assert.deepEqual(scanAssetForSecrets('mcp', stdioParsed), []);
+  const renderedStdio = renderTomlMcpServerBlock('proxy-mcp', stdioParsed, '/home/tester', true);
+  assert.ok(renderedStdio.includes('env_vars = ["API_KEY", "http_proxy", "no_proxy"]'));
+
+  const httpParsed = fromNativeTomlMcp(
+    {
+      url: 'https://mcp.example.com/rpc',
+      bearer_token_env_var: 'my_service_token',
+      env_http_headers: { 'X-Proxy': 'http_proxy' },
+    },
+    '/home/tester',
+  );
+  assert.deepEqual(httpParsed, {
+    transport: 'http',
+    url: 'https://mcp.example.com/rpc',
+    bearerTokenEnvVar: 'my_service_token',
+    headers: { 'X-Proxy': '${http_proxy}' },
+  });
+  assert.deepEqual(scanAssetForSecrets('mcp', httpParsed), []);
+  const renderedHttp = renderTomlMcpServerBlock('http-mcp', httpParsed, '/home/tester', true);
+  assert.ok(renderedHttp.includes('bearer_token_env_var = "my_service_token"'));
+  assert.ok(renderedHttp.includes('X-Proxy = "http_proxy"'));
+
+  // 2. Invalid env_vars / env_http_headers / bearer_token_env_var fail closed instead of being silently dropped;
+  //    literal secrets masquerading as lowercase bearerTokenEnvVar are rejected by secret scanner.
+  assert.throws(
+    () => fromNativeTomlMcp({ command: 'npx', env_vars: ['bad-var-name'] }, '/home/tester'),
+    /env_vars/,
+  );
+  assert.throws(
+    () =>
+      fromNativeTomlMcp(
+        { url: 'https://mcp.example.com/rpc', env_http_headers: { 'X-Bad': 'bad-name' } },
+        '/home/tester',
+      ),
+    /env_http_headers/,
+  );
+  assert.throws(
+    () =>
+      fromNativeTomlMcp(
+        { url: 'https://mcp.example.com/rpc', bearer_token_env_var: 'not-valid' },
+        '/home/tester',
+      ),
+    /bearer_token_env_var/,
+  );
+  const leakedBearerFindings = scanAssetForSecrets('mcp', {
+    transport: 'http',
+    url: 'https://mcp.example.com/rpc',
+    bearerTokenEnvVar: 'ghp_1234567890abcdefghijklmnop1234',
+  });
+  assert.ok(
+    leakedBearerFindings.some((f) => f.field === 'mcp.bearerTokenEnvVar'),
+    `expected literal GitHub token in bearerTokenEnvVar to be rejected, got ${JSON.stringify(leakedBearerFindings)}`,
+  );
+
+  // 3. End-to-end Hub deviceTags change between plan and apply MUST reject with 409 plan_stale without writing!
+  const hubDir = join(root, 'hub-state');
+  const hubHome = join(root, 'hub-home');
+  const devEnv = await createIsolatedDeviceEnv(root, 'tag-stale-dev');
+  await mkdir(hubDir, { recursive: true, mode: 0o700 });
+  await mkdir(hubHome, { recursive: true });
+
+  const hub = await createPierHub({
+    stateDir: hubDir,
+    bindings: [{ adapter: fakeAdapter('codex'), source: join(hubHome, '.codex') }],
+    plugins: [createSyncPlugin({ homeDir: hubHome, os: 'linux' })],
+  });
+  t.after(() => hub.close());
+  const origin = await hub.listen();
+  const auth = { authorization: `Bearer ${hub.masterToken}` };
+
+  const node = createPierNode({
+    stateDir: devEnv.stateDir,
+    name: 'TagStaleNode',
+    bindings: [{ adapter: fakeAdapter('codex'), source: devEnv.codexHome }],
+    plugins: [createSyncPlugin({ homeDir: devEnv.homeDir, os: 'linux' })],
+  });
+  t.after(() => node.close());
+  await node.pairWithCode({ origin, code: (await hub.issuePairCode({ origin })).code });
+  await waitFor(() => hub.hub.online(node.deviceId));
+
+  // Assign Hub device tag "work" and create work-scoped rule
+  const setTagRes = await hub.app.inject({
+    method: 'PATCH',
+    url: `/api/sync/devices/${encodeURIComponent(node.deviceId)}`,
+    headers: auth,
+    payload: { deviceTags: ['work'] },
+  });
+  assert.equal(setTagRes.statusCode, 200, setTagRes.body);
+
+  await hub.app.inject({
+    method: 'POST',
+    url: '/api/sync/assets',
+    headers: auth,
+    payload: {
+      kind: 'rule',
+      key: 'work-only-guard',
+      payload: { content: 'Strictly work laptops only.' },
+      scope: { deviceTags: ['work'] },
+    },
+  });
+
+  // Plan while device has "work" tag -> planned push_to_device
+  const planRes = await hub.app.inject({
+    method: 'POST',
+    url: '/api/sync/plans',
+    headers: auth,
+    payload: { deviceIds: [node.deviceId] },
+  });
+  assert.equal(planRes.statusCode, 200, planRes.body);
+  const workPlan = (planRes.json() as { plan: SyncPlan }).plan;
+  assert.equal(workPlan.items.find((i) => i.key === 'work-only-guard')?.action, 'push_to_device');
+
+  // Remove Hub "work" tag BEFORE applying -> apply MUST reject with 409 plan_stale and NEVER write the file!
+  const clearTagRes = await hub.app.inject({
+    method: 'PATCH',
+    url: `/api/sync/devices/${encodeURIComponent(node.deviceId)}`,
+    headers: auth,
+    payload: { deviceTags: [] },
+  });
+  assert.equal(clearTagRes.statusCode, 200, clearTagRes.body);
+
+  const staleApply = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/plans/${encodeURIComponent(workPlan.id)}/apply`,
+    headers: auth,
+  });
+  assert.equal(staleApply.statusCode, 409, staleApply.body);
+  assert.equal(staleApply.json().error.code, 'plan_stale');
+  assert.equal(existsSync(join(devEnv.codexHome, 'AGENTS.md')), false);
 });

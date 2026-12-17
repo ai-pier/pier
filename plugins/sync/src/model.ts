@@ -9,8 +9,9 @@ export const syncDeviceOsList = ['darwin', 'linux', 'win32'] as const;
 export type SyncDeviceOs = (typeof syncDeviceOsList)[number];
 
 export const syncAssetKeyPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-export const envVarNamePattern = /^[A-Z_][A-Z0-9_]*$/;
-export const envVarRefPattern = /^\$\{([A-Z_][A-Z0-9_]*)\}$/;
+export const envVarNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const envVarRefPattern = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+export const envVarRefInlinePattern = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
 export const deviceTagPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export const syncLimits = {
@@ -252,6 +253,7 @@ export interface SyncPlan {
   items: SyncPlanItem[];
   summary: SyncPlanSummary;
   expectedHubRevisions: Record<string, number>;
+  expectedHubDeviceTags?: Record<string, string[]>;
   expectedDeviceFileHashes: Record<string, Record<string, string>>;
   expectedDeviceConfigHashes?: Record<string, string>;
 }
@@ -458,7 +460,7 @@ export function canonicalizePayload(
       const rawHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(p.headers ?? {})) {
         if (k.toLowerCase() === 'authorization') {
-          const bearerMatch = /^Bearer\s+\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v.trim());
+          const bearerMatch = /^Bearer\s+\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(v.trim());
           if (bearerMatch) {
             bearerTokenEnvVar = bearerTokenEnvVar ?? bearerMatch[1];
             continue;

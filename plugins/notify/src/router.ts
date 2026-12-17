@@ -594,6 +594,7 @@ export class NotifyRouter {
             )
             .map((item) => [item.resourceId!, item]),
         );
+        const latestEventByDelegation = new Map<string, PierEvent>();
         for (const ev of escalatedEvents) {
           const delegationId =
             (typeof ev.payload?.delegationId === 'string' && ev.payload.delegationId) ||
@@ -602,8 +603,42 @@ export class NotifyRouter {
           if (!delegationId) continue;
           const liveItem = liveEscalations.get(delegationId);
           if (!liveItem) continue;
+          const liveRev =
+            liveItem.metadata?.escalationRevision !== undefined
+              ? Number(liveItem.metadata.escalationRevision)
+              : undefined;
+          const prev = latestEventByDelegation.get(delegationId);
+          if (!prev) {
+            latestEventByDelegation.set(delegationId, ev);
+            continue;
+          }
+          const prevRev =
+            prev.payload?.escalationRevision !== undefined
+              ? Number(prev.payload.escalationRevision)
+              : -1;
+          const curRev =
+            ev.payload?.escalationRevision !== undefined
+              ? Number(ev.payload.escalationRevision)
+              : -1;
+          if (liveRev !== undefined && curRev === liveRev) {
+            latestEventByDelegation.set(delegationId, ev);
+          } else if (!(liveRev !== undefined && prevRev === liveRev) && curRev >= prevRev) {
+            latestEventByDelegation.set(delegationId, ev);
+          }
+        }
+        for (const [delegationId, ev] of latestEventByDelegation.entries()) {
+          const liveItem = liveEscalations.get(delegationId);
+          if (!liveItem) continue;
           const meta = liveItem.metadata ?? {};
-          const revision = Number(meta.escalationRevision ?? ev.payload?.escalationRevision ?? 1);
+          const liveRevision =
+            meta.escalationRevision !== undefined ? Number(meta.escalationRevision) : undefined;
+          const evRevision =
+            ev.payload?.escalationRevision !== undefined
+              ? Number(ev.payload.escalationRevision)
+              : undefined;
+          const revision = liveRevision ?? evRevision ?? 1;
+          const eventMatchesLiveRevision =
+            liveRevision === undefined || evRevision === undefined || evRevision === liveRevision;
           const childSessionId =
             (typeof meta.childSessionId === 'string' && meta.childSessionId) ||
             (typeof ev.payload?.childSessionId === 'string' && ev.payload.childSessionId) ||
@@ -622,13 +657,17 @@ export class NotifyRouter {
           const matterTitle = typeof meta.matterTitle === 'string' ? meta.matterTitle : undefined;
           const options = Array.isArray(meta.options)
             ? meta.options.filter((v): v is string => typeof v === 'string')
-            : Array.isArray(ev.payload?.options)
+            : eventMatchesLiveRevision && Array.isArray(ev.payload?.options)
               ? ev.payload.options.filter((v): v is string => typeof v === 'string')
               : [];
-          const goal = (typeof ev.payload?.goal === 'string' && ev.payload.goal) || liveItem.title;
+          const goal =
+            (eventMatchesLiveRevision && typeof ev.payload?.goal === 'string' && ev.payload.goal) ||
+            liveItem.title;
           const reason =
             liveItem.summary ||
-            (typeof ev.payload?.reason === 'string' && ev.payload.reason) ||
+            (eventMatchesLiveRevision &&
+              typeof ev.payload?.reason === 'string' &&
+              ev.payload.reason) ||
             '等待人工拍板';
           if (!childSessionId) continue;
           candidates.push({

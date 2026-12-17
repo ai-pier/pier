@@ -345,7 +345,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               childSessionId: delegation.childSessionId,
               status: delegation.status,
               escalationRevision: delegation.escalationRevision,
-              ...(delegation.escalation?.options && { options: delegation.escalation.options }),
+              options: delegation.escalation?.options ?? [],
             },
           });
         }

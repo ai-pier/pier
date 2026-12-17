@@ -1072,7 +1072,17 @@ export class FeishuChannel implements NotifyChannel {
         });
         detail = `已提交回答：**${prepared.summary}**`;
       } else {
-        await this.host.requestAs(subject, {
+        const res = await this.host.requestAs<{
+          delegation?: {
+            escalation?: {
+              resolution?: string;
+              resolvedTarget?: 'child' | 'supervisor';
+              resolvedOptionIndex?: number;
+              resolvedRequestId?: string;
+            };
+          };
+          duplicate?: boolean;
+        }>(subject, {
           origin: 'human',
           method: 'POST',
           url:
@@ -1086,7 +1096,27 @@ export class FeishuChannel implements NotifyChannel {
             target: 'child',
           },
         });
-        detail = `已拍板并通知子会话：**${prepared.optionText}**`;
+        const settled = res?.delegation?.escalation;
+        const settledByOther = Boolean(
+          (settled?.resolvedRequestId && settled.resolvedRequestId !== requestId) ||
+          (settled?.resolvedTarget && settled.resolvedTarget !== 'child') ||
+          (typeof settled?.resolvedOptionIndex === 'number' &&
+            settled.resolvedOptionIndex !== prepared.optionIndex) ||
+          (res?.duplicate && settled?.resolution && settled.resolution !== prepared.optionText),
+        );
+        if (settledByOther) {
+          const targetLabel = settled?.resolvedTarget === 'supervisor' ? '主控会话' : '子会话';
+          const actualOption =
+            settled?.resolution?.trim() ||
+            (typeof settled?.resolvedOptionIndex === 'number'
+              ? prepared.escalation.options[settled.resolvedOptionIndex]
+              : undefined);
+          detail = actualOption
+            ? `该事项已由其他操作拍板并通知${targetLabel}：**${actualOption}**（本次点击未重复发送）`
+            : `该事项已由其他操作拍板并通知${targetLabel}（本次点击未重复发送）`;
+        } else {
+          detail = `已拍板并通知子会话：**${prepared.optionText}**`;
+        }
       }
     } catch (err) {
       status = 'failed';

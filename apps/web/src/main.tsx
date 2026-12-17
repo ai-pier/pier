@@ -551,6 +551,20 @@ function Workspace({
     [view],
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 760px)').matches,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(max-width: 760px)');
+    setIsMobileViewport(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsMobileViewport(event.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
   const [demoDismissedPrimary, setDemoDismissedPrimary] = useState(false);
   const [creationSeedKey, setCreationSeedKey] = useState(0);
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
@@ -1001,6 +1015,7 @@ function Workspace({
     sidePaneEntries.find((item) => item.id === activeSideTabId) ?? sidePaneEntries[0];
   const sidePaneHasActiveSession = sidePaneOpen && activeSideEntry?.kind === 'session';
   const mainShortcutsActive = !sidePaneHasActiveSession || activePane === 'main';
+  const workspaceVisible = view === 'console' && !(isMobileViewport && mobileSidebarOpen);
 
   const sidePaneElement = (
     <SidePaneHost
@@ -1043,8 +1058,8 @@ function Workspace({
           onManageProviders={() => setShowProviders(true)}
           onPreviewSession={openSessionSideTab}
           onOpenFile={openArtifactTab}
-          paneActive={view === 'console' && isActive && activePane === 'side-pane'}
-          shortcutsActive={activePane === 'side-pane' && isActive}
+          paneActive={workspaceVisible && isActive && activePane === 'side-pane'}
+          shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
           onSwitchRuntime={(seed) => {
@@ -1197,8 +1212,8 @@ function Workspace({
                       onManageProviders={() => setShowProviders(true)}
                       onPreviewSession={openSessionSideTab}
                       onOpenFile={openArtifactTab}
-                      paneActive={view === 'console' && mainShortcutsActive}
-                      shortcutsActive={mainShortcutsActive}
+                      paneActive={workspaceVisible && mainShortcutsActive}
+                      shortcutsActive={workspaceVisible && mainShortcutsActive}
                       onActivatePane={() => setActivePane('main')}
                       initialHandoff={createdHandoff}
                       onClearHandoff={clearCreatedHandoff}

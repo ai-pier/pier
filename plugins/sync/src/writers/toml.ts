@@ -3,6 +3,7 @@ import { PierError } from '@ai-pier/core';
 import {
   canonicalizePayload,
   envVarNamePattern,
+  envVarRefInlinePattern,
   envVarRefPattern,
   normalizeLineEndings,
   type McpHttpPayload,
@@ -135,9 +136,9 @@ export function renderTomlMcpServerBlock(
 ): string {
   const usesEnvRef =
     payload.transport === 'stdio'
-      ? Object.values(payload.env ?? {}).some((v) => /\$\{[A-Z_][A-Z0-9_]*\}/.test(v))
+      ? Object.values(payload.env ?? {}).some((v) => envVarRefInlinePattern.test(v))
       : Boolean(payload.bearerTokenEnvVar) ||
-        Object.values(payload.headers ?? {}).some((v) => /\$\{[A-Z_][A-Z0-9_]*\}/.test(v));
+        Object.values(payload.headers ?? {}).some((v) => envVarRefInlinePattern.test(v));
 
   if (!supportsEnvVarRef && usesEnvRef) {
     throw new PierError(
@@ -178,7 +179,7 @@ export function renderTomlMcpServerBlock(
           );
         }
         envVars.push(refMatch[1]);
-      } else if (/\$\{[A-Z_][A-Z0-9_]*\}/.test(v)) {
+      } else if (envVarRefInlinePattern.test(v)) {
         throw new PierError(
           'env_ref_unsupported',
           `Codex config.toml 不支持复合环境变量模板（${k}），已跳过且绝不展开明文。`,
@@ -223,7 +224,7 @@ export function renderTomlMcpServerBlock(
   )) {
     const trimmed = hVal.trim();
     if (hKey.toLowerCase() === 'authorization') {
-      const bearerMatch = /^Bearer\s+\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(trimmed);
+      const bearerMatch = /^Bearer\s+\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(trimmed);
       if (bearerMatch) {
         bearerVar = bearerVar ?? bearerMatch[1];
         continue;
@@ -232,7 +233,7 @@ export function renderTomlMcpServerBlock(
     const pureRef = envVarRefPattern.exec(trimmed);
     if (pureRef) {
       envHeaders.push([hKey, pureRef[1]]);
-    } else if (/\$\{[A-Z_][A-Z0-9_]*\}/.test(trimmed)) {
+    } else if (envVarRefInlinePattern.test(trimmed)) {
       throw new PierError(
         'env_ref_unsupported',
         `Codex config.toml 无法安全表达复合认证头 ${hKey}，已跳过且绝不展开明文。`,
@@ -281,11 +282,19 @@ export function fromNativeTomlMcp(entry: unknown, homeDir: string): McpPayload {
     const cwd =
       typeof obj.cwd === 'string' && obj.cwd.trim() ? contractHome(obj.cwd, homeDir) : undefined;
     const env: Record<string, string> = {};
-    if (Array.isArray(obj.env_vars)) {
+    if (obj.env_vars !== undefined) {
+      if (!Array.isArray(obj.env_vars)) {
+        throw new PierError('corrupt_config', 'Codex MCP 配置的 env_vars 必须是字符串数组。', 409);
+      }
       for (const name of obj.env_vars) {
-        if (typeof name === 'string' && envVarNamePattern.test(name)) {
-          env[name] = `\${${name}}`;
+        if (typeof name !== 'string' || !envVarNamePattern.test(name)) {
+          throw new PierError(
+            'env_ref_unsupported',
+            `Codex MCP 配置包含无法识别的 env_vars 项（${String(name)}），已拒绝解析以避免写回时丢失。`,
+            422,
+          );
         }
+        env[name] = `\${${name}}`;
       }
     }
     if (obj.env && typeof obj.env === 'object' && !Array.isArray(obj.env)) {
@@ -315,22 +324,43 @@ export function fromNativeTomlMcp(entry: unknown, homeDir: string): McpPayload {
         if (typeof v === 'string') headers[k] = v;
       }
     }
-    if (
-      obj.env_http_headers &&
-      typeof obj.env_http_headers === 'object' &&
-      !Array.isArray(obj.env_http_headers)
-    ) {
+    if (obj.env_http_headers !== undefined) {
+      if (
+        !obj.env_http_headers ||
+        typeof obj.env_http_headers !== 'object' ||
+        Array.isArray(obj.env_http_headers)
+      ) {
+        throw new PierError(
+          'corrupt_config',
+          'Codex MCP 配置的 env_http_headers 必须是对象。',
+          409,
+        );
+      }
       for (const [k, v] of Object.entries(obj.env_http_headers as Record<string, unknown>)) {
-        if (typeof v === 'string' && envVarNamePattern.test(v)) {
-          headers[k] = `\${${v}}`;
+        if (typeof v !== 'string' || !envVarNamePattern.test(v)) {
+          throw new PierError(
+            'env_ref_unsupported',
+            `Codex MCP 配置的 env_http_headers.${k} 不是合法环境变量名，已拒绝解析以避免写回时丢失。`,
+            422,
+          );
         }
+        headers[k] = `\${${v}}`;
       }
     }
-    const bearerTokenEnvVar =
-      typeof obj.bearer_token_env_var === 'string' &&
-      envVarNamePattern.test(obj.bearer_token_env_var)
-        ? obj.bearer_token_env_var
-        : undefined;
+    let bearerTokenEnvVar: string | undefined;
+    if (obj.bearer_token_env_var !== undefined) {
+      if (
+        typeof obj.bearer_token_env_var !== 'string' ||
+        !envVarNamePattern.test(obj.bearer_token_env_var)
+      ) {
+        throw new PierError(
+          'env_ref_unsupported',
+          'Codex MCP 配置的 bearer_token_env_var 不是合法环境变量名，已拒绝解析以避免写回时丢失。',
+          422,
+        );
+      }
+      bearerTokenEnvVar = obj.bearer_token_env_var;
+    }
     const http: McpHttpPayload = {
       transport: 'http',
       url: obj.url.trim(),
