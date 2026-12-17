@@ -1,0 +1,338 @@
+import type {
+  PierComposerContextPayload,
+  PierRegisteredCommand,
+  PierSidePaneClient,
+  PierSidePaneVisibilityContext,
+  PierWebPluginHost,
+  PierWebState,
+} from '@ai-pier/core/plugin';
+import type { PierClient, SharedEventStream } from './index.ts';
+import {
+  createPluginRegistry,
+  type PierWebPluginFailure,
+  type RegisteredSidePaneTab,
+  type RegisteredWebSlot,
+  type RegisteredWorkspaceView,
+} from './web-plugin-registry.ts';
+
+export interface PierWebPluginClient extends Pick<
+  PierClient,
+  'baseUrl' | 'plugins' | 'requestJson' | 'readArtifact'
+> {
+  withBaseUrl(baseUrl: string): PierWebPluginClient;
+}
+export type PierWebPluginActions = Partial<
+  Pick<
+    PierWebPluginHost,
+    | 'selectSession'
+    | 'openNewSession'
+    | 'refreshCatalog'
+    | 'openSidePaneTab'
+    | 'openWorkspaceView'
+    | 'getState'
+    | 'subscribe'
+  >
+> & {
+  appendComposerContext?(payload: PierComposerContextPayload): void | Promise<void>;
+};
+type Registration = (() => void) | void;
+export interface BuiltinWebPlugin {
+  id: string;
+  register(host: PierWebPluginHost): Registration | Promise<Registration>;
+}
+export interface PierWebPluginHostOptions {
+  baseUrl?: string;
+  eventStream?: Pick<SharedEventStream, 'subscribe'>;
+  allowPlugins?: readonly string[];
+  denyPlugins?: readonly string[];
+  builtinPlugins?: readonly BuiltinWebPlugin[];
+  actions?: PierWebPluginActions;
+  /** For framework render phases. Call start() on mount. */
+  autoStart?: boolean;
+}
+
+export interface PierWebPluginSnapshot {
+  version: number;
+  pluginIds: readonly string[];
+  failures: readonly PierWebPluginFailure[];
+  slots: readonly RegisteredWebSlot[];
+  sidePaneTabs: readonly RegisteredSidePaneTab[];
+  workspaceViews: readonly RegisteredWorkspaceView[];
+  commands: readonly PierRegisteredCommand[];
+  openTabIds: readonly string[];
+  activeTabId?: string;
+  sidePaneContext?: PierSidePaneVisibilityContext;
+}
+
+export type PierWebPluginRuntime = ReturnType<typeof createPierWebPluginHost>;
+
+export function createPierWebPluginHost(
+  client: PierWebPluginClient,
+  options: PierWebPluginHostOptions = {},
+) {
+  const api = options.baseUrl === undefined ? client : client.withBaseUrl(options.baseUrl);
+  const paneClient: PierSidePaneClient = {
+    request: api.requestJson.bind(api),
+    readArtifact: api.readArtifact.bind(api),
+  };
+  const listeners = new Set<() => void>();
+  const failures: PierWebPluginFailure[] = [];
+  let actions = options.actions ?? {};
+  let controller: AbortController | undefined;
+  let ready = Promise.resolve();
+  let unsubscribeState: Registration;
+  let unsubscribeStream: Registration;
+  let snapshot: PierWebPluginSnapshot | undefined;
+  let version = 0;
+  let openTabIds: string[] = [];
+  let activeTabId: string | undefined;
+  let sidePaneContext: PierSidePaneVisibilityContext | undefined;
+  let defaultState: PierWebState = { sessions: [], devices: [], runtimes: [] };
+  const getState = () => actions.getState?.() ?? defaultState;
+
+  function invalidate() {
+    snapshot = undefined;
+    version++;
+    if (controller) listeners.forEach((fn) => fn());
+  }
+  function report(pluginId: string, phase: string) {
+    failures.push({ pluginId, phase });
+    console.error('Pier web plugin failed', pluginId, phase);
+    invalidate();
+  }
+  function publish() {
+    registry.publish();
+    invalidate();
+  }
+  function setActions(next: PierWebPluginActions) {
+    const previous = actions;
+    actions = next;
+    if (!controller) return;
+    if (previous.subscribe !== next.subscribe) {
+      unsubscribeState?.();
+      unsubscribeState = actions.subscribe?.(publish);
+    }
+    if (previous.getState !== next.getState) publish();
+  }
+
+  function openSidePaneTab(key: string) {
+    const entry = registry.methods.getSidePaneTab(key);
+    if (entry) {
+      if (!openTabIds.includes(entry.key)) openTabIds = [...openTabIds, entry.key];
+      activeTabId = entry.key;
+      invalidate();
+    }
+    actions.openSidePaneTab?.(entry?.key ?? key);
+  }
+  function closeSidePaneTab(key: string) {
+    if (!openTabIds.includes(key)) return;
+    openTabIds = openTabIds.filter((id) => id !== key);
+    if (activeTabId === key) activeTabId = openTabIds.at(-1);
+    invalidate();
+  }
+  async function appendComposerContext(payload: PierComposerContextPayload, sessionId?: string) {
+    if (!controller || !actions.appendComposerContext)
+      throw new Error('Composer bridge unavailable');
+    const target =
+      payload.sessionId?.trim() ||
+      sessionId?.trim() ||
+      getState().selectedSessionId?.trim() ||
+      sidePaneContext?.sessionId?.trim();
+    if (!target) throw new Error('A target session is required');
+    await actions.appendComposerContext({ ...payload, sessionId: target });
+  }
+  const registry = createPluginRegistry(
+    {
+      request: paneClient.request,
+      getState,
+      invalidate,
+      openSidePaneTab,
+      appendComposerContext,
+      selectSession: (id) => actions.selectSession?.(id),
+      openNewSession: (opts) => actions.openNewSession?.(opts),
+      refreshCatalog: () => actions.refreshCatalog?.(),
+      openWorkspaceView: (id) => actions.openWorkspaceView?.(id),
+    },
+    report,
+    closeSidePaneTab,
+  );
+
+  function getSnapshot(): PierWebPluginSnapshot {
+    return (snapshot ??= {
+      version,
+      pluginIds: registry.pluginIds(),
+      failures: [...failures],
+      slots: [...registry.slots],
+      sidePaneTabs: [...registry.sidePaneTabs],
+      workspaceViews: registry.methods.listWorkspaceViews(),
+      commands: [...registry.commands],
+      activeTabId,
+      openTabIds,
+      sidePaneContext,
+    });
+  }
+
+  async function discover(signal: AbortSignal) {
+    const allowed = (id: string) =>
+      (!options.allowPlugins || options.allowPlugins.includes(id)) &&
+      !options.denyPlugins?.includes(id);
+    async function load(
+      id: string,
+      source: BuiltinWebPlugin | { entryUrl: string; cssUrl?: string },
+    ) {
+      if (signal.aborted || !allowed(id)) return;
+      if (registry.pluginIds().includes(id)) {
+        report(id, 'duplicate');
+        return;
+      }
+      const { scope, host } = registry.create(id);
+      let phase = 'import';
+      try {
+        let plugin: Pick<BuiltinWebPlugin, 'register'>;
+        if ('register' in source) plugin = source;
+        else {
+          // Only load this plugin's own canonical asset routes from the authenticated discovery.
+          const root = '/api/plugins/' + encodeURIComponent(id) + '/web/';
+          if (
+            !id ||
+            id === '.' ||
+            id === '..' ||
+            source.entryUrl !== root + 'entry.js' ||
+            (source.cssUrl !== undefined && source.cssUrl !== root + 'style.css')
+          ) {
+            throw new Error('Invalid web plugin asset path');
+          }
+          if (source.cssUrl) {
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = api.baseUrl + source.cssUrl;
+            link.dataset.pierPlugin = id;
+            link.onerror = () => scope.fail('style');
+            scope.own(() => {
+              link.onerror = null;
+              link.remove();
+            });
+            document.head.append(link);
+          }
+          const entryUrl = api.baseUrl + source.entryUrl;
+          plugin = await import(/* @vite-ignore */ entryUrl);
+        }
+        if (!scope.active()) return;
+        phase = 'register';
+        const dispose = await plugin.register(host);
+        if (typeof dispose === 'function') scope.own(dispose);
+        if (scope.active()) invalidate();
+      } catch {
+        scope.fail(phase);
+      }
+    }
+    for (const plugin of options.builtinPlugins ?? []) await load(plugin.id, plugin);
+    if (signal.aborted) return;
+    const plugins = await api.plugins({ signal });
+    for (const { id, web } of plugins) {
+      if (signal.aborted) return;
+      if (web) await load(id, web);
+    }
+  }
+
+  function start() {
+    if (controller) return ready;
+    controller = new AbortController();
+    const { signal } = controller;
+    failures.length = 0;
+    snapshot = undefined;
+    try {
+      unsubscribeState = actions.subscribe?.(publish);
+      unsubscribeStream = options.eventStream?.subscribe(publish, {
+        onPluginEvent: publish,
+        onCatalog(revision) {
+          defaultState = { ...defaultState, catalogRevision: revision };
+          publish();
+        },
+      });
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+    ready = discover(signal).catch(() => {
+      if (!signal.aborted) report('discovery', 'discovery');
+    });
+    return ready;
+  }
+  function dispose() {
+    const previous = controller;
+    controller = undefined;
+    previous?.abort();
+    const subscriptions = [unsubscribeState, unsubscribeStream];
+    unsubscribeState = unsubscribeStream = undefined;
+    for (const off of subscriptions) {
+      try {
+        off?.();
+      } catch {
+        report('host', 'unsubscribe');
+      }
+    }
+    registry.stop();
+    sidePaneContext = undefined;
+    activeTabId = undefined;
+    openTabIds = [];
+    defaultState = { sessions: [], devices: [], runtimes: [] };
+    snapshot = undefined;
+    listeners.forEach((fn) => fn());
+    listeners.clear();
+  }
+  if (options.autoStart !== false) void start();
+
+  return {
+    api,
+    start,
+    dispose,
+    getState,
+    setActions,
+    getSnapshot,
+    get ready() {
+      return ready;
+    },
+    get failures() {
+      return getSnapshot().failures;
+    },
+    get slots() {
+      return getSnapshot().slots;
+    },
+    get commands() {
+      return getSnapshot().commands;
+    },
+    get sidePaneTabs() {
+      return getSnapshot().sidePaneTabs;
+    },
+    get workspaceViews() {
+      return getSnapshot().workspaceViews;
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    ...registry.methods,
+    invalidateSidePaneTabs: invalidate,
+    getSidePaneClient: () => paneClient,
+    appendComposerContext,
+    openSidePaneTab,
+    closeSidePaneTab,
+    closeSidePane() {
+      openTabIds = [];
+      activeTabId = undefined;
+      invalidate();
+    },
+    setSidePaneContext(context: PierSidePaneVisibilityContext) {
+      sidePaneContext = context;
+      invalidate();
+      return () => {
+        if (sidePaneContext !== context) return;
+        sidePaneContext = undefined;
+        invalidate();
+      };
+    },
+  };
+}

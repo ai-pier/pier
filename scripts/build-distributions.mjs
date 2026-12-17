@@ -71,7 +71,7 @@ async function includeNotices(inputs, baseDir, targetDir) {
   }
 }
 
-const sdkEntries = ['index', 'lifecycle', 'local'];
+const sdkEntries = ['index', 'plugins', 'lifecycle', 'local'];
 await build({
   absWorkingDir: root,
   entryPoints: Object.fromEntries(sdkEntries.map((name) => [name, `packages/sdk/src/${name}.ts`])),
@@ -93,11 +93,16 @@ await build({
   platform: 'node',
   target: 'node24',
 });
-const [indexTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
+const [indexTypes, pluginTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
   [
     {
       filePath: join(root, 'packages/sdk/src/index.ts'),
       libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+    },
+    {
+      filePath: join(root, 'packages/sdk/src/plugins.ts'),
+      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+      output: { exportReferencedTypes: false },
     },
     {
       filePath: join(root, 'packages/sdk/src/lifecycle.ts'),
@@ -115,6 +120,7 @@ const [indexTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
   { preferredConfigPath: join(root, 'packages/sdk/tsconfig.package.json') },
 );
 await writeFile(join(sdk, 'index.d.ts'), indexTypes);
+await writeFile(join(sdk, 'plugins.d.ts'), pluginTypes);
 await writeFile(join(sdk, 'lifecycle.d.ts'), lifecycleTypes);
 await writeFile(join(sdk, 'vite.d.ts'), viteTypes);
 await writeFile(

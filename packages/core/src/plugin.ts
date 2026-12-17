@@ -745,6 +745,9 @@ export interface SidebarSessionRowHandle {
   update(options: SidebarSessionRowOptions): void;
   dispose(): void;
 }
+// Resolve the DOM constructor even when a bundled adapter inlines React's empty HTMLElement interface.
+type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
+
 export interface PierSidePaneClient {
   request<T = unknown>(path: string, init?: RequestInit): Promise<T>;
   readArtifact?(
@@ -812,7 +815,7 @@ export interface PierSidePaneTabRegistration {
    * Call `notify()` when asynchronous capability probes resolve so the host re-evaluates `isVisible(ctx)`.
    */
   watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
-  mount(container: HTMLElement, ctx: PierSidePaneContext): PierSidePaneCleanup;
+  mount(container: PierWebContainer, ctx: PierSidePaneContext): PierSidePaneCleanup;
 }
 export interface PierWorkspaceViewContext {
   client: PierSidePaneClient;
@@ -841,7 +844,7 @@ export interface PierWorkspaceViewRegistration {
    */
   placement?: 'primary' | 'secondary';
   keepMounted?: boolean;
-  mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
+  mount(container: PierWebContainer, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {
   'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
@@ -872,7 +875,7 @@ export interface PierWebSlotContexts {
     dismissible: ReadonlySet<string>;
     dismiss(session: Session): void;
     mountSessionRow(
-      container: HTMLElement,
+      container: PierWebContainer,
       options: SidebarSessionRowOptions,
     ): SidebarSessionRowHandle;
   };
@@ -896,7 +899,7 @@ export interface PierWebSlotContexts {
 }
 export type PierWebSlot = keyof PierWebSlotContexts;
 export type PierWebMount<C> = (
-  container: HTMLElement,
+  container: PierWebContainer,
   context: C,
 ) => void | { update?(context: C): void; dispose?(): void };
 export interface BubblePresentation {

@@ -42,9 +42,7 @@ export {
   type FileLinkRef,
 } from './flow/file-link.ts';
 export {
-  PierSidePane,
   type PierSidePaneAction,
-  type PierSidePaneProps,
   type PierSidePaneTabIcon,
   type PierSidePaneTabItem,
 } from './PierSidePane.tsx';
@@ -132,3 +130,14 @@ export {
   type PierQuestionCardClient,
   type PierQuestionCardProps,
 } from './primitives/QuestionCard.tsx';
+
+export {
+  PierPluginHost,
+  PierPluginSlot,
+  usePierPluginHost,
+  PierPluginWorkspaceView,
+  type PierPluginHostProps,
+  type PierPluginSlotProps,
+} from './PierPluginHost.tsx';
+export { PierToolsMenu, type PierToolsMenuProps } from './PierToolsMenu.tsx';
+export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';

@@ -1,16 +1,18 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { Session, SessionArtifactKind } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import {
   PierArtifactPreview,
   PierSidePane,
+  PierToolsMenu,
+  PierPluginSidePaneTab as PluginSidePaneTabMount,
   classifyFileLinkIcon,
   type ArtifactViewMode,
   type FileLinkRef,
   type PierSidePaneTabIcon,
   type PierSidePaneTabItem,
 } from '@ai-pier/react';
-import { PluginSidePaneTabMount, usePlugins, useVisibleSidePaneTabs } from './plugin-host.ts';
+import { usePlugins } from './plugin-host.ts';
 import { appBase } from './environment.ts';
 import type { UiLocale } from './i18n.tsx';
 
@@ -59,107 +61,6 @@ function formatLineRange(startLine?: number, endLine?: number): string {
   return `:${startLine}`;
 }
 
-function PluginToolIcon({ icon }: { icon?: string }) {
-  const kind = icon || 'puzzle';
-  return (
-    <svg
-      className={`pier-sp-tool-icon is-${kind}`}
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      {kind === 'html' || kind === 'code' ? (
-        <path d="m8 9-4 3 4 3M16 9l4 3-4 3M13.5 5l-3 14" />
-      ) : kind === 'image' ? (
-        <>
-          <rect x="3" y="4" width="18" height="16" rx="2.5" />
-          <circle cx="8.5" cy="9.5" r="1.5" />
-          <path d="m21 16-5-5L6 20" />
-        </>
-      ) : kind === 'markdown' ? (
-        <>
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <path d="M14 2v6h6M8 13h8M8 17h5" />
-        </>
-      ) : kind === 'session' ? (
-        <>
-          <circle cx="12" cy="12" r="4" />
-          <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" />
-        </>
-      ) : kind === 'terminal' ? (
-        <>
-          <rect x="3" y="4" width="18" height="16" rx="3" />
-          <path d="m7 9 3 3-3 3M13 15h4" />
-        </>
-      ) : kind === 'preview' ? (
-        <>
-          <rect x="3" y="4" width="18" height="13" rx="2" />
-          <path d="M8 21h8M12 17v4" />
-        </>
-      ) : kind === 'browser' ? (
-        <>
-          <rect x="3" y="4" width="18" height="16" rx="2.5" />
-          <path d="M3 9h18M7 6.5h.01M10 6.5h.01" />
-        </>
-      ) : kind === 'activity' ? (
-        <path d="M22 12h-4l-3 7-6-14-3 7H2" />
-      ) : kind === 'file' ? (
-        <>
-          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-        </>
-      ) : (
-        <path d="M4 7a2 2 0 0 1 2-2h3a2 2 0 1 1 4 0h3a2 2 0 0 1 2 2v3a2 2 0 1 1 0 4v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z" />
-      )}
-    </svg>
-  );
-}
-
-function ToolsTriggerIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <rect x="3" y="3" width="7.5" height="7.5" rx="1.8" />
-      <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.8" />
-      <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.8" />
-      <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.8" />
-    </svg>
-  );
-}
-
-function ChevronDownIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      className={className}
-      aria-hidden="true"
-      width="11"
-      height="11"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m6 9 6 6 6-6" />
-    </svg>
-  );
-}
-
 export function PluginSidePaneTriggers({
   session,
   locale,
@@ -175,184 +76,17 @@ export function PluginSidePaneTriggers({
   activeTabId?: string;
   onOpenPluginTab(tabKey: string): void;
 }) {
-  const isEn = locale === 'en';
-  const visible = useVisibleSidePaneTabs({
-    sessionId: session?.id,
-    deviceId: session?.device?.id,
-    cwd: session?.cwd,
-    locale,
-    theme,
-  });
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [alignLeft, setAlignLeft] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  const openPluginKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const entry of openEntries ?? []) {
-      if (entry.kind === 'plugin') keys.add(entry.pluginTabKey);
-    }
-    return keys;
-  }, [openEntries]);
-
-  useEffect(() => {
-    setMenuOpen(false);
-  }, [session?.id]);
-
-  useEffect(() => {
-    if (visible.length < 2 && menuOpen) {
-      setMenuOpen(false);
-    }
-  }, [visible.length, menuOpen]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!containerRef.current?.contains(event.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setMenuOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [menuOpen]);
-
-  useLayoutEffect(() => {
-    if (!menuOpen || !triggerRef.current || typeof window === 'undefined') return;
-    const rect = triggerRef.current.getBoundingClientRect();
-    setAlignLeft(rect.right < 196 && window.innerWidth - rect.left >= 184);
-  }, [menuOpen]);
-
-  if (!visible.length) return null;
-
-  if (visible.length === 1) {
-    const entry = visible[0];
-    const isOpen = openPluginKeys.has(entry.key);
-    return (
-      <button
-        key={entry.key}
-        type="button"
-        className={'pier-sp-plugin-launch' + (isOpen ? ' is-open' : '')}
-        data-testid="plugin-sidepane-trigger"
-        data-plugin={entry.pluginId}
-        data-sidepane-tab={entry.tab.id}
-        data-open={isOpen ? 'true' : undefined}
-        title={entry.tab.title}
-        onClick={() => onOpenPluginTab(entry.key)}
-      >
-        <PluginToolIcon icon={entry.tab.icon} />
-        <span>{entry.tab.title}</span>
-        {isOpen && <span className="pier-sp-open-dot" aria-hidden="true" />}
-      </button>
-    );
-  }
-
-  const openCount = visible.filter((entry) => openPluginKeys.has(entry.key)).length;
-
   return (
-    <div className="pier-sp-tools-menu" ref={containerRef}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className={
-          'pier-sp-tools-trigger' +
-          (menuOpen ? ' is-open' : '') +
-          (openCount > 0 ? ' has-open' : '')
-        }
-        data-testid="plugin-sidepane-tools-trigger"
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
-        aria-label={isEn ? 'Workbench tools' : '工作台工具'}
-        title={
-          openCount > 0
-            ? isEn
-              ? `Tools (${openCount} open)`
-              : `工具（已打开 ${openCount} 项）`
-            : isEn
-              ? 'Open workbench tools'
-              : '打开右侧工作台工具'
-        }
-        onClick={() => setMenuOpen((prev) => !prev)}
-      >
-        <ToolsTriggerIcon />
-        <span className="pier-sp-tools-label">{isEn ? 'Tools' : '工具'}</span>
-        {openCount > 0 && (
-          <span className="pier-sp-tools-count" data-testid="plugin-sidepane-tools-count">
-            {openCount}
-          </span>
-        )}
-        <ChevronDownIcon className="pier-sp-tools-chevron" />
-      </button>
-
-      {menuOpen && (
-        <div
-          className={'pier-sp-tools-popover' + (alignLeft ? ' is-align-left' : '')}
-          role="menu"
-          aria-label={isEn ? 'Workbench tools' : '工作台工具'}
-          data-testid="plugin-sidepane-tools-menu"
-        >
-          <div className="pier-sp-tools-header">
-            <span>{isEn ? 'Workbench Tools' : '工作台工具'}</span>
-            {openCount > 0 && (
-              <span className="pier-sp-tools-header-meta">
-                {isEn ? `${openCount} open` : `已开 ${openCount}`}
-              </span>
-            )}
-          </div>
-          <div className="pier-sp-tools-list">
-            {visible.map((entry) => {
-              const sideEntryId = `plugin:${entry.key}`;
-              const isOpen = openPluginKeys.has(entry.key);
-              const isActive = activeTabId === sideEntryId;
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  role="menuitem"
-                  className={
-                    'pier-sp-tools-item' +
-                    (isOpen ? ' is-open' : '') +
-                    (isActive ? ' is-active' : '')
-                  }
-                  data-testid="plugin-sidepane-trigger"
-                  data-plugin={entry.pluginId}
-                  data-sidepane-tab={entry.tab.id}
-                  data-open={isOpen ? 'true' : undefined}
-                  title={entry.tab.title}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenPluginTab(entry.key);
-                  }}
-                >
-                  <span className="pier-sp-tools-item-icon">
-                    <PluginToolIcon icon={entry.tab.icon} />
-                  </span>
-                  <span className="pier-sp-tools-item-title">{entry.tab.title}</span>
-                  {isOpen && (
-                    <span
-                      className="pier-sp-open-dot"
-                      aria-label={isEn ? 'Open' : '已打开'}
-                      title={isEn ? 'Open in side workbench' : '已在右侧栏打开'}
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+    <PierToolsMenu
+      session={session}
+      locale={locale}
+      theme={theme}
+      activeTabId={activeTabId?.replace(/^plugin:/, '')}
+      openTabIds={openEntries?.flatMap((entry) =>
+        entry.kind === 'plugin' ? [entry.pluginTabKey] : [],
       )}
-    </div>
+      onOpenTab={onOpenPluginTab}
+    />
   );
 }
 

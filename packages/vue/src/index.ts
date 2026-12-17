@@ -105,3 +105,14 @@ export {
   type PierShareTab,
   type PierTheme,
 } from './primitives.ts';
+export {
+  PierPluginHost,
+  PierPluginSlot,
+  PierPluginSidePaneTab,
+  PierPluginWorkspaceView,
+  PierToolsMenu,
+  usePierPluginHost,
+  type PierPluginHostProps,
+  type PierPluginSlotProps,
+  type PierToolsMenuProps,
+} from './PluginHost.ts';

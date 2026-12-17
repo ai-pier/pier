@@ -119,6 +119,34 @@ export default {
 
 插件路由和资源默认仅向工作区管理员开放（可通过 `allowUserPrincipals` + `authorizeResource` 接入多租户普通用户），外部单会话分享访客始终无权访问（`403`）。MCP 启动时按访问模式自动发现所有已安装插件声明的工具并保留 JSON Schema。核心工具只读 7 个、读写 16 个；安装 `matters` 后为只读 9 个、读写 26 个（安装 `preview`/`files`/`git`/`cron`/`usage` 后也会自动汇入对应只读或读写 MCP 工具）。
 
+## 浏览器宿主接入
+
+`@ai-pier/sdk` 根入口与 `@ai-pier/sdk/plugins` 均导出 `createPierWebPluginHost(client, options?)`。它返回浏览器宿主实例。每个插件的 `register(host)` 接收独立的 `PierWebPluginHost` 接口。
+
+```ts
+import { PierClient } from '@ai-pier/sdk';
+import { createPierWebPluginHost } from '@ai-pier/sdk/plugins';
+
+const client = new PierClient({ token, baseUrl: '/pier-hub' });
+const host = createPierWebPluginHost(client, {
+  allowPlugins: ['files', 'git', 'usage', 'screen'],
+  denyPlugins: ['screen'],
+  actions: { getState, subscribe, appendComposerContext: appendLocalDraft },
+});
+await host.ready;
+const ctx = { sessionId, cwd, locale: 'zh', theme: 'light' } as const;
+const stop = host.watchVisibility(ctx);
+const render = () => drawTools(host.visibleSidePaneTabs(ctx), host.getSnapshot().failures);
+const off = host.subscribe(render);
+render();
+// 页面销毁时调用 off()、stop()、host.dispose()
+```
+
+- 不传 `allowPlugins` 即允许服务端授权列表中的全部插件，空数组禁用全部，`denyPlugins` 优先。过滤发生在加载资源之前。只加载可信插件，插件脚本与页面共享执行环境。
+- 发现请求使用客户端凭据。可通过同源 `options.baseUrl` 覆盖默认前缀。反代应保留原始 Host，剥离路径前缀，Hub 配置 `publicBasePath: '/pier-hub'`。浏览器使用短时 HttpOnly Cookie 加载 `/pier-hub/api/plugins/<id>/web/entry.js` 和可选的 `style.css`。
+- `actions` 可提供 `selectSession`、`openNewSession`、`refreshCatalog`、`openSidePaneTab`、`openWorkspaceView`、`appendComposerContext`、`getState` 与 `subscribe`。草稿回调只追加内容，禁止自动发送。可选 `eventStream` 复用现有 SSE。导入、注册或挂载失败会撤销该插件贡献，在 `failures` 中记录插件 ID 与阶段。
+- React 19 和 Vue 3 均提供 `<PierPluginHost>`、`usePierPluginHost()`、`<PierPluginSlot>`、`<PierToolsMenu>` 和 `<PierSidePane>`。用 `name="settings.plugin"` 与 `pluginId` 限定配置槽，按 `PierWebSlotContexts` 传上下文。表单槽的 `setPluginData(pluginId, value)` 由组件绑定插件 ID。面板同步挂载对应 Tab 和同插件的 `workbench.sidePane`，卸载时清理命令和 DOM。自定义布局还可用 `<PierPluginWorkspaceView>` 和 `<PierPluginSidePaneTab>` 传入注册项 `entry` 和挂载上下文 `context`。[查看双端示例](integration.md#在现有工作台加载浏览器插件rfc-7-phase-1)。
+
 ## 浏览器与发布
 
 `web.entryFile` 和可选的 `web.cssFile` 必须是绝对文件路径。浏览器 ESM 自包含，导出 `register(host: PierWebPluginHost)`，可返回清理函数。工作台仅在登录后发现资源。清单请求签发短时 HttpOnly 资源 Cookie，原生模块和样式请求无需在 URL 中附带密钥。资源禁止缓存。演示页和分享页不加载插件。

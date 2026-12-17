@@ -1,4 +1,4 @@
-import { usePlugins } from './plugin-host.ts';
+import { useMentionPlugins } from './plugin-host.ts';
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   autoUpdate,
@@ -282,9 +282,9 @@ export function SessionMentionPopover({
     }
   }, [open, searchable]);
 
-  const plugins = usePlugins();
+  const plugins = useMentionPlugins();
   const ranks = useMemo(
-    () => plugins.ranks({ pluginData, excludeSessionId, isEn }),
+    () => plugins?.ranks({ pluginData, excludeSessionId, isEn }),
     [plugins, pluginData, excludeSessionId, isEn],
   );
 
@@ -428,7 +428,7 @@ export function SessionMentionPopover({
             candidates.map((session, index) => {
               const isSelected = selectedIds.has(session.id);
               const isHighlighted = index === clampedIndex;
-              const rank = ranks.get(session.id);
+              const rank = ranks?.get(session.id);
               return (
                 <button
                   key={session.id}

@@ -86,6 +86,37 @@ const eventStream = createSharedEventStream(client);
 <PierForkDialog client={client} sessionId={activeId} open={forkOpen} defaultForkMode="read-only" theme="dark" onForked={(r) => open(r.sessionId)} onClose={() => setForkOpen(false)} />
 ```
 
+## Browser plugin host (RFC-7 Phase 1)
+
+`@ai-pier/sdk` and `@ai-pier/sdk/plugins` expose the same framework-independent runtime. Each instance owns discovery, plugin registrations, visibility watchers, failures, stylesheet links and open tab keys. Applications own session state, routing and draft storage. The standalone Web app supplies its query cache and composer through this same boundary.
+
+```ts
+import { PierClient, createPierWebPluginHost } from '@ai-pier/sdk';
+
+const client = new PierClient({ token, baseUrl: '/pier-hub' });
+const host = createPierWebPluginHost(client, {
+  allowPlugins: ['files', 'git', 'usage', 'preview'],
+  denyPlugins: ['preview'],
+  actions: { appendComposerContext: appendLocalDraft },
+});
+await host.ready;
+const unsubscribe = host.subscribe(() => renderDiagnostics(host.getSnapshot().failures));
+```
+
+With React 19, import the components and `@ai-pier/react/styles.css` from the React package. Vue 3 exports the same components and `@ai-pier/vue/styles.css`. Pass the runtime as `host={host}` in JSX or `:host="host"` in a Vue template.
+
+```tsx
+<PierPluginHost host={host}>
+  <PierToolsMenu sessionId={session.id} session={session} showHeaderActions locale="en" />
+  <PierPluginSlot name="overlay" />
+  <PierSidePane />
+</PierPluginHost>
+```
+
+- Call `unsubscribe()` and `host.dispose()` when the external owner is done. Passing `client` and options directly to the provider gives it lifecycle ownership. A supplied shared event stream stays owned by its creator.
+- `usePierPluginHost()` exposes the runtime in React and a shallow ref in Vue. The menu passes the active session context to the pane. To control tab state, pass `openTabIds` and `activeTabId` to both, handle `onOpenTab` / `onToggleTab` and the pane's select and close events, and supply `pluginTabs={host.sidePaneTabs}` for explicit registrations. Keys use `pluginId:tabId`.
+- The proxy preserves the browser's Host header, strips the prefix on the upstream request and forwards the asset cookie. Configure `publicBasePath: '/pier-hub'` on the Hub. See [browser plugin integration](plugins.en.md#embedding-the-browser-host) for filtering, errors and cleanup.
+
 ## Official Vite Plugin (`@ai-pier/sdk/vite` -> `pierHtmlRuntime()`)
 
 Configure QuickJS HTML sandbox assets, strict CSP headers, subpath reverse-proxy prefixes, dev HTTP/SSE/WS proxying, and optional virtual style/runtime modules in one line (re-exported by `@ai-pier/react/vite` and `@ai-pier/vue/vite` as `pierHtmlRuntime` / `pierHtmlRuntimePlugin`):

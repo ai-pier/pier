@@ -19,6 +19,7 @@ import {
   type PierSidePaneTabIcon,
   type PierSidePaneTabItem as ReactPierSidePaneTabItem,
 } from '@ai-pier/react';
+import { paneContextProps, useProvidedPluginHost } from './PluginHost.ts';
 import { slotNode, wrapReactComponent } from './bridge.ts';
 
 export type { ArtifactViewMode, PierArtifactLoader, PierSidePaneAction, PierSidePaneTabIcon };
@@ -41,7 +42,7 @@ export type PierSidePaneProps = Omit<
   ReactPierSidePaneProps,
   'tabs' | 'headerExtras' | 'onFocusCapture' | 'onPointerDownCapture'
 > & {
-  tabs: readonly PierSidePaneTabItem[];
+  tabs?: readonly PierSidePaneTabItem[];
 };
 
 export type PierSidePaneSlots = {
@@ -56,14 +57,13 @@ const ArtifactPreviewView = wrapReactComponent(ReactPierArtifactPreview);
 export const PierSidePane = defineComponent({
   name: 'PierSidePane',
   props: {
-    open: { type: Boolean, required: true },
-    tabs: { type: Array as PropType<readonly PierSidePaneTabItem[]>, required: true },
-    activeTabId: String,
+    ...paneContextProps,
+    open: { type: Boolean, default: undefined },
+    tabs: Array as PropType<readonly PierSidePaneTabItem[]>,
+    pluginTabs: Array as PropType<PierSidePaneProps['pluginTabs']>,
     onSelectTab: Function as PropType<PierSidePaneProps['onSelectTab']>,
     onCloseTab: Function as PropType<PierSidePaneProps['onCloseTab']>,
-    onClose: { type: Function as PropType<PierSidePaneProps['onClose']>, required: true },
-    locale: String as PropType<PierSidePaneProps['locale']>,
-    theme: String as PropType<PierSidePaneProps['theme']>,
+    onClose: Function as PropType<PierSidePaneProps['onClose']>,
     maximized: { type: Boolean, default: undefined },
     onMaximizedChange: Function as PropType<PierSidePaneProps['onMaximizedChange']>,
     storageKey: {
@@ -79,8 +79,9 @@ export const PierSidePane = defineComponent({
   },
   slots: Object as SlotsType<PierSidePaneSlots>,
   setup(props, { slots }) {
-    const reactTabs = computed<ReactPierSidePaneTabItem[]>(() =>
-      props.tabs.map((tab) => {
+    const host = useProvidedPluginHost();
+    const reactTabs = computed<ReactPierSidePaneTabItem[] | undefined>(() =>
+      props.tabs?.map((tab) => {
         const rawTab = toRaw(tab);
         return {
           id: rawTab.id,
@@ -103,6 +104,13 @@ export const PierSidePane = defineComponent({
 
     return () =>
       h(SidePaneView, {
+        host: toRaw(props.host) ?? host?.value,
+        session: props.session,
+        sessionId: props.sessionId,
+        cwd: props.cwd,
+        deviceId: props.deviceId,
+        pluginTabs: toRaw(props.pluginTabs),
+        openTabIds: props.openTabIds,
         open: props.open,
         tabs: reactTabs.value,
         activeTabId: props.activeTabId,

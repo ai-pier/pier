@@ -106,6 +106,54 @@ const eventStream = createSharedEventStream(client);
 <PierForkDialog client={client} sessionId={activeId} open={forkOpen} defaultForkMode="read-only" theme="dark" onForked={(r) => open(r.sessionId)} onClose={() => setForkOpen(false)} />
 ```
 
+### 在现有工作台加载浏览器插件（RFC-7 Phase 1）
+
+React 19 和 Vue 3 共享 `createPierWebPluginHost(client, options)`。只需把顶栏和面板置于同一个 `<PierPluginHost>` 下。示例假设宿主已有当前会话 `session`、登录凭据 `token` 和仅更新本地草稿的 `appendDraft`。
+
+```tsx
+import { PierClient } from '@ai-pier/sdk';
+import { PierPluginHost, PierPluginSlot, PierToolsMenu, PierSidePane } from '@ai-pier/react';
+import '@ai-pier/react/styles.css';
+
+const client = new PierClient({ baseUrl: '/pier-hub', token });
+const actions = { appendComposerContext: appendDraft };
+
+<PierPluginHost
+  client={client}
+  actions={actions}
+  allowPlugins={['files', 'git', 'usage', 'preview']}
+  denyPlugins={['preview']}
+>
+  <header>
+    <PierToolsMenu
+      session={session}
+      sessionId={session.id}
+      showHeaderActions
+      locale="zh"
+      theme="dark"
+    />
+  </header>
+  <PierPluginSlot name="overlay" />
+  <PierSidePane />
+</PierPluginHost>;
+```
+
+Vue 单文件组件在 `<script setup>` 中从 `@ai-pier/vue` 导入同名组件和 `@ai-pier/vue/styles.css`，复用上面的 `client` 和 `actions`。
+
+```vue
+<template>
+  <PierPluginHost :client="client" :actions="actions" :allow-plugins="['files', 'git', 'usage']">
+    <PierToolsMenu :session="session" :session-id="session.id" show-header-actions locale="zh" />
+    <PierPluginSlot name="overlay" />
+    <PierSidePane />
+  </PierPluginHost>
+</template>
+```
+
+- 子路径反代保留浏览器的 `Host`，转发时去掉 `/pier-hub`，在 Hub 设置 `publicBasePath: '/pier-hub'`。发现、资源和插件 API 统一继承客户端前缀。`denyPlugins` 优先，未入选插件不会请求 JS 或 CSS。
+- `showHeaderActions` 挂载 `session.header.actions`，可显示用量徽标。工具入口按可见数量自动隐藏、平铺或收拢。面板沿用菜单的会话、目录、设备、语言和主题。宿主自行管理标签时，用 `pluginId:tabId` 作为键，向菜单和面板传 `openTabIds`、`activeTabId`，处理菜单的 `onOpenTab` / `onToggleTab` 和面板的选中、关闭回调。
+- React 的 `usePierPluginHost()` 返回实例，Vue 返回响应式浅引用，通过 `.value` 访问。也可传入外部创建的 `host`，由创建者调用 `dispose()`。详见[浏览器插件协议](plugins.md#浏览器宿主接入)。
+
 ### 官方 Vite 插件（`@ai-pier/sdk/vite` -> `pierHtmlRuntime()`）
 
 下游 React / Vue Vite 应用无需手动拷贝 QuickJS 沙箱文件、手写 CSP 中间件或拼装反代前缀，直接在 `vite.config.ts` 中一行接入 **`pierHtmlRuntime()`**（同时以 `pierHtmlRuntimePlugin` 别名导出，并由 `@ai-pier/react/vite` 与 `@ai-pier/vue/vite` 同步复出）：

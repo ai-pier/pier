@@ -250,6 +250,9 @@ importers:
       '@ai-pier/react':
         specifier: workspace:*
         version: link:../react
+      '@ai-pier/sdk':
+        specifier: workspace:*
+        version: link:../sdk
       react:
         specifier: 19.2.4
         version: 19.2.4

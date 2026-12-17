@@ -119,6 +119,34 @@ On CLI workspaces, administrators can also use the dedicated **Settings** and **
 
 Plugin routes and assets require workspace administrator access by default (opt into multi-tenant `role: 'user'` callers via `allowUserPrincipals` + `authorizeResource`). External share guests are unconditionally rejected (`403`). MCP discovers tools at startup for its access mode and preserves plugin JSON Schemas. Core offers 7 read or 16 read-write tools; installing `matters` brings those counts to 9 read and 26 read-write (installing `preview`, `files`, `git`, `cron`, or `usage` likewise merges their respective MCP tools).
 
+## Embedding the browser host
+
+Use `createPierWebPluginHost(client, options?)` from `@ai-pier/sdk` or `@ai-pier/sdk/plugins`. Each plugin receives its own `PierWebPluginHost` facade during registration.
+
+```ts
+import { PierClient } from '@ai-pier/sdk';
+import { createPierWebPluginHost } from '@ai-pier/sdk/plugins';
+
+const client = new PierClient({ token, baseUrl: '/pier-hub' });
+const host = createPierWebPluginHost(client, {
+  allowPlugins: ['files', 'git', 'usage', 'screen'],
+  denyPlugins: ['screen'],
+  actions: { getState, subscribe, appendComposerContext: appendLocalDraft },
+});
+await host.ready;
+const ctx = { sessionId, cwd, locale: 'en', theme: 'light' } as const;
+const stop = host.watchVisibility(ctx);
+const render = () => drawTools(host.visibleSidePaneTabs(ctx), host.getSnapshot().failures);
+const off = host.subscribe(render);
+render();
+// On teardown call off(), stop() and host.dispose().
+```
+
+- Omit `allowPlugins` to accept the server-authorized list. An empty array excludes every plugin. Denials take priority before any JS or CSS loads. Only load trusted plugins because their code executes in the page.
+- Discovery uses the client's credentials. A same-origin `options.baseUrl` overrides the prefix for discovery, assets and plugin API calls. Preserve Host and strip the prefix at the proxy. Configure `publicBasePath: '/pier-hub'` on the Hub so the short-lived HttpOnly cookie reaches `/pier-hub/api/plugins/<id>/web/entry.js` and optional `style.css`.
+- Supply `selectSession`, `openNewSession`, `refreshCatalog`, `openSidePaneTab`, `openWorkspaceView`, `appendComposerContext`, `getState` and `subscribe` as needed through `actions`. Draft callbacks must only append local draft content. An optional `eventStream` shares SSE. Import, registration and mount failures remove the affected plugin's contributions and record a plugin ID and phase in `failures`.
+- React 19 and Vue 3 export `<PierPluginHost>`, `usePierPluginHost()`, `<PierPluginSlot>`, `<PierToolsMenu>` and `<PierSidePane>`. Filter slots with `pluginId`, pass the corresponding `PierWebSlotContexts` value, and use `setPluginData(pluginId, value)` for form slots. The pane mounts the tab and its plugin's `workbench.sidePane` slot together. Unmounting releases pane commands and DOM handles. Custom layouts can pass an `entry` and `context` directly to `<PierPluginWorkspaceView>` or `<PierPluginSidePaneTab>`. See the [embedding example](architecture.md#browser-plugin-host-rfc-7-phase-1).
+
 ## Browser and distribution
 
 Use absolute paths for `web.entryFile` and optional `web.cssFile`. Bundle a self-contained ESM module exporting `register(host: PierWebPluginHost)`, optionally returning a cleanup function. The workspace discovers assets after authentication. The manifest request issues a short-lived HttpOnly asset cookie for module and stylesheet requests. Assets are served with no-store caching. Demo and share views skip discovery.
