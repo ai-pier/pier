@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
-import { PlanDock, UserBubbleMarkdown } from '@ai-pier/react';
+import { PlanDock, RunningBar, UserBubbleMarkdown } from '@ai-pier/react';
 import { createPierLifecycle, isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo, BrandMark } from './AgentLogo.tsx';
@@ -388,9 +388,11 @@ function SharedSessionReader({
                       <PlanDock
                         sessionId={grant.sessionId}
                         messages={transcript.messages}
+                        latestPlan={transcript.latestPlan}
                         turns={transcript.turns}
                         active={transcript.session.activity.state === 'running'}
                       />
+                      <RunningBar activity={transcript.session.activity} turns={transcript.turns} />
                       <div className="readonly" data-testid="read-only">
                         <strong>仅可查看</strong>
                         <span>此会话为密码保护的只读分享，无法发送消息或访问其他会话。</span>

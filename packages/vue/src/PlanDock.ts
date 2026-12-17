@@ -22,6 +22,7 @@ export const PlanDock = defineComponent({
   props: {
     sessionId: String,
     messages: { type: Array as PropType<PlanDockProps['messages']>, required: true },
+    latestPlan: Object as PropType<PlanDockProps['latestPlan']>,
     turns: Array as PropType<PlanDockProps['turns']>,
     active: { type: Boolean, default: false },
     locale: String as PropType<PlanDockProps['locale']>,
@@ -29,6 +30,7 @@ export const PlanDock = defineComponent({
   },
   setup(props) {
     const messages = computed(() => snapshot(props.messages) as PlanDockProps['messages']);
+    const latestPlan = computed(() => snapshot(props.latestPlan) as PlanDockProps['latestPlan']);
     const turns = computed(() =>
       props.turns ? (snapshot(props.turns) as PlanDockProps['turns']) : undefined,
     );
@@ -36,6 +38,7 @@ export const PlanDock = defineComponent({
       h(DockView, {
         sessionId: props.sessionId,
         messages: messages.value,
+        latestPlan: latestPlan.value,
         turns: turns.value,
         active: props.active,
         locale: props.locale,

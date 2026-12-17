@@ -84,7 +84,7 @@ export const RunningBar = defineComponent({
                 },
                 runningSparklePaths.map((d) => h('path', { d })),
               ),
-          h('span', { role: 'status' }, presentation.label),
+          h('span', { role: 'status', title: presentation.label }, presentation.label),
           h('div', { class: 'flow-running-controls' }, [
             presentation.start !== undefined
               ? h(LiveClock, { start: presentation.start, class: 'flow-running-clock' })

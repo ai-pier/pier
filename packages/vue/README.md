@@ -10,7 +10,7 @@ Embeddable **Vue 3 (`>= 3.3.8`)** conversation components for AI Pier. Customize
 <script setup lang="ts">
 import type { Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { MessageFlow, RunningBar } from '@ai-pier/vue';
+import { MessageFlow, PlanDock, RunningBar } from '@ai-pier/vue';
 import '@ai-pier/vue/styles.css';
 
 defineProps<{ detail: Detail; client: PierClient }>();
@@ -30,9 +30,18 @@ defineProps<{ detail: Detail; client: PierClient }>();
       <section class="team-answer"><component :is="preset" /></section>
     </template>
   </MessageFlow>
+  <PlanDock
+    :session-id="detail.session.id"
+    :messages="detail.messages"
+    :turns="detail.turns"
+    :latest-plan="detail.latestPlan"
+    :active="detail.session.activity.state === 'running'"
+  />
   <RunningBar :activity="detail.session.activity" :turns="detail.turns" />
 </template>
 ```
+
+Pass the latest detail’s `latestPlan` through pagination. Pending and in-progress steps stay visible between turns. The dock closes when the list is settled and the turn ends. While running, `RunningBar` displays `activity.focus.text` and measures elapsed time from `activity.focus.since` when provided.
 
 ## High-Level Drop-In Embedding (`PierSessionPicker` & `PierSessionEmbed`)
 

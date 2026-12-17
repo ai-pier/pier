@@ -53,9 +53,13 @@ export function RunningBar({
   return (
     <div data-pier-ui="" data-running-bar="" data-activity={state} className={className}>
       {leading}
-      <span role="status">{label}</span>
+      <span role="status" title={label}>
+        {label}
+      </span>
       <div className="flow-running-controls">
-        {start !== undefined && <LiveClock start={start} className="flow-running-clock" />}
+        {start !== undefined && (
+          <LiveClock key={start} start={start} className="flow-running-clock" />
+        )}
         {trailing}
       </div>
     </div>

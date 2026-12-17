@@ -6,7 +6,7 @@ import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build, context } from 'esbuild';
-import { chromium } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -16,11 +16,45 @@ import {
   type NativeSession,
   type TurnSummary,
 } from '../packages/core/src/index.ts';
+import { selectLatestPlan } from '../packages/core/src/timeline.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 
+async function checkComposer(page: Page, size: 'desktop' | 'mobile', theme: 'light' | 'dark') {
+  await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
+  await page.evaluate(async () => {
+    await Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a instanceof CSSTransition)
+        .map((a) => a.finished),
+    );
+  });
+  const [dock, bar, clock, editor, current, scroll] = await Promise.all([
+    page.getByTestId('plan-dock').boundingBox(),
+    page.locator('[data-running-bar]').boundingBox(),
+    page.locator('[data-running-bar] .flow-running-clock').boundingBox(),
+    page.locator('.composer form').boundingBox(),
+    page
+      .getByTestId('plan-dock-panel')
+      .locator('.flow-plan-item[data-plan-status="in_progress"]')
+      .boundingBox(),
+    page.locator('.flow-plan-dock-scroll').boundingBox(),
+  ]);
+  assert.ok(dock && bar && clock && editor && current && scroll);
+  assert.ok(
+    current.y >= scroll.y - 1 && current.y + current.height <= scroll.y + scroll.height + 1,
+  );
+  assert.ok(dock.y + dock.height <= bar.y + 1 && bar.y + bar.height <= editor.y + 1);
+  assert.ok(editor.y + editor.height <= page.viewportSize()!.height + 1);
+  assert.ok(clock.x + clock.width <= bar.x + bar.width + 1);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  await page.screenshot({ path: resolve('dist/plan-dock-' + size + '-' + theme + '.png') });
+}
+
 function createStepsHarness() {
   const now = new Date().toISOString();
+  const phase = new Date(Date.now() - 14_000).toISOString();
   const mainId = '11111111-1111-4111-8111-111111111111';
   const doneId = '22222222-2222-4222-8222-222222222222';
   const docOnlyId = '33333333-3333-4333-8333-333333333333';
@@ -34,7 +68,7 @@ function createStepsHarness() {
         title: '双位步骤清单主会话',
         cwd: '/tmp/pier-steps-project',
         updatedAt: now,
-        activity: { state: 'running', since: now },
+        activity: { state: 'running', since: now, focus: { text: '检查步骤清单', since: phase } },
       },
     ],
     [
@@ -64,7 +98,11 @@ function createStepsHarness() {
         title: '长清单移动端验证会话',
         cwd: '/tmp/pier-steps-project',
         updatedAt: now,
-        activity: { state: 'running', since: now },
+        activity: {
+          state: 'running',
+          since: now,
+          focus: { text: 'Recovering and verifying local v0.14.2…', since: phase },
+        },
       },
     ],
   ]);
@@ -285,9 +323,20 @@ function createStepsHarness() {
       if (!found) throw new Error('missing session: ' + nativeId);
       return found;
     },
-    async read(nativeId) {
+    async read(nativeId, options) {
       const session = sessions.get(nativeId);
       if (!session) throw new Error('missing session: ' + nativeId);
+      if (nativeId === longId && options?.recentTurns) {
+        // Only the source has the previous exchange. This page contains no checklist.
+        return {
+          session,
+          access: { mode: 'reply' },
+          latestPlan: selectLatestPlan(messagesById.get(nativeId)!),
+          messages: [{ id: 'latest', turnId: 'tail', role: 'user', text: '继续验证移动端布局' }],
+          history: { before: 'older' },
+          turns: [{ id: 'tail', status: 'running', startedAt: now }],
+        };
+      }
       return {
         session,
         access: { mode: 'reply' },
@@ -305,6 +354,19 @@ function createStepsHarness() {
       };
     },
   };
+
+  function changeFocus() {
+    const session = sessions.get(mainId)!;
+    sessions.set(mainId, {
+      ...session,
+      activity: {
+        state: 'running',
+        since: now,
+        focus: { text: '验证本地构建与样式', since: new Date().toISOString() },
+      },
+    });
+    publish?.({ nativeId: mainId, scope: 'messages' });
+  }
 
   function completeMainTurn() {
     const s = sessions.get(mainId)!;
@@ -331,11 +393,11 @@ function createStepsHarness() {
     publish?.({ nativeId: mainId, scope: 'messages' });
   }
 
-  return { adapter, mainId, doneId, docOnlyId, longId, completeMainTurn };
+  return { adapter, mainId, doneId, docOnlyId, longId, completeMainTurn, changeFocus };
 }
 
 test(
-  'Web app renders Scheme A steps plan: timeline anti-swallowing, superseded compact snapshots, full-status PlanStep, PlanDock toggle, jump-latest layout, session switch reset, and auto-hide on completion',
+  'Web app renders Scheme A steps plan: timeline anti-swallowing, superseded compact snapshots, full-status PlanStep, PlanDock toggle, jump-latest layout, session switch reset, and idle retention',
   { timeout: 60_000 },
   async (t) => {
     const state = await mkdtemp(join(tmpdir(), 'pier-steps-web-'));
@@ -384,10 +446,20 @@ test(
       await page.getByTestId('plan-dock-current').innerText(),
       '构建输入框上方 PlanDock 组件',
     );
-    assert.equal(await page.getByTestId('plan-dock-panel').count(), 0);
+    assert.ok(await page.getByTestId('plan-dock-panel').isHidden());
 
     const runningBar = page.locator('[data-running-bar]');
-    await runningBar.waitFor();
+    await runningBar.getByText('检查步骤清单').waitFor();
+    const clock = runningBar.locator('.flow-running-clock');
+    const initialSeconds = parseInt(await clock.innerText());
+    assert.ok(initialSeconds >= 14);
+    await page.waitForFunction(
+      (start) => parseInt(document.querySelector('.flow-running-clock')?.textContent ?? '') > start,
+      initialSeconds,
+    );
+    fixture.changeFocus();
+    await runningBar.getByText('验证本地构建与样式').waitFor();
+    assert.ok(parseInt(await runningBar.locator('.flow-running-clock').innerText()) < 10);
     const [dockBox, runningBox] = await Promise.all([dock.boundingBox(), runningBar.boundingBox()]);
     assert.ok(dockBox && runningBox);
     assert.ok(
@@ -412,6 +484,9 @@ test(
     assert.equal(await panel.locator('.flow-plan-item[data-plan-status="pending"]').count(), 1);
     assert.equal(await panel.locator('.flow-plan-spinner').count(), 1);
 
+    await checkComposer(page, 'desktop', 'light');
+    await checkComposer(page, 'desktop', 'dark');
+
     // Scroll transcript upward to reveal .jump-latest -> must NOT overlap expanded PlanDock.
     const transcript = page.getByTestId('transcript');
     await transcript.evaluate((el) => {
@@ -430,9 +505,9 @@ test(
     );
 
     // Collapse PlanDock back.
-    await page.getByTestId('plan-dock-toggle').click();
+    await page.getByTestId('plan-dock-toggle').press('Enter');
     assert.equal(await dock.getAttribute('data-expanded'), 'false');
-    await panel.waitFor({ state: 'detached' });
+    await panel.waitFor({ state: 'hidden' });
 
     // 3. Timeline work disclosure: superseded snapshot 1 compact & not swallowed; latest snapshot 2 full card; doc plan full doc card.
     const liveWork = page.getByTestId('work-group').last();
@@ -496,13 +571,17 @@ test(
     await page.getByTestId('work-group').waitFor();
     assert.equal(await page.getByTestId('plan-dock').count(), 0);
 
-    // 5. Return to main session and complete the turn -> PlanDock disappears automatically and timeline spinner stops.
+    // 5. Return to main session and finish the turn with unfinished work. Only the running indicators stop.
     await page.goto(
       `${base}/#token=${encodeURIComponent(journal.token)}&session=${encodeURIComponent(mainPublicId)}`,
     );
     await dock.waitFor();
     fixture.completeMainTurn();
-    await dock.waitFor({ state: 'detached' });
+    await runningBar.waitFor({ state: 'detached' });
+    assert.ok(await dock.isVisible());
+    await page.getByTestId('plan-dock-toggle').click();
+    await panel.waitFor();
+    assert.equal(await dock.locator('.flow-plan-spinner').count(), 0);
     await page.getByText('本轮已完成全部交付。').waitFor();
     const completedWork = page.getByTestId('work-group').last();
     await completedWork.getByRole('button', { name: /已工作/ }).click();
@@ -611,8 +690,13 @@ test(
       `unexpected horizontal overflow inside PlanDock scroll (${scrollMetrics.scrollWidth} > ${scrollMetrics.clientWidth})`,
     );
 
+    await page
+      .locator('[data-running-bar]')
+      .getByText('Recovering and verifying local v0.14.2…')
+      .waitFor();
+    await checkComposer(page, 'mobile', 'light');
     const lightBg = await dock.evaluate((el) => getComputedStyle(el).backgroundColor);
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await checkComposer(page, 'mobile', 'dark');
     const darkBg = await dock.evaluate((el) => getComputedStyle(el).backgroundColor);
     assert.notEqual(darkBg, lightBg, 'PlanDock surface must adapt to dark theme tokens');
     assert.notEqual(
@@ -639,6 +723,10 @@ test(
     await sharePage.getByTestId('read-only').waitFor();
     const sharedDock = sharePage.getByTestId('plan-dock');
     await sharedDock.waitFor();
+    await sharePage
+      .locator('[data-running-bar]')
+      .getByText('Recovering and verifying local v0.14.2…')
+      .waitFor();
     assert.equal(await sharePage.getByTestId('plan-dock-count').innerText(), '3/10');
     await sharePage.getByTestId('plan-dock-toggle').click();
     await sharePage.getByTestId('plan-dock-panel').waitFor();
@@ -777,12 +865,13 @@ createRoot(document.getElementById('root')).render(createElement(App));
     );
     const vueSource = `
 import { createApp, defineComponent, h, ref } from 'vue';
-import { PlanDock, WorkSteps } from '@ai-pier/vue';
+import { PlanDock, RunningBar, WorkSteps } from '@ai-pier/vue';
 import '@ai-pier/vue/styles.css';
 
 const App = defineComponent({
   setup() {
     const active = ref(true);
+    const focus = ref({text: '正在核对步骤', since: new Date(Date.now() - 15_000).toISOString()});
     const messages = ref([
       { id: 'u1', turnId: 't1', role: 'user', text: 'Vue steps' },
       {
@@ -809,13 +898,15 @@ const App = defineComponent({
     return () => h('div', { style: { maxWidth: '640px', margin: '12px auto' } }, [
       h('button', { type: 'button', onClick: () => {
         messages.value[2].presentation.steps[1].status = 'skipped';
+        focus.value.text = '检查跳过项';
       } }, '跳过第二步'),
       h('button', { type: 'button', onClick: () => {
         messages.value[2].presentation.steps[1].status = 'completed';
       } }, '全部完成'),
       h('button', { type: 'button', onClick: () => { active.value = false; } }, '结束轮次'),
       h(WorkSteps, { messages: messages.value.slice(1), live: active.value }),
-      h(PlanDock, { sessionId: 'vue-plan', messages: messages.value, turns: [{ id: 't1', status: active.value ? 'running' : 'completed' }], active: active.value }),
+      h(RunningBar, { activity: { state: active.value ? 'running' : 'idle', focus: focus.value } }),
+      h(PlanDock, { sessionId: 'vue-plan', messages: messages.value.slice(0,1), latestPlan: {messageId: 'vp2', exchangeId: 'u1', text: '', turnId: 't1', steps: messages.value[2].presentation.steps}, turns: [{ id: 't1', status: active.value ? 'running' : 'completed' }], active: active.value }),
     ]);
   },
 });
@@ -860,7 +951,9 @@ createApp(App).mount('#app');
     await reactPage.getByTestId('plan-dock-toggle').click();
     await reactPage.getByTestId('plan-dock-panel').waitFor();
     await reactPage.getByRole('button', { name: 'Finish Embed Turn' }).click();
-    await embedDock.waitFor({ state: 'detached' });
+    await reactPage.locator('[data-running-bar]').waitFor({ state: 'detached' });
+    assert.ok(await embedDock.isVisible());
+    assert.equal(await embedDock.locator('.flow-plan-spinner').count(), 0);
     await reactPage.close();
 
     // Verify Vue PlanDock & WorkSteps (including in-place Vue proxy mutation)
@@ -872,6 +965,8 @@ createApp(App).mount('#app');
     assert.equal(await vuePage.getByTestId('plan').count(), 1);
     const vueDock = vuePage.getByTestId('plan-dock');
     await vueDock.waitFor();
+    await vuePage.locator('[data-running-bar]').getByText('正在核对步骤').waitFor();
+    assert.ok(parseInt(await vuePage.locator('.flow-running-clock').innerText()) >= 15);
     assert.equal(await vuePage.getByTestId('plan-dock-count').innerText(), '1/2');
     assert.equal(await vuePage.getByTestId('plan-dock-current').innerText(), 'Vue 步骤二');
     await vuePage.getByRole('button', { name: '跳过第二步' }).click();
@@ -879,6 +974,7 @@ createApp(App).mount('#app');
       .getByTestId('plan-dock-current')
       .filter({ hasText: '已完成（1 项已跳过）' })
       .waitFor();
+    await vuePage.locator('[data-running-bar]').getByText('检查跳过项').waitFor();
     await vuePage.getByRole('button', { name: '全部完成' }).click();
     await vuePage.getByTestId('plan-dock-current').filter({ hasText: '全部步骤已完成' }).waitFor();
     await vuePage.getByRole('button', { name: '结束轮次' }).click();

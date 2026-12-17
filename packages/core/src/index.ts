@@ -51,6 +51,8 @@ export interface Activity {
     | 'interrupted'
     | 'unknown';
   since?: string;
+  /** Current native phase. Its clock may start later than the running turn. */
+  focus?: { text: string; since?: string };
 }
 export type StepStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface FileChange {

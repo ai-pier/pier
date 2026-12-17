@@ -7,7 +7,7 @@ Embeddable **React 19** conversation components for AI Pier. Bring your own layo
 ## Quick Start
 
 ```tsx
-import { MessageFlow, RunningBar } from '@ai-pier/react';
+import { MessageFlow, PlanDock, RunningBar } from '@ai-pier/react';
 import '@ai-pier/react/styles.css';
 import type { Detail } from '@ai-pier/core';
 import type { PierImageLoader, MessageRenderers } from '@ai-pier/react';
@@ -29,11 +29,20 @@ export function TeamThread({ detail, media }: { detail: Detail; media?: PierImag
         client={media}
         renderers={renderers}
       />
+      <PlanDock
+        sessionId={detail.session.id}
+        messages={detail.messages}
+        turns={detail.turns}
+        latestPlan={detail.latestPlan}
+        active={detail.session.activity.state === 'running'}
+      />
       <RunningBar activity={detail.session.activity} turns={detail.turns} />
     </>
   );
 }
 ```
+
+Pass the latest detail’s `latestPlan` through pagination. Pending and in-progress steps stay visible between turns. The dock closes when the list is settled and the turn ends. While running, `RunningBar` displays `activity.focus.text` and measures elapsed time from `activity.focus.since` when provided.
 
 ## High-Level Drop-In Embedding (`PierSessionPicker` & `PierSessionEmbed`)
 
