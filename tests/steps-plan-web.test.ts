@@ -23,7 +23,7 @@ import { PierClient } from '../packages/sdk/src/index.ts';
 async function checkComposer(page: Page, size: 'desktop' | 'mobile', theme: 'light' | 'dark') {
   await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme);
   await page.evaluate(async () => {
-    await Promise.all(
+    await Promise.allSettled(
       document
         .getAnimations()
         .filter((a) => a instanceof CSSTransition)
