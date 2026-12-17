@@ -14,6 +14,8 @@ export const cliExtensionVersion = 1;
 
 export interface RuntimeContext {
   env: Readonly<NodeJS.ProcessEnv>;
+  /** Optional per-runtime-instance state directory (additive in v1). */
+  readonly stateDir?: string;
   options: Readonly<Record<string, unknown>>;
   sessionMcp(source: string): SessionMcpProvider;
   /** Optional host provider registry & per-session provider binding store (additive in v1). */
@@ -25,6 +27,8 @@ export interface RuntimeExtension {
   protocolVersion: typeof runtimeProtocolVersion;
   id: Agent;
   label: string;
+  /** Optional pure identity resolver for multi-instance runtime packages (e.g. generic ACP presets). */
+  identify?(options: Readonly<Record<string, unknown>>): { id: Agent; label?: string };
   create(context: RuntimeContext): Omit<Binding, 'label'> | Promise<Omit<Binding, 'label'>>;
 }
 

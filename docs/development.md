@@ -17,14 +17,14 @@ pnpm start
 ## 构建安装包
 
 ```sh
-# 一次性打包全部 15 个分发压缩包到 dist/packages/
+# 一次性打包全部 17 个分发压缩包到 dist/packages/
 PIER_PACKAGE_VERSION=0.11.0 pnpm pack:distribution
 
 # 如需单独构建便携 Vue 组件包到 packages/vue/dist/
 pnpm --filter @ai-pier/vue pack:portable
 ```
 
-`pnpm pack:distribution` 会统一输出全部 15 个 `@ai-pier/*` 分发包（`core`、`sdk`、`hub`、`react`、`vue`、`cli`、`setup`、`plugin-matters`、`plugin-terminal`、`plugin-preview`、`plugin-usage`、`plugin-files`、`plugin-git`、`plugin-screen`、`plugin-cron`）到 `dist/packages/`，生成的 `package.json` 自动写入 Sigstore Provenance 所需的 `repository`、`homepage` 与 `bugs` 元数据。CLI 包可配合[安装脚本](../packages/setup/README.md)复制到另一台机器。
+`pnpm pack:distribution` 会统一输出全部 18 个 `@ai-pier/*` 分发包（`core`、`sdk`、`hub`、`react`、`vue`、`cli`、`setup`、`plugin-matters`、`plugin-matters-next`、`plugin-terminal`、`plugin-preview`、`plugin-usage`、`plugin-files`、`plugin-git`、`plugin-screen`、`plugin-cron`、`plugin-notify`、`plugin-sync`）到 `dist/packages/`，生成的 `package.json` 自动写入 Sigstore Provenance 所需的 `repository`、`homepage` 与 `bugs` 元数据。CLI 包可配合[安装脚本](../packages/setup/README.md)复制到另一台机器。
 
 如需构建可部署到 GitHub Pages 的纯静态样板间与文档站（在仓库 Settings → Pages 选择 GitHub Actions 后由 `.github/workflows/pages.yml` 自动发布）：
 
@@ -50,14 +50,14 @@ node apps/web/build.mjs dist/team-docs --showcase --base / --no-sourcemaps --doc
 
 ### 分发包与版本策略一览
 
-| 仓库                                                                          | Workflow 文件                   | 版本策略             | 发布包清单                                                                                                                                                                                                                                                                                                                       |
-| ----------------------------------------------------------------------------- | ------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | 15 个包统一版本号    | `@ai-pier/core`、`@ai-pier/sdk`、`@ai-pier/hub`、`@ai-pier/react`、`@ai-pier/vue`、`@ai-pier/cli`、`@ai-pier/setup`、`@ai-pier/plugin-matters`、`@ai-pier/plugin-terminal`、`@ai-pier/plugin-preview`、`@ai-pier/plugin-usage`、`@ai-pier/plugin-files`、`@ai-pier/plugin-git`、`@ai-pier/plugin-screen`、`@ai-pier/plugin-cron` |
-| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | 4 个包各自独立版本号 | `@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`                                                                                                                                                                                                                          |
+| 仓库                                                                          | Workflow 文件                   | 版本策略             | 发布包清单                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------------------------------------------------- | ------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | 18 个包统一版本号    | `@ai-pier/core`、`@ai-pier/sdk`、`@ai-pier/hub`、`@ai-pier/react`、`@ai-pier/vue`、`@ai-pier/cli`、`@ai-pier/setup`、`@ai-pier/plugin-matters`、`@ai-pier/plugin-matters-next`、`@ai-pier/plugin-terminal`、`@ai-pier/plugin-preview`、`@ai-pier/plugin-usage`、`@ai-pier/plugin-files`、`@ai-pier/plugin-git`、`@ai-pier/plugin-screen`、`@ai-pier/plugin-cron`、`@ai-pier/plugin-notify`、`@ai-pier/plugin-sync` |
+| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | 5 个包各自独立版本号 | `@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`、`@ai-pier/runtime-acp`                                                                                                                                                                                                                                                                                    |
 
 ### 方式一：推送 Git Tag 自动发布（推荐）
 
-#### 主仓 `ai-pier/pier`（统一版本号发布全部 15 个包）
+#### 主仓 `ai-pier/pier`（统一版本号发布全部 18 个包）
 
 ```sh
 git checkout main
@@ -70,7 +70,7 @@ git push origin v<semver>
 
 #### 扩展仓 `ai-pier/runtime-extensions`（单包独立发布或全量发布）
 
-扩展仓 4 个运行时包各自维护独立版本号，推荐仅推送有变更的对应单包 tag（也支持 `v<semver>` 一次性以相同版本号发布全部 4 个包）：
+扩展仓 5 个运行时包各自维护独立版本号，推荐仅推送有变更的对应单包 tag（也支持 `v<semver>` 一次性以相同版本号发布全部 5 个包）：
 
 | 触发 Tag 格式       | 发布目标包                                  |
 | ------------------- | ------------------------------------------- |
@@ -78,7 +78,8 @@ git push origin v<semver>
 | `claude-v<semver>`  | `@ai-pier/runtime-claude`                   |
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                      |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                  |
-| `v<semver>`         | 同时以 `<semver>` 发布全部 4 个运行时扩展包 |
+| `acp-v<semver>`     | `@ai-pier/runtime-acp`                      |
+| `v<semver>`         | 同时以 `<semver>` 发布全部 5 个运行时扩展包 |
 
 ```sh
 git checkout main
@@ -103,14 +104,14 @@ gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=false
 
 #### 扩展仓 `ai-pier/runtime-extensions`
 
-`target` 可选值为 `all`、`codex`、`claude`、`agy`、`agy-app`：
+`target` 可选值为 `all`、`codex`、`claude`、`agy`、`agy-app`、`acp`：
 
 ```sh
 # 1. 先演练单包或全量 dry-run
 gh workflow run release.yml -R ai-pier/runtime-extensions -f target=codex -f version=<semver> -f dry_run=true
 
 # 2. 正式发布指定运行时包（或 target=all 全量发布）
-gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false
 ```
 
 ### 发布关键注意事项
@@ -123,7 +124,7 @@ gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|c
 
 - GitHub 平台对单次 `git push` 超过 **3 个 tag** 会直接抑制 Actions workflow 触发。
 - 同时 `release.yml` 配置了串行 `concurrency` 队列（`cancel-in-progress: false`），同一组最多保留 **1 个运行中 + 1 个排队中** 的任务；若同时连续触发第 3 个及以上任务，GitHub 会自动取消中间排队的任务。
-- **操作建议**：需要以各自独立版本号发布多个运行时扩展包时，请**逐个或每次最多 2 个**推送 tag / 触发 workflow，等待上一批运行完成后再触发下一批（若 4 个包恰好统一升级到同一版本号，可直接推一个 `v<semver>` 或使用 `target=all`）。
+- **操作建议**：需要以各自独立版本号发布多个运行时扩展包时，请**逐个或每次最多 2 个**推送 tag / 触发 workflow，等待上一批运行完成后再触发下一批（若所有运行时扩展包恰好统一升级到同一版本号，可直接推一个 `v<semver>` 或使用 `target=all`）。
 
 #### 3. 全新包名首次发布（Bootstrap）与 Trusted Publisher 绑定
 

@@ -299,6 +299,38 @@ async function runEventStorageContract(
     const d1Types = d1Rows.map((r) => r.event.type);
     assert.ok(d1Types.includes('tool.started'));
 
+    // First detail observation that already carries pendingQuestions must emit session.capabilities
+    const s2 = makeSession('codex.s2', 'running');
+    await events.catalog({ sessions: [s1Running, s2], issues: [] }, () => true, ['codex']);
+    const cursorBeforeFirstQ = (await events.bounds()).last;
+    await events.detail({
+      ...makeDetail(s2, 2, 'running'),
+      pendingQuestions: [
+        {
+          key: 'q-first',
+          turnId: 'turn-1',
+          blocking: true,
+          skip: 'decline',
+          questions: [
+            {
+              id: 'choice',
+              title: 'Pick one?',
+              allowCustom: false,
+              options: [{ label: 'Alpha', value: 'alpha', description: 'Option Alpha' }],
+            },
+          ],
+        },
+      ],
+    });
+    const firstQRows = (await events.replay(cursorBeforeFirstQ)).rows;
+    assert.equal(
+      firstQRows.some(
+        (r) => r.event.sessionId === 'codex.s2' && r.event.type === 'session.capabilities',
+      ),
+      true,
+      'first detail observation with pendingQuestions must emit session.capabilities across SQLite and PostgreSQL',
+    );
+
     const cursorBeforeDone = (await events.bounds()).last;
     const s1Idle = makeSession('codex.s1', 'idle', { updatedAt: '2026-01-01T00:02:00.000Z' });
     await events.detail(makeDetail(s1Idle, 4, 'completed'));

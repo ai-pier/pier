@@ -502,6 +502,18 @@ try {
     `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"></head><body style="margin:0;background:#fff"><script>addEventListener('message',function h(e){if(e.source!==parent||!e.data||e.data.type!=='pier:artifact-html'||typeof e.data.html!=='string')return;removeEventListener('message',h);document.open();document.write(e.data.html);document.close();});parent.postMessage({type:'pier:artifact-sandbox-ready'},'*');</script></body></html>`,
   );
   await cp(join(repoRoot, 'packages/react/licenses'), staging + '/licenses', { recursive: true });
+  await mkdir(staging + '/icons', { recursive: true });
+  await cp(join(webDir, 'src/pwa/icon.svg'), staging + '/icons/icon.svg');
+  await cp(join(webDir, 'src/pwa/icon-192.png'), staging + '/icons/icon-192.png');
+  await cp(join(webDir, 'src/pwa/icon-512.png'), staging + '/icons/icon-512.png');
+  const iconHead = [
+    `<link rel="icon" type="image/svg+xml" href="${basePrefix}icons/icon.svg" />`,
+    `<link rel="apple-touch-icon" href="${basePrefix}icons/icon-192.png" />`,
+  ].join('\n    ');
+  const pwaHead = [
+    `<link rel="manifest" href="${basePrefix}manifest.webmanifest" />`,
+    iconHead,
+  ].join('\n    ');
   function page(script, styles, extraHead = '') {
     let out = html.replace('{{script}}', asset(script)).replace('{{styles}}', asset(styles));
     if (extraHead) out = out.replace('</head>', `    ${extraHead}\n  </head>`);
@@ -533,14 +545,19 @@ try {
     const portalMeta = docsOverlay
       ? [baseMeta, `<meta name="pier-docs-overlay" content="1" />`].join('\n    ')
       : baseMeta;
-    const portalHtml = page('src/docs-site/main.tsx', 'src/docs-site/docs.css', portalMeta).replace(
+    const portalHtml = page(
+      'src/docs-site/main.tsx',
+      'src/docs-site/docs.css',
+      [iconHead, portalMeta].join('\n    '),
+    ).replace(
       /<title>.*?<\/title>/,
       '<title>AI Pier — Open Multi-Device Agent Substrate & Docs</title>',
     );
-    const demoHtml = page('src/main.tsx', 'src/app.css', baseMeta).replace(
-      /<title>.*?<\/title>/,
-      '<title>AI Pier — Interactive Showcase</title>',
-    );
+    const demoHtml = page(
+      'src/main.tsx',
+      'src/app.css',
+      [iconHead, baseMeta].join('\n    '),
+    ).replace(/<title>.*?<\/title>/, '<title>AI Pier — Interactive Showcase</title>');
     await writeFile(staging + '/index.html', portalHtml);
     await writeFile(staging + '/404.html', portalHtml);
     await mkdir(staging + '/demo', { recursive: true });
@@ -552,13 +569,48 @@ try {
     );
     await writeFile(staging + '/.nojekyll', '');
   } else {
-    await writeFile(staging + '/index.html', page('src/main.tsx', 'src/app.css'));
+    const manifest = {
+      name: 'AI Pier',
+      short_name: 'Pier',
+      description: 'AI Pier — Multi-Device Agent Workspace',
+      start_url: basePrefix,
+      scope: basePrefix,
+      display: 'standalone',
+      background_color: '#ffffff',
+      theme_color: '#ffffff',
+      icons: [
+        {
+          src: `${basePrefix}icons/icon.svg`,
+          sizes: 'any',
+          type: 'image/svg+xml',
+          purpose: 'any',
+        },
+        {
+          src: `${basePrefix}icons/icon-192.png`,
+          sizes: '192x192',
+          type: 'image/png',
+          purpose: 'any maskable',
+        },
+        {
+          src: `${basePrefix}icons/icon-512.png`,
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'any maskable',
+        },
+      ],
+    };
+    await writeFile(staging + '/manifest.webmanifest', JSON.stringify(manifest, null, 2) + '\n');
+    await cp(join(webDir, 'src/pwa/sw.js'), staging + '/sw.js');
+    await writeFile(staging + '/index.html', page('src/main.tsx', 'src/app.css', pwaHead));
     await mkdir(staging + '/vue', { recursive: true });
-    await writeFile(staging + '/vue/index.html', page('src/vue-preview.ts', 'src/vue-preview.css'));
+    await writeFile(
+      staging + '/vue/index.html',
+      page('src/vue-preview.ts', 'src/vue-preview.css', iconHead),
+    );
     await mkdir(staging + '/examples', { recursive: true });
     await writeFile(
       staging + '/examples/index.html',
-      page('src/main.tsx', 'src/app.css').replace(
+      page('src/main.tsx', 'src/app.css', iconHead).replace(
         /<title>.*?<\/title>/,
         '<title>AI Pier · 能力样板间</title>',
       ),

@@ -256,6 +256,8 @@ export interface PierNodePluginHost {
   resolveLocalPath(targetPath: string, rootDir?: string): string;
   /** Read-only inspection of a local path's existence, type, and canonical real path. */
   inspectLocalPath(targetPath: string): Promise<PierLocalPathInfo>;
+  /** Optional read-only profile root directories of loaded local runtime bindings on this device. */
+  listRuntimeRoots?(): PluginRuntimeRoot[];
   log(
     level: 'debug' | 'info' | 'warn' | 'error',
     msg: string,
@@ -340,6 +342,40 @@ export interface PluginRouteOptions {
    * Never grants access to Core routes or other plugins.
    */
   authenticateRequest?: (request: unknown) => boolean | Promise<boolean>;
+  /**
+   * Optional explicit routes registered by this plugin that may be invoked through `host.requestAs(...)`.
+   * Paths are relative to `/api` (e.g. `/example/items/:id/action`) and must match routes actually registered by this plugin.
+   */
+  allowRequestAs?: readonly {
+    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+    path: string;
+  }[];
+}
+export interface PluginWorkspaceInfo {
+  id: string;
+  role: 'hub' | 'node';
+  hubId?: string;
+}
+export interface PluginSubject {
+  id: string;
+  role: 'admin' | 'user';
+  metadata?: Record<string, unknown>;
+}
+export interface PluginRequestAsInput {
+  origin: 'human' | 'automation';
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  url: string;
+  payload?: object;
+}
+export interface PluginEventWatchOptions {
+  types: readonly string[];
+  after?: { epoch: string; cursor: number };
+}
+export interface PluginEventBatch {
+  epoch: string;
+  cursor: number;
+  reset: boolean;
+  events: readonly PierEvent[];
 }
 export interface PluginAttentionContext {
   principal?: PluginPrincipal;
@@ -538,6 +574,19 @@ export type SessionCreationHook = (input: {
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
+  /** Current workspace identity and role (`hub` or paired `node`). */
+  workspace(): PluginWorkspaceInfo;
+  /** Subscribe to runtime workspace role transitions (join/leave hub). */
+  onWorkspaceChange(listener: (ws: PluginWorkspaceInfo) => void): () => void;
+  /** Derive a durable workspace subject reference from an authenticated request (never guests or webhooks). */
+  captureSubject(request: unknown): PluginSubject | undefined;
+  /** Execute an allowlisted internal Pier HTTP request scoped to a previously captured subject. */
+  requestAs<T = unknown>(subject: PluginSubject, input: PluginRequestAsInput): Promise<T>;
+  /** Subscribe to durable EventStore batches (native and plugin.* events) with cursor replay/reset semantics. */
+  watchEvents(
+    options: PluginEventWatchOptions,
+    consume: (batch: PluginEventBatch) => void | Promise<void>,
+  ): () => void;
   /**
    * Optional Hub-managed PostgreSQL context when the Hub is backed by PostgreSQL.
    * When undefined, plugins retain zero-config local `node:sqlite` persistence.
@@ -903,6 +952,7 @@ export interface PierWebSlotContexts {
     isEn: boolean;
     theme: 'light' | 'dark';
     canReply: boolean;
+    isActive: boolean;
     sendMessage(text: string): Promise<void>;
   };
   'new-session.fields': {

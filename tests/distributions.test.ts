@@ -85,6 +85,8 @@ test(
       'git',
       'screen',
       'cron',
+      'notify',
+      'sync',
     ];
     const allPackageNames = [
       'core',
@@ -159,6 +161,14 @@ test(
       'node_modules/@ai-pier/plugin-cron/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-cron/web/entry.js',
       'node_modules/@ai-pier/plugin-cron/skills/pier-cron/SKILL.md',
+      'node_modules/@ai-pier/plugin-notify/dist/index.js',
+      'node_modules/@ai-pier/plugin-notify/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-notify/web/entry.js',
+      'node_modules/@ai-pier/plugin-notify/SKILL.md',
+      'node_modules/@ai-pier/plugin-sync/dist/index.js',
+      'node_modules/@ai-pier/plugin-sync/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-sync/web/entry.js',
+      'node_modules/@ai-pier/plugin-sync/SKILL.md',
       ...officialPluginIds.flatMap((id) => [
         'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
         'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
@@ -305,6 +315,8 @@ test(
     import { createGitPlugin } from '@ai-pier/plugin-git';
     import { createScreenPlugin } from '@ai-pier/plugin-screen';
     import { createCronPlugin } from '@ai-pier/plugin-cron';
+    import { createNotifyPlugin } from '@ai-pier/plugin-notify';
+    import { createSyncPlugin } from '@ai-pier/plugin-sync';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
@@ -333,6 +345,8 @@ test(
       createGitPlugin(),
       createScreenPlugin(),
       createCronPlugin(),
+      createNotifyPlugin(),
+      createSyncPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
     const nextPlugin: PierPlugin = createMattersNextPlugin();

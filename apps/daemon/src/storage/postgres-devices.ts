@@ -36,6 +36,7 @@ import type {
 export class PostgresDevicesStorage implements DevicesStorage {
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
+  private readonly joinListeners = new Set<(joined: JoinedHub | undefined) => void>();
   readonly name: string;
   private _id?: string;
 
@@ -364,8 +365,26 @@ export class PostgresDevicesStorage implements DevicesStorage {
     );
   }
 
+  onJoinChange(listener: (joined: JoinedHub | undefined) => void): () => void {
+    this.joinListeners.add(listener);
+    return () => {
+      this.joinListeners.delete(listener);
+    };
+  }
+
+  private notifyJoinChange(joined: JoinedHub | undefined) {
+    for (const listener of [...this.joinListeners]) {
+      try {
+        listener(joined);
+      } catch {
+        /* Isolate listener errors from pairing state transitions. */
+      }
+    }
+  }
+
   async join(hub: JoinedHub): Promise<void> {
     const lockKey = advisoryLockKey('ai-pier:device-join', this.tables.schema);
+    let wasJoined = false;
     await this.runner.transaction(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
       const joinedRes = await tx.query<{ value: string }>(
@@ -375,6 +394,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
       const existing = joinedRes.rows[0]
         ? (JSON.parse(joinedRes.rows[0].value) as JoinedHub)
         : undefined;
+      wasJoined = Boolean(existing);
       const countRes = await tx.query<{ count: string | number }>(
         `SELECT count(*) AS count FROM ${this.tables.devices}`,
       );
@@ -386,6 +406,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
       );
       await tx.query(`DELETE FROM ${this.tables.deviceSettings} WHERE key = $1`, ['pending_pair']);
     });
+    if (!wasJoined) this.notifyJoinChange(hub);
   }
 
   async eventCursor(hubId: string, epoch: string, initial: number): Promise<number> {
@@ -408,9 +429,11 @@ export class PostgresDevicesStorage implements DevicesStorage {
   }
 
   async leave(): Promise<void> {
-    await this.runner.query(`DELETE FROM ${this.tables.deviceSettings} WHERE key = $1`, [
-      'joined_hub',
-    ]);
+    const res = await this.runner.query(
+      `DELETE FROM ${this.tables.deviceSettings} WHERE key = $1 RETURNING key`,
+      ['joined_hub'],
+    );
+    if (res.rows.length > 0) this.notifyJoinChange(undefined);
   }
 
   async ping(): Promise<boolean> {

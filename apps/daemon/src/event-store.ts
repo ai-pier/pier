@@ -882,7 +882,8 @@ export class EventStore {
         .prepare('SELECT digest FROM capabilities WHERE session=?')
         .get(session.id);
       if (priorCaps?.digest !== caps) {
-        if (priorCaps) this.emit(session, { type: 'session.capabilities' });
+        if (priorCaps || pendingQuestions?.length)
+          this.emit(session, { type: 'session.capabilities' });
         this.db.prepare('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
       }
       let priorMarks;

@@ -690,7 +690,7 @@ export interface Adapter {
       onStream?: (nativeId: string, update: NativeStreamUpdate) => void;
     },
   ): Promise<Receipt>;
-  permissionModes?(): Promise<PermissionMode[]>;
+  permissionModes?(nativeId?: string): Promise<PermissionMode[]>;
   createModels?(cwd: string): Promise<ReplyModels>;
   observe?(listener: (hint: NativeChange) => void): Promise<() => void>;
   readHtml?(nativeId: string, key: string): Promise<string>;

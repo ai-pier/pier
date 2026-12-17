@@ -184,6 +184,29 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV2 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 2`,
+    );
+    if (appliedV2.rows.length === 0) {
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS escalation_revision INTEGER NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS escalation_claim_request_id TEXT`,
+      );
+      await tx.query(
+        `UPDATE ${tables.delegations}
+            SET escalation_revision = 1
+          WHERE escalation_revision = 0 AND (status = 'needs-human' OR escalation_json IS NOT NULL)`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 2, '002_matters_escalation_resolve')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

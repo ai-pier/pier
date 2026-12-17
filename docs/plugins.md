@@ -4,12 +4,12 @@
 
 Pier 核心底座（`@ai-pier/cli`、`createPierHub`、`Dockerfile.hub`）默认加载 **0 个能力插件**。使用一键引导 `npx -y @ai-pier/setup` 时，默认会自动为你安装推荐官方插件（`matters`、`terminal`、`preview`）并同步 Skill（传 `--minimal` 或 `--no-plugins` 可保持核心 0 插件）。一个独立插件包可以同时提供 HTTP 路由、会话钩子、MCP 工具、CLI 命令、Skill 章节和浏览器界面。只安装可信代码，插件与宿主共享 Node 进程或浏览器源。原生会话仍归所属运行时及其配置档案管理。
 
-## 官方插件矩阵（8 大内置别名插件）
+## 官方插件矩阵（10 大内置别名插件）
 
-全部 8 个官方插件均遵循 `PierPlugin v1` 标准，零硬编码耦合、按需独立安装。一行装齐全部官方插件：
+全部 10 个官方插件均遵循 `PierPlugin v1` 标准，零硬编码耦合、按需独立安装。一行装齐全部官方插件：
 
 ```sh
-pier plugin add matters terminal preview files git screen cron usage
+pier plugin add matters terminal preview files git screen cron usage notify sync
 pier connect --restart
 pier skill install --target all
 ```
@@ -24,6 +24,8 @@ pier skill install --target all
 | `screen`   | `@ai-pier/plugin-screen`   | 跨设备只读 / 交互式远程桌面观测（VNC over 出站 WSS，兼容 RFB 3.3/3.7/3.8，loopback-only 防 SSRF，服务端只读过滤，截图进草稿） | `pier screen`   | 独立 `pier-screen` Skill                                                             | 支持本地与跨设备（`node()` + 出站 `openDeviceStream`）；右侧工作台「工具」                                                |
 | `cron`     | `@ai-pier/plugin-cron`     | 零依赖 5 字段 Cron（支持 IANA 时区/DST）与一次性定时任务，SQLite 持久化、防重入锁、支持唤醒已有或安全新建会话                 | `pier cron`     | 6 个 `cron_*` MCP 工具（2 读 + 4 写）；独立 `pier-cron` Skill                        | 支持唤醒/派发任意在线设备会话；左栏主导航视图（`placement: 'primary'`）                                                   |
 | `usage`    | `@ai-pier/plugin-usage`    | 覆盖 Claude Code / Codex / Agy 的多通道 & 跨设备联邦 Token 用量统计（零密钥/正文读取，4+2 正交指标）                          | `pier usage`    | 3 个只读 MCP（`usage_summary`/`usage_timeseries`/`usage_session`）；合并入 Skill     | 支持本地与跨设备增量联邦（`node()` RPC）；左栏「更多」与 `⌘K`（`placement: 'secondary'`）+ React `/ui` 与 Vue `/vue` 看板 |
+| `notify`   | `@ai-pier/plugin-notify`   | 防打扰主动触达与移动闭环（审批/提问/事项拍板/长任务 4 类推送、在看静默、PWA Web Push + 飞书长连接交互卡片）                   | `pier notify`   | 1 个只读 MCP（`notify_status`）；合并入 `ai-pier` Skill                              | 仅在 Hub 激活消费事件与通道推送；设置页 `settings.plugin` + 会话顶部在看心跳                                              |
+| `sync`     | `@ai-pier/plugin-sync`     | 跨设备记忆/技能/规则/MCP 双向同步（Hub 中心库 + 可选私有 Git 单向备份、三方合并、零污染局部投影、零明文密钥校验与一键回滚）   | `pier sync`     | 2 个只读 MCP（`sync_status`/`sync_plan_get`，写操作走 Web/CLI）；合并入 Skill        | 支持本地与跨设备（同构 `node()` RPC）；设置页 `settings.plugin`                                                           |
 
 ## 安装与迁移
 
@@ -34,8 +36,8 @@ pier skill install --target all
 最省心方式：直接让 Agent 帮你安装并重载，或在终端一键运行：
 
 ```sh
-# 一行装齐全部 8 个官方插件（也可按需只挑其中几个短名）
-pier plugin add matters terminal preview files git screen cron usage
+# 一行装齐全部 10 个官方插件（也可按需只挑其中几个短名）
+pier plugin add matters terminal preview files git screen cron usage notify sync
 pier connect --restart
 pier skill install --target all
 ```

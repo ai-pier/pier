@@ -7,6 +7,7 @@ import type { EventStorage, EventStoreInput } from './event-types.ts';
 import type {
   DevicesStorage,
   DevicesStoreInput,
+  JoinedHub,
   JournalStorage,
   JournalStoreInput,
   PierHubStorage,
@@ -101,6 +102,10 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async leave() {
       store.leave();
     },
+    ...(store.onJoinChange && {
+      onJoinChange: (listener: (joined: JoinedHub | undefined) => void) =>
+        store.onJoinChange!(listener),
+    }),
     async ping() {
       return store.ping();
     },

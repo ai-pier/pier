@@ -1627,6 +1627,20 @@
   background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
+.matter-esc-pending-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
 .matter-escalation-card {
   padding: 11px 14px;
   border-radius: var(--pier-radius-md, var(--radius-md));

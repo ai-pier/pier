@@ -24,6 +24,8 @@ const officialIds = [
   'git',
   'screen',
   'cron',
+  'notify',
+  'sync',
 ] as const;
 
 async function fixture(t: TestContext) {

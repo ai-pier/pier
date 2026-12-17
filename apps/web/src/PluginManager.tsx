@@ -26,6 +26,8 @@ export interface Controls {
   submit: (request: Request) => void;
 }
 
+type InventoryResult = { kind: 'ok'; data: Inventory } | { kind: 'unavailable'; status: 403 | 404 };
+
 const queryKey = ['plugin-management'];
 
 // Plugins loaded via PIER_PLUGINS are active without an entry in plugins.json.
@@ -40,10 +42,30 @@ export function PluginManager({ api }: { api: PierClient }) {
   const busy = useIsMutating({ mutationKey: queryKey }) > 0;
   const inventory = useQuery({
     queryKey,
-    queryFn: ({ signal }) => api.requestJson<Inventory>('/api/plugin-management', { signal }),
+    queryFn: async ({ signal }): Promise<InventoryResult> => {
+      try {
+        const data = await api.requestJson<Inventory>('/api/plugin-management', { signal });
+        return { kind: 'ok', data };
+      } catch (err) {
+        if (err instanceof PierClientError && (err.status === 403 || err.status === 404)) {
+          return { kind: 'unavailable', status: err.status };
+        }
+        throw err;
+      }
+    },
     retry: false,
     refetchInterval: (query) =>
-      query.state.data?.sources?.some((source) => source.enabled) ? 15 * 60_000 : false,
+      query.state.data?.kind === 'ok' &&
+      query.state.data.data.sources?.some((source) => source.enabled)
+        ? 15 * 60_000
+        : false,
+  });
+  const managementUnavailable = inventory.data?.kind === 'unavailable';
+  const visiblePlugins = useQuery({
+    queryKey: ['plugins-visible'],
+    queryFn: ({ signal }) => api.plugins({ signal }),
+    enabled: managementUnavailable,
+    retry: false,
   });
   const change = useMutation({
     mutationKey: queryKey,
@@ -58,7 +80,7 @@ export function PluginManager({ api }: { api: PierClient }) {
       }),
     onMutate: () => cache.cancelQueries({ queryKey }),
     onSuccess: (next, request) => {
-      cache.setQueryData(queryKey, next);
+      cache.setQueryData<InventoryResult>(queryKey, { kind: 'ok', data: next });
       request.onSuccess?.();
     },
   });
@@ -67,26 +89,9 @@ export function PluginManager({ api }: { api: PierClient }) {
   if (inventory.isPending)
     return <div role="status">{isEn ? 'Loading plugins…' : '正在加载插件…'}</div>;
   if (inventory.isError) {
-    const error = inventory.error;
-    if (error instanceof PierClientError && error.status === 403)
-      return (
-        <div role="status">
-          {isEn
-            ? 'Only workspace administrators can manage plugins.'
-            : '仅工作区管理员可管理插件。'}
-        </div>
-      );
-    if (error instanceof PierClientError && error.status === 404)
-      return (
-        <div role="status">
-          {isEn
-            ? 'Plugin management is unavailable in this workspace.'
-            : '当前工作区不支持插件管理。'}
-        </div>
-      );
     return (
       <div className="problem" role="alert">
-        {problem(error)}
+        {problem(inventory.error)}
         <div>
           <button type="button" className="btn" onClick={() => void inventory.refetch()}>
             {isEn ? 'Retry' : '重试'}
@@ -95,8 +100,98 @@ export function PluginManager({ api }: { api: PierClient }) {
       </div>
     );
   }
+  if (inventory.data.kind === 'unavailable') {
+    const unavailableStatus = inventory.data.status;
+    if (visiblePlugins.isPending)
+      return <div role="status">{isEn ? 'Loading plugins…' : '正在加载插件…'}</div>;
+    if (visiblePlugins.isError) {
+      return (
+        <div className="problem" role="alert">
+          {problem(visiblePlugins.error)}
+          <div>
+            <button type="button" className="btn" onClick={() => void visiblePlugins.refetch()}>
+              {isEn ? 'Retry' : '重试'}
+            </button>
+          </div>
+        </div>
+      );
+    }
+    const accessible = visiblePlugins.data ?? [];
+    const configurableVisible = accessible.filter((p) => host.hasSlot('settings.plugin', p.id));
+    const selectedVisible = configurableVisible.find((p) => p.id === editing);
+    if (selectedVisible) {
+      return (
+        <>
+          <div className="plugin-config-heading">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={isEn ? 'Back to plugins' : '返回插件列表'}
+              onClick={() => setEditing('')}
+            >
+              <Icon name="chevronLeft" size={16} />
+            </button>
+            <h2>
+              {selectedVisible.name} {isEn ? 'settings' : '配置'}
+            </h2>
+          </div>
+          <PluginSlot name="settings.plugin" pluginId={selectedVisible.id} context={{ isEn }} />
+        </>
+      );
+    }
+    if (configurableVisible.length > 0) {
+      return (
+        <div className="plugin-manager">
+          {unavailableStatus === 403 && (
+            <div role="status">
+              {isEn
+                ? 'Only workspace administrators can install or remove plugins. You can configure your personal settings for available plugins below.'
+                : '仅工作区管理员可安装或卸载插件，你可以在下方配置已启用插件的个人设置。'}
+            </div>
+          )}
+          <section>
+            <h2>{isEn ? 'Available plugin settings' : '可配置的插件'}</h2>
+            <ul>
+              {configurableVisible.map((p) => (
+                <li key={p.id} data-testid={'plugin-' + p.id} className="plugin-item">
+                  <div className="plugin-summary">
+                    <Icon name="layers" size={17} />
+                    <div>
+                      <strong>{p.name}</strong>
+                      {p.version && <small>{p.version}</small>}
+                      {p.description && <p>{p.description}</p>}
+                    </div>
+                  </div>
+                  <div className="plugin-actions">
+                    <button type="button" className="btn" onClick={() => setEditing(p.id)}>
+                      {isEn ? 'Configure' : '配置'}
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
+      );
+    }
+    if (unavailableStatus === 403)
+      return (
+        <div role="status">
+          {isEn
+            ? 'Only workspace administrators can manage plugins.'
+            : '仅工作区管理员可管理插件。'}
+        </div>
+      );
+    return (
+      <div role="status">
+        {isEn
+          ? 'Plugin management is unavailable in this workspace.'
+          : '当前工作区不支持插件管理。'}
+      </div>
+    );
+  }
 
-  const { plugins, sources, restartRequired, issues } = inventory.data;
+  const { plugins, sources, restartRequired, issues } = inventory.data.data;
   const configurable = (p: PluginEntry) =>
     p.active && isInstalled(p) && !p.issue && host.hasSlot('settings.plugin', p.id);
   const selected = plugins.find((p) => p.id === editing && isInstalled(p));

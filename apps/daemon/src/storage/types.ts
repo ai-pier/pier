@@ -148,6 +148,7 @@ export interface DevicesStorage {
   eventCursor(hubId: string, epoch: string, initial: number): Promise<number>;
   saveEventCursor(hubId: string, epoch: string, cursor: number): Promise<void>;
   leave(): Promise<void>;
+  onJoinChange?(listener: (joined: JoinedHub | undefined) => void): () => void;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -397,6 +398,7 @@ export type DevicesStoreInput =
       eventCursor(hubId: string, epoch: string, initial: number): MaybePromise<number>;
       saveEventCursor(hubId: string, epoch: string, cursor: number): MaybePromise<void>;
       leave(): MaybePromise<void>;
+      onJoinChange?(listener: (joined: JoinedHub | undefined) => void): () => void;
       ping(): MaybePromise<boolean>;
       close(): MaybePromise<void>;
     };

@@ -117,6 +117,7 @@ function SessionThreadPane({
   onPreviewSession,
   onOpenFile,
   sidePaneTriggers,
+  paneActive = true,
   shortcutsActive = true,
   onActivatePane,
   ariaLabel,
@@ -151,6 +152,7 @@ function SessionThreadPane({
   onPreviewSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, ref: FileLinkRef): void;
   sidePaneTriggers?: ReactNode;
+  paneActive?: boolean;
   shortcutsActive?: boolean;
   onActivatePane?(): void;
   ariaLabel?: string;
@@ -255,6 +257,7 @@ function SessionThreadPane({
   }, [activeHandoff, transcript, onClearHandoff]);
   const session = current?.session ?? listed ?? handoffSession;
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
+  const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
   const directSend = useMutation({
     mutationKey: ['reply', selected],
     mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
@@ -330,6 +333,7 @@ function SessionThreadPane({
             isEn,
             theme,
             canReply,
+            isActive: isThreadActive,
             sendMessage: sendThreadMessage,
           }}
         />
@@ -546,6 +550,20 @@ function Workspace({
     [view],
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 760px)').matches,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(max-width: 760px)');
+    setIsMobileViewport(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsMobileViewport(event.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
   const [demoDismissedPrimary, setDemoDismissedPrimary] = useState(false);
   const [creationSeedKey, setCreationSeedKey] = useState(0);
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
@@ -893,6 +911,32 @@ function Workspace({
 
   const clearCreatedHandoff = useCallback(() => setCreatedHandoff(undefined), []);
 
+  const openInConsole = useCallback(
+    (sessionId: string) => {
+      closeSideTab(`session:${sessionId}`);
+      setMobileSidebarOpen(false);
+      navigate(sessionId);
+      selectView('console');
+    },
+    [closeSideTab, navigate, selectView],
+  );
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; sessionId?: unknown } | null;
+      if (
+        data?.type === 'pier:open-session' &&
+        typeof data.sessionId === 'string' &&
+        data.sessionId
+      ) {
+        openInConsole(data.sessionId);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, [openInConsole]);
+
   if (catalog.error instanceof PierClientError && catalog.error.status === 401)
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
 
@@ -902,13 +946,6 @@ function Workspace({
       void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
     }
   };
-
-  function openInConsole(sessionId: string) {
-    closeSideTab(`session:${sessionId}`);
-    setMobileSidebarOpen(false);
-    navigate(sessionId);
-    selectView('console');
-  }
 
   function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
     if (step.targetView === 'console') {
@@ -973,6 +1010,7 @@ function Workspace({
     sidePaneEntries.find((item) => item.id === activeSideTabId) ?? sidePaneEntries[0];
   const sidePaneHasActiveSession = sidePaneOpen && activeSideEntry?.kind === 'session';
   const mainShortcutsActive = !sidePaneHasActiveSession || activePane === 'main';
+  const workspaceVisible = view === 'console' && !(isMobileViewport && mobileSidebarOpen);
 
   const sidePaneElement = (
     <SidePaneHost
@@ -1015,7 +1053,8 @@ function Workspace({
           onManageProviders={() => setShowProviders(true)}
           onPreviewSession={openSessionSideTab}
           onOpenFile={openArtifactTab}
-          shortcutsActive={activePane === 'side-pane' && isActive}
+          paneActive={workspaceVisible && isActive && activePane === 'side-pane'}
+          shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
           onSwitchRuntime={(seed) => {
@@ -1169,7 +1208,8 @@ function Workspace({
                       onManageProviders={() => setShowProviders(true)}
                       onPreviewSession={openSessionSideTab}
                       onOpenFile={openArtifactTab}
-                      shortcutsActive={mainShortcutsActive}
+                      paneActive={workspaceVisible && mainShortcutsActive}
+                      shortcutsActive={workspaceVisible && mainShortcutsActive}
                       onActivatePane={() => setActivePane('main')}
                       initialHandoff={createdHandoff}
                       onClearHandoff={clearCreatedHandoff}

@@ -17,14 +17,14 @@ In a second terminal, run `pnpm open` to open the authenticated workspace, or vi
 ## Building Distribution Packages
 
 ```sh
-# Pack all 15 @ai-pier/* distribution tarballs into dist/packages/
+# Pack all 18 @ai-pier/* distribution tarballs into dist/packages/
 PIER_PACKAGE_VERSION=0.11.0 pnpm pack:distribution
 
 # Build standalone portable Vue component package into packages/vue/dist/
 pnpm --filter @ai-pier/vue pack:portable
 ```
 
-`pnpm pack:distribution` packs all 15 `@ai-pier/*` distribution packages (`core`, `sdk`, `hub`, `react`, `vue`, `cli`, `setup`, `plugin-matters`, `plugin-terminal`, `plugin-preview`, `plugin-usage`, `plugin-files`, `plugin-git`, `plugin-screen`, `plugin-cron`) into `dist/packages/` with the `repository`, `homepage`, and `bugs` metadata required by npm Sigstore Provenance.
+`pnpm pack:distribution` packs all 18 `@ai-pier/*` distribution packages (`core`, `sdk`, `hub`, `react`, `vue`, `cli`, `setup`, `plugin-matters`, `plugin-matters-next`, `plugin-terminal`, `plugin-preview`, `plugin-usage`, `plugin-files`, `plugin-git`, `plugin-screen`, `plugin-cron`, `plugin-notify`, `plugin-sync`) into `dist/packages/` with the `repository`, `homepage`, and `bugs` metadata required by npm Sigstore Provenance.
 
 ## Automated OIDC Releases and Collaborator Publishing
 
@@ -36,14 +36,14 @@ Both the main repository (`ai-pier/pier`) and the runtime extensions repository 
 
 ### Published Packages & Versioning Model
 
-| Repository                                                                    | Workflow File                   | Versioning Model                         | Published Packages                                                                                                                                                                                                                                                                                                               |
-| ----------------------------------------------------------------------------- | ------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | Unified semver across all 15 packages    | `@ai-pier/core`, `@ai-pier/sdk`, `@ai-pier/hub`, `@ai-pier/react`, `@ai-pier/vue`, `@ai-pier/cli`, `@ai-pier/setup`, `@ai-pier/plugin-matters`, `@ai-pier/plugin-terminal`, `@ai-pier/plugin-preview`, `@ai-pier/plugin-usage`, `@ai-pier/plugin-files`, `@ai-pier/plugin-git`, `@ai-pier/plugin-screen`, `@ai-pier/plugin-cron` |
-| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | Independent semver across the 4 packages | `@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, `@ai-pier/runtime-agy-app`                                                                                                                                                                                                                          |
+| Repository                                                                    | Workflow File                   | Versioning Model                         | Published Packages                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------- | ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | `.github/workflows/release.yml` | Unified semver across all 18 packages    | `@ai-pier/core`, `@ai-pier/sdk`, `@ai-pier/hub`, `@ai-pier/react`, `@ai-pier/vue`, `@ai-pier/cli`, `@ai-pier/setup`, `@ai-pier/plugin-matters`, `@ai-pier/plugin-matters-next`, `@ai-pier/plugin-terminal`, `@ai-pier/plugin-preview`, `@ai-pier/plugin-usage`, `@ai-pier/plugin-files`, `@ai-pier/plugin-git`, `@ai-pier/plugin-screen`, `@ai-pier/plugin-cron`, `@ai-pier/plugin-notify`, `@ai-pier/plugin-sync` |
+| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | `.github/workflows/release.yml` | Independent semver across the 5 packages | `@ai-pier/runtime-codex`, `@ai-pier/runtime-claude`, `@ai-pier/runtime-agy`, `@ai-pier/runtime-agy-app`, `@ai-pier/runtime-acp`                                                                                                                                                                                                                                                                                    |
 
 ### Method 1: Push a Git Tag (Recommended)
 
-#### Main repository `ai-pier/pier` (publishes all 15 packages at one unified version)
+#### Main repository `ai-pier/pier` (publishes all 18 packages at one unified version)
 
 ```sh
 git checkout main
@@ -56,7 +56,7 @@ For example, push `v0.10.1` for a stable `latest` release or `v0.10.1-rc.1` for 
 
 #### Extension repository `ai-pier/runtime-extensions` (per-package or unified tag)
 
-Each of the 4 runtime adapter packages maintains its own version. Push a per-package tag when releasing individual adapters, or push `v<semver>` to publish all 4 at the same version:
+Each of the 5 runtime adapter packages maintains its own version. Push a per-package tag when releasing individual adapters, or push `v<semver>` to publish all 5 at the same version:
 
 | Git Tag Pattern     | Target Package(s)                            |
 | ------------------- | -------------------------------------------- |
@@ -64,7 +64,8 @@ Each of the 4 runtime adapter packages maintains its own version. Push a per-pac
 | `claude-v<semver>`  | `@ai-pier/runtime-claude`                    |
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                       |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                   |
-| `v<semver>`         | All 4 runtime adapter packages at `<semver>` |
+| `acp-v<semver>`     | `@ai-pier/runtime-acp`                       |
+| `v<semver>`         | All 5 runtime adapter packages at `<semver>` |
 
 ```sh
 git checkout main
@@ -89,14 +90,14 @@ gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=false
 
 #### Extension repository `ai-pier/runtime-extensions`
 
-`target` accepts `all`, `codex`, `claude`, `agy`, or `agy-app`:
+`target` accepts `all`, `codex`, `claude`, `agy`, `agy-app`, or `acp`:
 
 ```sh
 # 1. Dry-run a single adapter or all adapters
 gh workflow run release.yml -R ai-pier/runtime-extensions -f target=codex -f version=<semver> -f dry_run=true
 
 # 2. Publish the selected runtime package(s)
-gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false
 ```
 
 ### Critical Release Caveats
@@ -109,7 +110,7 @@ Whenever a change touches `@ai-pier/core` contracts or shared protocol types, **
 
 - GitHub suppresses `push` workflow triggers when **more than 3 tags are pushed in a single `git push`**.
 - In addition, `release.yml` configures a serial `concurrency` group (`cancel-in-progress: false`), which keeps at most **1 running job + 1 pending queued job**. Queuing a 3rd run while one is running and one is waiting causes GitHub to automatically cancel the intermediate pending run.
-- **Best practice**: When publishing multiple runtime packages with independent versions, trigger them **one at a time or at most 2 per batch**, and wait for the current batch to finish before starting the next (or push a single `v<semver>` / run `target=all` if all 4 packages share the same version).
+- **Best practice**: When publishing multiple runtime packages with independent versions, trigger them **one at a time or at most 2 per batch**, and wait for the current batch to finish before starting the next (or push a single `v<semver>` / run `target=all` if all runtime adapter packages share the same version).
 
 #### 3. Bootstrapping a Brand-New Package Name (One-Time Setup)
 

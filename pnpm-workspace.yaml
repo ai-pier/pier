@@ -4,6 +4,7 @@ packages:
   - plugins/*
 allowBuilds:
   esbuild: true
+  protobufjs: false
   sharp: true
   vue-demi: true
 # Veaury imports Vue at runtime. Resolve it from the same peer as the host.

@@ -21,11 +21,33 @@ const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
 export const NPM_SPEC_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
 
+export interface BuiltinRuntimePreset {
+  readonly package: string;
+  readonly defaultId: string;
+  readonly defaultOptions: Readonly<Record<string, unknown>>;
+}
+
+export const builtinRuntimePresets: Readonly<Record<string, BuiltinRuntimePreset>> = {
+  gemini: {
+    package: '@ai-pier/runtime-acp',
+    defaultId: 'acp-gemini',
+    defaultOptions: Object.freeze({ preset: 'gemini' }),
+  },
+  opencode: {
+    package: '@ai-pier/runtime-acp',
+    defaultId: 'acp-opencode',
+    defaultOptions: Object.freeze({ preset: 'opencode' }),
+  },
+};
+
 export const builtinRuntimeAliases: Readonly<Record<string, string>> = {
   codex: '@ai-pier/runtime-codex',
   claude: '@ai-pier/runtime-claude',
   agy: '@ai-pier/runtime-agy',
   'agy-app': '@ai-pier/runtime-agy-app',
+  gemini: '@ai-pier/runtime-acp',
+  opencode: '@ai-pier/runtime-acp',
+  acp: '@ai-pier/runtime-acp',
 };
 
 export interface RuntimeConfigEntry {
@@ -104,6 +126,7 @@ export async function importRuntimeExtension(modulePath: string): Promise<Runtim
     typeof extension.label !== 'string' ||
     !extension.label.trim() ||
     extension.label.length > 80 ||
+    (extension.identify !== undefined && typeof extension.identify !== 'function') ||
     typeof extension.create !== 'function'
   ) {
     throw new PierError(
@@ -113,6 +136,44 @@ export async function importRuntimeExtension(modulePath: string): Promise<Runtim
     );
   }
   return extension;
+}
+
+export function resolveRuntimeIdentity(
+  extension: RuntimeExtension,
+  options?: Readonly<Record<string, unknown>>,
+): { id: string; label: string } {
+  if (!extension.identify) {
+    return { id: extension.id, label: extension.label };
+  }
+  let resolved: { id: string; label?: string };
+  try {
+    resolved = extension.identify(Object.freeze({ ...(options ?? {}) }));
+  } catch (error) {
+    if (error instanceof PierError) throw error;
+    throw new PierError(
+      'invalid_extension',
+      `运行时扩展身份解析失败：${error instanceof Error ? error.message : String(error)}`,
+      400,
+    );
+  }
+  if (
+    !resolved ||
+    typeof resolved !== 'object' ||
+    typeof resolved.id !== 'string' ||
+    !agentIdPattern.test(resolved.id) ||
+    (resolved.label !== undefined &&
+      (typeof resolved.label !== 'string' || !resolved.label.trim() || resolved.label.length > 80))
+  ) {
+    throw new PierError(
+      'invalid_extension',
+      'Invalid runtime identity resolved from options: ' + extension.id,
+      400,
+    );
+  }
+  return {
+    id: resolved.id,
+    label: resolved.label ?? extension.label,
+  };
 }
 
 export function resolveRegisteredOptions(
@@ -133,6 +194,14 @@ export function splitNpmSpec(spec: string): { name: string; hasVersion: boolean 
   }
   const at = spec.indexOf('@');
   return at > 0 ? { name: spec.slice(0, at), hasVersion: true } : { name: spec, hasVersion: false };
+}
+
+function lookupBuiltinRuntimePreset(raw: string): BuiltinRuntimePreset | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('@') || looksLikeLocalPath(trimmed)) return undefined;
+  const at = trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  return builtinRuntimePresets[base.toLowerCase()];
 }
 
 function expandShorthand(raw: string): string {
@@ -357,7 +426,8 @@ export async function listRuntimeEntries(
     }
     try {
       const ext = await importRuntimeExtension(entry.module);
-      summaries.push({ ...entry, id: ext.id, label: ext.label, exists: true });
+      const identity = resolveRuntimeIdentity(ext, entry.options);
+      summaries.push({ ...entry, id: identity.id, label: identity.label, exists: true });
     } catch (error) {
       summaries.push({
         ...entry,
@@ -396,13 +466,13 @@ export async function addRuntimeEntries(
   const env = opts.env ?? process.env;
   const { file, entries } = await readRuntimeEntries(stateDir, env);
 
-  // Map existing entries by runtime id so re-adding an id cleanly replaces its path.
+  // Map existing entries by effective runtime id so multi-instance packages deduplicate by id.
   const existingIds = new Map<number, string>();
   for (let i = 0; i < entries.length; i++) {
     if (!existsSync(entries[i].module)) continue;
     try {
       const ext = await importRuntimeExtension(entries[i].module);
-      existingIds.set(i, ext.id);
+      existingIds.set(i, resolveRuntimeIdentity(ext, entries[i].options).id);
     } catch {
       /* keep untouched */
     }
@@ -410,6 +480,19 @@ export async function addRuntimeEntries(
 
   const added: AddRuntimeResult[] = [];
   for (const target of targets) {
+    const preset = lookupBuiltinRuntimePreset(target);
+    if (
+      preset &&
+      opts.options !== undefined &&
+      opts.options.preset !== undefined &&
+      opts.options.preset !== preset.defaultOptions.preset
+    ) {
+      throw new PierError(
+        'invalid_request',
+        `运行时简称 "${target}" 已固定 preset="${String(preset.defaultOptions.preset)}"，如需其他预设请直接使用 "acp" 并传入 --options。`,
+        400,
+      );
+    }
     const { modulePath, installedFrom, packageName } = await resolveRuntimeTarget(
       stateDir,
       target,
@@ -418,31 +501,60 @@ export async function addRuntimeEntries(
     const normalizedModule = resolve(modulePath);
     const ext = await importRuntimeExtension(normalizedModule);
     const pkgSegment = packageName ? `/node_modules/${packageName}/` : undefined;
+    for (let idx = 0; idx < entries.length; idx++) {
+      if (existingIds.has(idx)) continue;
+      const item = entries[idx];
+      const matchesTargetPackage =
+        resolve(item.module) === normalizedModule ||
+        (pkgSegment !== undefined && item.module.replaceAll('\\', '/').includes(pkgSegment));
+      if (!matchesTargetPackage) continue;
+      try {
+        existingIds.set(idx, resolveRuntimeIdentity(ext, item.options).id);
+      } catch {
+        /* keep untouched */
+      }
+    }
+    const incomingOptions =
+      opts.options !== undefined
+        ? preset
+          ? { ...preset.defaultOptions, ...opts.options }
+          : opts.options
+        : undefined;
+    const lookupOptions = incomingOptions ?? (preset ? { ...preset.defaultOptions } : undefined);
+    const lookupIdentity = resolveRuntimeIdentity(ext, lookupOptions);
     const existingIndex = entries.findIndex(
       (item, idx) =>
-        resolve(item.module) === normalizedModule ||
-        existingIds.get(idx) === ext.id ||
-        (pkgSegment !== undefined &&
-          (!existingIds.has(idx) || existingIds.get(idx) === ext.id) &&
-          item.module.replaceAll('\\', '/').includes(pkgSegment)),
+        existingIds.get(idx) === lookupIdentity.id ||
+        (!ext.identify &&
+          (resolve(item.module) === normalizedModule ||
+            (pkgSegment !== undefined &&
+              (!existingIds.has(idx) || existingIds.get(idx) === lookupIdentity.id) &&
+              item.module.replaceAll('\\', '/').includes(pkgSegment)))),
     );
     const prevEntry = existingIndex >= 0 ? entries[existingIndex] : undefined;
-    const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
+    const effectiveOptions = resolveRegisteredOptions(
+      incomingOptions,
+      prevEntry?.options ?? (preset ? { ...preset.defaultOptions } : undefined),
+    );
+    const identity =
+      existingIndex >= 0 && incomingOptions === undefined
+        ? resolveRuntimeIdentity(ext, effectiveOptions)
+        : lookupIdentity;
     const entry: RuntimeConfigEntry = {
       module: normalizedModule,
       ...(effectiveOptions !== undefined && { options: effectiveOptions }),
     };
     if (existingIndex >= 0) {
       entries[existingIndex] = entry;
-      existingIds.set(existingIndex, ext.id);
+      existingIds.set(existingIndex, identity.id);
     } else {
-      existingIds.set(entries.length, ext.id);
+      existingIds.set(entries.length, identity.id);
       entries.push(entry);
     }
     added.push({
       target,
-      id: ext.id,
-      label: ext.label,
+      id: identity.id,
+      label: identity.label,
       module: normalizedModule,
       ...(installedFrom && { installedFrom }),
       updated: existingIndex >= 0,
@@ -465,14 +577,20 @@ export async function removeRuntimeEntry(
   const pkgSegment = `/node_modules/${pkgName}/`;
   const normalizedPath = isAbsolute(trimmed) || looksLikeLocalPath(trimmed) ? resolve(trimmed) : '';
 
+  const preset = lookupBuiltinRuntimePreset(trimmed);
+  const exactIdMatch = entries.some((item) => item.id === trimmed);
+  const presetIdMatch = !exactIdMatch && preset ? preset.defaultId : undefined;
   const kept: RuntimeConfigEntry[] = [];
   let removedCount = 0;
   for (const item of entries) {
-    const matches =
-      item.id === trimmed ||
-      item.module === trimmed ||
-      (normalizedPath && resolve(item.module) === normalizedPath) ||
-      item.module.replaceAll('\\', '/').includes(pkgSegment);
+    const matches = exactIdMatch
+      ? item.id === trimmed
+      : presetIdMatch !== undefined
+        ? item.id === presetIdMatch
+        : item.id === trimmed ||
+          item.module === trimmed ||
+          (normalizedPath && resolve(item.module) === normalizedPath) ||
+          item.module.replaceAll('\\', '/').includes(pkgSegment);
     if (matches) {
       removedCount++;
     } else {
@@ -506,26 +624,30 @@ export async function loadRuntimes(
   try {
     for (const entry of entries) {
       const extension = await importRuntimeExtension(entry.module);
-      if (agentIds.has(extension.id))
-        throw new Error('Duplicate runtime extension: ' + extension.id);
+      const identity = resolveRuntimeIdentity(extension, entry.options);
+      if (agentIds.has(identity.id)) throw new Error('Duplicate runtime extension: ' + identity.id);
+      const runtimeStateDir = join(state, 'runtimes', identity.id);
+      await mkdir(runtimeStateDir, { recursive: true, mode: 0o700 });
+      await chmod(runtimeStateDir, 0o700).catch(() => {});
       const binding = await extension.create({
         env: Object.freeze({ ...env }),
+        stateDir: runtimeStateDir,
         options: Object.freeze(entry.options ?? {}),
-        sessionMcp: (source) => sessionMcp(extension.id + ':' + source),
+        sessionMcp: (source) => sessionMcp(identity.id + ':' + source),
         ...(sessionProviders && {
-          providers: (source) => sessionProviders(extension.id + ':' + source),
+          providers: (source) => sessionProviders(identity.id + ':' + source),
         }),
       });
-      bindings.push({ ...binding, label: extension.label });
+      bindings.push({ ...binding, label: identity.label });
       if (
         !binding.source ||
-        binding.adapter?.agent !== extension.id ||
+        binding.adapter?.agent !== identity.id ||
         ['list', 'lookup', 'read', 'send'].some(
           (name) => typeof binding.adapter[name as keyof typeof binding.adapter] !== 'function',
         )
       )
-        throw new Error('Runtime adapter does not match its registration: ' + extension.id);
-      agentIds.add(extension.id);
+        throw new Error('Runtime adapter does not match its registration: ' + identity.id);
+      agentIds.add(identity.id);
     }
     return bindings;
   } catch (error) {

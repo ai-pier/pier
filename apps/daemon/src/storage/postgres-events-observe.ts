@@ -308,7 +308,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         [session.id],
       );
       if (capRes.rows[0]?.digest !== caps) {
-        if (capRes.rows[0])
+        if (capRes.rows[0] || detail.pendingQuestions?.length)
           await this.emitInTx(tx, batch, session, { type: 'session.capabilities' });
         await tx.query(
           `INSERT INTO ${this.tables.capabilities} (session, digest) VALUES ($1, $2)

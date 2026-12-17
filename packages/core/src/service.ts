@@ -52,11 +52,11 @@ type Scope = (session: Pick<NativeSession, 'cwd'>) => boolean;
 // across asynchronous adapter calls without sharing mutable state between concurrent turns.
 const mcpScope = new AsyncLocalStorage<SessionMcpScope>();
 export const currentSessionMcpScope = () => mcpScope.getStore();
-async function validatePermission(adapter: Adapter, mode?: string) {
+async function validatePermission(adapter: Adapter, mode?: string, nativeId?: string) {
   if (
     mode &&
     (!adapter.permissionModes ||
-      !(await adapter.permissionModes()).some((item) => item.id === mode))
+      !(await adapter.permissionModes(nativeId)).some((item) => item.id === mode))
   )
     throw new PierError('permission_mode_unavailable', '当前来源不支持此权限模式。', 409);
 }
@@ -413,8 +413,8 @@ export class PierService {
   }
 
   async sessionPermissionModes(id: string) {
-    const { adapter } = await this.authorize(id);
-    return (await adapter.permissionModes?.()) ?? [];
+    const { adapter, nativeId } = await this.authorize(id);
+    return (await adapter.permissionModes?.(nativeId)) ?? [];
   }
 
   private async creationDirectory(cwd: string) {
@@ -538,7 +538,7 @@ export class PierService {
       agent: adapter.agent,
       session: source + '.' + requestId,
       deliver: async (onStream?: (sessionId: string, update: NativeStreamUpdate) => void) => {
-        await validatePermission(adapter, settings?.permissionMode);
+        await validatePermission(adapter, settings?.permissionMode, nativeId);
         const receipt = await mcpScope.run({ requestId }, () =>
           adapter.fork!(nativeId, {
             ...(text !== undefined && { text }),
@@ -589,7 +589,7 @@ export class PierService {
           throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
         if (delivery && settings)
           throw new PierError('reply_settings_unavailable', '运行中发送不能更改本轮设置。', 409);
-        await validatePermission(adapter, settings?.permissionMode);
+        await validatePermission(adapter, settings?.permissionMode, nativeId);
         if (images?.length && !adapter.supportsImageInput)
           throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
         if (

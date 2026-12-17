@@ -35,6 +35,7 @@ import { postgresMattersTables, type PostgresMattersTables } from './store-postg
 import type {
   DelegationRow,
   DelegationTransitionPatch,
+  EscalationClaimResult,
   MatterDelegationFilter,
   MatterGrantRow,
 } from './store-types.ts';
@@ -329,80 +330,170 @@ export abstract class PostgresMattersDelegationsBase {
 
   async updateDelegation(id: string, input: UpdateDelegationInput): Promise<MatterDelegation> {
     this.ensureOpen();
-    const current = await this.requireDelegation(id);
-    const supervisor =
-      input.supervisorSessionId !== undefined
-        ? cleanRequired(input.supervisorSessionId, '主控会话 ID', 200)
-        : current.supervisorSessionId;
-    const status = input.status ?? current.status;
-    if (!delegationStatuses.includes(status)) {
-      throw new PierError('invalid_request', '托管任务状态无效。', 400);
-    }
-    if (
-      activeDelegationStatusSet.has(status) &&
-      (supervisor !== current.supervisorSessionId ||
-        !activeDelegationStatusSet.has(current.status)) &&
-      (await this.wouldCreateDelegationCycle(supervisor, current.childSessionId, id))
-    ) {
-      throw new PierError(
-        'delegation_cycle',
-        '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
-        409,
+    let completedChildSessionId: string | undefined;
+    let completedLastSummary: string | null = null;
+    await this.db.transaction(async (tx) => {
+      const rowRes = await tx.query<DelegationRow>(
+        `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
+        [id],
       );
-    }
-    const goal =
-      input.goal !== undefined
-        ? cleanRequired(input.goal, '任务目标', matterLimits.goalChars)
-        : current.goal;
-    const acceptanceCriteria =
-      input.acceptanceCriteria !== undefined
-        ? cleanOptional(input.acceptanceCriteria, '验收标准', matterLimits.acceptanceChars) || null
-        : (current.acceptanceCriteria ?? null);
-    const maxAutoRounds = clampRounds(input.maxAutoRounds, current.maxAutoRounds);
-    const autoRounds = input.resetAutoRounds ? 0 : current.autoRounds;
-    const lastSummary =
-      input.lastSummary !== undefined
-        ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
-        : (current.lastSummary ?? null);
-    let escalation: MatterEscalation | undefined = current.escalation;
-    if (input.escalation === null) escalation = undefined;
-    else if (input.escalation !== undefined) escalation = input.escalation;
-    const now = new Date().toISOString();
-    const isTerminal = status === 'completed' || status === 'cancelled';
-    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
-    const pendingCallback =
-      isTerminal || status === 'paused-by-human' ? false : current.pendingCallback;
-
-    await this.db.query(
-      `UPDATE ${this.tables.delegations}
-          SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3, status = $4,
-              auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
-              pending_callback = $9, updated_at = $10, completed_at = $11
-        WHERE id = $12`,
-      [
-        supervisor,
-        goal,
-        acceptanceCriteria,
-        status,
-        autoRounds,
-        maxAutoRounds,
-        lastSummary,
-        escalation ? JSON.stringify(escalation) : null,
-        pendingCallback,
-        now,
-        completedAt,
-        id,
-      ],
-    );
-    if (status === 'completed' && current.status !== 'completed') {
-      const childSessionId = current.childSessionId;
-      if (input.lastSummary && lastSummary) {
-        await this.recordSessionDigest(childSessionId, lastSummary);
+      const row = rowRes.rows[0];
+      if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+      const current = mapDelegation(row);
+      const supervisor =
+        input.supervisorSessionId !== undefined
+          ? cleanRequired(input.supervisorSessionId, '主控会话 ID', 200)
+          : current.supervisorSessionId;
+      const status = input.status ?? current.status;
+      if (!delegationStatuses.includes(status)) {
+        throw new PierError('invalid_request', '托管任务状态无效。', 400);
       }
-      const binding = await this.getBinding(childSessionId);
-      const openForChild = await this.listDelegations({ childSessionId, onlyOpen: true });
+      if (
+        activeDelegationStatusSet.has(status) &&
+        (supervisor !== current.supervisorSessionId ||
+          !activeDelegationStatusSet.has(current.status))
+      ) {
+        const open = await this.listDelegationsWith(tx, { onlyOpen: true });
+        if (hasDelegationCycleFromEdges(open, supervisor, current.childSessionId, id)) {
+          throw new PierError(
+            'delegation_cycle',
+            '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+            409,
+          );
+        }
+      }
+      const goal =
+        input.goal !== undefined
+          ? cleanRequired(input.goal, '任务目标', matterLimits.goalChars)
+          : current.goal;
+      const acceptanceCriteria =
+        input.acceptanceCriteria !== undefined
+          ? cleanOptional(input.acceptanceCriteria, '验收标准', matterLimits.acceptanceChars) ||
+            null
+          : (current.acceptanceCriteria ?? null);
+      const maxAutoRounds = clampRounds(input.maxAutoRounds, current.maxAutoRounds);
+      const autoRounds = input.resetAutoRounds ? 0 : current.autoRounds;
+      const lastSummary =
+        input.lastSummary !== undefined
+          ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
+          : (current.lastSummary ?? null);
+      let sanitizedInputEscalation: MatterEscalation | undefined;
+      if (input.escalation !== undefined && input.escalation !== null) {
+        const {
+          escalationRevision: _ignoredRev,
+          resolvedRequestId: _ignoredReqId,
+          resolvedTarget: _ignoredTarget,
+          resolvedOptionIndex: _ignoredOptIdx,
+          ...clientEscalation
+        } = input.escalation;
+        sanitizedInputEscalation = clientEscalation;
+      }
+      let escalation: MatterEscalation | undefined = current.escalation;
+      if (input.escalation === null) escalation = undefined;
+      else if (sanitizedInputEscalation !== undefined) {
+        escalation = {
+          ...sanitizedInputEscalation,
+          ...(current.escalation?.escalationRevision !== undefined && {
+            escalationRevision: current.escalation.escalationRevision,
+          }),
+          ...(current.escalation?.resolvedRequestId !== undefined && {
+            resolvedRequestId: current.escalation.resolvedRequestId,
+          }),
+          ...(current.escalation?.resolvedTarget !== undefined && {
+            resolvedTarget: current.escalation.resolvedTarget,
+          }),
+          ...(current.escalation?.resolvedOptionIndex !== undefined && {
+            resolvedOptionIndex: current.escalation.resolvedOptionIndex,
+          }),
+        };
+      }
+      const supervisorChanged = supervisor !== current.supervisorSessionId;
+      const optionsChanged =
+        JSON.stringify(escalation?.options ?? null) !==
+        JSON.stringify(current.escalation?.options ?? null);
+      const isNewEscalation =
+        (status === 'needs-human' && current.status !== 'needs-human') ||
+        (status === 'needs-human' &&
+          (supervisorChanged ||
+            optionsChanged ||
+            (sanitizedInputEscalation !== undefined &&
+              !sanitizedInputEscalation.resolvedAt &&
+              sanitizedInputEscalation.raisedAt !== current.escalation?.raisedAt)));
+      const clearingEscalationOnExit = status !== 'needs-human' && input.escalation === null;
+      if (
+        row.escalation_claim_request_id &&
+        (supervisorChanged ||
+          (optionsChanged && !clearingEscalationOnExit) ||
+          (status === 'needs-human' && isNewEscalation))
+      ) {
+        throw new PierError(
+          'escalation_resolve_in_progress',
+          '当前升级项正在拍板处理中，暂不可转交主控或修改拍板选项。',
+          409,
+        );
+      }
+      const escalationRevision = isNewEscalation
+        ? current.escalationRevision + 1
+        : current.escalationRevision;
+      if (isNewEscalation && escalation) {
+        const {
+          resolvedAt: _prevResolvedAt,
+          resolution: _prevResolution,
+          resolvedRequestId: _prevResolvedReqId,
+          resolvedTarget: _prevResolvedTarget,
+          resolvedOptionIndex: _prevResolvedOptIdx,
+          ...freshEscalation
+        } = escalation;
+        escalation = { ...freshEscalation, escalationRevision };
+      }
+      const clearClaim = isNewEscalation || status !== 'needs-human';
+      const now = new Date().toISOString();
+      const isTerminal = status === 'completed' || status === 'cancelled';
+      const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+      const pendingCallback =
+        isTerminal || status === 'paused-by-human' ? false : current.pendingCallback;
+
+      await tx.query(
+        `UPDATE ${this.tables.delegations}
+            SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3, status = $4,
+                auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
+                escalation_revision = $9,
+                escalation_claim_request_id = CASE WHEN $10 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $11, updated_at = $12, completed_at = $13
+          WHERE id = $14`,
+        [
+          supervisor,
+          goal,
+          acceptanceCriteria,
+          status,
+          autoRounds,
+          maxAutoRounds,
+          lastSummary,
+          escalation ? JSON.stringify(escalation) : null,
+          escalationRevision,
+          clearClaim,
+          pendingCallback,
+          now,
+          completedAt,
+          id,
+        ],
+      );
+      if (status === 'completed' && current.status !== 'completed') {
+        completedChildSessionId = current.childSessionId;
+        completedLastSummary = input.lastSummary ? lastSummary : null;
+      }
+    });
+    if (completedChildSessionId) {
+      if (completedLastSummary) {
+        await this.recordSessionDigest(completedChildSessionId, completedLastSummary);
+      }
+      const binding = await this.getBinding(completedChildSessionId);
+      const openForChild = await this.listDelegations({
+        childSessionId: completedChildSessionId,
+        onlyOpen: true,
+      });
       if (binding?.role === 'member' && !openForChild.length) {
-        await this.updateSessionIndex(childSessionId, { workState: 'done' });
+        await this.updateSessionIndex(completedChildSessionId, { workState: 'done' });
       }
     }
     this.touch();
@@ -414,41 +505,289 @@ export abstract class PostgresMattersDelegationsBase {
     patch: DelegationTransitionPatch,
   ): Promise<MatterDelegation | undefined> {
     this.ensureOpen();
-    const current = await this.getDelegation(id);
-    if (!current) return undefined;
-    const status = patch.status ?? current.status;
-    const autoRounds = patch.autoRounds ?? current.autoRounds;
-    const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
-    const lastSummary =
-      patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
-    let escalation = current.escalation;
-    if (patch.escalation === null) escalation = undefined;
-    else if (patch.escalation !== undefined) escalation = patch.escalation;
-    const pendingCallback =
-      patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
-    const now = new Date().toISOString();
-    const isTerminal = status === 'completed' || status === 'cancelled';
-    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
-    const res = await this.db.query<DelegationRow>(
+    const updated = await this.db.transaction(async (tx) => {
+      const rowRes = await tx.query<DelegationRow>(
+        `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const row = rowRes.rows[0];
+      if (!row) return undefined;
+      const current = mapDelegation(row);
+      const status = patch.status ?? current.status;
+      const autoRounds = patch.autoRounds ?? current.autoRounds;
+      const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
+      const lastSummary =
+        patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
+      let escalation = current.escalation;
+      if (patch.escalation === null) escalation = undefined;
+      else if (patch.escalation !== undefined) escalation = patch.escalation;
+      const escalationRevision = patch.bumpEscalationRevision
+        ? current.escalationRevision + 1
+        : current.escalationRevision;
+      if (patch.bumpEscalationRevision && escalation) {
+        escalation = { ...escalation, escalationRevision };
+      }
+      const clearClaim = Boolean(patch.bumpEscalationRevision) || status !== 'needs-human';
+      const pendingCallback =
+        patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
+      const now = new Date().toISOString();
+      const isTerminal = status === 'completed' || status === 'cancelled';
+      const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+      const res = await tx.query<DelegationRow>(
+        `UPDATE ${this.tables.delegations}
+            SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
+                escalation_json = $5, escalation_revision = $6,
+                escalation_claim_request_id = CASE WHEN $7 THEN NULL ELSE escalation_claim_request_id END,
+                pending_callback = $8, updated_at = $9, completed_at = $10
+          WHERE id = $11
+         RETURNING *`,
+        [
+          status,
+          autoRounds,
+          lastChildActivity,
+          lastSummary,
+          escalation ? JSON.stringify(escalation) : null,
+          escalationRevision,
+          clearClaim,
+          pendingCallback,
+          now,
+          completedAt,
+          id,
+        ],
+      );
+      return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+    });
+    if (updated) this.touch();
+    return updated;
+  }
+
+  async claimEscalationResolution(
+    id: string,
+    input: {
+      escalationRevision: number;
+      optionIndex: number;
+      target: 'child' | 'supervisor';
+      requestId: string;
+    },
+  ): Promise<EscalationClaimResult> {
+    this.ensureOpen();
+    const claimToken = JSON.stringify({
+      requestId: input.requestId,
+      target: input.target,
+      optionIndex: input.optionIndex,
+    });
+    return this.db.transaction(async (tx) => {
+      const rowRes = await tx.query<DelegationRow>(
+        `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const row = rowRes.rows[0];
+      if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+      const delegation = mapDelegation(row);
+      if (delegation.escalation?.resolvedRequestId === input.requestId) {
+        if (
+          delegation.escalationRevision !== input.escalationRevision ||
+          delegation.escalation.resolvedTarget !== input.target ||
+          delegation.escalation.resolvedOptionIndex !== input.optionIndex
+        ) {
+          throw new PierError('request_conflict', '该请求标识已用于不同的拍板参数。', 409);
+        }
+        return {
+          kind: 'already_resolved' as const,
+          alreadyResolved: true as const,
+          delegation,
+          optionText: delegation.escalation.resolution ?? '',
+        };
+      }
+      if (delegation.status !== 'needs-human') {
+        throw new PierError(
+          'escalation_already_resolved',
+          '该升级项已处理或当前不在待拍板状态。',
+          409,
+        );
+      }
+      if (delegation.escalationRevision !== input.escalationRevision) {
+        throw new PierError('escalation_revision_mismatch', '升级版本已变更，请刷新后重试。', 409);
+      }
+      const options = delegation.escalation?.options;
+      if (
+        !Array.isArray(options) ||
+        !Number.isInteger(input.optionIndex) ||
+        input.optionIndex < 0 ||
+        input.optionIndex >= options.length ||
+        !options[input.optionIndex]?.trim()
+      ) {
+        throw new PierError('invalid_request', '拍板选项索引无效。', 400);
+      }
+      const optionText = options[input.optionIndex].trim();
+      if (row.escalation_claim_request_id) {
+        let existingClaim:
+          | { requestId?: string; target?: string; optionIndex?: number }
+          | undefined;
+        try {
+          existingClaim = JSON.parse(row.escalation_claim_request_id) as {
+            requestId?: string;
+            target?: string;
+            optionIndex?: number;
+          };
+        } catch {
+          existingClaim = { requestId: row.escalation_claim_request_id };
+        }
+        const claimedRequestId = existingClaim.requestId ?? row.escalation_claim_request_id;
+        const claimedTarget: 'child' | 'supervisor' =
+          existingClaim.target === 'supervisor'
+            ? 'supervisor'
+            : existingClaim.target === 'child'
+              ? 'child'
+              : input.target;
+        const claimedOptionIndex =
+          typeof existingClaim.optionIndex === 'number' &&
+          Number.isInteger(existingClaim.optionIndex) &&
+          existingClaim.optionIndex >= 0 &&
+          existingClaim.optionIndex < options.length
+            ? existingClaim.optionIndex
+            : input.optionIndex;
+        if (
+          claimedRequestId === input.requestId &&
+          (claimedTarget !== input.target || claimedOptionIndex !== input.optionIndex)
+        ) {
+          throw new PierError('request_conflict', '该请求标识已用于不同的拍板参数。', 409);
+        }
+        const claimedOptionText = options[claimedOptionIndex]?.trim() || optionText;
+        return {
+          kind: 'existing_claim' as const,
+          alreadyResolved: false as const,
+          delegation,
+          claim: {
+            requestId: claimedRequestId,
+            target: claimedTarget,
+            optionIndex: claimedOptionIndex,
+            optionText: claimedOptionText,
+          },
+        };
+      }
+      const claimRes = await tx.query(
+        `UPDATE ${this.tables.delegations}
+            SET escalation_claim_request_id = $1
+          WHERE id = $2
+            AND status = 'needs-human'
+            AND escalation_revision = $3
+            AND escalation_claim_request_id IS NULL`,
+        [claimToken, id, input.escalationRevision],
+      );
+      if ((claimRes.rowCount ?? 0) !== 1) {
+        throw new PierError(
+          'escalation_resolve_in_progress',
+          '已有拍板操作正在处理中，请勿重复提交。',
+          409,
+        );
+      }
+      return { kind: 'claimed' as const, alreadyResolved: false as const, delegation, optionText };
+    });
+  }
+
+  async releaseEscalationClaim(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+    target: 'child' | 'supervisor',
+    optionIndex: number,
+  ): Promise<void> {
+    this.ensureOpen();
+    const claimToken = JSON.stringify({ requestId, target, optionIndex });
+    await this.db.query(
       `UPDATE ${this.tables.delegations}
-          SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
-              escalation_json = $5, pending_callback = $6, updated_at = $7, completed_at = $8
-        WHERE id = $9
-       RETURNING *`,
-      [
-        status,
-        autoRounds,
-        lastChildActivity,
-        lastSummary,
-        escalation ? JSON.stringify(escalation) : null,
-        pendingCallback,
-        now,
-        completedAt,
-        id,
-      ],
+          SET escalation_claim_request_id = NULL
+        WHERE id = $1 AND escalation_revision = $2 AND escalation_claim_request_id = $3`,
+      [id, escalationRevision, claimToken],
     );
-    this.touch();
-    return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+  }
+
+  async completeEscalationResolution(
+    id: string,
+    input: {
+      escalationRevision: number;
+      requestId: string;
+      target: 'child' | 'supervisor';
+      optionIndex: number;
+      optionText: string;
+    },
+  ): Promise<{ delegation: MatterDelegation; settled: boolean }> {
+    this.ensureOpen();
+    const claimToken = JSON.stringify({
+      requestId: input.requestId,
+      target: input.target,
+      optionIndex: input.optionIndex,
+    });
+    const outcome = await this.db.transaction(async (tx) => {
+      const rowRes = await tx.query<DelegationRow>(
+        `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const row = rowRes.rows[0];
+      if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+      const current = mapDelegation(row);
+      if (
+        current.escalation?.resolvedRequestId === input.requestId &&
+        current.escalationRevision === input.escalationRevision &&
+        current.escalation.resolvedTarget === input.target &&
+        current.escalation.resolvedOptionIndex === input.optionIndex
+      ) {
+        return { delegation: current, settled: false };
+      }
+      const now = new Date().toISOString();
+      const escalation: MatterEscalation = current.escalation
+        ? {
+            ...current.escalation,
+            escalationRevision: input.escalationRevision,
+            resolvedAt: now,
+            resolution: input.optionText,
+            resolvedRequestId: input.requestId,
+            resolvedTarget: input.target,
+            resolvedOptionIndex: input.optionIndex,
+          }
+        : {
+            reason: current.lastSummary ?? '',
+            raisedBy: 'system',
+            raisedAt: now,
+            escalationRevision: input.escalationRevision,
+            resolvedAt: now,
+            resolution: input.optionText,
+            resolvedRequestId: input.requestId,
+            resolvedTarget: input.target,
+            resolvedOptionIndex: input.optionIndex,
+          };
+      const res = await tx.query<DelegationRow>(
+        `UPDATE ${this.tables.delegations}
+            SET status = 'active',
+                auto_rounds = 0,
+                pending_callback = FALSE,
+                last_summary = $1,
+                escalation_json = $2,
+                escalation_claim_request_id = NULL,
+                updated_at = $3,
+                completed_at = NULL
+          WHERE id = $4
+            AND status = 'needs-human'
+            AND escalation_revision = $5
+            AND escalation_claim_request_id = $6
+         RETURNING *`,
+        [
+          `人工已拍板：${input.optionText}`,
+          JSON.stringify(escalation),
+          now,
+          id,
+          input.escalationRevision,
+          claimToken,
+        ],
+      );
+      if (!res.rows[0]) {
+        throw new PierError('escalation_already_resolved', '该升级项状态已变更。', 409);
+      }
+      return { delegation: mapDelegation(res.rows[0]), settled: true };
+    });
+    if (outcome.settled) this.touch();
+    return outcome;
   }
 
   async deleteDelegation(id: string): Promise<boolean> {
@@ -481,6 +820,7 @@ export abstract class PostgresMattersDelegationsBase {
           `UPDATE ${this.tables.delegations}
               SET status = 'cancelled',
                   pending_callback = FALSE,
+                  escalation_claim_request_id = NULL,
                   last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
                   updated_at = $1,
                   completed_at = COALESCE(completed_at, $1)

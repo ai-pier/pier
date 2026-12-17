@@ -89,6 +89,8 @@ export type DelegationRow = {
   last_child_activity: string | null;
   last_summary: string | null;
   escalation_json: string | null;
+  escalation_revision?: number | string;
+  escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
   created_at: string;
   updated_at: string;
@@ -110,8 +112,34 @@ export interface DelegationTransitionPatch {
   lastChildActivity?: MatterDelegation['lastChildActivity'];
   lastSummary?: string;
   escalation?: MatterEscalation | null;
+  bumpEscalationRevision?: boolean;
   pendingCallback?: boolean;
 }
+
+export type EscalationClaimResult =
+  | {
+      kind: 'already_resolved';
+      alreadyResolved: true;
+      delegation: MatterDelegation;
+      optionText: string;
+    }
+  | {
+      kind: 'claimed';
+      alreadyResolved: false;
+      delegation: MatterDelegation;
+      optionText: string;
+    }
+  | {
+      kind: 'existing_claim';
+      alreadyResolved: false;
+      delegation: MatterDelegation;
+      claim: {
+        requestId: string;
+        target: 'child' | 'supervisor';
+        optionIndex: number;
+        optionText: string;
+      };
+    };
 
 export interface MatterMemoryStoreLike {
   list(matterId: string): MaybePromise<MatterMemoryEntry[]>;
@@ -191,6 +219,32 @@ export interface MattersStoreLike {
     id: string,
     patch: DelegationTransitionPatch,
   ): MaybePromise<MatterDelegation | undefined>;
+  claimEscalationResolution(
+    id: string,
+    input: {
+      escalationRevision: number;
+      optionIndex: number;
+      target: 'child' | 'supervisor';
+      requestId: string;
+    },
+  ): MaybePromise<EscalationClaimResult>;
+  releaseEscalationClaim(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+    target: 'child' | 'supervisor',
+    optionIndex: number,
+  ): MaybePromise<void>;
+  completeEscalationResolution(
+    id: string,
+    input: {
+      escalationRevision: number;
+      requestId: string;
+      target: 'child' | 'supervisor';
+      optionIndex: number;
+      optionText: string;
+    },
+  ): MaybePromise<{ delegation: MatterDelegation; settled: boolean }>;
   deleteDelegation(id: string): MaybePromise<boolean>;
   workspaceSnapshot(): MaybePromise<MatterWorkspaceSnapshot>;
 }

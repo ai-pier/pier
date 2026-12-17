@@ -53,4 +53,16 @@ export const bundledPluginDisplay = {
     zh: '按 5 段 Cron 表达式或定时触发自动派发与唤醒会话。',
     en: 'Schedule recurring cron jobs and one-shot session triggers.',
   },
+  notify: {
+    name: 'Notify',
+    icon: 'bell',
+    zh: '防打扰主动触达与移动闭环（PWA 推送与飞书长连接交互卡片）。',
+    en: 'Proactive notifications and mobile decision loop via Web Push and Feishu cards.',
+  },
+  sync: {
+    name: 'Sync',
+    icon: 'refresh',
+    zh: '跨设备双向同步记忆、技能、规则与 MCP 配置，零污染局部写入并支持一键回滚。',
+    en: 'Bidirectional cross-device sync for memories, skills, rules and MCP configs with lossless rollback.',
+  },
 } as const;

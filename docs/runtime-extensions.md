@@ -4,11 +4,11 @@
 
 Pier 在每台设备启动时加载该设备启用的运行时。汇总中心使用配对节点发布的来源、目录和能力请求原设备读写，中心可以只运行主程序。
 
-| 仓库                                                                          | 职责                                                                              |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | 工作区、CLI、SDK、运行时契约、设备路由和会话投递登记                              |
-| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | Codex CLI、Claude Code、Agy CLI、Agy App（含 Sidecar 桥接）与可复用的兼容历史处理 |
-| 自定义 / 私有扩展                                                             | 由开发者或企业按需单独发布的运行时扩展及其认证、权限和进程登记                    |
+| 仓库                                                                          | 职责                                                                                                                                    |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| [`ai-pier/pier`](https://github.com/ai-pier/pier)                             | 工作区、CLI、SDK、运行时契约、设备路由和会话投递登记                                                                                    |
+| [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | Codex CLI、Claude Code、Agy CLI、Agy App（含 Sidecar 桥接）、通用 ACP（Gemini CLI / OpenCode / 自定义 ACP Agent）与可复用的兼容历史处理 |
+| 自定义 / 私有扩展                                                             | 由开发者或企业按需单独发布的运行时扩展及其认证、权限和进程登记                                                                          |
 
 ## 安装
 
@@ -16,9 +16,10 @@ Pier 在每台设备启动时加载该设备启用的运行时。汇总中心使
 
 ```sh
 # 使用内置简称一键安装并写入 runtimes.json（自动隔离安装在状态目录下，无需 sudo）
-pier runtime add codex claude agy agy-app
+pier runtime add codex claude agy agy-app gemini opencode
 
-# 也可传入完整 npm 包名、本地 .tgz 压缩包或自定义 ESM 入口绝对路径
+# 也可接入任意自定义 ACP Agent，或传入完整 npm 包名、本地 .tgz 压缩包、自定义 ESM 入口绝对路径
+pier runtime add acp --options '{"id":"team-agent","label":"Team Agent","command":"/opt/team/bin/agent","args":["--acp"]}'
 pier runtime add @ai-pier/runtime-codex --options '{"profile":"/home/me/.codex"}'
 pier runtime add /abs/path/to/my-runtime/index.js
 
@@ -32,7 +33,7 @@ pier runtime remove codex
 
 ### 方式二：离线一键安装器 / 手动维护 `runtimes.json`
 
-使用离线一键安装器时，把所需的 `ai-pier-runtime-*.tgz` 放在 `install.sh` 旁边；如需同时自动注册自定义私有 scope 的扩展包（例如 `@my-org/runtime-*`），可设置 `PIER_EXTRA_RUNTIME_SCOPES=@my-org`。只处理其他设备会话的中心可只安装 `@ai-pier/cli`。每个采集节点装自己需要的运行时。
+使用离线一键安装器时，把所需的零配置运行时包（如 `codex`、`claude`、`agy`、`agy-app` 的 `ai-pier-runtime-*.tgz`）放在 `install.sh` 旁边；如需同时自动注册自定义私有 scope 的扩展包（例如 `@my-org/runtime-*`），可设置 `PIER_EXTRA_RUNTIME_SCOPES=@my-org`。注意：`ai-pier-runtime-acp-*.tgz` 必须显式配置 `options`（如 `{"preset":"gemini"}`），请勿直接放到 `install.sh` 同目录自动注册；离线环境请在安装后执行 `pier runtime add /abs/path/ai-pier-runtime-acp-<ver>.tgz --options '{"preset":"gemini"}'` 或在 `runtimes.json` 中显式配置（已安装该包或可联网环境可直接使用 `pier runtime add gemini` / `opencode`）。只处理其他设备会话的中心可只安装 `@ai-pier/cli`。每个采集节点装自己需要的运行时。
 
 手动配置时，可在状态目录中的 `runtimes.json` 填入已安装扩展入口的绝对路径（自定义路径用 `PIER_RUNTIME_CONFIG`）：
 
@@ -44,6 +45,10 @@ pier runtime remove codex
   },
   {
     "module": "/path/to/ai-pier-extensions/dist/claude/index.js"
+  },
+  {
+    "module": "/path/to/ai-pier-extensions/dist/acp/index.js",
+    "options": { "preset": "gemini" }
   }
 ]
 ```
@@ -54,16 +59,17 @@ pier runtime remove codex
 
 ## 官方运行时能力对齐（`v0.11`）
 
-4 大官方运行时（`@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`）已完成核心控制与时间线语义对齐：
+5 大官方运行时包（`@ai-pier/runtime-codex`、`@ai-pier/runtime-claude`、`@ai-pier/runtime-agy`、`@ai-pier/runtime-agy-app`、`@ai-pier/runtime-acp`）已完成核心控制与时间线语义对齐：
 
-| 运行时包                   | `v0.11` 关键能力对齐                                                                                                             |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `@ai-pier/runtime-codex`   | 新增标准 **`read-only`** 权限模式（与服务端 `maxPermissionMode` 只读权限上限锁和最低只读权限层级对齐），支持零消息 `thread/fork` |
-| `@ai-pier/runtime-claude`  | 支持 `plan` / `ask` / `auto` / `full-access` 权限模式、带首条指令的 `--resume --fork-session` 与代理通道隔离注入                 |
-| `@ai-pier/runtime-agy`     | 支持原生 ACP **`session/fork`**（无损分叉会话，兼容只读 Fork 与权限锁）、流式增量、图片输入与动态 MCP                            |
-| `@ai-pier/runtime-agy-app` | 开箱只读发现；启用内置 Sidecar `agentapi` 桥接后支持续聊、新建、图片落盘传递与跨会话 MCP                                         |
+| 运行时包                   | `v0.11` 关键能力对齐                                                                                                              |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `@ai-pier/runtime-codex`   | 新增标准 **`read-only`** 权限模式（与服务端 `maxPermissionMode` 只读权限上限锁和最低只读权限层级对齐），支持零消息 `thread/fork`  |
+| `@ai-pier/runtime-claude`  | 支持 `plan` / `ask` / `auto` / `full-access` 权限模式、带首条指令的 `--resume --fork-session` 与代理通道隔离注入                  |
+| `@ai-pier/runtime-agy`     | 支持原生 ACP **`session/fork`**（无损分叉会话，兼容只读 Fork 与权限锁）、流式增量、图片输入与动态 MCP                             |
+| `@ai-pier/runtime-agy-app` | 开箱只读发现；启用内置 Sidecar `agentapi` 桥接后支持续聊、新建、图片落盘传递与跨会话 MCP                                          |
+| `@ai-pier/runtime-acp`     | 通用 stdio ACP 适配器，支持 `gemini` / `opencode` 简称一键接入（`pier runtime add gemini opencode`）及自定义 ACP Agent 多实例挂载 |
 
-- **4 大运行时统一时间线语义**：所有官方适配器统一按 `@ai-pier/core` 时间线契约输出消息——支持**图文同气泡**连贯展示，并精准区分 `phase: 'commentary'`（过程思考/旁白，折叠归入「已工作」过程步骤）与 `phase: 'final_answer'`（顶层正式回复；同一 `turnId` 下包含多段 `final_answer` 或后台任务唤醒回复时，自动按段独立顶层直显，不再被折叠吞没）。
+- **官方运行时统一时间线语义**：所有官方适配器统一按 `@ai-pier/core` 时间线契约输出消息——支持**图文同气泡**连贯展示，并精准区分 `phase: 'commentary'`（过程思考/旁白，折叠归入「已工作」过程步骤）与 `phase: 'final_answer'`（顶层正式回复；同一 `turnId` 下包含多段 `final_answer` 或后台任务唤醒回复时，自动按段独立顶层直显，不再被折叠吞没）。
 
 ## 编写扩展
 
@@ -97,8 +103,8 @@ export default {
 
 [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) 通过 `.github/workflows/release.yml` 基于 npmjs **GitHub Actions OIDC Trusted Publishing**（带 `--provenance`）自动发包，任意拥有该仓库 `write` 权限的协作者合入 `main` 后均可自助触发（无需 `npm login`、Token 或 2FA）：
 
-- **单包 / 全量 Tag**：推送 `codex-v<semver>`、`claude-v<semver>`、`agy-v<semver>`、`agy-app-v<semver>` 分别发布对应扩展包，或推送 `v<semver>` 以同一版本号发布全部 4 个包（正式版入 `latest`，含 `-rc.1`/`-beta.1` 的预发布版入 `next`，已发布版本自动幂等跳过）。
-- **手动触发与演练**：执行 `gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false`（设 `dry_run=true` 可先跑全套校验与 `--dry-run`）。
+- **单包 / 全量 Tag**：推送 `codex-v<semver>`、`claude-v<semver>`、`agy-v<semver>`、`agy-app-v<semver>`、`acp-v<semver>` 分别发布对应扩展包，或推送 `v<semver>` 以同一版本号发布全部 5 个包（正式版入 `latest`，含 `-rc.1`/`-beta.1` 的预发布版入 `next`，已发布版本自动幂等跳过）。
+- **手动触发与演练**：执行 `gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false`（设 `dry_run=true` 可先跑全套校验与 `--dry-run`）。
 - **联动顺序与并发限制**：涉及 `@ai-pier/core` 契约变更时，请**先合入并发布主仓 `ai-pier/pier`**，再触发扩展仓发布；多包独立发版时请**逐个或每次最多 2 个**触发，避免触发 GitHub 单次推 > 3 个 tag 抑制或 `concurrency` 队列取消中间任务。
 
 完整双仓发包命令、队列说明与全新包名首次绑定（Bootstrap）步骤见[开发、测试与免密发布](./development.md#免密发布与协作者自助发包)。

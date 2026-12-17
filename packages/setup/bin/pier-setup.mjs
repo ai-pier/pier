@@ -16,8 +16,10 @@ import { delimiter as pathDelimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_FALLBACK_RUNTIMES = ['codex', 'claude', 'agy-app'];
-export const DETECTABLE_RUNTIMES = ['codex', 'claude', 'agy-app', 'agy'];
+export const DETECTABLE_RUNTIMES = ['codex', 'claude', 'agy-app', 'agy', 'gemini', 'opencode'];
+export const ACP_PRESET_RUNTIMES = ['gemini', 'opencode'];
 export const DEFAULT_PLUGINS = ['matters', 'terminal', 'preview'];
+const ACP_PRESET_RUNTIME_SET = new Set(ACP_PRESET_RUNTIMES);
 
 const VALUE_FLAGS = new Set([
   '--hub',
@@ -71,7 +73,7 @@ export function formatHelp(version = '0.1.0') {
     '  --token <token>         Host auth Bearer token for direct enrollment (requires --hub)',
     '  --name <name>           Custom display name for this device',
     '  --pin <sha256>          Optional HTTPS certificate SHA-256 fingerprint',
-    '  --runtimes <csv>        Override auto-detected runtimes (e.g. codex,claude,agy-app)',
+    '  --runtimes <csv>        Override auto-detected runtimes (e.g. codex,claude,agy-app,gemini,opencode)',
     '  --no-auto-runtimes      Skip automatic local runtime detection & registration',
     '  --plugins <csv>         Override default plugins (default: matters,terminal,preview)',
     '  --no-plugins            Skip installing recommended official plugins',
@@ -347,6 +349,15 @@ export function detectLocalRuntimes(options = {}) {
     detected.push('agy');
   }
 
+  // Only detect Gemini CLI and OpenCode by executable presence (avoid ~/.gemini collision with Antigravity).
+  if (commandExists('gemini')) {
+    detected.push('gemini');
+  }
+
+  if (commandExists('opencode')) {
+    detected.push('opencode');
+  }
+
   if (options.autoRuntimes === false) {
     return { detected, selected: [], source: 'disabled' };
   }
@@ -364,6 +375,75 @@ export function detectLocalRuntimes(options = {}) {
     detected: [],
     selected: [...DEFAULT_FALLBACK_RUNTIMES],
     source: 'fallback',
+  };
+}
+
+function runtimeShorthandBase(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || trimmed.startsWith('@') || trimmed.includes('/') || trimmed.includes('\\')) {
+    return '';
+  }
+  const at = trimmed.indexOf('@');
+  return (at > 0 ? trimmed.slice(0, at) : trimmed).toLowerCase();
+}
+
+export function parseSupportedRuntimeShorthands(helpText) {
+  const supported = new Set();
+  if (typeof helpText !== 'string' || !helpText) return supported;
+  // Normalize wrapped lines from CLI help output before extracting the shorthand list.
+  const collapsed = helpText.replace(/\s+/g, ' ');
+  const match =
+    collapsed.match(/支持简称\s+([^、）)]+)/) ?? collapsed.match(/shorthands?:?\s+([^,)]+)/i);
+  if (!match) return supported;
+  for (const token of match[1].split(/[\/,\s]+/)) {
+    const normalized = token.trim().toLowerCase();
+    if (normalized) supported.add(normalized);
+  }
+  return supported;
+}
+
+export function filterRuntimePlanForCli(runtimePlan, supportedShorthands) {
+  const warnings = [];
+  const rejected = [];
+  const kept = [];
+
+  for (const runtime of runtimePlan.selected) {
+    const base = runtimeShorthandBase(runtime);
+    if (ACP_PRESET_RUNTIME_SET.has(base) && !supportedShorthands.has(base)) {
+      if (runtimePlan.source === 'auto') {
+        warnings.push(
+          `Runtime "${runtime}" was detected locally, but the installed @ai-pier/cli does not support the "${base}" shorthand yet; skipped to avoid installing an unrelated npm package. Upgrade @ai-pier/cli to enable it.`,
+        );
+      } else {
+        rejected.push(runtime);
+        warnings.push(
+          `Runtime "${runtime}" cannot be registered because the installed @ai-pier/cli does not support the "${base}" shorthand; upgrade @ai-pier/cli to enable it.`,
+        );
+      }
+      continue;
+    }
+    kept.push(runtime);
+  }
+
+  if (runtimePlan.source === 'auto' && kept.length === 0 && runtimePlan.selected.length > 0) {
+    const fallback = [...DEFAULT_FALLBACK_RUNTIMES];
+    return {
+      source: 'fallback',
+      detected: runtimePlan.detected,
+      selected: fallback,
+      toRegister: fallback,
+      rejected,
+      warnings,
+    };
+  }
+
+  return {
+    source: runtimePlan.source,
+    detected: runtimePlan.detected,
+    selected: runtimePlan.source === 'flag' ? [...runtimePlan.selected] : kept,
+    toRegister: kept,
+    rejected,
+    warnings,
   };
 }
 
@@ -842,10 +922,32 @@ export function runSetupCli(argv = process.argv.slice(2), env = process.env, dep
     const failedPlugins = [];
     let skillSynced = false;
 
+    let effectiveRuntimePlan = {
+      ...runtimePlan,
+      toRegister: [...runtimePlan.selected],
+    };
+
     if (!isOffline) {
-      if (runtimePlan.selected.length > 0) {
-        logProgress(`Registering native Agent runtimes (${runtimePlan.selected.join(', ')})…`);
-        for (const runtime of runtimePlan.selected) {
+      const needsAcpShorthandCheck = runtimePlan.selected.some((runtime) =>
+        ACP_PRESET_RUNTIME_SET.has(runtimeShorthandBase(runtime)),
+      );
+      if (needsAcpShorthandCheck) {
+        const helpRes = runPier(['runtime', 'add', '--help']);
+        const supportedShorthands =
+          !helpRes.error && helpRes.status === 0
+            ? parseSupportedRuntimeShorthands(`${helpRes.stdout ?? ''}\n${helpRes.stderr ?? ''}`)
+            : new Set();
+        const filtered = filterRuntimePlanForCli(runtimePlan, supportedShorthands);
+        effectiveRuntimePlan = filtered;
+        warnings.push(...filtered.warnings);
+        failedRuntimes.push(...filtered.rejected);
+      }
+
+      if (effectiveRuntimePlan.toRegister.length > 0) {
+        logProgress(
+          `Registering native Agent runtimes (${effectiveRuntimePlan.toRegister.join(', ')})…`,
+        );
+        for (const runtime of effectiveRuntimePlan.toRegister) {
           const rtArgs = ['runtime', 'add', runtime];
           if (parsed.registry) rtArgs.push('--registry', parsed.registry);
           const res = runPier(rtArgs);
@@ -979,9 +1081,9 @@ export function runSetupCli(argv = process.argv.slice(2), env = process.env, dep
       headless,
       mode,
       runtimes: {
-        source: isOffline ? 'offline' : runtimePlan.source,
-        detected: runtimePlan.detected,
-        selected: isOffline ? [] : runtimePlan.selected,
+        source: isOffline ? 'offline' : effectiveRuntimePlan.source,
+        detected: effectiveRuntimePlan.detected,
+        selected: isOffline ? [] : effectiveRuntimePlan.selected,
         registered: registeredRuntimes,
         failed: failedRuntimes,
       },

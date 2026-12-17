@@ -66,7 +66,12 @@ export async function emitTransition(
     type,
     ...ids,
     ...(matter?.ownerId && { ownerId: matter.ownerId }),
-    payload: { ...payload, status: d.status, ...(trigger && { trigger }) },
+    payload: {
+      ...payload,
+      status: d.status,
+      ...(type === 'delegation.escalated' && { escalationRevision: d.escalationRevision }),
+      ...(trigger && { trigger }),
+    },
   });
 }
 

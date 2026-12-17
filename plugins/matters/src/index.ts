@@ -12,8 +12,11 @@ import {
   resolveInheritedPermissionMode,
   type Agent,
   type AttentionItem,
+  type Detail,
+  type Operation,
   type PermissionMode,
   type PierMcpAccess,
+  type Receipt,
   type ReplySettings,
 } from '@ai-pier/core';
 import {
@@ -48,6 +51,7 @@ import {
   type MatterContextSnapshot,
   type MatterDelegation,
   type MatterMemberSummary,
+  type ResolveDelegationEscalationInput,
   type UpdateDelegationInput,
   type UpdateMatterInput,
   type UpsertMatterMemoryInput,
@@ -319,7 +323,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               supervisorSessionId: delegation.supervisorSessionId,
               childSessionId: delegation.childSessionId,
               status: delegation.status,
-              ...(delegation.escalation?.options && { options: delegation.escalation.options }),
+              escalationRevision: delegation.escalationRevision,
+              options: delegation.escalation?.options ?? [],
             },
           });
         }
@@ -618,6 +623,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         };
       }
 
+      const supportsServerEscalationResolve =
+        typeof host.captureSubject === 'function' && typeof host.requestAs === 'function';
+      // Tracks each in-flight child resolve requestId's pre-send event sequence so late receipt
+      // reconciliation never misclassifies historical pre-send idle state as post-send completion.
+      const pendingClaimSeqBeforeSend = new Map<string, number>();
+
       // 4. Mount REST routes inside Pier's authenticated /api scope (multi-tenant & MatterGrant aware).
       host.registerRoutes(
         (rawApi) => {
@@ -625,7 +636,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
           api.get('/matters/workspace', async (req) => {
             assertNoMatterGrant(req);
-            const snapshot = await store.workspaceSnapshot();
+            const snapshot = {
+              ...(await store.workspaceSnapshot()),
+              capabilities: {
+                serverEscalationResolve: supportsServerEscalationResolve,
+              },
+            };
             const principal = host.getRequestPrincipal(req);
             if (!principal || principal.role === 'admin') return snapshot;
             const visibleMatters: Matter[] = [];
@@ -1930,8 +1946,16 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                             },
                             raisedBy: { type: 'string', maxLength: 200 },
                             raisedAt: { type: 'string', maxLength: 64 },
+                            escalationRevision: { type: 'integer', minimum: 0 },
                             resolvedAt: { type: 'string', maxLength: 64 },
                             resolution: { type: 'string', maxLength: 1000 },
+                            resolvedRequestId: { type: 'string', format: 'uuid' },
+                            resolvedTarget: { type: 'string', enum: ['child', 'supervisor'] },
+                            resolvedOptionIndex: {
+                              type: 'integer',
+                              minimum: 0,
+                              maximum: matterLimits.maxEscalationOptions - 1,
+                            },
                           },
                         },
                       ],
@@ -1943,11 +1967,30 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             async (req) => {
               const previous = await store.requireDelegation(req.params.delegationId);
               await assertMatterAccess(req, 'write', await store.requireMatter(previous.matterId));
-              let delegation = await store.updateDelegation(req.params.delegationId, req.body);
+              const sanitizedBody = req.body.escalation
+                ? {
+                    ...req.body,
+                    escalation: (() => {
+                      const {
+                        escalationRevision: _ignoredRev,
+                        resolvedRequestId: _ignoredReqId,
+                        resolvedTarget: _ignoredTarget,
+                        resolvedOptionIndex: _ignoredOptIdx,
+                        ...clientEscalation
+                      } = req.body.escalation;
+                      return clientEscalation;
+                    })(),
+                  }
+                : req.body;
+              let delegation = await store.updateDelegation(req.params.delegationId, sanitizedBody);
               if (previous.status !== 'active' && delegation.status === 'active') {
                 delegation = await engine.observeDelegationResumed(previous, delegation);
               }
-              if (delegation.status !== previous.status) {
+              const escalationRevisionChanged =
+                delegation.status === 'needs-human' &&
+                (delegation.escalation?.escalationRevision ?? 0) !==
+                  (previous.escalation?.escalationRevision ?? 0);
+              if (delegation.status !== previous.status || escalationRevisionChanged) {
                 if (delegation.status === 'needs-human') {
                   await emitTransition(host, store, 'delegation.escalated', delegation);
                 } else if (delegation.status === 'completed') {
@@ -2006,6 +2049,280 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
           );
 
+          api.post<{
+            Params: { delegationId: string };
+            Body: ResolveDelegationEscalationInput;
+          }>(
+            '/matters/delegations/:delegationId/resolve',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['delegationId'],
+                  properties: { delegationId: uuidParam },
+                },
+                body: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['requestId', 'escalationRevision', 'optionIndex', 'target'],
+                  properties: {
+                    requestId: { type: 'string', format: 'uuid' },
+                    escalationRevision: { type: 'integer', minimum: 1 },
+                    optionIndex: {
+                      type: 'integer',
+                      minimum: 0,
+                      maximum: matterLimits.maxEscalationOptions - 1,
+                    },
+                    target: { type: 'string', enum: ['child', 'supervisor'] },
+                  },
+                },
+              },
+            },
+            async (req, reply) => {
+              assertNoMatterGrant(req);
+              const existing = await store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', await store.requireMatter(existing.matterId));
+              if (!supportsServerEscalationResolve) {
+                throw new PierError(
+                  'host_upgrade_required',
+                  '当前 Pier 宿主版本不支持服务端拍板，请升级 Pier 宿主后再试。',
+                  501,
+                );
+              }
+              const subject = host.captureSubject(req);
+              if (!subject) {
+                throw new PierError('forbidden', '无权执行拍板操作。', 403);
+              }
+              const { requestId, escalationRevision, optionIndex, target } = req.body;
+              // Pre-fetch child title BEFORE acquiring the atomic claim so there is no async window
+              // between claim acquisition and message delivery.
+              let prefetchedChildTitle = '';
+              if (
+                target === 'supervisor' &&
+                existing.status === 'needs-human' &&
+                existing.escalationRevision === escalationRevision
+              ) {
+                try {
+                  const childDetail = await host.requestAs<Detail>(subject, {
+                    origin: 'automation',
+                    method: 'GET',
+                    url:
+                      '/api/sessions/' + encodeURIComponent(existing.childSessionId) + '?turns=1',
+                  });
+                  prefetchedChildTitle = childDetail.session.title?.trim() || '';
+                } catch {
+                  /* Caller lacks read access or session is unavailable; fall back to opaque ID suffix. */
+                }
+              }
+              const replyUnknownClaim = (pendingClaim: {
+                requestId: string;
+                target: 'child' | 'supervisor';
+                optionIndex: number;
+              }) =>
+                reply.status(409).send({
+                  error: {
+                    code: 'delivery_unknown',
+                    message: `原拍板操作（${pendingClaim.requestId}）投递结果尚未确认，请先核对目标会话或稍后重试核对回执，系统不会自动重发。`,
+                  },
+                  requestId: pendingClaim.requestId,
+                  pendingClaim: {
+                    requestId: pendingClaim.requestId,
+                    escalationRevision,
+                    target: pendingClaim.target,
+                    optionIndex: pendingClaim.optionIndex,
+                  },
+                });
+              let claim = await store.claimEscalationResolution(existing.id, {
+                escalationRevision,
+                optionIndex,
+                target,
+                requestId,
+              });
+              if (claim.kind === 'already_resolved') {
+                return { delegation: claim.delegation, duplicate: true };
+              }
+              if (claim.kind === 'existing_claim') {
+                const pending = claim.claim;
+                let op: Operation | undefined;
+                try {
+                  op = await host.requestAs<Operation>(subject, {
+                    origin: 'automation',
+                    method: 'GET',
+                    url: '/api/operations/' + encodeURIComponent(pending.requestId),
+                  });
+                } catch (err) {
+                  if (err instanceof PierError && err.code === 'operation_not_found') {
+                    throw new PierError(
+                      'escalation_resolve_in_progress',
+                      '已有拍板操作正在处理中，请勿重复提交。',
+                      409,
+                    );
+                  }
+                  if (err instanceof PierError && err.status === 403) {
+                    throw err;
+                  }
+                  throw new PierError(
+                    'escalation_resolve_in_progress',
+                    '已有拍板操作正在处理中，请稍后重试。',
+                    409,
+                  );
+                }
+                if (op.state === 'completed') {
+                  const savedSeq = pendingClaimSeqBeforeSend.get(pending.requestId);
+                  const { delegation: resolved, settled } =
+                    await store.completeEscalationResolution(existing.id, {
+                      escalationRevision,
+                      requestId: pending.requestId,
+                      target: pending.target,
+                      optionIndex: pending.optionIndex,
+                      optionText: pending.optionText,
+                    });
+                  pendingClaimSeqBeforeSend.delete(pending.requestId);
+                  if (settled) {
+                    if (pending.target === 'child') {
+                      const baselineSeq =
+                        savedSeq ?? engine.sessionEventSequence(resolved.childSessionId);
+                      await engine.observeEscalationResolvedChild(
+                        resolved,
+                        op.receipt?.turnStatus,
+                        baselineSeq,
+                      );
+                    }
+                    host.notifyWorkspaceChange();
+                  }
+                  return {
+                    delegation: await store.requireDelegation(resolved.id),
+                    receipt: op.receipt,
+                    duplicate: true,
+                  };
+                }
+                if (op.state === 'unknown') {
+                  return replyUnknownClaim(pending);
+                }
+                if (op.state === 'submitted') {
+                  throw new PierError(
+                    'escalation_resolve_in_progress',
+                    '已有拍板操作正在处理中，请勿重复提交。',
+                    409,
+                  );
+                }
+                // op.state === 'failed': confirmed failed -> release old claim and notify workspace.
+                pendingClaimSeqBeforeSend.delete(pending.requestId);
+                await store.releaseEscalationClaim(
+                  existing.id,
+                  escalationRevision,
+                  pending.requestId,
+                  pending.target,
+                  pending.optionIndex,
+                );
+                host.notifyWorkspaceChange();
+                if (requestId === pending.requestId) {
+                  throw new PierError(
+                    'escalation_resolve_failed',
+                    op.error?.message
+                      ? `原拍板操作已确认失败（${op.error.message}），已释放占位，请重新点击选项发送。`
+                      : '原拍板操作已确认失败，已释放占位，请重新点击选项发送。',
+                    409,
+                  );
+                }
+                claim = await store.claimEscalationResolution(existing.id, {
+                  escalationRevision,
+                  optionIndex,
+                  target,
+                  requestId,
+                });
+                if (claim.kind === 'already_resolved') {
+                  return { delegation: claim.delegation, duplicate: true };
+                }
+                if (claim.kind !== 'claimed') {
+                  throw new PierError(
+                    'escalation_resolve_in_progress',
+                    '已有拍板操作正在处理中，请勿重复提交。',
+                    409,
+                  );
+                }
+              }
+              const targetSessionId =
+                target === 'child'
+                  ? claim.delegation.childSessionId
+                  : claim.delegation.supervisorSessionId;
+              const messageText =
+                target === 'child'
+                  ? `人工拍板决定：${claim.optionText}`
+                  : `关于子任务「${prefetchedChildTitle || claim.delegation.childSessionId.slice(-12)}」的拍板决定：${claim.optionText}`;
+              const seqBeforeSend =
+                target === 'child'
+                  ? engine.sessionEventSequence(claim.delegation.childSessionId)
+                  : 0;
+              if (target === 'child') {
+                pendingClaimSeqBeforeSend.set(requestId, seqBeforeSend);
+              }
+              let receipt: Receipt | undefined;
+              try {
+                receipt = await host.requestAs<Receipt>(subject, {
+                  origin: 'automation',
+                  method: 'POST',
+                  url: '/api/sessions/' + encodeURIComponent(targetSessionId) + '/messages',
+                  payload: { text: messageText, requestId },
+                });
+              } catch (error) {
+                if (error instanceof PierError && error.code === 'plugin_delivery_hook_failed') {
+                  // Native delivery already succeeded before a post-delivery hook threw; verify operation receipt and settle.
+                  let op: Operation | undefined;
+                  try {
+                    op = await host.requestAs<Operation>(subject, {
+                      origin: 'automation',
+                      method: 'GET',
+                      url: '/api/operations/' + encodeURIComponent(requestId),
+                    });
+                  } catch {
+                    throw error;
+                  }
+                  if (op?.state === 'completed') {
+                    receipt = op.receipt;
+                  } else {
+                    throw error;
+                  }
+                } else if (error instanceof PierError && error.code === 'delivery_unknown') {
+                  host.notifyWorkspaceChange();
+                  return replyUnknownClaim({ requestId, target, optionIndex });
+                } else {
+                  pendingClaimSeqBeforeSend.delete(requestId);
+                  await store.releaseEscalationClaim(
+                    existing.id,
+                    escalationRevision,
+                    requestId,
+                    target,
+                    optionIndex,
+                  );
+                  throw error;
+                }
+              }
+              pendingClaimSeqBeforeSend.delete(requestId);
+              const { delegation: resolved, settled } = await store.completeEscalationResolution(
+                existing.id,
+                {
+                  escalationRevision,
+                  requestId,
+                  target,
+                  optionIndex,
+                  optionText: claim.optionText,
+                },
+              );
+              if (settled) {
+                if (target === 'child') {
+                  await engine.observeEscalationResolvedChild(
+                    resolved,
+                    receipt?.turnStatus,
+                    seqBeforeSend,
+                  );
+                }
+                host.notifyWorkspaceChange();
+              }
+              return { delegation: await store.requireDelegation(resolved.id), receipt };
+            },
+          );
+
           api.delete<{ Params: { delegationId: string } }>(
             '/matters/delegations/:delegationId',
             {
@@ -2031,6 +2348,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         },
         {
           allowUserPrincipals: true,
+          allowRequestAs: [
+            { method: 'POST', path: '/matters/dispatch' },
+            { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
+          ],
           async authenticateRequest(rawReq) {
             if (!rawReq || typeof rawReq !== 'object') return false;
             const headers = (rawReq as { headers?: Record<string, unknown> }).headers;
@@ -2046,6 +2367,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       );
       return {
         async close() {
+          pendingClaimSeqBeforeSend.clear();
           for (const stop of unsubscribes.splice(0)) stop();
           engine.close();
           await store.close();

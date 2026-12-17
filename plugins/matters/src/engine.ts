@@ -6,6 +6,7 @@ import {
   type Activity,
   type Detail,
   type PierEvent,
+  type Receipt,
   type Session,
 } from '@ai-pier/core';
 import { selectExchanges } from '@ai-pier/core/timeline';
@@ -198,6 +199,81 @@ export class RecursiveDelegationEngine {
       lastChildActivity: 'running',
       pendingCallback: false,
     });
+  }
+
+  sessionEventSequence(sessionId: string): number {
+    return this.sessionEventSeq.get(sessionId) ?? 0;
+  }
+
+  /**
+   * Reconcile child state after resolving an escalation by sending a decision message to the child.
+   * Preserves synchronous failures/completions observed during send instead of overwriting them with running.
+   */
+  async observeEscalationResolvedChild(
+    delegation: MatterDelegation,
+    turnStatus: Receipt['turnStatus'] | undefined,
+    seqBeforeSend: number,
+  ): Promise<MatterDelegation> {
+    if (this.closed) return delegation;
+    const childId = delegation.childSessionId;
+    let terminalState: 'idle' | 'failed' | 'interrupted' | undefined =
+      turnStatus === 'failed' ? 'failed' : undefined;
+
+    const observedDuringSend = this.sessionEventSequence(childId) > seqBeforeSend;
+    const cachedState = this.activityBySession.get(childId);
+
+    if (!terminalState && observedDuringSend) {
+      if (cachedState === 'waiting-approval') {
+        const autoWake =
+          (await this.store.getMatter(delegation.matterId))?.policy.autoWakeSupervisors ?? true;
+        const updated =
+          (await this.store.transitionDelegation(delegation.id, {
+            status: 'waiting-approval',
+            lastChildActivity: 'waiting-approval',
+            pendingCallback: autoWake,
+          })) ?? delegation;
+        if (autoWake) this.scheduleFlush(updated.supervisorSessionId);
+        return updated;
+      }
+      if (isTerminalActivityState(cachedState)) {
+        terminalState = cachedState;
+      }
+    }
+
+    if (terminalState) {
+      this.activityBySession.set(childId, terminalState);
+      if (await this.store.hasOpenChildDelegations(childId)) {
+        return (
+          (await this.store.transitionDelegation(delegation.id, {
+            lastChildActivity: terminalState,
+            pendingCallback: false,
+          })) ?? delegation
+        );
+      }
+      const autoWake =
+        (await this.store.getMatter(delegation.matterId))?.policy.autoWakeSupervisors ?? true;
+      if (autoWake && delegation.autoRounds < delegation.maxAutoRounds) {
+        const updated =
+          (await this.store.transitionDelegation(delegation.id, {
+            status: 'reviewing',
+            autoRounds: delegation.autoRounds + 1,
+            lastChildActivity: terminalState,
+            pendingCallback: true,
+          })) ?? delegation;
+        this.scheduleFlush(updated.supervisorSessionId);
+        return updated;
+      }
+      return (
+        (await this.store.transitionDelegation(delegation.id, {
+          status: 'reviewing',
+          lastChildActivity: terminalState,
+          pendingCallback: false,
+        })) ?? delegation
+      );
+    }
+
+    await this.markChildRunning(delegation.id, childId);
+    return (await this.store.getDelegation(delegation.id)) ?? delegation;
   }
 
   /** Sync initial activity if a delegation is attached to an already-running child session. */
@@ -561,6 +637,7 @@ export class RecursiveDelegationEngine {
               raisedBy: 'system',
               raisedAt: new Date().toISOString(),
             },
+            bumpEscalationRevision: true,
           });
           if (escalated)
             await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
@@ -633,6 +710,7 @@ export class RecursiveDelegationEngine {
       ...(canWakeSupervisor && { autoRounds: delegation.autoRounds + 1 }),
       lastSummary: reason,
       escalation,
+      bumpEscalationRevision: true,
       pendingCallback: canWakeSupervisor,
     }))!;
     if (canWakeSupervisor) {
@@ -884,6 +962,7 @@ export class RecursiveDelegationEngine {
               raisedBy: 'system',
               raisedAt: new Date().toISOString(),
             },
+            bumpEscalationRevision: true,
           });
           if (escalated)
             await emitTransition(this.host, this.store, 'delegation.escalated', escalated);

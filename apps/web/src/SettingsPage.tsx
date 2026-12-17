@@ -165,7 +165,8 @@ export function SettingsPage({
   const current = visible.find((item) => item.id === section) ?? visible[0];
   const plugins = pick('插件', 'Plugins');
   const showPlugins =
-    onOpenPlugins && matches(pick('集成 插件管理', 'Integrations Manage plugins'));
+    onOpenPlugins &&
+    matches(pick('集成 插件管理 插件配置', 'Integrations Manage plugins Plugin settings'));
 
   return (
     <main className="workspace-page settings-page" aria-label={pick('设置', 'Settings')}>

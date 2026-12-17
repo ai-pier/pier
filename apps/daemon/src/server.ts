@@ -81,8 +81,10 @@ import type {
   PluginResourceAction,
   PluginRouteOptions,
   PluginStreamTicketOptions,
+  PluginSubject,
   PluginWebSocketHandle,
   PluginWebSocketOptions,
+  PluginWorkspaceInfo,
   PluginWorkspaceRole,
   SessionCreationHook,
   TrustedCallerSession,
@@ -756,6 +758,7 @@ export function buildServer({
     deviceName: localDeviceName,
     stateDir: journal.directory,
     plugins,
+    listRuntimeRoots: () => service.runtimeRoots(),
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);
       else app.log[level](msg);
@@ -850,11 +853,46 @@ export function buildServer({
       ...routePluginFailures,
     ];
   };
+  const watchEventUnsubscribes = new Set<() => void>();
+  const workspaceChangeListeners = new Set<(ws: PluginWorkspaceInfo) => void>();
+  let cachedWorkspaceInfo: PluginWorkspaceInfo = { id: localDeviceId, role: 'hub' };
+  let lastWorkspaceSnapshot = JSON.stringify(cachedWorkspaceInfo);
+  function applyWorkspaceInfo(joined: { id: string } | undefined, notify: boolean) {
+    if (!hub) return;
+    const next: PluginWorkspaceInfo = {
+      id: hub.store.id,
+      role: joined ? 'node' : 'hub',
+      ...(joined && { hubId: joined.id }),
+    };
+    const serialized = JSON.stringify(next);
+    cachedWorkspaceInfo = next;
+    if (serialized === lastWorkspaceSnapshot) return;
+    lastWorkspaceSnapshot = serialized;
+    if (!notify) return;
+    for (const listener of [...workspaceChangeListeners]) {
+      try {
+        listener(next);
+      } catch (err) {
+        app.log.warn(
+          { code: err instanceof PierError ? err.code : 'plugin_workspace_listener_failed' },
+          'pier.plugin.workspace_change_failed',
+        );
+      }
+    }
+  }
+  async function syncWorkspaceInfo(notify: boolean): Promise<void> {
+    if (!hub) return;
+    applyWorkspaceInfo(await hub.store.joined(), notify);
+  }
+  const unsubscribeStoreJoin = hub?.store.onJoinChange?.((joined) => {
+    applyWorkspaceInfo(joined, true);
+  });
   const extensionRouteRegistrations: Array<{
     pluginId: string;
     register: (api: unknown) => void;
     allowUserPrincipals: boolean;
     authenticateRequest?: PluginRouteOptions['authenticateRequest'];
+    allowRequestAs?: PluginRouteOptions['allowRequestAs'];
   }> = [];
   interface ActivePluginWsEntry {
     principal: PluginPrincipal;
@@ -1273,6 +1311,111 @@ export function buildServer({
     );
   }
 
+  function isInternalRequestAsOrigin(headers: Record<string, unknown>): boolean {
+    const rawSecret = headers['x-pier-internal-secret'];
+    const rawOrigin = headers['x-pier-internal-origin'];
+    if (typeof rawSecret !== 'string' || (rawOrigin !== 'human' && rawOrigin !== 'automation'))
+      return false;
+    const provided = Buffer.from(rawSecret);
+    return (
+      provided.length === internalAgentSecretBuf.length &&
+      timingSafeEqual(provided, internalAgentSecretBuf)
+    );
+  }
+
+  function isInternalAutomationRequest(headers: Record<string, unknown>): boolean {
+    const rawSecret = headers['x-pier-internal-secret'];
+    const rawOrigin = headers['x-pier-internal-origin'];
+    if (typeof rawSecret !== 'string' || rawOrigin !== 'automation') return false;
+    const provided = Buffer.from(rawSecret);
+    return (
+      provided.length === internalAgentSecretBuf.length &&
+      timingSafeEqual(provided, internalAgentSecretBuf)
+    );
+  }
+
+  const allowedRequestAsRouteTemplates = new Set<string>([
+    'GET:/api/workspace/devices',
+    'GET:/api/sessions/:id',
+    'POST:/api/sessions/:id/approvals/inspect',
+    'POST:/api/sessions/:id/approvals/decision',
+    'POST:/api/sessions/:id/questions/answer',
+    'POST:/api/sessions/:id/messages',
+    'POST:/api/workspace/sessions',
+    'GET:/api/operations/:requestId',
+    'GET:/api/attention',
+  ]);
+
+  const requestAsAllowlist: Array<{ method: string; pattern: RegExp }> = [
+    { method: 'GET', pattern: /^\/api\/workspace\/devices$/ },
+    { method: 'GET', pattern: /^\/api\/sessions\/[^/]+$/ },
+    { method: 'POST', pattern: /^\/api\/sessions\/[^/]+\/approvals\/inspect$/ },
+    { method: 'POST', pattern: /^\/api\/sessions\/[^/]+\/approvals\/decision$/ },
+    { method: 'POST', pattern: /^\/api\/sessions\/[^/]+\/questions\/answer$/ },
+    { method: 'POST', pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
+    { method: 'POST', pattern: /^\/api\/workspace\/sessions$/ },
+    { method: 'GET', pattern: /^\/api\/operations\/[^/]+$/ },
+    { method: 'GET', pattern: /^\/api\/attention$/ },
+  ];
+
+  function compilePluginRoutePattern(routeUrl: string): RegExp {
+    const escaped = routeUrl
+      .split('/')
+      .map((segment) =>
+        segment.startsWith(':') ? '[^/]+' : segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      )
+      .join('/');
+    return new RegExp('^' + escaped + '$');
+  }
+
+  function assertAllowedRequestAsRoute(method: string, rawUrl: string): string {
+    if (
+      typeof rawUrl !== 'string' ||
+      !rawUrl.startsWith('/api/') ||
+      rawUrl.startsWith('//') ||
+      /[\r\n\0\\#]/.test(rawUrl)
+    ) {
+      throw new PierError('forbidden', '此接口不在插件后台调用白名单内。', 403);
+    }
+    const rawPath = rawUrl.split('?', 1)[0];
+    if (rawPath.includes('..') || rawPath.includes('//') || /%2f|%5c/i.test(rawPath)) {
+      throw new PierError('forbidden', '此接口路径不合法或不在白名单内。', 403);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl, 'http://pier.local');
+    } catch {
+      throw new PierError('forbidden', '此接口不在插件后台调用白名单内。', 403);
+    }
+    if (parsed.origin !== 'http://pier.local') {
+      throw new PierError('forbidden', '此接口不在插件后台调用白名单内。', 403);
+    }
+    const upperMethod = method.toUpperCase();
+    const allowed = requestAsAllowlist.some(
+      (rule) => rule.method === upperMethod && rule.pattern.test(parsed.pathname),
+    );
+    if (!allowed) {
+      throw new PierError('forbidden', '此接口不在插件后台调用白名单内。', 403);
+    }
+    return parsed.pathname + parsed.search;
+  }
+
+  function compileEventTypeMatcher(types: readonly string[]): (type: string) => boolean {
+    if (!Array.isArray(types)) {
+      throw new PierError('invalid_request', 'watchEvents.types 必须是字符串数组。', 400);
+    }
+    const exact = new Set<string>();
+    const prefixes: string[] = [];
+    for (const raw of types) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const item = raw.trim();
+      if (item === '*') return () => true;
+      if (item.endsWith('*')) prefixes.push(item.slice(0, -1));
+      else exact.add(item);
+    }
+    return (type: string) => exact.has(type) || prefixes.some((prefix) => type.startsWith(prefix));
+  }
+
   async function applyRememberedPermissionMode(
     sessionId: string,
     replySelection?: ReplySettings,
@@ -1431,6 +1574,222 @@ export function buildServer({
   const extensionHost: PluginServerHost = {
     stateDir: journal.directory,
     ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
+    workspace() {
+      return cachedWorkspaceInfo;
+    },
+    onWorkspaceChange(listener) {
+      workspaceChangeListeners.add(listener);
+      return () => {
+        workspaceChangeListeners.delete(listener);
+      };
+    },
+    captureSubject(request) {
+      if (
+        !request ||
+        typeof request !== 'object' ||
+        shareGrants.has(request) ||
+        pluginAuthenticated.has(request) ||
+        assetScopedRequests.has(request)
+      ) {
+        return undefined;
+      }
+      const principal = principals.get(request);
+      if (!principal) return undefined;
+      return {
+        id: principal.id,
+        role: principal.role,
+        ...(principal.metadata !== undefined && {
+          metadata: structuredClone(principal.metadata),
+        }),
+      };
+    },
+    async requestAs<T = unknown>(
+      subject: PluginSubject,
+      input: {
+        origin: 'human' | 'automation';
+        method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+        url: string;
+        payload?: object;
+      },
+    ): Promise<T> {
+      if (
+        !subject ||
+        typeof subject !== 'object' ||
+        typeof subject.id !== 'string' ||
+        !subject.id.trim() ||
+        (subject.role !== 'admin' && subject.role !== 'user')
+      ) {
+        throw new PierError('invalid_request', '插件主体引用无效。', 400);
+      }
+      if (input.origin !== 'human' && input.origin !== 'automation') {
+        throw new PierError('invalid_request', '插件请求来源标识无效。', 400);
+      }
+      const targetUrl = assertAllowedRequestAsRoute(input.method, input.url);
+      const nonce = randomBytes(16).toString('base64url');
+      internalPrincipals.set(nonce, {
+        id: subject.id,
+        role: subject.role,
+        ...(subject.metadata !== undefined && { metadata: structuredClone(subject.metadata) }),
+      });
+      try {
+        const res = await app.inject({
+          method: input.method,
+          url: targetUrl,
+          ...(input.payload !== undefined && { payload: input.payload }),
+          headers: {
+            authorization: 'Bearer ' + journal.token,
+            'x-pier-internal-secret': internalAgentSecret,
+            'x-pier-internal-principal': nonce,
+            'x-pier-internal-origin': input.origin,
+          },
+        });
+        if (res.statusCode >= 400) {
+          let bodyError: { error?: { code?: string; message?: string } } | undefined;
+          try {
+            bodyError = res.json();
+          } catch {
+            /* ignore non-JSON error payload */
+          }
+          throw new PierError(
+            bodyError?.error?.code || 'request_failed',
+            bodyError?.error?.message || `内部请求失败（HTTP ${res.statusCode}）`,
+            res.statusCode,
+          );
+        }
+        return res.json<T>();
+      } finally {
+        internalPrincipals.delete(nonce);
+      }
+    },
+    watchEvents(options, consume) {
+      const matchesType = compileEventTypeMatcher(options.types);
+      const epoch = events.epoch;
+      let closed = false;
+      let pumping = false;
+      let dirty = false;
+      let initialized = false;
+      let cursor = 0;
+      let firstSeenLiveCursor: number | undefined;
+      let needsResetNotice = false;
+      let initBoundsPromise: Promise<{ first: number; last: number }> | undefined;
+      if (options.after !== undefined) {
+        if (options.after.epoch !== epoch) {
+          initBoundsPromise = events.bounds();
+          needsResetNotice = true;
+        } else {
+          cursor = options.after.cursor;
+          initialized = true;
+        }
+      } else {
+        initBoundsPromise = events.bounds();
+      }
+      const pump = async () => {
+        if (closed || pumping) {
+          dirty = true;
+          return;
+        }
+        pumping = true;
+        try {
+          do {
+            dirty = false;
+            if (!initialized) {
+              let bounds: { first: number; last: number };
+              try {
+                bounds = await (initBoundsPromise ?? (initBoundsPromise = events.bounds()));
+              } catch (err) {
+                initBoundsPromise = undefined;
+                throw err;
+              }
+              if (closed) return;
+              cursor =
+                firstSeenLiveCursor !== undefined
+                  ? Math.min(bounds.last, firstSeenLiveCursor - 1)
+                  : bounds.last;
+              initialized = true;
+            }
+            if (needsResetNotice) {
+              needsResetNotice = false;
+              await consume({ epoch, cursor, reset: true, events: [] });
+              if (closed) return;
+            }
+            while (!closed) {
+              const page = await events.replay(cursor);
+              if (page.reset !== undefined) {
+                const nextCursor = page.reset;
+                await consume({ epoch, cursor: nextCursor, reset: true, events: [] });
+                cursor = nextCursor;
+                if (closed) return;
+                continue;
+              }
+              if (!page.rows.length) break;
+              const nextCursor = page.rows.at(-1)!.event.cursor;
+              const matched = page.rows
+                .map((row) => row.event)
+                .filter((event) => matchesType(event.type));
+              if (matched.length) {
+                await consume({ epoch, cursor: nextCursor, reset: false, events: matched });
+                if (closed) return;
+              }
+              cursor = nextCursor;
+              if (page.rows.length < 128) break;
+            }
+          } while (!closed && dirty);
+        } catch (err) {
+          app.log.warn(
+            { code: err instanceof PierError ? err.code : 'plugin_watch_events_failed' },
+            'pier.plugin.watch_events_failed',
+          );
+        } finally {
+          pumping = false;
+          if (!closed && dirty) queueMicrotask(() => void pump());
+        }
+      };
+      const wakeFromCursor = (eventCursor?: number) => {
+        if (closed) return;
+        if (eventCursor !== undefined) {
+          if (!initialized && firstSeenLiveCursor === undefined) {
+            firstSeenLiveCursor = eventCursor;
+          }
+          if (initialized && eventCursor <= cursor) return;
+        }
+        dirty = true;
+        if (!pumping) queueMicrotask(() => void pump());
+      };
+      const unsubscribeStore = events.subscribe(({ event }) => wakeFromCursor(event.cursor));
+      const unsubscribeBus = eventBus.subscribe((message) => {
+        if (message.type === 'event.appended') {
+          wakeFromCursor(message.cursor);
+        }
+      });
+      const stop = () => {
+        if (closed) return;
+        closed = true;
+        unsubscribeStore();
+        unsubscribeBus();
+        watchEventUnsubscribes.delete(stop);
+      };
+      watchEventUnsubscribes.add(stop);
+      if (options.after !== undefined) {
+        queueMicrotask(() => void pump());
+      } else {
+        // Resolve baseline bounds promptly so later events only replay from subscription time.
+        void initBoundsPromise?.then(
+          (bounds) => {
+            if (closed || initialized) return;
+            cursor =
+              firstSeenLiveCursor !== undefined
+                ? Math.min(bounds.last, firstSeenLiveCursor - 1)
+                : bounds.last;
+            initialized = true;
+            if (dirty && !pumping) queueMicrotask(() => void pump());
+          },
+          () => {
+            initBoundsPromise = undefined;
+          },
+        );
+      }
+      return stop;
+    },
     listProviders() {
       return providerStore.list();
     },
@@ -1924,6 +2283,7 @@ export function buildServer({
   );
   const shareGrants = new WeakMap<object, ShareGrant & { token: string }>();
   const principals = new WeakMap<object, HubPrincipal>();
+  const assetScopedRequests = new WeakSet<object>();
   function requireAdmin(req: object) {
     if (principals.get(req)?.role !== 'admin') {
       throw new PierError('forbidden', '此操作仅限工作区管理员执行。', 403);
@@ -2150,6 +2510,7 @@ export function buildServer({
         register,
         allowUserPrincipals: options?.allowUserPrincipals === true,
         authenticateRequest: options?.authenticateRequest,
+        allowRequestAs: options?.allowRequestAs,
       });
     },
     registerWebSocket(pluginId, path, handler, options) {
@@ -2652,6 +3013,14 @@ export function buildServer({
             if (!scoped) {
               throw new PierError('unauthorized', '内部调用上下文无效。', 401);
             }
+            if (isInternalRequestAsOrigin(req.headers)) {
+              const routeTemplate = req.routeOptions.url
+                ? `${req.method.toUpperCase()}:${req.routeOptions.url}`
+                : '';
+              if (!allowedRequestAsRouteTemplates.has(routeTemplate)) {
+                throw new PierError('forbidden', '此接口不在插件后台调用白名单内。', 403);
+              }
+            }
             principals.set(req, scoped);
           } else {
             principals.set(req, { id: 'admin', role: 'admin' });
@@ -2661,8 +3030,10 @@ export function buildServer({
           validService ||
           (bearer && (await journal.hasPasswordSession(bearer)))
         ) {
+          if (assetScope === 'admin') assetScopedRequests.add(req);
           principals.set(req, { id: 'admin', role: 'admin' });
         } else if (assetScope === 'user') {
+          assetScopedRequests.add(req);
           principals.set(req, { id: 'plugin-assets', role: 'user' });
         } else {
           const grant = bearer ? await journal.resolveShareSession(bearer) : undefined;
@@ -3207,6 +3578,7 @@ export function buildServer({
             async (req) => {
               requireAdmin(req);
               const joined = await joinHub(hub.store, req.body.invitation);
+              await syncWorkspaceInfo(true);
               await node.start();
               return joined;
             },
@@ -3221,6 +3593,7 @@ export function buildServer({
             async (req) => {
               requireAdmin(req);
               const paired = await pairWithCode(hub.store, req.body);
+              await syncWorkspaceInfo(true);
               await node.reconnect();
               return paired;
             },
@@ -3235,6 +3608,7 @@ export function buildServer({
             async (req) => {
               requireAdmin(req);
               const enrolled = await enrollWithHub(hub.store, req.body);
+              await syncWorkspaceInfo(true);
               await node.reconnect();
               return enrolled;
             },
@@ -3247,6 +3621,7 @@ export function buildServer({
               req.body !== null &&
               (req.body as { force?: unknown }).force === true;
             await node.leaveRevoked(force);
+            await syncWorkspaceInfo(true);
             return { ok: true };
           });
         api.delete<{ Querystring: { maxAgeDays?: string } }>(
@@ -4153,7 +4528,9 @@ export function buildServer({
             text = resolved.text;
           }
           const isHumanSend =
-            req.body.actor !== 'agent' && !isInternalAgentToolRequest(req.headers);
+            req.body.actor !== 'agent' &&
+            !isInternalAgentToolRequest(req.headers) &&
+            !isInternalAutomationRequest(req.headers);
           let onSendDelivered: Array<() => void | Promise<void>> = [];
           if (!shareGrants.has(req) && sendPromptContributors.length > 0) {
             const catalog = await loadCatalogOnce();
@@ -5003,6 +5380,7 @@ export function buildServer({
           return { ok: true };
         },
       );
+      await syncWorkspaceInfo(false);
       await localNodeRuntime.init();
       await registry.register(api, extensionHost, pluginBindings, requireAdmin, dispatchCore);
       api.get('/plugins/diagnostics', async (req) => {
@@ -5017,20 +5395,36 @@ export function buildServer({
           extApi.addHook('onRoute', (options) => {
             options.config = { ...options.config, [routeOwner]: reg.pluginId };
           });
-          if (reg.authenticateRequest) {
+          if (reg.authenticateRequest || reg.allowRequestAs?.length) {
+            const declaredRequestAs = new Set(
+              (reg.allowRequestAs ?? []).map(
+                (entry) =>
+                  `${entry.method.toUpperCase()}:/api${entry.path.startsWith('/') ? entry.path : '/' + entry.path}`,
+              ),
+            );
             extApi.addHook('onRoute', (routeOptions) => {
               const methods = Array.isArray(routeOptions.method)
                 ? routeOptions.method
                 : [routeOptions.method];
               for (const method of methods) {
-                const key = `${method.toUpperCase()}:${routeOptions.url}`;
-                if (pluginRouteAuthenticators.has(key)) {
-                  throw new Error('Duplicate plugin route authenticator: ' + key);
+                const upper = method.toUpperCase();
+                const key = `${upper}:${routeOptions.url}`;
+                if (reg.authenticateRequest) {
+                  if (pluginRouteAuthenticators.has(key)) {
+                    throw new Error('Duplicate plugin route authenticator: ' + key);
+                  }
+                  pluginRouteAuthenticators.set(key, {
+                    pluginId: reg.pluginId,
+                    authenticate: reg.authenticateRequest,
+                  });
                 }
-                pluginRouteAuthenticators.set(key, {
-                  pluginId: reg.pluginId,
-                  authenticate: reg.authenticateRequest!,
-                });
+                if (declaredRequestAs.has(key)) {
+                  allowedRequestAsRouteTemplates.add(key);
+                  requestAsAllowlist.push({
+                    method: upper,
+                    pattern: compilePluginRoutePattern(routeOptions.url),
+                  });
+                }
               }
             });
           }
@@ -5205,6 +5599,9 @@ export function buildServer({
   }
   app.addHook('onClose', async () => {
     try {
+      for (const stop of [...watchEventUnsubscribes]) stop();
+      unsubscribeStoreJoin?.();
+      workspaceChangeListeners.clear();
       unsubscribeDeviceDisconnect?.();
       for (const entry of [...activePluginWsConnections]) {
         entry.revoke(1001, 'server stopping');

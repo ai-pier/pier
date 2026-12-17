@@ -18,10 +18,12 @@ const officialIds = [
   'git',
   'screen',
   'cron',
+  'notify',
+  'sync',
 ] as const;
 
 test(
-  'plugin page supports direct navigation, all 8 official plugins, and restart lifecycle',
+  'plugin page supports direct navigation, all 10 official plugins, and restart lifecycle',
   { timeout: 35_000 },
   async (t) => {
     const state = await mkdtemp(join(tmpdir(), 'pier-plugin-web-'));

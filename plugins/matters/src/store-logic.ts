@@ -246,7 +246,40 @@ function parseEscalation(raw: string | null): MatterEscalation | undefined {
 }
 
 export function mapDelegation(row: DelegationRow): MatterDelegation {
-  const escalation = parseEscalation(row.escalation_json);
+  const rawEscalation = parseEscalation(row.escalation_json);
+  const escalationRevision = Number(row.escalation_revision ?? 0);
+  const escalation =
+    rawEscalation && rawEscalation.escalationRevision === undefined && escalationRevision > 0
+      ? { ...rawEscalation, escalationRevision }
+      : rawEscalation;
+  const status = (
+    delegationStatuses.includes(row.status as DelegationStatus) ? row.status : 'active'
+  ) as DelegationStatus;
+  let pendingEscalationClaim: MatterDelegation['pendingEscalationClaim'];
+  if (status === 'needs-human' && row.escalation_claim_request_id) {
+    try {
+      const parsed = JSON.parse(row.escalation_claim_request_id) as {
+        requestId?: unknown;
+        target?: unknown;
+        optionIndex?: unknown;
+      };
+      if (
+        typeof parsed?.requestId === 'string' &&
+        (parsed.target === 'child' || parsed.target === 'supervisor') &&
+        typeof parsed.optionIndex === 'number' &&
+        Number.isInteger(parsed.optionIndex)
+      ) {
+        pendingEscalationClaim = {
+          requestId: parsed.requestId,
+          escalationRevision,
+          target: parsed.target,
+          optionIndex: parsed.optionIndex,
+        };
+      }
+    } catch {
+      /* ignore legacy non-JSON claim */
+    }
+  }
   const pendingCallback =
     typeof row.pending_callback === 'boolean'
       ? row.pending_callback
@@ -258,9 +291,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     childSessionId: row.child_session_id,
     goal: row.goal,
     ...(row.acceptance_criteria && { acceptanceCriteria: row.acceptance_criteria }),
-    status: (delegationStatuses.includes(row.status as DelegationStatus)
-      ? row.status
-      : 'active') as DelegationStatus,
+    status,
     autoRounds: Number(row.auto_rounds),
     maxAutoRounds: Number(row.max_auto_rounds),
     ...(row.last_child_activity && {
@@ -268,6 +299,8 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     }),
     ...(row.last_summary && { lastSummary: row.last_summary }),
     ...(escalation && { escalation }),
+    escalationRevision,
+    ...(pendingEscalationClaim && { pendingEscalationClaim }),
     pendingCallback,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
