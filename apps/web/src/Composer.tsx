@@ -1,5 +1,6 @@
 import { parsePromptEnvelopes } from '@ai-pier/core';
 import { writeComposerDraft } from './composer-draft.ts';
+import { PluginSlot } from './plugin-host.ts';
 
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import { PlanDock } from '@ai-pier/react';
@@ -174,6 +175,16 @@ export function Composer(props: ComposerProps) {
             </details>
           )}
           {questions.panel}
+          <PluginSlot
+            name="composer.top"
+            context={{
+              session: detail.session,
+              locale: isEn ? 'en' : 'zh',
+              isEn,
+              canReply: access.mode === 'reply' && !stale,
+              isActive: detail.session.activity.state === 'running',
+            }}
+          />
           {readOnly ? (
             !questions.expanded && (
               <div className="readonly" data-testid="read-only">

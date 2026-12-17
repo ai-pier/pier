@@ -13,6 +13,7 @@ import {
   type Adapter,
   type NativeChange,
   type NativeDetail,
+  type PierEvent,
   type SessionMcpProvider,
   type StdioMcpServer,
 } from '../packages/core/src/index.ts';
@@ -53,6 +54,14 @@ export async function groupingFixture(
   let beforeReceipt: ((credential: string, sessionId: string) => Promise<void>) | undefined;
   const details = new Map<string, NativeDetail>();
   const launched = new Map<string, StdioMcpServer>();
+  const failingSends = new Map<string, string>();
+  const readHooks = new Map<string, () => Promise<void> | void>();
+  const sendHooks = new Map<string, () => Promise<void> | void>();
+  const eventWaiters: Array<{
+    sessionId: string;
+    match: (event: PierEvent) => boolean;
+    resolve: (event: PierEvent) => void;
+  }> = [];
   function detail(id: string) {
     const record = details.get(id.split('.').at(-1)!);
     if (!record) throw new PierError('session_not_found', 'Missing', 404);
@@ -95,6 +104,7 @@ export async function groupingFixture(
   const adapter: Adapter = {
     agent: 'codex',
     supportsPierMcp: true,
+    supportsTurnDelivery: true,
     pierMcpAccess: (id) => provider.access(id),
     async permissionModes() {
       return ['full-access', 'read-only'].map((id) => ({ id, label: id, description: id }));
@@ -106,7 +116,13 @@ export async function groupingFixture(
       return detail(id).session;
     },
     async read(id) {
-      return structuredClone(detail(id));
+      const snap = structuredClone(detail(id));
+      const hook = readHooks.get(id);
+      if (hook) {
+        readHooks.delete(id);
+        await hook();
+      }
+      return snap;
     },
     async create(cwd, text, _images, _settings, input) {
       const nativeId = randomUUID();
@@ -145,6 +161,25 @@ export async function groupingFixture(
       });
     },
     async send(id, text, _images, _settings, input) {
+      const hook = sendHooks.get(id);
+      if (hook) {
+        sendHooks.delete(id);
+        await hook();
+      }
+      const failCode = failingSends.get(id);
+      if (failCode) {
+        failingSends.delete(id);
+        throw new PierError(failCode, '模拟唤醒发送失败', 502);
+      }
+      if (input?.delivery?.mode === 'queue') {
+        const queuedId = 'q-' + randomUUID();
+        const record = detail(id);
+        record.queuedMessages = [
+          ...(record.queuedMessages ?? []),
+          { id: queuedId, text, clientMessageId: input.requestId ?? randomUUID() },
+        ];
+        return { nativeId: id, queuedId, clientMessageId: input.requestId };
+      }
       return turn(id, text, input?.requestId);
     },
     async observe(listener) {
@@ -192,6 +227,17 @@ export async function groupingFixture(
           name: 'Unrelated',
           protocolVersion: 1,
           server(host) {
+            const notifyWaiters = (event: PierEvent) => {
+              for (let idx = eventWaiters.length - 1; idx >= 0; idx--) {
+                const waiter = eventWaiters[idx];
+                if (waiter.sessionId === event.sessionId && waiter.match(event)) {
+                  eventWaiters.splice(idx, 1);
+                  waiter.resolve(event);
+                }
+              }
+            };
+            host.onEvent(notifyWaiters);
+            host.onPluginEvent?.(notifyWaiters);
             host.registerAgentTool({
               name: 'unrelated_tool',
               title: 'unrelated',
@@ -274,8 +320,62 @@ export async function groupingFixture(
     beforeReceipt(fn?: typeof beforeReceipt) {
       beforeReceipt = fn;
     },
+    failNextSend(id: string, code = 'send_failed') {
+      failingSends.set(detail(id).session.nativeId, code);
+    },
+    onNextRead(id: string, fn: () => Promise<void> | void) {
+      readHooks.set(detail(id).session.nativeId, fn);
+    },
+    onNextSend(id: string, fn: () => Promise<void> | void) {
+      sendHooks.set(detail(id).session.nativeId, fn);
+    },
+    waitForEvent(sessionId: string, match: (event: PierEvent) => boolean) {
+      return new Promise<PierEvent>((resolve) => {
+        eventWaiters.push({ sessionId, match, resolve });
+      });
+    },
+    finishIdle(id: string) {
+      const record = detail(id);
+      record.session.activity = { state: 'idle' };
+      const last = record.turns?.at(-1);
+      if (last && last.status === 'running') last.status = 'completed';
+      const turnId = last?.id ?? randomUUID();
+      publish?.({
+        scope: 'messages',
+        nativeId: record.session.nativeId,
+        transition: { type: 'turn.completed', turnId },
+      });
+    },
+    interruptTurn(id: string) {
+      const record = detail(id);
+      record.session.activity = { state: 'idle' };
+      const last = record.turns?.at(-1);
+      if (last) last.status = 'interrupted';
+      const turnId = last?.id ?? randomUUID();
+      publish?.({
+        scope: 'messages',
+        nativeId: record.session.nativeId,
+        transition: { type: 'turn.interrupted', turnId },
+      });
+      publish?.({ scope: 'session', nativeId: record.session.nativeId });
+    },
     send(id: string, text: string) {
       return call('POST', '/api/sessions/' + id + '/messages', { text, requestId: randomUUID() });
+    },
+    queueSend(id: string, text: string, turnId: string, requestId = randomUUID()) {
+      return call('POST', '/api/sessions/' + id + '/messages', {
+        text,
+        requestId,
+        delivery: { mode: 'queue', turnId },
+      });
+    },
+    deliverQueued(id: string, text: string, requestId: string) {
+      const record = detail(id);
+      record.queuedMessages = (record.queuedMessages ?? []).filter(
+        (m) => m.clientMessageId !== requestId,
+      );
+      record.queueableTurnId = undefined;
+      return turn(record.session.nativeId, text, requestId);
     },
     tool(id: string, name: string, body: object, status = 200) {
       return call('POST', '/api/agent/tools/' + name, body, credential(id), status);

@@ -60,8 +60,8 @@ export async function registerMattersServer(
     options.worktreeBase ?? host.options.worktreeBase,
   );
   const store = new MattersStore(host.stateDir);
-  const grouping = new Grouping(store, host);
   const engine = new DelegationEngine(store, host);
+  const grouping = new Grouping(store, host, (id) => engine.refresh(id));
   // Reconcile the journal before native idle events can flush a pending callback.
   await grouping.recover();
   await engine.recover();
@@ -281,7 +281,7 @@ export async function registerMattersServer(
       matters: store.listMatters(),
       bindings: store.bindings(),
       delegations: store.listDelegations(),
-      intakes: store.intakes(),
+      intakes: grouping.workspaceIntakes(),
     }));
     api.get<Route>(root + '/context', async (req) => {
       const self = host.getTrustedCallerSession?.(req)?.sessionId ?? forbidden();
@@ -300,7 +300,7 @@ export async function registerMattersServer(
       intakeResult(await grouping.apply(params.id, body)),
     );
     api.post<Route>(intakePath + 'dismiss', async ({ params }) => {
-      grouping.dismiss(params.id);
+      await grouping.dismiss(params.id);
       return { dismissed: true };
     });
     api.post<Route>(intakePath + 'undo', async ({ params }) => {

@@ -200,6 +200,13 @@ export interface PierWebSlotContexts {
     isActive: boolean;
     sendMessage(text: string): Promise<void>;
   };
+  'composer.top': {
+    session: Session;
+    locale: 'zh' | 'en';
+    isEn: boolean;
+    canReply: boolean;
+    isActive: boolean;
+  };
   'new-session.fields': {
     pluginData: Record<string, unknown>;
     setPluginData(value: unknown): void;

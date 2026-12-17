@@ -21,6 +21,7 @@ export class DelegationEngine {
   private readonly host: PierPluginServerHost;
   private readonly sending = new Set<string>();
   private readonly retries = new Map<string, NodeJS.Timeout>();
+  private readonly preDelegationSends = new Set<string>();
   private stopped = false;
   constructor(store: MattersStore, host: PierPluginServerHost) {
     this.store = store;
@@ -29,6 +30,7 @@ export class DelegationEngine {
   close() {
     this.stopped = true;
     for (const timer of this.retries.values()) clearTimeout(timer);
+    this.preDelegationSends.clear();
   }
   private commit<T extends Delegation | undefined>(update: () => T): T {
     const { d, escalated } = this.store.transaction(() => {
@@ -78,6 +80,17 @@ export class DelegationEngine {
 
   handleHumanSend(event: HumanSendLifecycleEvent, recovering = false) {
     const { sessionId, requestId } = event;
+    if (!recovering) {
+      if (event.phase === 'dispatching') {
+        if (!this.store.forChild(sessionId)) {
+          this.preDelegationSends.add(requestId);
+          return;
+        }
+        this.preDelegationSends.delete(requestId);
+      } else if (this.preDelegationSends.delete(requestId)) {
+        return;
+      }
+    }
     const changed = this.commit(() => {
       const d = this.store.forChild(sessionId);
       if (!d) return;
@@ -469,7 +482,11 @@ export class DelegationEngine {
     }
   }
   private async recoverOne(id: string) {
+    const initial = this.store.requireDelegation(id);
+    const pendingWakeupId = this.store.sessionIntake(initial.childSessionId)?.pendingWakeup
+      ?.requestId;
     for (const i of this.store.inputs(id).filter((i) => i.state === 'dispatching')) {
+      if (i.requestId === pendingWakeupId) continue;
       const d = this.store.requireDelegation(id);
       const op = await this.host.readOperation(i.requestId);
       if (this.stopped) return;

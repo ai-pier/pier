@@ -110,7 +110,14 @@ export function prepareWorktree(input: {
     root = git(cwd, 'rev-parse', '--show-toplevel');
   } catch (error) {
     if (worktree === 'auto' && error instanceof PierError && error.code === 'not_a_git_repo')
-      return unchanged;
+      return {
+        cwd,
+        worktree: {
+          managed: false,
+          warning:
+            '目标目录不是 Git 仓库，未能自动创建隔离工作树；执行子会话将直接在原目录工作。如需隔离修改代码，请指定具体子仓库 cwd（跨多仓改动请按仓库分别派发）。',
+        },
+      };
     throw error;
   }
   authorizeDirectory?.(root);

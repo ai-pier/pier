@@ -144,7 +144,7 @@ export function registerSessionHooks(
       if (delegation) await engine.refresh(delegation.id);
     }),
     host.onHumanSendLifecycle((event) => {
-      if (event.phase === 'dispatching') grouping.humanSend(event.sessionId);
+      grouping.handleHumanSend(event);
       engine.handleHumanSend(event);
     }),
     host.onEvent((event) => {

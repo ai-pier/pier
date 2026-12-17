@@ -4,8 +4,9 @@
 
 ### 网页自动归组
 
-- 带有 `<pier-intake>` 的对话使用受限工具。纯问答、调研直接回答。首轮明确要动工时，先用 `matter_intake_candidates` 看目录匹配、主控目标和在办摘要，再用 `matter_route` 提交一次决定。服务端识别本会话身份，无需自行填写。
-- 新目标用 `create_matter`，同项目并行需求用 `join_as_coordinator`，已有需求的后续工作用 `delegate_to_coordinator` 指定 `targetSupervisorId` 和 `goal`。重复任务用 `duplicate_in_progress` 指向在办会话。拿不准或后续调研转需求只用 `suggest_only`，由用户确认。
+- 带有 `<pier-intake>` 的对话使用受限工具。纯问答、调研直接回答，不调归组工具。无论首轮还是前几轮调研后，在**首次明确转入实干**时，先用 `matter_intake_candidates` 查看归组粒度、当前 Git 仓库解析出的 `projectName`/`projectRoot`，以及按目录匹配排序的活跃事项、主控目标和在办摘要，再用 `matter_route` 提交归组决定。服务端识别本会话身份，无需自行填写。
+- 归组落定规则：无歧义时可直接落定。新建事项用 `create_matter`（`project` 粒度用项目/仓库名作为 `title`，优先取 `projectName`，并将当前需求放入 `goal`；`requirement` 粒度用需求名作为 `title`），同项目并行需求用 `join_as_coordinator`，已有需求的后续工作用 `delegate_to_coordinator` 指定 `targetSupervisorId` 和 `goal`，无需归组用 `standalone`。多仓库协作或在非 Git 父目录开工时，可通过 `projectPaths` 绑定多个关联目录，或先用 `suggest_only` 请用户确认。发现重复在办任务时用 `duplicate_in_progress` 指向在办会话。
+- 待确认停手约定：提交 `suggest_only` 或 `duplicate_in_progress` 后**必须立即停手，不修改代码、不派发子会话**，向用户简述建议与候选选项，等待用户点击输入框上方卡片（卡片确认或忽略后会自动唤醒会话继续）或直接在对话中答复；收到用户答复后再调用一次 `matter_route` 落定最终决定（`create_matter` / `join_as_coordinator` / `delegate_to_coordinator` / `standalone`）。
 - 归组后用无参数 `matter_context` 核对本人角色和当前事项。主控可派发和验收，执行者可写本人索引、上报卡点。遇到权限拒绝时尊重当前归属和撤销状态，禁止借 CLI 或其他身份绕过。
 
 ### 手动建立事项与读取上下文
@@ -26,7 +27,7 @@ pier matter memory "$MATTER_ID" --set scope --title "范围" --content "仅改�
 1. 主控负责拆分、统筹和独立验收。每项独立交付都要用 `matter_dispatch` 派正式子会话，禁止用运行时私有子代理替代。用户已新建并挂在主控名下的干活对话本身就是执行者，主控只需跟进验收，勿重复派发。已有会话可用 `matter_delegate` 指定 `matterId`、`supervisorSessionId`、`childSessionId`、`goal` 纳入托管。
 2. 主控必须已在目标事项中担任 `coordinator`。创建托管单不会晋升角色。派发时核对自己的主控 ID，写清 `goal` 和 `acceptanceCriteria`。子会话默认执行，确需分层统筹时传 `childRole: "coordinator"`。下级托管全部完结后再验收上级。
 3. `work` 用于执行，`review` 只读核查，`plan` 只读独立出方案。盲出方案只提供用户原始诉求和代码基线，目标与验收条件中也不得夹带主控草稿、偏好或其他方案。按需指定 `agent` 和 `settings`，未指定时采用对应模式的派发偏好，留空则继承主控兼容配置。
-4. 工作树仅在派发前建立。默认 `worktree: "auto"` 对本地 Git 主工作树的可写执行新建 `pier/<slug>` 分支，基于已提交版本。已有工作副本、只读任务、远端和非 Git 目录直接复用。需要同目录访问未提交内容时指定 `none`，出现 `collisionWarning` 时先协调编辑范围。需要额外分支时用 `create`，可用 `baseBranch` 指定基线。核对返回的路径和分支再继续。
+4. 工作树仅在派发前建立。默认 `worktree: "auto"` 对本地 Git 主工作树的可写执行新建 `pier/<slug>` 分支，基于已提交版本。已有工作副本、只读任务、远端和非 Git 目录直接复用；若主控位于非 Git 父目录，派发改代码子会话时须显式指定具体子仓库 `cwd`，跨多个独立仓库的改动按仓库拆成多个子会话分别隔离。需要同目录访问未提交内容时指定 `none`，出现 `collisionWarning` 时先协调编辑范围。需要额外分支时用 `create`，可用 `baseBranch` 指定基线。核对返回的路径和分支再继续。
 5. 执行者按目标交付，报告实际改动、验证结果、剩余风险和工作树分支。遇到必须由人决策的卡点时用 `matter_escalate` 给出 `delegationId`、`reason` 和可选的 `options`。
 
 ```sh

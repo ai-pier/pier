@@ -52,6 +52,7 @@ export const routeSchema = z
       'delegate_to_coordinator',
       'duplicate_in_progress',
       'suggest_only',
+      'standalone',
     ]),
     matterId: idSchema.optional(),
     matterIds: z.array(idSchema).max(10).optional(),
@@ -61,11 +62,12 @@ export const routeSchema = z
     goal: createDelegationSchema.shape.goal.optional(),
     acceptanceCriteria: createDelegationSchema.shape.acceptanceCriteria,
     reason: z.string().trim().max(300).optional(),
+    projectPaths: z.array(z.string().trim().min(1).max(4096)).max(16).optional(),
   })
   .refine((r) => {
     switch (r.decision) {
       case 'create_matter':
-        return !!r.title;
+        return !!r.title && !r.matterId;
       case 'join_as_coordinator':
         return !!r.matterId;
       case 'delegate_to_coordinator':
@@ -73,6 +75,7 @@ export const routeSchema = z
       case 'duplicate_in_progress':
         return !!r.duplicateSessionId;
       case 'suggest_only':
+      case 'standalone':
         return true;
     }
   }, '缺少归组决定对应的目标、事项或会话。');
@@ -167,7 +170,7 @@ export function collaborationPrompt(text: string, context: Creation, mode: Dispa
       '只读盲出方案。只依据用户原始诉求和代码基线独立推导，不参考主控草稿、倾向或其他方案。',
     mode === 'review' && '只读审查。核查事实和触发路径，区分阻断项和可选建议，不修改代码。',
     role === 'coordinator'
-      ? '主控负责统筹和独立验收。先用 matter_context 查重，独立交付必须用 matter_dispatch 派正式子会话。用户已开的托管对话就是执行者，勿重复派发。用户插话不等于接管。用 matter_delegate 携当前 reviewRev 显式验收，有可复现阻断项才打回。'
+      ? '主控负责统筹和独立验收。先用 matter_context 查重，独立交付必须用 matter_dispatch 派正式子会话；在非 Git 父目录派发改代码任务时显式指定具体子仓库 cwd，跨多仓按仓库分派隔离。用户已开的托管对话就是执行者，勿重复派发。用户插话不等于接管。用 matter_delegate 携当前 reviewRev 显式验收，有可复现阻断项才打回。'
       : '你是执行者。按目标交付并提供验证证据。遇到需用户决策的阻塞，用 matter_escalate 说明原因和选项。',
   ];
   return text + '\n\n<pier-matter>\n' + lines.filter(Boolean).join('\n') + '\n</pier-matter>';

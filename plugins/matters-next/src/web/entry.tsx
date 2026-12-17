@@ -6,9 +6,10 @@ import type {
   PierWebSlot,
   PierWebSlotContexts,
 } from '@ai-pier/core/plugin';
-import { intakePrompt } from '../intake.ts';
+import { intakePrompt, legacyIntakePrompts } from '../intake.ts';
 import { matterMentionRanks } from '../../../matter-mentions.ts';
 import { extractCreationPayload, isOpenDelegation, isUrgentDelegation } from './api.ts';
+import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { PluginSettingsSlot } from './SettingsPanel.tsx';
@@ -31,9 +32,43 @@ function mountReact<C>(container: HTMLElement, render: (ctx: C) => ReactNode, in
   };
 }
 
+const allIntakePrompts = [intakePrompt, ...legacyIntakePrompts];
+
+const standaloneWakeupRe =
+  /^\s*<pier-intake-wakeup\s+kind="(coordinator|delegated|dismiss|continue)">(?:(?!<\/pier-intake-wakeup>)[\s\S])*<\/pier-intake-wakeup>(?:\s*<pier-matter>((?:(?!<\/pier-matter>)[\s\S])*)<\/pier-matter>)?\s*$/;
+
 function stripMatterBlocks(raw: string, store: MattersWebStore): BubblePresentation {
   const pills: NonNullable<BubblePresentation['pills']> = [];
-  let text = raw.endsWith(intakePrompt) ? raw.slice(0, -intakePrompt.length) : raw;
+  const matchedIntake = allIntakePrompts.find((prompt) => raw.endsWith(prompt));
+  let text = matchedIntake ? raw.slice(0, -matchedIntake.length) : raw;
+
+  const standaloneWakeup = text.match(standaloneWakeupRe);
+  if (standaloneWakeup) {
+    const wakeupKind = standaloneWakeup[1];
+    const matterBody = standaloneWakeup[2];
+    if (matterBody) {
+      const matterId = matterBody.match(/matter=([^\s|]+)/)?.[1];
+      const supervisor = matterBody.match(/supervisor=([^\s|]+)/)?.[1];
+      const matterTitle = matterId ? store.getMatter(matterId)?.title : undefined;
+      const roleLabel =
+        wakeupKind === 'delegated' || supervisor ? '已确认归组 · 托管执行' : '已确认归组 · 主控';
+      pills.push({
+        label: matterTitle ? `${roleLabel} · ${matterTitle}` : roleLabel,
+        tone: 'neutral',
+      });
+    } else {
+      const label =
+        wakeupKind === 'delegated'
+          ? '已确认归组 · 托管执行'
+          : wakeupKind === 'coordinator'
+            ? '已确认归组 · 主控'
+            : wakeupKind === 'continue'
+              ? '已确认继续'
+              : '已忽略归组';
+      pills.push({ label, tone: 'neutral' });
+    }
+    return { text: '', pills };
+  }
 
   const eventMatch = text.match(/<pier-matter-events>[\s\S]*?<\/pier-matter-events>/);
   if (eventMatch) {
@@ -155,6 +190,7 @@ export function register(host: PierWebPluginHost) {
   slot('home.context-pills', (ctx) => <HomeContextPillSlot store={store} context={ctx} />);
   slot('sidebar.top', (ctx) => <SidebarMattersSlot store={store} context={ctx} />);
   slot('thread.top', (ctx) => <ThreadTopSlot store={store} context={ctx} />);
+  slot('composer.top', (ctx) => <ComposerIntakeDock store={store} context={ctx} />);
   slot('settings.plugin', (ctx) => <PluginSettingsSlot store={store} isEn={ctx.isEn} />);
   slot('overlay', () => <OverlayHost store={store} />);
 

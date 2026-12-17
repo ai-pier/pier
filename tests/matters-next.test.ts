@@ -146,7 +146,13 @@ async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
               async sendSystemMessage(id, text, requestId) {
                 sent.push({ sessionId: id, text, requestId });
                 if (rejection) throw rejection;
-                const receipt = { sessionId: id, nativeId: id, turnId: requestId };
+                const isAgy = details.get(id)?.session.agent === 'agy';
+                const receipt = {
+                  sessionId: id,
+                  nativeId: id,
+                  turnId: isAgy ? 'turn-ephemeral-' + requestId.slice(0, 8) : requestId,
+                  ...(isAgy && { clientMessageId: requestId }),
+                };
                 operations.set(requestId, {
                   requestId,
                   sessionId: id,
@@ -729,6 +735,111 @@ test('Agy steer must match a completed turn on restart and ambiguous callback fa
   assert.equal((await f.get(second.delegation.id)).status, 'needs-human');
   assert.equal(f.sent.length, 1);
 });
+
+test('Agy revise and follow-up resolve disk turnId via clientMessageId when receipt.turnId is ephemeral', async (t) => {
+  const f = await fixture(t);
+  const { delegation: d } = await f.dispatch({ agent: 'agy' });
+  const childId = d.childSessionId;
+  await f.finish(childId, 'turn-0', 'round 1 result');
+  const afterR1 = await f.get(d.id);
+  assert.equal(afterR1.status, 'reviewing');
+  assert.equal(f.sent.length, 1);
+
+  // Coordinator requests revise -> Agy returns ephemeral turnId + clientMessageId = reviseReqId.
+  await f.api('POST', `/delegations/${d.id}/review`, {
+    decision: 'revise',
+    summary: 'fix edge case',
+    reviewRev: afterR1.reviewRev,
+    findings: [
+      {
+        level: 'blocking',
+        title: 'edge case',
+        location: 'src/a.ts:10',
+        triggerPath: 'call',
+        fix: 'handle null',
+      },
+    ],
+  });
+  await tick();
+  assert.equal(f.sent.length, 2);
+  const reviseReqId = f.sent[1].requestId;
+  assert.equal(f.sent[1].sessionId, childId);
+
+  // Disk flushes turn-2 with sourceMessageId = reviseReqId (different from ephemeral receipt.turnId).
+  const child = f.details.get(childId)!;
+  child.session.activity.state = 'idle';
+  child.messages.push(
+    {
+      id: 'turn-2/step-2',
+      turnId: 'turn-2',
+      sourceMessageId: reviseReqId,
+      role: 'user',
+      text: f.sent[1].text,
+    },
+    {
+      id: 'turn-2/step-3',
+      turnId: 'turn-2',
+      role: 'assistant',
+      text: 'round 2 fixed',
+    },
+  );
+  child.turns!.push({ id: 'turn-2', status: 'completed' });
+  f.emit({
+    type: 'turn.completed',
+    sessionId: childId,
+    agent: 'agy',
+    turnId: 'turn-2',
+  });
+  await tick();
+  const afterR2 = await f.get(d.id);
+  assert.equal(afterR2.status, 'reviewing');
+  assert.equal(afterR2.resultTurnId, 'turn-2');
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.sent[2].sessionId, 'lead');
+
+  // Interrupted Agy human follow-up with ephemeral receipt.turnId is also acknowledged via source.turnId
+  // once a later completed turn succeeds.
+  const followUpReqId = randomUUID();
+  f.human({
+    phase: 'delivered',
+    sessionId: childId,
+    requestId: followUpReqId,
+    delivery: 'start',
+    receipt: {
+      nativeId: childId,
+      turnId: 'turn-ephemeral-followup',
+      clientMessageId: followUpReqId,
+    },
+  });
+  child.session.activity.state = 'idle';
+  child.messages.push(
+    {
+      id: 'turn-4/step-4',
+      turnId: 'turn-4',
+      sourceMessageId: followUpReqId,
+      role: 'user',
+      text: 'interrupted follow-up',
+    },
+    {
+      id: 'turn-5/step-5',
+      turnId: 'turn-5',
+      role: 'assistant',
+      text: 'recovered output',
+    },
+  );
+  child.turns!.push({ id: 'turn-4', status: 'interrupted' }, { id: 'turn-5', status: 'completed' });
+  f.emit({
+    type: 'turn.completed',
+    sessionId: childId,
+    agent: 'agy',
+    turnId: 'turn-5',
+  });
+  await tick();
+  const afterR3 = await f.get(d.id);
+  assert.equal(afterR3.status, 'reviewing');
+  assert.equal(afterR3.resultTurnId, 'turn-5');
+  assert.equal(f.sent.length, 4);
+});
 function checkoutGit(cwd: string, ...args: string[]) {
   return execFileSync('git', args, {
     cwd,
@@ -898,10 +1009,13 @@ test('worktree none flags concurrent writes, auto skips non-Git and remote direc
   assert.ok((await dispatch({ worktree: 'none' })).collisionWarning);
   const plain = mkdtempSync(join(tmpdir(), 'pier-docs-'));
   t.after(() => rmSync(plain, { recursive: true, force: true }));
-  await dispatch({ cwd: plain });
+  const plainRes = await dispatch({ cwd: plain });
   assert.equal(created.at(-1)!.cwd, plain);
-  await dispatch({ deviceId: 'remote', cwd });
+  assert.equal(plainRes.worktree.managed, false);
+  assert.match(plainRes.worktree.warning ?? '', /不是 Git 仓库/);
+  const remoteRes = await dispatch({ deviceId: 'remote', cwd });
   assert.equal(created.at(-1)!.cwd, cwd);
+  assert.equal(remoteRes.worktree.warning, undefined);
   const count = created.length;
   await dispatch({ cwd: plain, worktree: 'create' }, 400);
   await dispatch({ deviceId: 'remote', cwd, worktree: 'create' }, 400);
