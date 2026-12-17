@@ -340,6 +340,24 @@ export function computeDeviceMergePlan(input: {
       }
 
       // 6. Strict 3-way comparison (B, L, H)
+      // Protect device files if Hub lost its asset record without an explicit deleted tombstone
+      // (e.g. Hub local sync DB wiped/rebuilt while paired device still holds active baseline).
+      if (!H && !B.baseDeleted) {
+        planItems.push({
+          ...baseFields,
+          action: 'error',
+          errorCode: 'hub_asset_missing',
+          errorMessage:
+            'Hub 上缺少该资产的历史记录（可能因服务端数据重置导致），已暂停同步以避免误删本机配置；请恢复 Hub 数据或在确认后重新导入。',
+          baseRevision: B.baseRevision,
+          baseHash,
+          localHash,
+          hubHash: null,
+          ...(L?.payload ? { localPayload: L.payload } : {}),
+        });
+        continue;
+      }
+
       // 6a. L === H -> already converged; advance baseline only if needed (ZERO disk write!)
       if (localHash === hubHash) {
         const expectedRev = H?.revision ?? B.baseRevision;

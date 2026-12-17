@@ -19,6 +19,7 @@ import {
   type SyncSnapshot,
 } from '../src/index.ts';
 import { registerCli } from '../src/cli.ts';
+import { computeDeviceMergePlan } from '../src/merge.ts';
 import { scanAssetForSecrets } from '../src/security.ts';
 import { resolveRuntimeTargets } from '../src/writers/index.ts';
 import { fromNativeTomlMcp, renderTomlMcpServerBlock } from '../src/writers/toml.ts';
@@ -2835,4 +2836,128 @@ test('round-2 merge fixes: Codex TOML lowercase POSIX env_vars round-trip + fail
   assert.equal(staleApply.statusCode, 409, staleApply.body);
   assert.equal(staleApply.json().error.code, 'plan_stale');
   assert.equal(existsSync(join(devEnv.codexHome, 'AGENTS.md')), false);
+
+  // 4. Missing Hub asset record (e.g. wiped/rebuilt Hub DB without explicit deleted tombstone)
+  //    MUST NOT generate delete_on_device when device holds an active baseline!
+  const missingHubPlan = computeDeviceMergePlan({
+    deviceId: 'dev-1',
+    scan: {
+      deviceId: 'dev-1',
+      os: 'linux',
+      platform: 'linux',
+      deviceTags: [],
+      disabledAssets: [],
+      targets: [
+        {
+          targetKey: 'codex-rules',
+          runtimeIds: ['codex'],
+          sourceIds: ['src-codex'],
+          format: 'markdown-block',
+          filePath: '/home/tester/.codex/AGENTS.md',
+        },
+      ],
+      unsupportedSources: [],
+      baselines: [
+        {
+          targetKey: 'codex-rules',
+          kind: 'rule',
+          key: 'synced-rule',
+          baseRevision: 2,
+          baseHash: 'hash-v2',
+          lastProjectedHash: 'hash-v2',
+          baseDeleted: false,
+          updatedAt: '2026-04-01T00:00:00.000Z',
+        },
+      ],
+      items: [
+        {
+          targetKey: 'codex-rules',
+          runtimeIds: ['codex'],
+          kind: 'rule',
+          key: 'synced-rule',
+          filePath: '/home/tester/.codex/AGENTS.md',
+          present: true,
+          managed: true,
+          contentHash: 'hash-v2',
+          payload: { content: 'Keep me safe!' },
+        },
+      ],
+      fileHashes: {},
+      deviceConfigHash: 'cfg-1',
+      scannedAt: '2026-04-01T00:00:00.000Z',
+    },
+    hubAssets: [],
+  });
+  assert.equal(missingHubPlan.length, 1);
+  assert.equal(missingHubPlan[0]!.action, 'error');
+  assert.equal(missingHubPlan[0]!.errorCode, 'hub_asset_missing');
+
+  // By contrast, an explicit deleted tombstone on Hub STILL generates delete_on_device!
+  const explicitDeletePlan = computeDeviceMergePlan({
+    deviceId: 'dev-1',
+    scan: {
+      deviceId: 'dev-1',
+      os: 'linux',
+      platform: 'linux',
+      deviceTags: [],
+      disabledAssets: [],
+      targets: [
+        {
+          targetKey: 'codex-rules',
+          runtimeIds: ['codex'],
+          sourceIds: ['src-codex'],
+          format: 'markdown-block',
+          filePath: '/home/tester/.codex/AGENTS.md',
+        },
+      ],
+      unsupportedSources: [],
+      baselines: [
+        {
+          targetKey: 'codex-rules',
+          kind: 'rule',
+          key: 'synced-rule',
+          baseRevision: 2,
+          baseHash: 'hash-v2',
+          lastProjectedHash: 'hash-v2',
+          baseDeleted: false,
+          updatedAt: '2026-04-01T00:00:00.000Z',
+        },
+      ],
+      items: [
+        {
+          targetKey: 'codex-rules',
+          runtimeIds: ['codex'],
+          kind: 'rule',
+          key: 'synced-rule',
+          filePath: '/home/tester/.codex/AGENTS.md',
+          present: true,
+          managed: true,
+          contentHash: 'hash-v2',
+          payload: { content: 'Explicitly deleted on Hub' },
+        },
+      ],
+      fileHashes: {},
+      deviceConfigHash: 'cfg-1',
+      scannedAt: '2026-04-01T00:00:00.000Z',
+    },
+    hubAssets: [
+      {
+        id: 'asset-1',
+        ownerId: 'admin',
+        kind: 'rule',
+        key: 'synced-rule',
+        title: 'synced-rule',
+        payload: { content: 'Explicitly deleted on Hub' },
+        scope: {},
+        revision: 3,
+        deleted: true,
+        contentHash: 'hash-v2',
+        updatedBy: 'admin',
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:01:00.000Z',
+      },
+    ],
+  });
+  assert.equal(explicitDeletePlan.length, 1);
+  assert.equal(explicitDeletePlan[0]!.action, 'delete_on_device');
 });

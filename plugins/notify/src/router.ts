@@ -16,6 +16,7 @@ import type { DedupeMarkInput, NotifyStore } from './store.ts';
 
 export const WATCHED_EVENT_TYPES = [
   'session.discovered',
+  'session.updated',
   'session.activity',
   'session.capabilities',
   'approval.requested',
@@ -462,6 +463,10 @@ export class NotifyRouter {
           ) {
             questionSessions.add(ev.sessionId);
           }
+        }
+      } else if (ev.type === 'session.updated') {
+        if (ev.sessionId && (!ev.activity?.state || ev.activity.state === 'waiting-approval')) {
+          approvalSessions.add(ev.sessionId);
         }
       } else if (ev.type === 'session.activity') {
         if (ev.sessionId) {

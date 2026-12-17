@@ -1351,9 +1351,19 @@ test(
   host.registerSlot('settings.plugin', (container) => {
     const el = document.createElement('div');
     el.setAttribute('data-testid', 'personal-plugin-settings');
-    el.textContent = 'Personal Notify & Binding Settings';
+    const title = document.createElement('div');
+    title.textContent = 'Personal Notify & Binding Settings';
+    const input = document.createElement('input');
+    input.setAttribute('data-testid', 'personal-draft-input');
+    el.appendChild(title);
+    el.appendChild(input);
     container.appendChild(el);
-    return { dispose() { el.remove(); } };
+    return {
+      dispose() {
+        window.__pierSettingsDisposeCount = (window.__pierSettingsDisposeCount || 0) + 1;
+        el.remove();
+      },
+    };
   });
   host.registerSlot('thread.top', (container, ctx) => {
     const el = document.createElement('div');
@@ -1491,6 +1501,31 @@ test(
     assert.equal(await pluginItem.getByRole('button', { name: '卸载' }).count(), 0);
     await pluginItem.getByRole('button', { name: '配置' }).click();
     await manager.getByTestId('personal-plugin-settings').waitFor();
+
+    // 4. Switching browser tab back (window focus refetch of 403 /api/plugin-management)
+    //    MUST NOT unmount personal settings slot or discard unsaved form drafts!
+    const draftInput = manager.getByTestId('personal-draft-input');
+    await draftInput.fill('unsaved rule draft');
+    // Wait past QueryClient's 1500ms staleTime so window focus triggers a real background refetch!
+    await delay(1600);
+    const refetchPromise = page.waitForResponse(
+      (resp) =>
+        resp.url().includes('/api/plugin-management') &&
+        (resp.status() === 403 || resp.status() === 404),
+    );
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('visibilitychange'));
+    });
+    await refetchPromise;
+    assert.equal(await draftInput.inputValue(), 'unsaved rule draft');
+    assert.equal(
+      await page.evaluate(
+        () =>
+          (window as unknown as { __pierSettingsDisposeCount?: number })
+            .__pierSettingsDisposeCount ?? 0,
+      ),
+      0,
+    );
   },
 );
 

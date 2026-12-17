@@ -2967,3 +2967,71 @@ test('escalation v2 without options never backfills v1 options, and Feishu dupli
     'card must NOT claim un-sent option was sent',
   );
 });
+
+test('additional approval added while session stays waiting-approval triggers notification via session.updated', async (t) => {
+  const h = await createHarness({
+    feishuAppId: 'cli_ap2',
+    feishuAppSecret: 'sec_ap2',
+  });
+  t.after(() => h.cleanup());
+
+  const pairRes = await h.app.inject({ method: 'POST', url: '/api/notify/feishu/pair-code' });
+  const tr = h.transports[0]!;
+  await tr.handlers!.onInboundMessage({
+    app_id: 'cli_ap2',
+    tenant_key: 't-ap2',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin_ap2' } },
+    message: {
+      message_id: 'om_pair_ap2',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: pairRes.json<{ code: string }>().code }),
+    },
+  });
+
+  // First approval arrives with session.activity -> waiting-approval
+  h.detailsBySession.set('s-multi-ap', makeDetail('s-multi-ap', 'waiting-approval'));
+  h.approvalsBySession.set('s-multi-ap', [
+    {
+      key: 'ap-first',
+      title: 'Run first command',
+      description: 'echo 1',
+      choices: ['accept', 'decline'],
+    },
+  ]);
+  await h.emitBatch([
+    {
+      type: 'session.activity',
+      sessionId: 's-multi-ap',
+      source: 'native',
+      activity: { state: 'waiting-approval' },
+    },
+  ]);
+  assert.equal(tr.sentCards.length, 1);
+  assert.ok(JSON.stringify(tr.sentCards[0]!.card).includes('Run first command'));
+
+  // Second approval arrives while activity stays waiting-approval -> only session.updated fires!
+  h.approvalsBySession.set('s-multi-ap', [
+    {
+      key: 'ap-first',
+      title: 'Run first command',
+      description: 'echo 1',
+      choices: ['accept', 'decline'],
+    },
+    {
+      key: 'ap-second',
+      title: 'Run second command',
+      description: 'echo 2',
+      choices: ['accept', 'decline'],
+    },
+  ]);
+  await h.emitBatch([
+    {
+      type: 'session.updated',
+      sessionId: 's-multi-ap',
+      source: 'native',
+    },
+  ]);
+  assert.equal(tr.sentCards.length, 2, 'second approval must be pushed without duplicating first');
+  assert.ok(JSON.stringify(tr.sentCards[1]!.card).includes('Run second command'));
+});
