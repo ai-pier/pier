@@ -360,6 +360,8 @@ export interface Exchange {
   supersededPlanIds: ReadonlySet<string>;
   /** Latest structured steps-plan snapshot in this exchange, excluding pure document plans. */
   latestStepsPlan?: ActivePlan;
+  /** ID of the newest visible work step when it is still the latest trace item (not followed by hidden steps snapshots). */
+  activeStepId?: string;
   answer: Message[];
   images: Message[];
   live: boolean;
@@ -406,20 +408,25 @@ export function selectExchanges(
           .map((m) => m.id),
       );
     const uniqueImages = new Map<string, Message>();
-    const history = rest.filter((m) => {
+    const trace = rest.filter((m) => {
       const p = m.presentation;
       if (p?.kind === 'attachment' && m.role !== 'user' && p.imageKey) {
         if (!uniqueImages.has(p.imageKey)) uniqueImages.set(p.imageKey, m);
         return false;
       }
-      if (isStepsPlanPresentation(p)) return false;
       return p?.kind !== 'reasoning' || (!p.redacted && !!m.text.trim());
     });
+    const latestTraceStepId = trace.findLast((m) => !outside.has(m.id))?.id;
+    const history = trace.filter((m) => !isStepsPlan(m));
     const steps = history.filter((m) => !outside.has(m.id));
     const workEntries = groupWorkSteps(history, outside);
     const planMessages = rest.filter(isStepsPlan).filter((m) => !outside.has(m.id));
     const supersededPlans = supersededPlanIds(planMessages);
     const latestPlanMessage = planMessages.at(-1);
+    const activeStepId =
+      live && latestTraceStepId !== undefined && steps.at(-1)?.id === latestTraceStepId
+        ? latestTraceStepId
+        : undefined;
     const latestStepsPlan: ActivePlan | undefined = latestPlanMessage
       ? {
           messageId: latestPlanMessage.id,
@@ -447,6 +454,7 @@ export function selectExchanges(
       workEntries,
       supersededPlanIds: supersededPlans,
       ...(latestStepsPlan && { latestStepsPlan }),
+      ...(activeStepId !== undefined && { activeStepId }),
       images,
       answer,
       turn,

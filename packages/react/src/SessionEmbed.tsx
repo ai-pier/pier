@@ -1285,6 +1285,7 @@ export function PierSessionEmbed({
           turns={projectedTurns}
           active={Boolean(isRunning)}
           locale={locale}
+          onOpenFile={onOpenFile}
         />
       )}
 

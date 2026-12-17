@@ -838,10 +838,36 @@ test('plan helpers normalize statuses, mark superseded snapshots per exchange, a
     ['d1', 'd2'],
   );
   assert.deepEqual([...liveExchange.supersededPlanIds], ['p1']);
+  assert.equal(liveExchange.activeStepId, 'd2');
   assert.equal(liveExchange.latestStepsPlan?.messageId, 'p2');
   assert.equal(liveExchange.latestStepsPlan?.turnId, 't1');
   assert.equal(liveExchange.latestStepsPlan?.text, 'Progress note');
   assert.equal(liveExchange.latestStepsPlan?.steps.length, 2);
+
+  // Completed document plan followed by a hidden structured steps snapshot must not stay marked as streaming.
+  const [docFollowedBySteps] = selectExchanges(
+    [
+      { id: 'u-seq', turnId: 't-seq', role: 'user', text: 'Plan then track' },
+      docPlan('d-table', 't-seq', '| Col |\n| --- |\n| LastRow |'),
+      stepsPlan('p-after', 't-seq', '', [{ text: 'Execute', status: 'in_progress' }]),
+    ],
+    { active: true, turns: [{ id: 't-seq', status: 'running' }] },
+  );
+  assert.deepEqual(
+    docFollowedBySteps.steps.map((m) => m.id),
+    ['d-table'],
+  );
+  assert.equal(docFollowedBySteps.activeStepId, undefined);
+  assert.equal(docFollowedBySteps.latestStepsPlan?.messageId, 'p-after');
+
+  const [completedDocExchange] = selectExchanges(
+    [
+      { id: 'u-done', turnId: 't-done', role: 'user', text: 'Plan' },
+      docPlan('d-done', 't-done', '| Col |\n| --- |\n| DoneRow |'),
+    ],
+    { active: false, turns: [{ id: 't-done', status: 'completed' }] },
+  );
+  assert.equal(completedDocExchange.activeStepId, undefined);
 
   // Live exchange with only structured steps keeps steps/workEntries empty while still feeding PlanDock.
   const stepsOnlyMessages: Message[] = [

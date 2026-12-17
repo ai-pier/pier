@@ -26,6 +26,7 @@ export function Composer(props: ComposerProps) {
     onManageProviders,
     onSwitchRuntime,
     onPreviewSession,
+    onOpenFile,
   } = props;
   const { queuedMessages, access } = detail;
   const {
@@ -90,6 +91,7 @@ export function Composer(props: ComposerProps) {
             turns={detail.turns}
             active={detail.session.activity.state === 'running'}
             locale={isEn ? 'en' : 'zh'}
+            onOpenFile={onOpenFile}
           />
           <RunningBar
             detail={detail}

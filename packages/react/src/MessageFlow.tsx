@@ -278,6 +278,7 @@ function Exchange() {
                 entries={exchange.workEntries}
                 live={live}
                 lastId={steps.at(-1)?.id}
+                activeId={exchange.activeStepId ?? null}
                 renderStep={(message, active) => <Step message={message} live={active} />}
               />
             ) : undefined}

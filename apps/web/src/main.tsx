@@ -384,6 +384,7 @@ function SessionThreadPane({
                 onManageProviders={onManageProviders}
                 onSwitchRuntime={onSwitchRuntime}
                 onPreviewSession={onPreviewSession}
+                onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
                 example={
                   demo && selected === demo.primarySessionId
                     ? { text: demo.scenario.task, label: demo.scenario.action }

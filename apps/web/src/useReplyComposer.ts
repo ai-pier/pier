@@ -15,6 +15,7 @@ import {
   type SessionMention,
   type TurnDelivery,
 } from '@ai-pier/core';
+import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 import { loadDraft, navigate, problem, readToken } from './environment.ts';
@@ -65,6 +66,7 @@ export interface ComposerProps {
     permissionMode?: string;
   }): void;
   onPreviewSession?(sessionId: string): void;
+  onOpenFile?(ref: FileLinkRef): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
   shortcutsActive?: boolean;
 }

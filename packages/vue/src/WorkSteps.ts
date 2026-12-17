@@ -18,6 +18,13 @@ export const WorkSteps = defineComponent({
   setup(props) {
     const visibleMessages = computed(() => props.messages.filter((m) => !isStepsPlan(m)));
     const entries = computed(() => groupWorkSteps(visibleMessages.value));
+    const lastVisibleId = computed(() => visibleMessages.value.at(-1)?.id);
+    const activeStepId = computed(() => {
+      const lastRawId = props.messages.at(-1)?.id;
+      return lastRawId !== undefined && lastRawId === lastVisibleId.value
+        ? lastVisibleId.value
+        : null;
+    });
     const renderStep = (message: Message, active: boolean) =>
       slotNode(() =>
         h(MessageBlock, {
@@ -31,7 +38,8 @@ export const WorkSteps = defineComponent({
       h('div', { 'data-pier-ui': '' }, [
         h(StepsView, {
           entries: entries.value,
-          lastId: visibleMessages.value.at(-1)?.id,
+          lastId: lastVisibleId.value,
+          activeId: activeStepId.value,
           live: props.live,
           renderStep,
         }),

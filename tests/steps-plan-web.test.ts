@@ -158,7 +158,7 @@ function createStepsHarness() {
       id: 'm-plan-2',
       turnId: 't-main',
       role: 'assistant',
-      text: '已完成核心排查，进入**双位联动**实现阶段\n\n| 模块 | 状态 |\n| --- | --- |\n| PlanDock | 就绪 |',
+      text: '已完成核心排查，参考 [设计文档](file:///tmp/pier-steps-project/design.md)，进入**双位联动**实现阶段\n\n| 模块 | 状态 |\n| --- | --- |\n| PlanDock | 就绪 |',
       presentation: {
         kind: 'plan',
         steps: [
@@ -241,7 +241,7 @@ function createStepsHarness() {
           id: 'l-plan',
           turnId: 't-long',
           role: 'assistant',
-          text: '',
+          text: '参考 [移动端规格](file:///tmp/pier-steps-project/mobile-spec.md)',
           presentation: {
             kind: 'plan',
             steps: Array.from({ length: 10 }, (_, idx) => ({
@@ -395,14 +395,24 @@ test(
       `PlanDock must sit above RunningBar (dock bottom=${dockBox.y + dockBox.height}, running top=${runningBox.y})`,
     );
 
-    // 2. Click PlanDock to expand -> shows progress bar, note, and all 6 statuses + live spinner.
+    // 2. Click PlanDock to expand -> shows progress bar, note, clickable file link, and all 6 statuses + live spinner.
     await page.getByTestId('plan-dock-toggle').click();
     assert.equal(await dock.getAttribute('data-expanded'), 'true');
     const panel = page.getByTestId('plan-dock-panel');
     await panel.waitFor();
     await panel.getByRole('progressbar').waitFor();
-    await panel.getByText('已完成核心排查，进入', { exact: false }).waitFor();
+    await panel.getByText('已完成核心排查，参考', { exact: false }).waitFor();
     await panel.getByRole('cell', { name: '就绪', exact: true }).waitFor();
+    const noteFileChip = panel.getByTestId('file-link-chip');
+    assert.equal(await noteFileChip.count(), 1);
+    assert.equal(
+      await noteFileChip.getAttribute('data-file-path'),
+      '/tmp/pier-steps-project/design.md',
+    );
+    await noteFileChip.click();
+    await page.getByTestId('pier-side-pane').waitFor();
+    await page.getByTestId('pier-side-pane').getByTestId('side-pane-close').click();
+    await page.getByTestId('pier-side-pane').waitFor({ state: 'detached' });
     assert.equal(await panel.locator('.flow-plan-item').count(), 6);
     assert.equal(await panel.locator('.flow-plan-item[data-plan-status="completed"]').count(), 1);
     assert.equal(await panel.locator('.flow-plan-item[data-plan-status="skipped"]').count(), 1);
@@ -626,7 +636,7 @@ test(
     );
     assert.ok(darkOverflow <= 1, `unexpected dark-mode horizontal overflow: ${darkOverflow}`);
 
-    // Read-only SharedSessionPage also displays PlanDock for a running session.
+    // Read-only SharedSessionPage displays PlanDock without interactive file chips when no onOpenFile handler is wired.
     const sharePage = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 390, height: 844 },
@@ -641,7 +651,9 @@ test(
     await sharedDock.waitFor();
     assert.equal(await sharePage.getByTestId('plan-dock-count').innerText(), '3/10');
     await sharePage.getByTestId('plan-dock-toggle').click();
-    await sharePage.getByTestId('plan-dock-panel').waitFor();
+    const sharedPanel = sharePage.getByTestId('plan-dock-panel');
+    await sharedPanel.waitFor();
+    assert.equal(await sharedPanel.getByTestId('file-link-chip').count(), 0);
     assert.equal(await sharePage.getByTestId('work-group').count(), 0);
     assert.equal(await sharePage.getByTestId('plan').count(), 0);
     assert.equal(await sharePage.getByTestId('plan-compact').count(), 0);
@@ -669,6 +681,13 @@ import '@ai-pier/react/styles.css';
 const baseMessages = [
   { id: 'u1', turnId: 't1', role: 'user', text: 'Run checks' },
   {
+    id: 'd-table',
+    turnId: 't1',
+    role: 'assistant',
+    text: '## Table Plan\\n\\n| Item | Status |\\n| --- | --- |\\n| DockLink | FinalRow |',
+    presentation: { kind: 'plan' },
+  },
+  {
     id: 'p1',
     turnId: 't1',
     role: 'assistant',
@@ -679,7 +698,7 @@ const baseMessages = [
     id: 'p2',
     turnId: 't1',
     role: 'assistant',
-    text: '',
+    text: 'See [spec.md](file:///repo/spec.md)',
     presentation: {
       kind: 'plan',
       steps: [
@@ -714,7 +733,9 @@ const client = {
 };
 
 function App() {
+  const [openedPath, setOpenedPath] = useState('');
   return createElement('div', { style: { maxWidth: '640px', margin: '12px auto' } },
+    createElement('output', { 'data-testid': 'embed-opened-file' }, openedPath),
     createElement('button', {
       type: 'button',
       onClick: () => {
@@ -722,7 +743,13 @@ function App() {
         listener?.({ sessionId: 'embed-plan', type: 'session.activity' });
       },
     }, 'Finish Embed Turn'),
-    createElement(PierSessionEmbed, { client, sessionId: 'embed-plan', mode: 'read-only', locale: 'en' }),
+    createElement(PierSessionEmbed, {
+      client,
+      sessionId: 'embed-plan',
+      mode: 'read-only',
+      locale: 'en',
+      onOpenFile: (ref) => setOpenedPath(ref.path),
+    }),
   );
 }
 createRoot(document.getElementById('root')).render(createElement(App));
@@ -786,6 +813,7 @@ import '@ai-pier/vue/styles.css';
 const App = defineComponent({
   setup() {
     const active = ref(true);
+    const openedFile = ref('');
     const messages = ref([
       { id: 'u1', turnId: 't1', role: 'user', text: 'Vue steps' },
       {
@@ -810,10 +838,17 @@ const App = defineComponent({
         presentation: { kind: 'tool', name: 'Read', actionKind: 'read', readPath: 'b.ts', status: 'completed' },
       },
       {
+        id: 'vdoc',
+        turnId: 't1',
+        role: 'assistant',
+        text: '## Vue 文档计划\\n\\n| 模块 | 状态 |\\n| --- | --- |\\n| VueTable | 末行完整 |',
+        presentation: { kind: 'plan' },
+      },
+      {
         id: 'vp2',
         turnId: 't1',
         role: 'assistant',
-        text: '',
+        text: '详见 [vue-plan.md](file:///repo/vue-plan.md)',
         presentation: {
           kind: 'plan',
           steps: [
@@ -822,24 +857,26 @@ const App = defineComponent({
           ],
         },
       },
-      {
-        id: 'vdoc',
-        turnId: 't1',
-        role: 'assistant',
-        text: '## Vue 文档计划',
-        presentation: { kind: 'plan' },
-      },
     ]);
     return () => h('div', { style: { maxWidth: '640px', margin: '12px auto' } }, [
+      h('output', { 'data-testid': 'vue-opened-file' }, openedFile.value),
       h('button', { type: 'button', onClick: () => {
-        messages.value[4].presentation.steps[1].status = 'skipped';
+        messages.value[5].presentation.steps[1].status = 'skipped';
       } }, '跳过第二步'),
       h('button', { type: 'button', onClick: () => {
-        messages.value[4].presentation.steps[1].status = 'completed';
+        messages.value[5].presentation.steps[1].status = 'completed';
       } }, '全部完成'),
       h('button', { type: 'button', onClick: () => { active.value = false; } }, '结束轮次'),
       h(WorkSteps, { messages: messages.value.slice(1), live: active.value }),
-      h(PlanDock, { sessionId: 'vue-plan', messages: messages.value, turns: [{ id: 't1', status: active.value ? 'running' : 'completed' }], active: active.value }),
+      h(PlanDock, {
+        sessionId: 'vue-plan',
+        messages: messages.value,
+        turns: [{ id: 't1', status: active.value ? 'running' : 'completed' }],
+        active: active.value,
+        onOpenFile: (ref) => {
+          openedFile.value = ref.path;
+        },
+      }),
     ]);
   },
 });
@@ -882,17 +919,32 @@ createApp(App).mount('#app');
     assert.equal(await reactPage.getByTestId('plan-dock-count').innerText(), '1/2');
     assert.equal(await reactPage.getByTestId('plan-dock-current').innerText(), 'Second pass');
     assert.equal(await reactPage.getByTestId('plan-compact').count(), 0);
-    assert.equal(await reactPage.getByTestId('plan').count(), 0);
-    assert.equal(await reactPage.getByTestId('work-group').locator('button').isDisabled(), true);
+    assert.equal(
+      await reactPage.locator('[data-testid="plan"][data-plan-variant="steps"]').count(),
+      0,
+    );
+    // Expand running work trace -> completed doc plan before trailing hidden steps renders its final table row immediately.
+    await reactPage.getByTestId('work-group').locator('button').click();
+    await reactPage
+      .locator('[data-testid="plan"][data-plan-variant="document"]')
+      .getByRole('cell', { name: 'FinalRow', exact: true })
+      .waitFor();
+    // Expand PlanDock -> clickable file:// chip invokes PierSessionEmbed onOpenFile.
     await reactPage.getByTestId('plan-dock-toggle').click();
-    await reactPage.getByTestId('plan-dock-panel').waitFor();
+    const embedPanel = reactPage.getByTestId('plan-dock-panel');
+    await embedPanel.waitFor();
+    await embedPanel.getByTestId('file-link-chip').click();
+    assert.equal(await reactPage.getByTestId('embed-opened-file').innerText(), '/repo/spec.md');
     await reactPage.getByRole('button', { name: 'Finish Embed Turn' }).click();
     await embedDock.waitFor({ state: 'detached' });
     assert.equal(await reactPage.getByTestId('plan-compact').count(), 0);
-    assert.equal(await reactPage.getByTestId('plan').count(), 0);
+    assert.equal(
+      await reactPage.locator('[data-testid="plan"][data-plan-variant="steps"]').count(),
+      0,
+    );
     await reactPage.close();
 
-    // Verify Vue PlanDock & WorkSteps (including in-place Vue proxy mutation)
+    // Verify Vue PlanDock & WorkSteps (including in-place Vue proxy mutation, non-streaming table row, and onOpenFile)
     const vuePage = await browser.newPage({ viewport: { width: 800, height: 700 } });
     vuePage.setDefaultTimeout(8000);
     vuePage.on('pageerror', (err) => errors.push(err.message));
@@ -902,15 +954,19 @@ createApp(App).mount('#app');
       await vuePage.locator('[data-testid="plan"][data-plan-variant="steps"]').count(),
       0,
     );
-    assert.equal(
-      await vuePage.locator('[data-testid="plan"][data-plan-variant="document"]').count(),
-      1,
-    );
+    const vueDocPlan = vuePage.locator('[data-testid="plan"][data-plan-variant="document"]');
+    assert.equal(await vueDocPlan.count(), 1);
+    await vueDocPlan.getByRole('cell', { name: '末行完整', exact: true }).waitFor();
     await vuePage.locator('.flow-action-heading').filter({ hasText: '读取 2 个文件' }).waitFor();
     const vueDock = vuePage.getByTestId('plan-dock');
     await vueDock.waitFor();
     assert.equal(await vuePage.getByTestId('plan-dock-count').innerText(), '1/2');
     assert.equal(await vuePage.getByTestId('plan-dock-current').innerText(), 'Vue 步骤二');
+    await vuePage.getByTestId('plan-dock-toggle').click();
+    const vueDockPanel = vuePage.getByTestId('plan-dock-panel');
+    await vueDockPanel.waitFor();
+    await vueDockPanel.getByTestId('file-link-chip').click();
+    assert.equal(await vuePage.getByTestId('vue-opened-file').innerText(), '/repo/vue-plan.md');
     await vuePage.getByRole('button', { name: '跳过第二步' }).click();
     await vuePage
       .getByTestId('plan-dock-current')
