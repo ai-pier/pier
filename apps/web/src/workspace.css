@@ -5,7 +5,7 @@
 .app-frame {
   display: flex;
   flex-direction: row;
-  height: 100dvh;
+  height: var(--pier-vv-height);
   width: 100%;
   overflow: hidden;
   background: var(--bg-canvas);
@@ -30,7 +30,7 @@
   flex-direction: column;
   align-items: center;
   min-height: 0;
-  padding: 10px 6px max(16px, calc(12px + env(safe-area-inset-bottom)));
+  padding: 10px 6px max(16px, calc(12px + var(--pier-safe-bottom)));
   gap: 4px;
   background: var(--bg-nav);
   border-right: 1px solid var(--border-subtle);
@@ -1496,7 +1496,7 @@
 /* Composer */
 .composer {
   flex-shrink: 0;
-  padding: 8px clamp(16px, 4vw, 44px) 16px;
+  padding: 8px clamp(16px, 4vw, 44px) max(16px, var(--pier-safe-bottom));
   background: var(--bg-canvas);
 }
 
@@ -1526,7 +1526,7 @@
   font-size: 14px;
   line-height: 1.55;
   min-height: 40px;
-  max-height: 220px;
+  max-height: var(--pier-editor-max-height);
 }
 
 .composer > .reading > form textarea::placeholder {
@@ -1566,7 +1566,7 @@
 
 .md-editor-shell.is-composer .cm-scroller {
   min-height: 40px;
-  max-height: 220px;
+  max-height: var(--pier-editor-max-height);
   font-size: 14px;
   line-height: 1.55;
 }
@@ -1810,19 +1810,19 @@
 }
 
 .composer > .reading > .question-card {
-  max-height: 58dvh;
+  max-height: calc(var(--pier-vv-height) * 0.58);
   padding: 10px 16px 14px;
   border-radius: var(--radius-xl);
   overflow-y: auto;
 }
 
 .composer > .reading > .question-card:has(~ form) {
-  max-height: clamp(30dvh, 100dvh - 375px, 420px);
+  max-height: clamp(var(--pier-vv-height) * 0.3, var(--pier-vv-height) - 375px, 420px);
   margin-bottom: 8px;
 }
 
 .composer:has(.question-card) {
-  max-height: calc(100dvh - 120px);
+  max-height: calc(var(--pier-vv-height) - 120px);
   overflow-y: auto;
 }
 
@@ -1920,7 +1920,7 @@
   min-width: 0;
   min-height: 0;
   padding: 6px 0;
-  max-height: 16dvh;
+  max-height: calc(var(--pier-vv-height) * 0.16);
   field-sizing: content;
 }
 
@@ -2015,7 +2015,7 @@
 }
 
 .reply-queue ol {
-  max-height: 15dvh;
+  max-height: calc(var(--pier-vv-height) * 0.15);
   overflow: auto;
   padding-left: 24px;
   overflow-wrap: anywhere;
@@ -4503,7 +4503,7 @@
 }
 
 .shared-shell {
-  height: 100dvh;
+  height: var(--pier-vv-height);
   display: flex;
   flex-direction: column;
   background: var(--bg-canvas);
@@ -5426,11 +5426,12 @@
   font-size: 14.5px;
   line-height: 1.6;
   min-height: 60px;
+  max-height: var(--pier-editor-max-height);
 }
 
 .home-composer-box .md-editor-shell.is-modal .cm-scroller {
   min-height: 60px;
-  max-height: 220px;
+  max-height: var(--pier-editor-max-height);
   font-size: 14.5px;
   line-height: 1.6;
 }
@@ -5706,22 +5707,16 @@
     margin: auto 0 0;
     max-width: 100%;
   }
-  .command-palette-search input {
-    font-size: 16px;
-  }
   .modal-card,
   .new-session {
     width: 100%;
-    max-height: 92dvh;
+    max-height: calc(var(--pier-vv-height) * 0.92);
     border-radius: var(--radius-xl) var(--radius-xl) 0 0;
     border-bottom: 0;
-    padding: 16px 14px max(18px, env(safe-area-inset-bottom));
+    padding: 16px 14px max(18px, var(--pier-safe-bottom));
   }
   .launch-dialog {
-    padding: 16px 14px max(18px, env(safe-area-inset-bottom)) !important;
-  }
-  .mention-popover-search input {
-    font-size: 16px !important;
+    padding: 16px 14px max(18px, var(--pier-safe-bottom)) !important;
   }
   .mention-option {
     min-height: 44px;
@@ -5744,20 +5739,6 @@
   }
   .dir-picker-field {
     height: 38px;
-  }
-  .dir-picker-field input,
-  .launch-composer-box textarea,
-  .composer > .reading > form textarea,
-  .md-editor-shell.is-composer .cm-scroller,
-  .md-editor-shell.is-composer .md-editor-placeholder,
-  .md-editor-shell.is-modal .cm-scroller,
-  .md-editor-shell.is-modal .md-editor-placeholder,
-  .new-session input:not([type='checkbox']):not([type='file']),
-  .new-session select,
-  .new-session textarea,
-  .mesh-dispatch-form select,
-  .mesh-dispatch-form textarea {
-    font-size: 16px !important;
   }
   .provider-auth-mode {
     gap: 5px;
@@ -5905,7 +5886,7 @@
   }
   .home-stage {
     justify-content: flex-start;
-    padding: 58px 14px 28px;
+    padding: 58px 14px max(28px, var(--pier-safe-bottom));
   }
   .home-mobile-bar {
     display: flex;

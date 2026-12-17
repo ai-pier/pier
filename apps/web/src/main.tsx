@@ -32,6 +32,7 @@ import {
 import { applyLiveConversation } from '@ai-pier/core/live';
 import { createPierLifecycle, isPierAccessDenied, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
+import { useVisualViewport } from './useVisualViewport.ts';
 import { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { pierCacheScope, pierKeys } from './pier-cache.ts';
@@ -1327,6 +1328,7 @@ function AuthenticatedWorkspace({
 }
 
 function App() {
+  useVisualViewport();
   const { theme, toggle: toggleTheme } = useTheme();
   const shareId = useSyncExternalStore(onNavigate, shareInUrl);
   const [access, setAccess] = useState<{ token?: string; opening?: boolean; message?: string }>(
@@ -1408,6 +1410,7 @@ if (
 ) {
   const { createExampleSource } = await import('./examples-source.ts');
   function DemoWorkspaceInner() {
+    useVisualViewport();
     const { locale } = useLocale();
     const { theme, toggle: toggleTheme } = useTheme();
     const [scenario] = useState<DemoScenarioId>(() => {
