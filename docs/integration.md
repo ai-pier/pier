@@ -55,12 +55,13 @@ flowchart LR
 
 ## 接入现有界面
 
-| 已有条件                                      | 接入粒度                                                                                                                                                                                  |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 想几行代码嵌入完整实时会话面板（React / Vue） | 使用 `@ai-pier/react` 或 `@ai-pier/vue` 的 `<PierSessionPicker />` + `<PierSessionEmbed />`（支持 `onOpenFile`、`enableDeliveryControls`、`enableQuestions` 与 `<PierQuestionCard />`）。 |
-| 宿主已有会话导航，想接入整段消息时间线        | 使用 React 或 Vue `MessageFlow`，传入稳定会话 ID、`messages`、`turns` 与当前运行状态。宿主通过 React `renderers` 或 Vue 作用域插槽定制内容。                                              |
-| 宿主已有聊天布局和分页，想替换正文和工作过程  | Vue 用 `MessageBlock` 展示单条输出，用 `WorkDisclosure`、`WorkSteps` 和 `RunningBar` 组合折叠、工具列表和执行状态。由宿主接入继续输入、中断或审批。                                       |
-| 宿主要自己绘制消息                            | 在 workspace 用 `@ai-pier/core/timeline` 的 `selectExchanges`、`groupWorkSteps` 得到分段和步骤，自行渲染交互。                                                                            |
+| 已有条件                                              | 接入粒度                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 想几行代码嵌入完整实时会话面板（React / Vue）         | 使用 `@ai-pier/react` 或 `@ai-pier/vue` 的 `<PierSessionPicker />` + `<PierSessionEmbed />`（支持 `theme`、`onOpenFile`、`enableDeliveryControls`、`enableQuestions` 与 `<PierQuestionCard />`）。                                                          |
+| 想零胶水拼装跨设备待办、设备管理、新建/分享/Fork 弹窗 | 直接复用 `@ai-pier/react` / `@ai-pier/vue` 对称导出的 5 个嵌入式原语：`PierAttentionList`、`PierDevicesPanel`、`PierNewSessionDialog`、`PierShareDialog`、`PierForkDialog`，并配合 `@ai-pier/sdk/vite` 的 `pierHtmlRuntime()` 一行完成 Vite 资源/反代配置。 |
+| 宿主已有会话导航，想接入整段消息时间线                | 使用 React 或 Vue `MessageFlow`，传入稳定会话 ID、`messages`、`turns` 与当前运行状态。宿主通过 React `renderers` 或 Vue 作用域插槽定制内容。                                                                                                                |
+| 宿主已有聊天布局和分页，想替换正文和工作过程          | Vue 用 `MessageBlock` 展示单条输出，用 `WorkDisclosure`、`WorkSteps` 和 `RunningBar` 组合折叠、工具列表和执行状态。由宿主接入继续输入、中断或审批。                                                                                                         |
+| 宿主要自己绘制消息                                    | 在 workspace 用 `@ai-pier/core/timeline` 的 `selectExchanges`、`groupWorkSteps` 得到分段和步骤，自行渲染交互。                                                                                                                                              |
 
 ### 嵌入式 `<PierSessionEmbed />` 全能力对齐（React 19 & Vue 3，RFC-4）
 
@@ -70,6 +71,68 @@ flowchart LR
 - **运行中投递控制（`enableDeliveryControls`）**：开启后在会话运行中支持切换 `steer`（插话引导当前轮）与 `queue`（排队待发），并展示可折叠的 `queuedMessages` 待发消息预览条。
 - **原生提问答题卡（`enableQuestions` 与独立 `<PierQuestionCard />`）**：开启 `enableQuestions` 后自动渲染 `detail.pendingQuestions`（单选、多选与自定义填写，通过 `client.answerQuestion` 提交）；宿主也可直接从 `@ai-pier/react` 或 `@ai-pier/vue` 独立导入 **`<PierQuestionCard />`**（支持 `request` / `requests`、`sessionId`、`client` / `onSubmit`、`collapsible`、`locale`、`embedded`）嵌入自定义页面。
 - **向上滚动无感加载历史与多段正式回复直显**：向上滚至顶部自动分页加载更早历史并保持零跳动锚定；底层 `@ai-pier/core/timeline`（`selectExchanges`）会自动把同一 `turnId` 下的多段 `phase: 'final_answer'` 正式回复切分为独立顶层对话分段，而 `enableReplyControls` 同步展示标准 `read-only` 权限模式标签。
+
+### 嵌入式原语矩阵（React 19 & Vue 3 对称导出，Wave 3）
+
+除 `<PierSessionPicker />`、`<PierSessionEmbed />` 与 `<PierQuestionCard />` 外，`@ai-pier/react` 与 `@ai-pier/vue` 现已对称导出 **5 个可独立组合的嵌入式原语**，全部复用同一套 `client` / `hubOrigin` / `token` / `theme`（`'light' | 'dark'`）/ `locale`（`'zh' | 'en'`）、`SharedEventStream` 与 `--pier-*` CSS Token，无需宿主重复编写胶水代码：
+
+| 组件                       | 职责与核心能力                                                                                                                                                                                                                         | 关键 Props / 事件                                                                                                                                                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`PierAttentionList`**    | 基于统一 `GET /api/attention` 与 SSE（含插件事件）实时渲染跨设备待办（待审批、待输入、执行失败、插件需人工介入），支持去处理、忽略失败项、恢复已忽略项与空态。                                                                         | `client`、`eventStream`、`sessionIds`、`items`、`selectedId`、`theme`、`locale`、`onSelectSession` / `@select-session`、`onAction` / `@action`、`onDismiss` / `@dismiss`                                              |
+| **`PierDevicesPanel`**     | 展示本机与已配对 Hub/Node 设备列表、在线状态、OS / 会话数 / 运行时能力徽标，支持一键签发配对码、复制接入命令、重命名、撤销与清理离线设备。                                                                                             | `client`、`eventStream`、`defaultOrigin`、`allowPairCode`、`allowRename`、`allowRevoke`、`theme`、`locale`、`onPairCodeCreated` / `@pair-code-created`、`onRevoked` / `@revoked`                                      |
+| **`PierNewSessionDialog`** | 跨设备新建会话弹窗/内联面板：选择目标设备、运行时、工作目录（内置 `PierDirectoryPicker`）、模型通道、模型/思考深度、权限模式（支持 `maxPermissionMode` 上限与高权限二次确认）与首条消息。                                              | `client`、`open`、`inline`、`initialDeviceId`、`initialAgent`、`initialCwd`、`preferredPermissionMode`、`maxPermissionMode`、`theme`、`locale`、`onCreated(receipt)` / `@created`                                     |
+| **`PierShareDialog`**      | 单会话口令分享链接与免密能力令牌（`SessionGrant`）管理弹窗：支持 `read-only` / `reply` 权限、有效期、随机/自定义口令、一键复制、改密轮换与即时撤销。                                                                                   | `client`、`sessionId`、`sessionTitle`、`open`、`inline`、`defaultTab`、`shareOrigin`、`theme`、`locale`、`onShareCreated`、`onShareRevoked`、`onGrantIssued`、`onGrantRevoked`                                        |
+| **`PierForkDialog`**       | 单会话 **普通 Fork / 只读 Fork** 弹窗：支持切换通道/模型与普通分叉，或切换「只读 Fork」（自动锁定只读权限模式并展示不可突破权限上限提示，向服务端写入 `maxPermissionMode`）；传入 `readOnlyOnly` 或源会话已锁只读时自动禁用普通 Fork。 | `client`、`sessionId`、`detail`、`open`、`inline`、`defaultForkMode`（`'normal' \| 'read-only'`）、`allowReadOnlyFork`、`readOnlyOnly`、`visibility`、`ephemeral`、`theme`、`locale`、`onForked(receipt)` / `@forked` |
+
+```tsx
+// React 19 宿主示例（Vue 3 从 '@ai-pier/vue' 与 '@ai-pier/vue/styles.css' 对称导入）
+import { PierClient, createSharedEventStream } from '@ai-pier/sdk';
+import {
+  PierAttentionList,
+  PierDevicesPanel,
+  PierNewSessionDialog,
+  PierShareDialog,
+  PierForkDialog,
+} from '@ai-pier/react';
+import '@ai-pier/react/styles.css';
+
+const client = new PierClient({ baseUrl: '/pier-hub', token });
+const eventStream = createSharedEventStream(client);
+
+<PierAttentionList client={client} eventStream={eventStream} theme="dark" onSelectSession={(id) => open(id)} />
+<PierDevicesPanel client={client} eventStream={eventStream} theme="dark" defaultOrigin="https://host.example/pier-hub" />
+<PierNewSessionDialog client={client} open={newOpen} theme="dark" onCreated={(r) => open(r.sessionId)} onClose={() => setNewOpen(false)} />
+<PierShareDialog client={client} sessionId={activeId} open={shareOpen} theme="dark" onClose={() => setShareOpen(false)} />
+<PierForkDialog client={client} sessionId={activeId} open={forkOpen} defaultForkMode="read-only" theme="dark" onForked={(r) => open(r.sessionId)} onClose={() => setForkOpen(false)} />
+```
+
+### 官方 Vite 插件（`@ai-pier/sdk/vite` -> `pierHtmlRuntime()`）
+
+下游 React / Vue Vite 应用无需手动拷贝 QuickJS 沙箱文件、手写 CSP 中间件或拼装反代前缀，直接在 `vite.config.ts` 中一行接入 **`pierHtmlRuntime()`**（同时以 `pierHtmlRuntimePlugin` 别名导出，并由 `@ai-pier/react/vite` 与 `@ai-pier/vue/vite` 同步复出）：
+
+```ts
+// vite.config.ts
+import { defineConfig } from 'vite';
+import { pierHtmlRuntime } from '@ai-pier/sdk/vite';
+
+export default defineConfig({
+  base: '/console/', // 兼容同域子路径反代
+  plugins: [
+    pierHtmlRuntime({
+      outDir: 'pier-html', // dev/preview 挂载至 /console/pier-html/，build 自动发射 4 个运行时资产
+      proxy: {
+        target: 'http://127.0.0.1:4477', // 本地开发态 HTTP + SSE + WS 代理
+        prefix: '/pier-hub', // 自动剥离前缀并注入 X-Forwarded-Prefix: /pier-hub
+      },
+      styles: 'react', // 或 'vue'，按需通过 `import 'virtual:ai-pier/styles.css'` 引入样式与主题覆盖
+      themeTokens: { '--pier-accent': '#2563eb' },
+    }),
+  ],
+});
+```
+
+- **自动静态资产与严格 CSP**：dev/preview 自动以独立严格 CSP 头提供 `worker.js`、`quickjs.wasm`、`frame.js`、`frame.html`；`vite build` 自动输出至 `<outDir>/*` 并注入 `__PIER_HTML_RUNTIME_ASSETS__`，使 `<HtmlPreview />` 与 `<PierSessionEmbed />` 在任意 `base` 反代前缀下开箱即用。
+- **虚拟模块辅助**：支持在宿主代码中 `import { htmlRuntimeAssets, hubBaseUrl } from 'virtual:ai-pier/runtime'` 与 `import 'virtual:ai-pier/styles.css'`，保证开发态代理前缀与生产构建路径完全一致。
 
 ### 多租户 Hub、权限锁、子路径反代与云原生持久化（RFC-1 / 3 / 5 / 6）
 

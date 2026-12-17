@@ -1,0 +1,171 @@
+/* ==========================================================================
+   Wave 3 Primitive Theme Parity, Read-only Fork Lock Banner & Narrow Polish
+   Imported at top of primitives.css so both styles.css and primitives.css bundle it.
+   ========================================================================== */
+
+/* Explicit light override inside a dark host page (specificity 0,1,0 beats :where() dark tokens) */
+:where([data-pier-ui])[data-pier-theme='light'] {
+  --pier-surface: #ffffff;
+  --pier-surface-elevated: #ffffff;
+  --pier-subtle-fill: #f4f5f7;
+  --pier-hover-fill: #eceef2;
+  --pier-code-fill: #f0f1f4;
+  --pier-text: #14171f;
+  --pier-muted: #646a78;
+  --pier-border: rgba(17, 24, 39, 0.12);
+  --pier-border-strong: rgba(17, 24, 39, 0.22);
+  --pier-accent: #18181b;
+  --pier-accent-fg: #ffffff;
+  --pier-focus: #2563eb;
+  --pier-overlay: rgba(15, 23, 42, 0.42);
+  --pier-danger: #dc2626;
+  --pier-danger-bg: #fef2f2;
+  --pier-danger-border: rgba(220, 38, 38, 0.26);
+  --pier-warning: #b45309;
+  --pier-warning-bg: #fffbeb;
+  --pier-warning-border: rgba(217, 119, 6, 0.3);
+  --pier-success: #047857;
+  --pier-success-bg: #ecfdf5;
+  --pier-info: #2563eb;
+  --pier-info-bg: rgba(37, 99, 235, 0.1);
+  --pier-shadow-sm: 0 2px 8px rgba(17, 24, 39, 0.06);
+  --pier-shadow-md: 0 10px 28px rgba(17, 24, 39, 0.12);
+  --pier-shadow-lg: 0 20px 50px rgba(17, 24, 39, 0.18);
+  --pier-link: #2563eb;
+  --pier-preset-canvas: #f7f7f9;
+  --pier-preset-user-fill: #dceaff;
+}
+
+/* Dark theme polish for SessionPicker / SessionEmbed controls */
+:where(
+    [data-theme='dark'] [data-pier-embed],
+    [data-pier-theme='dark'][data-pier-embed],
+    [data-pier-theme='dark'] [data-pier-embed]
+  )
+  .dlg-picker-row.is-selected {
+  background: rgba(96, 165, 250, 0.14);
+}
+
+:where(
+    [data-theme='dark'] [data-pier-embed],
+    [data-pier-theme='dark'][data-pier-embed],
+    [data-pier-theme='dark'] [data-pier-embed]
+  )
+  .dlg-embed-history-retry {
+  background: var(--pier-surface-elevated);
+  border-color: var(--pier-danger-border);
+  color: var(--pier-danger);
+}
+
+/* Attention row trailing actions (Handle / Dismiss) */
+:where([data-pier-ui]) .pier-attention-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  align-self: center;
+}
+
+/* Read-only Fork permission ceiling banner & locked field states */
+:where([data-pier-ui]) .pier-fork-readonly-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-warning-border);
+  background: var(--pier-warning-bg);
+  color: var(--pier-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+:where([data-pier-ui]) .pier-fork-readonly-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--pier-warning);
+}
+
+:where([data-pier-ui]) .pier-fork-readonly-banner p {
+  margin: 0;
+  color: var(--pier-muted);
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-segment-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+:where([data-pier-ui]) .pier-field select[data-locked='true'] {
+  cursor: not-allowed;
+  opacity: 0.85;
+  border-style: dashed;
+}
+
+/* Overflow hardening for 390px narrow viewports */
+:where([data-pier-ui]).pier-card,
+:where([data-pier-ui]) .pier-dialog-card {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
+:where([data-pier-ui]) .pier-card-head-title {
+  flex-wrap: wrap;
+}
+
+:where([data-pier-ui]) .pier-card-head-title strong,
+:where([data-pier-ui]) .pier-device-name strong,
+:where([data-pier-ui]) .pier-grant-subject {
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .pier-tab {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:where([data-pier-ui]) .pier-attention-row,
+:where([data-pier-ui]) .pier-device-card,
+:where([data-pier-ui]) .pier-share-item,
+:where([data-pier-ui]) .pier-pair-result,
+:where([data-pier-ui]) .pier-code-copy-row {
+  min-width: 0;
+  max-width: 100%;
+}
+
+:where([data-pier-ui]) .pier-code-copy-row code,
+:where([data-pier-ui]) .pier-share-url {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+@media (max-width: 540px) {
+  :where([data-pier-ui]) .pier-tabs {
+    flex-wrap: wrap;
+  }
+
+  :where([data-pier-ui]) .pier-tab {
+    flex: 1 1 130px;
+    padding: 6px 8px;
+  }
+
+  :where([data-pier-ui]) .pier-attention-actions {
+    align-self: flex-end;
+  }
+
+  :where([data-pier-ui]) .pier-card-head-actions {
+    flex-wrap: wrap;
+  }
+
+  :where([data-pier-ui]) .pier-code-copy-row code {
+    width: 100%;
+  }
+}

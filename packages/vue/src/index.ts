@@ -93,6 +93,7 @@ export {
   type PierDirectoryPickerProps,
   type PierForkDialogClient,
   type PierForkDialogProps,
+  type PierForkMode,
   type PierLocale,
   type PierNewSessionDialogClient,
   type PierNewSessionDialogProps,
@@ -102,4 +103,5 @@ export {
   type PierShareDialogClient,
   type PierShareDialogProps,
   type PierShareTab,
+  type PierTheme,
 } from './primitives.ts';

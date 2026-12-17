@@ -7,6 +7,7 @@ import {
   type PierSessionEmbedProps as ReactPierSessionEmbedProps,
   type PierSessionPickerClient,
   type PierSessionPickerProps as ReactPierSessionPickerProps,
+  type PierTheme,
 } from '@ai-pier/react';
 import type { Receipt, Session } from '@ai-pier/core';
 import { defineComponent, getCurrentInstance, h, toRaw, type PropType } from 'vue';
@@ -31,6 +32,7 @@ export const PierSessionPicker = defineComponent({
     emptyHint: String,
     allowRemoveOfflineDevice: { type: Boolean, default: true },
     live: { type: Boolean, default: true },
+    theme: String as PropType<PierTheme>,
     className: String,
   },
   emits: {
@@ -49,6 +51,7 @@ export const PierSessionPicker = defineComponent({
         emptyHint: props.emptyHint,
         allowRemoveOfflineDevice: props.allowRemoveOfflineDevice,
         live: props.live,
+        theme: props.theme,
         className: props.className,
         onSelect: (session: Session) => emit('select', session),
         onError: (error: Error) => emit('error', error),
@@ -81,6 +84,7 @@ export const PierSessionEmbed = defineComponent({
       type: String as PropType<PierLocale>,
       default: 'zh',
     },
+    theme: String as PropType<PierTheme>,
     /** Optional async callback returning a refreshed token when HTTP 401/403 occurs. */
     onTokenExpired: Function as PropType<PierSessionEmbedProps['onTokenExpired']>,
     /** Invoked when the user clicks an inline or trailing @session mention chip. */
@@ -140,6 +144,7 @@ export const PierSessionEmbed = defineComponent({
         enableDeliveryControls: props.enableDeliveryControls,
         enableQuestions: props.enableQuestions,
         locale: props.locale,
+        theme: props.theme,
         className: props.className,
         onSent: (receipt: Receipt) => emit('sent', receipt),
         onOpenMention: props.onOpenMention,

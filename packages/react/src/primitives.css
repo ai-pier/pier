@@ -1,3 +1,5 @@
+@import './primitives-theme.css';
+
 /* ==========================================================================
    AI Pier SDK Primitives & Progressive Composer Styles
    Scoped strictly to [data-pier-ui] and driven by unified --pier-* tokens.

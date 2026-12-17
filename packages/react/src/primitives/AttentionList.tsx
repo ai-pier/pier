@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AttentionItem, AttentionSnapshot } from '@ai-pier/core';
 import { createSharedEventStream, type PierClient, type SharedEventStream } from '@ai-pier/sdk';
 import {
@@ -31,6 +31,8 @@ export interface PierAttentionListProps extends PierConnectionProps<PierAttentio
   locale?: PierLocale;
   /** Invoked when a user selects an attention item. */
   onSelectSession?: (sessionId: string, item: AttentionItem) => void;
+  /** Optional explicit action callback for non-dismissible items (defaults to `onSelectSession`). */
+  onAction?: (item: AttentionItem) => void;
   /** Invoked after a dismissible (failed) item is dismissed. */
   onDismiss?: (item: AttentionItem) => void;
   /** Fired on fetch or dismissal errors. */
@@ -81,6 +83,7 @@ export function PierAttentionList({
   hubOrigin,
   token,
   fetch: customFetch,
+  theme,
   sessionIds,
   items: controlledItems,
   selectedId,
@@ -89,6 +92,7 @@ export function PierAttentionList({
   showRestoreDismissed = true,
   locale = 'zh',
   onSelectSession,
+  onAction,
   onDismiss,
   onError,
   className,
@@ -102,6 +106,7 @@ export function PierAttentionList({
   const [error, setError] = useState('');
   const [dismissingId, setDismissingId] = useState('');
   const [restoring, setRestoring] = useState(false);
+  const loadSeqRef = useRef(0);
 
   const sessionIdsKey = useMemo(
     () => (sessionIds === undefined ? '' : sessionIds.join('\0')),
@@ -115,19 +120,22 @@ export function PierAttentionList({
   const load = useCallback(
     async (silent = false) => {
       if (controlled) return;
+      const seq = ++loadSeqRef.current;
       if (!silent) setLoading(true);
       setError('');
       try {
         const next = await client.attention({ sessionIds: stableSessionIds });
+        if (loadSeqRef.current !== seq) return;
         setSnapshot(next);
       } catch (cause) {
+        if (loadSeqRef.current !== seq) return;
         const err = new Error(
           formatError(cause, isEn ? 'Failed to load attention queue' : '读取待介入列表失败'),
         );
         setError(err.message);
         onError?.(err);
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && loadSeqRef.current === seq) setLoading(false);
       }
     },
     [controlled, client, stableSessionIds, isEn, onError],
@@ -164,6 +172,7 @@ export function PierAttentionList({
         {
           sessionIds: stableSessionIds,
           onCatalog: scheduleRefresh,
+          onPluginEvent: scheduleRefresh,
         },
       );
       return () => {
@@ -261,6 +270,7 @@ export function PierAttentionList({
     <section
       data-pier-ui=""
       data-pier-primitive="attention-list"
+      data-pier-theme={theme}
       className={className ? `pier-card ${className}` : 'pier-card'}
       aria-label={isEn ? 'Needs attention' : '待介入列表'}
     >
@@ -358,18 +368,40 @@ export function PierAttentionList({
                     {item.at && <span>{formatRelativeTime(item.at, locale)}</span>}
                   </span>
                 </button>
-                {item.dismissible && item.sessionId && (
-                  <button
-                    type="button"
-                    className="pier-btn is-subtle pier-attention-dismiss"
-                    disabled={dismissingId === item.id}
-                    data-testid="pier-attention-dismiss"
-                    aria-label={isEn ? `Dismiss ${item.title}` : `忽略 ${item.title}`}
-                    onClick={() => void handleDismiss(item)}
-                  >
-                    {dismissingId === item.id ? (isEn ? '…' : '处理中') : isEn ? 'Dismiss' : '忽略'}
-                  </button>
-                )}
+                <div className="pier-attention-actions">
+                  {item.dismissible && item.sessionId ? (
+                    <button
+                      type="button"
+                      className="pier-btn is-subtle pier-attention-dismiss"
+                      disabled={dismissingId === item.id}
+                      data-testid="pier-attention-dismiss"
+                      aria-label={isEn ? `Dismiss ${item.title}` : `忽略 ${item.title}`}
+                      onClick={() => void handleDismiss(item)}
+                    >
+                      {dismissingId === item.id
+                        ? isEn
+                          ? '…'
+                          : '处理中'
+                        : isEn
+                          ? 'Dismiss'
+                          : '忽略'}
+                    </button>
+                  ) : (
+                    (onAction || onSelectSession) && (
+                      <button
+                        type="button"
+                        className="pier-btn is-subtle"
+                        data-testid="pier-attention-handle"
+                        aria-label={isEn ? `Handle ${item.title}` : `去处理 ${item.title}`}
+                        onClick={() =>
+                          onAction ? onAction(item) : onSelectSession?.(targetSessionId, item)
+                        }
+                      >
+                        {isEn ? 'Handle' : '去处理'}
+                      </button>
+                    )
+                  )}
+                </div>
               </li>
             );
           })}

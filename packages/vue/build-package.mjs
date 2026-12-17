@@ -107,8 +107,30 @@ try {
     join(staging, 'build-html-runtime.d.mts'),
     'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
   );
-  await copyFile(join(root, '../react/vite.mjs'), join(staging, 'vite.mjs'));
-  await copyFile(join(root, '../react/vite.d.mts'), join(staging, 'vite.d.mts'));
+  await build({
+    absWorkingDir: root,
+    entryPoints: [join(root, '../sdk/src/vite.ts')],
+    outfile: join(staging, 'vite.mjs'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+    external: ['node:*'],
+  });
+  const [viteDeclaration] = generateDtsBundle(
+    [
+      {
+        filePath: join(root, '../sdk/src/vite.ts'),
+        libraries: {
+          inlinedLibraries: [],
+          importedLibraries: ['node:http'],
+          allowedTypesLibraries: [],
+        },
+      },
+    ],
+    { preferredConfigPath: join(root, '../sdk/tsconfig.package.json') },
+  );
+  await writeFile(join(staging, 'vite.d.mts'), viteDeclaration);
   await cp(join(root, '../react/licenses'), join(staging, 'licenses'), { recursive: true });
   await includeNotices(Object.keys(metafile.inputs));
   await copyFile(join(root, 'README.md'), join(staging, 'README.md'));

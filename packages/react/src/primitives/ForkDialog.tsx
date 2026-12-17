@@ -1,22 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   findReplyModel,
-  nativeProviderId,
   type Detail,
   type PermissionMode,
-  type ProviderProfile,
   type Receipt,
-  type ReplyModels,
-  type RuntimeSource,
+  type SessionVisibility,
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { PermissionGuardBanner } from '../composer/ComposerControls.tsx';
 import {
-  compactReplySettings,
   formatEffortLabel,
   formatPermissionLabel,
   requiresPermissionConfirmation,
 } from '../composer/headless.ts';
+import { buildForkRequestOptions, resolveForkState, type PierForkMode } from './fork-logic.ts';
+import { ForkModeControls } from './ForkModeControls.tsx';
+import { useForkDialogData } from './useForkDialogData.ts';
 import {
   formatError,
   makeUuid,
@@ -24,6 +23,8 @@ import {
   type PierConnectionProps,
   type PierLocale,
 } from './shared.ts';
+
+export type { PierForkMode };
 
 export type PierForkDialogClient = Pick<PierClient, 'fork' | 'read'> &
   Partial<
@@ -55,6 +56,18 @@ export interface PierForkDialogProps extends PierConnectionProps<PierForkDialogC
   initialPermissionMode?: string;
   /** Initial prompt text to send with the fork. */
   initialText?: string;
+  /** Initial fork mode (`'normal'` or `'read-only'`). Forced to `'read-only'` if `readOnlyOnly` or source session is locked read-only. */
+  defaultForkMode?: PierForkMode;
+  /** Show the Normal / Read-only Fork switcher (default true). */
+  allowReadOnlyFork?: boolean;
+  /** Restrict dialog strictly to Read-only Fork (e.g. for `fork-readonly` collaborators). */
+  readOnlyOnly?: boolean;
+  /** Optional catalog visibility forwarded to `client.fork(...)`. */
+  visibility?: SessionVisibility;
+  /** Mark the forked session as temporary/ephemeral. */
+  ephemeral?: boolean;
+  /** Optional delegated owner principal ID forwarded to `client.fork(...)`. */
+  delegatedOwnerId?: string;
   /** UI language (default `'zh'`). */
   locale?: PierLocale;
   /** Fired with the new forked session receipt. */
@@ -71,6 +84,7 @@ export function PierForkDialog({
   hubOrigin,
   token,
   fetch: customFetch,
+  theme,
   sessionId,
   detail: providedDetail,
   open = true,
@@ -79,6 +93,12 @@ export function PierForkDialog({
   initialModel = '',
   initialPermissionMode,
   initialText = '',
+  defaultForkMode = 'normal',
+  allowReadOnlyFork = true,
+  readOnlyOnly = false,
+  visibility,
+  ephemeral,
+  delegatedOwnerId,
   locale = 'zh',
   onForked,
   onClose,
@@ -88,12 +108,9 @@ export function PierForkDialog({
   const isEn = locale === 'en';
   const client = usePierClient(givenClient, hubOrigin, token, customFetch);
 
-  const [detail, setDetail] = useState<Detail | null>(providedDetail ?? null);
-  const [runtimes, setRuntimes] = useState<RuntimeSource[]>([]);
-  const [providers, setProviders] = useState<ProviderProfile[]>([]);
-  const [modelCatalog, setModelCatalog] = useState<ReplyModels | undefined>(undefined);
-  const [permissionModes, setPermissionModes] = useState<PermissionMode[]>([]);
-
+  const [forkMode, setForkMode] = useState<PierForkMode>(
+    readOnlyOnly ? 'read-only' : defaultForkMode,
+  );
   const [providerId, setProviderId] = useState(initialProviderId ?? '');
   const [model, setModel] = useState(initialModel);
   const [effort, setEffort] = useState('');
@@ -101,14 +118,31 @@ export function PierForkDialog({
   const [pendingPermission, setPendingPermission] = useState<PermissionMode | null>(null);
   const [text, setText] = useState(initialText);
 
-  const [loading, setLoading] = useState(!providedDetail);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState('');
+  const [submitError, setSubmitError] = useState('');
   const [requestId, setRequestId] = useState(() => makeUuid());
 
-  useEffect(() => {
-    if (providedDetail) setDetail(providedDetail);
-  }, [providedDetail]);
+  const {
+    detail,
+    loading,
+    loadError,
+    compatibleProviders,
+    currentProvider,
+    targetProvider,
+    isTargetProxy,
+    modelCatalog,
+    permissionModes,
+  } = useForkDialogData({
+    client,
+    sessionId,
+    providedDetail,
+    open,
+    providerId,
+    locale,
+    onError,
+  });
+
+  const error = submitError || loadError;
 
   useEffect(() => {
     if (!open || inline || !onClose) return;
@@ -119,122 +153,29 @@ export function PierForkDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, inline, onClose, submitting]);
 
-  // Load detail if not provided.
-  useEffect(() => {
-    if (!open || providedDetail) return;
-    const controller = new AbortController();
-    setLoading(true);
-    setError('');
-    void client
-      .read(sessionId, { recentTurns: 1, signal: controller.signal })
-      .then((next) => {
-        if (!controller.signal.aborted) setDetail(next);
-      })
-      .catch((cause) => {
-        if (controller.signal.aborted) return;
-        const err = new Error(formatError(cause, isEn ? 'Failed to load session' : '读取会话失败'));
-        setError(err.message);
-        onError?.(err);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [open, providedDetail, client, sessionId, isEn, onError]);
-
-  const deviceId = detail?.session.device?.id;
-  const agent = detail?.session.agent;
-  const currentProviderId = detail?.provider ?? detail?.session.provider ?? nativeProviderId;
-
-  // Load runtimes, providers, and permission modes once detail is known.
-  useEffect(() => {
-    if (!open || !agent) return;
-    const controller = new AbortController();
-    const signal = controller.signal;
-
-    const rtPromise = client.runtimes
-      ? client.runtimes({ deviceId, signal }).catch(() => [])
-      : Promise.resolve([]);
-    const provPromise = client.providers
-      ? client.providers({ deviceId, signal }).catch(() => [])
-      : Promise.resolve([]);
-    const permPromise = client.sessionPermissionModes
-      ? client
-          .sessionPermissionModes(sessionId, { signal })
-          .catch(() =>
-            client.permissionModes
-              ? client.permissionModes(agent, { deviceId, signal }).catch(() => [])
-              : [],
-          )
-      : client.permissionModes
-        ? client.permissionModes(agent, { deviceId, signal }).catch(() => [])
-        : Promise.resolve([]);
-
-    void Promise.all([rtPromise, provPromise, permPromise]).then(([rts, provs, perms]) => {
-      if (signal.aborted) return;
-      setRuntimes(rts);
-      setProviders(provs);
-      setPermissionModes(perms);
-    });
-
-    return () => controller.abort();
-  }, [open, client, sessionId, agent, deviceId]);
-
-  const supportedWireApis = runtimes.find((rt) => rt.id === agent)?.supportedWireApis;
-  const compatibleProviders = useMemo(() => {
-    const list = providers.filter(
-      (profile) =>
-        profile.mode === 'native' ||
-        !supportedWireApis?.length ||
-        (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi)),
-    );
-    if (!list.some((p) => p.id === nativeProviderId)) {
-      list.unshift({
-        id: nativeProviderId,
-        label: isEn ? 'Native (Default)' : '原生（默认）',
-        mode: 'native',
-        hasCredentials: true,
-      });
-    }
-    return list;
-  }, [providers, supportedWireApis, isEn]);
-
-  const effectiveProviderId =
-    providerId && compatibleProviders.some((p) => p.id === providerId)
-      ? providerId
-      : (compatibleProviders.find((p) => p.id !== currentProviderId)?.id ?? currentProviderId);
-  const currentProvider = compatibleProviders.find((p) => p.id === currentProviderId) ?? {
-    id: currentProviderId,
-    label: currentProviderId === nativeProviderId ? (isEn ? 'Native' : '原生') : currentProviderId,
-    mode: currentProviderId === nativeProviderId ? ('native' as const) : ('proxy' as const),
-    hasCredentials: true,
-  };
-  const targetProvider =
-    compatibleProviders.find((p) => p.id === effectiveProviderId) ?? currentProvider;
-  const isTargetProxy = targetProvider.mode === 'proxy';
-
-  // Fetch models for target provider.
-  useEffect(() => {
-    if (!open || !detail) return;
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const promise = isTargetProxy
-      ? client.providerModels
-        ? client.providerModels(targetProvider.id, { deviceId, signal }).catch(() => undefined)
-        : Promise.resolve(undefined)
-      : client.replyModels
-        ? client.replyModels(sessionId, { signal }).catch(() => undefined)
-        : Promise.resolve(undefined);
-
-    void promise.then((catalog) => {
-      if (!signal.aborted) setModelCatalog(catalog);
-    });
-    return () => controller.abort();
-  }, [open, detail, isTargetProxy, targetProvider.id, client, deviceId, sessionId]);
-
   const models = modelCatalog?.models ?? [];
   const selectedModel = findReplyModel(models, model || modelCatalog?.current?.model);
   const efforts = isTargetProxy ? [] : (selectedModel?.efforts ?? []);
+
+  const forkState = useMemo(
+    () =>
+      resolveForkState({
+        detail,
+        permissionModes,
+        selectedForkMode: forkMode,
+        readOnlyOnly,
+      }),
+    [detail, permissionModes, forkMode, readOnlyOnly],
+  );
+  const isReadOnlyFork = forkState.effectiveForkMode === 'read-only';
+  const displayedPermissionModes = forkState.selectablePermissionModes;
+  const activePermissionValue = isReadOnlyFork
+    ? forkState.resolvedReadOnlyMode
+    : (permissionMode ?? '');
+
+  useEffect(() => {
+    if (isReadOnlyFork) setPendingPermission(null);
+  }, [isReadOnlyFork]);
 
   const requiresPrompt = detail?.forkRequiresPrompt === true;
   const canFork = Boolean(!submitting && !loading && detail && (!requiresPrompt || text.trim()));
@@ -242,17 +183,18 @@ export function PierForkDialog({
   if (!open) return null;
 
   const handlePermissionChange = (nextId: string) => {
+    if (isReadOnlyFork) return;
     setRequestId(makeUuid());
     if (!nextId) {
       setPendingPermission(null);
       setPermissionMode(undefined);
       return;
     }
-    const target = permissionModes.find((m) => m.id === nextId);
+    const target = displayedPermissionModes.find((m) => m.id === nextId);
     const currentEffective =
       permissionMode ??
       detail?.replySelection?.permissionMode ??
-      permissionModes.find((m) => m.isDefault)?.id;
+      displayedPermissionModes.find((m) => m.isDefault)?.id;
     if (requiresPermissionConfirmation(target, currentEffective)) {
       setPendingPermission(target ?? null);
       return;
@@ -264,24 +206,27 @@ export function PierForkDialog({
   const handleSubmit = async () => {
     if (!canFork) return;
     setSubmitting(true);
-    setError('');
+    setSubmitError('');
     try {
-      const settings = compactReplySettings({
-        provider: targetProvider.id,
-        ...(model.trim() && { model: model.trim() }),
-        ...(!isTargetProxy && effort && { effort }),
-        ...(permissionMode && { permissionMode }),
+      const forkOptions = buildForkRequestOptions({
+        targetProviderId: targetProvider.id,
+        isTargetProxy,
+        model,
+        effort,
+        permissionMode,
+        text,
+        forkState,
+        visibility,
+        ephemeral,
+        delegatedOwnerId,
       });
-      const receipt = await client.fork(sessionId, requestId, {
-        ...(text.trim() && { text: text.trim() }),
-        ...(settings && { settings }),
-      });
+      const receipt = await client.fork(sessionId, requestId, forkOptions);
       setRequestId(makeUuid());
       onForked?.(receipt);
       onClose?.();
     } catch (cause) {
       const err = new Error(formatError(cause, isEn ? 'Failed to fork session' : 'Fork 会话失败'));
-      setError(err.message);
+      setSubmitError(err.message);
       onError?.(err);
     } finally {
       setSubmitting(false);
@@ -292,6 +237,7 @@ export function PierForkDialog({
     <section
       data-pier-ui=""
       data-pier-primitive="fork-dialog"
+      data-pier-theme={theme}
       role={inline ? 'region' : 'dialog'}
       aria-modal={inline ? undefined : true}
       aria-label={isEn ? 'Fork Session' : 'Fork 分叉新会话'}
@@ -340,6 +286,18 @@ export function PierForkDialog({
             void handleSubmit();
           }}
         >
+          <ForkModeControls
+            forkState={forkState}
+            allowReadOnlyFork={allowReadOnlyFork}
+            readOnlyOnly={readOnlyOnly}
+            disabled={submitting}
+            locale={locale}
+            onSelectMode={(nextMode) => {
+              setForkMode(nextMode);
+              setRequestId(makeUuid());
+            }}
+          />
+
           <div className="pier-fork-route" data-testid="pier-fork-route">
             <span className="pier-fork-node">
               {currentProvider.mode === 'native'
@@ -456,20 +414,31 @@ export function PierForkDialog({
               </label>
             )}
 
-            {permissionModes.length > 0 && (
+            {displayedPermissionModes.length > 0 && (
               <label className="pier-field">
-                <span>{isEn ? 'Permission Mode' : '权限模式'}</span>
+                <span>
+                  {isReadOnlyFork
+                    ? isEn
+                      ? 'Permission Mode (Locked Read-only)'
+                      : '权限模式（已锁定只读）'
+                    : isEn
+                      ? 'Permission Mode'
+                      : '权限模式'}
+                </span>
                 <select
                   aria-label={isEn ? 'Permission mode' : '权限模式'}
                   data-testid="pier-fork-permission"
-                  value={permissionMode ?? ''}
-                  disabled={submitting}
+                  data-locked={isReadOnlyFork ? 'true' : undefined}
+                  value={activePermissionValue}
+                  disabled={submitting || isReadOnlyFork}
                   onChange={(e) => handlePermissionChange(e.target.value)}
                 >
-                  <option value="">
-                    {isEn ? 'Inherit source session permission' : '沿用原会话权限'}
-                  </option>
-                  {permissionModes.map((pm) => (
+                  {!isReadOnlyFork && (
+                    <option value="">
+                      {isEn ? 'Inherit source session permission' : '沿用原会话权限'}
+                    </option>
+                  )}
+                  {displayedPermissionModes.map((pm) => (
                     <option key={pm.id} value={pm.id}>
                       {formatPermissionLabel(pm, pm.id, locale)}
                       {pm.requiresConfirmation ? (isEn ? ' (Elevated)' : '（高权限）') : ''}
@@ -480,7 +449,7 @@ export function PierForkDialog({
             )}
           </div>
 
-          {pendingPermission && (
+          {!isReadOnlyFork && pendingPermission && (
             <PermissionGuardBanner
               pendingMode={pendingPermission}
               locale={locale}
@@ -540,13 +509,21 @@ export function PierForkDialog({
                 ? isEn
                   ? 'Forking…'
                   : '正在 Fork…'
-                : text.trim()
-                  ? isEn
-                    ? 'Fork & Send'
-                    : '确认 Fork 并发送'
-                  : isEn
-                    ? 'Confirm Fork'
-                    : '确认 Fork 新会话'}
+                : isReadOnlyFork
+                  ? text.trim()
+                    ? isEn
+                      ? 'Read-only Fork & Send'
+                      : '确认只读 Fork 并发送'
+                    : isEn
+                      ? 'Confirm Read-only Fork'
+                      : '确认只读 Fork'
+                  : text.trim()
+                    ? isEn
+                      ? 'Fork & Send'
+                      : '确认 Fork 并发送'
+                    : isEn
+                      ? 'Confirm Fork'
+                      : '确认 Fork 新会话'}
             </button>
           </footer>
         </form>
@@ -559,6 +536,7 @@ export function PierForkDialog({
   return (
     <div
       data-pier-ui=""
+      data-pier-theme={theme}
       className="pier-dialog-overlay"
       role="presentation"
       onClick={(e) => {

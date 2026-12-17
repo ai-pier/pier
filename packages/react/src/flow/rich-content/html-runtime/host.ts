@@ -19,7 +19,12 @@ import { CONTENT_MOST } from './height.ts';
 import type { CardInfo, FromWorker, GuestEvent, StopReason, ToWorker } from './protocol.ts';
 import { FRAME_SANDBOX, frameNonce, LimitError, Sanitizer, type Clean } from './sanitize.ts';
 
-const defaultAssets = '/assets/pier-html/';
+declare const __PIER_HTML_RUNTIME_ASSETS__: string | undefined;
+
+const defaultAssets =
+  typeof __PIER_HTML_RUNTIME_ASSETS__ === 'string' && __PIER_HTML_RUNTIME_ASSETS__
+    ? __PIER_HTML_RUNTIME_ASSETS__
+    : '/assets/pier-html/';
 const compiled = new Map<string, Promise<WebAssembly.Module>>();
 
 /** QuickJS, compiled once on the page and handed to every card's worker (which itself loads nothing). */

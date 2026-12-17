@@ -63,7 +63,7 @@ export {
 
 export { BubbleTransformer, UserBubbleMarkdown } from './flow/UserBubble.tsx';
 
-export type { PierLocale, PierConnectionProps } from './primitives/shared.ts';
+export type { PierLocale, PierTheme, PierConnectionProps } from './primitives/shared.ts';
 export {
   ACCEPT_COMPOSER_IMAGES,
   SUPPORTED_COMPOSER_IMAGE_TYPES,
@@ -120,7 +120,13 @@ export {
   PierForkDialog,
   type PierForkDialogClient,
   type PierForkDialogProps,
+  type PierForkMode,
 } from './primitives/ForkDialog.tsx';
+export {
+  resolveForkState,
+  buildForkRequestOptions,
+  type ResolvedForkState,
+} from './primitives/fork-logic.ts';
 export {
   PierQuestionCard,
   type PierQuestionCardClient,

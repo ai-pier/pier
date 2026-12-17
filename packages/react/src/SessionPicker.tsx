@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import { PierClient, type PierDevice } from '@ai-pier/sdk';
+import type { PierTheme } from './primitives/shared.ts';
 
 export type PierSessionPickerClient = Pick<
   PierClient,
@@ -26,6 +27,8 @@ export interface PierSessionPickerProps {
   allowRemoveOfflineDevice?: boolean;
   /** Subscribe to SSE catalog invalidation events (default true). */
   live?: boolean;
+  /** Optional explicit theme override (`'light'` or `'dark'`). */
+  theme?: PierTheme;
   /** Fired when the user selects a session. */
   onSelect?: (session: Session) => void;
   /** Fired when loading or removing a device fails. */
@@ -75,6 +78,7 @@ export function PierSessionPicker({
   emptyHint,
   allowRemoveOfflineDevice = true,
   live = true,
+  theme,
   onSelect,
   onError,
   className,
@@ -190,6 +194,7 @@ export function PierSessionPicker({
     <div
       data-pier-ui=""
       data-pier-embed="picker"
+      data-pier-theme={theme}
       className={className ? `dlg-picker ${className}` : 'dlg-picker'}
     >
       <div className="dlg-embed-head">

@@ -11,6 +11,7 @@ import {
   formatDateTime,
   formatError,
   generateRandomPassword,
+  isExpectedCapabilityStatus,
   usePierClient,
   type PierConnectionProps,
   type PierLocale,
@@ -73,6 +74,7 @@ export function PierShareDialog({
   hubOrigin,
   token,
   fetch: customFetch,
+  theme,
   sessionId,
   sessionTitle,
   open = true,
@@ -147,12 +149,26 @@ export function PierShareDialog({
     setLoading(true);
     setError('');
     try {
-      const [shareList, grantList] = await Promise.all([
-        client.listSessionShares ? client.listSessionShares(sessionId).catch(() => []) : [],
-        client.listSessionGrants ? client.listSessionGrants(sessionId).catch(() => []) : [],
+      const [shareResult, grantResult] = await Promise.allSettled([
+        client.listSessionShares ? client.listSessionShares(sessionId) : Promise.resolve([]),
+        client.listSessionGrants ? client.listSessionGrants(sessionId) : Promise.resolve([]),
       ]);
-      setShares(shareList);
-      setGrants(grantList);
+      if (shareResult.status === 'fulfilled') setShares(shareResult.value);
+      if (grantResult.status === 'fulfilled') setGrants(grantResult.value);
+      const shareErr =
+        shareResult.status === 'rejected' && !isExpectedCapabilityStatus(shareResult.reason)
+          ? shareResult.reason
+          : undefined;
+      const grantErr =
+        grantResult.status === 'rejected' && !isExpectedCapabilityStatus(grantResult.reason)
+          ? grantResult.reason
+          : undefined;
+      const bothFailed =
+        shareResult.status === 'rejected' &&
+        grantResult.status === 'rejected' &&
+        shareResult.reason;
+      const firstError = shareErr ?? grantErr ?? bothFailed;
+      if (firstError) throw firstError;
     } catch (cause) {
       const err = new Error(
         formatError(cause, isEn ? 'Failed to load sharing state' : '读取分享状态失败'),
@@ -310,6 +326,7 @@ export function PierShareDialog({
     <section
       data-pier-ui=""
       data-pier-primitive="share-dialog"
+      data-pier-theme={theme}
       role={inline ? 'region' : 'dialog'}
       aria-modal={inline ? undefined : true}
       aria-label={isEn ? 'Share Session' : '分享会话'}
@@ -833,6 +850,7 @@ export function PierShareDialog({
   return (
     <div
       data-pier-ui=""
+      data-pier-theme={theme}
       className="pier-dialog-overlay"
       role="presentation"
       onClick={(e) => {

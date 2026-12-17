@@ -269,6 +269,16 @@ pnpm pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在
 - **可插拔异步存储与可选 PostgreSQL 后端（RFC-5 Phase 1）**：未配置外部数据库时默认零配置使用本地 `node:sqlite`。设置 **`PIER_DATABASE_URL`**（可选 **`PIER_DATABASE_SCHEMA`** 默认 `public`，可选 **`PIER_DATABASE_SSL`** 支持 `disable` / `require` / `verify-ca` / `verify-full` / `no-verify`）或在嵌入式 `await createPierHub({ databaseUrl | database | storage })` 中传入 `createPostgresHubStorage(...)`（支持 `password: async () => token` 动态短期凭证回调与外部 `pg.Pool` 复用）后，Hub 在启动阶段执行幂等 `pier_schema_migrations` 迁移并将 **`DevicesStore`** 与 **`SendJournal`** 持久化至 PostgreSQL（配置非法、建连或迁移失败时 Fail-Fast 显式报错，严禁静默降级回 SQLite；`/readyz` 同步探测所配存储连通性）。Phase 1 使单副本容器重建后完整保留设备配对凭证、权限上限锁、隐藏会话隔离与 `SessionGrant`；Phase 2 规划扩展覆盖 `EventStore` 与插件存储。
 - **同域子路径反代与 `hubOrigin` 路径前缀（RFC-6）**：设备入网 `hubOrigin` 支持路径前缀（例如 `https://host.example/pier-hub`），采集节点自动在前缀下连接 `/api/device-link` 与 `/api/device-stream`。当反代剥离路径前缀转发至 `/api/*` 时，通过环境变量 **`PIER_PUBLIC_BASE_PATH`**（或 `createPierHub` / `buildServer` 选项 **`publicBasePath`**）配置外部路径前缀，使 `pier_assets` Cookie 的 `Path` 自动设为 `<basePath>/api/plugins/`；如需动态信任反代注入的 `X-Forwarded-Prefix` 与 `X-Forwarded-Proto`（在 TLS 终止反代后自动附加 `; Secure`），需显式开启 **`PIER_TRUST_FORWARDED_PREFIX=true`**（或 **`trustForwardedPrefix: true`**，默认 `false`），非法或危险前缀值会被自动忽略并安全回退至静态配置。
 
+### 嵌入式 SDK 原语与官方 Vite 插件（`@ai-pier/sdk/vite` / `@ai-pier/react` / `@ai-pier/vue`）
+
+- **`@ai-pier/sdk/vite`**：导出 `pierHtmlRuntime(options?)`（别名 `pierHtmlRuntimePlugin`）、`createPierProxyConfig(proxy)` 与 `resolveHtmlRuntimeAssetsUrl({ base, outDir })`。支持 `outDir`（默认 `'pier-html'`）、`base`、`proxy`（URL 字符串或 `{ target, prefix, stripPrefix, changeOrigin, ws, secure, headers, preview, rewrite }`）、`styles`（`'react' | 'vue' | false`）、`themeTokens` / `darkThemeTokens`、`assetsDir`，并提供虚拟模块 `virtual:ai-pier/runtime` 与 `virtual:ai-pier/styles.css`；dev/preview 自动挂载严格 CSP 的 QuickJS 沙箱资产，build 自动发射产物。
+- **`@ai-pier/react` & `@ai-pier/vue` 对称嵌入式原语**：统一支持 `client` / `hubOrigin` / `token` / `fetch` / `theme`（`'light' | 'dark'`）/ `locale`（`'zh' | 'en'`）：
+  - `PierAttentionList`（`GET /api/attention` + `SharedEventStream` 含插件事件刷新、点击定位、去处理、忽略与恢复）；
+  - `PierDevicesPanel`（Hub/Node 设备列表、在线与能力徽标、一键配对码与复制接入命令、重命名/撤销/清理离线）；
+  - `PierNewSessionDialog`（跨设备选机/运行时/目录/通道/模型/权限模式含 `maxPermissionMode` 上限/首条消息）；
+  - `PierShareDialog`（密码分享链接创建/改密/撤销 + `SessionGrant` 免密能力令牌签发与撤销）；
+  - `PierForkDialog`（普通 Fork 与只读 Fork 模式切换、`readOnlyOnly` 强制只读与不可突破 `maxPermissionMode` 锁定提示、`visibility` / `ephemeral` / `delegatedOwnerId`）。
+
 ## 订阅事件
 
 ```ts

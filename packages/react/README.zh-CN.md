@@ -30,6 +30,8 @@ import '@ai-pier/react/styles.css';
 
 按需渐进式开启高级交互能力（均默认 `false`，保持轻量嵌入兼容）：`enableMentions`（`@` 会话引用）、`enableImages`（图片附件）、`enableReplyControls`（模型/思考深度/权限模式控制，含 `read-only` 只读标签）、`enableDeliveryControls`（运行中 `steer` 插话引导 / `queue` 排队待发切换与排队预览条）以及 `enableQuestions`（原生提问答题卡，也可按需独立导入 `<PierQuestionCard />`）。
 
+同时提供 **5 个对称导出的独立嵌入式原语**（统一支持 `client` / `theme` / `locale` 与 `--pier-*` 变量）：`PierAttentionList`（跨设备待办）、`PierDevicesPanel`（设备列表与一键配对码）、`PierNewSessionDialog`（跨设备新建会话）、`PierShareDialog`（口令分享与 `SessionGrant` 管理）及 `PierForkDialog`（普通 Fork 与锁定只读上限的只读 Fork）；Vite 项目推荐配合 `@ai-pier/sdk/vite`（或 `@ai-pier/react/vite`）的 `pierHtmlRuntime()` 一行完成沙箱资产、CSP 与反代代理配置。详见 [架构、接入与扩展](../../docs/integration.md#嵌入式原语矩阵react-19--vue-3-对称导出wave-3)。
+
 ## 自由组装：嵌入底层 `MessageFlow` 渲染器
 
 宿主提供 core 的消息和轮次事实，组件负责分组、折叠、流式 Markdown、`@session` 提及芯片渲染、图片预览、互动卡片与 QuickJS 沙箱 HTML 预览。

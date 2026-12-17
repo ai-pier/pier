@@ -12,6 +12,7 @@ interface MockConnection {
   readonly options: PierSubscriptionOptions;
   closed: boolean;
   emit(event: PierEvent): void;
+  plugin(event: PierEvent): void;
   ready(cursor: number, reset?: boolean): void;
   catalog(revision: number): void;
   fail(message: string, closed: boolean, status?: number): void;
@@ -28,6 +29,9 @@ function createMockSource() {
         closed: false,
         emit(event) {
           onEvent(event);
+        },
+        plugin(event) {
+          options.onPluginEvent?.(event);
         },
         ready(cursor, reset = false) {
           options.onReady?.(cursor, reset);
@@ -301,4 +305,33 @@ test('supports closeGraceMs reuse window and permanent close()', () => {
   assert.equal(shared.subscriberCount, 0);
   unsub2();
   assert.throws(() => shared.subscribe(() => {}), /closed/);
+});
+
+test('forwards onPluginEvent to subscribers respecting session filters', () => {
+  const source = createMockSource();
+  const shared = createSharedEventStream(source);
+
+  const allPluginEvents: string[] = [];
+  const scopedPluginEvents: string[] = [];
+  const unsubAll = shared.subscribe(() => {}, {
+    onPluginEvent: (event) => allPluginEvents.push(`${event.type}:${event.sessionId}`),
+  });
+  const unsubScoped = shared.subscribe(() => {}, {
+    sessionId: 'sess-1',
+    onPluginEvent: (event) => scopedPluginEvents.push(`${event.type}:${event.sessionId}`),
+  });
+
+  source.connections[0].ready(1, false);
+  source.connections[0].plugin(makeEvent(2, 'sess-1', 'plugin.matters.delegation' as EventKind));
+  source.connections[0].plugin(makeEvent(3, 'sess-2', 'plugin.matters.delegation' as EventKind));
+
+  assert.deepEqual(allPluginEvents, [
+    'plugin.matters.delegation:sess-1',
+    'plugin.matters.delegation:sess-2',
+  ]);
+  assert.deepEqual(scopedPluginEvents, ['plugin.matters.delegation:sess-1']);
+
+  unsubAll();
+  unsubScoped();
+  shared.close();
 });

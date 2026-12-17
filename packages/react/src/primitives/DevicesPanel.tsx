@@ -7,11 +7,12 @@ import type {
   SharedEventStream,
   WorkspaceDeviceSummary,
 } from '@ai-pier/sdk';
+import { DevicePairCodeBox } from './DevicePairCodeBox.tsx';
 import {
-  copyToClipboard,
   formatError,
   formatRelativeTime,
   formatRuntimeLabel,
+  isExpectedCapabilityStatus,
   isLoopbackOrigin,
   platformLabel,
   usePierClient,
@@ -68,6 +69,7 @@ export function PierDevicesPanel({
   hubOrigin,
   token,
   fetch: customFetch,
+  theme,
   defaultOrigin,
   allowPairCode = true,
   allowRevoke = true,
@@ -97,7 +99,6 @@ export function PierDevicesPanel({
   const [originTouched, setOriginTouched] = useState(Boolean(defaultOrigin));
   const [pairResult, setPairResult] = useState<DevicePairCodeResult | null>(null);
   const [generatingPair, setGeneratingPair] = useState(false);
-  const [copiedPair, setCopiedPair] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState('');
   const [revokingId, setRevokingId] = useState('');
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
@@ -109,17 +110,47 @@ export function PierDevicesPanel({
       if (!silent) setLoading(true);
       setError('');
       try {
-        const [ws, rts, inv] = await Promise.all([
+        const [ws, rtsResult, invResult] = await Promise.all([
           client.devices(),
-          client.runtimes ? client.runtimes().catch(() => []) : Promise.resolve([]),
+          client.runtimes
+            ? client.runtimes().then(
+                (value) => ({ ok: true as const, value }),
+                (cause: unknown) => ({ ok: false as const, cause }),
+              )
+            : Promise.resolve({ ok: true as const, value: [] as RuntimeSource[] }),
           client.workspaceDevices
-            ? client.workspaceDevices().catch(() => undefined)
-            : Promise.resolve(undefined),
+            ? client.workspaceDevices().then(
+                (value) => ({ ok: true as const, value }),
+                (cause: unknown) => ({ ok: false as const, cause }),
+              )
+            : Promise.resolve({ ok: true as const, value: undefined }),
         ]);
         setWorkspace(ws);
-        setLocalRuntimes(rts);
-        if (inv && inv.changed) {
-          setInventoryById(new Map(inv.devices.map((item) => [item.id, item])));
+        if (rtsResult.ok) {
+          setLocalRuntimes(rtsResult.value);
+        } else if (!isExpectedCapabilityStatus(rtsResult.cause)) {
+          onError?.(
+            new Error(
+              formatError(
+                rtsResult.cause,
+                isEn ? 'Failed to load local runtimes' : '读取本机运行时失败',
+              ),
+            ),
+          );
+        }
+        if (invResult.ok) {
+          if (invResult.value && invResult.value.changed) {
+            setInventoryById(new Map(invResult.value.devices.map((item) => [item.id, item])));
+          }
+        } else if (!isExpectedCapabilityStatus(invResult.cause)) {
+          onError?.(
+            new Error(
+              formatError(
+                invResult.cause,
+                isEn ? 'Failed to load workspace device capabilities' : '读取工作区设备能力失败',
+              ),
+            ),
+          );
         }
       } catch (cause) {
         const err = new Error(
@@ -173,7 +204,6 @@ export function PierDevicesPanel({
   const handleGeneratePairCode = async () => {
     if (!client.createDevicePairCode || generatingPair) return;
     setGeneratingPair(true);
-    setCopiedPair(false);
     setError('');
     try {
       const result = await client.createDevicePairCode({
@@ -253,12 +283,11 @@ export function PierDevicesPanel({
   const canGeneratePair =
     allowPairCode && workspace?.role === 'hub' && Boolean(client.createDevicePairCode);
 
-  const pairCopyValue = pairResult ? (pairResult.command ?? pairResult.code) : '';
-
   return (
     <section
       data-pier-ui=""
       data-pier-primitive="devices-panel"
+      data-pier-theme={theme}
       className={className ? `pier-card ${className}` : 'pier-card'}
       aria-label={isEn ? 'Devices & Runtimes' : '设备与运行时'}
     >
@@ -511,6 +540,11 @@ export function PierDevicesPanel({
 
                         <div className="pier-row-meta">
                           {dev.nodeVersion && <span>Node {dev.nodeVersion}</span>}
+                          {inv?.sessionCount !== undefined && (
+                            <span>
+                              {isEn ? `${inv.sessionCount} sessions` : `${inv.sessionCount} 条会话`}
+                            </span>
+                          )}
                           {dev.lastSeen && (
                             <span>
                               {isEn ? 'Seen ' : '最近在线 '}
@@ -538,81 +572,18 @@ export function PierDevicesPanel({
 
           {/* One-click pair code */}
           {canGeneratePair && (
-            <div className="pier-section pier-pair-box">
-              <div className="pier-section-title">
-                <span>{isEn ? 'Pair New Device' : '一键生成配对码'}</span>
-              </div>
-              <div className="pier-pair-row">
-                <input
-                  type="text"
-                  className="pier-input"
-                  aria-label={isEn ? 'Hub origin URL' : '工作区接入地址'}
-                  placeholder="https://hub.example.com"
-                  value={origin}
-                  onChange={(e) => {
-                    setOriginTouched(true);
-                    setOrigin(e.target.value);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="pier-btn is-primary"
-                  disabled={generatingPair}
-                  data-testid="pier-devices-pair-btn"
-                  onClick={() => void handleGeneratePairCode()}
-                >
-                  {generatingPair
-                    ? isEn
-                      ? 'Generating…'
-                      : '生成中…'
-                    : isEn
-                      ? 'Generate Code'
-                      : '生成配对码'}
-                </button>
-              </div>
-              {workspace.suggestedOrigin && (
-                <p className="pier-help-text">
-                  {isEn ? 'Detected private HTTPS origin: ' : '已探测本机私有 HTTPS 入口：'}
-                  <code>{workspace.suggestedOrigin}</code>
-                </p>
-              )}
-              {pairResult && (
-                <div
-                  className="pier-pair-result"
-                  role="status"
-                  data-testid="pier-devices-pair-result"
-                >
-                  <div className="pier-pair-result-head">
-                    <strong>
-                      {isEn ? 'Pair Code: ' : '配对码：'}
-                      <code>{pairResult.code}</code>
-                    </strong>
-                    <span>
-                      {isEn
-                        ? `Valid for ${Math.max(1, Math.round(pairResult.expiresIn / 60))}m`
-                        : `${Math.max(1, Math.round(pairResult.expiresIn / 60))} 分钟内有效`}
-                    </span>
-                  </div>
-                  <div className="pier-code-copy-row">
-                    <code>{pairCopyValue}</code>
-                    <button
-                      type="button"
-                      className="pier-btn"
-                      onClick={() => {
-                        void copyToClipboard(pairCopyValue).then((ok) => {
-                          if (ok) {
-                            setCopiedPair(true);
-                            setTimeout(() => setCopiedPair(false), 1800);
-                          }
-                        });
-                      }}
-                    >
-                      {copiedPair ? (isEn ? 'Copied' : '已复制') : isEn ? 'Copy' : '复制'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <DevicePairCodeBox
+              origin={origin}
+              suggestedOrigin={workspace.suggestedOrigin}
+              pairResult={pairResult}
+              generating={generatingPair}
+              locale={locale}
+              onOriginChange={(next) => {
+                setOriginTouched(true);
+                setOrigin(next);
+              }}
+              onGenerate={() => void handleGeneratePairCode()}
+            />
           )}
         </div>
       ) : null}

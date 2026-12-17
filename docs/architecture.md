@@ -26,16 +26,17 @@ flowchart LR
 
 ## Choosing Your Integration Granularity
 
-| Goal                                                         | Recommended Entry Point                                                                                                                                                                      |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Build your own Agent orchestrator or command center          | Use `@ai-pier/sdk` + `GET /api/events` (SSE) + `POST /api/agent-tools`                                                                                                                       |
-| Let Agents collaborate across machines and runtimes          | Register `pier mcp --access read-write` ([API Reference](./api.en.md#mcp-tools))                                                                                                             |
-| Drop in a ready-to-use live session panel (React / Vue)      | Import `<PierSessionPicker />` + `<PierSessionEmbed />` (with `onOpenFile`, `enableDeliveryControls`, `enableQuestions`, and `<PierQuestionCard />`) from `@ai-pier/react` or `@ai-pier/vue` |
-| Embed a full conversation timeline in React 19 or Vue 3      | Import `MessageFlow` from [`@ai-pier/react`](../packages/react/README.md) or [`@ai-pier/vue`](../packages/vue/README.md)                                                                     |
-| Embed only message blocks, work disclosures, or running bars | Use `MessageBlock`, `WorkDisclosure`, `WorkSteps`, and `RunningBar` with your own navigation/composer                                                                                        |
-| Build a completely custom renderer                           | Consume `@ai-pier/core/timeline` (`selectExchanges`, `groupWorkSteps`) directly                                                                                                              |
-| Embed password-protected single-session shares               | Call `createSessionShare()` on owner side and `loginShare()` on guest side ([Example](../examples/session-share/README.md))                                                                  |
-| Add a new native agent runtime                               | Implement `RuntimeExtension` v1 ([Runtime Extensions](./runtime-extensions.en.md))                                                                                                           |
+| Goal                                                         | Recommended Entry Point                                                                                                                                                                                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Build your own Agent orchestrator or command center          | Use `@ai-pier/sdk` + `GET /api/events` (SSE) + `POST /api/agent-tools`                                                                                                                                        |
+| Let Agents collaborate across machines and runtimes          | Register `pier mcp --access read-write` ([API Reference](./api.en.md#mcp-tools))                                                                                                                              |
+| Drop in a ready-to-use live session panel (React / Vue)      | Import `<PierSessionPicker />` + `<PierSessionEmbed />` (with `theme`, `onOpenFile`, `enableDeliveryControls`, `enableQuestions`, and `<PierQuestionCard />`) from `@ai-pier/react` or `@ai-pier/vue`         |
+| Embed cross-device attention, devices, create/share/fork UI  | Import `PierAttentionList`, `PierDevicesPanel`, `PierNewSessionDialog`, `PierShareDialog`, and `PierForkDialog` from `@ai-pier/react` or `@ai-pier/vue`, and add `pierHtmlRuntime()` from `@ai-pier/sdk/vite` |
+| Embed a full conversation timeline in React 19 or Vue 3      | Import `MessageFlow` from [`@ai-pier/react`](../packages/react/README.md) or [`@ai-pier/vue`](../packages/vue/README.md)                                                                                      |
+| Embed only message blocks, work disclosures, or running bars | Use `MessageBlock`, `WorkDisclosure`, `WorkSteps`, and `RunningBar` with your own navigation/composer                                                                                                         |
+| Build a completely custom renderer                           | Consume `@ai-pier/core/timeline` (`selectExchanges`, `groupWorkSteps`) directly                                                                                                                               |
+| Embed password-protected single-session shares               | Call `createSessionShare()` on owner side and `loginShare()` on guest side ([Example](../examples/session-share/README.md))                                                                                   |
+| Add a new native agent runtime                               | Implement `RuntimeExtension` v1 ([Runtime Extensions](./runtime-extensions.en.md))                                                                                                                            |
 
 ## Key Runtime Guarantees
 
@@ -52,6 +53,66 @@ flowchart LR
 - **In-Flight Delivery Controls (`enableDeliveryControls`)**: Enables switching between `steer` and `queue` delivery during running turns and displays a collapsible `queuedMessages` preview bar.
 - **Native Question Cards (`enableQuestions` & Standalone `<PierQuestionCard />`)**: Renders interactive single-select, multi-select, and free-text cards for `detail.pendingQuestions` via `client.answerQuestion`. You can also import **`<PierQuestionCard />`** standalone from both `@ai-pier/react` and `@ai-pier/vue` (`request`/`requests`, `sessionId`, `client`/`onSubmit`, `collapsible`, `locale`, `embedded`).
 - **Zero-Jump Upward History & Multi-Answer Exchanges**: Upward scroll automatically loads earlier history pages with zero-jump scroll anchoring; `@ai-pier/core/timeline` (`selectExchanges`) splits multiple `phase: 'final_answer'` wakeups under the same `turnId` into independent top-level exchanges; `enableReplyControls` displays standard `read-only` permission labels.
+
+## Wave 3 Embedded UI Primitives (React 19 & Vue 3 Parity)
+
+Both `@ai-pier/react` and `@ai-pier/vue` symmetrically export 5 standalone, zero-glue workspace primitives sharing the same `client` / `hubOrigin` / `token` / `theme` (`'light' | 'dark'`) / `locale` (`'zh' | 'en'`), `SharedEventStream`, and `--pier-*` CSS tokens as `PierSessionEmbed`:
+
+- **`PierAttentionList`**: Backed by unified `GET /api/attention` + live SSE (including plugin attention events). Supports clicking to navigate (`onSelectSession` / `@select-session`), explicit Handle action (`onAction` / `@action`), dismissing/restoring failed items, and clean empty state.
+- **`PierDevicesPanel`**: Displays local Hub/Node and paired remote devices, online status, OS/session-count/runtime capability badges, one-click pair code issuance + copyable connect command, rename, revoke, and offline pruning.
+- **`PierNewSessionDialog`**: Cross-device session creation dialog/inline panel (device, runtime, built-in `PierDirectoryPicker`, provider, model/effort, permission mode with optional `maxPermissionMode` ceiling + elevated permission guard, initial prompt) calling `onCreated(receipt)` / `@created`.
+- **`PierShareDialog`**: Manages passworded single-session share links (read-only/reply, TTL, random/custom password, rotate password, revoke) and passwordless `SessionGrant` capability tokens.
+- **`PierForkDialog`**: Supports **Normal Fork** and **Read-only Fork** (`defaultForkMode?: 'normal' | 'read-only'`, `allowReadOnlyFork`, `readOnlyOnly`, plus `visibility` / `ephemeral` / `delegatedOwnerId`). Read-only Fork locks the permission mode selector to the runtime's read-only ceiling, shows an explicit locked-permission notice, and persists server-enforced `maxPermissionMode`.
+
+```tsx
+// React 19 example (symmetric imports available from '@ai-pier/vue' + '@ai-pier/vue/styles.css')
+import { PierClient, createSharedEventStream } from '@ai-pier/sdk';
+import {
+  PierAttentionList,
+  PierDevicesPanel,
+  PierNewSessionDialog,
+  PierShareDialog,
+  PierForkDialog,
+} from '@ai-pier/react';
+import '@ai-pier/react/styles.css';
+
+const client = new PierClient({ baseUrl: '/pier-hub', token });
+const eventStream = createSharedEventStream(client);
+
+<PierAttentionList client={client} eventStream={eventStream} theme="dark" onSelectSession={(id) => open(id)} />
+<PierDevicesPanel client={client} eventStream={eventStream} theme="dark" />
+<PierNewSessionDialog client={client} open={newOpen} theme="dark" onCreated={(r) => open(r.sessionId)} onClose={() => setNewOpen(false)} />
+<PierShareDialog client={client} sessionId={activeId} open={shareOpen} theme="dark" onClose={() => setShareOpen(false)} />
+<PierForkDialog client={client} sessionId={activeId} open={forkOpen} defaultForkMode="read-only" theme="dark" onForked={(r) => open(r.sessionId)} onClose={() => setForkOpen(false)} />
+```
+
+## Official Vite Plugin (`@ai-pier/sdk/vite` -> `pierHtmlRuntime()`)
+
+Configure QuickJS HTML sandbox assets, strict CSP headers, subpath reverse-proxy prefixes, dev HTTP/SSE/WS proxying, and optional virtual style/runtime modules in one line (re-exported by `@ai-pier/react/vite` and `@ai-pier/vue/vite` as `pierHtmlRuntime` / `pierHtmlRuntimePlugin`):
+
+```ts
+// vite.config.ts
+import { defineConfig } from 'vite';
+import { pierHtmlRuntime } from '@ai-pier/sdk/vite';
+
+export default defineConfig({
+  base: '/console/',
+  plugins: [
+    pierHtmlRuntime({
+      outDir: 'pier-html',
+      proxy: {
+        target: 'http://127.0.0.1:4477',
+        prefix: '/pier-hub', // strips prefix and injects X-Forwarded-Prefix for RFC-6 parity
+      },
+      styles: 'react', // or 'vue' for `import 'virtual:ai-pier/styles.css'`
+      themeTokens: { '--pier-accent': '#2563eb' },
+    }),
+  ],
+});
+```
+
+- Automatically defines `__PIER_HTML_RUNTIME_ASSETS__` so `<HtmlPreview />` and `<PierSessionEmbed />` resolve `<base><outDir>/` under any reverse-proxy prefix without manual prop plumbing.
+- Exposes typed virtual modules `virtual:ai-pier/runtime` (`{ base, outDir, htmlRuntimeAssets, hubBaseUrl, apiPrefix }`) and `virtual:ai-pier/styles.css`.
 
 ## Multi-Tenant Hub, Cloud-Native Storage & Subpath Reverse Proxy (RFC-1 / 3 / 5 / 6)
 

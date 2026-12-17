@@ -43,7 +43,7 @@ import {
   ComposerReplyControlsTrigger,
 } from './composer/ComposerControls.tsx';
 import { PierQuestionCard } from './primitives/QuestionCard.tsx';
-import { authErrorStatus, makeUuid, type PierLocale } from './primitives/shared.ts';
+import { authErrorStatus, makeUuid, type PierLocale, type PierTheme } from './primitives/shared.ts';
 
 export type PierSessionEmbedClient = Pick<
   PierClient,
@@ -108,6 +108,8 @@ export interface PierSessionEmbedProps {
   enableQuestions?: boolean;
   /** UI language (default `'zh'`). */
   locale?: PierLocale;
+  /** Optional explicit theme override (`'light'` or `'dark'`); omits to inherit host theme. */
+  theme?: PierTheme;
   /** Called on HTTP 401/403 so the host can issue a fresh token; returning a new token retries automatically. */
   onTokenExpired?: () => void | Promise<string | undefined>;
   /** Fired after a reply is acknowledged by the origin device. */
@@ -473,6 +475,7 @@ export function PierSessionEmbed({
   enableDeliveryControls = false,
   enableQuestions = false,
   locale = 'zh',
+  theme,
   onTokenExpired,
   onSent,
   onOpenMention,
@@ -1127,6 +1130,7 @@ export function PierSessionEmbed({
     <div
       data-pier-ui=""
       data-pier-embed="session"
+      data-pier-theme={theme}
       className={className ? `dlg-embed ${className}` : 'dlg-embed'}
     >
       {showHeader && (
