@@ -1039,7 +1039,8 @@ test(
       payload: { matterId: matter.id, role: 'coordinator', contextMode: 'collaborate' },
     });
     await page.goto(`${base}/#session=${encodeURIComponent(claudeId)}`);
-    await page.getByTestId('composer-exec-trigger').waitFor();
+    await page.getByTestId('message').getByText('先做只读方案').waitFor();
+    await page.getByTestId('composer-exec-trigger').getByText('Claude Code').waitFor();
     await page.getByTestId('sidebar-new-chat').click();
     await home.waitFor();
     await home.getByTestId('new-session-exec-trigger').getByText('只读模式').waitFor();
