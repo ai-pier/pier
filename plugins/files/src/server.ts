@@ -439,12 +439,10 @@ export function registerFilesServer(
           try {
             host.emitPluginEvent({
               type: 'file.written',
-              resourceId: result.relPath,
               ...(target.sessionId && { sessionId: target.sessionId }),
               ...(principal?.id && { ownerId: principal.id }),
               payload: {
                 deviceId: target.deviceId,
-                relPath: result.relPath,
                 size: result.size,
                 mtimeMs: result.mtimeMs,
               },

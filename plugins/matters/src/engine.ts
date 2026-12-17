@@ -17,6 +17,7 @@ import {
 } from './model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MattersStoreLike } from './store-types.ts';
+import { emitFollowup, emitTransition } from './events.ts';
 
 const DIGEST_READ_TIMEOUT_MS = 4500;
 const HUMAN_SEND_BUSY_GRACE_MS = 1200;
@@ -178,47 +179,6 @@ export class RecursiveDelegationEngine {
       });
   }
 
-  private async emitDelegationEscalated(delegation: MatterDelegation) {
-    const matter = await this.store.getMatter(delegation.matterId);
-    this.host.emitPluginEvent({
-      type: 'delegation.escalated',
-      resourceId: delegation.id,
-      sessionId: delegation.childSessionId,
-      ...(matter?.ownerId && { ownerId: matter.ownerId }),
-      payload: {
-        delegationId: delegation.id,
-        matterId: delegation.matterId,
-        supervisorSessionId: delegation.supervisorSessionId,
-        childSessionId: delegation.childSessionId,
-        status: delegation.status,
-        goal: delegation.goal,
-        ...(delegation.escalation?.reason && { reason: delegation.escalation.reason }),
-        ...(delegation.escalation?.options && { options: delegation.escalation.options }),
-        ...(delegation.escalation?.raisedBy && { raisedBy: delegation.escalation.raisedBy }),
-      },
-    });
-  }
-
-  private async emitDelegationCompleted(delegation: MatterDelegation, trigger: string) {
-    const matter = await this.store.getMatter(delegation.matterId);
-    this.host.emitPluginEvent({
-      type: 'delegation.completed',
-      resourceId: delegation.id,
-      sessionId: delegation.childSessionId,
-      ...(matter?.ownerId && { ownerId: matter.ownerId }),
-      payload: {
-        delegationId: delegation.id,
-        matterId: delegation.matterId,
-        supervisorSessionId: delegation.supervisorSessionId,
-        childSessionId: delegation.childSessionId,
-        status: delegation.status,
-        goal: delegation.goal,
-        ...(delegation.lastSummary && { lastSummary: delegation.lastSummary }),
-        trigger,
-      },
-    });
-  }
-
   close() {
     this.closed = true;
     for (const entry of this.flushTimers.values()) clearTimeout(entry.timer);
@@ -336,6 +296,7 @@ export class RecursiveDelegationEngine {
           pendingCallback: true,
         });
         if (updated) {
+          emitFollowup(this.host, updated);
           this.scheduleFlush(updated.supervisorSessionId);
           return updated;
         }
@@ -510,7 +471,13 @@ export class RecursiveDelegationEngine {
               ) {
                 await this.store.updateSessionIndex(current.childSessionId, { workState: 'done' });
               }
-              await this.emitDelegationCompleted(completed, 'supervisor_review_turn_idle');
+              await emitTransition(
+                this.host,
+                this.store,
+                'delegation.completed',
+                completed,
+                'supervisor_review_turn_idle',
+              );
               settledAny = true;
             }
           }
@@ -595,7 +562,8 @@ export class RecursiveDelegationEngine {
               raisedAt: new Date().toISOString(),
             },
           });
-          if (escalated) await this.emitDelegationEscalated(escalated);
+          if (escalated)
+            await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
           changed = true;
           continue;
         }
@@ -610,12 +578,13 @@ export class RecursiveDelegationEngine {
           continue;
         }
 
-        await this.store.transitionDelegation(delegation.id, {
+        const updated = await this.store.transitionDelegation(delegation.id, {
           status: 'reviewing',
           autoRounds: delegation.autoRounds + 1,
           lastChildActivity: nextState,
           pendingCallback: true,
         });
+        if (updated) emitFollowup(this.host, updated);
         changed = true;
         this.scheduleFlush(delegation.supervisorSessionId);
       }
@@ -667,9 +636,10 @@ export class RecursiveDelegationEngine {
       pendingCallback: canWakeSupervisor,
     }))!;
     if (canWakeSupervisor) {
+      emitFollowup(this.host, updated);
       this.scheduleFlush(updated.supervisorSessionId);
     }
-    await this.emitDelegationEscalated(updated);
+    await emitTransition(this.host, this.store, 'delegation.escalated', updated);
     this.host.notifyWorkspaceChange();
     return updated;
   }
@@ -915,7 +885,8 @@ export class RecursiveDelegationEngine {
               raisedAt: new Date().toISOString(),
             },
           });
-          if (escalated) await this.emitDelegationEscalated(escalated);
+          if (escalated)
+            await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
         }
       }
       this.host.notifyWorkspaceChange();

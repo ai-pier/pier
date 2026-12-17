@@ -383,7 +383,6 @@ export function registerGitServer(
                 deviceId: target.deviceId,
                 hash: result.commit.hash,
                 shortHash: result.commit.shortHash,
-                subject: result.commit.subject,
               },
             });
           } catch {

@@ -73,7 +73,6 @@ import type {
   IssuedPluginStreamTicket,
   PierPlugin,
   PierPluginDeviceInfo,
-  PierPluginServerHost,
   PierPluginWebSocketConnection,
   PierPluginWebSocketHandler,
   PluginAttentionProvider,
@@ -88,7 +87,12 @@ import type {
   TrustedCallerSession,
 } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
-import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
+import {
+  pluginServer,
+  authorizedAsset,
+  type PluginHostBindings,
+  type PluginServerHost,
+} from './plugin-server.ts';
 import {
   formatPluginRemediationHint,
   type PluginLoadFailure,
@@ -1423,26 +1427,7 @@ export function buildServer({
     );
   }
 
-  const extensionHost: Omit<
-    PierPluginServerHost,
-    | 'registerAgentTool'
-    | 'createSession'
-    | 'registerRoutes'
-    | 'registerWebSocket'
-    | 'issueStreamTicket'
-    | 'consumeStreamTicket'
-    | 'listDevices'
-    | 'getWorkspaceRole'
-    | 'callDevicePlugin'
-    | 'openDeviceStream'
-    | 'getRequestPrincipal'
-    | 'authorizeResource'
-    | 'authorizeSession'
-    | 'listSessionsForRequest'
-    | 'registerAttentionProvider'
-    | 'emitPluginEvent'
-    | 'options'
-  > = {
+  const extensionHost: PluginServerHost = {
     stateDir: journal.directory,
     ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
     listProviders() {
@@ -1453,6 +1438,12 @@ export function buildServer({
     },
     authorizeDirectory(cwd) {
       service.authorizeDirectory(cwd);
+    },
+    onPluginEvent(listener) {
+      return events.subscribe(({ event }) => {
+        if (event.source !== 'plugin') return;
+        listener(event);
+      });
     },
     onEvent(listener) {
       return events.subscribe(({ cwd, event }) => {
@@ -3620,13 +3611,6 @@ export function buildServer({
         const principal = principals.get(req);
         return executeAgentTool(call, principal?.role === 'user' ? { principal } : undefined);
       }
-      api.post(
-        '/agent-tools',
-        {
-          bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000,
-        },
-        async (req) => dispatchCore(req.body, req),
-      );
       api.get<{ Params: { agent: Agent } }>(
         '/sources/:agent/creation-capabilities',
         {
@@ -5085,6 +5069,7 @@ export function buildServer({
           try {
             reg.register(extApi);
           } catch (error) {
+            registry.unsubscribe(reg.pluginId);
             const message = error instanceof Error ? error.message : String(error);
             const hint = formatPluginRemediationHint(reg.pluginId);
             routePluginFailures.push({

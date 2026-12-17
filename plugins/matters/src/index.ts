@@ -60,6 +60,14 @@ import {
 } from '@ai-pier/core/runtime';
 import { buildCoordinatorColdStartPrompt, coldStartLocales } from './cold-start.ts';
 import { RecursiveDelegationEngine } from './engine.ts';
+import {
+  emitDispatched,
+  emitMemoryInjected,
+  emitMemoryUpserted,
+  emitTransition,
+  memoryPointers,
+  type MemoryCounts,
+} from './events.ts';
 import { MattersStore, type MatterMemoryStore } from './store.ts';
 import { PostgresMatterMemoryStore, PostgresMattersStore } from './store-postgres.ts';
 import type { MatterMemoryStoreLike, MattersStoreLike } from './store-types.ts';
@@ -267,32 +275,6 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         }
       }
 
-      async function emitDelegationTransitionEvent(
-        type: 'delegation.escalated' | 'delegation.completed' | 'delegation.cancelled',
-        delegation: MatterDelegation,
-        extra?: Record<string, unknown>,
-      ) {
-        const matter = await store.getMatter(delegation.matterId);
-        host.emitPluginEvent({
-          type,
-          resourceId: delegation.id,
-          sessionId: delegation.childSessionId,
-          ...(matter?.ownerId && { ownerId: matter.ownerId }),
-          payload: {
-            delegationId: delegation.id,
-            matterId: delegation.matterId,
-            supervisorSessionId: delegation.supervisorSessionId,
-            childSessionId: delegation.childSessionId,
-            status: delegation.status,
-            goal: delegation.goal,
-            ...(delegation.lastSummary && { lastSummary: delegation.lastSummary }),
-            ...(delegation.escalation?.reason && { reason: delegation.escalation.reason }),
-            ...(delegation.escalation?.options && { options: delegation.escalation.options }),
-            ...extra,
-          },
-        });
-      }
-
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
       host.registerAttentionProvider(async (ctx) => {
@@ -348,6 +330,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
       unsubscribes.push(host.onHumanSend((sessionId) => engine.handleHumanSend(sessionId)));
 
+      // A request can rebuild its envelope. Keep only its final counts until creation succeeds.
+      const creationMemory = new WeakMap<object, MemoryCounts>();
       // Validate before native creation. Only collaborating sessions receive a role pointer.
       host.registerCreatePromptContributor(async ({ text, pierMcp, pluginData, request }) => {
         const matterContext = readMatterContext(pluginData);
@@ -364,11 +348,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         )
           return text;
         const ancestors = await store.ancestorChain(matter.id);
-        const memory = await store.effectiveMemory(matter.id);
-        const memoryKeys = [
-          ...memory.ancestors.flatMap((g) => g.entries.map((e) => e.key)),
-          ...memory.own.map((e) => e.key),
-        ];
+        const { memoryKeys, counts } = memoryPointers(await store.effectiveMemory(matter.id));
+        if (pluginData) creationMemory.set(pluginData, counts);
         return formatMatterEnvelope(text, {
           matterId: matter.id,
           matterTitle: matter.title,
@@ -377,7 +358,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           supervisorSessionId: matterContext.supervisorSessionId,
           goal: matterContext.goal,
           acceptanceCriteria: matterContext.acceptanceCriteria,
-          memoryKeys: [...new Set(memoryKeys)],
+          memoryKeys,
           hasMcp: !!pierMcp,
         });
       });
@@ -395,11 +376,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           return { text };
         }
         const ancestors = await store.ancestorChain(matter.id);
-        const memory = await store.effectiveMemory(matter.id);
-        const memoryKeys = [
-          ...memory.ancestors.flatMap((g) => g.entries.map((e) => e.key)),
-          ...memory.own.map((e) => e.key),
-        ];
+        const { memoryKeys, counts } = memoryPointers(await store.effectiveMemory(matter.id));
         const openSupervised = (
           await store.listDelegations({
             childSessionId: sessionId,
@@ -414,13 +391,15 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           supervisorSessionId: openSupervised?.supervisorSessionId,
           goal: openSupervised?.goal,
           acceptanceCriteria: openSupervised?.acceptanceCriteria,
-          memoryKeys: [...new Set(memoryKeys)],
+          memoryKeys,
           hasMcp: !!pierMcp,
         });
         return {
           text: enriched,
           onDelivered: async () => {
             await store.markSessionIntroduced(sessionId, targetSig, requestId);
+            if (intro.signature !== targetSig)
+              emitMemoryInjected(host, sessionId, matter.id, binding.role, counts);
             host.notifyWorkspaceChange();
           },
         };
@@ -428,7 +407,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
       // 3. After session creation, persist binding & optional delegation automatically.
       unsubscribes.push(
-        host.onSessionCreated(async ({ sessionId, requestId, pluginData }) => {
+        host.onSessionCreated(async ({ sessionId, requestId, agent, pluginData }) => {
           const matterContext = readMatterContext(pluginData);
           if (!matterContext) return;
           const role = matterContext.role ?? 'member';
@@ -458,6 +437,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               `${matterContext.matterId}:${role}`,
               requestId,
             );
+            const counts = pluginData && creationMemory.get(pluginData);
+            if (counts) emitMemoryInjected(host, sessionId, matterContext.matterId, role, counts);
           }
           if (matterContext.supervisorSessionId && goal) {
             const existing = (
@@ -476,6 +457,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 acceptanceCriteria: matterContext.acceptanceCriteria,
                 maxAutoRounds: matterContext.maxAutoRounds,
               });
+              emitDispatched(host, delegation, agent, createdSession?.provider);
               await engine.markChildRunning(delegation.id, sessionId);
             }
           }
@@ -1072,6 +1054,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               try {
                 if (normalizedMemory) {
                   memory = await store.upsertMemory(matter.id, normalizedMemory);
+                  emitMemoryUpserted(host, matter);
                 }
                 if (coordinatorId) {
                   const binding = await store.assignSession(matter.id, {
@@ -1397,10 +1380,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                         : '会话已标为已完成，同步收口待验收托管单。'),
                   });
                   if (completed) {
-                    await emitDelegationTransitionEvent('delegation.completed', completed, {
-                      trigger:
-                        input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
-                    });
+                    await emitTransition(
+                      host,
+                      store,
+                      'delegation.completed',
+                      completed,
+                      input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
+                    );
                   }
                 }
               }
@@ -1526,9 +1512,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 cancelDelegations,
               });
               for (const cancelled of result.cancelledDelegations) {
-                await emitDelegationTransitionEvent('delegation.cancelled', cancelled, {
-                  trigger: 'session_unassigned',
-                });
+                await emitTransition(
+                  host,
+                  store,
+                  'delegation.cancelled',
+                  cancelled,
+                  'session_unassigned',
+                );
               }
               if (result.unbound) host.notifyWorkspaceChange();
               return {
@@ -1599,6 +1589,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 key: req.params.key,
                 ...req.body,
               });
+              emitMemoryUpserted(host, matter);
               host.notifyWorkspaceChange();
               return entry;
             },
@@ -1737,6 +1728,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               const matter = await store.requireMatter(req.body.matterId);
               await assertMatterAccess(req, 'write', matter);
               const delegation = await store.createDelegation(req.body);
+              emitDispatched(host, delegation);
               await engine.observeDelegationCreated(delegation);
               host.notifyWorkspaceChange();
               return await store.requireDelegation(delegation.id);
@@ -1957,11 +1949,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               }
               if (delegation.status !== previous.status) {
                 if (delegation.status === 'needs-human') {
-                  await emitDelegationTransitionEvent('delegation.escalated', delegation);
+                  await emitTransition(host, store, 'delegation.escalated', delegation);
                 } else if (delegation.status === 'completed') {
-                  await emitDelegationTransitionEvent('delegation.completed', delegation);
+                  await emitTransition(host, store, 'delegation.completed', delegation);
                 } else if (delegation.status === 'cancelled') {
-                  await emitDelegationTransitionEvent('delegation.cancelled', delegation);
+                  await emitTransition(host, store, 'delegation.cancelled', delegation);
                 }
               }
               host.notifyWorkspaceChange();

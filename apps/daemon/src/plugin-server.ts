@@ -37,6 +37,7 @@ import {
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
+import { agentToolCalls, pluginSubscriptions } from './plugin-observers.ts';
 import {
   formatPluginRemediationHint,
   pluginConflictFailure,
@@ -106,6 +107,13 @@ function mode(access: unknown): PierMcpAccess {
   throw new PierError('invalid_request', 'Invalid tool access', 400);
 }
 
+// Never pass unregistered names from the request path or body to observers.
+function builtinIdentity(name: unknown) {
+  if (typeof name !== 'string' || !Object.hasOwn(agentToolInputs, name)) return;
+  const access: PierMcpAccess = readTools.has(name) ? 'read' : 'read-write';
+  return { toolName: name, access };
+}
+
 function checkTool(tool: PluginAgentToolDefinition) {
   if (
     typeof tool.name !== 'string' ||
@@ -125,6 +133,29 @@ function checkTool(tool: PluginAgentToolDefinition) {
   if (tool.inputSchema.$async) throw new Error('Asynchronous JSON Schema is not supported');
   return validate;
 }
+export type PluginServerHost = Omit<
+  PierPluginServerHost,
+  | 'onAgentToolCall'
+  | 'registerAgentTool'
+  | 'createSession'
+  | 'registerRoutes'
+  | 'registerWebSocket'
+  | 'issueStreamTicket'
+  | 'consumeStreamTicket'
+  | 'listDevices'
+  | 'getWorkspaceRole'
+  | 'callDevicePlugin'
+  | 'openDeviceStream'
+  | 'getRequestPrincipal'
+  | 'authorizeResource'
+  | 'authorizeSession'
+  | 'listSessionsForRequest'
+  | 'registerAttentionProvider'
+  | 'emitPluginEvent'
+  | 'options'
+> &
+  Required<Pick<PierPluginServerHost, 'onPluginEvent'>>;
+
 export interface PluginHostBindings {
   registerSessionCreationHook(pluginId: string, hook: SessionCreationHook): void;
   createSession(
@@ -206,30 +237,12 @@ export function pluginServer(
       validate: ReturnType<typeof checkTool>;
     }
   >();
-  const closers: Array<{ id: string; close(): void | Promise<void> }> = [];
+  const calls = agentToolCalls();
+  const closers: Array<{ id: string; unsubscribe(): void; close(): void | Promise<void> }> = [];
   return {
     async register(
       api: FastifyInstance,
-      host: Omit<
-        PierPluginServerHost,
-        | 'registerAgentTool'
-        | 'createSession'
-        | 'registerRoutes'
-        | 'registerWebSocket'
-        | 'issueStreamTicket'
-        | 'consumeStreamTicket'
-        | 'listDevices'
-        | 'getWorkspaceRole'
-        | 'callDevicePlugin'
-        | 'openDeviceStream'
-        | 'getRequestPrincipal'
-        | 'authorizeResource'
-        | 'authorizeSession'
-        | 'listSessionsForRequest'
-        | 'registerAttentionProvider'
-        | 'emitPluginEvent'
-        | 'options'
-      >,
+      host: PluginServerHost,
       bindings: PluginHostBindings,
       requireAdmin: (req: object) => void,
       core: (input: unknown, req: FastifyRequest) => Promise<object>,
@@ -243,7 +256,7 @@ export function pluginServer(
             : undefined;
         let rollbackHost: (() => void) | undefined;
         const addedTools: string[] = [];
-        const unsubscribes: Array<() => void> = [];
+        const subscriptions = pluginSubscriptions(candidateId ?? '<inline>', api.log);
         let hadUserEnabled = false;
         let registeredId: string | undefined;
         try {
@@ -272,20 +285,24 @@ export function pluginServer(
           };
           const handle = await plugin.server?.({
             ...host,
+            onPluginEvent(listener) {
+              return subscriptions.track(
+                host.onPluginEvent(subscriptions.isolate('onPluginEvent', listener)),
+              );
+            },
+            onAgentToolCall(listener) {
+              return subscriptions.track(
+                calls.subscribe(subscriptions.isolate('onAgentToolCall', listener)),
+              );
+            },
             onEvent(listener) {
-              const unsub = host.onEvent(listener);
-              unsubscribes.push(unsub);
-              return unsub;
+              return subscriptions.track(host.onEvent(listener));
             },
             onHumanSend(listener) {
-              const unsub = host.onHumanSend(listener);
-              unsubscribes.push(unsub);
-              return unsub;
+              return subscriptions.track(host.onHumanSend(listener));
             },
             onHumanSendLifecycle(listener) {
-              const unsub = host.onHumanSendLifecycle(listener);
-              unsubscribes.push(unsub);
-              return unsub;
+              return subscriptions.track(host.onHumanSendLifecycle(listener));
             },
             registerSessionCreationHook(hook) {
               bindings.registerSessionCreationHook(id, hook);
@@ -301,9 +318,7 @@ export function pluginServer(
               return bindings.readCreatedSessionId(id, requestId);
             },
             onSessionCreated(listener) {
-              const unsub = host.onSessionCreated(listener);
-              unsubscribes.push(unsub);
-              return unsub;
+              return subscriptions.track(host.onSessionCreated(listener));
             },
             options: Object.freeze({}),
             registerRoutes(register, options) {
@@ -385,24 +400,10 @@ export function pluginServer(
             }),
           });
           active.push(plugin);
-          if (unsubscribes.length || handle?.close) {
-            closers.push({
-              id,
-              close() {
-                for (const unsubscribe of unsubscribes) unsubscribe();
-                return handle?.close?.();
-              },
-            });
-          }
+          closers.push({ id, unsubscribe: subscriptions.close, close: () => handle?.close?.() });
         } catch (error) {
+          subscriptions.close();
           rollbackHost?.();
-          for (const unsub of unsubscribes) {
-            try {
-              unsub();
-            } catch {
-              /* isolate rollback errors */
-            }
-          }
           for (const toolName of addedTools) {
             tools.delete(toolName);
           }
@@ -485,64 +486,76 @@ export function pluginServer(
           .map((t) => t.descriptor)
           .filter((t) => access === 'read-write' || t.access === 'read');
       });
+      const bodyLimit = Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000;
+      api.post('/agent-tools', { bodyLimit }, async (req) => {
+        const body = req.body;
+        const name = body && typeof body === 'object' && 'tool' in body ? body.tool : undefined;
+        return calls.run(builtinIdentity(name), () => core(body, req));
+      });
       api.post<{ Params: { toolName: string }; Querystring: { access?: string } }>(
         '/agent/tools/:toolName',
-        { bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000 },
+        { bodyLimit },
         async (req) => {
           const name = req.params.toolName;
-          const requestedAccess = mode(req.query.access);
-          const builtin = Object.hasOwn(agentToolInputs, name);
           const plugin = tools.get(name);
           const caller = bindings.getTrustedCallerSession(req);
-          const access: PierMcpAccess = caller?.access === 'read' ? 'read' : requestedAccess;
-          if (caller && plugin?.pluginId !== caller.restrictedPluginId)
-            throw new PierError('forbidden', '该工具不属于当前会话。', 403);
-          if (!builtin && !plugin) throw new PierError('not_found', 'Tool not registered', 404);
-          if (
-            access === 'read' &&
-            !(builtin ? readTools.has(name) : plugin?.descriptor.access === 'read')
-          )
-            throw new PierError('forbidden', 'Write access required', 403);
-          if (!plugin) return core({ tool: name, args: req.body }, req);
-          if (
-            !caller &&
-            (!userEnabledPlugins.has(plugin.pluginId) || !bindings.getRequestPrincipal(req))
-          )
-            requireAdmin(req);
-          if (!plugin.validate(req.body))
-            throw new PierError('invalid_request', 'Invalid tool arguments', 400);
-          try {
-            return await plugin.handler(req.body as Record<string, unknown>, {
-              access,
-              async request({ method, url, payload }) {
-                if (!url.startsWith('/api/') || (access === 'read' && method !== 'GET'))
-                  throw new PierError('forbidden', 'Invalid tool request', 403);
-                const forwarded = bindings.forwardInternalAuth(req);
-                try {
-                  const res = await api.inject({
-                    method,
-                    url,
-                    payload,
-                    headers: {
-                      ...(!caller && { authorization: 'Bearer ' + token }),
-                      ...forwarded.headers,
-                    },
-                  });
-                  if (res.statusCode >= 400) {
-                    const { error } = res.json();
-                    throw new PierError(error.code, error.message, res.statusCode);
-                  }
-                  return res.json<object>();
-                } finally {
-                  forwarded.cleanup?.();
-                }
-              },
-            });
-          } catch (e) {
-            if (e instanceof Error && e.name === 'ZodError')
+          const identity = plugin
+            ? {
+                toolName: name,
+                access: plugin.descriptor.access,
+                pluginId: plugin.pluginId,
+                sessionId: caller?.sessionId,
+              }
+            : builtinIdentity(name);
+          return calls.run(identity, async () => {
+            const requestedAccess = mode(req.query.access);
+            const access: PierMcpAccess = caller?.access === 'read' ? 'read' : requestedAccess;
+            if (caller && plugin?.pluginId !== caller.restrictedPluginId)
+              throw new PierError('forbidden', '该工具不属于当前会话。', 403);
+            if (!identity) throw new PierError('not_found', 'Tool not registered', 404);
+            if (access === 'read' && identity.access !== 'read')
+              throw new PierError('forbidden', 'Write access required', 403);
+            if (!plugin) return core({ tool: name, args: req.body }, req);
+            if (
+              !caller &&
+              (!userEnabledPlugins.has(plugin.pluginId) || !bindings.getRequestPrincipal(req))
+            )
+              requireAdmin(req);
+            if (!plugin.validate(req.body))
               throw new PierError('invalid_request', 'Invalid tool arguments', 400);
-            throw e;
-          }
+            try {
+              return await plugin.handler(req.body as Record<string, unknown>, {
+                access,
+                async request({ method, url, payload }) {
+                  if (!url.startsWith('/api/') || (access === 'read' && method !== 'GET'))
+                    throw new PierError('forbidden', 'Invalid tool request', 403);
+                  const forwarded = bindings.forwardInternalAuth(req);
+                  try {
+                    const res = await api.inject({
+                      method,
+                      url,
+                      payload,
+                      headers: {
+                        ...(!caller && { authorization: 'Bearer ' + token }),
+                        ...forwarded.headers,
+                      },
+                    });
+                    if (res.statusCode >= 400) {
+                      const { error } = res.json();
+                      throw new PierError(error.code, error.message, res.statusCode);
+                    }
+                    return res.json<object>();
+                  } finally {
+                    forwarded.cleanup?.();
+                  }
+                },
+              });
+            } catch (e) {
+              if (e instanceof Error && e.name === 'ZodError')
+                throw new PierError('invalid_request', 'Invalid tool arguments', 400);
+              throw e;
+            }
+          });
         },
       );
     },
@@ -552,8 +565,12 @@ export function pluginServer(
     failures(): readonly PluginLoadFailure[] {
       return [...failuresList];
     },
+    unsubscribe(pluginId: string) {
+      closers.find((entry) => entry.id === pluginId)?.unsubscribe();
+    },
     async close(api: FastifyInstance) {
-      for (const handle of closers.reverse()) {
+      for (const handle of closers) handle.unsubscribe();
+      for (const handle of closers.splice(0).reverse()) {
         try {
           await handle.close();
         } catch {
