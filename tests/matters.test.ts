@@ -1009,7 +1009,13 @@ test('Roster HTTP snapshots, scoped totals, ordered buckets and explicit re-inde
   }
   await assert.rejects(
     () =>
-      clientApi.dispatchMatterSession({ matterId: root.id, text: 'Task', goal: 'Goal', cwd: dir }),
+      clientApi.dispatchMatterSession({
+        matterId: root.id,
+        delegate: false,
+        text: 'Task',
+        goal: 'Goal',
+        cwd: dir,
+      }),
     (err: unknown) => err instanceof PierClientError && err.status === 400,
   );
   await assert.rejects(
@@ -1339,6 +1345,7 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const solo = await cli(
     'dispatch',
     cliMatter.id,
+    '--no-delegate',
     '--agent',
     'codex',
     '--cwd',
@@ -1472,6 +1479,71 @@ test(
         requestId: randomUUID(),
       }),
       { code: 'pier_mcp_unavailable', status: 409 },
+    );
+
+    // 3. Omitting --supervisor auto-binds the matter's sole coordinator and creates a delegation
+    const autoOut = await execFileAsync(
+      process.execPath,
+      [
+        cliEntry,
+        'matter',
+        'dispatch',
+        root.id,
+        '--goal',
+        'Auto-bind sole coordinator',
+        '--text',
+        'Verify auto-delegation callback binding',
+      ],
+      { env },
+    );
+    const autoReceipt = JSON.parse(autoOut.stdout) as { sessionId: string };
+    const autoDelegations = await matters.listDelegations({
+      matterId: root.id,
+      childSessionId: autoReceipt.sessionId,
+    });
+    assert.equal(autoDelegations.length, 1);
+    assert.equal(autoDelegations[0].supervisorSessionId, leadId);
+
+    // 4. --no-delegate explicitly opts out of auto-delegation
+    const noDelOut = await execFileAsync(
+      process.execPath,
+      [
+        cliEntry,
+        'matter',
+        'dispatch',
+        root.id,
+        '--no-delegate',
+        '--agent',
+        'agy-app',
+        '--cwd',
+        dir,
+        '--goal',
+        'Opt out of delegation',
+        '--text',
+        'Standalone collaborator task',
+      ],
+      { env },
+    );
+    const noDelReceipt = JSON.parse(noDelOut.stdout) as { sessionId: string };
+    const noDelDelegations = await matters.listDelegations({
+      matterId: root.id,
+      childSessionId: noDelReceipt.sessionId,
+    });
+    assert.equal(noDelDelegations.length, 0);
+
+    // 5. Multiple coordinators without supervisorSessionId reject with 400 ambiguous_supervisor
+    await matters.assignSessionMatter(root.id, {
+      sessionId: autoReceipt.sessionId,
+      role: 'coordinator',
+    });
+    await assert.rejects(
+      matters.dispatchMatterSession({
+        matterId: root.id,
+        goal: 'Ambiguous lead dispatch',
+        text: 'Must specify supervisor',
+        requestId: randomUUID(),
+      }),
+      { code: 'ambiguous_supervisor', status: 400 },
     );
   },
 );
@@ -1680,7 +1752,8 @@ test(
     await page.locator(`[data-matter-id="${sub.id}"] .matter-node-add`).first().click();
     await page.getByTestId('new-session-matter-row').waitFor();
     const matterRowIconBox = await page
-      .locator('[data-testid="new-session-matter-row"] > svg')
+      .locator('[data-testid="new-session-matter-row"] svg')
+      .first()
       .boundingBox();
     const matterRowSelectBox = await page
       .locator('[data-testid="new-session-matter-row"] select')

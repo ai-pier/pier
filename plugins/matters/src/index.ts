@@ -1739,6 +1739,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             Body: {
               matterId: string;
               supervisorSessionId?: string;
+              delegate?: boolean;
               agent?: Agent;
               cwd?: string;
               text: string;
@@ -1762,6 +1763,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   properties: {
                     matterId: uuidParam,
                     supervisorSessionId: sessionIdParam,
+                    delegate: { type: 'boolean' },
                     agent: { type: 'string', pattern: agentIdPattern.source },
                     cwd: { type: 'string', minLength: 1, maxLength: 4096 },
                     text: { type: 'string', minLength: 1, maxLength: 64_000 },
@@ -1798,6 +1800,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               const {
                 matterId,
                 supervisorSessionId,
+                delegate = true,
                 text,
                 goal,
                 acceptanceCriteria,
@@ -1810,10 +1813,25 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               await assertMatterAccess(req, 'write', matter);
               if (!goal.trim() || !text.trim())
                 throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
+              let effectiveSupervisorId = delegate ? supervisorSessionId : undefined;
+              if (delegate && !effectiveSupervisorId) {
+                const coordinators = (await store.listBindings(matterId)).filter(
+                  (b) => b.role === 'coordinator' && b.workState !== 'archived',
+                );
+                if (coordinators.length === 1) {
+                  effectiveSupervisorId = coordinators[0].sessionId;
+                } else if (coordinators.length > 1) {
+                  throw new PierError(
+                    'ambiguous_supervisor',
+                    '当前事项存在多个主控会话，请显式传入 supervisorSessionId（CLI 用 --supervisor），或传 delegate=false / --no-delegate 跳过自动托管。',
+                    400,
+                  );
+                }
+              }
               let lead: SupervisorConfiguration | undefined;
-              if (supervisorSessionId) {
+              if (effectiveSupervisorId) {
                 try {
-                  lead = await host.readSessionConfiguration(supervisorSessionId);
+                  lead = await host.readSessionConfiguration(effectiveSupervisorId);
                 } catch (error) {
                   if (!req.body.agent && error instanceof PierError && error.status === 404)
                     throw new PierError('invalid_request', '主控会话不存在，无法继承 agent。', 400);
@@ -1863,7 +1881,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     matterId,
                     role: childRole,
                     contextMode: 'collaborate',
-                    supervisorSessionId,
+                    ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
                     goal,
                     acceptanceCriteria,
                     maxAutoRounds,
@@ -1872,9 +1890,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               });
               const childSessionId = receipt.sessionId;
               let delegation: MatterDelegation | undefined;
-              if (childSessionId && supervisorSessionId) {
+              if (childSessionId && effectiveSupervisorId) {
                 delegation = (
-                  await store.listDelegations({ supervisorSessionId, childSessionId })
+                  await store.listDelegations({
+                    supervisorSessionId: effectiveSupervisorId,
+                    childSessionId,
+                  })
                 ).find((d) => d.matterId === matterId);
               }
               return { receipt, delegation };
