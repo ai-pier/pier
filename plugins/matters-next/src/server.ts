@@ -28,6 +28,7 @@ import {
   type DispatchMode,
 } from './model.ts';
 import { MattersStore } from './store.ts';
+import { buildCoordinatorColdStartPrompt } from './cold-start.ts';
 import { intakePrompt, supportsIntake } from './intake.ts';
 import { Grouping, type IntakeRecord } from './grouping.ts';
 import { DelegationEngine } from './engine.ts';
@@ -217,14 +218,28 @@ export async function registerMattersServer(
 
   async function bootstrap(input: z.infer<typeof bootstrapSchema>, request: unknown) {
     let coordinatorSessionId = input.coordinatorSessionId;
+    const trimmedPrompt = input.prompt?.trim();
+    const shouldLaunch = Boolean(trimmedPrompt) || input.launchCoordinator === true;
     if (coordinatorSessionId) {
       const { session } = await host.readSessionConfiguration(coordinatorSessionId);
       assertLocalCoordinator(session);
       if (store.getBinding(coordinatorSessionId))
         throw new PierError('session_assigned', '该会话已归属其他事项。', 409);
     }
-    if (input.prompt && input.deviceId) {
+    if (shouldLaunch && input.deviceId) {
       await assertLocalDeviceId(host, input.deviceId);
+    }
+    let targetAgent = input.agent;
+    if (shouldLaunch && !targetAgent && !input.deviceId) {
+      const uniqueAgents = [...new Set(host.listRuntimeRoots().map((r) => r.agent))];
+      targetAgent = uniqueAgents[0];
+      if (!targetAgent) {
+        const visible = (await host.listSessions()).sessions;
+        targetAgent = visible.find((s) => !s.device)?.agent;
+      }
+    }
+    if (shouldLaunch && !targetAgent) {
+      throw new PierError('invalid_request', '无法自动推断默认运行时，请指定 agent。', 400);
     }
     const { matter, memory, binding } = store.transaction(() => {
       const matter = store.createMatter(input);
@@ -240,18 +255,26 @@ export async function registerMattersServer(
         : undefined;
       return { matter, memory, binding };
     });
-    if (!input.prompt) return { matter, memory, binding, coordinatorSessionId };
+    if (!shouldLaunch) return { matter, memory, binding, coordinatorSessionId };
+    const effectivePrompt = trimmedPrompt
+      ? trimmedPrompt
+      : buildCoordinatorColdStartPrompt({
+          title: matter.title,
+          summary: matter.summary || undefined,
+          cwd: input.cwd,
+          locale: input.locale,
+        });
     const requestId = input.requestId ?? randomUUID();
     const creation: Creation = { matterId: matter.id, role: 'coordinator' };
     let receipt: Receipt;
     try {
-      const caps = await host.creationCapabilities(input.agent!, input.deviceId);
+      const caps = await host.creationCapabilities(targetAgent!, input.deviceId);
       receipt = await host.createSession({
         requestId,
-        agent: input.agent!,
+        agent: targetAgent!,
         cwd: input.cwd!,
         deviceId: input.deviceId,
-        text: collaborationPrompt(input.prompt, creation),
+        text: collaborationPrompt(effectivePrompt, creation),
         settings: input.settings,
         pierMcp: input.pierMcp ?? (caps.pierMcp ? 'read-write' : undefined),
         request,

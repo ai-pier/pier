@@ -31,7 +31,19 @@ function launch(command: Command) {
     .option('--request-id <uuid>', '创建操作 ID');
 }
 
-function target(opts: Record<string, string>) {
+interface LaunchCliOptions {
+  agent?: string;
+  cwd?: string;
+  device?: string;
+  provider?: string;
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+  mcp?: string;
+  requestId?: string;
+}
+
+function target(opts: LaunchCliOptions) {
   const { agent, cwd, device, provider, model, effort, permissionMode, mcp } = opts;
   const requestId = opts.requestId ?? randomUUID();
   console.error('operationId=' + requestId);
@@ -109,18 +121,48 @@ export function registerCli(ctx: PierPluginCliContext) {
     .description('建事项并绑定或启动主控')
     .option('--parent <id>', '上级事项')
     .option('--summary <text>', '事项摘要')
-    .addOption(new Option('--session <id>', '已有主控会话').conflicts('prompt'))
-    .option('--prompt <text>', '新主控首条指令，需指定 --agent 和 --cwd')
+    .addOption(new Option('--session <id>', '已有主控会话').conflicts(['prompt', 'coldStart']))
+    .option('--prompt <text>', '新主控首条指令，可配合 --agent 和 --cwd')
+    .addOption(
+      new Option(
+        '--cold-start',
+        '自动以主控冷启动模式开工（先摸底目录/线索再确认偏好），无需手写 --prompt',
+      ).conflicts('session'),
+    )
     .option('--memory <text>', '初始共享记忆')
-    .action((title, opts) =>
-      request('/bootstrap', 'POST', {
-        title,
-        summary: opts.summary,
-        parentId: opts.parent,
-        coordinatorSessionId: opts.session,
-        initialMemory: opts.memory && { content: opts.memory },
-        ...(opts.prompt && { prompt: opts.prompt, ...target(opts) }),
-      }),
+    .action(
+      (
+        title: string,
+        opts: LaunchCliOptions & {
+          summary?: string;
+          parent?: string;
+          session?: string;
+          prompt?: string;
+          coldStart?: boolean;
+          memory?: string;
+        },
+      ) => {
+        const trimmedPrompt = opts.prompt?.trim();
+        const shouldLaunch = opts.prompt !== undefined || Boolean(opts.coldStart);
+        const launchTarget = shouldLaunch
+          ? { ...target(opts), cwd: opts.cwd ?? process.cwd() }
+          : undefined;
+        return request('/bootstrap', 'POST', {
+          title,
+          summary: opts.summary,
+          parentId: opts.parent,
+          coordinatorSessionId: opts.session,
+          initialMemory: opts.memory && { content: opts.memory },
+          ...(launchTarget && {
+            ...launchTarget,
+            ...(trimmedPrompt
+              ? { prompt: opts.prompt }
+              : opts.prompt !== undefined && !opts.coldStart
+                ? { prompt: opts.prompt }
+                : { launchCoordinator: true }),
+          }),
+        });
+      },
     );
 
   matter

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { agentIdPattern, pierMcpAccessModes, providerIdPattern } from '@ai-pier/core';
+import { coldStartLocales } from './cold-start.ts';
 
 const text = (limit: number) => z.string().trim().min(1).max(limit);
 export const idSchema = text(200);
@@ -51,6 +52,9 @@ const launch = {
 export const bootstrapSchema = createMatterSchema
   .extend({
     ...launch,
+    prompt: z.string().max(64_000).optional(),
+    launchCoordinator: z.boolean().optional(),
+    locale: z.enum(coldStartLocales).optional(),
     coordinatorSessionId: idSchema.optional(),
     initialMemory: memorySchema
       .partial({ title: true })
@@ -59,9 +63,33 @@ export const bootstrapSchema = createMatterSchema
       })
       .optional(),
   })
-  .refine((args) => !args.prompt || (!args.coordinatorSessionId && args.agent && args.cwd), {
-    message: '启动新主控需要 agent 和 cwd，且不能同时指定已有主控。',
-  });
+  .refine(
+    (args) =>
+      args.prompt === undefined || Boolean(args.prompt.trim()) || args.launchCoordinator === true,
+    {
+      path: ['prompt'],
+      message: '首条目标（prompt）不能为空。',
+    },
+  )
+  .refine(
+    (args) =>
+      !(
+        args.coordinatorSessionId &&
+        (args.prompt !== undefined || args.launchCoordinator === true)
+      ),
+    {
+      path: ['coordinatorSessionId'],
+      message: '不能同时指定 coordinatorSessionId 与启动新主控。',
+    },
+  )
+  .refine(
+    (args) =>
+      !(Boolean(args.prompt?.trim()) || args.launchCoordinator === true) || Boolean(args.cwd),
+    {
+      path: ['cwd'],
+      message: '启动新主控需要指定工作目录 cwd。',
+    },
+  );
 
 const task = {
   matterId: idSchema,

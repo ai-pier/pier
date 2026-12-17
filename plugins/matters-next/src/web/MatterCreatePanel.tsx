@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  COORDINATOR_COLDSTART_PREVIEW_EN,
+  COORDINATOR_COLDSTART_PREVIEW_ZH,
+} from '../cold-start.ts';
 import { formatError } from './api.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
@@ -45,17 +49,18 @@ export function CreateMatterPanel({
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (!title.trim() || busy) return;
-    if (launchNow && (!agent || !cwd.trim() || !prompt.trim())) {
+    if (launchNow && (!agent || !cwd.trim())) {
       setError(
         isEn
-          ? 'Starting a lead session requires runtime, directory, and opening instruction.'
-          : '同时启动主控需要选择运行时、填写目录和首条指令。',
+          ? 'Starting a lead session requires a runtime and working directory.'
+          : '同时启动主控需要选择运行时并填写工作目录。',
       );
       return;
     }
     setBusy(true);
     setError('');
     try {
+      const trimmedPrompt = prompt.trim();
       const res = await store.api.bootstrap({
         title: title.trim(),
         ...(summary.trim() && { summary: summary.trim() }),
@@ -68,7 +73,9 @@ export function CreateMatterPanel({
           !coordinatorSessionId && {
             agent,
             cwd: cwd.trim(),
-            prompt: prompt.trim(),
+            ...(trimmedPrompt
+              ? { prompt: trimmedPrompt }
+              : { launchCoordinator: true, locale: isEn ? 'en' : 'zh' }),
           }),
       });
       await store.refreshWorkspace();
@@ -192,16 +199,46 @@ export function CreateMatterPanel({
                 onChange={(e) => setCwd(e.target.value)}
               />
             </label>
-            <label className="mn-field">
-              <span>{isEn ? 'Opening instruction' : '首条指令'}</span>
+            <div className="mn-field">
+              <div className="mn-field-head">
+                <label htmlFor="mn-bootstrap-prompt">
+                  {isEn ? 'Opening instruction (optional)' : '首条指令（可选）'}
+                </label>
+                <button
+                  type="button"
+                  className="mn-template-btn"
+                  data-testid="mn-bootstrap-fill-template"
+                  onClick={() => {
+                    setLaunchNow(true);
+                    setPrompt(
+                      isEn ? COORDINATOR_COLDSTART_PREVIEW_EN : COORDINATOR_COLDSTART_PREVIEW_ZH,
+                    );
+                    setError('');
+                  }}
+                >
+                  {isEn ? '✨ Fill cold-start template' : '✨ 填入冷启动模板'}
+                </button>
+              </div>
               <textarea
-                rows={3}
+                id="mn-bootstrap-prompt"
+                rows={prompt.includes('\n') ? 6 : 3}
                 data-testid="mn-bootstrap-prompt"
                 value={prompt}
-                placeholder={isEn ? 'Describe what to drive first…' : '输入主控要推进的首个目标…'}
+                placeholder={
+                  isEn
+                    ? 'Optional: describe a specific goal, or leave blank so the lead inspects workspace clues read-only first and confirms your preferences…'
+                    : '可填写具体目标，也可留空——主控将先只读摸底目录与已有线索，再向你汇报并确认工作偏好…'
+                }
                 onChange={(e) => setPrompt(e.target.value)}
               />
-            </label>
+              {!prompt.trim() && (
+                <p className="mn-field-hint" data-testid="mn-bootstrap-coldstart-hint">
+                  {isEn
+                    ? 'Leave blank for automatic cold-start: read-only workspace & clue discovery first, then confirm your working preferences.'
+                    : '留空将由主控自动冷启动：先只读摸底目录与线索，再向你确认工作偏好'}
+                </p>
+              )}
+            </div>
           </div>
         )}
 

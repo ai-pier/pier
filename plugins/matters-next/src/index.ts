@@ -30,6 +30,7 @@ export function createMattersNextPlugin(options: { worktreeBase?: string } = {})
   };
 }
 
+export * from './cold-start.ts';
 export { matterTools };
 export const mattersNextPlugin = createMattersNextPlugin();
 export default mattersNextPlugin;

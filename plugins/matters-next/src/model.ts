@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { agentIdPattern, PierError, type Activity } from '@ai-pier/core';
 import {
   assignSchema,
+  type bootstrapSchema,
   createDelegationSchema,
   createMatterSchema,
   idSchema,
@@ -28,6 +29,7 @@ export type DispatchMode = keyof MatterSettings['dispatchProfiles'];
 export type Review = z.infer<typeof reviewSchema>;
 export type ReviewRecord = Review & { round: number; createdAt: string };
 export type CreateDelegation = z.infer<typeof createDelegationSchema>;
+export type BootstrapMatterInput = z.infer<typeof bootstrapSchema>;
 export type Note = z.infer<typeof noteSchema>;
 export type Assignment = z.infer<typeof assignSchema>;
 export const creationSchema = assignSchema

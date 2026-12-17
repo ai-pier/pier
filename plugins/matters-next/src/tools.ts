@@ -84,7 +84,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   tool(
     'matter_bootstrap',
     '创建事项并设置主控',
-    '可用 initialMemory 写初始记忆。指定 coordinatorSessionId 绑定已有主控，或提供 prompt、agent 和 cwd 启动新主控。',
+    '可用 initialMemory 写初始记忆。指定 coordinatorSessionId 绑定已有主控，或提供 prompt / launchCoordinator: true 与 cwd（可选 agent）启动新主控。',
     bootstrapSchema,
     (payload) => ({ method: 'POST', url: '/bootstrap', payload }),
   ),

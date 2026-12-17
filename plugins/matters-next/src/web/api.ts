@@ -1,4 +1,5 @@
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import type { ColdStartLocale } from '../cold-start.ts';
 import type { IntakeRecord, ProjectRoot } from '../grouping.ts';
 import type {
   Assignment,
@@ -68,6 +69,8 @@ export interface BootstrapInput {
   agent?: string;
   cwd?: string;
   prompt?: string;
+  launchCoordinator?: boolean;
+  locale?: ColdStartLocale;
   requestId?: string;
 }
 

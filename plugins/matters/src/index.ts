@@ -58,6 +58,7 @@ import {
   type PierPluginServerHost,
   type PluginResourceAction,
 } from '@ai-pier/core/runtime';
+import { buildCoordinatorColdStartPrompt, coldStartLocales } from './cold-start.ts';
 import { RecursiveDelegationEngine } from './engine.ts';
 import { MattersStore, type MatterMemoryStore } from './store.ts';
 import { PostgresMatterMemoryStore, PostgresMattersStore } from './store-postgres.ts';
@@ -787,7 +788,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                       },
                     },
                     coordinatorSessionId: sessionIdParam,
-                    prompt: { type: 'string', minLength: 1, maxLength: 64_000 },
+                    prompt: { type: 'string', maxLength: 64_000 },
+                    launchCoordinator: { type: 'boolean' },
+                    locale: { type: 'string', enum: [...coldStartLocales] },
                     agent: { type: 'string', pattern: agentIdPattern.source },
                     cwd: { type: 'string', minLength: 1, maxLength: 4096 },
                     deviceId: { type: 'string', minLength: 1, maxLength: 128 },
@@ -840,6 +843,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 policy,
                 coordinatorSessionId: rawCoordinatorSessionId,
                 prompt: rawPrompt,
+                launchCoordinator,
+                locale,
                 agent: rawAgent,
                 cwd: rawCwd,
                 deviceId,
@@ -856,11 +861,15 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 throw new PierError('invalid_request', '事项标题不能为空。', 400);
               }
               const hasCoordinatorSession = rawCoordinatorSessionId !== undefined;
-              const hasPrompt = rawPrompt !== undefined;
-              if (hasCoordinatorSession && hasPrompt) {
+              const hasRawPrompt = rawPrompt !== undefined;
+              const trimmedPrompt = rawPrompt?.trim();
+              const hasPrompt = Boolean(trimmedPrompt);
+              const wantsColdStart = launchCoordinator === true && !hasPrompt;
+              const wantsLaunch = hasPrompt || wantsColdStart;
+              if (hasCoordinatorSession && (hasRawPrompt || launchCoordinator === true)) {
                 throw new PierError(
                   'invalid_request',
-                  '不能同时指定 coordinatorSessionId 与 prompt；请二选一：原地升格已有会话或启动新主控会话。',
+                  '不能同时指定 coordinatorSessionId 与启动新主控（prompt / launchCoordinator）；请二选一：原地升格已有会话或启动新主控会话。',
                   400,
                 );
               }
@@ -868,8 +877,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               if (hasCoordinatorSession && !coordinatorId) {
                 throw new PierError('invalid_request', '主控会话 ID 不能为空。', 400);
               }
-              const prompt = rawPrompt?.trim();
-              if (hasPrompt && !prompt) {
+              if (hasRawPrompt && !hasPrompt && !launchCoordinator) {
                 throw new PierError('invalid_request', '首条目标（prompt）不能为空。', 400);
               }
               const hasLaunchOptions = Boolean(
@@ -883,10 +891,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 rawSettings !== undefined ||
                 pierMcp !== undefined,
               );
-              if (!hasPrompt && hasLaunchOptions) {
+              if (!wantsLaunch && hasLaunchOptions) {
                 throw new PierError(
                   'invalid_request',
-                  '仅在提供 prompt 启动新主控会话时可指定 agent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
+                  '仅在提供 prompt 或开启 launchCoordinator 启动新主控会话时可指定 agent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
                   400,
                 );
               }
@@ -981,7 +989,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     pierMcp?: PierMcpAccess;
                   }
                 | undefined;
-              if (prompt) {
+              if (wantsLaunch) {
                 const cwd = rawCwd?.trim();
                 if (!cwd) {
                   throw new PierError(
@@ -1079,12 +1087,20 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     ...(memory && { memory }),
                   };
                 }
-                if (prompt && launchTarget) {
+                if (wantsLaunch && launchTarget) {
+                  const effectivePrompt = trimmedPrompt
+                    ? trimmedPrompt
+                    : buildCoordinatorColdStartPrompt({
+                        title,
+                        summary,
+                        cwd: launchTarget.cwd,
+                        locale,
+                      });
                   const receipt = await host.createSession({
                     agent: launchTarget.agent,
                     cwd: launchTarget.cwd,
                     ...(launchTarget.deviceId && { deviceId: launchTarget.deviceId }),
-                    text: prompt,
+                    text: effectivePrompt,
                     requestId,
                     request: req,
                     ...(launchTarget.pierMcp && { pierMcp: launchTarget.pierMcp }),
@@ -2046,6 +2062,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
     },
   };
 }
+export * from './cold-start.ts';
 export * from './model.ts';
 export * from './client.ts';
 export * from './tools.ts';

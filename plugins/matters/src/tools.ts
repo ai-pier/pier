@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PierError, agentIdPattern, pierMcpAccessModes, providerIdPattern } from '@ai-pier/core';
 import type { PluginAgentToolDefinition, PluginAgentToolContext } from '@ai-pier/core/plugin';
+import { coldStartLocales } from './cold-start.ts';
 import {
   delegationStatuses,
   matterDefaultPermissionModes,
@@ -80,12 +81,18 @@ const inputs = {
       ),
     prompt: z
       .string()
-      .min(1)
       .max(64_000)
       .optional()
       .describe(
         '模式 B：一步创建事项并立即启动全新主控会话的首条目标/指令。与 coordinatorSessionId 互斥。',
       ),
+    launchCoordinator: z
+      .boolean()
+      .optional()
+      .describe(
+        '模式 B（冷启动）：设为 true 时即使留空/省略 prompt，也会使用默认冷启动引导词自动拉起全新主控会话（先只读摸底再确认偏好）。与 coordinatorSessionId 互斥。',
+      ),
+    locale: z.enum(coldStartLocales).optional().describe('冷启动引导词语言（zh 或 en，默认 zh）。'),
     agent: z
       .string()
       .regex(agentIdPattern)
@@ -369,10 +376,14 @@ const metadata = {
 type Name = keyof typeof inputs;
 type Call = { [N in Name]: { tool: N; args: z.output<(typeof inputs)[N]> } }[Name];
 function route(call: Call): Parameters<PluginAgentToolContext['request']>[0] {
-  if (call.tool === 'matter_bootstrap' && call.args.coordinatorSessionId && call.args.prompt) {
+  if (
+    call.tool === 'matter_bootstrap' &&
+    call.args.coordinatorSessionId &&
+    (call.args.prompt !== undefined || call.args.launchCoordinator === true)
+  ) {
     throw new PierError(
       'invalid_request',
-      '不能同时提供 coordinatorSessionId 与 prompt；请二选一：原地升格已有会话或启动新主控会话。',
+      '不能同时提供 coordinatorSessionId 与启动新主控（prompt / launchCoordinator）；请二选一：原地升格已有会话或启动新主控会话。',
       400,
     );
   }
