@@ -56,7 +56,7 @@ For example, push `v0.10.1` for a stable `latest` release or `v0.10.1-rc.1` for 
 
 #### Extension repository `ai-pier/runtime-extensions` (per-package or unified tag)
 
-Each of the 4 runtime adapter packages maintains its own version. Push a per-package tag when releasing individual adapters, or push `v<semver>` to publish all 4 at the same version:
+Each of the 5 runtime adapter packages maintains its own version. Push a per-package tag when releasing individual adapters, or push `v<semver>` to publish all 5 at the same version:
 
 | Git Tag Pattern     | Target Package(s)                            |
 | ------------------- | -------------------------------------------- |
@@ -64,7 +64,8 @@ Each of the 4 runtime adapter packages maintains its own version. Push a per-pac
 | `claude-v<semver>`  | `@ai-pier/runtime-claude`                    |
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                       |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                   |
-| `v<semver>`         | All 4 runtime adapter packages at `<semver>` |
+| `acp-v<semver>`     | `@ai-pier/runtime-acp`                       |
+| `v<semver>`         | All 5 runtime adapter packages at `<semver>` |
 
 ```sh
 git checkout main
@@ -89,14 +90,14 @@ gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=false
 
 #### Extension repository `ai-pier/runtime-extensions`
 
-`target` accepts `all`, `codex`, `claude`, `agy`, or `agy-app`:
+`target` accepts `all`, `codex`, `claude`, `agy`, `agy-app`, or `acp`:
 
 ```sh
 # 1. Dry-run a single adapter or all adapters
 gh workflow run release.yml -R ai-pier/runtime-extensions -f target=codex -f version=<semver> -f dry_run=true
 
 # 2. Publish the selected runtime package(s)
-gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false
 ```
 
 ### Critical Release Caveats
@@ -109,7 +110,7 @@ Whenever a change touches `@ai-pier/core` contracts or shared protocol types, **
 
 - GitHub suppresses `push` workflow triggers when **more than 3 tags are pushed in a single `git push`**.
 - In addition, `release.yml` configures a serial `concurrency` group (`cancel-in-progress: false`), which keeps at most **1 running job + 1 pending queued job**. Queuing a 3rd run while one is running and one is waiting causes GitHub to automatically cancel the intermediate pending run.
-- **Best practice**: When publishing multiple runtime packages with independent versions, trigger them **one at a time or at most 2 per batch**, and wait for the current batch to finish before starting the next (or push a single `v<semver>` / run `target=all` if all 4 packages share the same version).
+- **Best practice**: When publishing multiple runtime packages with independent versions, trigger them **one at a time or at most 2 per batch**, and wait for the current batch to finish before starting the next (or push a single `v<semver>` / run `target=all` if all runtime adapter packages share the same version).
 
 #### 3. Bootstrapping a Brand-New Package Name (One-Time Setup)
 

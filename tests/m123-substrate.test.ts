@@ -31,6 +31,7 @@ import { EventStore } from '../apps/daemon/src/event-store.ts';
 import {
   addRuntimeEntries,
   builtinRuntimeAliases,
+  builtinRuntimePresets,
   listRuntimeEntries,
   loadRuntimes,
   removeRuntimeEntry,
@@ -292,6 +293,131 @@ test('RuntimeExtension identify enables isolated multi-instance registration and
   assert.deepEqual(
     afterRemove.entries.map((e) => e.id),
     ['acp-opencode'],
+  );
+});
+
+test('preset runtime shorthands (gemini / opencode) inject ACP presets, preserve options on re-add, and remove safely', async (t) => {
+  assert.equal(builtinRuntimeAliases.gemini, '@ai-pier/runtime-acp');
+  assert.equal(builtinRuntimeAliases.opencode, '@ai-pier/runtime-acp');
+  assert.deepEqual(builtinRuntimePresets.gemini.defaultOptions, { preset: 'gemini' });
+  assert.deepEqual(builtinRuntimePresets.opencode.defaultOptions, { preset: 'opencode' });
+
+  const root = await mkdtemp(join(tmpdir(), 'pier-rt-preset-'));
+  const stateDir = join(root, 'state');
+  const pkgDir = join(stateDir, 'runtime-packages', 'node_modules', '@ai-pier', 'runtime-acp');
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(pkgDir, { recursive: true });
+  await writeFile(
+    join(pkgDir, 'package.json'),
+    JSON.stringify({ name: '@ai-pier/runtime-acp', type: 'module', exports: './index.js' }),
+  );
+  await writeFile(
+    join(pkgDir, 'index.js'),
+    `export default {
+  protocolVersion: 1,
+  id: 'acp',
+  label: 'Generic ACP',
+  identify(options) {
+    const preset = typeof options.preset === 'string' ? options.preset : '';
+    const customId = typeof options.id === 'string' ? options.id : '';
+    if (!preset && !customId) {
+      throw new Error('ACP requires preset or id+command');
+    }
+    const id = customId || ('acp-' + preset);
+    const defaultLabel = preset === 'gemini' ? 'Gemini CLI' : preset === 'opencode' ? 'OpenCode' : id;
+    const label = typeof options.label === 'string' && options.label.trim() ? options.label : defaultLabel;
+    return { id, label };
+  },
+  create() {
+    throw new Error('unused');
+  },
+};\n`,
+  );
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.PIER_RUNTIME_CONFIG;
+
+  // Registering both presets in a single command resolves distinct ACP entries
+  const first = await addRuntimeEntries(stateDir, ['gemini', 'opencode'], { env });
+  assert.deepEqual(
+    first.added.map((item) => ({ id: item.id, label: item.label, updated: item.updated })),
+    [
+      { id: 'acp-gemini', label: 'Gemini CLI', updated: false },
+      { id: 'acp-opencode', label: 'OpenCode', updated: false },
+    ],
+  );
+
+  // Updating gemini with custom profile/label merges preset defaults automatically
+  const customized = await addRuntimeEntries(stateDir, ['gemini'], {
+    options: { profile: '/work/gemini', label: 'Work Gemini' },
+    env,
+  });
+  assert.equal(customized.added[0].id, 'acp-gemini');
+  assert.equal(customized.added[0].label, 'Work Gemini');
+  assert.equal(customized.added[0].updated, true);
+
+  // Re-adding gemini without --options (e.g. upgrade flow) preserves existing options and label
+  const refreshed = await addRuntimeEntries(stateDir, ['gemini'], { env });
+  assert.equal(refreshed.added[0].id, 'acp-gemini');
+  assert.equal(refreshed.added[0].label, 'Work Gemini');
+  assert.equal(refreshed.added[0].updated, true);
+
+  // Adding a second Gemini instance with an explicit id stays separate
+  const secondGemini = await addRuntimeEntries(stateDir, ['gemini'], {
+    options: { id: 'gemini-work', profile: '/work/gemini-2' },
+    env,
+  });
+  assert.equal(secondGemini.added[0].id, 'gemini-work');
+  assert.equal(secondGemini.added[0].label, 'Gemini CLI');
+  assert.equal(secondGemini.added[0].updated, false);
+
+  // Conflicting preset option is rejected clearly
+  await assert.rejects(
+    () =>
+      addRuntimeEntries(stateDir, ['gemini'], {
+        options: { preset: 'opencode' },
+        env,
+      }),
+    (err: unknown) => err instanceof PierError && err.code === 'invalid_request',
+  );
+
+  const listed = await listRuntimeEntries(stateDir, env);
+  assert.deepEqual(
+    listed.entries.map((e) => ({ id: e.id, options: e.options })),
+    [
+      {
+        id: 'acp-gemini',
+        options: { preset: 'gemini', profile: '/work/gemini', label: 'Work Gemini' },
+      },
+      { id: 'acp-opencode', options: { preset: 'opencode' } },
+      {
+        id: 'gemini-work',
+        options: { preset: 'gemini', id: 'gemini-work', profile: '/work/gemini-2' },
+      },
+    ],
+  );
+
+  // Removing `gemini` removes only default `acp-gemini`, never sibling ACP instances
+  const removedGemini = await removeRuntimeEntry(stateDir, 'gemini', env);
+  assert.equal(removedGemini.remaining, 2);
+  assert.deepEqual(
+    (await listRuntimeEntries(stateDir, env)).entries.map((e) => e.id),
+    ['acp-opencode', 'gemini-work'],
+  );
+
+  // Removing `gemini` again returns 404 instead of falling back to package-wide removal
+  await assert.rejects(
+    () => removeRuntimeEntry(stateDir, 'gemini', env),
+    (err: unknown) => err instanceof PierError && err.code === 'runtime_not_found',
+  );
+
+  // Removing `opencode` removes only `acp-opencode`, leaving custom `gemini-work` intact
+  const removedOpencode = await removeRuntimeEntry(stateDir, 'opencode', env);
+  assert.equal(removedOpencode.remaining, 1);
+  assert.deepEqual(
+    (await listRuntimeEntries(stateDir, env)).entries.map((e) => e.id),
+    ['gemini-work'],
   );
 });
 

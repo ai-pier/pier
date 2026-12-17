@@ -21,11 +21,32 @@ const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
 export const NPM_SPEC_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
 
+export interface BuiltinRuntimePreset {
+  readonly package: string;
+  readonly defaultId: string;
+  readonly defaultOptions: Readonly<Record<string, unknown>>;
+}
+
+export const builtinRuntimePresets: Readonly<Record<string, BuiltinRuntimePreset>> = {
+  gemini: {
+    package: '@ai-pier/runtime-acp',
+    defaultId: 'acp-gemini',
+    defaultOptions: Object.freeze({ preset: 'gemini' }),
+  },
+  opencode: {
+    package: '@ai-pier/runtime-acp',
+    defaultId: 'acp-opencode',
+    defaultOptions: Object.freeze({ preset: 'opencode' }),
+  },
+};
+
 export const builtinRuntimeAliases: Readonly<Record<string, string>> = {
   codex: '@ai-pier/runtime-codex',
   claude: '@ai-pier/runtime-claude',
   agy: '@ai-pier/runtime-agy',
   'agy-app': '@ai-pier/runtime-agy-app',
+  gemini: '@ai-pier/runtime-acp',
+  opencode: '@ai-pier/runtime-acp',
   acp: '@ai-pier/runtime-acp',
 };
 
@@ -173,6 +194,14 @@ export function splitNpmSpec(spec: string): { name: string; hasVersion: boolean 
   }
   const at = spec.indexOf('@');
   return at > 0 ? { name: spec.slice(0, at), hasVersion: true } : { name: spec, hasVersion: false };
+}
+
+function lookupBuiltinRuntimePreset(raw: string): BuiltinRuntimePreset | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('@') || looksLikeLocalPath(trimmed)) return undefined;
+  const at = trimmed.indexOf('@');
+  const base = at > 0 ? trimmed.slice(0, at) : trimmed;
+  return builtinRuntimePresets[base.toLowerCase()];
 }
 
 function expandShorthand(raw: string): string {
@@ -451,6 +480,19 @@ export async function addRuntimeEntries(
 
   const added: AddRuntimeResult[] = [];
   for (const target of targets) {
+    const preset = lookupBuiltinRuntimePreset(target);
+    if (
+      preset &&
+      opts.options !== undefined &&
+      opts.options.preset !== undefined &&
+      opts.options.preset !== preset.defaultOptions.preset
+    ) {
+      throw new PierError(
+        'invalid_request',
+        `运行时简称 "${target}" 已固定 preset="${String(preset.defaultOptions.preset)}"，如需其他预设请直接使用 "acp" 并传入 --options。`,
+        400,
+      );
+    }
     const { modulePath, installedFrom, packageName } = await resolveRuntimeTarget(
       stateDir,
       target,
@@ -458,19 +500,33 @@ export async function addRuntimeEntries(
     );
     const normalizedModule = resolve(modulePath);
     const ext = await importRuntimeExtension(normalizedModule);
-    const identity = resolveRuntimeIdentity(ext, opts.options);
+    const incomingOptions =
+      opts.options !== undefined
+        ? preset
+          ? { ...preset.defaultOptions, ...opts.options }
+          : opts.options
+        : undefined;
+    const lookupOptions = incomingOptions ?? (preset ? { ...preset.defaultOptions } : undefined);
+    const lookupIdentity = resolveRuntimeIdentity(ext, lookupOptions);
     const pkgSegment = packageName ? `/node_modules/${packageName}/` : undefined;
     const existingIndex = entries.findIndex(
       (item, idx) =>
-        existingIds.get(idx) === identity.id ||
+        existingIds.get(idx) === lookupIdentity.id ||
         (!ext.identify &&
           (resolve(item.module) === normalizedModule ||
             (pkgSegment !== undefined &&
-              (!existingIds.has(idx) || existingIds.get(idx) === identity.id) &&
+              (!existingIds.has(idx) || existingIds.get(idx) === lookupIdentity.id) &&
               item.module.replaceAll('\\', '/').includes(pkgSegment)))),
     );
     const prevEntry = existingIndex >= 0 ? entries[existingIndex] : undefined;
-    const effectiveOptions = resolveRegisteredOptions(opts.options, prevEntry?.options);
+    const effectiveOptions = resolveRegisteredOptions(
+      incomingOptions,
+      prevEntry?.options ?? (preset ? { ...preset.defaultOptions } : undefined),
+    );
+    const identity =
+      existingIndex >= 0 && incomingOptions === undefined
+        ? resolveRuntimeIdentity(ext, effectiveOptions)
+        : lookupIdentity;
     const entry: RuntimeConfigEntry = {
       module: normalizedModule,
       ...(effectiveOptions !== undefined && { options: effectiveOptions }),
@@ -508,16 +564,20 @@ export async function removeRuntimeEntry(
   const pkgSegment = `/node_modules/${pkgName}/`;
   const normalizedPath = isAbsolute(trimmed) || looksLikeLocalPath(trimmed) ? resolve(trimmed) : '';
 
+  const preset = lookupBuiltinRuntimePreset(trimmed);
   const exactIdMatch = entries.some((item) => item.id === trimmed);
+  const presetIdMatch = !exactIdMatch && preset ? preset.defaultId : undefined;
   const kept: RuntimeConfigEntry[] = [];
   let removedCount = 0;
   for (const item of entries) {
     const matches = exactIdMatch
       ? item.id === trimmed
-      : item.id === trimmed ||
-        item.module === trimmed ||
-        (normalizedPath && resolve(item.module) === normalizedPath) ||
-        item.module.replaceAll('\\', '/').includes(pkgSegment);
+      : presetIdMatch !== undefined
+        ? item.id === presetIdMatch
+        : item.id === trimmed ||
+          item.module === trimmed ||
+          (normalizedPath && resolve(item.module) === normalizedPath) ||
+          item.module.replaceAll('\\', '/').includes(pkgSegment);
     if (matches) {
       removedCount++;
     } else {

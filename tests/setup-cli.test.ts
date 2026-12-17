@@ -16,11 +16,25 @@ const releaseWorkflowPath = fileURLToPath(
 
 interface SetupModule {
   DEFAULT_FALLBACK_RUNTIMES: string[];
+  DETECTABLE_RUNTIMES: string[];
+  ACP_PRESET_RUNTIMES: string[];
   DEFAULT_PLUGINS: string[];
   parseSetupArgs: (argv: string[]) => Record<string, unknown>;
   buildInstallArgs: (parsed: Record<string, unknown>) => string[];
   checkPlatform: (platform: string) => { supported: boolean; message: string };
   formatHelp: (version?: string) => string;
+  parseSupportedRuntimeShorthands: (helpText: string) => Set<string>;
+  filterRuntimePlanForCli: (
+    runtimePlan: { detected: string[]; selected: string[]; source: string },
+    supportedShorthands: Set<string>,
+  ) => {
+    source: string;
+    detected: string[];
+    selected: string[];
+    toRegister: string[];
+    rejected: string[];
+    warnings: string[];
+  };
   detectLocalRuntimes: (options?: Record<string, unknown>) => {
     detected: string[];
     selected: string[];
@@ -136,6 +150,38 @@ test('@ai-pier/setup local runtime detection and SSH context resolution', async 
   assert.deepEqual(detectedByFiles.detected, ['codex', 'agy-app', 'agy']);
   assert.deepEqual(detectedByFiles.selected, ['codex', 'agy-app', 'agy']);
   assert.equal(detectedByFiles.source, 'auto');
+
+  assert.deepEqual(mod.DETECTABLE_RUNTIMES, [
+    'codex',
+    'claude',
+    'agy-app',
+    'agy',
+    'gemini',
+    'opencode',
+  ]);
+
+  const detectedAcpClis = mod.detectLocalRuntimes({
+    env: {},
+    homeDir: '/virtual/home',
+    platform: 'linux',
+    commandExists: (cmd: string) => cmd === 'gemini' || cmd === 'opencode',
+    pathExists: () => false,
+  });
+  assert.deepEqual(detectedAcpClis.detected, ['gemini', 'opencode']);
+  assert.deepEqual(detectedAcpClis.selected, ['gemini', 'opencode']);
+  assert.equal(detectedAcpClis.source, 'auto');
+
+  // Shared ~/.gemini directory alone must not trigger Gemini CLI false positives
+  const sharedGeminiDirOnly = mod.detectLocalRuntimes({
+    env: {},
+    homeDir: '/virtual/home',
+    platform: 'linux',
+    commandExists: () => false,
+    pathExists: (p: string) =>
+      p === '/virtual/home/.gemini' || p === '/virtual/home/.gemini/antigravity',
+  });
+  assert.deepEqual(sharedGeminiDirOnly.detected, ['agy-app']);
+  assert.deepEqual(sharedGeminiDirOnly.selected, ['agy-app']);
 
   const fallback = mod.detectLocalRuntimes({
     env: {},
@@ -294,6 +340,205 @@ test('@ai-pier/setup online orchestration handles SSH, plugin failure degradatio
   assert.ok(
     !calls.some((c) => c.cmd === '/opt/node24/bin/node' && c.args[1] === 'open' && !c.args[2]),
   );
+});
+
+test('@ai-pier/setup guards gemini/opencode shorthands against older @ai-pier/cli versions', async (t) => {
+  const mod = await loadSetupModule();
+
+  // Verify real local CLI help output is parsed cleanly by parseSupportedRuntimeShorthands
+  // Use an isolated state dir and strip developer extension env vars so local machine config never flakes the test.
+  const helpStateDir = await mkdtemp(join(tmpdir(), 'pier-setup-help-'));
+  t.after(() => rm(helpStateDir, { recursive: true, force: true }));
+  const helpEnv: NodeJS.ProcessEnv = { ...process.env, PIER_STATE_DIR: helpStateDir };
+  delete helpEnv.PIER_CLI_EXTENSIONS;
+  delete helpEnv.PIER_PLUGINS_CONFIG;
+  delete helpEnv.PIER_PLUGINS;
+  const cliPath = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+  const realHelp = spawnSync(process.execPath, [cliPath, 'runtime', 'add', '--help'], {
+    encoding: 'utf8',
+    env: helpEnv,
+  });
+  assert.equal(realHelp.status, 0, realHelp.stderr);
+  const currentSupported = mod.parseSupportedRuntimeShorthands(
+    `${realHelp.stdout}\n${realHelp.stderr}`,
+  );
+  assert.equal(currentSupported.has('gemini'), true);
+  assert.equal(currentSupported.has('opencode'), true);
+  assert.equal(currentSupported.has('acp'), true);
+
+  const oldHelpText =
+    'Usage: pier runtime add [options] <targets...>\n\n安装并注册一个或多个运行时（支持简称 codex / claude / agy / agy-app、npm 包名、.tgz 或本地模块路径）\n';
+  const oldSupported = mod.parseSupportedRuntimeShorthands(oldHelpText);
+  assert.equal(oldSupported.has('codex'), true);
+  assert.equal(oldSupported.has('gemini'), false);
+  assert.equal(oldSupported.has('opencode'), false);
+
+  // Case 1: Only gemini detected locally + older CLI -> skips gemini, falls back safely, never runs `runtime add gemini`
+  const oldCliCalls: string[][] = [];
+  let oldStdout = '';
+  const oldExit = mod.runSetupCli(
+    ['--cli-version', '0.11.0', '--minimal', '--no-skill', '--json'],
+    { PATH: '/usr/bin:/bin' },
+    {
+      platform: 'linux',
+      homeDir: '/virtual/home',
+      commandExists: (cmd: string) => cmd === 'gemini',
+      pathExists: () => false,
+      stdout: {
+        write(chunk: string) {
+          oldStdout += chunk;
+        },
+      },
+      stderr: { write() {} },
+      spawnSync(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) {
+        if (cmd === 'bash') {
+          writeFileSync(
+            opts.env!.PIER_SETUP_META_FILE!,
+            JSON.stringify({
+              nodeBin: '/opt/node24/bin/node',
+              cliBin: '/opt/pier/cli.js',
+              releaseDir: '/opt/pier',
+              installRoot: '/opt/pier-root',
+            }),
+          );
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        const pierArgs = args.slice(1);
+        oldCliCalls.push(pierArgs);
+        if (pierArgs[0] === 'runtime' && pierArgs[1] === 'add' && pierArgs[2] === '--help') {
+          return { status: 0, stdout: oldHelpText, stderr: '' };
+        }
+        if (pierArgs[0] === 'open' && pierArgs[1] === '--print') {
+          return { status: 0, stdout: 'http://127.0.0.1:4477/\n', stderr: '' };
+        }
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      },
+    },
+  );
+  assert.equal(oldExit, 0);
+  const oldPayload = JSON.parse(oldStdout);
+  assert.equal(oldPayload.runtimes.source, 'fallback');
+  assert.deepEqual(oldPayload.runtimes.detected, ['gemini']);
+  assert.deepEqual(oldPayload.runtimes.selected, ['codex', 'claude', 'agy-app']);
+  assert.deepEqual(oldPayload.runtimes.registered, ['codex', 'claude', 'agy-app']);
+  assert.ok(
+    !oldCliCalls.some((a) => a[0] === 'runtime' && a[1] === 'add' && a[2] === 'gemini'),
+    'older CLI must never receive `pier runtime add gemini`',
+  );
+  assert.ok(
+    oldPayload.warnings.some((w: string) => /gemini/i.test(w) && /Upgrade @ai-pier\/cli/i.test(w)),
+  );
+
+  // Case 2: Explicit `--runtimes codex,opencode` + older CLI -> registers codex, rejects opencode without invoking npm install
+  const flagCalls: string[][] = [];
+  let flagStdout = '';
+  const flagExit = mod.runSetupCli(
+    [
+      '--cli-version',
+      '0.11.0',
+      '--runtimes',
+      'codex,opencode',
+      '--minimal',
+      '--no-skill',
+      '--json',
+    ],
+    { PATH: '/usr/bin:/bin' },
+    {
+      platform: 'linux',
+      homeDir: '/virtual/home',
+      commandExists: () => false,
+      pathExists: () => false,
+      stdout: {
+        write(chunk: string) {
+          flagStdout += chunk;
+        },
+      },
+      stderr: { write() {} },
+      spawnSync(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) {
+        if (cmd === 'bash') {
+          writeFileSync(
+            opts.env!.PIER_SETUP_META_FILE!,
+            JSON.stringify({
+              nodeBin: '/opt/node24/bin/node',
+              cliBin: '/opt/pier/cli.js',
+              releaseDir: '/opt/pier',
+              installRoot: '/opt/pier-root',
+            }),
+          );
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        const pierArgs = args.slice(1);
+        flagCalls.push(pierArgs);
+        if (pierArgs[0] === 'runtime' && pierArgs[1] === 'add' && pierArgs[2] === '--help') {
+          return { status: 0, stdout: oldHelpText, stderr: '' };
+        }
+        if (pierArgs[0] === 'open' && pierArgs[1] === '--print') {
+          return { status: 0, stdout: 'http://127.0.0.1:4477/\n', stderr: '' };
+        }
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      },
+    },
+  );
+  assert.equal(flagExit, 0);
+  const flagPayload = JSON.parse(flagStdout);
+  assert.equal(flagPayload.runtimes.source, 'flag');
+  assert.deepEqual(flagPayload.runtimes.selected, ['codex', 'opencode']);
+  assert.deepEqual(flagPayload.runtimes.registered, ['codex']);
+  assert.deepEqual(flagPayload.runtimes.failed, ['opencode']);
+  assert.ok(
+    !flagCalls.some((a) => a[0] === 'runtime' && a[1] === 'add' && a[2] === 'opencode'),
+    'older CLI must never receive `pier runtime add opencode`',
+  );
+
+  // Case 3: Matching new CLI registers detected gemini & opencode cleanly
+  const newCliCalls: string[][] = [];
+  let newStdout = '';
+  const newExit = mod.runSetupCli(
+    ['--minimal', '--no-skill', '--json'],
+    { PATH: '/usr/bin:/bin' },
+    {
+      platform: 'linux',
+      homeDir: '/virtual/home',
+      commandExists: (cmd: string) => cmd === 'gemini' || cmd === 'opencode',
+      pathExists: () => false,
+      stdout: {
+        write(chunk: string) {
+          newStdout += chunk;
+        },
+      },
+      stderr: { write() {} },
+      spawnSync(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv }) {
+        if (cmd === 'bash') {
+          writeFileSync(
+            opts.env!.PIER_SETUP_META_FILE!,
+            JSON.stringify({
+              nodeBin: '/opt/node24/bin/node',
+              cliBin: '/opt/pier/cli.js',
+              releaseDir: '/opt/pier',
+              installRoot: '/opt/pier-root',
+            }),
+          );
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        const pierArgs = args.slice(1);
+        newCliCalls.push(pierArgs);
+        if (pierArgs[0] === 'runtime' && pierArgs[1] === 'add' && pierArgs[2] === '--help') {
+          return { status: 0, stdout: realHelp.stdout, stderr: '' };
+        }
+        if (pierArgs[0] === 'open' && pierArgs[1] === '--print') {
+          return { status: 0, stdout: 'http://127.0.0.1:4477/\n', stderr: '' };
+        }
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      },
+    },
+  );
+  assert.equal(newExit, 0);
+  const newPayload = JSON.parse(newStdout);
+  assert.equal(newPayload.runtimes.source, 'auto');
+  assert.deepEqual(newPayload.runtimes.registered, ['gemini', 'opencode']);
+  assert.deepEqual(newPayload.runtimes.failed, []);
+  assert.ok(newCliCalls.some((a) => a[0] === 'runtime' && a[1] === 'add' && a[2] === 'gemini'));
+  assert.ok(newCliCalls.some((a) => a[0] === 'runtime' && a[1] === 'add' && a[2] === 'opencode'));
 });
 
 test('@ai-pier/setup pair mode strips --no-open from pier connect and skips pier open', async () => {

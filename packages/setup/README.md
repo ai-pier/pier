@@ -5,7 +5,7 @@
 Zero-dependency one-command setup CLI and bootstrap script (`npx -y @ai-pier/setup` / `install.sh`) for **macOS and Linux (x64 & arm64)**. Compatible with **Node.js `>= 18`** at invocation time:
 
 - Reuses an existing Node.js `>= 24.12` runtime or downloads an isolated checksum-verified Node 24 runtime automatically (no `nvm` juggling required).
-- Installs `@ai-pier/cli`, auto-detects and registers local Agent runtimes (`codex`, `claude`, `agy-app`, `agy`, falling back safely to `codex claude agy-app` if none are detected yet).
+- Installs `@ai-pier/cli`, auto-detects and registers local Agent runtimes (`codex`, `claude`, `agy-app`, `agy`, `gemini`, `opencode`, falling back safely to `codex claude agy-app` if none are detected yet).
 - Installs the recommended official plugins (`matters`, `terminal`, `preview`) and syncs the bundled `ai-pier` Agent Skill (skip with `--minimal` or `--no-plugins`).
 - Starts or reloads the SSH-safe background daemon (`pier connect --restart`) and prints a 10-minute one-time browser login URL.
 - **Auto-detects remote SSH devboxes** (`SSH_CONNECTION` / `SSH_CLIENT` / `SSH_TTY`): switches to headless mode automatically, computes the exact copy-ready `ssh -N -L 4477:127.0.0.1:4477 <realUser>@<realHost>` command (zero `<user>@<host>` placeholders), and notes when VS Code / Cursor / Antigravity Remote-SSH auto-forwards port `4477`.
@@ -45,7 +45,7 @@ npx -y @ai-pier/setup --registry https://registry.npmmirror.com --hub https://hu
 | `--token <token>`     | Host auth Bearer token for direct enrollment (requires `--hub`)                     |
 | `--name <name>`       | Custom display name for this device                                                 |
 | `--pin <sha256>`      | Optional HTTPS certificate SHA-256 fingerprint                                      |
-| `--runtimes <csv>`    | Override auto-detected runtimes (e.g. `codex,claude,agy-app`)                       |
+| `--runtimes <csv>`    | Override auto-detected runtimes (e.g. `codex,claude,agy-app,gemini,opencode`)       |
 | `--no-auto-runtimes`  | Skip automatic local runtime detection & registration                               |
 | `--plugins <csv>`     | Override default official plugins (default: `matters,terminal,preview`)             |
 | `--no-plugins`        | Skip installing recommended official plugins                                        |
@@ -66,7 +66,9 @@ pnpm install --frozen-lockfile
 PIER_PACKAGE_VERSION=0.9.4 pnpm pack:distribution
 
 # 2. Copy dist/packages/ai-pier-cli-0.9.4.tgz, packages/setup/install.sh,
-#    and any desired ai-pier-runtime-*.tgz tarballs into one directory on the target host
+#    and any desired zero-option ai-pier-runtime-*.tgz tarballs (codex/claude/agy/agy-app) into one directory on the target host
+#    (for offline ACP, register the tarball separately after setup:
+#     `pier runtime add /abs/path/ai-pier-runtime-acp-<ver>.tgz --options '{"preset":"gemini"}'`)
 
 # 3. Run the installer (SSH automatically implies --no-open; pass --hub/--pair to pair immediately)
 bash install.sh --no-open
@@ -79,7 +81,7 @@ bash install.sh --no-open
 适用于 Intel 与 ARM 64 位 macOS / Linux 的零依赖一键引导包（支持 `npx -y @ai-pier/setup` 与离线 `install.sh`）。入口脚本兼容 **Node.js 18/20/22/24**，一行命令即可完成全部初始化：
 
 - 自动复用本机 Node.js `>= 24.12` 或下载经过 SHA-256 校验的隔离 Node 24 运行环境（无需先装/切换 `nvm`）；
-- 安装 `@ai-pier/cli`，自动探测并注册本机已安装的 Agent 运行时（`codex` / `claude` / `agy-app` / `agy`，未探测到时安全回退注册 `codex claude agy-app`，单运行时失败不阻断整体）；
+- 安装 `@ai-pier/cli`，自动探测并注册本机已安装的 Agent 运行时（`codex` / `claude` / `agy-app` / `agy` / `gemini` / `opencode`，未探测到时安全回退注册 `codex claude agy-app`，单运行时失败不阻断整体）；
 - 默认安装推荐官方插件（`matters`、`terminal`、`preview`）并同步内置 `ai-pier` Agent Skill（可用 `--minimal` 或 `--no-plugins` 跳过，或用 `--plugins` 自定义）；
 - 自动启动或无损重载后台守护进程（`pier connect --restart`），独立模式下自动打印 10 分钟一次性登录链接；
 - **自动感知 SSH 远程开发机**：自动切入无头模式（不再远端弹浏览器），自动获取真实用户名与主机名/服务端 IP，拼出可直接复制执行的 `ssh -N -L 4477:127.0.0.1:4477 <真实用户>@<真实主机>` 命令，并提示 VS Code / Cursor / Antigravity Remote-SSH 通常会自动转发 4477 端口；
@@ -104,4 +106,4 @@ npx -y @ai-pier/setup --dry-run --json
 npx -y @ai-pier/setup --registry https://registry.npmmirror.com --node-mirror https://cdn.npmmirror.com/binaries/node --hub https://hub.example.com --pair ABCD-1234
 ```
 
-离线模式：在源码仓库执行 `pnpm install --frozen-lockfile && PIER_PACKAGE_VERSION=0.9.4 pnpm pack:distribution`，将 `ai-pier-cli-*.tgz`、`install.sh` 及所需运行时包放到同一目录后执行 `bash install.sh`（支持 `PIER_EXTRA_RUNTIME_SCOPES=@my-org` 自动注册自定义 scope 扩展）。
+离线模式：在源码仓库执行 `pnpm install --frozen-lockfile && PIER_PACKAGE_VERSION=0.9.4 pnpm pack:distribution`，将 `ai-pier-cli-*.tgz`、`install.sh` 及所需零配置运行时包（`codex`/`claude`/`agy`/`agy-app`）放到同一目录后执行 `bash install.sh`（支持 `PIER_EXTRA_RUNTIME_SCOPES=@my-org` 自动注册自定义 scope 扩展；离线环境如需接入 `ai-pier-runtime-acp-*.tgz`，请在安装后执行 `pier runtime add /abs/path/ai-pier-runtime-acp-<ver>.tgz --options '{"preset":"gemini"}'` 或在 `runtimes.json` 中显式配置，安装完成后或可联网环境也可直接使用 `gemini` / `opencode` 简称）。

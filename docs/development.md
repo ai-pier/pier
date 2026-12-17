@@ -70,7 +70,7 @@ git push origin v<semver>
 
 #### 扩展仓 `ai-pier/runtime-extensions`（单包独立发布或全量发布）
 
-扩展仓 4 个运行时包各自维护独立版本号，推荐仅推送有变更的对应单包 tag（也支持 `v<semver>` 一次性以相同版本号发布全部 4 个包）：
+扩展仓 5 个运行时包各自维护独立版本号，推荐仅推送有变更的对应单包 tag（也支持 `v<semver>` 一次性以相同版本号发布全部 5 个包）：
 
 | 触发 Tag 格式       | 发布目标包                                  |
 | ------------------- | ------------------------------------------- |
@@ -78,7 +78,8 @@ git push origin v<semver>
 | `claude-v<semver>`  | `@ai-pier/runtime-claude`                   |
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                      |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                  |
-| `v<semver>`         | 同时以 `<semver>` 发布全部 4 个运行时扩展包 |
+| `acp-v<semver>`     | `@ai-pier/runtime-acp`                      |
+| `v<semver>`         | 同时以 `<semver>` 发布全部 5 个运行时扩展包 |
 
 ```sh
 git checkout main
@@ -103,14 +104,14 @@ gh workflow run release.yml -R ai-pier/pier -f version=<semver> -f dry_run=false
 
 #### 扩展仓 `ai-pier/runtime-extensions`
 
-`target` 可选值为 `all`、`codex`、`claude`、`agy`、`agy-app`：
+`target` 可选值为 `all`、`codex`、`claude`、`agy`、`agy-app`、`acp`：
 
 ```sh
 # 1. 先演练单包或全量 dry-run
 gh workflow run release.yml -R ai-pier/runtime-extensions -f target=codex -f version=<semver> -f dry_run=true
 
 # 2. 正式发布指定运行时包（或 target=all 全量发布）
-gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false
 ```
 
 ### 发布关键注意事项
@@ -123,7 +124,7 @@ gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|c
 
 - GitHub 平台对单次 `git push` 超过 **3 个 tag** 会直接抑制 Actions workflow 触发。
 - 同时 `release.yml` 配置了串行 `concurrency` 队列（`cancel-in-progress: false`），同一组最多保留 **1 个运行中 + 1 个排队中** 的任务；若同时连续触发第 3 个及以上任务，GitHub 会自动取消中间排队的任务。
-- **操作建议**：需要以各自独立版本号发布多个运行时扩展包时，请**逐个或每次最多 2 个**推送 tag / 触发 workflow，等待上一批运行完成后再触发下一批（若 4 个包恰好统一升级到同一版本号，可直接推一个 `v<semver>` 或使用 `target=all`）。
+- **操作建议**：需要以各自独立版本号发布多个运行时扩展包时，请**逐个或每次最多 2 个**推送 tag / 触发 workflow，等待上一批运行完成后再触发下一批（若所有运行时扩展包恰好统一升级到同一版本号，可直接推一个 `v<semver>` 或使用 `target=all`）。
 
 #### 3. 全新包名首次发布（Bootstrap）与 Trusted Publisher 绑定
 

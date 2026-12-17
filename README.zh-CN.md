@@ -322,15 +322,16 @@ pier plugin add matters terminal preview files git screen cron usage notify sync
 
 ## 已验证的原生客户端
 
-| 来源             | 已验证版本                             | 续聊条件                                                                                                            |
-| ---------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| **Codex CLI**    | `0.167.2`（`@ai-pier/runtime-codex`）  | 原工作目录可用；app-server 确认写入归属；新增标准 `read-only` 权限模式与零消息即时 `thread/fork`                    |
-| **Claude Code**  | `2.1.296`（`@ai-pier/runtime-claude`） | 原工作目录可用；原生会话未被其他活跃客户端占用；支持 `plan`/`ask`/`auto`/`full-access` 与 `--fork-session`          |
-| **Agy CLI**      | `@ai-pier/runtime-agy`                 | 本机具备 `agy acp`；支持流式、图片、新建、动态 MCP 与原生 ACP `session/fork`                                        |
-| **Agy App**      | `@ai-pier/runtime-agy-app`             | 开箱支持只读发现；启用内置 Sidecar `agentapi` 桥接后解锁续聊、新建、图片落盘传递与跨会话 MCP                        |
-| **自定义运行时** | `RuntimeExtension` v1                  | 由各适配器按能力声明（`list` / `lookup` / `read` / `send`，可选 `create`、`fork`、中断、传图、审批与 `sessionMcp`） |
+| 来源                            | 已验证版本                             | 续聊条件                                                                                                                                   |
+| ------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Codex CLI**                   | `0.167.2`（`@ai-pier/runtime-codex`）  | 原工作目录可用；app-server 确认写入归属；新增标准 `read-only` 权限模式与零消息即时 `thread/fork`                                           |
+| **Claude Code**                 | `2.1.296`（`@ai-pier/runtime-claude`） | 原工作目录可用；原生会话未被其他活跃客户端占用；支持 `plan`/`ask`/`auto`/`full-access` 与 `--fork-session`                                 |
+| **Agy CLI**                     | `@ai-pier/runtime-agy`                 | 本机具备 `agy acp`；支持流式、图片、新建、动态 MCP 与原生 ACP `session/fork`                                                               |
+| **Agy App**                     | `@ai-pier/runtime-agy-app`             | 开箱支持只读发现；启用内置 Sidecar `agentapi` 桥接后解锁续聊、新建、图片落盘传递与跨会话 MCP                                               |
+| **Gemini CLI / OpenCode / ACP** | `@ai-pier/runtime-acp`                 | 本机已装并登录对应 ACP CLI（安装器自动探测 `gemini` / `opencode`，或用 `pier runtime add gemini opencode`；自定义 ACP 走 `acp --options`） |
+| **自定义运行时**                | `RuntimeExtension` v1                  | 由各适配器按能力声明（`list` / `lookup` / `read` / `send`，可选 `create`、`fork`、中断、传图、审批与 `sessionMcp`）                        |
 
-图片、模型目录、思考深度、权限模式、中断与审批能力均由原会话对应的运行时实时声明。4 大官方运行时已统一时间线语义对齐：支持图文同气泡展示，精准区分 `phase: 'commentary'` 过程说明与顶层正式回复 `phase: 'final_answer'`。
+图片、模型目录、思考深度、权限模式、中断与审批能力均由原会话对应的运行时实时声明。官方运行时适配器已统一时间线语义对齐：支持图文同气泡展示，精准区分 `phase: 'commentary'` 过程说明与顶层正式回复 `phase: 'final_answer'`。
 
 ---
 

@@ -192,7 +192,7 @@ Read the JSON output and reply with:
 **Option B — One-Command Terminal Setup**
 
 ```sh
-# Prepares Node 24, registers local runtimes (codex/claude/agy-app/agy), installs official plugins & Skill, and starts Pier
+# Prepares Node 24, registers local runtimes (codex/claude/agy-app/agy/gemini/opencode), installs official plugins & Skill, and starts Pier
 npx -y @ai-pier/setup
 
 # Core-only minimal setup (skip recommended official plugins)
@@ -322,15 +322,16 @@ Full bilingual documentation is indexed in [docs/README.md](./docs/README.md):
 
 ## Verified Native Runtimes
 
-| Runtime             | Verified Version                      | Reply Requirements                                                                                                                                                    |
-| ------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Codex CLI**       | `0.167.2` (`@ai-pier/runtime-codex`)  | Original working directory accessible; app-server confirms thread identity and write ownership; supports standard `read-only` permission mode & instant `thread/fork` |
-| **Claude Code**     | `2.1.296` (`@ai-pier/runtime-claude`) | Original working directory accessible; native session confirmed not held by another live client; supports `plan` / `ask` / `auto` / `full-access` & `--fork-session`  |
-| **Agy CLI**         | `@ai-pier/runtime-agy`                | `agy acp` available locally; supports streaming, images, creation, dynamic MCP, and native ACP `session/fork`                                                         |
-| **Agy App**         | `@ai-pier/runtime-agy-app`            | Read-only discovery out of the box; enable bundled Sidecar `agentapi` bridge for reply, creation, image handoff, and MCP                                              |
-| **Custom Runtimes** | `RuntimeExtension` v1                 | Declared per-adapter (`list`, `lookup`, `read`, `send`, optional `create`, `fork`, `interrupt`, images, approvals, `sessionMcp`)                                      |
+| Runtime                         | Verified Version                      | Reply Requirements                                                                                                                                                    |
+| ------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Codex CLI**                   | `0.167.2` (`@ai-pier/runtime-codex`)  | Original working directory accessible; app-server confirms thread identity and write ownership; supports standard `read-only` permission mode & instant `thread/fork` |
+| **Claude Code**                 | `2.1.296` (`@ai-pier/runtime-claude`) | Original working directory accessible; native session confirmed not held by another live client; supports `plan` / `ask` / `auto` / `full-access` & `--fork-session`  |
+| **Agy CLI**                     | `@ai-pier/runtime-agy`                | `agy acp` available locally; supports streaming, images, creation, dynamic MCP, and native ACP `session/fork`                                                         |
+| **Agy App**                     | `@ai-pier/runtime-agy-app`            | Read-only discovery out of the box; enable bundled Sidecar `agentapi` bridge for reply, creation, image handoff, and MCP                                              |
+| **Gemini CLI / OpenCode / ACP** | `@ai-pier/runtime-acp`                | Local ACP CLI authenticated (`gemini` / `opencode` auto-detected by setup or added via `pier runtime add gemini opencode`; custom ACP via `acp --options`)            |
+| **Custom Runtimes**             | `RuntimeExtension` v1                 | Declared per-adapter (`list`, `lookup`, `read`, `send`, optional `create`, `fork`, `interrupt`, images, approvals, `sessionMcp`)                                      |
 
-Images, model catalogs, reasoning effort, permission modes, interrupts, and approvals are advertised dynamically per session by its originating runtime. All 4 official runtimes align on unified timeline semantics: inline text + images share a bubble cleanly, while `phase: 'commentary'` progress updates and top-level `phase: 'final_answer'` replies are distinguished accurately.
+Images, model catalogs, reasoning effort, permission modes, interrupts, and approvals are advertised dynamically per session by its originating runtime. All official runtime adapters align on unified timeline semantics: inline text + images share a bubble cleanly, while `phase: 'commentary'` progress updates and top-level `phase: 'final_answer'` replies are distinguished accurately.
 
 ---
 
