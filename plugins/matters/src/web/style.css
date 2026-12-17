@@ -143,11 +143,11 @@
   height: 28px;
   padding: 0 6px 0 7px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 5px;

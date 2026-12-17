@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatError, type MatterMemoryResponse, type MemoryEntry } from './api.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
@@ -36,62 +36,78 @@ export function MatterMemoryTab({
   const [memContent, setMemContent] = useState('');
   const [memBusy, setMemBusy] = useState(false);
   const [memError, setMemError] = useState('');
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let alive = true;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const seq = ++loadSeqRef.current;
     setMemoryLoading(true);
     setMemError('');
     void store.api
       .memory(matterId)
       .then((res) => {
-        if (alive) setMemoryData(res);
+        if (mountedRef.current && loadSeqRef.current === seq) setMemoryData(res);
       })
       .catch((err) => {
-        if (alive) setMemError(formatError(err, isEn));
+        if (mountedRef.current && loadSeqRef.current === seq) setMemError(formatError(err, isEn));
       })
       .finally(() => {
-        if (alive) setMemoryLoading(false);
+        if (mountedRef.current && loadSeqRef.current === seq) setMemoryLoading(false);
       });
-    return () => {
-      alive = false;
-    };
   }, [matterId, store, isEn]);
 
   async function saveMemory(event: React.FormEvent) {
     event.preventDefault();
-    if (!memTitle.trim() || !memContent.trim() || memBusy) return;
+    const title = memTitle.trim();
+    const content = memContent.trim();
+    if (!title || !content || memBusy) return;
+    const seq = ++loadSeqRef.current;
+    const explicitKey = memKey.trim();
     setMemBusy(true);
     setMemError('');
     try {
       const latest = memoryData ?? (await store.api.memory(matterId));
       const existingKeys = new Set(latest.own.map((entry) => entry.key));
-      const key = memKey.trim() || uniqueMemoryKey(memTitle, existingKeys);
-      await store.api.upsertMemory(matterId, key, {
-        title: memTitle.trim(),
-        content: memContent.trim(),
-      });
-      setMemKey('');
-      setMemTitle('');
-      setMemContent('');
-      setMemoryData(await store.api.memory(matterId));
+      const key = explicitKey || uniqueMemoryKey(title, existingKeys);
+      await store.api.upsertMemory(matterId, key, { title, content });
+      const refreshed = await store.api.memory(matterId);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setMemoryData(refreshed);
+        setMemoryLoading(false);
+        setMemKey('');
+        setMemTitle('');
+        setMemContent('');
+      }
     } catch (err) {
-      setMemError(formatError(err, isEn));
+      if (mountedRef.current && loadSeqRef.current === seq) setMemError(formatError(err, isEn));
     } finally {
-      setMemBusy(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setMemBusy(false);
     }
   }
 
   async function removeMemory(entry: MemoryEntry) {
     if (memBusy) return;
+    const seq = ++loadSeqRef.current;
     setMemBusy(true);
     setMemError('');
     try {
       await store.api.deleteMemory(matterId, entry.key);
-      setMemoryData(await store.api.memory(matterId));
+      const refreshed = await store.api.memory(matterId);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setMemoryData(refreshed);
+        setMemoryLoading(false);
+      }
     } catch (err) {
-      setMemError(formatError(err, isEn));
+      if (mountedRef.current && loadSeqRef.current === seq) setMemError(formatError(err, isEn));
     } finally {
-      setMemBusy(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setMemBusy(false);
     }
   }
 
@@ -154,6 +170,7 @@ export function MatterMemoryTab({
           <input
             type="text"
             required
+            disabled={memBusy}
             value={memTitle}
             placeholder={isEn ? 'e.g. Architecture notes' : '例如：架构约定'}
             onChange={(e) => setMemTitle(e.target.value)}
@@ -163,6 +180,7 @@ export function MatterMemoryTab({
           <span>{isEn ? 'Key (optional)' : '标识 Key（可选）'}</span>
           <input
             type="text"
+            disabled={memBusy}
             value={memKey}
             placeholder="arch-notes"
             onChange={(e) => setMemKey(e.target.value)}
@@ -173,6 +191,7 @@ export function MatterMemoryTab({
           <textarea
             rows={3}
             required
+            disabled={memBusy}
             value={memContent}
             placeholder={isEn ? 'Decisions, constraints, links…' : '关键结论、约束或参考信息…'}
             onChange={(e) => setMemContent(e.target.value)}
