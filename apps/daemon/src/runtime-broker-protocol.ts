@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import {
   PierError,
   type Adapter,
@@ -71,12 +71,18 @@ export interface BrokerDispatchContext {
 }
 export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
 
+const BROKER_DETACHED_TAG = Symbol.for('ai-pier.broker_detached');
+
 export class BrokerDetachedError extends PierError {
+  readonly [BROKER_DETACHED_TAG] = true;
   static override [Symbol.hasInstance](value: unknown) {
-    return value instanceof PierError && value.code === 'broker_detached';
+    return (
+      value instanceof PierError &&
+      Boolean((value as { [BROKER_DETACHED_TAG]?: boolean })[BROKER_DETACHED_TAG])
+    );
   }
   constructor() {
-    super('broker_detached', 'Pier 服务正在重启，操作结果请按请求标识查询。', 503);
+    super('delivery_unknown', '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。', 502);
     this.name = 'BrokerDetachedError';
   }
 }
@@ -173,6 +179,10 @@ export interface BrokerCall {
   scope?: SessionMcpScope;
   mcpCeiling?: PierMcpAccess;
   mcpServers?: Record<string, Record<PierMcpAccess, Record<string, StdioMcpServer>>>;
+  scopedMcpServers?: Record<
+    string,
+    Record<string, Record<PierMcpAccess, Record<string, StdioMcpServer>>>
+  >;
   reportIssues?: boolean;
 }
 export interface BrokerCallResult {
@@ -249,10 +259,10 @@ export class BrokerPeer {
 
   constructor(socket: Socket, receive: (message: Message) => Promise<unknown>) {
     this.socket = socket;
-    const lines = createInterface({ input: socket, crlfDelay: Infinity });
-    lines.on('error', () => socket.destroy());
-    socket.on('close', () => this.disconnect());
-    lines.on('line', (line) => {
+    const decoder = new StringDecoder('utf8');
+    let buffered = '';
+    const handleLine = (line: string) => {
+      if (!line) return;
       let frame: Frame;
       try {
         frame = JSON.parse(line);
@@ -278,11 +288,37 @@ export class BrokerPeer {
         if (frame.error) waiter?.reject(deserializePierError(frame.error));
         else waiter?.resolve(frame.result);
       }
+    };
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => this.disconnect());
+    // Frame strictly on LF (ignoring optional CR) so legal Unicode U+2028/U+2029 never split frames.
+    socket.on('data', (chunk: Buffer) => {
+      buffered += decoder.write(chunk);
+      for (;;) {
+        const nl = buffered.indexOf('\n');
+        if (nl < 0) break;
+        const raw = buffered.slice(0, nl);
+        buffered = buffered.slice(nl + 1);
+        handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+      }
+    });
+    socket.on('end', () => {
+      buffered += decoder.end();
+      if (buffered) {
+        const raw = buffered;
+        buffered = '';
+        handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+      }
     });
   }
 
   send(frame: Frame) {
-    if (!this.closed && this.socket.writable) this.socket.write(JSON.stringify(frame) + '\n');
+    if (!this.closed && this.socket.writable) {
+      const encoded = JSON.stringify(frame)
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+      this.socket.write(encoded + '\n');
+    }
   }
 
   request<T>(request: BrokerRequest | BrokerHostRequest): Promise<T> {

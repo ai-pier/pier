@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -122,6 +122,18 @@ export default {
         async list() {
           if (existsSync(join(source, 'fail-list'))) {
             throw new PierError('runtime_unavailable', 'Simulated list timeout', 503);
+          }
+          const checkMcp = join(source, 'check-list-mcp');
+          if (existsSync(checkMcp)) {
+            const targetId = readFileSync(checkMcp, 'utf8').trim();
+            const server = mcp.servers('read-write', { nativeId: targetId }).pier_sessions;
+            if (
+              !server.args.includes('--restricted') ||
+              !server.args.includes('read') ||
+              !server.env?.PIER_MCP_SESSION_CREDENTIAL
+            ) {
+              throw new Error('Missing per-session restricted MCP config during list()');
+            }
           }
           return [...sessions.values()];
         },

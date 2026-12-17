@@ -11,20 +11,25 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { isProcessAlive, readLiveDaemonPid } from '../apps/daemon/src/daemon-control.ts';
 import { createNativeSession } from '../apps/daemon/src/create-session.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { connectRuntimeBroker } from '../apps/daemon/src/runtime-broker-client.ts';
 import { createSqliteHubStorage } from '../apps/daemon/src/storage/sqlite.ts';
+import { PierError, type Adapter } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { pierMcpServers } from '../packages/sdk/src/mcp-config.ts';
 import {
+  BrokerDetachedError,
   BrokerPeer,
   runtimeBrokerProtocolVersion,
   type BrokerAttachment,
 } from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { openLocalPier } from '../packages/sdk/src/local.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
 import { registerBrokerStorageTests } from './fixtures/runtime-broker-storage.ts';
 
 const run = promisify(execFile);
@@ -394,6 +399,11 @@ test(
     const receipt = (await client.operation(requestId)).receipt;
     assert.ok(receipt?.sessionId);
     assert.equal((await client.read(receipt.sessionId)).session.pierMcp, 'read');
+    // Cold list() must also resolve per-session restricted MCP credentials via { nativeId }.
+    await writeFile(join(root, 'check-list-mcp'), receipt.nativeId);
+    const listed = await client.list();
+    assert.ok(listed.sessions.some((s) => s.id === receipt.sessionId));
+    await rm(join(root, 'check-list-mcp'), { force: true });
     const db = new DatabaseSync(join(state, 'pier.sqlite'), { readOnly: true });
     try {
       const row = db
@@ -507,5 +517,171 @@ test(
     assert.notEqual((await cliB('runtime', 'status')).pid, broker);
     assert.ok((await cliB('disconnect', '--stop', '--stop-runtimes')).runtimesStopped);
     await until(cleaned, 'final cleanup');
+  },
+);
+
+test('BrokerPeer preserves U+2028/U+2029 without breaking framing and BrokerDetachedError exposes delivery_unknown', async (t) => {
+  const err = new BrokerDetachedError();
+  assert.equal(err.code, 'delivery_unknown');
+  assert.ok(err instanceof BrokerDetachedError);
+  assert.ok(err instanceof PierError);
+
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  let serverPeer: BrokerPeer | undefined;
+  server.on('connection', (sock) => {
+    serverPeer = new BrokerPeer(sock, async (msg) => {
+      if (msg.method === 'broker.call') return { value: msg.call.args[0] };
+      return { ok: true };
+    });
+  });
+  const clientSock = createConnection({ host: '127.0.0.1', port: addr.port });
+  await once(clientSock, 'connect');
+  const clientPeer = new BrokerPeer(clientSock, async () => ({}));
+  t.after(() => {
+    clientPeer.disconnect();
+    serverPeer?.disconnect();
+    server.close();
+  });
+
+  const payload = 'line1\u2028line2\u2029line3\nline4';
+  const echoed = await clientPeer.request<{ value: string }>({
+    method: 'broker.call',
+    call: { agent: 'test', method: 'send', args: [payload] },
+  });
+  assert.equal(echoed.value, payload);
+  // Shared connection must stay intact for subsequent requests.
+  const followup = await clientPeer.request<{ value: string }>({
+    method: 'broker.call',
+    call: { agent: 'test', method: 'send', args: ['after-separators'] },
+  });
+  assert.equal(followup.value, 'after-separators');
+});
+
+test(
+  'slow or failing runtime observe() does not block daemon startup and in-process writes >500ms settle on close',
+  unix,
+  async (t) => {
+    // 1. Slow/hanging observe() in one broker runtime must not block broker.attach / pier connect.
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-rb-obs-')));
+    const state = join(root, 'state');
+    await mkdir(state, { mode: 0o700 });
+    const slowMod = join(root, 'slow-observe.mjs');
+    await writeFile(
+      slowMod,
+      `export default {
+  protocolVersion: 1,
+  hosting: 'broker',
+  id: 'slow-obs',
+  label: 'Slow Observe',
+  create() {
+    return {
+      source: ${JSON.stringify(root)},
+      adapter: {
+        agent: 'slow-obs',
+        observe() { return new Promise(() => {}); },
+        async list() { return []; },
+        async lookup() { throw new Error('missing'); },
+        async read() { throw new Error('missing'); },
+        async send() { throw new Error('missing'); },
+      },
+    };
+  },
+};`,
+    );
+    await writeFile(
+      join(state, 'runtimes.json'),
+      JSON.stringify([{ module: slowMod }, { module: fixture }]),
+    );
+    const srv = createServer().listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    const port = (srv.address() as { port: number }).port;
+    srv.close();
+    await once(srv, 'close');
+    const env = {
+      PATH: process.env.PATH,
+      HOME: root,
+      PIER_STATE_DIR: state,
+      PIER_PORT: String(port),
+      PIER_PROJECTS: JSON.stringify([root]),
+    };
+    const pidFile = join(state, 'runtime-broker.pid');
+    t.after(async () => {
+      try {
+        const pid = readLiveDaemonPid(state);
+        if (pid) process.kill(pid, 'SIGTERM');
+        if (existsSync(pidFile)) {
+          const b = Number(readFileSync(pidFile));
+          if (isProcessAlive(b)) process.kill(b, 'SIGTERM');
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+    const t0 = performance.now();
+    await run(process.execPath, [entry, 'connect'], { env, timeout: 10_000 });
+    assert.ok(performance.now() - t0 < 10_000, 'daemon must not block on slow observe()');
+    const client = openLocalPier(env);
+    assert.ok((await client.list()).sessions.some((s) => s.agent === 'broker-test'));
+    await run(process.execPath, [entry, 'disconnect', '--stop', '--stop-runtimes'], {
+      env,
+      timeout: 15_000,
+    });
+
+    // 2. An in-process write taking >500ms must settle its journal receipt and isolation on close().
+    const inProcDir = await mkdtemp(join(tmpdir(), 'pier-inproc-close-'));
+    t.after(() => rm(inProcDir, { recursive: true, force: true }));
+    const createdNativeId = crypto.randomUUID();
+    const inProcAdapter: Adapter = {
+      agent: 'agy-app',
+      list: async () => [],
+      lookup: async () => ({
+        nativeId: createdNativeId,
+        cwd: inProcDir,
+        title: 'Slow in-process',
+        updatedAt: new Date().toISOString(),
+      }),
+      read: async () => ({
+        session: {
+          nativeId: createdNativeId,
+          cwd: inProcDir,
+          title: 'Slow in-process',
+          updatedAt: new Date().toISOString(),
+        },
+        access: { mode: 'reply' },
+        messages: [],
+      }),
+      send: async (id) => ({ nativeId: id }),
+      create: async () => {
+        await delay(800);
+        return { nativeId: createdNativeId };
+      },
+    };
+    const journal = new SendJournal(inProcDir);
+    const app = buildServer({
+      service: new PierService([{ adapter: inProcAdapter, source: inProcDir }], () => true),
+      journal,
+    });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    const reqId = crypto.randomUUID();
+    const sdk = new PierClient({ baseUrl: base, token: journal.token });
+    const createReq = sdk.create('agy-app', inProcDir, 'slow create', reqId, {
+      visibility: 'hidden',
+    });
+    await delay(150);
+    const closing = app.close();
+    const receipt = await createReq;
+    assert.ok(receipt.sessionId);
+    await closing;
+    const verifyJournal = new SendJournal(inProcDir);
+    try {
+      assert.equal(verifyJournal.operation(reqId).state, 'completed');
+      assert.equal(verifyJournal.sessionIsolation(receipt.sessionId)?.visibility, 'hidden');
+    } finally {
+      verifyJournal.close();
+    }
   },
 );

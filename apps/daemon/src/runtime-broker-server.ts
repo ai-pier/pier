@@ -67,6 +67,7 @@ type Hosted = {
   reachable: boolean;
   createBlocked: boolean;
   unobserve?: () => void;
+  observing?: Promise<void>;
 };
 
 function fingerprint(entry: ResolvedRuntimeEntry, runtimeEnv: Record<string, string>) {
@@ -170,7 +171,9 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   let changed = false;
   let idleTimer: NodeJS.Timeout | undefined;
   const idleMs = Number(env.PIER_RUNTIME_BROKER_IDLE_MS ?? 300000);
-  const calls = new AsyncLocalStorage<Pick<BrokerCall, 'scope' | 'mcpServers' | 'mcpCeiling'>>();
+  const calls = new AsyncLocalStorage<
+    Pick<BrokerCall, 'scope' | 'mcpServers' | 'scopedMcpServers' | 'mcpCeiling'>
+  >();
   const events = eventBuffer();
   let seq = 0;
   let bindingSeq = 0;
@@ -219,8 +222,14 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   function mcp(source: string): SessionMcpProvider {
     return {
       access: (id) => mcpAccess.get(source + '\0' + id),
-      servers(access) {
-        const servers = calls.getStore()?.mcpServers?.[source]?.[access];
+      servers(access, provided) {
+        const call = calls.getStore();
+        const targetNativeId = provided?.nativeId ?? call?.scope?.nativeId;
+        if (targetNativeId) {
+          const scoped = call?.scopedMcpServers?.[source]?.[targetNativeId]?.[access];
+          if (scoped) return scoped;
+        }
+        const servers = call?.mcpServers?.[source]?.[access];
         if (!servers) throw new PierError('pier_mcp_unavailable', '缺少本次调用的 MCP 授权。', 409);
         return servers;
       },
@@ -301,6 +310,38 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     };
   }
 
+  function startObserving(agent: string, runtime: Hosted) {
+    const observe = runtime.binding.adapter.observe;
+    if (!observe || runtime.unobserve || runtime.observing || closing) return;
+    runtime.observing = Promise.resolve()
+      .then(() =>
+        observe((change) => {
+          runtime.touched = true;
+          if (nativeIdPattern.test(change.nativeId))
+            emit({
+              type: 'native_change',
+              epoch,
+              seq: ++seq,
+              agent,
+              sessionId: runtime.prefix + '.' + change.nativeId,
+              change,
+            });
+        }),
+      )
+      .then(
+        (stop) => {
+          if (closing) stop?.();
+          else runtime.unobserve = stop;
+        },
+        () => {
+          log('observe_failed');
+        },
+      )
+      .finally(() => {
+        runtime.observing = undefined;
+      });
+  }
+
   async function load(attachRuntimeEnv?: Record<string, string>) {
     if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
     const loadEnv = effectiveEnv(currentRuntimeEnv);
@@ -325,6 +366,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
           loaded.fingerprint.module !== current.module ||
           loaded.fingerprint.optionsJson !== current.optionsJson ||
           loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson;
+        startObserving(agent, loaded);
         descriptors.push(loaded.descriptor);
         continue;
       }
@@ -350,24 +392,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
         reachable: false,
         createBlocked: false,
       };
-      try {
-        runtime.unobserve = await binding.adapter.observe?.((change) => {
-          runtime.touched = true;
-          if (nativeIdPattern.test(change.nativeId))
-            emit({
-              type: 'native_change',
-              epoch,
-              seq: ++seq,
-              agent,
-              sessionId: prefix + '.' + change.nativeId,
-              change,
-            });
-        });
-      } catch (error) {
-        await binding.adapter.close?.();
-        throw error;
-      }
       hosted.set(agent, runtime);
+      startObserving(agent, runtime);
       descriptors.push(descriptor);
     }
     return descriptors;
@@ -443,9 +469,9 @@ async function startBroker({ stateDir, env = process.env }: Options) {
         409,
       );
     if (writeMethods.has(method)) runtime.touched = true;
-    const { scope, mcpServers, mcpCeiling } = call;
+    const { scope, mcpServers, scopedMcpServers, mcpCeiling } = call;
     const invokeAdapter = () =>
-      calls.run({ scope, mcpServers, mcpCeiling }, () => invoke(runtime, call));
+      calls.run({ scope, mcpServers, scopedMcpServers, mcpCeiling }, () => invoke(runtime, call));
     if (!operationId || !writeMethods.has(method)) return invokeAdapter();
     const prior = operations.get(operationId);
     if (prior || acknowledged.has(operationId)) {

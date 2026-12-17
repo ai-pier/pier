@@ -179,6 +179,15 @@ export class SessionMcpCredentials {
     return { ...entry, sessionId };
   }
 
+  restrictedNativeIds(source: string): string[] {
+    const prefix = source + '\0';
+    const ids: string[] = [];
+    for (const key of this.native.keys()) {
+      if (key.startsWith(prefix)) ids.push(key.slice(prefix.length));
+    }
+    return ids;
+  }
+
   runtimeBindings(
     mcp: Map<string, PierMcpAccess>,
     providers: Map<string, string>,
@@ -279,15 +288,7 @@ export async function deliverClaimedOperation(
       ? await journal.sessionCredentials.create(id, scope, deliver)
       : await deliver();
   } catch (cause) {
-    if (cause instanceof BrokerDetachedError) {
-      // Leave the journal row submitted for broker reconciliation, but report delivery_unknown
-      // at the public boundary so callers never roll back or resend an in-flight operation.
-      throw new PierError(
-        'delivery_unknown',
-        '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。',
-        502,
-      );
-    }
+    if (cause instanceof BrokerDetachedError) throw cause;
     const error = normalizeSendFailure(cause);
     await journal.reconcileOperation(id, {
       state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',

@@ -367,8 +367,22 @@ export class RuntimeBrokerClient {
       reportIssues: method === 'list' && typeof args[0] === 'function',
     };
     if (binding.mcpSources.length) {
+      const scopedMcpServers: NonNullable<BrokerCall['scopedMcpServers']> = {};
       call.mcpServers = Object.fromEntries(
         binding.mcpSources.map((source) => {
+          const scopedProvider = journal.sessionMcp(source, servers);
+          const restrictedIds = journal.sessionCredentials.restrictedNativeIds(source);
+          if (restrictedIds.length > 0) {
+            scopedMcpServers[source] = Object.fromEntries(
+              restrictedIds.map((nativeId) => [
+                nativeId,
+                {
+                  read: scopedProvider.servers('read', { nativeId }),
+                  'read-write': scopedProvider.servers('read-write', { nativeId }),
+                },
+              ]),
+            );
+          }
           const provider = journal.sessionMcp(source, (access, effectiveScope) => {
             if (effectiveScope?.restrictedPluginId) call.mcpCeiling = access;
             return servers(access, effectiveScope);
@@ -382,6 +396,7 @@ export class RuntimeBrokerClient {
           ];
         }),
       );
+      if (Object.keys(scopedMcpServers).length > 0) call.scopedMcpServers = scopedMcpServers;
     }
     if (operationId && context) {
       this.active.add(operationId);

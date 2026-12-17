@@ -827,15 +827,17 @@ export function buildServer({
   });
   app.addHook('preClose', async () => {
     shutdown.abort();
-    // Give pending requests a chance to return before closing stalled HTTP and upgraded sockets.
-    if (app.server.listening) {
-      const drain = setTimeout(() => {
-        app.server.closeAllConnections();
-        for (const socket of app.websocketServer.clients) socket.terminate();
-      }, 500).unref();
-      app.server.once('close', () => clearTimeout(drain));
-    }
+    // Terminate long-lived WebSocket upgrades and detach broker RPCs immediately,
+    // while sweeping only idle keep-alive sockets so in-process writes can settle.
+    for (const socket of app.websocketServer.clients) socket.terminate();
     await onPreClose?.();
+    if (app.server.listening) {
+      app.server.closeIdleConnections();
+      const closeIdle = setInterval(() => {
+        app.server.closeIdleConnections();
+      }, 50).unref();
+      app.server.once('close', () => clearInterval(closeIdle));
+    }
   });
   const expected = Buffer.from('Bearer ' + journal.token);
   const internalAgentSecret = randomBytes(32).toString('base64url');
