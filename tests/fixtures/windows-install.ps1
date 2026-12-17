@@ -15,7 +15,9 @@ try {
             throw "Incorrect connect arguments: $calls"
         }
         $path = $key.GetValue('Path', $null, $options)
-        if (@($path -split ';' -eq $bin).Count -ne 1) { throw 'Expected one user PATH entry' }
+        if (@(($path -split ';') -eq $bin).Count -ne 1) {
+            throw "Expected one user PATH entry for '$bin', got '$path'"
+        }
         if ($saved -and !$path.StartsWith($saved.TrimEnd(';'))) { throw 'User PATH was overwritten' }
         & $shim --version
         if ($LASTEXITCODE -ne 0) { throw 'pier.cmd failed' }
