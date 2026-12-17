@@ -41,7 +41,7 @@ export interface DelegationInput {
   clientMessageId?: string;
   textPreview?: string;
 }
-interface Memory extends z.infer<typeof memorySchema> {
+export interface Memory extends z.infer<typeof memorySchema> {
   matterId: string;
   key: string;
   updatedAt: string;
