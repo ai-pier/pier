@@ -362,15 +362,14 @@ test(
       `require('node:fs').writeFileSync(process.env.REPORT,JSON.stringify([process.execPath,...process.argv.slice(2)]));`,
     );
     const { stdout } = await runNpm(['pack', '--quiet', '--ignore-scripts'], { cwd: root });
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      LOCALAPPDATA: root,
-      PIER_CLI_PACKAGE: join(root, stdout.trim()),
-      REPORT: join(root, 'calls.json'),
-    };
+    const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === 'psmodulepath') delete env[key];
+      const lower = key.toLowerCase();
+      if (lower === 'psmodulepath' || lower === 'localappdata') delete env[key];
     }
+    env.LOCALAPPDATA = root;
+    env.PIER_CLI_PACKAGE = join(root, stdout.trim());
+    env.REPORT = join(root, 'calls.json');
     await run(
       'powershell.exe',
       [
