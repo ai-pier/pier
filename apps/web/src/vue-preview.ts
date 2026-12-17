@@ -352,6 +352,7 @@ const Session = defineComponent({
                   ),
                 !deviceOffline &&
                   h(PlanDock, {
+                    latestPlan: data.latestPlan,
                     sessionId: session.id,
                     messages: data.messages,
                     turns: data.turns,

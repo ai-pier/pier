@@ -37,6 +37,7 @@ import { DeviceHub, parseRemote, remoteSession } from './device-hub.ts';
 import {
   historyMetadata,
   historyPageSchema,
+  latestPlanSchema,
   liveSchema,
   localSessionId,
   sessionSchema,
@@ -73,6 +74,7 @@ const sessionArtifactSchema = z
 const detailSchema = z
   .object({
     session: sessionSchema,
+    latestPlan: latestPlanSchema.optional(),
     access: z.object({ mode: z.enum(['reply', 'read-only']) }).passthrough(),
     messages: z.array(z.unknown()).max(200000),
     acceptsImages: z.boolean(),

@@ -45,7 +45,7 @@ const selectedId = ref('');
 <script setup lang="ts">
 import type { Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { MessageFlow, RunningBar } from '@ai-pier/vue';
+import { MessageFlow, PlanDock, RunningBar } from '@ai-pier/vue';
 import '@ai-pier/vue/styles.css';
 
 defineProps<{ detail: Detail; client: PierClient }>();
@@ -65,9 +65,18 @@ defineProps<{ detail: Detail; client: PierClient }>();
       <section class="team-answer"><component :is="preset" /></section>
     </template>
   </MessageFlow>
+  <PlanDock
+    :session-id="detail.session.id"
+    :messages="detail.messages"
+    :turns="detail.turns"
+    :latest-plan="detail.latestPlan"
+    :active="detail.session.activity.state === 'running'"
+  />
   <RunningBar :activity="detail.session.activity" :turns="detail.turns" />
 </template>
 ```
+
+翻页时保留最新详情的 `latestPlan`。待办和进行中步骤会跨轮保留，清单结束且会话空闲后自动隐藏。运行时 `RunningBar` 优先显示 `activity.focus.text`，有 `activity.focus.since` 时从该阶段开始计时。
 
 同一轮追加消息、原地修改工具结果或替换整份详情都会更新视图。稳定的会话 ID 和原生消息 ID 用于保留展开状态。切换到另一会话后，即使两段会话有相同的消息 ID，其状态也各自独立。
 

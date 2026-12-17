@@ -11,6 +11,7 @@ import type {
   PierError,
   ProviderWireApi,
 } from './index.ts';
+import type { ActivePlan } from './timeline.ts';
 import type {
   ReplySettings,
   ReplyImage,
@@ -33,6 +34,8 @@ export interface HistoryRequest extends TranscriptReadOptions {
   before: string;
 }
 export interface TranscriptPage {
+  /** Latest structured checklist in the source snapshot, selected before windowing. */
+  latestPlan?: ActivePlan;
   messages: Message[];
   turns?: TurnSummary[];
   /** The next exclusive cursor toward older history, issued by the source. */
