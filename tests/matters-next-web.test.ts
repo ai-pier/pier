@@ -1035,11 +1035,12 @@ test(
     await firstGoal.dispose();
     await home.getByTestId('mn-home-scope-pill').click();
     await home.getByTestId('mn-home-scope-popover').locator('select').selectOption(leadBId);
-    const delegatedCreateReq = page.waitForRequest(
-      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    const delegatedCreateRes = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions') && res.ok(),
     );
     await home.getByTestId('home-send').click();
-    const delegatedBody = (await delegatedCreateReq).postDataJSON();
+    const delegatedBody = (await delegatedCreateRes).request().postDataJSON();
+    await home.waitFor({ state: 'detached' });
     assert.equal(delegatedBody.pluginData?.['matters-next']?.goal, '提交回归报告');
     assert.equal(
       delegatedBody.pluginData?.['matters-next']?.acceptanceCriteria,
@@ -1075,11 +1076,12 @@ test(
     await promptInput.fill('');
     assert.equal(await home.getByTestId('mn-home-goal-input').inputValue(), '');
     await promptInput.fill('只读审查任务');
-    const readOnlyReq = page.waitForRequest(
-      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    const readOnlyRes = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions') && res.ok(),
     );
     await home.getByTestId('home-send').click();
-    const readOnlyBody = (await readOnlyReq).postDataJSON();
+    const readOnlyBody = (await readOnlyRes).request().postDataJSON();
+    await home.waitFor({ state: 'detached' });
     assert.equal(readOnlyBody.cwd, projectDirB);
     assert.equal(readOnlyBody.settings?.permissionMode, 'read-only');
     assert.equal(readOnlyBody.pierMcp, 'read', 'read-only delegated task must cap pierMcp to read');
@@ -1104,11 +1106,12 @@ test(
     await home.getByTestId('new-session-exec-trigger').getByText('只读模式').waitFor();
     await promptInput.click();
     await promptInput.fill('右栏预览发起只读任务');
-    const sidePaneReq = page.waitForRequest(
-      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    const sidePaneRes = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions') && res.ok(),
     );
     await home.getByTestId('home-send').click();
-    const sidePaneBody = (await sidePaneReq).postDataJSON();
+    const sidePaneBody = (await sidePaneRes).request().postDataJSON();
+    await home.waitFor({ state: 'detached' });
     assert.equal(sidePaneBody.cwd, projectDirB);
     assert.equal(sidePaneBody.settings?.permissionMode, 'read-only');
     assert.equal(sidePaneBody.pierMcp, 'read');
