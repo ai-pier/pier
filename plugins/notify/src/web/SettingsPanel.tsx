@@ -63,7 +63,6 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
   const [devices, setDevices] = useState<WorkspaceDeviceSummary[]>([]);
 
   // Form states
-  const [thresholdSec, setThresholdSec] = useState('120');
   const [appId, setAppId] = useState('');
   const [appSecret, setAppSecret] = useState('');
   const [domain, setDomain] = useState<FeishuDomain>('feishu');
@@ -98,7 +97,6 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
       ]);
       setPrefs(prefRes.preferences);
       setStatus(prefRes.status);
-      setThresholdSec(String(Math.round(prefRes.preferences.longTurnThresholdMs / 1000)));
       setSubs(subRes.subscriptions);
       setFeishuApp(feishuRes.app);
       setFeishuBinding(feishuRes.binding);
@@ -157,7 +155,6 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
       });
       setPrefs(res.preferences);
       setStatus(res.status);
-      setThresholdSec(String(Math.round(res.preferences.longTurnThresholdMs / 1000)));
       setFeedback({
         kind: 'ok',
         text: isEn ? 'Notification preferences saved.' : '通知偏好已保存。',
@@ -458,14 +455,14 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               {isEn ? 'Sent' : '已推送'} {status.recentDeliveries.sent}
             </span>
             <span className="notify-pill">
-              {isEn ? 'Silenced in-view' : '在看静默'} {status.recentDeliveries.suppressed}
+              {isEn ? 'Silenced in Pier' : '在 Pier 前静默'} {status.recentDeliveries.suppressed}
             </span>
           </div>
         </div>
         <p className="notify-card-desc">
           {isEn
-            ? 'Active tabs automatically silence outbound alerts for the session you are currently viewing.'
-            : '当前正在聚焦查看的会话会自动静默外发通知（不影响待介入列表），切走后也不会事后补推。'}
+            ? 'While any Pier window is visible and focused, outbound notifications are silenced automatically and never back-pushed after you leave.'
+            : '只要任意 Pier 页面处于前台聚焦状态，外发通知都会自动静默（不影响待介入列表），离开后也不会事后补推。'}
         </p>
       </section>
 
@@ -501,11 +498,11 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
                 isEn ? 'When a delegation needs human input' : 'Matters 升级待人工拍板时触发',
               ],
               [
-                'long_turn',
-                isEn ? 'Long-running Turns' : '长耗时任务终态',
+                'turn_terminal',
+                isEn ? 'Session Final Replies' : '主控与独立会话回复',
                 isEn
-                  ? 'Completed or failed turns above threshold'
-                  : '完成或失败且超过阈值时长时触发',
+                  ? 'Coordinator or standalone session final replies and failures'
+                  : '主控或独立会话输出最终回复（或失败）时推送',
               ],
             ] as const
           ).map(([key, label, sub]) => (
@@ -522,33 +519,6 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               </span>
             </label>
           ))}
-        </div>
-        <div className="notify-actions">
-          <label className="notify-field" style={{ maxWidth: 220 }}>
-            <span>{isEn ? 'Long turn threshold (seconds)' : '长耗时任务阈值（秒，严格大于）'}</span>
-            <input
-              type="number"
-              className="notify-input"
-              min={10}
-              max={86400}
-              value={thresholdSec}
-              onChange={(e) => setThresholdSec(e.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="notify-btn"
-            style={{ marginTop: 18 }}
-            disabled={busy}
-            onClick={() => {
-              const sec = Number(thresholdSec);
-              if (Number.isFinite(sec) && sec >= 10) {
-                void savePrefs({ longTurnThresholdMs: Math.round(sec * 1000) });
-              }
-            }}
-          >
-            {isEn ? 'Save Threshold' : '保存阈值'}
-          </button>
         </div>
       </section>
 

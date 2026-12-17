@@ -1,5 +1,3 @@
-import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
-
 export const PRESENCE_HEARTBEAT_INTERVAL_MS = 15_000;
 
 export interface PresenceRequestHost {
@@ -36,88 +34,69 @@ function browserPresenceEnvironment(): PresenceEnvironment {
 }
 
 /**
- * Factory for `thread.top` presence slot mounts.
- * Assigns a distinct per-mount `instanceKey` (`${tabId}:${mountSeq}`) so a secondary/side
- * thread blurring or unmounting never clears the main thread's active presence in the same tab.
+ * App-wide Pier presence heartbeat bound to the Notify web plugin lifecycle (`register` / `dispose`).
+ * Reports `active: true` whenever this browser tab is visible and focused on any Pier page
+ * (Home, Matters, Settings, or any session thread), and immediately sends `active: false` on blur/hide/unload.
  */
-export function createThreadPresenceSlot(
+export function createAppPresenceTracker(
   host: PresenceRequestHost,
   tabId: string,
   env: PresenceEnvironment = browserPresenceEnvironment(),
 ) {
-  let mountSeq = 0;
+  let disposed = false;
+  let lastSentActive = false;
 
-  return (
-    _container: unknown,
-    initialCtx: Pick<PierWebSlotContexts['thread.top'], 'session' | 'isActive'>,
-  ) => {
-    const instanceKey = `${tabId}:${++mountSeq}`;
-    let currentCtx = initialCtx;
-    let disposed = false;
-    let lastSentActive = false;
-    let lastSentSessionId: string | null = null;
+  const isWorkingInPier = () => !disposed && env.isDocumentVisible() && env.hasDocumentFocus();
 
-    const isTrulyViewing = () =>
-      !disposed &&
-      Boolean(currentCtx.isActive) &&
-      env.isDocumentVisible() &&
-      env.hasDocumentFocus();
+  const postPresence = (active: boolean) => {
+    lastSentActive = active;
+    void host
+      .request('/api/notify/presence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tabId, active }),
+        keepalive: !active,
+      })
+      .catch(() => {
+        /* Best-effort presence heartbeat; never disrupt Pier interaction. */
+      });
+  };
 
-    const postPresence = (sessionId: string | null, active: boolean) => {
-      lastSentActive = active;
-      lastSentSessionId = active ? sessionId : null;
-      void host
-        .request('/api/notify/presence', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tabId: instanceKey, sessionId, active }),
-          keepalive: !active,
-        })
-        .catch(() => {
-          /* Best-effort presence heartbeat; never disrupt thread interaction. */
-        });
-    };
-
-    const syncNow = (forceHeartbeat = false) => {
-      if (isTrulyViewing()) {
-        const sid = currentCtx.session.id;
-        if (forceHeartbeat || !lastSentActive || lastSentSessionId !== sid) {
-          postPresence(sid, true);
-        }
-      } else if (lastSentActive) {
-        postPresence(null, false);
+  const syncNow = (forceHeartbeat = false) => {
+    if (isWorkingInPier()) {
+      if (forceHeartbeat || !lastSentActive) {
+        postPresence(true);
       }
-    };
+    } else if (lastSentActive) {
+      postPresence(false);
+    }
+  };
 
-    const onFocusOrVisibility = () => syncNow(false);
-    const onBlurOrHide = () => {
-      if (lastSentActive) postPresence(null, false);
-    };
+  const onFocusOrVisibility = () => syncNow(false);
+  const onBlurOrHide = () => {
+    if (lastSentActive) postPresence(false);
+  };
 
-    const cleanups = [
-      env.addListener('window', 'focus', onFocusOrVisibility),
-      env.addListener('window', 'blur', onBlurOrHide),
-      env.addListener('window', 'pagehide', onBlurOrHide),
-      env.addListener('document', 'visibilitychange', onFocusOrVisibility),
-    ];
+  const cleanups = [
+    env.addListener('window', 'focus', onFocusOrVisibility),
+    env.addListener('window', 'blur', onBlurOrHide),
+    env.addListener('window', 'pagehide', onBlurOrHide),
+    env.addListener('document', 'visibilitychange', onFocusOrVisibility),
+  ];
 
-    syncNow(true);
-    const timer = env.setInterval(() => syncNow(true), PRESENCE_HEARTBEAT_INTERVAL_MS);
+  syncNow(true);
+  const timer = env.setInterval(() => syncNow(true), PRESENCE_HEARTBEAT_INTERVAL_MS);
 
-    return {
-      instanceKey,
-      update(nextCtx: Pick<PierWebSlotContexts['thread.top'], 'session' | 'isActive'>) {
-        currentCtx = nextCtx;
-        syncNow(false);
-      },
-      dispose() {
-        disposed = true;
-        env.clearInterval(timer);
-        for (const off of cleanups) off();
-        if (lastSentActive) {
-          postPresence(null, false);
-        }
-      },
-    };
+  return {
+    tabId,
+    syncNow,
+    dispose() {
+      disposed = true;
+      env.clearInterval(timer);
+      for (const off of cleanups) off();
+      if (lastSentActive) {
+        postPresence(false);
+      }
+    },
   };
 }

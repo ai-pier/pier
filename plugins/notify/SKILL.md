@@ -19,6 +19,13 @@ pier notify pair
 pier notify unpair
 ```
 
+### Notification behavior
+
+- A visible, focused tab on any Pier page silences all pushes for that user. Delivery resumes for new events after the last active tab loses focus or its heartbeat expires. Suppressed events stay silent.
+- `turn_terminal` covers coordinator and standalone sessions regardless of duration. Notify skips managed children, hidden or ephemeral sessions, interrupted turns and failed role checks. Completed turns need a final answer. Failed turns may have only a failure notice.
+- Feishu displays the current turn's Markdown answer with common credentials redacted. Expand long answers in the card or open Pier for truncated text. Reply to the card to continue the same session. Web Push never carries the answer.
+- Both Matters plugins report escalations that need human input. `matters` offers decision buttons for preset options. `matters-next` lists options as text. A human can reply in the card thread to instruct the child session or handle the escalation in Pier Web.
+
 ### Security & MCP Rules
 
 - Only the read-only, sanitized `notify_status` MCP tool is exposed to agents; approval, question-answering, escalation resolution, and account binding remain human-only actions.

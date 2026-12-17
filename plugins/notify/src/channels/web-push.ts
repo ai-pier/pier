@@ -120,8 +120,8 @@ function categoryLabel(category: NotifyCategory, status?: 'completed' | 'failed'
       return 'AI Pier · 需要回答问题';
     case 'escalation':
       return 'AI Pier · 事项需要拍板';
-    case 'long_turn':
-      return status === 'failed' ? 'AI Pier · 长任务执行失败' : 'AI Pier · 长任务已完成';
+    case 'turn_terminal':
+      return status === 'failed' ? 'AI Pier · 任务执行失败' : 'AI Pier · 会话已回复';
   }
 }
 
@@ -143,10 +143,8 @@ function fixedCategorySummary(category: NotifyCategory, status?: 'completed' | '
       return '有会话等待回答问题，点击进入查看';
     case 'escalation':
       return '有事项升级等待人工拍板，点击进入决策';
-    case 'long_turn':
-      return status === 'failed'
-        ? '长耗时任务执行失败，点击查看详情'
-        : '长耗时任务已完成，点击查看结果';
+    case 'turn_terminal':
+      return status === 'failed' ? '任务执行失败，点击查看详情' : '会话已回复，点击查看详情';
   }
 }
 
@@ -162,10 +160,11 @@ export function buildSanitizedWebPushPayload(notification: NotifyEventPayload): 
   category: NotifyCategory;
   tag: string;
 } {
-  const safeDevice = sanitizeDeviceName(notification.deviceName);
-  const summary = fixedCategorySummary(notification.category, notification.longTurn?.status);
+  const safeDevice =
+    notification.category === 'turn_terminal' ? '' : sanitizeDeviceName(notification.deviceName);
+  const summary = fixedCategorySummary(notification.category, notification.turnTerminal?.status);
   return {
-    title: categoryLabel(notification.category, notification.longTurn?.status),
+    title: categoryLabel(notification.category, notification.turnTerminal?.status),
     body: safeDevice ? `[${safeDevice}] ${summary}` : summary,
     sessionId: notification.sessionId,
     category: notification.category,

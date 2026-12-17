@@ -1,15 +1,24 @@
-import type { Approval, AttentionSnapshot, Detail, PierEvent, TurnSummary } from '@ai-pier/core';
+import type {
+  Approval,
+  AttentionItem,
+  AttentionSnapshot,
+  Detail,
+  Message,
+  PierEvent,
+} from '@ai-pier/core';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import type {
   PierPluginServerHost,
   PluginEventBatch,
   PluginSubject,
   PluginWorkspaceInfo,
 } from '@ai-pier/core/plugin';
-import type { NotifyChannel } from './channels/types.ts';
+import type { ChannelDeliveryResult, NotifyChannel } from './channels/types.ts';
 import {
   normalizeBackgroundSubject,
   type NotifyEventPayload,
   type NotifyPreferences,
+  type NotifyTurnTerminalDetail,
 } from './model.ts';
 import type { PresenceTracker } from './presence.ts';
 import type { DedupeMarkInput, NotifyStore } from './store.ts';
@@ -23,26 +32,43 @@ export const WATCHED_EVENT_TYPES = [
   'turn.completed',
   'turn.failed',
   'plugin.matters.delegation.escalated',
+  'plugin.matters-next.delegation.escalated',
 ] as const;
 
-export function resolveReliableTurnDurationMs(turn: TurnSummary | undefined): number | undefined {
-  if (!turn) return undefined;
-  if (turn.status !== 'completed' && turn.status !== 'failed') return undefined;
-  if (
-    typeof turn.durationMs === 'number' &&
-    Number.isFinite(turn.durationMs) &&
-    turn.durationMs >= 0
-  ) {
-    return turn.durationMs;
-  }
-  if (turn.startedAt && turn.completedAt) {
-    const startMs = Date.parse(turn.startedAt);
-    const endMs = Date.parse(turn.completedAt);
-    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
-      return endMs - startMs;
-    }
-  }
-  return undefined;
+export function extractTurnFinalText(
+  messages: readonly Message[],
+  turnId: string,
+): string | undefined {
+  const last = selectExchanges(messages.filter((m) => m.turnId === turnId && !m.provisional)).at(
+    -1,
+  );
+  if (!last) return undefined;
+  return (
+    last.answer
+      .filter(
+        (m) =>
+          m.role === 'assistant' && !m.presentation && m.phase !== 'commentary' && m.text.trim(),
+      )
+      .map((m) => m.text)
+      .join('\n\n') || undefined
+  );
+}
+
+function isEscalation(item: AttentionItem): item is AttentionItem & {
+  source: 'matters' | 'matters-next';
+  resourceId: string;
+} {
+  return (
+    (item.source === 'matters' || item.source === 'matters-next') &&
+    item.reason === 'needs-human' &&
+    Boolean(item.resourceId)
+  );
+}
+
+function escalationKey(source: 'matters' | 'matters-next', delegationId: string): string {
+  return source === 'matters-next'
+    ? `escalation:matters-next:${delegationId}`
+    : `escalation:${delegationId}`;
 }
 
 export class NotifyRouter {
@@ -50,8 +76,10 @@ export class NotifyRouter {
   private readonly store: NotifyStore;
   private readonly presence: PresenceTracker;
   private readonly channels: readonly NotifyChannel[];
+  private readonly now: () => number;
   private workspaceInfo: PluginWorkspaceInfo;
   private hubActive = false;
+  private hubActivatedAtMs = 0;
   private generation = 0;
   private stopWatch?: () => void;
   private stopWorkspaceListener?: () => void;
@@ -65,11 +93,13 @@ export class NotifyRouter {
     store: NotifyStore;
     presence: PresenceTracker;
     channels: readonly NotifyChannel[];
+    now?: () => number;
   }) {
     this.host = input.host;
     this.store = input.store;
     this.presence = input.presence;
     this.channels = input.channels;
+    this.now = input.now ?? Date.now;
     this.workspaceInfo = input.host.workspace();
   }
 
@@ -145,6 +175,7 @@ export class NotifyRouter {
     if (this.hubActive || this.closed) return;
     const gen = ++this.generation;
     this.hubActive = true;
+    this.hubActivatedAtMs = this.now();
     for (const channel of this.channels) {
       if (!this.isGenerationActive(gen)) return;
       if (channel.start) {
@@ -159,40 +190,35 @@ export class NotifyRouter {
       }
     }
     if (!this.isGenerationActive(gen)) return;
-    const savedCursor = this.store.getWatchCursor();
-    this.stopWatch = this.host.watchEvents(
-      {
-        types: WATCHED_EVENT_TYPES,
-        ...(savedCursor ? { after: savedCursor } : {}),
-      },
-      (batch) => this.handleBatch(batch, gen),
+    // Start at the live journal head. Replaying a saved cursor would send pre-start replies.
+    this.stopWatch = this.host.watchEvents({ types: WATCHED_EVENT_TYPES }, (batch) =>
+      this.handleBatch(batch, gen),
     );
-    if (!savedCursor) {
-      // Defer initial blocking-item sweep until after Fastify plugin registration completes,
-      // preventing FST_ERR_PLUGIN_TIMEOUT deadlocks from calling host.requestAs/app.inject during boot.
-      this.clearStartupReconcileTimer();
-      const timer = setTimeout(() => {
-        if (this.startupReconcileTimer === timer) {
-          this.startupReconcileTimer = undefined;
-        }
-        if (!this.isGenerationActive(gen)) return;
-        void this.trackInFlight(
-          this.reconcilePendingBlocking(undefined, gen).catch((err) => {
-            this.host.log('warn', 'pier.notify.startup_reconcile_failed', {
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }),
-        );
-      }, 0);
-      timer.unref?.();
-      this.startupReconcileTimer = timer;
-    }
+    // Defer initial blocking-item sweep until after Fastify plugin registration completes,
+    // preventing FST_ERR_PLUGIN_TIMEOUT deadlocks from calling host.requestAs/app.inject during boot.
+    this.clearStartupReconcileTimer();
+    const timer = setTimeout(() => {
+      if (this.startupReconcileTimer === timer) {
+        this.startupReconcileTimer = undefined;
+      }
+      if (!this.isGenerationActive(gen)) return;
+      void this.trackInFlight(
+        this.reconcilePendingBlocking(undefined, gen).catch((err) => {
+          this.host.log('warn', 'pier.notify.startup_reconcile_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }),
+      );
+    }, 0);
+    timer.unref?.();
+    this.startupReconcileTimer = timer;
   }
 
   private async deactivateHub(): Promise<void> {
     this.clearStartupReconcileTimer();
     const wasActive = this.hubActive || Boolean(this.stopWatch) || this.inFlight.size > 0;
     this.hubActive = false;
+    this.hubActivatedAtMs = 0;
     // Bump generation immediately so every in-flight batch aborts before committing or sending.
     this.generation += 1;
     this.stopWatch?.();
@@ -251,9 +277,35 @@ export class NotifyRouter {
       return await this.host.requestAs<Detail>(normalizeBackgroundSubject(subject), {
         origin: 'automation',
         method: 'GET',
-        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=${turns}`,
+        url:
+          `/api/sessions/${encodeURIComponent(sessionId)}?turns=${turns}` +
+          (turns === 4 ? '&toolBodies=on-demand' : ''),
       });
     } catch {
+      return undefined;
+    }
+  }
+
+  private async fetchTerminalRole(
+    subject: PluginSubject,
+    sessionId: string,
+    pluginId: string | undefined,
+  ): Promise<NotifyTurnTerminalDetail['role'] | undefined> {
+    if (pluginId === undefined) return 'standalone';
+    if (pluginId !== 'matters' && pluginId !== 'matters-next') return undefined;
+    try {
+      const { role, delegated } = await this.host.requestAs<{
+        role?: string;
+        delegated?: boolean;
+      }>(normalizeBackgroundSubject(subject), {
+        origin: 'automation',
+        method: 'GET',
+        url: `/api/${pluginId}/sessions/${encodeURIComponent(sessionId)}/role`,
+      });
+      if (delegated) return undefined;
+      return role === 'coordinator' || role === 'standalone' ? role : undefined;
+    } catch {
+      // An inaccessible role never establishes that a session is standalone.
       return undefined;
     }
   }
@@ -365,12 +417,7 @@ export class NotifyRouter {
               }
             }
           }
-        } else if (
-          item.source === 'matters' &&
-          item.reason === 'needs-human' &&
-          item.resourceId &&
-          p.preferences.categories.escalation
-        ) {
+        } else if (p.preferences.categories.escalation && isEscalation(item)) {
           const meta = item.metadata ?? {};
           const revision = Number(meta.escalationRevision ?? 1);
           const childSessionId =
@@ -390,11 +437,12 @@ export class NotifyRouter {
                 principalId: p.principalId,
                 subject: p.subject,
                 category: 'escalation',
-                dedupeKey: `escalation:${item.resourceId}:${revision}`,
+                dedupeKey: `${escalationKey(item.source, item.resourceId)}:${revision}`,
                 sessionId: childSessionId,
                 title: item.title,
                 summary: item.summary || '事项升级等待人工拍板',
                 escalation: {
+                  source: item.source,
                   matterId,
                   ...(matterTitle ? { matterTitle } : {}),
                   delegationId: item.resourceId,
@@ -434,6 +482,7 @@ export class NotifyRouter {
       return;
     }
 
+    const { sessionGroupingPluginId } = this.host.workspace();
     // Group relevant signals from the batch so we do minimal redundant internal reads.
     const approvalSessions = new Set<string>();
     const questionSessions = new Set<string>();
@@ -489,13 +538,22 @@ export class NotifyRouter {
         }
       } else if (ev.type === 'turn.completed' || ev.type === 'turn.failed') {
         if (ev.sessionId && ev.turnId) {
+          // Remote Nodes replay unacknowledged events after Hub restarts with fresh Hub cursors
+          // but their original observedAt; never push historical turns completed before activation.
+          const observedMs = Date.parse(ev.observedAt);
+          if (Number.isFinite(observedMs) && observedMs < this.hubActivatedAtMs) {
+            continue;
+          }
           terminalTurns.push({
             sessionId: ev.sessionId,
             turnId: ev.turnId,
             type: ev.type,
           });
         }
-      } else if (ev.type === 'plugin.matters.delegation.escalated') {
+      } else if (
+        ev.type === 'plugin.matters.delegation.escalated' ||
+        ev.type === 'plugin.matters-next.delegation.escalated'
+      ) {
         escalatedEvents.push(ev);
       }
     }
@@ -593,11 +651,8 @@ export class NotifyRouter {
         if (!this.isGenerationActive(expectedGeneration)) return;
         const liveEscalations = new Map(
           (attention?.items ?? [])
-            .filter(
-              (item) =>
-                item.source === 'matters' && item.reason === 'needs-human' && item.resourceId,
-            )
-            .map((item) => [item.resourceId!, item]),
+            .filter(isEscalation)
+            .map((item) => [escalationKey(item.source, item.resourceId), item]),
         );
         const latestEventByDelegation = new Map<string, PierEvent>();
         for (const ev of escalatedEvents) {
@@ -606,15 +661,18 @@ export class NotifyRouter {
             ev.resourceId ||
             '';
           if (!delegationId) continue;
-          const liveItem = liveEscalations.get(delegationId);
+          const source =
+            ev.type === 'plugin.matters-next.delegation.escalated' ? 'matters-next' : 'matters';
+          const key = escalationKey(source, delegationId);
+          const liveItem = liveEscalations.get(key);
           if (!liveItem) continue;
           const liveRev =
             liveItem.metadata?.escalationRevision !== undefined
               ? Number(liveItem.metadata.escalationRevision)
               : undefined;
-          const prev = latestEventByDelegation.get(delegationId);
+          const prev = latestEventByDelegation.get(key);
           if (!prev) {
-            latestEventByDelegation.set(delegationId, ev);
+            latestEventByDelegation.set(key, ev);
             continue;
           }
           const prevRev =
@@ -626,13 +684,13 @@ export class NotifyRouter {
               ? Number(ev.payload.escalationRevision)
               : -1;
           if (liveRev !== undefined && curRev === liveRev) {
-            latestEventByDelegation.set(delegationId, ev);
+            latestEventByDelegation.set(key, ev);
           } else if (!(liveRev !== undefined && prevRev === liveRev) && curRev >= prevRev) {
-            latestEventByDelegation.set(delegationId, ev);
+            latestEventByDelegation.set(key, ev);
           }
         }
-        for (const [delegationId, ev] of latestEventByDelegation.entries()) {
-          const liveItem = liveEscalations.get(delegationId);
+        for (const [key, ev] of latestEventByDelegation) {
+          const liveItem = liveEscalations.get(key);
           if (!liveItem) continue;
           const meta = liveItem.metadata ?? {};
           const liveRevision =
@@ -642,8 +700,6 @@ export class NotifyRouter {
               ? Number(ev.payload.escalationRevision)
               : undefined;
           const revision = liveRevision ?? evRevision ?? 1;
-          const eventMatchesLiveRevision =
-            liveRevision === undefined || evRevision === undefined || evRevision === liveRevision;
           const childSessionId =
             (typeof meta.childSessionId === 'string' && meta.childSessionId) ||
             (typeof ev.payload?.childSessionId === 'string' && ev.payload.childSessionId) ||
@@ -662,18 +718,9 @@ export class NotifyRouter {
           const matterTitle = typeof meta.matterTitle === 'string' ? meta.matterTitle : undefined;
           const options = Array.isArray(meta.options)
             ? meta.options.filter((v): v is string => typeof v === 'string')
-            : eventMatchesLiveRevision && Array.isArray(ev.payload?.options)
-              ? ev.payload.options.filter((v): v is string => typeof v === 'string')
-              : [];
-          const goal =
-            (eventMatchesLiveRevision && typeof ev.payload?.goal === 'string' && ev.payload.goal) ||
-            liveItem.title;
-          const reason =
-            liveItem.summary ||
-            (eventMatchesLiveRevision &&
-              typeof ev.payload?.reason === 'string' &&
-              ev.payload.reason) ||
-            '等待人工拍板';
+            : [];
+          const goal = liveItem.title;
+          const reason = liveItem.summary || '等待人工拍板';
           if (!childSessionId) continue;
           candidates.push({
             channels: p.activeChannels,
@@ -681,14 +728,15 @@ export class NotifyRouter {
               principalId: p.principalId,
               subject: p.subject,
               category: 'escalation',
-              dedupeKey: `escalation:${delegationId}:${revision}`,
+              dedupeKey: `${key}:${revision}`,
               sessionId: childSessionId,
               title: liveItem.title || goal,
               summary: reason,
               escalation: {
+                source: liveItem.source,
                 matterId,
                 ...(matterTitle ? { matterTitle } : {}),
-                delegationId,
+                delegationId: liveItem.resourceId,
                 supervisorSessionId,
                 childSessionId,
                 escalationRevision: revision,
@@ -701,39 +749,44 @@ export class NotifyRouter {
         }
       }
 
-      // 4. Long-running turn terminal states (strictly > longTurnThresholdMs, reliable native duration only)
-      if (p.preferences.categories.long_turn && terminalTurns.length > 0) {
-        const seenTurns = new Set<string>();
+      // 4. Only coordinator and standalone sessions can deliver terminal answers.
+      if (p.preferences.categories.turn_terminal && terminalTurns.length > 0) {
+        const roles = new Map<string, NotifyTurnTerminalDetail['role'] | undefined>();
         for (const item of terminalTurns) {
           if (!this.isGenerationActive(expectedGeneration)) return;
-          const turnKey = `${item.sessionId}:${item.turnId}`;
-          if (seenTurns.has(turnKey)) continue;
-          seenTurns.add(turnKey);
-          const detail = await getDetail(item.sessionId, 4);
+          const { sessionId, turnId } = item;
+          const detail = await getDetail(sessionId, 4);
           if (!this.isGenerationActive(expectedGeneration)) return;
-          if (!detail?.turns?.length) continue;
-          const turn = detail.turns.find((t) => t.id === item.turnId);
-          const durationMs = resolveReliableTurnDurationMs(turn);
-          if (durationMs === undefined) continue;
-          if (!(durationMs > p.preferences.longTurnThresholdMs)) continue;
-          const terminalStatus = turn!.status as 'completed' | 'failed';
+          if (!detail || detail.session.visibility === 'hidden' || detail.session.ephemeral)
+            continue;
+          const turn = detail.turns?.find((t) => t.id === turnId);
+          const status = item.type === 'turn.failed' ? 'failed' : 'completed';
+          if (status === 'completed' ? turn?.status !== 'completed' : turn?.status === 'running') {
+            continue;
+          }
+          if (!roles.has(sessionId)) {
+            roles.set(
+              sessionId,
+              await this.fetchTerminalRole(p.subject, sessionId, sessionGroupingPluginId),
+            );
+            if (!this.isGenerationActive(expectedGeneration)) return;
+          }
+          const role = roles.get(sessionId);
+          if (!role) continue;
+          const finalText = extractTurnFinalText(detail.messages, turnId);
+          if (status === 'completed' && !finalText) continue;
           candidates.push({
             channels: p.activeChannels,
             notification: {
               principalId: p.principalId,
               subject: p.subject,
-              category: 'long_turn',
-              dedupeKey: `long_turn:${item.sessionId}:${turn!.id}`,
-              sessionId: item.sessionId,
-              title: detail.session.title || item.sessionId,
-              summary: terminalStatus === 'failed' ? '长耗时任务执行失败' : '长耗时任务已完成',
+              category: 'turn_terminal',
+              dedupeKey: `turn_terminal:${sessionId}:${turnId}`,
+              sessionId,
+              title: detail.session.title || sessionId,
+              summary: status === 'failed' ? '任务执行失败' : '会话已回复',
               ...(detail.session.device?.name && { deviceName: detail.session.device.name }),
-              longTurn: {
-                sessionId: item.sessionId,
-                turnId: turn!.id,
-                status: terminalStatus,
-                durationMs,
-              },
+              turnTerminal: { sessionId, turnId, status, role, finalText },
             },
           });
         }
@@ -757,10 +810,7 @@ export class NotifyRouter {
     for (const c of candidates) {
       const k = `${c.notification.principalId}\0${c.notification.category}\0${c.notification.dedupeKey}`;
       if (uniqueByKey.has(k)) continue;
-      const suppressed = this.presence.isViewing(
-        c.notification.principalId,
-        c.notification.sessionId,
-      );
+      const suppressed = this.presence.isActive(c.notification.principalId);
       uniqueByKey.set(k, {
         ...c,
         mark: {
@@ -787,33 +837,28 @@ export class NotifyRouter {
       if (entry.mark.suppressed) continue;
       for (const channel of entry.channels) {
         if (!this.isGenerationActive(expectedGeneration)) return;
+        let result: ChannelDeliveryResult;
         try {
-          const result = await channel.send(entry.notification);
-          if (result.skipped) continue;
-          if (this.closed) return;
-          this.store.recordDelivery({
-            principalId: entry.notification.principalId,
-            channel: channel.id,
-            category: entry.notification.category,
-            dedupeKey: entry.notification.dedupeKey,
-            sessionId: entry.notification.sessionId,
-            status: result.delivered ? 'sent' : 'failed',
-            ...(result.externalMessageId && { externalMessageId: result.externalMessageId }),
-            ...(result.error && { error: result.error }),
-          });
+          result = await channel.send(entry.notification);
         } catch (err) {
-          if (this.closed) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          this.store.recordDelivery({
-            principalId: entry.notification.principalId,
-            channel: channel.id,
-            category: entry.notification.category,
-            dedupeKey: entry.notification.dedupeKey,
-            sessionId: entry.notification.sessionId,
-            status: 'failed',
-            error: msg,
-          });
+          result = { delivered: false, error: err instanceof Error ? err.message : String(err) };
         }
+        if (result.skipped) continue;
+        if (this.closed) return;
+        // A transport error may echo the serialized card, including private answer text.
+        const { principalId, category, dedupeKey, sessionId } = entry.notification;
+        this.store.recordDelivery({
+          principalId,
+          channel: channel.id,
+          category,
+          dedupeKey,
+          sessionId,
+          status: result.delivered ? 'sent' : 'failed',
+          ...(result.externalMessageId && { externalMessageId: result.externalMessageId }),
+          ...(result.error && {
+            error: category === 'turn_terminal' ? '终态通知发送失败。' : result.error,
+          }),
+        });
       }
     }
   }

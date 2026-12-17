@@ -6,7 +6,6 @@ import { PierError } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import {
   DEFAULT_ACTION_TTL_MS,
-  DEFAULT_LONG_TURN_THRESHOLD_MS,
   DEFAULT_PAIR_CODE_TTL_MS,
   defaultNotifyPreferences,
   maskSecretIdentifier,
@@ -100,21 +99,27 @@ function generatePairCode(): string {
   return `PIER-${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}`;
 }
 
+function parsePreferences(json: string): NotifyPreferences {
+  const patch = JSON.parse(json) as NotifyPreferencesPatch & {
+    categories?: { long_turn?: boolean };
+  };
+  const { categories } = patch;
+  if (typeof categories?.long_turn === 'boolean' && categories.turn_terminal === undefined) {
+    categories.turn_terminal = categories.long_turn;
+  }
+  return mergeNotifyPreferences(defaultNotifyPreferences(), patch);
+}
+
 export class NotifyStore {
   readonly dir: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
-  private readonly defaultThresholdMs: number;
   private inTransaction = false;
   private closed = false;
 
-  constructor(
-    stateDir: string,
-    options: { now?: () => number; defaultLongTurnThresholdMs?: number } = {},
-  ) {
+  constructor(stateDir: string, options: { now?: () => number } = {}) {
     this.dir = join(stateDir, 'plugins', 'notify');
     this.now = options.now ?? (() => Date.now());
-    this.defaultThresholdMs = options.defaultLongTurnThresholdMs ?? DEFAULT_LONG_TURN_THRESHOLD_MS;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     try {
       chmodSync(this.dir, 0o700);
@@ -377,12 +382,11 @@ export class NotifyStore {
     const row = this.db
       .prepare('SELECT prefs_json FROM user_preferences WHERE principal_id=?')
       .get(principalId) as { prefs_json?: string } | undefined;
-    if (!row?.prefs_json) return defaultNotifyPreferences(this.defaultThresholdMs);
+    if (!row?.prefs_json) return defaultNotifyPreferences();
     try {
-      const parsed = JSON.parse(row.prefs_json) as NotifyPreferencesPatch;
-      return mergeNotifyPreferences(defaultNotifyPreferences(this.defaultThresholdMs), parsed);
+      return parsePreferences(row.prefs_json);
     } catch {
-      return defaultNotifyPreferences(this.defaultThresholdMs);
+      return defaultNotifyPreferences();
     }
   }
 
@@ -447,10 +451,7 @@ export class NotifyStore {
     for (const row of rows) {
       try {
         const subject = normalizeBackgroundSubject(JSON.parse(row.subject_json) as PluginSubject);
-        const prefs = mergeNotifyPreferences(
-          defaultNotifyPreferences(this.defaultThresholdMs),
-          JSON.parse(row.prefs_json) as NotifyPreferencesPatch,
-        );
+        const prefs = parsePreferences(row.prefs_json);
         out.push({ principalId: row.principal_id, subject, preferences: prefs });
       } catch {
         /* ignore malformed row */

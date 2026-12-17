@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { defaultHttpInstance } from '@larksuiteoapi/node-sdk';
@@ -27,6 +28,8 @@ import type {
 } from '@ai-pier/core/plugin';
 import {
   buildQuestionCard,
+  extractTurnFinalText,
+  notifyDatabase,
   notifyPrincipalKey,
   registerNotifyServer,
   resolveUnsupportedEnvProxy,
@@ -347,14 +350,14 @@ async function createHarness(opts: HarnessOptions = {}) {
 
   let eventCursor = 0;
   async function emitBatch(
-    events: Array<Omit<PierEvent, 'cursor' | 'observedAt' | 'agent'>>,
+    events: Array<Omit<PierEvent, 'cursor' | 'observedAt' | 'agent'> & { observedAt?: string }>,
     reset = false,
   ) {
     const fullEvents: PierEvent[] = events.map((e) => ({
       ...e,
       cursor: ++eventCursor,
       agent: 'codex',
-      observedAt: new Date(opts.now ? opts.now() : Date.now()).toISOString(),
+      observedAt: e.observedAt ?? new Date(opts.now ? opts.now() : Date.now()).toISOString(),
     }));
     const batch: PluginEventBatch = {
       epoch: 'epoch-1',
@@ -391,6 +394,9 @@ async function createHarness(opts: HarnessOptions = {}) {
     eventWatchers,
     emitBatch,
     setWorkspaceRole,
+    setGroupingPlugin(sessionGroupingPluginId?: string) {
+      workspace = { ...workspace, sessionGroupingPluginId };
+    },
     async cleanup() {
       await handle.close();
       await app.close();
@@ -422,7 +428,283 @@ function makeDetail(
   };
 }
 
-test('120s exact boundary, ordinary waiting-input & reviewing suppression, and startup reset safety', async (t) => {
+test('extractTurnFinalText selects only persisted, visible answer fragments of one turn', () => {
+  const part = {
+    role: 'assistant',
+    turnId: 't',
+    phase: 'final_answer',
+    sourceMessageId: 'a',
+  } as const;
+  const messages: Detail['messages'] = [
+    { ...part, id: '1', sourceMessageId: 'older', text: 'superseded answer' },
+    { ...part, id: '2', text: '**one**' },
+    { ...part, id: '3', text: 'two' },
+    { ...part, id: '4', text: 'progress', phase: 'commentary' },
+    { ...part, id: '5', text: '   ' },
+    { ...part, id: '6', role: 'tool', text: 'tool output' },
+    {
+      ...part,
+      id: '7',
+      text: 'internal',
+      presentation: { kind: 'notice', title: 'error', status: 'failed' },
+    },
+    { ...part, id: '8', sourceMessageId: 'live', text: 'stream', provisional: true },
+    { ...part, id: '9', turnId: 'other', text: 'another turn' },
+  ];
+  assert.equal(extractTurnFinalText(messages, 't'), '**one**\n\ntwo');
+  assert.equal(extractTurnFinalText(messages.slice(3), 't'), undefined);
+  assert.equal(extractTurnFinalText(messages, 'missing'), undefined);
+
+  // Multi-exchange turn: a wakeup after an earlier final_answer opens a new exchange;
+  // prefer the last exchange's unphased reply and never fall back to an earlier exchange.
+  const wakeupMessages: Detail['messages'] = [
+    { id: 'u1', role: 'user', turnId: 't-wake', text: 'Run build' },
+    {
+      id: 'a1',
+      role: 'assistant',
+      turnId: 't-wake',
+      phase: 'final_answer',
+      text: '构建已启动',
+    },
+    {
+      id: 'tool1',
+      role: 'assistant',
+      turnId: 't-wake',
+      text: '',
+      presentation: { kind: 'tool', name: 'bash', status: 'completed' },
+    },
+    { id: 'a2', role: 'assistant', turnId: 't-wake', text: '构建已完成' },
+  ];
+  assert.equal(extractTurnFinalText(wakeupMessages, 't-wake'), '构建已完成');
+  const wakeupCommentaryOnly: Detail['messages'] = [
+    ...wakeupMessages.slice(0, 3),
+    { id: 'c2', role: 'assistant', turnId: 't-wake', phase: 'commentary', text: '等待中' },
+  ];
+  assert.equal(extractTurnFinalText(wakeupCommentaryOnly, 't-wake'), undefined);
+});
+
+function bindFeishu(store: NotifyRuntimeHandle['store'], id = 'admin') {
+  const subject: PluginSubject = { id, role: id === 'admin' ? 'admin' : 'user' };
+  const { code } = store.createFeishuPairCode(notifyPrincipalKey(subject), subject);
+  const result = store.redeemFeishuPairCode(code, {
+    appId: 'cli',
+    tenantKey: 'tenant',
+    openId: id,
+  });
+  assert.ok(result.ok);
+}
+
+async function checkCardReply(
+  h: Awaited<ReturnType<typeof createHarness>>,
+  messageId: string,
+  sessionId: string,
+) {
+  await h.transports[0]!.handlers!.onInboundMessage({
+    app_id: 'cli',
+    tenant_key: 'tenant',
+    sender: { sender_type: 'user', sender_id: { open_id: 'admin' } },
+    message: {
+      message_id: 'reply-' + messageId,
+      parent_id: messageId,
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'continue' }),
+    },
+  });
+  const { input } = h.requestAsCalls.at(-1)!;
+  assert.equal(input.origin, 'human');
+  assert.equal(input.method, 'POST');
+  assert.equal(input.url, `/api/sessions/${encodeURIComponent(sessionId)}/messages`);
+}
+
+test('terminal cards use the active Matters role per principal and batch, failing closed', async (t) => {
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    async requestAsHandler(subject, { url }) {
+      if (url === '/api/attention') return { items: [] };
+      if (url.endsWith('/messages')) return {};
+      const sessionId = decodeURIComponent(url.split('/sessions/')[1]!.split(/[/?]/)[0]!);
+      if (url.endsWith('/role')) {
+        if (sessionId === '403' || sessionId === '404' || sessionId === '500') {
+          throw new PierError('request_failed', 'role unavailable', Number(sessionId));
+        }
+        if (sessionId === 'sub-coord') return { role: 'coordinator', delegated: true };
+        if (subject.id === 'other') return { role: 'member' };
+        return { role: sessionId === 'main:id' ? 'coordinator' : sessionId };
+      }
+      const detail = makeDetail(sessionId, 'idle', {
+        turns: [
+          { id: 'matters', status: 'completed' },
+          { id: 'matters-next', status: 'completed' },
+          { id: 'failed', status: 'failed' },
+        ],
+        messages: [
+          { id: 'a', role: 'assistant', turnId: 'matters', text: 'FIRST_ANSWER' },
+          { id: 'b', role: 'assistant', turnId: 'matters-next', text: 'SECOND_ANSWER' },
+        ],
+      });
+      if (sessionId === 'hidden') detail.session.visibility = 'hidden';
+      if (sessionId === 'temp') detail.session.ephemeral = true;
+      return detail;
+    },
+  });
+  t.after(() => h.cleanup());
+  bindFeishu(h.handle.store);
+  bindFeishu(h.handle.store, 'other');
+  const cards = h.transports[0]!.sentCards;
+  const sessionIds = [
+    'main:id',
+    'standalone',
+    'sub-coord',
+    'member',
+    'unknown',
+    'hidden',
+    'temp',
+    '403',
+    '404',
+    '500',
+  ];
+  for (const plugin of ['matters', 'matters-next']) {
+    h.setGroupingPlugin(plugin);
+    const before = cards.length;
+    const event = { type: 'turn.completed', source: 'native', turnId: plugin } as const;
+    await h.emitBatch([
+      ...sessionIds.map((sessionId) => ({ ...event, sessionId })),
+      { ...event, sessionId: 'main:id', type: 'turn.failed', turnId: 'failed-' + plugin },
+    ]);
+    const calls = h.requestAsCalls.filter(({ input }) => input.url.startsWith(`/api/${plugin}/`));
+    const mainCalls = calls.filter(
+      ({ input }) => input.url === `/api/${plugin}/sessions/main%3Aid/role`,
+    );
+    assert.deepEqual(mainCalls.map(({ subject }) => subject.id).sort(), ['admin', 'other']);
+    assert.ok(calls.every(({ input }) => input.origin === 'automation' && input.method === 'GET'));
+    assert.ok(!calls.some(({ input }) => /\/(hidden|temp)\//.test(input.url)));
+    for (const status of [403, 404, 500]) {
+      assert.ok(calls.some(({ input }) => input.url.endsWith(`/${status}/role`)));
+    }
+    const sent = cards.slice(before);
+    assert.deepEqual(
+      sent.map((c) => c.openId),
+      ['admin', 'admin', 'admin'],
+    );
+    const answer = plugin === 'matters' ? /FIRST_ANSWER/ : /SECOND_ANSWER/;
+    assert.match(JSON.stringify(sent[0]!.card), /主控会话已回复/);
+    assert.match(JSON.stringify(sent[0]!.card), answer);
+    assert.match(JSON.stringify(sent[1]!.card), /会话已回复/);
+    assert.match(JSON.stringify(sent[1]!.card), answer);
+    assert.doesNotMatch(JSON.stringify(sent[1]!.card), /主控/);
+    assert.match(JSON.stringify(sent[2]!.card), /主控任务执行失败/);
+    assert.doesNotMatch(JSON.stringify(sent[2]!.card), /_ANSWER/);
+    await checkCardReply(h, sent[0]!.messageId, 'main:id');
+  }
+
+  h.setGroupingPlugin(undefined);
+  const before = cards.length;
+  await h.emitBatch([
+    { type: 'turn.failed', sessionId: 'standalone', source: 'native', turnId: 'failed' },
+  ]);
+  assert.equal(cards.length, before + 2);
+  assert.doesNotMatch(JSON.stringify(cards.slice(before)), /_ANSWER|主控/);
+  assert.match(JSON.stringify(cards.at(-1)!.card), /执行失败/);
+});
+
+test('terminal answers stay out of SQLite and logs even when the transport echoes a card', async (t) => {
+  const logs: unknown[] = [];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    log: (...args) => logs.push(args),
+  });
+  const { store } = h.handle;
+  const db = new DatabaseSync(join(store.dir, notifyDatabase), { readOnly: true });
+  t.after(async () => {
+    db.close();
+    await h.cleanup();
+  });
+  bindFeishu(store);
+  const sessionId = 'private';
+  const detail = makeDetail(sessionId, 'idle', {
+    turns: [
+      { id: 'ok', status: 'completed' },
+      { id: 'error', status: 'completed' },
+    ],
+    messages: [
+      { id: '1', role: 'assistant', turnId: 'ok', text: 'PRIVATE_ANSWER_1' },
+      { id: '2', role: 'assistant', turnId: 'error', text: 'PRIVATE_ANSWER_2' },
+    ],
+  });
+  h.detailsBySession.set(sessionId, detail);
+  const event = { source: 'native', sessionId, type: 'turn.completed' } as const;
+  await h.emitBatch([{ ...event, turnId: 'ok' }]);
+  const transport = h.transports[0]!;
+  assert.match(JSON.stringify(transport.sentCards), /PRIVATE_ANSWER_1/);
+  transport.sendCard = async (_openId, card) => {
+    throw new Error(JSON.stringify(card));
+  };
+  await h.emitBatch([{ ...event, turnId: 'error' }]);
+  assert.deepEqual(store.deliveryStats('local:admin'), { sent: 1, failed: 1, suppressed: 0 });
+  const deliveries = db.prepare('SELECT * FROM deliveries').all();
+  const marks = db.prepare('SELECT * FROM dedupe_marks').all();
+  assert.doesNotMatch(JSON.stringify({ logs, deliveries, marks }), /PRIVATE_ANSWER/);
+});
+
+test('Matters Next escalations bind replies to the child without creating legacy actions', async (t) => {
+  const h = await createHarness({ feishuAppId: 'cli', feishuAppSecret: 'test' });
+  const { store } = h.handle;
+  const db = new DatabaseSync(join(store.dir, notifyDatabase), { readOnly: true });
+  t.after(async () => {
+    db.close();
+    await h.cleanup();
+  });
+  bindFeishu(store);
+  const cards = h.transports[0]!.sentCards;
+  const at = new Date().toISOString();
+  const next = {
+    id: 'next',
+    source: 'matters-next',
+    reason: 'needs-human',
+    severity: 'urgent',
+    title: 'Choose release',
+    summary: 'Check rollout',
+    sessionId: 'child',
+    resourceId: 'del',
+    metadata: { escalationRevision: 2, matterTitle: 'Project', options: ['Ship', 'Hold'] },
+    at,
+  } as const;
+  const snapshot: AttentionSnapshot = { generatedAt: at, total: 1, items: [next], dismissals: {} };
+  h.setAttention(snapshot);
+  const event = { source: 'plugin', resourceId: 'del', sessionId: 'child' } as const;
+  await h.emitBatch([{ ...event, type: 'plugin.matters.delegation.escalated' }]);
+  assert.equal(cards.length, 0);
+  await h.emitBatch([{ ...event, type: 'plugin.matters-next.delegation.escalated' }]);
+  assert.equal(cards.length, 1);
+  const json = JSON.stringify(cards[0]!.card);
+  for (const text of [
+    'Project',
+    'Choose release',
+    'Check rollout',
+    'Ship',
+    'Hold',
+    '回复此卡片话题',
+  ]) {
+    assert.ok(json.includes(text));
+  }
+  assert.doesNotMatch(json, /"button"|actionId/);
+  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:matters-next:del:2'));
+  await checkCardReply(h, cards[0]!.messageId, 'child');
+  snapshot.items = [{ ...next, metadata: { ...next.metadata, escalationRevision: 3 } }];
+  await h.emitBatch([], true);
+  assert.equal(cards.length, 2);
+  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:matters-next:del:3'));
+  assert.equal(db.prepare('SELECT count(*) AS n FROM feishu_actions').get()!.n, 0);
+  snapshot.items = [{ ...next, source: 'matters' }];
+  await h.emitBatch([{ ...event, type: 'plugin.matters.delegation.escalated' }]);
+  assert.ok(store.hasDedupeMark('local:admin', 'escalation', 'escalation:del:2'));
+  assert.match(JSON.stringify(cards.at(-1)!.card), /"button"/);
+});
+
+test('terminal Web Push privacy, ordinary waiting-input & reviewing suppression, and reset safety', async (t) => {
   const h = await createHarness();
   t.after(() => h.cleanup());
 
@@ -441,41 +723,50 @@ test('120s exact boundary, ordinary waiting-input & reviewing suppression, and s
   });
   assert.equal(subRes.statusCode, 200);
 
-  // 1) Long-turn exact 120000ms boundary must NOT push; 120001ms MUST push; missing duration must NOT push.
-  h.detailsBySession.set(
-    's-turn',
-    makeDetail('s-turn', 'idle', {
-      turns: [
-        { id: 't-exact', status: 'completed', durationMs: 120_000 },
-        { id: 't-over', status: 'completed', durationMs: 120_001 },
-        {
-          id: 't-failed-ts',
-          status: 'failed',
-          startedAt: '2026-12-16T10:00:00.000Z',
-          completedAt: '2026-12-16T10:02:05.000Z',
-        },
-        { id: 't-missing-dur', status: 'completed' },
-      ],
-    }),
+  const sessionId = 's-turn';
+  const detail = makeDetail(sessionId, 'idle', {
+    turns: [
+      { id: 'done', status: 'completed', durationMs: 1 },
+      { id: 'empty', status: 'completed' },
+      { id: 'failed', status: 'failed' },
+      { id: 'live', status: 'running' },
+    ],
+    messages: [
+      { id: 'a', turnId: 'done', role: 'assistant', text: 'PRIVATE_ANSWER' },
+      { id: 'b', turnId: 'live', role: 'assistant', text: 'unfinished' },
+      { id: 'c', turnId: 'missing', role: 'assistant', text: 'missing turn summary' },
+    ],
+  });
+  detail.session.device = { name: 'PRIVATE_DEVICE', id: 'dev', online: true };
+  h.detailsBySession.set(sessionId, detail);
+  const done = { type: 'turn.completed', sessionId, turnId: 'done', source: 'native' } as const;
+  await h.emitBatch([done], true);
+  await h.emitBatch([
+    { ...done, turnId: 'empty' },
+    { ...done, turnId: 'missing' },
+    { ...done, turnId: 'live' },
+    { ...done, type: 'turn.failed', turnId: 'live' },
+    { ...done, type: 'turn.interrupted' },
+  ]);
+  assert.equal(h.sentWebPushes.length, 0);
+  await h.emitBatch([done, { ...done, type: 'turn.failed', turnId: 'failed' }]);
+  await h.emitBatch([done]);
+  assert.equal(h.sentWebPushes.length, 2);
+  for (const { payload } of h.sentWebPushes) {
+    assert.equal(JSON.parse(payload).category, 'turn_terminal');
+    assert.doesNotMatch(payload, /PRIVATE_|Session s-turn|finalText/);
+  }
+  assert.match(h.sentWebPushes[0]!.payload, /已回复/);
+  assert.match(h.sentWebPushes[1]!.payload, /执行失败/);
+  assert.ok(
+    h.handle.store.hasDedupeMark('local:admin', 'turn_terminal', 'turn_terminal:s-turn:done'),
   );
-
-  await h.emitBatch([
-    { type: 'turn.completed', sessionId: 's-turn', turnId: 't-exact', source: 'native' },
-    { type: 'turn.completed', sessionId: 's-turn', turnId: 't-missing-dur', source: 'native' },
-  ]);
-  assert.equal(h.sentWebPushes.length, 0, 'exact 120000ms and missing duration must not push');
-
-  await h.emitBatch([
-    { type: 'turn.completed', sessionId: 's-turn', turnId: 't-over', source: 'native' },
-    { type: 'turn.failed', sessionId: 's-turn', turnId: 't-failed-ts', source: 'native' },
-  ]);
-  assert.equal(h.sentWebPushes.length, 2, '120001ms completed and 125000ms failed must push');
-
-  // Re-emitting duplicate turn.completed must be deduped.
-  await h.emitBatch([
-    { type: 'turn.completed', sessionId: 's-turn', turnId: 't-over', source: 'native' },
-  ]);
-  assert.equal(h.sentWebPushes.length, 2, 'duplicate turnId must be deduped');
+  assert.ok(
+    h.requestAsCalls.some(
+      ({ input }) => input.url === '/api/sessions/s-turn?turns=4&toolBodies=on-demand',
+    ),
+  );
+  assert.ok(!h.requestAsCalls.some(({ input }) => input.url.endsWith('/role')));
 
   // 2) Ordinary waiting-input (no pendingQuestions) must NOT push; running with pendingQuestions MUST push.
   h.detailsBySession.set('s-wait', makeDetail('s-wait', 'waiting-input', { pendingQuestions: [] }));
@@ -593,7 +884,32 @@ test('120s exact boundary, ordinary waiting-input & reviewing suppression, and s
   );
 });
 
-test('multi-user multi-tab in-view presence silences only active viewer and never back-pushes after leave', async (t) => {
+test('stored notification preferences retain an opt-out and prefer an explicit terminal setting', async (t) => {
+  const h = await createHarness({ initialRole: 'node' });
+  const { store } = h.handle;
+  const db = new DatabaseSync(join(store.dir, notifyDatabase));
+  t.after(async () => {
+    db.close();
+    await h.cleanup();
+  });
+  const subject = { id: 'user-a', role: 'user' } as const;
+  const key = notifyPrincipalKey(subject);
+  store.touchSubject(subject);
+  assert.equal(store.getPreferences(key).categories.turn_terminal, true);
+
+  const update = db.prepare('UPDATE user_preferences SET prefs_json=? WHERE principal_id=?');
+  update.run(JSON.stringify({ categories: { long_turn: false } }), key);
+  const migrated = store.getPreferences(key);
+  assert.equal(migrated.categories.turn_terminal, false);
+  assert.ok(!('long_turn' in migrated.categories));
+  assert.deepEqual(store.listPrincipals()[0]!.preferences, migrated);
+
+  update.run(JSON.stringify({ categories: { long_turn: false, turn_terminal: true } }), key);
+  assert.equal(store.getPreferences(key).categories.turn_terminal, true);
+  assert.equal(store.listPrincipals()[0]!.preferences.categories.turn_terminal, true);
+});
+
+test('any active Pier tab silences all sessions for its owner until blur or expiry, with no backfill', async (t) => {
   let clock = 1_700_000_000_000;
   const h = await createHarness({ now: () => clock, presenceTtlMs: 45_000 });
   t.after(() => h.cleanup());
@@ -617,97 +933,51 @@ test('multi-user multi-tab in-view presence silences only active viewer and neve
   await regSub('user-a', 'sub-user-a');
   await regSub('user-b', 'sub-user-b');
 
-  // User A views s-1 in two tabs; User B is not viewing s-1.
-  for (const tabId of ['tab-1', 'tab-2']) {
+  const userAKey = notifyPrincipalKey({ id: 'user-a', role: 'user' });
+  async function report(tabId: string, active: boolean) {
     const r = await h.app.inject({
       method: 'POST',
       url: '/api/notify/presence',
       headers: { 'x-test-principal': 'user-a', 'x-test-role': 'user' },
-      payload: { tabId, sessionId: 's-1', active: true },
+      payload: { tabId, active },
     });
     assert.equal(r.statusCode, 200);
   }
 
-  h.detailsBySession.set('s-1', makeDetail('s-1', 'waiting-approval'));
-  h.approvalsBySession.set('s-1', [
-    {
-      key: 'ap-1',
-      title: 'Run tests',
-      description: 'Run npm test',
-      choices: ['accept', 'decline'],
-    },
-  ]);
+  async function approvalRecipients(sessionId: string, key: string) {
+    const before = h.sentWebPushes.length;
+    h.detailsBySession.set(sessionId, makeDetail(sessionId, 'waiting-approval'));
+    h.approvalsBySession.set(sessionId, [
+      { key, title: 'Run tests', description: 'Run npm test', choices: ['accept', 'decline'] },
+    ]);
+    await h.emitBatch([{ type: 'approval.requested', sessionId, source: 'native' }]);
+    return h.sentWebPushes
+      .slice(before)
+      .map((p) => p.subscription.endpoint.split('/').at(-1))
+      .sort();
+  }
 
-  await h.emitBatch([{ type: 'approval.requested', sessionId: 's-1', source: 'native' }]);
-  // User A silenced, User B pushed!
-  assert.equal(h.sentWebPushes.length, 1);
-  assert.ok(h.sentWebPushes[0]!.subscription.endpoint.endsWith('sub-user-b'));
+  await report('home', true);
+  await report('settings', true);
+  assert.deepEqual(h.handle.presence.activeTabsFor(userAKey), ['home', 'settings']);
+  assert.deepEqual(await approvalRecipients('s-1', 'ap-1'), ['sub-user-b']);
+  await report('home', false);
+  assert.deepEqual(h.handle.presence.activeTabsFor(userAKey), ['settings']);
+  assert.deepEqual(await approvalRecipients('s-2', 'ap-2'), ['sub-user-b']);
 
-  // Closing only tab-1 keeps s-1 silenced for User A because tab-2 is still active on s-1.
-  await h.app.inject({
-    method: 'POST',
-    url: '/api/notify/presence',
-    headers: { 'x-test-principal': 'user-a', 'x-test-role': 'user' },
-    payload: { tabId: 'tab-1', sessionId: null, active: false },
-  });
-  h.approvalsBySession.set('s-1', [
-    {
-      key: 'ap-1',
-      title: 'Run tests',
-      description: 'Run npm test',
-      choices: ['accept', 'decline'],
-    },
-    { key: 'ap-2', title: 'Build app', description: 'Run build', choices: ['accept', 'decline'] },
-  ]);
-  await h.emitBatch([{ type: 'approval.requested', sessionId: 's-1', source: 'native' }]);
-  assert.equal(
-    h.sentWebPushes.length,
-    2,
-    'only user-b should receive ap-2 while user-a tab-2 is active',
-  );
-  assert.ok(h.sentWebPushes[1]!.subscription.endpoint.endsWith('sub-user-b'));
+  await report('settings', false);
+  assert.equal(h.handle.presence.isActive(userAKey), false);
+  assert.deepEqual(await approvalRecipients('s-1', 'ap-1'), []);
+  assert.deepEqual(await approvalRecipients('s-2', 'ap-2'), []);
+  assert.deepEqual(await approvalRecipients('s-1', 'ap-3'), ['sub-user-a', 'sub-user-b']);
 
-  // Blur / leave tab-2: previously silenced ap-1 & ap-2 must NEVER be back-pushed,
-  // while a new approval ap-3 DOES reach User A.
-  await h.app.inject({
-    method: 'POST',
-    url: '/api/notify/presence',
-    headers: { 'x-test-principal': 'user-a', 'x-test-role': 'user' },
-    payload: { tabId: 'tab-2', sessionId: null, active: false },
-  });
-  h.approvalsBySession.set('s-1', [
-    {
-      key: 'ap-1',
-      title: 'Run tests',
-      description: 'Run npm test',
-      choices: ['accept', 'decline'],
-    },
-    { key: 'ap-2', title: 'Build app', description: 'Run build', choices: ['accept', 'decline'] },
-    { key: 'ap-3', title: 'Deploy', description: 'Deploy release', choices: ['accept', 'decline'] },
-  ]);
-  await h.emitBatch([{ type: 'approval.requested', sessionId: 's-1', source: 'native' }]);
-  // ap-3 delivered to both user-a and user-b (total +2 = 4), ap-1/ap-2 never back-pushed!
-  assert.equal(h.sentWebPushes.length, 4);
-  const endpointsForAp3 = h.sentWebPushes
-    .slice(2)
-    .map((p) => p.subscription.endpoint)
-    .sort();
-  assert.deepEqual(endpointsForAp3, [
-    'https://fcm.googleapis.com/fcm/send/sub-user-a',
-    'https://fcm.googleapis.com/fcm/send/sub-user-b',
-  ]);
-
-  // Verify TTL expiration (45s) automatically clears stale presence.
-  await h.app.inject({
-    method: 'POST',
-    url: '/api/notify/presence',
-    headers: { 'x-test-principal': 'user-a', 'x-test-role': 'user' },
-    payload: { tabId: 'tab-ttl', sessionId: 's-1', active: true },
-  });
-  const userAKey = notifyPrincipalKey({ id: 'user-a', role: 'user' });
-  assert.equal(h.handle.presence.isViewing(userAKey, 's-1'), true);
-  clock += 45_001;
-  assert.equal(h.handle.presence.isViewing(userAKey, 's-1'), false);
+  await report('home', true);
+  clock += 44_999;
+  assert.deepEqual(await approvalRecipients('s-2', 'ap-4'), ['sub-user-b']);
+  clock += 1;
+  assert.deepEqual(h.handle.presence.activeTabsFor(userAKey), []);
+  assert.deepEqual(await approvalRecipients('s-2', 'ap-4'), []);
+  assert.deepEqual(await approvalRecipients('s-2', 'ap-5'), ['sub-user-a', 'sub-user-b']);
 });
 
 test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, approval guard, Matters resolve, and thread/DM routing', async (t) => {
@@ -1246,8 +1516,13 @@ test('Hub <-> Node role guard starts/stops event watcher and Feishu WSClient cle
   assert.equal(h.eventWatchers.size, 0);
   assert.equal(h.transports.length, 0);
 
-  // Switch node -> hub: starts Feishu WSClient and event watcher.
+  // A previous Hub cursor must not backfill terminal events on activation.
+  h.handle.store.setWatchCursor('epoch-1', 10);
   await h.setWorkspaceRole('hub');
+  const { options } = [...h.eventWatchers][0]!;
+  assert.equal(options.after, undefined);
+  assert.ok(options.types.includes('plugin.matters-next.delegation.escalated'));
+  assert.ok(!options.types.includes('turn.interrupted'));
   assert.equal(h.handle.router.isHubActive(), true);
   assert.equal(h.eventWatchers.size, 1);
   assert.equal(h.transports.length, 1);
@@ -1944,7 +2219,7 @@ test('deferred startup reconcile prevents Fastify plugin boot deadlock when subs
   assert.equal(pushes.length, 1);
 });
 
-test('security & concurrency regression guards: logger redaction, endpoint takeover, payload scrubbing, Hub->Node in-flight abort, Feishu code!=0, ack decoupling, session.discovered, Matter validation, dual thread.top, CLI choices', async (t) => {
+test('security & concurrency regression guards: logger redaction, endpoint takeover, payload scrubbing, Hub->Node in-flight abort, Feishu code!=0, ack decoupling, session.discovered, Matter validation, CLI choices', async (t) => {
   const {
     APPROVAL_DESCRIPTION_MAX_CHARS,
     DEFAULT_WEB_PUSH_TIMEOUT_MS,
@@ -1953,7 +2228,6 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
     createSanitizedLarkLogger,
   } = await import('../src/index.ts');
   const { registerCli } = await import('../src/cli.ts');
-  const { createThreadPresenceSlot } = await import('../src/web/presence-slot.ts');
   const { Command } = await import('commander');
 
   // 1) Sanitized Feishu SDK logger never leaks app_secret, AxiosError config.data, or Bearer tokens.
@@ -2126,7 +2400,8 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
   h.detailsBySession.set(
     's-disc-idle',
     makeDetail('s-disc-idle', 'idle', {
-      turns: [{ id: 't-old', status: 'completed', durationMs: 500_000 }],
+      turns: [{ id: 't-old', status: 'completed' }],
+      messages: [{ id: 'm-old', turnId: 't-old', role: 'assistant', text: 'old answer' }],
     }),
   );
   await h.emitBatch([
@@ -2298,60 +2573,71 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
     'in-flight batch must NOT send Feishu after Hub -> Node switch',
   );
   assert.equal(h.transports.length, 1, 'Node switch must NEVER recreate Feishu transport');
+});
 
-  // 6) Dual thread.top mounts sharing the same tabId use distinct instance keys so side blur does not clear main presence.
-  const presenceHost = {
-    async request<T>(path: string, init?: RequestInit): Promise<T> {
-      const res = await h.app.inject({
-        method: (init?.method as 'POST') ?? 'POST',
-        url: path,
-        headers: {
-          'x-test-principal': 'user-b',
-          'x-test-role': 'user',
-          'content-type': 'application/json',
-        },
-        payload: init?.body ? JSON.parse(String(init.body)) : undefined,
-      });
-      return res.json<T>();
+test('createAppPresenceTracker sends heartbeats only while visible and focused, and clears on dispose', async () => {
+  const { createAppPresenceTracker } = await import('../src/web/presence-slot.ts');
+  let visible = true;
+  let focused = true;
+  let heartbeat: (() => void) | undefined;
+  const listeners = new Map<string, () => void>();
+  const reports: unknown[] = [];
+  const tracker = createAppPresenceTracker(
+    {
+      async request<T>(_path: string, init?: RequestInit): Promise<T> {
+        reports.push(JSON.parse(String(init?.body)));
+        return {} as T;
+      },
     },
-  };
-  const fakeEnv = {
-    isDocumentVisible: () => true,
-    hasDocumentFocus: () => true,
-    addListener: () => () => {},
-    setInterval: () => setInterval(() => {}, 60_000).unref(),
-    clearInterval: (handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>),
-  };
-  const mountPresence = createThreadPresenceSlot(presenceHost, 'shared-browser-tab', fakeEnv);
-  const mainSlot = mountPresence(null, {
-    session: makeDetail('s-main', 'idle').session,
-    isActive: true,
-  });
-  const sideSlot = mountPresence(null, {
-    session: makeDetail('s-side', 'idle').session,
-    isActive: true,
-  });
-  await new Promise((r) => setTimeout(r, 20));
-  const userBKey = notifyPrincipalKey({ id: 'user-b', role: 'user' });
-  assert.notEqual(mainSlot.instanceKey, sideSlot.instanceKey);
-  assert.equal(h.handle.presence.isViewing(userBKey, 's-main'), true);
-  assert.equal(h.handle.presence.isViewing(userBKey, 's-side'), true);
+    'tab',
+    {
+      isDocumentVisible: () => visible,
+      hasDocumentFocus: () => focused,
+      addListener(target, event, fn) {
+        const key = `${target}.${event}`;
+        listeners.set(key, fn);
+        return () => listeners.delete(key);
+      },
+      setInterval(fn) {
+        heartbeat = fn;
+        return fn;
+      },
+      clearInterval(handle) {
+        assert.equal(handle, heartbeat);
+        heartbeat = undefined;
+      },
+    },
+  );
 
-  // Deactivating / disposing side thread must NOT clear main thread's presence.
-  sideSlot.update({ session: makeDetail('s-side', 'idle').session, isActive: false });
-  sideSlot.dispose();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h.handle.presence.isViewing(userBKey, 's-side'), false);
-  assert.equal(h.handle.presence.isViewing(userBKey, 's-main'), true);
-  mainSlot.dispose();
+  const active = { tabId: 'tab', active: true };
+  const inactive = { tabId: 'tab', active: false };
+  heartbeat!();
+  focused = false;
+  listeners.get('window.blur')!();
+  heartbeat!();
+  assert.deepEqual(reports, [active, active, inactive]);
+
+  focused = true;
+  listeners.get('window.focus')!();
+  visible = false;
+  listeners.get('document.visibilitychange')!();
+  heartbeat!();
+  assert.deepEqual(reports.slice(3), [active, inactive]);
+
+  visible = true;
+  listeners.get('document.visibilitychange')!();
+  tracker.dispose();
+  assert.deepEqual(reports.slice(5), [active, inactive]);
+  assert.equal(listeners.size, 0);
+  assert.equal(heartbeat, undefined);
 });
 
 test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing, all-4-card secret scrubbing, appId-scoped binding & SDK LoggerProxy arrays', async (t) => {
   const {
     buildApprovalCard,
     buildEscalationCard,
-    buildLongTurnCard,
     buildQuestionCard,
+    buildTurnTerminalCard,
     createSanitizedLarkLogger,
     normalizeBackgroundSubject,
   } = await import('../src/index.ts');
@@ -2621,9 +2907,16 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
       options: [`Approve ${secretBearer}`, 'Reject'],
     },
   });
-  const longTurnCard = buildLongTurnCard({
-    sessionTitle: `Long turn ${secretBearer} ${secretSk} ${secretGhp}`,
-    longTurn: { sessionId: 's4', turnId: 't4', status: 'completed', durationMs: 180_000 },
+  const turnTerminalCard = buildTurnTerminalCard({
+    sessionTitle: `Session ${secretBearer}`,
+    deviceName: `Device ${secretGhp}`,
+    turnTerminal: {
+      sessionId: 's4',
+      turnId: 't4',
+      status: 'completed',
+      role: 'coordinator',
+      finalText: `Answer ${secretSk}`,
+    },
   });
 
   for (const [label, card] of [
@@ -2631,7 +2924,7 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
     ['simpleQuestion', simpleQuestionCard],
     ['formQuestion', formQuestionCard],
     ['escalation', escalationCard],
-    ['longTurn', longTurnCard],
+    ['turnTerminal', turnTerminalCard],
   ] as const) {
     const json = JSON.stringify(card);
     assert.ok(!json.includes('secret_bearer_token_987654321'), `${label} card leaked Bearer token`);
@@ -2728,7 +3021,7 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
           data: { code: 99991663, msg: 'invalid app_secret REAL_APP_SECRET_DO_NOT_LOG' },
         },
       },
-      { code: 99991663, msg: 'invalid app_secret REAL_APP_SECRET_DO_NOT_LOG' },
+      { code: 99991663, msg: 'invalid card: PRIVATE_CONVERSATION_BODY' },
     ],
   ]);
   const serialized = JSON.stringify(sdkLogs);
@@ -2782,9 +3075,15 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
         options: ['Proceed'],
       },
     }),
-    buildLongTurnCard({
+    buildTurnTerminalCard({
       sessionTitle: sensitiveTitle,
-      longTurn: { sessionId: 's-sec', turnId: 't-sec', status: 'completed', durationMs: 90_000 },
+      turnTerminal: {
+        sessionId: 's-sec',
+        turnId: 't-sec',
+        status: 'completed',
+        role: 'standalone',
+        finalText: (sensitiveTitle + '\n').repeat(15),
+      },
     }),
   ];
   for (const card of secCards) {
@@ -2893,7 +3192,7 @@ test('Plan A hardening: zero unhandledRejection, SSO admin background narrowing,
     method: 'POST',
     url: '/api/notify/presence',
     headers: { 'x-test-principal': 'admin', 'x-test-role': 'admin' },
-    payload: { tabId: 'tab-local', sessionId: 's-1', active: true },
+    payload: { tabId: 'tab-local', active: true },
   });
   const extKey = notifyPrincipalKey({ id: 'admin', role: 'user' });
   const localKey = notifyPrincipalKey({ id: 'admin', role: 'admin' });
@@ -3236,4 +3535,163 @@ test('additional approval added while session stays waiting-approval triggers no
   ]);
   assert.equal(tr.sentCards.length, 2, 'second approval must be pushed without duplicating first');
   assert.ok(JSON.stringify(tr.sentCards[1]!.card).includes('Run second command'));
+});
+
+test('Feishu terminal cards fold long Markdown and truncate by serialized UTF-8 bytes', async () => {
+  const { buildTurnTerminalCard } = await import('../src/index.ts');
+  const render = (finalText: string) => {
+    const card = buildTurnTerminalCard({
+      sessionTitle: 'Review',
+      turnTerminal: {
+        sessionId: 's',
+        turnId: 't',
+        status: 'completed',
+        role: 'coordinator',
+        finalText,
+      },
+    });
+    assert.equal(card.schema, '2.0');
+    assert.deepEqual(card.config, {
+      wide_screen_mode: true,
+      update_multi: true,
+      enable_forward: false,
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(card), 'utf8') <= 22_000);
+    const { elements } = card.body as {
+      elements: Array<{
+        tag: string;
+        content: string;
+        expanded?: boolean;
+        elements?: Array<{ tag: string; content: string }>;
+      }>;
+    };
+    return elements;
+  };
+
+  const short = '**OK**\n'.repeat(11).padEnd(600, '文');
+  const direct = render(short);
+  assert.equal(direct.length, 3);
+  assert.deepEqual(direct[1], { tag: 'markdown', content: short });
+  for (const long of ['文'.repeat(601), '行\n'.repeat(12) + '结束']) {
+    const [, preview, panel] = render(long);
+    assert.equal(preview.tag, 'markdown');
+    assert.ok(preview.content.length < long.length);
+    assert.equal(panel.tag, 'collapsible_panel');
+    assert.equal(panel.expanded, false);
+    assert.deepEqual(panel.elements, [{ tag: 'markdown', content: long }]);
+  }
+
+  const notice = '\n\n> 回复内容较长，余下内容请在 Pier 查看。';
+  const line = JSON.stringify({ text: '中文🙂 and "quotes" and a backslash \\' }) + '\n';
+  const fenced = '```json\n' + line.repeat(1_000) + '```';
+  const clipped = render(fenced)[2].elements![0].content;
+  assert.ok(clipped.startsWith('```json\n' + line));
+  assert.ok(clipped.endsWith(line + '```' + notice));
+  assert.equal(clipped.match(/```/g)?.length, 2);
+
+  const singleLine = '中文"\\🙂'.repeat(6_000);
+  const unbroken = render(singleLine)[2].elements![0].content;
+  assert.ok(unbroken.endsWith(notice));
+  const prefix = unbroken.slice(0, -notice.length);
+  assert.ok(prefix.length > 600 && singleLine.startsWith(prefix));
+  assert.doesNotMatch(prefix, /[\uD800-\uDBFF]$/u);
+
+  const inlineSecret = 'EXAMPLE_ONLY_ordinary1234';
+  const querySecret = 'EXAMPLE_ONLY_second5678';
+  const hashSecret = 'ab#EXAMPLE_ONLY_hash9012';
+  const secretMarkdown =
+    'Run `API_KEY=' +
+    inlineSecret +
+    '` with {"password":"' +
+    hashSecret +
+    '"} and open [callback](https://example.com/cb?access_token=' +
+    inlineSecret +
+    '&api_key=' +
+    querySecret +
+    '#done).';
+  for (const body of [secretMarkdown, secretMarkdown + '\n' + '明细行\n'.repeat(15)]) {
+    const card = buildTurnTerminalCard({
+      sessionTitle: 'Credentials check',
+      turnTerminal: {
+        sessionId: 's-cred',
+        turnId: 't-cred',
+        status: 'completed',
+        role: 'standalone',
+        finalText: body,
+      },
+    });
+    const serialized = JSON.stringify(card);
+    assert.ok(!serialized.includes(inlineSecret), 'inline/query secret leaked in card');
+    assert.ok(!serialized.includes(querySecret), 'second query secret leaked in card');
+    assert.ok(!serialized.includes(hashSecret), 'quoted password containing # leaked in card');
+    assert.ok(
+      serialized.includes('`API_KEY=[REDACTED]`'),
+      'inline code backticks must be preserved',
+    );
+    assert.ok(
+      serialized.includes('\\"password\\":\\"[REDACTED]\\"'),
+      'quoted JSON password must preserve closing quote',
+    );
+    assert.ok(
+      serialized.includes(
+        '[callback](https://example.com/cb?access_token=[REDACTED]&api_key=[REDACTED]#done)',
+      ),
+      'markdown link and query delimiters must be preserved',
+    );
+  }
+});
+
+test('replayed remote terminal events from before Hub activation are ignored while live turns push', async (t) => {
+  let nowMs = 1_750_000_000_000;
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    now: () => nowMs,
+  });
+  t.after(() => h.cleanup());
+  bindFeishu(h.handle.store);
+
+  const remoteSessionId = 'device.00000000-0000-4000-8000-000000000001.codex.src.remote-1';
+  h.detailsBySession.set(
+    remoteSessionId,
+    makeDetail(remoteSessionId, 'idle', {
+      turns: [
+        { id: 't-offline', status: 'completed' },
+        { id: 't-live', status: 'completed' },
+      ],
+      messages: [
+        { id: 'm1', role: 'assistant', turnId: 't-offline', text: 'OFFLINE_HISTORICAL_REPLY' },
+        { id: 'm2', role: 'assistant', turnId: 't-live', text: 'LIVE_POST_RESTART_REPLY' },
+      ],
+    }),
+  );
+
+  // Simulate Node replaying an unacknowledged turn that completed 5s before Hub activated.
+  await h.emitBatch([
+    {
+      type: 'turn.completed',
+      sessionId: remoteSessionId,
+      turnId: 't-offline',
+      source: 'native',
+      observedAt: new Date(nowMs - 5_000).toISOString(),
+    },
+  ]);
+  const cards = h.transports[0]!.sentCards;
+  assert.equal(cards.length, 0, 'pre-activation replayed remote turn must never push');
+
+  // A live turn observed after Hub activation pushes normally.
+  nowMs += 2_000;
+  await h.emitBatch([
+    {
+      type: 'turn.completed',
+      sessionId: remoteSessionId,
+      turnId: 't-live',
+      source: 'native',
+      observedAt: new Date(nowMs).toISOString(),
+    },
+  ]);
+  assert.equal(cards.length, 1);
+  const json = JSON.stringify(cards[0]!.card);
+  assert.ok(json.includes('LIVE_POST_RESTART_REPLY'));
+  assert.ok(!json.includes('OFFLINE_HISTORICAL_REPLY'));
 });

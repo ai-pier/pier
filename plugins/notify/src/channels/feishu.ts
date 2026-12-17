@@ -23,8 +23,8 @@ import {
   buildActionStatusCard,
   buildApprovalCard,
   buildEscalationCard,
-  buildLongTurnCard,
   buildQuestionCard,
+  buildTurnTerminalCard,
   evaluateApprovalCardSafety,
   isSimpleSingleSelectQuestion,
   scrubSensitiveTokens,
@@ -263,7 +263,7 @@ function extractSafeOperation(obj: {
 /**
  * Build a sanitized logger for `@larksuiteoapi/node-sdk` (Client, WSClient, EventDispatcher).
  * Handles nested array envelopes passed by SDK's `LoggerProxy` & `formatErrors`, extracting only
- * operation path, HTTP status, business error code, and scrubbed summary text.
+ * operation path, HTTP status, business error code, and scrubbed WS connection summaries.
  * Never serializes raw AxiosError configs, request bodies (`app_secret`), headers, or message text.
  */
 export function createSanitizedLarkLogger(
@@ -327,8 +327,10 @@ export function createSanitizedLarkLogger(
     };
 
     visit(args, 0);
-    const uniqueParts = [...new Set(parts)];
-    const summary = uniqueParts.join(' | ').slice(0, 240) || 'sdk_event';
+    // API error messages can quote the rejected card, including the answer.
+    const summary = parts[0]?.startsWith('[ws]')
+      ? [...new Set(parts)].join(' | ').slice(0, 240)
+      : 'sdk_event';
     log(level, 'pier.notify.feishu.sdk', {
       summary,
       ...(operation !== undefined && { operation }),
@@ -883,23 +885,26 @@ export class FeishuChannel implements NotifyChannel {
         question: notification.question,
       });
     } else if (notification.category === 'escalation' && notification.escalation) {
-      const action = this.store.createFeishuAction({
-        principalId: notification.principalId,
-        appId: binding.appId,
-        tenantKey: binding.tenantKey,
-        openId: binding.openId,
-        kind: 'escalation',
-        sessionId: notification.sessionId,
-        payload: { escalation: notification.escalation },
-      });
-      card = buildEscalationCard({
-        actionId: action.actionId,
-        escalation: notification.escalation,
-      });
-    } else if (notification.category === 'long_turn' && notification.longTurn) {
-      card = buildLongTurnCard({
+      const { escalation } = notification;
+      if (escalation.source === 'matters-next') {
+        card = buildEscalationCard({ escalation });
+      } else {
+        const action = this.store.createFeishuAction({
+          principalId: notification.principalId,
+          appId: binding.appId,
+          tenantKey: binding.tenantKey,
+          openId: binding.openId,
+          kind: 'escalation',
+          sessionId: notification.sessionId,
+          payload: { escalation },
+        });
+        card = buildEscalationCard({ actionId: action.actionId, escalation });
+      }
+    } else if (notification.category === 'turn_terminal' && notification.turnTerminal) {
+      card = buildTurnTerminalCard({
         sessionTitle: notification.title,
-        longTurn: notification.longTurn,
+        deviceName: notification.deviceName,
+        turnTerminal: notification.turnTerminal,
       });
     } else {
       return { delivered: false, skipped: true };
@@ -914,7 +919,7 @@ export class FeishuChannel implements NotifyChannel {
         messageId: sent.messageId,
         rootId: sent.messageId,
         principalId: notification.principalId,
-        sessionId: notification.sessionId,
+        sessionId: notification.escalation?.childSessionId ?? notification.sessionId,
         category: notification.category,
       });
       return { delivered: true, externalMessageId: sent.messageId };
@@ -960,7 +965,7 @@ export class FeishuChannel implements NotifyChannel {
             text: {
               tag: 'lark_md',
               content:
-                '飞书长连接与交互卡片通道已连通。后续审批、多选题、事项升级与长任务完成将直达此处。',
+                '飞书长连接与交互卡片通道已连通。后续审批、多选题、事项升级与主控/独立会话最终回复将直达此处。',
             },
           },
           ...(sessionId
