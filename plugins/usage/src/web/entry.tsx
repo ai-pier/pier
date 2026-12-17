@@ -77,6 +77,7 @@ export function register(host: PierWebPluginHost) {
           <PierUsageSessionPane
             client={ctx.client}
             sessionId={ctx.sessionId}
+            showTitle={false}
             locale={ctx.locale}
             theme={ctx.theme}
             onOpenDashboard={() => host.openWorkspaceView('dashboard')}

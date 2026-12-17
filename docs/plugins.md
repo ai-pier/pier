@@ -52,6 +52,8 @@ pier matter list
 
 带 `server`、`web` 或 `node` 的插件变更后，若 `restartRequired: true`，请重启服务并刷新工作台、重新连接 MCP。前台进程需重新启动 `pier serve`。纯 CLI / Skill 插件立即生效（`restartRequired: false`）。用 `pier skill status` / `pier skill install` 检查或同步本地 Skill。升级时沿用原状态目录，插件会原地升级 `matters.sqlite`。卸载命令 `pier plugin remove matters` 移除登记并回收不再引用的 `<stateDir>/plugin-packages/install-*` 目录，保留业务数据和外部源码。
 
+`pier plugin add matters --upgrade` 和 `pier plugin add @ai-pier/plugin-matters --upgrade` 都会安装仓库的最新版，并将 `plugins.json` 中的 `source` 保存为不带版本的包名。若要固定版本，请显式指定，例如 `pier plugin add matters@0.13.2 --upgrade`。
+
 `pier plugin add <targets...>` 接受 npm 包名（可带版本）、本地压缩包、带 package.json 的目录或 ESM 文件。对单个目标可传 `--options '{"coalesceMs":250}'`。用 `--registry <url>` 指定私有或自定义 npm 仓库，`--upgrade` 重新安装；已保存的 `registry` 会持久化到 `plugins.json`，后续执行 `--upgrade` 时若未显式传 `--registry` 会自动沿用。`npm install` 失败时会输出脱敏后的关键诊断摘要（区分 401/403 私有源鉴权失败、404 包不存在与网络超时，绝不泄露 Token 或密码）。npm 包和压缩包安装在 `<stateDir>/plugin-packages/`，安装脚本禁用。目录和文件直接登记绝对入口路径。移除可传 ID 或路径。清单默认是 `<stateDir>/plugins.json`，可用绝对路径 `PIER_PLUGINS_CONFIG` 覆盖。最小清单如下。
 
 ```json

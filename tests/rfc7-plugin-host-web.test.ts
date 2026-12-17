@@ -11,6 +11,7 @@ import { chromium, type Page } from 'playwright';
 import type { NativeSession } from '../packages/core/src/index.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { createFilesPlugin } from '../plugins/files/src/index.ts';
+import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 import { createUsagePlugin } from '../plugins/usage/src/index.ts';
 
 const extension = `
@@ -19,6 +20,14 @@ export function register(host) {
   host.registerWorkspaceView({
     id:'board', title:'Board',
     mount(node, ctx) {node.textContent = 'Board ' + ctx.theme},
+  });
+  host.registerSlot('session.header.actions', node => {
+    const button = document.createElement('button');
+    button.className = 'icon-button';
+    button.dataset.testid = 'header-action';
+    button.textContent = '+';
+    node.append(button);
+    return () => button.remove();
   });
   host.registerSlot('settings.plugin', (node, ctx) => {
     const input = document.createElement('input');
@@ -67,11 +76,18 @@ async function consumer(framework: 'react' | 'vue') {
           appendComposerContext(payload) {window.drafts.push(payload)},
         };
         window.drafts = [];
-        const options = {actions, allowPlugins:['files','usage','probe']};
+        const options = {actions, allowPlugins:['files','usage','matters','probe']};
         const theme = new URLSearchParams(location.search).get('theme');
         const external = theme === 'dark' ? createPierWebPluginHost(client,options) : undefined;
         const provider = external ? {host:external} : {client,...options};
-        const pane = () => h(PierSidePane, external ? {pluginTabs:external.sidePaneTabs} : {});
+        const pane = (en, onClose) => {
+          if (en) return h(PierSidePane, {
+            onClose, theme, locale:'en',
+            tabs:[{id:'custom', title:'Review', subtitle:'Review',
+              actionButtons:[{id:'done', label:'Done', onClick:onClose}]}],
+          });
+          return h(PierSidePane, external ? {pluginTabs:external.sidePaneTabs} : {});
+        };
         const settings = (en) => h(PierPluginSlot, {
           name:'settings.plugin', pluginId:'probe', context:{isEn:en},
         });
@@ -98,8 +114,8 @@ async function consumer(framework: 'react' | 'vue') {
             const [en,setEn] = useState(false);
             window.pluginHost = usePierPluginHost();
             return h('div',{className:'layout'},h('header',null,
-              h('button',{onClick:()=>setEn(!en)},'Switch'),settings(en),tools(en)),
-              board(en), pane());
+              h('button',{className:'icon-button',onClick:()=>setEn(!en)},'Switch'),settings(en),tools(en)),
+              board(en), pane(en,()=>setEn(false)));
           }
           const root = createRoot(mount);
           root.render(h(StrictMode,null,h(PierPluginHost,provider,h(Body))));
@@ -112,8 +128,8 @@ async function consumer(framework: 'react' | 'vue') {
             return () => {
               window.pluginHost = host.value;
               return h('div',{class:'layout'},[
-                h('header',[h('button',{onClick:()=>en.value=!en.value},'Switch'),settings(en.value),tools(en.value)]),
-                board(en.value), pane(),
+                h('header',[h('button',{class:'icon-button',onClick:()=>en.value=!en.value},'Switch'),settings(en.value),tools(en.value)]),
+                board(en.value), pane(en.value,()=>en.value=false),
               ]);
             };
           }};
@@ -143,6 +159,78 @@ async function checkWidth(page: Page) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
 }
 
+async function checkHeaderActions(page: Page, theme: string) {
+  const tools = page.getByTestId('plugin-sidepane-tools-trigger');
+  await tools.waitFor();
+  assert.equal(
+    await tools.evaluate((el) => el.closest('[data-pier-theme]')?.getAttribute('data-pier-theme')),
+    theme,
+  );
+  const trigger = page.getByTestId('thread-matter-menu');
+  const initial = await trigger.evaluate((el) => {
+    const css = getComputedStyle(el);
+    return {
+      border: css.borderTopWidth,
+      style: css.borderTopStyle,
+      radius: parseFloat(css.borderRadius),
+      padding: [css.paddingTop, css.paddingRight, css.paddingBottom, css.paddingLeft],
+      alignment: [css.alignItems, css.justifyContent],
+      background: css.backgroundColor,
+      color: css.borderTopColor,
+    };
+  });
+  assert.equal(initial.border, '1px');
+  assert.equal(initial.style, 'solid');
+  assert.ok(initial.radius > 0);
+  assert.deepEqual(initial.padding, Array(4).fill('4px'));
+  assert.deepEqual(initial.alignment, ['center', 'center']);
+  assert.equal(
+    initial.background,
+    await tools.evaluate((el) => getComputedStyle(el).backgroundColor),
+  );
+  await trigger.hover();
+  const hover = await trigger.evaluate(async (el) => {
+    await Promise.all(el.getAnimations().map((animation) => animation.finished));
+    const css = getComputedStyle(el);
+    return { background: css.backgroundColor, color: css.borderTopColor };
+  });
+  assert.notEqual(initial.background, hover.background);
+  await tools.hover();
+  assert.equal(
+    hover.background,
+    await tools.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((animation) => animation.finished));
+      return getComputedStyle(el).backgroundColor;
+    }),
+  );
+  assert.notEqual(initial.color, hover.color);
+  await trigger.click();
+  const promote = page.getByTestId('thread-start-matter-coordinator');
+  await promote.waitFor();
+  const bounds = await promote.boundingBox();
+  assert.ok(
+    bounds && bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize()!.width,
+    JSON.stringify(bounds),
+  );
+  assert.equal(await promote.evaluate((el) => getComputedStyle(el).borderTopWidth), '0px');
+  await checkWidth(page);
+  await trigger.click();
+}
+
+async function checkUsageTab(page: Page) {
+  const pane = page.getByTestId('pier-side-pane');
+  await pane.getByTestId('pier-usage-sidepane').waitFor();
+  assert.ok(await pane.getByRole('tab', { name: '用量', exact: true }).isVisible());
+  assert.equal(await pane.getByText('用量', { exact: true }).count(), 1);
+  assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
+  assert.equal(await pane.locator('.pier-usage-sp-title').count(), 0);
+  assert.ok(await pane.getByTestId('usage-open-dashboard-btn').isVisible());
+  await pane.getByRole('button', { name: '刷新', exact: true }).click();
+  await checkWidth(page);
+  await pane.getByTestId('side-pane-tab-close').click();
+  await pane.waitFor({ state: 'detached' });
+}
+
 test(
   'React 19 and Vue 3 use authenticated subpath plugins, responsive tools, real usage and file draft actions',
   { timeout: 120_000 },
@@ -162,41 +250,46 @@ test(
       activity: { state: 'waiting-input' },
     };
     let sent = 0;
-    const hub = await createPierHub({
-      publicBasePath: '/pier-hub',
-      stateDir: join(dir, 'state'),
-      env: {},
-      plugins: [
-        createFilesPlugin(),
-        createUsagePlugin({
-          disableAutoDiscovery: true,
-          disableStartupScan: true,
-          runtimeRoots: [],
-        }),
-        { id: 'probe', protocolVersion: 1, name: 'Probe', web: { entryFile } },
-      ],
-      bindings: [
-        {
-          source: 'fixture',
-          adapter: {
-            agent: 'codex',
-            async list() {
-              return [native];
-            },
-            async lookup() {
-              return native;
-            },
-            async read() {
-              return { session: native, access: { mode: 'reply' }, messages: [] };
-            },
-            async send() {
-              sent++;
-              return { nativeId: native.nativeId };
+    const createHub = (mode: 'web' | 'embed') =>
+      createPierHub({
+        ...(mode === 'web'
+          ? { webRoot: resolve('apps/web/dist') }
+          : { publicBasePath: '/pier-hub' }),
+        stateDir: join(dir, mode),
+        env: {},
+        plugins: [
+          createFilesPlugin(),
+          createMattersPlugin(),
+          createUsagePlugin({
+            disableAutoDiscovery: true,
+            disableStartupScan: true,
+            runtimeRoots: [],
+          }),
+          { id: 'probe', protocolVersion: 1, name: 'Probe', web: { entryFile } },
+        ],
+        bindings: [
+          {
+            source: 'fixture',
+            adapter: {
+              agent: 'codex',
+              async list() {
+                return [native];
+              },
+              async lookup() {
+                return native;
+              },
+              async read() {
+                return { session: native, access: { mode: 'reply' }, messages: [] };
+              },
+              async send() {
+                sent++;
+                return { nativeId: native.nativeId };
+              },
             },
           },
-        },
-      ],
-    });
+        ],
+      });
+    const hub = await createHub('embed');
     t.after(() => hub.close());
     const session = (await hub.service.list()).sessions[0];
     const upstream = await hub.listen();
@@ -227,8 +320,8 @@ test(
           res.end(`<!doctype html><html lang="zh"><meta name="viewport" content="width=device-width">
           <link rel="stylesheet" href="/entry.css">
           <style>*{box-sizing:border-box}body{margin:0}.layout{display:flex;height:100vh}
-          header{display:flex;align-items:center;align-self:flex-start;gap:6px;flex:1;min-width:0;padding:8px}
-          header input{width:60px}</style>
+          .layout > header{display:flex;align-items:center;align-self:flex-start;gap:6px;flex:1;min-width:0;padding:8px}
+          header input{width:60px} .layout > header > button:first-child{border:3px solid purple}</style>
           <main id="app"></main><script>window.session=${JSON.stringify(session)}</script>
           <script type="module" src="/entry.js"></script>`);
         } else if (files.has(url.slice(1))) {
@@ -257,6 +350,16 @@ test(
           await tools.waitFor();
           const badge = page.getByTestId('pier-usage-badge');
           await badge.waitFor();
+          await checkHeaderActions(page, theme);
+          const custom = page.getByTestId('header-action');
+          assert.equal(await custom.evaluate((el) => getComputedStyle(el).paddingLeft), '4px');
+          assert.equal(await badge.evaluate((el) => getComputedStyle(el).borderRadius), '999px');
+          assert.equal(
+            await page
+              .getByText('Switch', { exact: true })
+              .evaluate((el) => getComputedStyle(el).borderLeftWidth),
+            '3px',
+          );
           const cookie = (await page.context().cookies()).find(
             (item) => item.name === 'pier_assets',
           );
@@ -275,7 +378,10 @@ test(
           assert.equal(await input.inputValue(), 'retained');
           await page.getByTestId('plugin-sidepane-trigger').waitFor();
           assert.equal(await tools.count(), 0);
-          await toggle.click();
+          const customBar = page.getByTestId('side-pane-action-bar');
+          await customBar.waitFor();
+          assert.equal(await customBar.getByTestId('side-pane-subtitle').count(), 0);
+          await customBar.getByRole('button', { name: 'Done' }).click();
           await tools.click();
           await checkWidth(page);
           const items = page.getByRole('menuitem');
@@ -283,6 +389,7 @@ test(
           await items.filter({ hasText: 'Notes' }).click();
           const pane = page.getByTestId('pier-side-pane');
           await pane.getByText('Notes ' + theme).waitFor();
+          assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
           await pane.getByText('Companion ' + session.id).waitFor();
           assert.equal(await pane.getAttribute('data-mode'), width === 390 ? 'drawer' : 'docked');
           assert.equal(await page.getByTestId('plugin-sidepane-tools-count').textContent(), '1');
@@ -291,6 +398,7 @@ test(
           await tools.click();
           await items.filter({ hasText: '文件' }).click();
           await page.getByTestId('files-tree-file-quote.txt').click();
+          assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
           await page.getByTestId('files-quote-btn').click();
           const drafts = await page.evaluate(
             () =>
@@ -315,14 +423,14 @@ test(
           }
           await close.click();
           await badge.click();
-          await page.getByTestId('pier-usage-sidepane').waitFor();
+          await checkUsageTab(page);
           await checkWidth(page);
           await page.evaluate(() => (window as unknown as { unmount(): void }).unmount());
           await page.waitForFunction(
             () => (window as unknown as { disposed: number }).disposed === 1,
           );
           if (theme === 'dark') {
-            assert.equal(await page.locator('link[data-pier-plugin]').count(), 2);
+            assert.equal(await page.locator('link[data-pier-plugin]').count(), 3);
             await page.evaluate(() =>
               (window as unknown as { pluginHost: { dispose(): void } }).pluginHost.dispose(),
             );
@@ -347,6 +455,28 @@ test(
           await page.close();
           t.diagnostic(`${framework} ${theme} ${width}px passed`);
         }
+      }
+    }
+    const web = await createHub('web');
+    t.after(() => web.close());
+    const origin = await web.listen();
+    const current = (await web.service.list()).sessions[0];
+    for (const theme of ['light', 'dark']) {
+      for (const width of [1440, 390]) {
+        const page = await browser.newPage({ viewport: { width, height: 844 } });
+        page.setDefaultTimeout(8000);
+        await page.addInitScript((value) => localStorage.setItem('ai-pier.theme', value), theme);
+        await page.goto(
+          origin + '/#token=' + web.masterToken + '&session=' + encodeURIComponent(current.id),
+        );
+        await checkHeaderActions(page, theme);
+        await page.getByTestId('pier-usage-badge').click();
+        await checkUsageTab(page);
+        await page.getByTestId('pier-usage-badge').click();
+        await page.getByTestId('usage-open-dashboard-btn').click();
+        await page.getByRole('heading', { name: '多通道 Token 用量看板' }).waitFor();
+        await page.close();
+        t.diagnostic(`web ${theme} ${width}px passed`);
       }
     }
     assert.equal(sent, 0);

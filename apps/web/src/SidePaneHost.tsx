@@ -266,10 +266,6 @@ export function SidePaneHost({
       tabs.push({
         id: entry.id,
         title: registered.tab.title,
-        subtitle: currentSession?.cwd
-          ? `${registered.tab.title} · ${currentSession.cwd}`
-          : registered.tab.title,
-        subtitleMono: false,
         icon: registered.tab.icon ?? 'puzzle',
         keepMounted: registered.tab.keepMounted,
         content: ({ isActive }) => (

@@ -36,7 +36,7 @@ export interface PierSidePaneAction {
 export interface PierSidePaneTabItem {
   id: string;
   title: string;
-  /** Full title or file path shown in Row 2 action bar. Defaults to `title`. */
+  /** Additional context or file path. Omitted when identical to the tab title. */
   subtitle?: string;
   /** Render Row 2 subtitle in monospace (auto-detected for absolute paths). */
   subtitleMono?: boolean;
@@ -277,8 +277,10 @@ export function SidePaneFrame({
     writeStoredWidth(storageKey, drag.currentWidth);
   };
 
-  const subtitle = activeTab.subtitle ?? activeTab.title;
+  const subtitle = activeTab.subtitle ?? '';
+  const showSubtitle = subtitle.trim() !== '' && subtitle.trim() !== activeTab.title.trim();
   const isMonoSubtitle = activeTab.subtitleMono ?? looksLikePath(subtitle);
+  const hasActions = Boolean(activeTab.actions || activeTab.actionButtons?.length);
   const label = ariaLabel || (isEn ? 'Side Workbench' : '右侧工作台');
 
   const paneContent = (
@@ -497,33 +499,36 @@ export function SidePaneFrame({
           </div>
         </div>
 
-        {/* Row 2: Active View Title / Path + Contextual Actions */}
-        <div className="pier-sp-row2" data-testid="side-pane-action-bar">
-          <span
-            className={'pier-sp-subtitle' + (isMonoSubtitle ? ' is-mono' : '')}
-            title={subtitle}
-            data-testid="side-pane-subtitle"
-          >
-            {subtitle}
-          </span>
-          {(activeTab.actions || activeTab.actionButtons?.length) && (
-            <div className="pier-sp-actions">
-              {activeTab.actions}
-              {activeTab.actionButtons?.map((action) => (
-                <button
-                  key={action.id}
-                  type="button"
-                  className={'pier-sp-action-btn' + (action.active ? ' is-active' : '')}
-                  title={action.title ?? action.label}
-                  disabled={action.disabled}
-                  onClick={action.onClick}
-                >
-                  {action.label}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        {(showSubtitle || hasActions) && (
+          <div className="pier-sp-row2" data-testid="side-pane-action-bar">
+            {showSubtitle && (
+              <span
+                className={'pier-sp-subtitle' + (isMonoSubtitle ? ' is-mono' : '')}
+                title={subtitle}
+                data-testid="side-pane-subtitle"
+              >
+                {subtitle}
+              </span>
+            )}
+            {hasActions && (
+              <div className="pier-sp-actions" style={{ marginInlineStart: 'auto' }}>
+                {activeTab.actions}
+                {activeTab.actionButtons?.map((action) => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    className={'pier-sp-action-btn' + (action.active ? ' is-active' : '')}
+                    title={action.title ?? action.label}
+                    disabled={action.disabled}
+                    onClick={action.onClick}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </header>
 
       <div className="pier-sp-body">

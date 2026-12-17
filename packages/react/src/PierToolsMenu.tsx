@@ -52,11 +52,13 @@ export function PierToolsMenu({
   return (
     <>
       {showHeaderActions && session && (
-        <PierPluginSlot
-          host={host}
-          name="session.header.actions"
-          context={{ session, isEn: locale === 'en' }}
-        />
+        <div className="pier-sp-header-actions" data-pier-ui="" data-pier-theme={theme}>
+          <PierPluginSlot
+            host={host}
+            name="session.header.actions"
+            context={{ session, isEn: locale === 'en' }}
+          />
+        </div>
       )}
       <ToolTriggers
         visible={host.visibleSidePaneTabs(ctx)}

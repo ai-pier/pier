@@ -121,7 +121,14 @@ export function usePluginMount<C>(mount: (node: HTMLElement, context: C) => Hand
 
 function SlotMount({ slot, context }: { slot: RegisteredWebSlot; context: unknown }) {
   const ref = usePluginMount(slot.mount, context);
-  return <div ref={ref} style={{ display: 'contents' }} data-plugin={slot.id} />;
+  return (
+    <div
+      ref={ref}
+      style={{ display: 'contents' }}
+      data-plugin={slot.id}
+      data-pier-slot={slot.name}
+    />
+  );
 }
 
 export type PierPluginSlotProps<K extends PierWebSlot = PierWebSlot> = {
