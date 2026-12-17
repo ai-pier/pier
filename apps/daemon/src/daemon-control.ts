@@ -14,6 +14,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
 
 export interface BackgroundDaemonPaths {
   pidFile: string;
@@ -45,7 +46,7 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function readLiveDaemonPid(stateDir: string): number | undefined {
+function liveDaemon(stateDir: string): { pid: number; shutdownKey?: string } | undefined {
   const { pidFile } = daemonPaths(stateDir);
   let raw: string;
   try {
@@ -54,10 +55,16 @@ export function readLiveDaemonPid(stateDir: string): number | undefined {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
-  const pid = Number(raw);
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid)
+  const record =
+    process.platform === 'win32' ? windowsDaemon.parse(JSON.parse(raw)) : { pid: Number(raw) };
+  const { pid } = record;
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid)
     throw new Error(`无效的 Pier 后台进程 PID 文件：${pidFile}`);
-  return isProcessAlive(pid) ? pid : undefined;
+  return isProcessAlive(pid) ? record : undefined;
+}
+
+export function readLiveDaemonPid(stateDir: string): number | undefined {
+  return liveDaemon(stateDir)?.pid;
 }
 
 export async function isLocalDaemonReachable(port: number): Promise<boolean> {
@@ -65,6 +72,7 @@ export async function isLocalDaemonReachable(port: number): Promise<boolean> {
     const res = await fetch(`http://127.0.0.1:${port}/api/access/password/status`, {
       signal: AbortSignal.timeout(1500),
     });
+    await res.body?.cancel();
     return res.ok;
   } catch {
     return false;
@@ -73,7 +81,7 @@ export async function isLocalDaemonReachable(port: number): Promise<boolean> {
 
 export function prepareDaemonDirectory(stateDir: string) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  chmodSync(stateDir, 0o700);
+  if (process.platform !== 'win32') chmodSync(stateDir, 0o700);
 }
 
 // Like the journal's session locks, the kernel releases this SQLite transaction even
@@ -97,15 +105,20 @@ async function withDaemonControl<T>(stateDir: string, operation: () => Promise<T
 
 async function stopManagedProcess(stateDir: string): Promise<{ stopped: boolean; pid?: number }> {
   const { pidFile } = daemonPaths(stateDir);
-  const pid = readLiveDaemonPid(stateDir);
-  if (!pid) {
+  const daemon = liveDaemon(stateDir);
+  if (!daemon) {
     rmSync(pidFile, { force: true });
     return { stopped: false };
   }
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  const { pid, shutdownKey } = daemon;
+  if (shutdownKey) {
+    await requestWindowsShutdown(shutdownKey);
+  } else {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
   }
   const deadline = Date.now() + 5000;
   while (isProcessAlive(pid)) {
@@ -140,6 +153,7 @@ async function waitForReady(child: ChildProcess, options: DaemonOptions, logFile
     ]);
     if (!ready || typeof ready !== 'object' || !('type' in ready) || ready.type !== 'pier.ready')
       throw new Error('未收到 Pier 服务就绪确认。');
+    return ready;
   } catch (error) {
     if (signal.aborted)
       throw new Error(`等待 Pier 后台进程监听端口 ${options.port} 超时，请查看日志：${logFile}`);
@@ -181,6 +195,7 @@ async function launchDaemon(entryScript: string, options: DaemonOptions) {
   try {
     child = spawn(process.execPath, [entryScript, 'serve'], {
       detached: true,
+      windowsHide: true,
       stdio: ['ignore', logFd, logFd, 'ipc'],
       env: {
         ...process.env,
@@ -194,10 +209,12 @@ async function launchDaemon(entryScript: string, options: DaemonOptions) {
 
   const temporary = pidFile + '.tmp';
   try {
-    await waitForReady(child, options, logFile);
+    const ready = await waitForReady(child, options, logFile);
     if (!child.pid) throw new Error('未能启动 Pier 后台守护进程。');
     child.disconnect();
-    writeFileSync(temporary, `${child.pid}\n`, { mode: 0o600 });
+    const record =
+      process.platform === 'win32' ? windowsDaemon.parse({ ...ready, pid: child.pid }) : child.pid;
+    writeFileSync(temporary, JSON.stringify(record) + '\n', { mode: 0o600 });
     renameSync(temporary, pidFile);
     child.unref();
     return { started: true, pid: child.pid, port, logFile };

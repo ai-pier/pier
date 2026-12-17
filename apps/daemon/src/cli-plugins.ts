@@ -6,8 +6,9 @@ import {
   removePluginEntry,
 } from './plugins.ts';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { compareReferences, inspectSkillFile, skillText, writeSkillFile } from './skill-disk.ts';
 import { Option } from 'commander';
 import { isLocalDaemonReachable } from './daemon-control.ts';
 
@@ -17,7 +18,6 @@ import { skillFiles, type SkippedSkillConflict, type SkillTargetName } from './c
 export function registerPluginsCommands(cli: CliContext) {
   const { program, config, output } = cli;
   const {
-    listRelativeFiles,
     skillTargets,
     currentSkillFingerprint,
     parseSkillFingerprint,
@@ -51,7 +51,7 @@ export function registerPluginsCommands(cli: CliContext) {
     if (existingCore.length) {
       const content = await composedSkill(loaded);
       for (const { path } of existingCore) {
-        await writeFile(path, content);
+        await writeSkillFile(path, content);
         refreshed.push(path);
       }
     }
@@ -168,6 +168,7 @@ export function registerPluginsCommands(cli: CliContext) {
     )
     .action(async () => {
       const currentFp = currentSkillFingerprint();
+      const expectedCore = await composedSkill();
       const ownedBundles = await collectPluginSkillBundles(cli.plugins);
       const current = {
         ...currentFp,
@@ -180,11 +181,11 @@ export function registerPluginsCommands(cli: CliContext) {
       };
       const targets = await Promise.all(
         skillTargets('all').map(async ({ target, path, skillRoot }) => {
-          const coreInstalled = existsSync(path);
-          const found = coreInstalled
-            ? parseSkillFingerprint(await readFile(path, 'utf8'))
-            : undefined;
-          const coreUpToDate = Boolean(coreInstalled && found && found.marker === currentFp.marker);
+          const state = inspectSkillFile(path);
+          const coreInstalled = state !== 'missing';
+          const core = state === 'regular' ? skillText(await readFile(path, 'utf8')) : undefined;
+          const found = core ? parseSkillFingerprint(core) : undefined;
+          const coreUpToDate = core === expectedCore;
 
           const pluginSkills = await Promise.all(
             ownedBundles.map(async (item) => {
@@ -225,29 +226,10 @@ export function registerPluginsCommands(cli: CliContext) {
                 };
               }
               const driftedFiles: string[] = [];
-              if (owner.content !== item.renderedSkillMd) {
+              if (skillText(owner.content) !== skillText(item.renderedSkillMd)) {
                 driftedFiles.push('SKILL.md');
               }
-              const refsRoot = resolve(skillDir, 'references');
-              const expectedRefKeys = Object.keys(item.bundle.references).sort();
-              const actualRefKeys = await listRelativeFiles(refsRoot);
-              const expectedRefSet = new Set(expectedRefKeys);
-              for (const key of expectedRefKeys) {
-                const refPath = resolve(refsRoot, ...key.split('/'));
-                if (!existsSync(refPath)) {
-                  driftedFiles.push('references/' + key);
-                  continue;
-                }
-                const actual = await readFile(refPath, 'utf8');
-                if (actual !== item.bundle.references[key]) {
-                  driftedFiles.push('references/' + key);
-                }
-              }
-              for (const key of actualRefKeys) {
-                if (!expectedRefSet.has(key)) {
-                  driftedFiles.push('references/' + key);
-                }
-              }
+              driftedFiles.push(...(await compareReferences(skillDir, item.bundle.references)));
               return {
                 name: item.bundle.name,
                 pluginId: item.pluginId,
@@ -303,8 +285,7 @@ export function registerPluginsCommands(cli: CliContext) {
       const pluginSkills: string[] = [];
       const skipped: SkippedSkillConflict[] = [];
       for (const target of resolvedTargets) {
-        await mkdir(dirname(target.path), { recursive: true });
-        await writeFile(target.path, content);
+        await writeSkillFile(target.path, content);
         installed.push(target.path);
         if (ownedBundles.length > 0 || existsSync(target.skillRoot)) {
           const res = await syncPluginSkillsInRoot(target.skillRoot, ownedBundles, activeIds);

@@ -282,7 +282,7 @@ export class ProviderStore {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const temp = this.file + '.' + randomBytes(6).toString('hex') + '.tmp';
     writeFileSync(temp, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600 });
-    chmodSync(temp, 0o600);
+    if (process.platform !== 'win32') chmodSync(temp, 0o600);
     renameSync(temp, this.file);
   }
 
@@ -311,7 +311,7 @@ export class ProviderStore {
     mkdirSync(dirname(this.defaultsFile), { recursive: true, mode: 0o700 });
     const temp = this.defaultsFile + '.' + randomBytes(6).toString('hex') + '.tmp';
     writeFileSync(temp, JSON.stringify(defaults, null, 2) + '\n', { mode: 0o600 });
-    chmodSync(temp, 0o600);
+    if (process.platform !== 'win32') chmodSync(temp, 0o600);
     renameSync(temp, this.defaultsFile);
   }
 

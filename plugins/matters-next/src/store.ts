@@ -54,7 +54,7 @@ export class MattersStore {
     requirePrivateStateDirectory(stateDir);
     const path = join(stateDir, mattersDatabase);
     this.db = new DatabaseSync(path);
-    chmodSync(path, 0o600);
+    if (process.platform !== 'win32') chmodSync(path, 0o600);
     initializeMattersSchema(this.db);
   }
 

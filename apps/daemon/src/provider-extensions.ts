@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { runNpm } from './npm-command.ts';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
@@ -16,7 +16,6 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { PierError, providerIdPattern } from '@ai-pier/core';
 import { providerExtensionVersion, type ProviderExtension } from '@ai-pier/core/runtime';
 import { z } from 'zod';
@@ -29,7 +28,6 @@ import {
   splitNpmSpec,
 } from './runtimes.ts';
 
-const execFileAsync = promisify(execFile);
 const defaultInstallTimeoutMs = 120_000;
 
 export interface ProviderExtensionConfigEntry {
@@ -338,7 +336,7 @@ async function writeProviderExtensionEntries(
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   const temp = file + '.' + randomBytes(6).toString('hex') + '.tmp';
   await writeFile(temp, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600 });
-  await chmod(temp, 0o600);
+  if (process.platform !== 'win32') await chmod(temp, 0o600);
   await rename(temp, file);
 }
 
@@ -432,14 +430,13 @@ async function installManagedProviderExtension(
 ): Promise<InstalledProviderTarget> {
   const root = providerExtensionsDir(stateDir);
   await mkdir(root, { recursive: true, mode: 0o700 });
-  await chmod(root, 0o700).catch(() => {});
+  if (process.platform !== 'win32') await chmod(root, 0o700);
   const dir = await mkdtemp(join(root, 'install-'));
-  await chmod(dir, 0o700).catch(() => {});
+  if (process.platform !== 'win32') await chmod(dir, 0o700);
   try {
     await writeFile(join(dir, 'package.json'), '{"private":true}\n', { mode: 0o600 });
     try {
-      await execFileAsync(
-        process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      await runNpm(
         [
           'install',
           '--prefix',
