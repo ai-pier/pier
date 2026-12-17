@@ -10,7 +10,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { PierError, replyImageLimits, type PierMcpAccess, type ReplyImage } from '@ai-pier/core';
-import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { PierClientError, PierClient } from '@ai-pier/sdk';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { imagesSchema } from './device-wire.ts';
 import { rasterType } from './raster.ts';
@@ -184,7 +184,23 @@ async function invoke(call: () => Promise<object>, operationId?: string): Promis
 }
 
 /** Hosts and authentication live in the same PierClient used by the CLI and Web. stdout belongs to MCP. */
-export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): Promise<void> {
+export async function serveAgentMcp(
+  baseUrl: string,
+  openLocalClient: () => PierClient,
+  access: PierMcpAccess,
+): Promise<void> {
+  const credential = process.env.PIER_MCP_SESSION_CREDENTIAL;
+  const client =
+    credential === undefined
+      ? openLocalClient()
+      : new PierClient({
+          baseUrl,
+          fetch(input, init) {
+            const headers = new Headers(init?.headers);
+            headers.set('x-pier-mcp-session-credential', credential);
+            return fetch(input, { ...init, headers });
+          },
+        });
   const server = new Server({ name: 'ai-pier', version: '0.1.0' }, { capabilities: { tools: {} } });
   const tools: Tool[] = [];
   const calls = new Map<string, (input: Record<string, unknown>) => Promise<CallToolResult>>();
@@ -198,7 +214,7 @@ export async function serveAgentMcp(client: PierClient, access: PierMcpAccess): 
     },
     run: (args: z.output<S>) => Promise<CallToolResult>,
   ) {
-    if (access === 'read' && !readTools.has(name)) return;
+    if (credential !== undefined || (access === 'read' && !readTools.has(name))) return;
     tools.push({
       ...config,
       name,

@@ -30,11 +30,18 @@ import {
   type PluginStreamTicketOptions,
   type PluginWebSocketHandle,
   type PluginWebSocketOptions,
+  type SessionCreationHook,
+  type TrustedCallerSession,
 } from '@ai-pier/core/plugin';
 import type { SessionList } from '@ai-pier/core';
 import { agentToolInputs, readTools } from './agent-tools.ts';
 import { normalizePublicBasePath } from './config.ts';
-import { formatPluginRemediationHint, validatePlugin, type PluginLoadFailure } from './plugins.ts';
+import {
+  formatPluginRemediationHint,
+  pluginConflictFailure,
+  validatePlugin,
+  type PluginLoadFailure,
+} from './plugins.ts';
 
 export { normalizePublicBasePath };
 
@@ -118,6 +125,13 @@ function checkTool(tool: PluginAgentToolDefinition) {
   return validate;
 }
 export interface PluginHostBindings {
+  registerSessionCreationHook(pluginId: string, hook: SessionCreationHook): void;
+  createSession(
+    pluginId: string,
+    input: Parameters<PierPluginServerHost['createSession']>[0],
+  ): ReturnType<PierPluginServerHost['createSession']>;
+  getTrustedCallerSession(request: unknown): TrustedCallerSession | undefined;
+  readCreatedSessionId(pluginId: string, requestId: string): string | undefined;
   registerRoutes(
     pluginId: string,
     register: (api: unknown) => void,
@@ -197,6 +211,7 @@ export function pluginServer(
       host: Omit<
         PierPluginServerHost,
         | 'registerAgentTool'
+        | 'createSession'
         | 'registerRoutes'
         | 'registerWebSocket'
         | 'issueStreamTicket'
@@ -216,6 +231,8 @@ export function pluginServer(
       requireAdmin: (req: object) => void,
       core: (input: unknown, req: FastifyRequest) => Promise<object>,
     ) {
+      // Embedded hosts can supply plugins directly, bypassing the manifest loader.
+      const active: PierPlugin[] = [];
       for (const plugin of plugins) {
         const candidateId =
           plugin && typeof plugin === 'object' && typeof plugin.id === 'string' && plugin.id.trim()
@@ -228,6 +245,11 @@ export function pluginServer(
         let registeredId: string | undefined;
         try {
           await validatePlugin(plugin);
+          const conflict = pluginConflictFailure(active, plugin);
+          if (conflict) {
+            failuresList.push(conflict);
+            continue;
+          }
           if (plugin.node !== undefined && typeof plugin.node !== 'function') {
             throw new Error('Invalid PierPlugin v1 node hook: ' + plugin.id);
           }
@@ -256,6 +278,24 @@ export function pluginServer(
               const unsub = host.onHumanSend(listener);
               unsubscribes.push(unsub);
               return unsub;
+            },
+            onHumanSendLifecycle(listener) {
+              const unsub = host.onHumanSendLifecycle(listener);
+              unsubscribes.push(unsub);
+              return unsub;
+            },
+            registerSessionCreationHook(hook) {
+              bindings.registerSessionCreationHook(id, hook);
+            },
+            createSession(input) {
+              return bindings.createSession(id, input);
+            },
+            getTrustedCallerSession(request) {
+              const caller = bindings.getTrustedCallerSession(request);
+              return caller?.restrictedPluginId === id ? caller : undefined;
+            },
+            readCreatedSessionId(requestId) {
+              return bindings.readCreatedSessionId(id, requestId);
             },
             onSessionCreated(listener) {
               const unsub = host.onSessionCreated(listener);
@@ -338,7 +378,16 @@ export function pluginServer(
               },
             }),
           });
-          if (handle?.close) closers.push({ id, close: handle.close.bind(handle) });
+          active.push(plugin);
+          if (unsubscribes.length || handle?.close) {
+            closers.push({
+              id,
+              close() {
+                for (const unsubscribe of unsubscribes) unsubscribe();
+                return handle?.close?.();
+              },
+            });
+          }
         } catch (error) {
           rollbackHost?.();
           for (const unsub of unsubscribes) {
@@ -413,11 +462,20 @@ export function pluginServer(
       }
       api.get<{ Querystring: { access?: string } }>('/agent/tools', async (req) => {
         const principal = bindings.getRequestPrincipal(req);
-        if (!principal) throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
-        if (principal.role !== 'admin' && userEnabledPlugins.size === 0) requireAdmin(req);
-        const access = mode(req.query.access);
+        const caller = bindings.getTrustedCallerSession(req);
+        if (
+          !caller &&
+          (!principal || (principal.role !== 'admin' && userEnabledPlugins.size === 0))
+        )
+          requireAdmin(req);
+        const requestedAccess = mode(req.query.access);
+        const access: PierMcpAccess = caller?.access === 'read' ? 'read' : requestedAccess;
         return [...tools.values()]
-          .filter((t) => principal.role === 'admin' || userEnabledPlugins.has(t.pluginId))
+          .filter((t) =>
+            caller
+              ? t.pluginId === caller.restrictedPluginId
+              : principal?.role === 'admin' || userEnabledPlugins.has(t.pluginId),
+          )
           .map((t) => t.descriptor)
           .filter((t) => access === 'read-write' || t.access === 'read');
       });
@@ -426,9 +484,13 @@ export function pluginServer(
         { bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000 },
         async (req) => {
           const name = req.params.toolName;
-          const access = mode(req.query.access);
+          const requestedAccess = mode(req.query.access);
           const builtin = Object.hasOwn(agentToolInputs, name);
           const plugin = tools.get(name);
+          const caller = bindings.getTrustedCallerSession(req);
+          const access: PierMcpAccess = caller?.access === 'read' ? 'read' : requestedAccess;
+          if (caller && plugin?.pluginId !== caller.restrictedPluginId)
+            throw new PierError('forbidden', '该工具不属于当前会话。', 403);
           if (!builtin && !plugin) throw new PierError('not_found', 'Tool not registered', 404);
           if (
             access === 'read' &&
@@ -436,8 +498,11 @@ export function pluginServer(
           )
             throw new PierError('forbidden', 'Write access required', 403);
           if (!plugin) return core({ tool: name, args: req.body }, req);
-          if (!userEnabledPlugins.has(plugin.pluginId)) requireAdmin(req);
-          else if (!bindings.getRequestPrincipal(req)) requireAdmin(req);
+          if (
+            !caller &&
+            (!userEnabledPlugins.has(plugin.pluginId) || !bindings.getRequestPrincipal(req))
+          )
+            requireAdmin(req);
           if (!plugin.validate(req.body))
             throw new PierError('invalid_request', 'Invalid tool arguments', 400);
           try {
@@ -453,7 +518,7 @@ export function pluginServer(
                     url,
                     payload,
                     headers: {
-                      authorization: 'Bearer ' + token,
+                      ...(!caller && { authorization: 'Bearer ' + token }),
                       ...forwarded.headers,
                     },
                   });

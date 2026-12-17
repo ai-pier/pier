@@ -17,6 +17,8 @@ import {
 } from '@ai-pier/core/plugin';
 import {
   createPluginManagement,
+  pluginDeclarations,
+  pluginsConflict,
   type PluginManagement,
   type PluginManagementEntry,
   type PluginManagementInventory,
@@ -38,6 +40,7 @@ import {
 
 export const builtinPluginAliases = {
   matters: '@ai-pier/plugin-matters',
+  'matters-next': '@ai-pier/plugin-matters-next',
   terminal: '@ai-pier/plugin-terminal',
   preview: '@ai-pier/plugin-preview',
   usage: '@ai-pier/plugin-usage',
@@ -56,6 +59,8 @@ const registryUrlSchema = z.string().refine((value) => {
   }
 }, 'Registry must be an http(s) URL');
 
+const conflictIds = z.array(z.string().regex(pluginIdPattern));
+const capabilityNames = z.array(z.string().trim().min(1));
 const entrySchema = z.strictObject({
   id: z.string().regex(pluginIdPattern).optional(),
   module: z.string().refine(isAbsolute),
@@ -63,6 +68,8 @@ const entrySchema = z.strictObject({
   options: z.record(z.string(), z.unknown()).optional(),
   registry: registryUrlSchema.optional(),
   commands: z.array(z.string().min(1).max(64)).max(64).optional(),
+  conflicts: conflictIds.optional(),
+  exclusiveCapabilities: capabilityNames.optional(),
   hasServer: z.boolean().optional(),
   hasWeb: z.boolean().optional(),
   hasNode: z.boolean().optional(),
@@ -526,6 +533,9 @@ export async function validatePlugin(plugin: PierPlugin) {
     !plugin.name.trim() ||
     (plugin.version !== undefined && typeof plugin.version !== 'string') ||
     (plugin.description !== undefined && typeof plugin.description !== 'string') ||
+    (plugin.conflicts !== undefined && !conflictIds.safeParse(plugin.conflicts).success) ||
+    (plugin.exclusiveCapabilities !== undefined &&
+      !capabilityNames.safeParse(plugin.exclusiveCapabilities).success) ||
     (plugin.web !== undefined && (!plugin.web || typeof plugin.web !== 'object')) ||
     (plugin.server !== undefined && typeof plugin.server !== 'function') ||
     (plugin.node !== undefined && typeof plugin.node !== 'function') ||
@@ -659,6 +669,24 @@ interface LoadedPluginsDetailed extends LoadedPluginsResult {
   entries: PluginManifestEntry[];
   origins: Map<string, PluginManifestEntry>;
   envModules: Set<string>;
+  blocked: Map<string, PierPlugin>;
+}
+
+export function pluginConflictFailure(
+  active: readonly PierPlugin[],
+  plugin: PierPlugin,
+  entry?: PluginManifestEntry,
+): PluginLoadFailure | undefined {
+  const other = active.find((p) => pluginsConflict(plugin, p));
+  if (!other) return;
+  return {
+    id: plugin.id,
+    module: entry?.module ?? plugin.id,
+    commands: entry?.commands,
+    error: `Plugin ${plugin.id} conflicts with ${other.id}`,
+    hint: `Run \`pier plugin remove ${plugin.id}\` or \`pier plugin remove ${other.id}\` and restart Pier.`,
+    stage: 'load',
+  };
 }
 
 export async function loadServerPluginsIsolated(
@@ -701,7 +729,10 @@ export async function loadPluginsIsolated(
 }
 
 export async function loadPluginHost(state: string, env: NodeJS.ProcessEnv = process.env) {
-  const { plugins, failures, entries, origins, envModules } = await loadPluginsDetailed(state, env);
+  const { plugins, failures, entries, origins, envModules, blocked } = await loadPluginsDetailed(
+    state,
+    env,
+  );
   return {
     plugins,
     pluginFailures: failures,
@@ -710,6 +741,7 @@ export async function loadPluginHost(state: string, env: NodeJS.ProcessEnv = pro
       env,
       aliases: builtinPluginAliases,
       active: plugins,
+      blocked,
       origins,
       envModules,
       initial: entries,
@@ -737,7 +769,9 @@ async function loadPluginsDetailed(
   const canLazy =
     Boolean(opts.command) &&
     envSpecs.length === 0 &&
-    entries.every((entry) => Array.isArray(entry.commands));
+    entries.every((entry) => Array.isArray(entry.commands)) &&
+    // A command in a blocked plugin must not bypass an earlier, unrelated command's declaration.
+    !entries.some((a) => entries.some((b) => pluginsConflict(a, b)));
 
   let selectedEntries: PluginManifestEntry[];
   let skippedCount = 0;
@@ -769,6 +803,7 @@ async function loadPluginsDetailed(
   const plugins: PierPlugin[] = [];
   const pluginCommands = new Map<string, readonly string[]>();
   const origins = new Map<string, PluginManifestEntry>();
+  const blocked = new Map<string, PierPlugin>();
   for (const entry of selectedEntries) {
     try {
       const plugin = await load(entry);
@@ -781,6 +816,12 @@ async function loadPluginsDetailed(
           hint: formatPluginRemediationHint(plugin.id),
           stage: 'load',
         });
+        continue;
+      }
+      const conflict = pluginConflictFailure(plugins, plugin, entry);
+      if (conflict) {
+        failures.push(conflict);
+        blocked.set(plugin.id, plugin);
         continue;
       }
       origins.set(plugin.id, entry);
@@ -813,6 +854,7 @@ async function loadPluginsDetailed(
     entries,
     origins,
     envModules,
+    blocked,
   };
 }
 
@@ -1049,6 +1091,7 @@ export async function addPluginEntries(
     const entry: PluginManifestEntry = {
       id,
       module: next.module,
+      ...pluginDeclarations(plugin),
       ...(next.source !== undefined && { source: next.source }),
       ...(effectiveOptions !== undefined && { options: effectiveOptions }),
       ...(entryRegistry !== undefined && { registry: entryRegistry }),

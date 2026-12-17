@@ -207,6 +207,12 @@ function createStubHost(
     onHumanSend() {
       return () => {};
     },
+    onHumanSendLifecycle() {
+      return () => {};
+    },
+    async readOperation() {
+      return undefined;
+    },
     onSessionCreated() {
       return () => {};
     },

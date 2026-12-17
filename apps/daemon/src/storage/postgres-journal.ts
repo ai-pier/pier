@@ -1,3 +1,4 @@
+import { SessionMcpCredentials } from '../journal.ts';
 import type { Operation, PierMcpAccess, Receipt, SessionMcpProvider } from '@ai-pier/core';
 import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
 import { accessTokenKey } from '@ai-pier/core/local';
@@ -36,6 +37,10 @@ import type {
 
 export class PostgresJournalStorage extends PostgresJournalAccess implements JournalStorage {
   readonly directory: string;
+  private credentials!: SessionMcpCredentials;
+  get sessionCredentials() {
+    return this.credentials;
+  }
   private _token?: string;
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
@@ -82,6 +87,20 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       native_id: string;
       provider_id: string;
     }>(`SELECT source, native_id, provider_id FROM ${this.tables.sessionProviders}`);
+    const restricted = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key LIKE 'mcp-session:%'`,
+    );
+    this.credentials = new SessionMcpCredentials(
+      this.token,
+      restricted.rows,
+      async (key, value) => {
+        await this.runner.query(
+          `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [key, value],
+        );
+      },
+    );
     this.mcpCache.clear();
     for (const row of mcpRes.rows) {
       this.mcpCache.set(`${row.source}\0${row.native_id}`, row.access);
@@ -109,7 +128,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
   }
 
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
-    return {
+    return this.sessionCredentials.wrap(source, {
       servers,
       access: (nativeId) => this.mcpCache.get(`${source}\0${nativeId}`),
       remember: (nativeId, access) => {
@@ -123,7 +142,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
           ),
         );
       },
-    };
+    });
   }
 
   sessionProviders(source: string): SessionProvidersHandle {
@@ -421,7 +440,9 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
       // never starve the PostgreSQL connection pool.
       try {
-        receipt = await send();
+        receipt = scope.creation
+          ? await this.sessionCredentials.create(id, scope, send)
+          : await send();
       } catch (cause) {
         const error = normalizeSendFailure(cause);
         await this.runner.query(

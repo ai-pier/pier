@@ -125,6 +125,7 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
   const journal = input;
   const wrapped: TaggedJournalStorage = {
     [ASYNC_JOURNAL_STORAGE]: true,
+    sessionCredentials: journal.sessionCredentials,
     get token() {
       return journal.token;
     },

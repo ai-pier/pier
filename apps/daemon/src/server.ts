@@ -4,6 +4,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyRequest } from 'fastify';
 import fastifySSE from '@fastify/sse';
+import { z } from 'zod';
 import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
@@ -67,6 +68,7 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type {
   ConsumedPluginStreamTicket,
+  HumanSendLifecycleEvent,
   IssuedPluginStreamTicket,
   PierPlugin,
   PierPluginDeviceInfo,
@@ -80,6 +82,8 @@ import type {
   PluginStreamTicketOptions,
   PluginWebSocketHandle,
   PluginWebSocketOptions,
+  SessionCreationHook,
+  TrustedCallerSession,
 } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
@@ -654,7 +658,7 @@ export function buildServer({
     logger: logLevel
       ? {
           level: logLevel,
-          redact: ['req.headers.authorization'],
+          redact: ['req.headers.authorization', 'req.headers["x-pier-mcp-session-credential"]'],
           serializers: {
             // The search string can contain a user's topic. Keep routing and timing in access logs.
             req: (req) => ({
@@ -1032,12 +1036,57 @@ export function buildServer({
     }
   }
   const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
+  const routeOwner = Symbol('pier.plugin.route');
   const pluginRouteAuthenticators = new Map<
     string,
     { pluginId: string; authenticate: NonNullable<PluginRouteOptions['authenticateRequest']> }
   >();
   const pluginAuthenticated = new WeakMap<object, string>();
+  const trustedCallers = new WeakMap<object, TrustedCallerSession>();
+  const mcpRequests = new Map<string, number>();
+  let mcpWindow = Date.now();
+  const sessionCredentialHeader = 'x-pier-mcp-session-credential';
+  function authenticateSessionMcp(req: FastifyRequest) {
+    const credential = req.headers[sessionCredentialHeader];
+    if (credential === undefined) return;
+    const caller = typeof credential === 'string' && journal.sessionCredentials.resolve(credential);
+    if (!caller) throw new PierError('unauthorized', '会话凭据无效。', 401);
+    const route = req.method + ':' + req.routeOptions.url;
+    const owner = (req.routeOptions.config as { [routeOwner]?: string })?.[routeOwner];
+    if (owner === caller.restrictedPluginId) {
+      if (caller.access === 'read' && req.method !== 'GET') {
+        throw new PierError('forbidden', '只读会话凭据不允许执行写操作。', 403);
+      }
+      pluginAuthenticated.set(req, caller.restrictedPluginId);
+    } else if (route !== 'GET:/api/agent/tools' && route !== 'POST:/api/agent/tools/:toolName') {
+      throw new PierError('forbidden', '会话凭据仅允许访问所属插件。', 403);
+    }
+    if (!isInternalAgentToolRequest(req.headers)) {
+      const now = Date.now();
+      if (now - mcpWindow >= 60_000) {
+        mcpRequests.clear();
+        mcpWindow = now;
+      }
+      const count = (mcpRequests.get(caller.requestId) ?? 0) + 1;
+      if (count > 120) throw new PierError('rate_limited', '会话工具请求过于频繁。', 429);
+      mcpRequests.set(caller.requestId, count);
+    }
+    trustedCallers.set(req, caller);
+  }
   const humanSendListeners = new Set<(sessionId: string) => void>();
+  const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
+  function emitHumanSend(event: HumanSendLifecycleEvent) {
+    for (const listener of [...humanSendLifecycleListeners]) {
+      try {
+        listener(event);
+      } catch {
+        app.log.warn(
+          { sessionId: event.sessionId, requestId: event.requestId, phase: event.phase },
+          'pier.plugin.human_send_hook_failed',
+        );
+      }
+    }
+  }
   const sessionCreatedListeners = new Set<
     (info: {
       sessionId: string;
@@ -1049,6 +1098,48 @@ export function buildServer({
       pluginData?: Record<string, unknown>;
     }) => void | Promise<void>
   >();
+  const creationHooks: Array<{ pluginId: string; hook: SessionCreationHook }> = [];
+  function localCreation(
+    req: FastifyRequest,
+    input: {
+      agent: Agent;
+      cwd: string;
+      text: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      settings?: ReplySettings;
+    },
+    pluginData?: Record<string, unknown>,
+  ) {
+    if (
+      !pluginData ||
+      input.pierMcp ||
+      principals.get(req)?.role !== 'admin' ||
+      isInternalAgentToolRequest(req.headers) ||
+      !service.creationCapabilities(input.agent).pierMcp
+    )
+      return;
+    let result: { text: string; restrictedPluginId: string; pierMcp: PierMcpAccess } | undefined;
+    const readOnly =
+      input.pierMcp === 'read' || isReadOnlyPermissionMode(input.settings?.permissionMode);
+    for (const { pluginId, hook } of creationHooks) {
+      const contribution = hook({
+        requestId: input.requestId,
+        agent: input.agent,
+        cwd: input.cwd,
+        text: input.text,
+        pluginData,
+      });
+      if (!contribution?.restrictedMcp) continue;
+      if (result) throw new PierError('plugin_conflict', '会话只能启用一个受限插件。', 409);
+      result = {
+        text: contribution.text,
+        restrictedPluginId: pluginId,
+        pierMcp: readOnly ? 'read' : 'read-write',
+      };
+    }
+    return result;
+  }
   const createPromptContributors: Array<
     (input: {
       text: string;
@@ -1261,6 +1352,18 @@ export function buildServer({
     return next;
   }
 
+  async function readRecordedOperation(requestId: string) {
+    if (service instanceof FederatedService) {
+      const remote = await service.remoteOperation(requestId);
+      if (remote) return remote;
+    }
+    return journal.operation(requestId, (id, cwd) =>
+      service instanceof FederatedService
+        ? service.authorizeRecordAsync(id, cwd)
+        : service.authorizeRecord(id, cwd),
+    );
+  }
+
   async function sendSystemCallbackMessage(
     sessionId: string,
     text: string,
@@ -1298,6 +1401,7 @@ export function buildServer({
   const extensionHost: Omit<
     PierPluginServerHost,
     | 'registerAgentTool'
+    | 'createSession'
     | 'registerRoutes'
     | 'registerWebSocket'
     | 'issueStreamTicket'
@@ -1321,6 +1425,9 @@ export function buildServer({
     listRuntimeRoots() {
       return service.runtimeRoots();
     },
+    authorizeDirectory(cwd) {
+      service.authorizeDirectory(cwd);
+    },
     onEvent(listener) {
       return events.subscribe(({ cwd, event }) => {
         if (event.source === 'plugin') return;
@@ -1337,6 +1444,25 @@ export function buildServer({
     onHumanSend(listener) {
       humanSendListeners.add(listener);
       return () => humanSendListeners.delete(listener);
+    },
+    onHumanSendLifecycle(listener) {
+      humanSendLifecycleListeners.add(listener);
+      return () => humanSendLifecycleListeners.delete(listener);
+    },
+    async readOperation(requestId) {
+      try {
+        const { sessionId, state, receipt, error } = await readRecordedOperation(requestId);
+        return {
+          requestId,
+          sessionId,
+          state,
+          ...(receipt && { receipt }),
+          ...(error && { error }),
+        };
+      } catch (error) {
+        if (error instanceof PierError && error.code === 'operation_not_found') return undefined;
+        throw error;
+      }
     },
     onSessionCreated(listener) {
       sessionCreatedListeners.add(listener);
@@ -1413,73 +1539,6 @@ export function buildServer({
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
     },
-    async createSession(input) {
-      const localDeviceId = hub?.store.id ?? hostname();
-      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
-      if (input.request) {
-        const caller = principals.get(input.request as object);
-        if (caller?.role === 'user') {
-          if (!input.deviceId) {
-            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
-          }
-          const target = await hub?.store.get(input.deviceId);
-          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
-          if (target.ownerId !== caller.id) {
-            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
-          }
-        }
-      }
-      const text = await applyCreatePromptContributors(
-        input.text,
-        input.pierMcp,
-        input.pluginData,
-        input.request,
-      );
-      const creationPayload = {
-        agent: input.agent,
-        cwd: input.cwd,
-        text,
-        requestId: input.requestId,
-        ...(input.pierMcp && { pierMcp: input.pierMcp }),
-        ...(input.settings && { settings: input.settings }),
-      };
-      const receipt = isTargetRemote
-        ? await (async () => {
-            if (!(service instanceof FederatedService)) {
-              throw new PierError('device_not_found', '设备不存在。', 404);
-            }
-            return service.createRemoteSession(input.deviceId!, {
-              ...creationPayload,
-              pierMcp: input.pierMcp ?? 'read-write',
-            });
-          })()
-        : await createNativeSession(
-            service,
-            journal,
-            events,
-            creationPayload,
-            undefined,
-            providerStore,
-          );
-      if (receipt.sessionId) {
-        if (isTargetRemote && input.settings?.permissionMode) {
-          await journal.rememberSessionPermissionMode(
-            receipt.sessionId,
-            input.settings.permissionMode,
-          );
-        }
-        await notifySessionCreated({
-          sessionId: receipt.sessionId,
-          agent: input.agent,
-          cwd: input.cwd,
-          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
-          requestId: input.requestId,
-          pierMcp: input.pierMcp,
-          pluginData: input.pluginData,
-        });
-      }
-      return receipt;
-    },
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);
       else app.log[level](msg);
@@ -1521,6 +1580,7 @@ export function buildServer({
     ],
   ]);
   app.addHook('onRequest', async (req, reply) => {
+    authenticateSessionMcp(req);
     reply
       .header('X-Request-Id', req.id)
       .header('Cache-Control', 'no-store')
@@ -1973,6 +2033,100 @@ export function buildServer({
     }
   }
   const pluginBindings: PluginHostBindings = {
+    registerSessionCreationHook(pluginId, hook) {
+      creationHooks.push({ pluginId, hook });
+    },
+    getTrustedCallerSession(request) {
+      return trustedCallers.get(request as object);
+    },
+    readCreatedSessionId(pluginId, requestId) {
+      return journal.sessionCredentials.readCreatedSessionId(pluginId, requestId);
+    },
+    async createSession(pluginId, input) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
+      const trustedCaller = input.request ? trustedCallers.get(input.request as object) : undefined;
+      const restricted = input.restrictedMcp || !!trustedCaller;
+      if (restricted && isTargetRemote)
+        throw new PierError('forbidden', '受限插件会话只能在本机创建。', 403);
+      if (
+        trustedCaller?.access === 'read' &&
+        !isReadOnlyPermissionMode(input.settings?.permissionMode)
+      ) {
+        throw new PierError('forbidden', '只读会话凭据不允许创建可写会话。', 403);
+      }
+      if (input.request) {
+        const caller = principals.get(input.request as object);
+        if (caller?.role === 'user') {
+          if (!input.deviceId) {
+            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
+          }
+          const target = await hub?.store.get(input.deviceId);
+          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (target.ownerId !== caller.id) {
+            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+          }
+        }
+      }
+      const text = await applyCreatePromptContributors(
+        input.text,
+        input.pierMcp,
+        input.pluginData,
+        input.request,
+      );
+      const restrictedAccess: PierMcpAccess | undefined = restricted
+        ? input.pierMcp === 'read' ||
+          trustedCaller?.access === 'read' ||
+          isReadOnlyPermissionMode(input.settings?.permissionMode)
+          ? 'read'
+          : 'read-write'
+        : input.pierMcp;
+      const creationPayload = {
+        agent: input.agent,
+        cwd: input.cwd,
+        text,
+        requestId: input.requestId,
+        ...(restrictedAccess && { pierMcp: restrictedAccess }),
+        ...(restricted && { restrictedPluginId: pluginId }),
+        ...(input.settings && { settings: input.settings }),
+      };
+      const receipt = isTargetRemote
+        ? await (async () => {
+            if (!(service instanceof FederatedService)) {
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            }
+            return service.createRemoteSession(input.deviceId!, {
+              ...creationPayload,
+              pierMcp: input.pierMcp ?? 'read-write',
+            });
+          })()
+        : await createNativeSession(
+            service,
+            journal,
+            events,
+            creationPayload,
+            undefined,
+            providerStore,
+          );
+      if (receipt.sessionId) {
+        if (isTargetRemote && input.settings?.permissionMode) {
+          await journal.rememberSessionPermissionMode(
+            receipt.sessionId,
+            input.settings.permissionMode,
+          );
+        }
+        await notifySessionCreated({
+          sessionId: receipt.sessionId,
+          agent: input.agent,
+          cwd: input.cwd,
+          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
+          requestId: input.requestId,
+          pierMcp: creationPayload.pierMcp,
+          pluginData: input.pluginData,
+        });
+      }
+      return receipt;
+    },
     registerRoutes(pluginId, register, options) {
       extensionRouteRegistrations.push({
         pluginId,
@@ -2235,9 +2389,11 @@ export function buildServer({
       });
     },
     beginPluginRegistration(pluginId) {
+      const hookCount = creationHooks.length;
       const createCount = createPromptContributors.length;
       const sendCount = sendPromptContributors.length;
       return () => {
+        creationHooks.length = hookCount;
         createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
         sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
         for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {
@@ -2258,6 +2414,15 @@ export function buildServer({
       };
     },
     forwardInternalAuth(req) {
+      if (trustedCallers.has(req)) {
+        return {
+          headers: {
+            [sessionCredentialHeader]: req.headers[sessionCredentialHeader] as string,
+            'x-pier-internal-secret': internalAgentSecret,
+            'x-pier-agent-tool': '1',
+          },
+        };
+      }
       const principal = principals.get(req);
       const baseHeaders: Record<string, string> = {
         'x-pier-internal-secret': internalAgentSecret,
@@ -2412,6 +2577,7 @@ export function buildServer({
         if (!checkRequestOrigin(req, allowedOrigins).allowed) {
           throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
         }
+        if (trustedCallers.has(req)) return;
         const wsReg = req.routeOptions.url ? pluginWsRoutes.get(req.routeOptions.url) : undefined;
         if (wsReg) {
           await authenticatePluginWebSocketRequest(req, wsReg);
@@ -2504,6 +2670,9 @@ export function buildServer({
         }
       });
       if (pluginManagement) {
+        const installOptions = z
+          .strictObject({ replaceConflicts: z.boolean().optional() })
+          .optional();
         api.get('/plugin-management', async (req) => {
           requireAdmin(req);
           return pluginManagement(undefined, await collectPluginFailures());
@@ -2511,9 +2680,17 @@ export function buildServer({
         for (const action of ['install', 'remove'] as const) {
           api.post<{ Params: { id: string } }>('/plugin-management/:id/' + action, async (req) => {
             requireAdmin(req);
-            if (req.body !== undefined || Object.keys(req.query as object).length)
+            const options = installOptions.safeParse(req.body);
+            if (
+              Object.keys(req.query as object).length ||
+              !options.success ||
+              (action === 'remove' && req.body !== undefined)
+            )
               throw new PierError('invalid_request', '插件管理不接受额外参数。', 400);
-            return pluginManagement({ action, id: req.params.id }, await collectPluginFailures());
+            return pluginManagement(
+              { action, id: req.params.id, ...options.data },
+              await collectPluginFailures(),
+            );
           });
         }
       }
@@ -3297,20 +3474,22 @@ export function buildServer({
         }
         const localDeviceId = hub?.store.id ?? hostname();
         const isTargetRemote = deviceId !== localDeviceId;
-        const resolvedMentions = mentions?.length
-          ? await resolveAndFormatMentions({
-              text: creation.text,
-              mentions,
-              receiverDeviceId: isTargetRemote ? deviceId : undefined,
-              receiverHasMcp: !!creation.pierMcp,
-              service,
-              directory,
-              authorizeMention:
-                principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
-                  : undefined,
-            })
-          : undefined;
+        const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
+          mentions?.length
+            ? await resolveAndFormatMentions({
+                text: creation.text,
+                mentions,
+                receiverDeviceId: isTargetRemote ? deviceId : undefined,
+                receiverHasMcp,
+                service,
+                directory,
+                authorizeMention:
+                  principal?.role === 'user'
+                    ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
+                    : undefined,
+              })
+            : undefined;
+        const resolvedMentions = await resolveWorkspaceMentions(!!creation.pierMcp);
         const withMentions = resolvedMentions ? resolvedMentions.text : creation.text;
         const contributedText = await applyCreatePromptContributors(
           withMentions,
@@ -3318,7 +3497,26 @@ export function buildServer({
           pluginData,
           req,
         );
-        const effectiveCreation = { ...creation, text: contributedText };
+        const restricted = !isTargetRemote
+          ? localCreation(req, { ...creation, text: contributedText }, pluginData)
+          : undefined;
+        let finalText = restricted?.text ?? contributedText;
+        if (restricted?.restrictedPluginId && mentions?.length && creation.pierMcp) {
+          const suffix = restricted.text.slice(contributedText.length);
+          const resolvedRestricted = await resolveWorkspaceMentions(false);
+          const restrictedContributed = await applyCreatePromptContributors(
+            resolvedRestricted ? resolvedRestricted.text : creation.text,
+            creation.pierMcp,
+            pluginData,
+            req,
+          );
+          finalText = restrictedContributed + suffix;
+        }
+        const effectiveCreation = {
+          ...creation,
+          ...(restricted ?? {}),
+          text: finalText,
+        };
         const receipt = isTargetRemote
           ? await (async () => {
               if (!(service instanceof FederatedService))
@@ -3647,16 +3845,18 @@ export function buildServer({
               effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
             }
           }
-          const resolved = mentions?.length
-            ? await resolveAndFormatMentions({
-                text: rest.text,
-                mentions,
-                receiverDeviceId: undefined,
-                receiverHasMcp: !!rest.pierMcp,
-                service,
-                directory,
-              })
-            : undefined;
+          const resolveLocalMentions = async (receiverHasMcp: boolean) =>
+            mentions?.length
+              ? await resolveAndFormatMentions({
+                  text: rest.text,
+                  mentions,
+                  receiverDeviceId: undefined,
+                  receiverHasMcp,
+                  service,
+                  directory,
+                })
+              : undefined;
+          const resolved = await resolveLocalMentions(!!rest.pierMcp);
           const withMentions = resolved ? resolved.text : rest.text;
           const contributedText = await applyCreatePromptContributors(
             withMentions,
@@ -3664,6 +3864,27 @@ export function buildServer({
             pluginData,
             req,
           );
+          const restricted = localCreation(
+            req,
+            {
+              ...rest,
+              ...(effectiveSettings && { settings: effectiveSettings }),
+              text: contributedText,
+            },
+            pluginData,
+          );
+          let finalText = restricted?.text ?? contributedText;
+          if (restricted?.restrictedPluginId && mentions?.length && rest.pierMcp) {
+            const suffix = restricted.text.slice(contributedText.length);
+            const resolvedRestricted = await resolveLocalMentions(false);
+            const restrictedContributed = await applyCreatePromptContributors(
+              resolvedRestricted ? resolvedRestricted.text : rest.text,
+              rest.pierMcp,
+              pluginData,
+              req,
+            );
+            finalText = restrictedContributed + suffix;
+          }
           const receipt = await createNativeSession(
             service,
             journal,
@@ -3671,7 +3892,8 @@ export function buildServer({
             {
               ...rest,
               ...(effectiveSettings && { settings: effectiveSettings }),
-              text: contributedText,
+              ...restricted,
+              text: finalText,
             },
             undefined,
             providerStore,
@@ -3698,7 +3920,7 @@ export function buildServer({
               agent: rest.agent,
               cwd: rest.cwd,
               requestId: rest.requestId,
-              pierMcp: rest.pierMcp,
+              pierMcp: restricted?.pierMcp ?? rest.pierMcp,
               pluginData,
             });
           }
@@ -3874,7 +4096,9 @@ export function buildServer({
               mentions,
               receiverSessionId: req.params.id,
               receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
-              receiverHasMcp: !!receiver?.pierMcp,
+              receiverHasMcp:
+                !!receiver?.pierMcp &&
+                !journal.sessionCredentials.isRestrictedSession(req.params.id),
               service,
               directory,
               authorizeMention:
@@ -3927,18 +4151,47 @@ export function buildServer({
             settings,
             delivery,
           );
+          const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
+            const target = { sessionId: req.params.id, requestId };
+            const mode = delivery?.mode ?? 'start';
+            let started = false;
+            const begin = () => {
+              if (!isHumanSend || !humanSendLifecycleListeners.size) return;
+              started = true;
+              emitHumanSend({
+                ...target,
+                phase: 'dispatching',
+                delivery: mode,
+                textPreview: rawText.slice(0, 240),
+              });
+            };
+            try {
+              const receipt = await send(begin);
+              if (started)
+                emitHumanSend({ ...target, phase: 'delivered', delivery: mode, receipt });
+              return receipt;
+            } catch (error) {
+              if (!started) throw error;
+              const code = error instanceof PierError ? error.code : 'delivery_unknown';
+              emitHumanSend({
+                ...target,
+                phase: 'failed',
+                code,
+                deliveryUnknown: code === 'delivery_unknown',
+              });
+              throw error;
+            }
+          };
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
-            const remoteReceipt = await service.dispatchRemote(
-              req.params.id,
-              'message',
-              requestId,
-              {
+            const remoteReceipt = await dispatch((begin) => {
+              begin();
+              return service.dispatchRemote(req.params.id, 'message', requestId, {
                 text,
                 ...(delivery && { delivery }),
                 ...(images?.length && { images }),
                 ...(effectiveSettings && { settings: effectiveSettings }),
-              },
-            );
+              }) as Promise<Receipt>;
+            });
             if (effectiveSettings?.permissionMode) {
               await journal.rememberSessionPermissionMode(
                 req.params.id,
@@ -3960,20 +4213,24 @@ export function buildServer({
             delivery,
           );
           const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
-          const receipt = await journal.dispatch(
-            req.params.id,
-            text,
-            requestId,
-            () => {
-              req.log.info(
-                { session: req.params.id, operationId: requestId },
-                'pier.send.dispatch',
-              );
-              return deliver((update) => {
-                void events.stream({ id: req.params.id, cwd, agent }, requestId, update);
-              });
-            },
-            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+          const receipt = await dispatch((begin) =>
+            journal.dispatch(
+              req.params.id,
+              text,
+              requestId,
+              () => {
+                // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
+                begin();
+                req.log.info(
+                  { session: req.params.id, operationId: requestId },
+                  'pier.send.dispatch',
+                );
+                return deliver((update) => {
+                  void events.stream({ id: req.params.id, cwd, agent }, requestId, update);
+                });
+              },
+              { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+            ),
           );
           await commitSendDelivered();
           req.log.info(
@@ -4197,7 +4454,9 @@ export function buildServer({
               mentions,
               receiverSessionId: sourceId,
               receiverDeviceId: parseRemote(sourceId)?.device ?? receiver?.device?.id,
-              receiverHasMcp: !!(pierMcp ?? receiver?.pierMcp),
+              receiverHasMcp:
+                !journal.sessionCredentials.isRestrictedSession(sourceId) &&
+                !!(pierMcp ?? receiver?.pierMcp),
               service,
               directory,
               authorizeMention:
@@ -4603,26 +4862,7 @@ export function buildServer({
         async (req) => {
           const grant = shareGrants.get(req);
           const principal = principals.get(req);
-          if (service instanceof FederatedService) {
-            const remote = await service.remoteOperation(req.params.requestId);
-            if (remote) {
-              if (grant && remote.sessionId !== grant.sessionId)
-                throw new PierError(
-                  'share_scope_denied',
-                  '当前分享权限仅限访问指定的单个会话。',
-                  403,
-                );
-              if (principal?.role === 'user') {
-                await authorizePrincipalSession(principal, 'read', remote.sessionId, req);
-              }
-              return remote;
-            }
-          }
-          const operation = await journal.operation(req.params.requestId, (id, cwd) =>
-            service instanceof FederatedService
-              ? service.authorizeRecordAsync(id, cwd)
-              : service.authorizeRecord(id, cwd),
-          );
+          const operation = await readRecordedOperation(req.params.requestId);
           if (grant && operation.sessionId !== grant.sessionId)
             throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
           if (principal?.role === 'user') {
@@ -4730,6 +4970,9 @@ export function buildServer({
       });
       for (const reg of extensionRouteRegistrations) {
         await api.register(async (extApi) => {
+          extApi.addHook('onRoute', (options) => {
+            options.config = { ...options.config, [routeOwner]: reg.pluginId };
+          });
           if (reg.authenticateRequest) {
             extApi.addHook('onRoute', (routeOptions) => {
               const methods = Array.isArray(routeOptions.method)

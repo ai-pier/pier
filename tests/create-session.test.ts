@@ -134,10 +134,10 @@ test(
       journal.token,
     );
     await page.goto(baseUrl);
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '新建会话' });
-    await dialog.getByLabel('本机工作目录').fill(root);
-    await dialog.getByTestId('new-session-exec-trigger').click();
+    const home = page.getByTestId('home-composer');
+    await home.waitFor();
+    await home.getByLabel('本机工作目录').fill(root);
+    await home.getByTestId('new-session-exec-trigger').click();
     const execPanel = page.getByTestId('execution-panel');
     await execPanel.getByTestId('exec-runtime-workflow').click();
     page.once('dialog', (confirmation) => confirmation.accept());
@@ -145,12 +145,13 @@ test(
     await execPanel.getByRole('button', { name: 'Fixture Model' }).click();
     await execPanel.getByRole('button', { name: '高', exact: true }).click();
     await page.keyboard.press('Escape');
-    const mcp = dialog.getByRole('checkbox', { name: /接入跨设备会话/ });
+    const mcp = home.getByRole('switch', { name: /接入跨设备会话/ });
     await mcp.waitFor();
-    assert.equal(await mcp.isChecked(), false);
-    await mcp.check();
-    await dialog.getByLabel('首条消息').fill('Please inspect this screenshot.');
-    await dialog.locator('input[type=file]').setInputFiles({
+    assert.equal(await mcp.getAttribute('aria-checked'), 'false');
+    await mcp.click();
+    assert.equal(await mcp.getAttribute('aria-checked'), 'true');
+    await home.getByLabel('首条消息').fill('Please inspect this screenshot.');
+    await home.locator('input[type=file]').setInputFiles({
       name: 'screen.png',
       mimeType: 'image/png',
       buffer: Buffer.from(
@@ -158,14 +159,14 @@ test(
         'base64',
       ),
     });
-    await dialog.getByText('screen.png').waitFor();
+    await home.getByText('screen.png').waitFor();
     const requestPromise = page.waitForRequest(
       (request) => request.method() === 'POST' && request.url().endsWith('/api/sessions'),
     );
-    await dialog.getByRole('button', { name: '创建并发送' }).click();
+    await home.getByRole('button', { name: '创建并发送' }).click();
     const request = await requestPromise;
     const submitted = request.postDataJSON();
-    await dialog.waitFor({ state: 'hidden' });
+    await home.waitFor({ state: 'detached' });
     await page
       .getByTestId('transcript')
       .getByText('Please inspect this screenshot.', { exact: true })
@@ -296,17 +297,15 @@ test(
     await page.goto(baseUrl);
     // 1. Selecting a Workflow Runner session makes NewSession inherit Workflow Runner (not codex)
     await page.getByTestId('session-row').first().click();
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '新建会话' });
-    await dialog.getByTestId('new-session-exec-trigger').getByText('Workflow Runner').waitFor();
-    await dialog.getByRole('button', { name: '关闭' }).click();
+    await page.getByTestId('sidebar-new-chat').click();
+    const home = page.getByTestId('home-composer');
+    await home.getByTestId('new-session-exec-trigger').getByText('Workflow Runner').waitFor();
 
     // 2. With no session selected, NewSession falls back to the last-used runtime saved in localStorage
     await page.evaluate(() => localStorage.setItem('ai-pier.last-agent', 'workflow'));
     await page.goto(baseUrl);
-    await page.getByRole('button', { name: '新建', exact: true }).click();
     await page
-      .getByRole('dialog', { name: '新建会话' })
+      .getByTestId('home-composer')
       .getByTestId('new-session-exec-trigger')
       .getByText('Workflow Runner')
       .waitFor();
@@ -451,52 +450,51 @@ test(
     await page.getByTestId('session-row').first().click();
     await page.getByTestId('transcript').getByText('already full-access').waitFor();
 
-    // 1. Clicking "+ 新建" from a full-access Codex session defaults to full-access without confirm()
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '新建会话' });
-    await dialog.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
+    // 1. Clicking "+ 新对话" from a full-access Codex session defaults to full-access without confirm()
+    await page.getByTestId('sidebar-new-chat').click();
+    const home = page.getByTestId('home-composer');
+    await home.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
     assert.equal(unexpectedConfirm, false, 'inherited full-access must not trigger confirm()');
 
     // 2. Switching to Claude symmetrically maps full-access -> bypassPermissions without confirm()
-    await dialog.getByTestId('new-session-exec-trigger').click();
+    await home.getByTestId('new-session-exec-trigger').click();
     const execPanel = page.getByTestId('execution-panel');
     await execPanel.getByTestId('exec-runtime-claude').click();
     await page.keyboard.press('Escape');
-    await dialog.getByTestId('new-session-exec-trigger').getByText('Claude Code').waitFor();
-    await dialog.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
+    await home.getByTestId('new-session-exec-trigger').getByText('Claude Code').waitFor();
+    await home.getByTestId('new-session-exec-trigger').getByText('完全访问').waitFor();
     assert.equal(
       unexpectedConfirm,
       false,
       'cross-runtime mapped bypassPermissions must not confirm',
     );
 
-    await dialog.getByLabel('首条消息').fill('Launch Claude with symmetric permission');
+    await home.getByLabel('首条消息').fill('Launch Claude with symmetric permission');
     const claudeReq = page.waitForRequest(
       (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
     );
-    await dialog.getByRole('button', { name: '创建并发送' }).click();
+    await home.getByRole('button', { name: '创建并发送' }).click();
     const submittedClaude = (await claudeReq).postDataJSON();
     assert.equal(submittedClaude.agent, 'claude');
     assert.equal(submittedClaude.settings?.permissionMode, 'bypassPermissions');
-    await dialog.waitFor({ state: 'hidden' });
+    await home.waitFor({ state: 'detached' });
 
     // 3. Switching to agy-app (permissionModes: []) omits permissionMode and succeeds without 409
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    await dialog.getByTestId('new-session-exec-trigger').click();
+    await page.getByTestId('sidebar-new-chat').click();
+    await home.getByTestId('new-session-exec-trigger').click();
     await page.getByTestId('execution-panel').getByTestId('exec-runtime-agy-app').click();
     await page.keyboard.press('Escape');
-    await dialog.getByLabel('首条消息').fill('Launch desktop without permissionMode');
+    await home.getByLabel('首条消息').fill('Launch desktop without permissionMode');
     const desktopReq = page.waitForRequest(
       (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
     );
-    await dialog.getByRole('button', { name: '创建并发送' }).click();
+    await home.getByRole('button', { name: '创建并发送' }).click();
     const submittedDesktop = (await desktopReq).postDataJSON();
     assert.equal(submittedDesktop.agent, 'agy-app');
     assert.equal(submittedDesktop.settings?.permissionMode, undefined);
-    await dialog.waitFor({ state: 'hidden' });
+    await home.waitFor({ state: 'detached' });
 
-    // 4. With no active session detail (mobile viewport does not auto-select first session),
-    //    NewSession restores localStorage['ai-pier.last-permission.<agent>'] and submits it cleanly.
+    // 4. With no active session detail, Home Composer restores localStorage['ai-pier.last-permission.<agent>']
     const freshPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await freshPage.addInitScript((token) => {
       sessionStorage.setItem('ai-pier.token', token);
@@ -504,18 +502,18 @@ test(
       localStorage.setItem('ai-pier.last-permission.codex', 'auto-review');
     }, journal.token);
     await freshPage.goto(baseUrl);
-    await freshPage.getByRole('button', { name: '新建', exact: true }).click();
-    const freshDialog = freshPage.getByRole('dialog', { name: '新建会话' });
+    const freshHome = freshPage.getByTestId('home-composer');
+    await freshHome.waitFor();
     await freshPage.waitForFunction(() =>
       document
         .querySelector('[data-testid="new-session-exec-trigger"]')
         ?.textContent?.includes('帮我批准'),
     );
-    await freshDialog.getByLabel('首条消息').fill('Use remembered codex permission');
+    await freshHome.getByLabel('首条消息').fill('Use remembered codex permission');
     const rememberedReq = freshPage.waitForRequest(
       (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
     );
-    await freshDialog.getByRole('button', { name: '创建并发送' }).click();
+    await freshHome.getByRole('button', { name: '创建并发送' }).click();
     const submittedRemembered = (await rememberedReq).postDataJSON();
     assert.equal(submittedRemembered.agent, 'codex');
     assert.equal(submittedRemembered.settings?.permissionMode, 'auto-review');

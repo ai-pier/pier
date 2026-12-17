@@ -1208,6 +1208,7 @@ test(
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto(baseUrl + '/#token=' + encodeURIComponent(hub.masterToken));
+    await page.locator('[data-testid="session-row"]', { hasText: '终端与产物联调会话' }).click();
     await page.getByTestId('thread-title').getByText('终端与产物联调会话').waitFor();
 
     // 1. Open Terminal tab via workbench.sidePane plugin trigger and measure first-open latency!

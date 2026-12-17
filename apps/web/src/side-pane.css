@@ -12,7 +12,7 @@
 }
 
 @media (max-width: 760px) {
-  .shell:not(.has-selection) .shell-workspace {
+  .shell.is-mobile-sidebar-open .shell-workspace {
     display: none;
   }
 }

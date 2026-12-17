@@ -1,0 +1,25 @@
+{
+  "name": "@ai-pier/plugin-matters-next",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "@ai-pier/sdk": "workspace:*",
+    "commander": "14.0.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2",
+    "fastify": "5.6.2",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "pierWeb": "../dist/web/"
+}

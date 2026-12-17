@@ -2,6 +2,7 @@ import type {
   Agent,
   AttentionItem,
   Detail,
+  Operation,
   PermissionMode,
   ProviderProfile,
   Session,
@@ -252,6 +253,10 @@ export interface PierPlugin {
   name: string;
   version?: string;
   description?: string;
+  /** Plugin IDs that cannot be active alongside this plugin. */
+  readonly conflicts?: readonly string[];
+  /** Capability names for which only one plugin can be active. */
+  readonly exclusiveCapabilities?: readonly string[];
   /** Optional explicit allowlist of other plugin IDs permitted to invoke this plugin's `node()` RPC/streams. */
   allowPluginCallFrom?: readonly string[];
   server?(
@@ -489,6 +494,28 @@ export interface PluginPostgresDatabaseContext {
   ping(): Promise<boolean>;
 }
 
+export type HumanSendLifecycleEvent = { sessionId: string; requestId: string } & (
+  | { phase: 'dispatching'; textPreview: string; delivery?: 'start' | 'steer' | 'queue' }
+  | { phase: 'delivered'; receipt: Receipt; delivery?: 'start' | 'steer' | 'queue' }
+  | { phase: 'failed'; code: string; deliveryUnknown?: boolean }
+);
+export type PluginOperationRecord = Pick<
+  Operation,
+  'requestId' | 'sessionId' | 'state' | 'receipt' | 'error'
+>;
+export interface TrustedCallerSession {
+  requestId: string;
+  sessionId?: string;
+  restrictedPluginId: string;
+  access?: PierMcpAccess;
+}
+export type SessionCreationHook = (input: {
+  requestId: string;
+  agent: Agent;
+  cwd: string;
+  text: string;
+  pluginData?: Record<string, unknown>;
+}) => { text: string; restrictedMcp: true } | undefined;
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
@@ -533,6 +560,12 @@ export interface PierPluginServerHost {
   openDeviceStream(deviceId: string, options: OpenDeviceStreamOptions): Promise<PierDeviceStream>;
   /** Read the authenticated caller principal for a route request, if present. */
   getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
+  /** Only returned for a daemon-authenticated session credential scoped to this plugin. */
+  getTrustedCallerSession?(request: unknown): TrustedCallerSession | undefined;
+  /** Recover the public ID only for a creation scoped to this plugin. */
+  readCreatedSessionId?(requestId: string): string | undefined;
+  /** Enforce the daemon's project visibility policy on a local directory before accessing it. */
+  authorizeDirectory?(cwd: string): void;
   /**
    * Authorize a route request against a plugin-owned resource. The host automatically attaches `pluginId`.
    * Standalone/admin callers return `true`; `role: 'user'` callers pass when `resource.ownerId === principal.id`,
@@ -563,6 +596,10 @@ export interface PierPluginServerHost {
   onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
   /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
   onHumanSend(listener: (sessionId: string) => void): () => void;
+  /** Observe human delivery attempts and their journal outcomes, keyed by request ID. */
+  onHumanSendLifecycle(listener: (event: HumanSendLifecycleEvent) => void): () => void;
+  /** Undefined only when no operation was recorded. Lookup and authorization failures propagate. */
+  readOperation(requestId: string): Promise<PluginOperationRecord | undefined>;
   /** Notified after a new native session is created (local or remote). */
   onSessionCreated(
     listener: (info: {
@@ -575,6 +612,8 @@ export interface PierPluginServerHost {
       pluginData?: Record<string, unknown>;
     }) => void | Promise<void>,
   ): () => void;
+  /** Opt a local web creation into only this plugin's tools on MCP-capable runtimes. */
+  registerSessionCreationHook?(hook: SessionCreationHook): void;
   /** Validate the plugin’s creation data before dispatch. Return unmodified text for unrelated sessions. */
   registerCreatePromptContributor(
     contributor: (input: {
@@ -627,6 +666,8 @@ export interface PierPluginServerHost {
     text: string;
     requestId: string;
     pierMcp?: PierMcpAccess;
+    /** Request a new, independent credential for this plugin's tools only. Local sessions only. */
+    restrictedMcp?: boolean;
     settings?: ReplySettings;
     pluginData?: Record<string, unknown>;
     request?: unknown;
@@ -794,6 +835,21 @@ export interface PierWorkspaceViewRegistration {
   mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {
+  'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
+  'home.context-pills': {
+    supportsPierMcp?: boolean;
+    pluginData: Record<string, unknown>;
+    setPluginData(value: unknown): void;
+    busy: boolean;
+    enableMcp(): void;
+    disableMcp?(): void;
+    isEn: boolean;
+    locale: 'zh' | 'en';
+    cwd?: string;
+    agent?: Agent;
+    deviceId?: string;
+    text?: string;
+  };
   'settings.plugin': { isEn: boolean };
   'sidebar.top': {
     sessions: readonly Session[];
@@ -854,6 +910,7 @@ export interface PierWebPluginHost {
     pluginData?: Record<string, unknown>;
     titleHint?: string;
     enableMcp?: boolean;
+    sourceSessionId?: string;
   }): void;
   refreshCatalog(): void;
   invalidate(): void;

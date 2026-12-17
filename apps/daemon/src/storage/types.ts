@@ -99,6 +99,7 @@ export interface JournalDispatchScope {
   creation?: boolean;
   sourceSession?: string;
   pierMcp?: PierMcpAccess;
+  restrictedPluginId?: string;
 }
 
 export interface SessionProvidersHandle {
@@ -156,6 +157,10 @@ export interface DevicesStorage {
  * password/share auth, SessionGrant capability tokens, permission locks, and session isolation.
  */
 export interface JournalStorage {
+  readonly sessionCredentials: Pick<
+    import('../journal.ts').SessionMcpCredentials,
+    'resolve' | 'readCreatedSessionId' | 'isRestrictedSession'
+  >;
   readonly token: string;
   readonly directory: string;
   generatedPassword(): Promise<string | undefined>;

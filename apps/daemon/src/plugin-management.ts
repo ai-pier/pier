@@ -10,7 +10,34 @@ import type { PluginFailureStage, PluginLoadFailure, PluginManifestEntry } from 
 
 export type OfficialPluginId = keyof typeof bundledPluginDisplay;
 
-export type PluginChange = { action: 'install' | 'remove'; id: string };
+export type PluginChange =
+  | { action: 'install'; id: string; replaceConflicts?: boolean }
+  | { action: 'remove'; id: string };
+
+type PluginExclusivity = Pick<PierPlugin, 'id' | 'conflicts' | 'exclusiveCapabilities'>;
+
+export function pluginsConflict(
+  a: Partial<PluginExclusivity>,
+  b: Partial<PluginExclusivity>,
+): boolean {
+  if (!a.id || !b.id || a.id === b.id) return false;
+  return Boolean(
+    a.conflicts?.includes(b.id) ||
+    b.conflicts?.includes(a.id) ||
+    a.exclusiveCapabilities?.some((name) => b.exclusiveCapabilities?.includes(name)),
+  );
+}
+
+export function pluginDeclarations(
+  plugin?: Pick<PierPlugin, 'conflicts' | 'exclusiveCapabilities'>,
+) {
+  return {
+    ...(plugin?.conflicts && { conflicts: [...plugin.conflicts] }),
+    ...(plugin?.exclusiveCapabilities && {
+      exclusiveCapabilities: [...plugin.exclusiveCapabilities],
+    }),
+  };
+}
 
 export interface PluginManagementIssue {
   error: string;
@@ -18,8 +45,8 @@ export interface PluginManagementIssue {
   stage?: PluginFailureStage;
 }
 
-export interface PluginManagementEntry {
-  id: string;
+export interface PluginManagementEntry extends PluginExclusivity {
+  conflictingInstalledIds?: readonly string[];
   name: string;
   version?: string;
   description?: string;
@@ -52,6 +79,7 @@ export interface PluginManagementDeps {
   env: NodeJS.ProcessEnv;
   aliases: Readonly<Record<OfficialPluginId, string>>;
   active: readonly PierPlugin[];
+  blocked?: ReadonlyMap<string, PierPlugin>;
   origins: ReadonlyMap<string, PluginManifestEntry>;
   envModules: ReadonlySet<string>;
   initial: readonly PluginManifestEntry[];
@@ -127,6 +155,7 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
       const plugin = await deps.loadEntry(probeEntry);
       const entry: PluginManifestEntry = {
         ...probeEntry,
+        ...pluginDeclarations(plugin),
         hasServer: typeof plugin.server === 'function',
         hasWeb: Boolean(plugin.web),
         hasNode: typeof plugin.node === 'function',
@@ -244,7 +273,7 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
         ? toManagementIssue(matchedFailure, deps.redactSecrets)
         : undefined;
 
-      const metadata = current ?? bundle?.plugin;
+      const metadata = current ?? deps.blocked?.get(id) ?? bundle?.plugin;
       const hasServer =
         current !== undefined
           ? typeof current.server === 'function'
@@ -286,6 +315,7 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
         name: metadata?.name ?? id,
         ...(metadata?.version !== undefined && { version: metadata.version }),
         ...(metadata?.description !== undefined && { description: metadata.description }),
+        ...pluginDeclarations(metadata ?? entry),
         ...(known && official && { display: bundledPluginDisplay[known] }),
         installed,
         active,
@@ -298,6 +328,41 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
         ...(commands?.length ? { commands } : {}),
         ...(issue && { issue }),
       });
+    }
+
+    // Compare the proposed manifest, including installs pending restart and externally loaded active plugins.
+    const conflictingEntries = (target: PluginManagementEntry) =>
+      plugins.filter(
+        (p) => (p.installed || (p.active && !p.managed)) && pluginsConflict(target, p),
+      );
+    if (change?.action === 'install') {
+      const target = plugins.find((p) => p.id === change.id)!;
+      const conflicts = conflictingEntries(target);
+      if (conflicts.length && change.replaceConflicts !== true) {
+        throw new PierError(
+          'plugin_conflict',
+          `插件 ${target.id} 与已安装的 ${conflicts.map((p) => p.id).join(', ')} 互斥。`,
+          409,
+        );
+      }
+      const unmanaged = conflicts.filter((p) => !p.managed);
+      if (unmanaged.length) {
+        throw new PierError(
+          'plugin_unavailable',
+          `冲突插件 ${unmanaged.map((p) => p.id).join(', ')} 由外部配置管理，请先通过原配置移除后再安装 ${target.id}。`,
+          409,
+        );
+      }
+      for (const conflict of conflicts) {
+        const entry = registered.get(conflict.id);
+        if (entry) entries.splice(entries.indexOf(entry), 1);
+        conflict.installed = false;
+        if (conflict.cliOnly) conflict.active = false;
+      }
+    }
+    for (const plugin of plugins) {
+      const conflicts = conflictingEntries(plugin);
+      if (conflicts.length) plugin.conflictingInstalledIds = conflicts.map((p) => p.id);
     }
 
     for (const failure of allFailures) {

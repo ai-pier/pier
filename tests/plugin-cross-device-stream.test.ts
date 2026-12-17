@@ -1203,6 +1203,7 @@ export default {
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto(baseUrl + '/#token=' + encodeURIComponent(token));
+    await page.locator('[data-testid="session-row"]').first().click();
     await page.waitForSelector('[data-testid="reply-input"]');
     await page.waitForSelector('[data-testid="plugin-sidepane-trigger"]');
 

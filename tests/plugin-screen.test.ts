@@ -1970,6 +1970,7 @@ export default {
     });
 
     await page.goto(baseUrl + '/#token=' + encodeURIComponent(token));
+    await page.locator('[data-testid="session-row"]').first().click();
     await page.waitForSelector('[data-testid="reply-input"]');
     const screenTrigger = page.locator(
       '[data-testid="plugin-sidepane-trigger"][data-plugin="screen"]',
