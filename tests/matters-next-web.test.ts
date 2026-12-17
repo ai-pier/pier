@@ -1011,6 +1011,18 @@ test(
     await drawer.waitFor();
     await drawer.getByTestId('mn-worker-goal').fill('提交回归报告');
     await drawer.getByTestId('mn-worker-acceptance').fill('附 Playwright 证据');
+    // Record the first committed value, before a later effect could mask an incorrect goal.
+    const firstGoal = await home.evaluateHandle((element) => {
+      const result = { value: '' };
+      const observer = new MutationObserver(() => {
+        const input = element.querySelector<HTMLInputElement>('[data-testid="mn-home-goal-input"]');
+        if (!input) return;
+        result.value = input.value;
+        observer.disconnect();
+      });
+      observer.observe(element, { childList: true, subtree: true });
+      return result;
+    });
     await drawer.getByTestId('mn-start-session-btn').click();
     await drawer.waitFor({ state: 'detached' });
     assert.equal(await editorValue(promptInput), '核对登录流程');
@@ -1019,6 +1031,8 @@ test(
       '提交回归报告',
       'explicit drawer goal must not be overwritten by pre-existing Home prompt',
     );
+    assert.equal((await firstGoal.jsonValue()).value, '提交回归报告', 'first visible goal');
+    await firstGoal.dispose();
     await home.getByTestId('mn-home-scope-pill').click();
     await home.getByTestId('mn-home-scope-popover').locator('select').selectOption(leadBId);
     const delegatedCreateReq = page.waitForRequest(
