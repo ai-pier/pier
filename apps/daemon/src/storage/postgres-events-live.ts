@@ -276,7 +276,13 @@ export abstract class PostgresEventLiveStorage {
         await tx.query(
           `INSERT INTO ${this.tables.liveMessages} (session, request, message, text, at)
            VALUES ($1, $2, $3, $4, $5)`,
-          [session.id, request, update.messageId, update.text ?? '', new Date().toISOString()],
+          [
+            session.id,
+            request,
+            update.messageId,
+            (update.text ?? '').slice(0, MAX_LIVE_MESSAGE_BYTES),
+            new Date().toISOString(),
+          ],
         );
       } else if (update.type === 'delta') {
         const res = await tx.query(
@@ -287,7 +293,15 @@ export abstract class PostgresEventLiveStorage {
               AND char_length(text) + char_length($1) <= $5`,
           [update.text, session.id, request, update.messageId, MAX_LIVE_MESSAGE_BYTES],
         );
-        if (!res.rowCount) throw new Error('Stream delta has no open message');
+        if (!res.rowCount) {
+          const open = await tx.query(
+            `SELECT 1 FROM ${this.tables.liveMessages}
+              WHERE session = $1 AND request = $2 AND message = $3 AND source IS NULL`,
+            [session.id, request, update.messageId],
+          );
+          if (open.rows.length > 0) return true;
+          throw new Error('Stream delta has no open message');
+        }
       } else {
         const res = await tx.query(
           `UPDATE ${this.tables.liveMessages}

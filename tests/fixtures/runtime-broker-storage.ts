@@ -72,7 +72,7 @@ export function registerBrokerStorageTests() {
           },
           scope,
         ),
-        BrokerDetachedError,
+        { code: 'delivery_unknown' },
       );
 
       // The daemon stopped after committing the frames and binding, before ACK or receipt.
@@ -95,9 +95,54 @@ export function registerBrokerStorageTests() {
       assert.equal(await events.advanceBrokerCursor('epoch', 4), false);
       assert.equal(await events.brokerCursor('new-epoch'), 0);
 
+      // An over-cap preview delta must still advance the broker cursor and preserve completion.
+      const capReq = 'cap-req';
+      assert.equal(
+        await events.applyBrokerStream('epoch', 5, session, capReq, {
+          type: 'start',
+          messageId: 'cap-msg',
+          text: 'x'.repeat(3_999_995),
+        }),
+        true,
+      );
+      assert.equal(
+        await events.applyBrokerStream('epoch', 6, session, capReq, {
+          type: 'delta',
+          messageId: 'cap-msg',
+          text: '0123456789',
+        }),
+        true,
+      );
+      assert.equal(await events.brokerCursor('epoch'), 6);
+      assert.equal(
+        await events.applyBrokerStream('epoch', 7, session, capReq, {
+          type: 'complete',
+          messageId: 'cap-msg',
+          sourceMessageId: 'cap-source',
+        }),
+        true,
+      );
+      assert.equal(await events.brokerCursor('epoch'), 7);
+
       await journal.applyRuntimeBinding(mutation);
       journal.setActiveOperationProbe?.((id) => id === requestId);
       assert.equal((await journal.operation(requestId)).state, 'submitted');
+      // While the broker still owns a submitted operation on this session, another request must be rejected.
+      let concurrentCalled = false;
+      await assert.rejects(
+        journal.dispatch(
+          provisional,
+          'second input',
+          'second-request',
+          async () => {
+            concurrentCalled = true;
+            return { nativeId: 'native' };
+          },
+          scope,
+        ),
+        { code: 'send_in_progress' },
+      );
+      assert.equal(concurrentCalled, false);
       journal.setActiveOperationProbe?.(() => false);
       assert.equal((await journal.operation(requestId)).state, 'unknown');
       const receipt = { nativeId: 'native', sessionId: session.id };

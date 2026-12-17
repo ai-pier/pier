@@ -5,6 +5,9 @@ const emit = (state, delta) => console.log(JSON.stringify({ state, delta }));
 let turn;
 // The test opens this gate only after the old daemon exits. The native process
 // owns both the unacknowledged prompt and the subsequent approval/question.
+process.on('SIGUSR1', () => {
+  emit('idle', 'offline-done');
+});
 process.on('SIGUSR2', () => {
   if (turn === 'send') emit('waiting-approval', 'offline|');
   else emit('idle', 'accepted');

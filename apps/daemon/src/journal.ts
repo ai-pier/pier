@@ -279,7 +279,15 @@ export async function deliverClaimedOperation(
       ? await journal.sessionCredentials.create(id, scope, deliver)
       : await deliver();
   } catch (cause) {
-    if (cause instanceof BrokerDetachedError) throw cause;
+    if (cause instanceof BrokerDetachedError) {
+      // Leave the journal row submitted for broker reconciliation, but report delivery_unknown
+      // at the public boundary so callers never roll back or resend an in-flight operation.
+      throw new PierError(
+        'delivery_unknown',
+        '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。',
+        502,
+      );
+    }
     const error = normalizeSendFailure(cause);
     await journal.reconcileOperation(id, {
       state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',
@@ -1106,6 +1114,10 @@ export class SendJournal {
     if (!lock) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
     try {
       this.settleUnowned(session);
+      const activeOther = this.db
+        .prepare("SELECT 1 FROM sends WHERE session=? AND state='submitted' AND id<>? LIMIT 1")
+        .get(session, id);
+      if (activeOther) throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
       const claim = this.db
         .prepare(
           "INSERT OR IGNORE INTO sends(id,session,cwd,kind,digest,state) VALUES(?,?,?,?,?,'submitted')",

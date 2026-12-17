@@ -547,6 +547,15 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       const claimed = await this.runner.transaction(async (tx) => {
         await this.lockSendSessionInTx(session, tx);
         await this.settleUnowned(session, tx);
+        const activeOther = await tx.query<{ id: string }>(
+          `SELECT id FROM ${this.tables.sends}
+            WHERE session = $1 AND state = 'submitted' AND id <> $2
+            LIMIT 1`,
+          [session, id],
+        );
+        if (activeOther.rows.length > 0) {
+          throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+        }
         const claim = await tx.query<{ id: string }>(
           `INSERT INTO ${this.tables.sends} (id, session, cwd, kind, digest, state, created)
            VALUES ($1, $2, $3, $4, $5, 'submitted', $6)

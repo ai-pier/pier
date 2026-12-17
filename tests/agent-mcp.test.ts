@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { type Adapter, type Message, type ReplyImage } from '../packages/core/src/index.ts';
+import { PierError, type Adapter, type Message, type ReplyImage } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -478,12 +478,16 @@ test('MCP restart backoff retries strictly on ECONNREFUSED and never on post-con
     cause: errWithCode('ECONNRESET'),
   });
   const clientError = new PierClientError('delivery_unknown', 'unknown', 502);
+  const clientRefused = new PierClientError('ECONNREFUSED', 'upstream refused', 502);
+  const pierRefused = new PierError('ECONNREFUSED', 'refused', 502);
 
   assert.equal(isLocalConnectionRefused(fetchRefused), true);
   assert.equal(isLocalConnectionRefused(aggregateRefused), true);
   assert.equal(isLocalConnectionRefused(aggregateMixed), false);
   assert.equal(isLocalConnectionRefused(fetchReset), false);
   assert.equal(isLocalConnectionRefused(clientError), false);
+  assert.equal(isLocalConnectionRefused(clientRefused), false);
+  assert.equal(isLocalConnectionRefused(pierRefused), false);
   assert.equal(isLocalConnectionRefused(null), false);
 
   let attempts = 0;
@@ -495,7 +499,7 @@ test('MCP restart backoff retries strictly on ECONNREFUSED and never on post-con
   assert.deepEqual(recovered, { ok: true });
   assert.equal(attempts, 3);
 
-  for (const fatal of [fetchReset, aggregateMixed, clientError]) {
+  for (const fatal of [fetchReset, aggregateMixed, clientError, clientRefused, pierRefused]) {
     let calls = 0;
     await assert.rejects(
       callWithRestartBackoff(async () => {

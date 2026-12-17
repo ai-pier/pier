@@ -165,7 +165,15 @@ const MCP_CONNECT_RETRY_DELAYS_MS = [150, 300, 500, 800, 1000] as const;
 
 /** True only when the local TCP connect was refused before any HTTP bytes could reach pier serve. */
 export function isLocalConnectionRefused(error: unknown, depth = 0): boolean {
-  if (depth > 4 || !error || typeof error !== 'object') return false;
+  if (
+    depth > 4 ||
+    !error ||
+    typeof error !== 'object' ||
+    error instanceof PierClientError ||
+    error instanceof PierError
+  ) {
+    return false;
+  }
   const record = error as { code?: unknown; cause?: unknown; errors?: unknown };
   if (record.code === 'ECONNREFUSED') return true;
   if (Array.isArray(record.errors) && record.errors.length > 0) {

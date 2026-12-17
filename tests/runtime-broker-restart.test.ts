@@ -378,11 +378,12 @@ test(
           settings: { permissionMode: 'read-only' },
           pierMcp: 'read-write',
         }),
-        { code: 'broker_detached' },
+        { code: 'delivery_unknown' },
       );
       await until(() => writes().length === 1, 'restricted native launch');
       await broker.detachForShutdown();
       await pending;
+      assert.equal((await journal.operation(requestId)).state, 'submitted');
     } finally {
       await broker.detachForShutdown();
       await providers.close();
@@ -436,3 +437,75 @@ for (const target of ['native', 'broker'] as const) {
 }
 
 registerBrokerStorageTests();
+
+test(
+  'broker guards offline durable events, uncertain list status, and runtime env drift',
+  unix,
+  async (t) => {
+    const { client, cli, root, env, id, native, broker, cleaned } = await setup(t, 250);
+    // 1. Offline durable completion prevents idle auto-exit even when activeSessions and pending ops are 0.
+    const req1 = crypto.randomUUID();
+    const sent = client.send(id, 'Offline finish', req1);
+    await until(async () => (await client.readLive(id)).messages[0]?.text === 'before|', 'delta');
+    process.kill(native, 'SIGUSR2');
+    await sent;
+    await cli('disconnect', '--stop');
+    // Finish the already-acknowledged turn while disconnected so activeSessions drops to 0.
+    process.kill(native, 'SIGUSR1');
+    await delay(700);
+    const offlineStatus = await cli('runtime', 'status');
+    assert.equal(offlineStatus.running, true);
+    assert.equal(offlineStatus.pid, broker);
+    assert.equal(offlineStatus.activeSessions, 0);
+    assert.equal(offlineStatus.activeOperations, 0);
+    assert.equal(offlineStatus.unsettledReceipts, 0);
+    assert.ok(offlineStatus.unackedDurableEvents > 0);
+    await assert.rejects(cli('runtime', 'stop'), { code: 1 });
+    await cli('connect');
+    assert.equal((await cli('runtime', 'status')).unackedDurableEvents, 0);
+    assert.deepEqual(
+      (await client.readLive(id)).messages.map((m) => m.text),
+      ['before|offline|offline-done'],
+    );
+
+    // 2. When a touched runtime fails list(), status reports unknownRuntimes and non-force stop refuses.
+    const failFlag = join(root, 'fail-list');
+    await writeFile(failFlag, '1');
+    const uncertain = await cli('runtime', 'status');
+    assert.equal(uncertain.unknownRuntimes, 1);
+    await assert.rejects(cli('runtime', 'stop'), { code: 1 });
+    await rm(failFlag, { force: true });
+
+    // 3. Changing CODEX_HOME on connect --restart blocks create while busy and reloads once idle.
+    const req2 = crypto.randomUUID();
+    const activeTurn = client.send(id, 'Keep busy', req2);
+    await until(async () => (await client.readLive(id)).messages.length > 0, 'busy stream');
+    process.kill(native, 'SIGUSR2');
+    await activeTurn;
+    await until(async () => (await client.approvals(id)).length === 1, 'busy approval');
+    const envB = { ...env, CODEX_HOME: join(root, 'codex-b') };
+    const cliB = async (...args: string[]) =>
+      JSON.parse(
+        (await run(process.execPath, [entry, ...args], { env: envB, timeout: 25_000 })).stdout,
+      );
+    await cliB('connect', '--restart');
+    assert.equal((await cliB('runtime', 'status')).pid, broker);
+    await assert.rejects(
+      client.create('broker-test', root, 'Should not land in stale profile', crypto.randomUUID()),
+      { code: 'runtime_reload_required' },
+    );
+    const [approval2] = await client.approvals(id);
+    await client.decide(id, approval2.key, 'accept');
+    const [question2] = (await client.read(id)).pendingQuestions!;
+    await client.answerQuestion(
+      id,
+      { key: question2.key, action: 'submit', answers: { name: ['Pier'] } },
+      crypto.randomUUID(),
+    );
+    await until(async () => (await client.read(id)).session.activity.state === 'idle', 'idle2');
+    await cliB('connect', '--restart');
+    assert.notEqual((await cliB('runtime', 'status')).pid, broker);
+    assert.ok((await cliB('disconnect', '--stop', '--stop-runtimes')).runtimesStopped);
+    await until(cleaned, 'final cleanup');
+  },
+);

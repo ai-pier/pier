@@ -38,6 +38,8 @@ import { normalizeSendFailure } from './storage/journal-logic.ts';
 import {
   adapterMethods,
   BrokerPeer,
+  brokerRuntimeEnv,
+  brokerRuntimeEnvKeys,
   encodeBrokerImage,
   runtimeBrokerCommand,
   runtimeBrokerPaths,
@@ -62,12 +64,20 @@ type Hosted = {
   prefix: string;
   fingerprint: ReturnType<typeof fingerprint>;
   touched: boolean;
+  reachable: boolean;
+  createBlocked: boolean;
   unobserve?: () => void;
 };
 
-function fingerprint(entry: ResolvedRuntimeEntry) {
+function fingerprint(entry: ResolvedRuntimeEntry, runtimeEnv: Record<string, string>) {
   const { mtimeMs, size } = statSync(entry.module);
-  return { module: entry.module, mtimeMs, size, optionsJson: JSON.stringify(entry.options ?? {}) };
+  return {
+    module: entry.module,
+    mtimeMs,
+    size,
+    optionsJson: JSON.stringify(entry.options ?? {}),
+    runtimeEnvJson: JSON.stringify(runtimeEnv),
+  };
 }
 
 function describe(
@@ -94,6 +104,18 @@ function describe(
   };
 }
 
+function isExpendableEvent(event: BrokerEventEnvelope) {
+  return event.type === 'stream_update'
+    ? event.update.type === 'delta'
+    : !!event.change.liveText && !event.change.transition;
+}
+
+function isDurableEvent(event: BrokerEventEnvelope) {
+  return event.type === 'stream_update'
+    ? event.update.type !== 'delta'
+    : !!event.change.transition;
+}
+
 // Only text deltas are expendable. Receipts and binding changes have independent ACKs.
 function eventBuffer() {
   const frames: { event: BrokerEventEnvelope; bytes: number }[] = [];
@@ -107,11 +129,7 @@ function eventBuffer() {
       frames.push({ event, bytes: size });
       bytes += size;
       while (frames.length > 8000 || bytes > 32 * 1024 * 1024) {
-        const index = frames.findIndex(({ event }) =>
-          event.type === 'stream_update'
-            ? event.update.type === 'delta'
-            : !!event.change.liveText && !event.change.transition,
-        );
+        const index = frames.findIndex(({ event }) => isExpendableEvent(event));
         if (index < 0) break;
         remove(index);
       }
@@ -119,6 +137,7 @@ function eventBuffer() {
     acknowledge(seq: number) {
       while (frames.length && frames[0].event.seq <= seq) remove(0);
     },
+    durableCount: () => frames.filter(({ event }) => isDurableEvent(event)).length,
     replay: () => frames.map(({ event }) => event),
   };
 }
@@ -158,7 +177,16 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   const mutations: BrokerBindingMutation[] = [];
   const operations = new Map<string, BrokerOperationRecord>();
   const acknowledged = new Set<string>();
-  const pending = () => operations.size > 0 || mutations.length > 0;
+  const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
+  let currentRuntimeEnv = brokerRuntimeEnv(env);
+  function effectiveEnv(override: Record<string, string>): NodeJS.ProcessEnv {
+    const merged: NodeJS.ProcessEnv = { ...env };
+    for (const key of brokerRuntimeEnvKeys) {
+      if (Object.hasOwn(override, key)) merged[key] = override[key];
+      else delete merged[key];
+    }
+    return merged;
+  }
   let host: BrokerHost;
   let mcpAccess: Map<string, 'read' | 'read-write'>;
   let sessionProviders: Map<string, string>;
@@ -273,16 +301,30 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     };
   }
 
-  async function load() {
-    const { broker } = splitRuntimeEntries(await resolveRuntimeEntries(stateDir, env));
-    changed = [...hosted.keys()].some((id) => !broker.some((entry) => entry.identity.id === id));
+  async function load(attachRuntimeEnv?: Record<string, string>) {
+    if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
+    const loadEnv = effectiveEnv(currentRuntimeEnv);
+    const { broker } = splitRuntimeEntries(await resolveRuntimeEntries(stateDir, loadEnv));
+    changed = false;
     const descriptors: BrokerBinding[] = [];
+    for (const [id, loaded] of hosted) {
+      if (!broker.some((entry) => entry.identity.id === id)) {
+        changed = true;
+        loaded.createBlocked = true;
+        descriptors.push(loaded.descriptor);
+      }
+    }
     for (const entry of broker) {
       const agent = entry.identity.id;
-      const current = fingerprint(entry);
+      const current = fingerprint(entry, currentRuntimeEnv);
       const loaded = hosted.get(agent);
       if (loaded) {
-        if (JSON.stringify(loaded.fingerprint) !== JSON.stringify(current)) changed = true;
+        const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
+        if (!same) changed = true;
+        loaded.createBlocked =
+          loaded.fingerprint.module !== current.module ||
+          loaded.fingerprint.optionsJson !== current.optionsJson ||
+          loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson;
         descriptors.push(loaded.descriptor);
         continue;
       }
@@ -290,7 +332,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       const [binding] = await loadRuntimeBindings(
         [entry],
         stateDir,
-        env,
+        loadEnv,
         (source) => {
           sources.add(source);
           return mcp(source);
@@ -305,6 +347,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
         prefix,
         fingerprint: current,
         touched: false,
+        reachable: false,
+        createBlocked: false,
       };
       try {
         runtime.unobserve = await binding.adapter.observe?.((change) => {
@@ -392,6 +436,12 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     if (!runtime?.descriptor.methods.includes(call.method))
       throw new PierError('runtime_unavailable', '此运行时不支持该操作。', 409);
     const { method, operationId } = call;
+    if (method === 'create' && runtime.createBlocked)
+      throw new PierError(
+        'runtime_reload_required',
+        '该运行时的环境或配置已变更，需等待活跃会话结束并重载后再新建会话。',
+        409,
+      );
     if (writeMethods.has(method)) runtime.touched = true;
     const { scope, mcpServers, mcpCeiling } = call;
     const invokeAdapter = () =>
@@ -443,12 +493,26 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   async function status(onlyTouched = false): Promise<BrokerStatus> {
     const targets = [...hosted.values()].filter((runtime) => !onlyTouched || runtime.touched);
     const settled = await Promise.allSettled(
-      targets.map(({ binding }) => binding.adapter.list(() => {}, 'indexed')),
+      targets.map(async (runtime) => {
+        let hadIssue = false;
+        const list = await runtime.binding.adapter.list((error) => {
+          if (error.code !== 'source_identity_conflict') hadIssue = true;
+        }, 'indexed');
+        return { list, hadIssue };
+      }),
     );
     const sessions: NativeSession[] = [];
-    for (const outcome of settled) {
-      if (outcome.status === 'fulfilled') sessions.push(...outcome.value);
-      else log('status_list_failed');
+    let unknownRuntimes = 0;
+    for (const [index, outcome] of settled.entries()) {
+      const runtime = targets[index];
+      if (outcome.status === 'fulfilled') {
+        runtime.reachable = true;
+        sessions.push(...outcome.value.list);
+        if (outcome.value.hadIssue && runtime.touched) unknownRuntimes++;
+      } else {
+        log('status_list_failed');
+        if (runtime.touched || runtime.reachable) unknownRuntimes++;
+      }
     }
     const states = sessions.map((s) => s.activity?.state);
     const pendingApprovals = states.filter((s) => s === 'waiting-approval').length;
@@ -458,7 +522,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     const activeOperations = [...operations.values()].filter(
       (op) => op.state === 'in_flight',
     ).length;
-    const busy = activeSessions > 0 || pending();
+    const unackedDurableEvents = events.durableCount();
+    const busy = activeSessions > 0 || unknownRuntimes > 0 || pending();
     return {
       ...meta,
       running: true,
@@ -466,6 +531,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       activeOperations,
       unsettledReceipts: operations.size - activeOperations,
       activeSessions,
+      unknownRuntimes,
+      unackedDurableEvents,
       pendingApprovals,
       pendingQuestions,
       pendingUpgrade: changed && busy,
@@ -480,7 +547,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     checkingActivity = true;
     let idle = false;
     try {
-      idle = (await status(true)).activeSessions === 0;
+      const current = await status(true);
+      idle = current.activeSessions === 0 && current.unknownRuntimes === 0;
     } catch {
       log('idle_check_failed');
     } finally {
@@ -501,15 +569,25 @@ async function startBroker({ stateDir, env = process.env }: Options) {
         case 'broker.status':
           return status();
         case 'broker.shutdown': {
-          if (
-            !request.force &&
-            (attaching || pending() || (await status()).activeSessions || pending())
-          )
-            throw new PierError(
-              'runtime_busy',
-              '运行时仍有活跃会话或未确认操作，请先完成或使用 --force。',
-              409,
-            );
+          if (!request.force) {
+            if (attaching || pending()) {
+              throw new PierError(
+                'runtime_busy',
+                '运行时仍有活跃会话、未确认事件或未完成操作，请先完成或使用 --force。',
+                409,
+              );
+            }
+            const current = await status();
+            if (current.activeSessions || current.unknownRuntimes || pending()) {
+              throw new PierError(
+                'runtime_busy',
+                current.unknownRuntimes
+                  ? '部分运行时状态暂不可确认，无法安全停止，请稍后重试或使用 --force。'
+                  : '运行时仍有活跃会话或未确认操作，请先完成或使用 --force。',
+                409,
+              );
+            }
+          }
           await close(peer);
           return { stopped: true, pid: process.pid };
         }
@@ -521,7 +599,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
           attaching = peer;
           try {
             syncHost(request.host);
-            const bindings = await load();
+            const bindings = await load(request.host.runtimeEnv);
             const upgrade = changed && !pending() ? await status() : undefined;
             if (socket.destroyed || closing) return;
             client = peer;

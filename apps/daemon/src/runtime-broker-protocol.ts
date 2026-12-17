@@ -22,6 +22,31 @@ import type { OperationOutcome } from './storage/types.ts';
 export const runtimeBrokerCommand = '__runtime-broker';
 export const runtimeBrokerProtocolVersion = 1;
 
+export const brokerRuntimeEnvKeys = [
+  'HOME',
+  'PIER_RUNTIME_CONFIG',
+  'CODEX_HOME',
+  'PIER_CODEX_ENDPOINT',
+  'PIER_CLAUDE_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'PIER_AGY_HOME',
+  'PIER_ACP_PROFILE',
+  'GEMINI_CLI_HOME',
+  'OPENCODE_CONFIG_DIR',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+] as const;
+
+export function brokerRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const selected: Record<string, string> = {};
+  for (const key of brokerRuntimeEnvKeys) {
+    if (env[key] !== undefined) selected[key] = env[key]!;
+  }
+  return selected;
+}
+
 export function runtimeBrokerPaths(stateDir: string) {
   let socketPath = join(stateDir, 'runtime-broker.sock');
   if (Buffer.byteLength(socketPath) > 96) {
@@ -92,6 +117,7 @@ export interface BrokerHost {
   sessionProviders: [string, string][];
   providerProfiles: ProviderProfile[];
   compatibleProviders: Record<ProviderWireApi, string[]>;
+  runtimeEnv?: Record<string, string>;
 }
 
 export const adapterMethods = [
@@ -165,6 +191,8 @@ export interface BrokerStatus {
   activeOperations: number;
   unsettledReceipts: number;
   activeSessions: number;
+  unknownRuntimes: number;
+  unackedDurableEvents: number;
   pendingApprovals: number;
   pendingQuestions: number;
   pendingUpgrade: boolean;

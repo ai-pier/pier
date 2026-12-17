@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -119,6 +120,9 @@ export default {
           };
         },
         async list() {
+          if (existsSync(join(source, 'fail-list'))) {
+            throw new PierError('runtime_unavailable', 'Simulated list timeout', 503);
+          }
           return [...sessions.values()];
         },
         async lookup(nativeId) {

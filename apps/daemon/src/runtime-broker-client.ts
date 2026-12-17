@@ -23,6 +23,7 @@ import {
   BrokerDetachedError,
   BrokerPeer,
   brokerOperationScope,
+  brokerRuntimeEnv,
   decodeBrokerImage,
   deserializePierError,
   runtimeBrokerCommand,
@@ -186,7 +187,12 @@ export class RuntimeBrokerClient {
     const compatibleProviders = Object.fromEntries(
       providerWireApis.map((api) => [api, providers.list({ wireApis: [api] }).map((p) => p.id)]),
     ) as Record<ProviderWireApi, string[]>;
-    return { ...(await journal.runtimeBindings()), providerProfiles, compatibleProviders };
+    return {
+      ...(await journal.runtimeBindings()),
+      providerProfiles,
+      compatibleProviders,
+      runtimeEnv: brokerRuntimeEnv(this.options.env ?? process.env),
+    };
   }
 
   async syncHost() {
@@ -290,9 +296,17 @@ export class RuntimeBrokerClient {
     for (const message of this.attaching!) this.enqueue(message);
     this.attaching = undefined;
     await this.inbox;
-    if (snapshot.reloadRecommended) {
-      await this.peer.request({ method: 'broker.shutdown' });
-      return false;
+    const shouldReload =
+      snapshot.reloadRecommended ||
+      (snapshot.pendingUpgrade &&
+        (await this.peer.request<BrokerStatus>({ method: 'broker.status' })).reloadRecommended);
+    if (shouldReload) {
+      try {
+        await this.peer.request({ method: 'broker.shutdown' });
+        return false;
+      } catch (error) {
+        if (!(error instanceof PierError && error.code === 'runtime_busy')) throw error;
+      }
     }
     return true;
   }

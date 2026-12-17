@@ -243,14 +243,28 @@ export class EventStore {
       if (update.type === 'start') {
         this.db
           .prepare('INSERT INTO live_messages(session,request,message,text,at) VALUES(?,?,?,?,?)')
-          .run(session.id, request, update.messageId, update.text ?? '', new Date().toISOString());
+          .run(
+            session.id,
+            request,
+            update.messageId,
+            (update.text ?? '').slice(0, 4000000),
+            new Date().toISOString(),
+          );
       } else if (update.type === 'delta') {
         const changed = this.db
           .prepare(
             'UPDATE live_messages SET text=text || ? WHERE session=? AND request=? AND message=? AND source IS NULL AND length(text)+length(?)<=4000000',
           )
           .run(update.text, session.id, request, update.messageId, update.text);
-        if (!changed.changes) throw new Error('Stream delta has no open message');
+        if (!changed.changes) {
+          const open = this.db
+            .prepare(
+              'SELECT 1 FROM live_messages WHERE session=? AND request=? AND message=? AND source IS NULL',
+            )
+            .get(session.id, request, update.messageId);
+          if (open) return true;
+          throw new Error('Stream delta has no open message');
+        }
       } else {
         const changed = this.db
           .prepare(
