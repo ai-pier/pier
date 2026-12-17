@@ -23,13 +23,24 @@ import type {
 } from '@ai-pier/core/plugin';
 import { BubbleTransformer } from './flow/UserBubble.tsx';
 
+type PluginTheme = 'light' | 'dark';
+
 export type PierPluginHostProps = Omit<PierWebPluginHostOptions, 'autoStart'> & {
   host?: PierWebPluginRuntime;
   client?: PierWebPluginClient;
+  theme?: PluginTheme;
+  'data-pier-theme'?: PluginTheme;
   children?: ReactNode;
 };
 
 const Context = createContext<PierWebPluginRuntime | undefined>(undefined);
+const ThemeContext = createContext<PluginTheme | undefined>(undefined);
+
+export function usePluginTheme(theme?: PluginTheme) {
+  const inherited = useContext(ThemeContext);
+  return theme ?? inherited;
+}
+
 const empty = () => undefined;
 const idle = () => empty;
 
@@ -58,6 +69,8 @@ export function PierPluginHost({
   eventStream,
   builtinPlugins,
   actions,
+  theme,
+  'data-pier-theme': dataTheme,
   children,
 }: PierPluginHostProps) {
   const host = useMemo(() => {
@@ -93,7 +106,9 @@ export function PierPluginHost({
   const transform = useMemo(() => host.transform.bind(host), [host, snapshot.version]);
   return (
     <Context.Provider value={host}>
-      <BubbleTransformer.Provider value={transform}>{children}</BubbleTransformer.Provider>
+      <ThemeContext.Provider value={theme ?? dataTheme}>
+        <BubbleTransformer.Provider value={transform}>{children}</BubbleTransformer.Provider>
+      </ThemeContext.Provider>
     </Context.Provider>
   );
 }
@@ -119,12 +134,22 @@ export function usePluginMount<C>(mount: (node: HTMLElement, context: C) => Hand
   return ref;
 }
 
-function SlotMount({ slot, context }: { slot: RegisteredWebSlot; context: unknown }) {
+function SlotMount({
+  slot,
+  context,
+  theme,
+}: {
+  slot: RegisteredWebSlot;
+  context: unknown;
+  theme?: PluginTheme;
+}) {
   const ref = usePluginMount(slot.mount, context);
   return (
     <div
       ref={ref}
       style={{ display: 'contents' }}
+      data-pier-theme={theme}
+      data-pier-ui={theme && slot.name === 'session.header.actions' ? '' : undefined}
       data-plugin={slot.id}
       data-pier-slot={slot.name}
     />
@@ -134,6 +159,7 @@ function SlotMount({ slot, context }: { slot: RegisteredWebSlot; context: unknow
 export type PierPluginSlotProps<K extends PierWebSlot = PierWebSlot> = {
   host?: PierWebPluginRuntime;
   name: K;
+  theme?: PluginTheme;
   pluginId?: string;
   context?: K extends 'new-session.fields' | 'home.context-pills'
     ? Omit<PierWebSlotContexts[K], 'setPluginData'> & {
@@ -145,10 +171,12 @@ export type PierPluginSlotProps<K extends PierWebSlot = PierWebSlot> = {
 export function PierPluginSlot<K extends PierWebSlot>({
   host: override,
   name,
+  theme,
   pluginId,
   context,
 }: PierPluginSlotProps<K>) {
   const host = usePluginRuntime(override);
+  const slotTheme = usePluginTheme(theme);
   return (
     host?.slots
       .filter((slot) => slot.name === name && (pluginId === undefined || slot.id === pluginId))
@@ -156,6 +184,7 @@ export function PierPluginSlot<K extends PierWebSlot>({
         <SlotMount
           key={slot.id}
           slot={slot}
+          theme={slotTheme}
           context={
             context && 'setPluginData' in context && typeof context.setPluginData === 'function'
               ? {

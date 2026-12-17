@@ -29,6 +29,14 @@ import { wrapReactComponent } from './bridge.ts';
 export type { PierPluginSlotProps, PierToolsMenuProps };
 export type PierPluginHostProps = Omit<ReactHostProps, 'children'>;
 const key: InjectionKey<ComputedRef<PierWebPluginRuntime>> = Symbol('PierPluginHost');
+type PluginTheme = PierPluginHostProps['theme'];
+const themeKey: InjectionKey<ComputedRef<PluginTheme>> = Symbol('PierPluginTheme');
+const themeProp = String as PropType<PluginTheme>;
+
+export function useProvidedPluginTheme() {
+  return inject(themeKey, undefined);
+}
+
 const hostProp = Object as PropType<PierWebPluginRuntime>;
 const idsProp = Array as PropType<readonly string[]>;
 
@@ -36,6 +44,8 @@ export const PierPluginHost = defineComponent({
   name: 'PierPluginHost',
   props: {
     host: hostProp,
+    theme: themeProp,
+    dataPierTheme: themeProp,
     client: Object as PropType<PierPluginHostProps['client']>,
     eventStream: Object as PropType<PierPluginHostProps['eventStream']>,
     baseUrl: String,
@@ -45,6 +55,10 @@ export const PierPluginHost = defineComponent({
     actions: Object as PropType<PierPluginHostProps['actions']>,
   },
   setup(props, { slots }) {
+    provide(
+      themeKey,
+      computed(() => props.theme ?? props.dataPierTheme),
+    );
     const filters = computed(() => JSON.stringify([props.allowPlugins, props.denyPlugins]));
     const binding = computed(() => {
       if (props.host) return { host: toRaw(props.host), owned: false };
@@ -112,13 +126,16 @@ export const PierPluginSlot = defineComponent({
     host: hostProp,
     name: { type: String as PropType<PierPluginSlotProps['name']>, required: true },
     pluginId: String,
+    theme: themeProp,
     context: Object as PropType<PierPluginSlotProps['context']>,
   },
   setup(props) {
     const host = useProvidedPluginHost();
+    const theme = useProvidedPluginTheme();
     return () =>
       h(SlotView, {
         ...props,
+        theme: props.theme ?? theme?.value,
         host: toRaw(props.host) ?? host?.value,
       } satisfies PierPluginSlotProps);
   },
@@ -133,7 +150,7 @@ export const paneContextProps = {
   activeTabId: String,
   openTabIds: idsProp,
   locale: String as PropType<PierToolsMenuProps['locale']>,
-  theme: String as PropType<PierToolsMenuProps['theme']>,
+  theme: themeProp,
 };
 
 const ToolsView = wrapReactComponent(ReactMenu);
@@ -147,9 +164,11 @@ export const PierToolsMenu = defineComponent({
   },
   setup(props) {
     const host = useProvidedPluginHost();
+    const theme = useProvidedPluginTheme();
     return () =>
       h(ToolsView, {
         ...props,
+        theme: props.theme ?? theme?.value,
         host: toRaw(props.host) ?? host?.value,
       } satisfies PierToolsMenuProps);
   },

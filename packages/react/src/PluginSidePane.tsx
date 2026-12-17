@@ -2,7 +2,12 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierSidePaneContext, PierWebCommand } from '@ai-pier/core/plugin';
 import type { PierWebPluginRuntime, RegisteredSidePaneTab } from '@ai-pier/sdk';
-import { PierPluginSlot, usePluginMount, usePluginRuntime } from './PierPluginHost.tsx';
+import {
+  PierPluginSlot,
+  usePluginMount,
+  usePluginRuntime,
+  usePluginTheme,
+} from './PierPluginHost.tsx';
 import {
   SidePaneFrame,
   type SidePaneFrameProps,
@@ -17,6 +22,29 @@ export interface PierSidePaneProps extends Partial<SidePaneFrameProps> {
   sessionId?: string;
   deviceId?: string;
   cwd?: string;
+}
+
+// Visibility controls launchers only. The pane and its counter share the host's
+// registered, open tabs, including those launched from a header slot.
+export function resolveOpenPluginTabs(
+  host: PierWebPluginRuntime,
+  {
+    openTabIds,
+    activeTabId,
+    pluginTabs,
+  }: Pick<PierSidePaneProps, 'openTabIds' | 'activeTabId' | 'pluginTabs'>,
+) {
+  const state = host.getSnapshot();
+  const keys =
+    openTabIds ?? (activeTabId && !state.openTabIds.length ? [activeTabId] : state.openTabIds);
+  const opened = new Map<string, RegisteredSidePaneTab>();
+  for (const key of keys) {
+    const entry = pluginTabs
+      ? pluginTabs.find((item) => item.key === key)
+      : host.getSidePaneTab(key);
+    if (entry) opened.set(entry.key, entry);
+  }
+  return opened;
 }
 
 export function PierPluginSidePaneTab({
@@ -80,11 +108,13 @@ export function PierSidePane({
   ...props
 }: PierSidePaneProps) {
   const host = usePluginRuntime(override);
+  const inheritedTheme = usePluginTheme();
   if (!host || (props.tabs && !pluginTabs && !openTabIds)) {
     if (!props.tabs || !props.onClose) throw new Error('Provide a plugin host or tabs and onClose');
     return (
       <SidePaneFrame
         {...props}
+        theme={props.theme ?? inheritedTheme}
         tabs={props.tabs}
         open={props.open ?? true}
         onClose={props.onClose}
@@ -98,17 +128,15 @@ export function PierSidePane({
     session?.id === target ? session : host.getState().sessions.find((item) => item.id === target);
   const activeMenu = menu?.sessionId === target ? menu : undefined;
   const locale = props.locale ?? menu?.locale ?? 'zh';
-  const theme = props.theme ?? menu?.theme ?? 'light';
+  const theme = props.theme ?? menu?.theme ?? inheritedTheme ?? 'light';
   const onCloseTab = props.onCloseTab ?? host.closeSidePaneTab;
-  const keys =
-    openTabIds ??
-    (props.activeTabId && !state.openTabIds.length ? [props.activeTabId] : state.openTabIds);
+  const opened = resolveOpenPluginTabs(host, {
+    openTabIds,
+    activeTabId: props.activeTabId,
+    pluginTabs,
+  });
   const tabs: PierSidePaneTabItem[] = [...(props.tabs ?? [])];
-  for (const key of keys) {
-    const entry = pluginTabs
-      ? pluginTabs.find((item) => item.key === key)
-      : host.getSidePaneTab(key);
-    if (!entry) continue;
+  for (const entry of opened.values()) {
     tabs.push({
       id: entry.key,
       title: entry.tab.title,

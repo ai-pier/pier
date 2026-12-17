@@ -1,0 +1,3 @@
+/* Keep standalone slot styles below the host's own header rules. */
+@import '../../../../packages/react/src/plugin-header.css' layer(pier-header);
+@import './style.css';
