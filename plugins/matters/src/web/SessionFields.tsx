@@ -142,36 +142,42 @@ export function Fields({
     <>
       {activeMatters.length > 0 && (
         <div className="launch-matter-row" data-testid="new-session-matter-row">
-          <Icon name="folder" size={13} />
-          <select
-            aria-label="所属事项"
-            value={matterId}
-            disabled={busy}
-            onChange={(event) => {
-              const next = event.target.value;
-              setMatterId(next);
-              if (next) enableMcp();
-            }}
-          >
-            <option value="">独立会话（零事项注入）</option>
-            {activeMatters.map((m) => (
-              <option key={m.id} value={m.id}>
-                事项：{m.title}
-              </option>
-            ))}
-          </select>
-          {selectedMatter && (
+          <label className="launch-matter-select">
+            <Icon name="folder" size={14} />
             <select
-              aria-label="事项角色"
-              value={matterRole}
+              aria-label="所属事项"
+              value={matterId}
               disabled={busy}
               onChange={(event) => {
-                setMatterRole(event.target.value as MatterSessionRole);
+                const next = event.target.value;
+                setMatterId(next);
+                if (next) enableMcp();
               }}
             >
-              <option value="coordinator">主控会话</option>
-              <option value="member">协作子会话</option>
+              <option value="">独立会话</option>
+              {activeMatters.map((m) => (
+                <option key={m.id} value={m.id}>
+                  事项：{m.title}
+                </option>
+              ))}
             </select>
+            <Icon name="chevronDown" size={13} />
+          </label>
+          {selectedMatter && (
+            <label className="launch-matter-select">
+              <select
+                aria-label="事项角色"
+                value={matterRole}
+                disabled={busy}
+                onChange={(event) => {
+                  setMatterRole(event.target.value as MatterSessionRole);
+                }}
+              >
+                <option value="coordinator">主控会话</option>
+                <option value="member">协作子会话</option>
+              </select>
+              <Icon name="chevronDown" size={13} />
+            </label>
           )}
           {selectedMatter && (
             <small className="launch-matter-hint">仅此事项会话可按需拉取共享记忆</small>

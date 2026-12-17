@@ -102,12 +102,13 @@
   }
 
   .session-list {
+    --session-gap: 1px;
     list-style: none;
     margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: var(--session-gap);
   }
 
   .session-item {
@@ -120,20 +121,39 @@
     padding-right: 9px;
   }
 
-  .session-item.is-nested-session {
-    position: relative;
+  /* Each level follows the centre of its parent's runtime badge. */
+  .is-nested-session {
+    --session-step: 18px;
+    --session-indent: calc(var(--session-depth) * var(--session-step));
+    padding-left: var(--session-indent);
   }
 
-  .session-item.is-nested-session::before {
+  .is-nested-session::before,
+  .is-nested-session::after {
     content: '';
     position: absolute;
-    left: 4px;
-    top: 4px;
-    bottom: 4px;
-    width: 1.5px;
-    border-radius: 999px;
-    background: var(--border-default);
     pointer-events: none;
+  }
+
+  .is-nested-session::before {
+    left: var(--session-step);
+    width: var(--session-indent);
+    top: calc(-1 * var(--session-gap));
+    bottom: 0;
+    background: linear-gradient(to right, var(--border-strong) 1px, transparent 1px) 0 0 /
+      var(--session-step) 100%;
+  }
+
+  .is-nested-session:not(:has(+ .is-nested-session))::before {
+    height: 18px;
+  }
+
+  .is-nested-session::after {
+    left: var(--session-indent);
+    top: 17px;
+    width: 6px;
+    height: 1px;
+    background: var(--border-strong);
   }
 
   .session-item.is-muted-session > .session-row {
