@@ -334,5 +334,24 @@ test(
       ),
     );
     assert.ok(center.hub.online(pairedId));
+
+    // Local Node isolation flags survive federated read RPC and Hub annotation.
+    const readDetail = async () => {
+      const res = await center.server.inject({
+        method: 'GET',
+        url: `/api/sessions/${encodeURIComponent(id)}?turns=1&toolBodies=on-demand`,
+        headers: { authorization: `Bearer ${center.journal.token}` },
+      });
+      assert.equal(res.statusCode, 200);
+      return res.json<{ session: { visibility?: string; ephemeral?: boolean } }>();
+    };
+    remote.journal.setSessionIsolation(sourceId, { visibility: 'hidden', ephemeral: true });
+    const remoteHidden = await readDetail();
+    assert.equal(remoteHidden.session.visibility, 'hidden');
+    assert.equal(remoteHidden.session.ephemeral, true);
+    center.journal.setSessionIsolation(id, { visibility: 'normal', ephemeral: false });
+    const hubAnnotated = await readDetail();
+    assert.equal(hubAnnotated.session.visibility, 'hidden');
+    assert.equal(hubAnnotated.session.ephemeral, true);
   },
 );

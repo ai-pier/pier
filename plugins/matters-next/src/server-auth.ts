@@ -78,10 +78,11 @@ export function authorizeRestrictedRequest(
   switch (path) {
     case 'GET /context':
     case 'GET /sessions/:id/context':
+    case 'GET /sessions/:id/role':
     case 'GET /matters/:id/context':
       if (
         query.includeDescendants === 'true' ||
-        (id && id !== (path === 'GET /sessions/:id/context' ? self : matterId))
+        (id && id !== (path === 'GET /matters/:id/context' ? matterId : self))
       )
         forbidden();
       return;

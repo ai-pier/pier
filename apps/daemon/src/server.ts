@@ -871,17 +871,21 @@ export function buildServer({
   };
   const watchEventUnsubscribes = new Set<() => void>();
   const workspaceChangeListeners = new Set<(ws: PluginWorkspaceInfo) => void>();
-  let cachedWorkspaceInfo: PluginWorkspaceInfo = { id: localDeviceId, role: 'hub' };
-  let lastWorkspaceSnapshot = JSON.stringify(cachedWorkspaceInfo);
-  function applyWorkspaceInfo(joined: { id: string } | undefined, notify: boolean) {
-    if (!hub) return;
-    const next: PluginWorkspaceInfo = {
-      id: hub.store.id,
-      role: joined ? 'node' : 'hub',
-      ...(joined && { hubId: joined.id }),
+  let joinedHubId: string | undefined;
+  function workspace(): PluginWorkspaceInfo {
+    const sessionGroupingPluginId = registry.sessionGroupingPluginId();
+    return {
+      id: localDeviceId,
+      role: joinedHubId ? 'node' : 'hub',
+      ...(joinedHubId && { hubId: joinedHubId }),
+      ...(sessionGroupingPluginId && { sessionGroupingPluginId }),
     };
+  }
+  let lastWorkspaceSnapshot = JSON.stringify(workspace());
+  function applyWorkspaceInfo(hubId: string | undefined, notify: boolean) {
+    joinedHubId = hubId;
+    const next = workspace();
     const serialized = JSON.stringify(next);
-    cachedWorkspaceInfo = next;
     if (serialized === lastWorkspaceSnapshot) return;
     lastWorkspaceSnapshot = serialized;
     if (!notify) return;
@@ -898,10 +902,10 @@ export function buildServer({
   }
   async function syncWorkspaceInfo(notify: boolean): Promise<void> {
     if (!hub) return;
-    applyWorkspaceInfo(await hub.store.joined(), notify);
+    applyWorkspaceInfo((await hub.store.joined())?.id, notify);
   }
   const unsubscribeStoreJoin = hub?.store.onJoinChange?.((joined) => {
-    applyWorkspaceInfo(joined, true);
+    applyWorkspaceInfo(joined?.id, true);
   });
   const extensionRouteRegistrations: Array<{
     pluginId: string;
@@ -1484,6 +1488,18 @@ export function buildServer({
     return { ...settings, permissionMode: enforcedMode };
   }
 
+  function applySessionIsolation(session: Session, meta?: SessionIsolationMetadata): Session {
+    if (!meta) return session;
+    const visibility =
+      session.visibility === 'hidden' || meta.visibility === 'hidden' ? 'hidden' : meta.visibility;
+    const ephemeral = session.ephemeral === true || meta.ephemeral === true;
+    return {
+      ...session,
+      visibility,
+      ...(ephemeral && { ephemeral: true }),
+    };
+  }
+
   function annotateSession(
     session: Session,
     isolations: ReadonlyMap<string, SessionIsolationMetadata>,
@@ -1495,10 +1511,8 @@ export function buildServer({
     const customTitle = titles.get(session.id);
     if (!meta && !lock && customTitle === undefined) return session;
     return {
-      ...session,
+      ...applySessionIsolation(session, meta),
       ...(customTitle !== undefined && { title: customTitle, customTitle }),
-      ...(meta && { visibility: meta.visibility }),
-      ...(meta?.ephemeral && { ephemeral: true }),
       ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
     };
   }
@@ -1529,11 +1543,9 @@ export function buildServer({
     ]);
     if (!meta && !lock && customTitle === undefined && !archived) return session;
     return {
-      ...session,
+      ...applySessionIsolation(session, meta),
       ...(archived && { archived: true }),
       ...(customTitle !== undefined && { title: customTitle, customTitle }),
-      ...(meta && { visibility: meta.visibility }),
-      ...(meta?.ephemeral && { ephemeral: true }),
       ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
     };
   }
@@ -1600,9 +1612,7 @@ export function buildServer({
   const extensionHost: PluginServerHost = {
     stateDir: journal.directory,
     ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
-    workspace() {
-      return cachedWorkspaceInfo;
-    },
+    workspace,
     onWorkspaceChange(listener) {
       workspaceChangeListeners.add(listener);
       return () => {
@@ -5558,6 +5568,7 @@ export function buildServer({
           }
         });
       }
+      applyWorkspaceInfo(joinedHubId, true);
       for (const wsReg of extensionWebSocketRegistrations) {
         pluginWsRoutes.set(wsReg.fullUrl, wsReg);
         api.get(wsReg.path, { websocket: true }, (socket, req) => {

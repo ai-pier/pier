@@ -19,7 +19,7 @@ export function intervene(
 ) {
   invalidate(d);
   d.status = 'needs-human';
-  d.escalation = { reason, options, remainingBlocking };
+  d.escalation = { escalationRevision: d.reviewRev, reason, options, remainingBlocking };
 }
 
 export function schedule(d: Delegation, kind: 'review' | 'revise') {

@@ -210,6 +210,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
   return {
     protocolVersion: pluginProtocolVersion,
     id: 'matters',
+    exclusiveCapabilities: ['session-grouping'],
     name: 'Recursive Matters, Memory & Delegation',
     description: 'Group sessions, share inherited memory and coordinate delegated work.',
     version: manifest.version,
@@ -1417,6 +1418,38 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
           );
 
+          api.get<{ Params: { sessionId: string } }>(
+            '/matters/sessions/:sessionId/role',
+            {
+              schema: {
+                params: {
+                  type: 'object',
+                  required: ['sessionId'],
+                  properties: { sessionId: sessionIdParam },
+                },
+              },
+            },
+            async (req) => {
+              const binding = await store.getBinding(req.params.sessionId);
+              if (!binding) {
+                assertNoMatterGrant(req);
+                return { role: 'standalone' as const };
+              }
+              await assertMatterAccess(req, 'read', await store.requireMatter(binding.matterId));
+              const delegated =
+                (
+                  await store.listDelegations({
+                    childSessionId: req.params.sessionId,
+                    onlyOpen: true,
+                  })
+                ).length > 0;
+              return {
+                role: binding.role === 'coordinator' ? 'coordinator' : 'member',
+                ...(delegated && { delegated: true }),
+              };
+            },
+          );
+
           api.get<{ Params: { sessionId: string }; Querystring: RosterQuery }>(
             '/matters/sessions/:sessionId/context',
             {
@@ -2349,6 +2382,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         {
           allowUserPrincipals: true,
           allowRequestAs: [
+            { method: 'GET', path: '/matters/sessions/:sessionId/role' },
             { method: 'POST', path: '/matters/dispatch' },
             { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
           ],

@@ -120,7 +120,12 @@ export interface Delegation extends CreateDelegation {
   callbackKind?: 'review' | 'revise';
   lastChildActivity?: Activity['state'];
   lastSummary?: string;
-  escalation?: { reason: string; options?: string[]; remainingBlocking?: Review['findings'] };
+  escalation?: {
+    escalationRevision?: number;
+    reason: string;
+    options?: string[];
+    remainingBlocking?: Review['findings'];
+  };
   dispatchMode: DispatchMode;
   cwd: string;
   deviceId?: string;

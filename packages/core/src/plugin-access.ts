@@ -39,6 +39,7 @@ export interface PluginWorkspaceInfo {
   id: string;
   role: 'hub' | 'node';
   hubId?: string;
+  sessionGroupingPluginId?: string;
 }
 export interface PluginSubject {
   id: string;

@@ -210,19 +210,35 @@ export async function registerMattersServer(
               (d.status === 'needs-human' || d.status === 'waiting-approval') &&
               (!sessionIds || sessionIds.includes(d.childSessionId)),
           )
-          .map((d) => ({
-            id: 'plugin:matters-next:' + d.id,
-            source: 'matters-next',
-            reason: d.status,
-            severity: 'urgent',
-            title: d.goal,
-            summary: d.escalation?.reason,
-            sessionId: d.childSessionId,
-            resourceId: d.id,
-            parentResourceId: d.matterId,
-            at: d.updatedAt,
-            dismissible: false,
-          })),
+          .map((d) => {
+            let metadata;
+            if (d.status === 'needs-human') {
+              const matterTitle = store.requireMatter(d.matterId).title;
+              metadata = {
+                matterId: d.matterId,
+                ...(matterTitle && { matterTitle }),
+                delegationId: d.id,
+                supervisorSessionId: d.supervisorSessionId,
+                childSessionId: d.childSessionId,
+                escalationRevision: d.escalation?.escalationRevision ?? d.reviewRev,
+                options: d.escalation?.options ?? [],
+              };
+            }
+            return {
+              id: 'plugin:matters-next:' + d.id,
+              source: 'matters-next',
+              reason: d.status,
+              severity: 'urgent',
+              title: d.goal,
+              summary: d.escalation?.reason,
+              sessionId: d.childSessionId,
+              resourceId: d.id,
+              parentResourceId: d.matterId,
+              at: d.updatedAt,
+              dismissible: false,
+              ...(metadata && { metadata }),
+            };
+          }),
   );
 
   const memory = (id: string) => readMatterMemory(store, id);
@@ -426,7 +442,9 @@ export async function registerMattersServer(
     };
   }
 
-  host.registerRoutes((raw) => {
+  const rolePath = root + '/sessions/:id/role';
+  host.registerRoutes(registerRoutes, { allowRequestAs: [{ method: 'GET', path: rolePath }] });
+  function registerRoutes(raw: unknown) {
     const api = raw as FastifyInstance;
     api.addHook('preHandler', async (req) => authorizeRestrictedRequest(store, host, root, req));
     api.addHook('onSend', async (req, res, payload) => {
@@ -519,6 +537,15 @@ export async function registerMattersServer(
     api.get<Route>(root + '/sessions/:id/context', async ({ params, query }) =>
       context(store.requireBinding(params.id).matterId, query, params.id),
     );
+    api.get<Route>(rolePath, async ({ params }) => {
+      const binding = store.getBinding(params.id);
+      if (!binding) return { role: 'standalone' };
+      const delegated = Boolean(store.forChild(params.id));
+      return {
+        role: binding.role === 'coordinator' ? 'coordinator' : 'member',
+        ...(delegated && { delegated: true }),
+      };
+    });
     api.post<Route>(root + '/sessions/:id/assign', async ({ params, body }) => {
       const input = parse(assignSchema, body);
       const { session } = await host.readSessionConfiguration(params.id);
@@ -588,7 +615,7 @@ export async function registerMattersServer(
         parse(cleanupSchema, body ?? {}).targetBranch,
       ),
     );
-  });
+  }
   return {
     close() {
       for (const unsubscribe of off) unsubscribe();

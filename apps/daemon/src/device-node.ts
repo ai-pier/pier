@@ -665,16 +665,31 @@ export class DeviceNode {
         if (!this.events) throw new Error('The node event store is required');
         const options = { recentTurns: p.recentTurns, toolBodies: p.toolBodies };
         const detail = await this.events.read(p.id, () => this.service.read(p.id, options));
-        if (!detail.replySelection?.permissionMode) {
-          const remembered = await this.journal.sessionPermissionMode(p.id);
-          if (remembered) {
-            return {
-              ...detail,
-              replySelection: { ...detail.replySelection, permissionMode: remembered },
-            };
-          }
+        const [remembered, isolation] = await Promise.all([
+          !detail.replySelection?.permissionMode
+            ? this.journal.sessionPermissionMode(p.id)
+            : undefined,
+          this.journal.sessionIsolation(p.id),
+        ]);
+        const nextSession =
+          isolation && (isolation.visibility || isolation.ephemeral)
+            ? {
+                ...detail.session,
+                ...(isolation.visibility && { visibility: isolation.visibility }),
+                ...(isolation.ephemeral && { ephemeral: true }),
+              }
+            : detail.session;
+        const nextReplySelection = remembered
+          ? { ...detail.replySelection, permissionMode: remembered }
+          : detail.replySelection;
+        if (nextSession === detail.session && nextReplySelection === detail.replySelection) {
+          return detail;
         }
-        return detail;
+        return {
+          ...detail,
+          session: nextSession,
+          ...(nextReplySelection && { replySelection: nextReplySelection }),
+        };
       },
     );
     serve(
