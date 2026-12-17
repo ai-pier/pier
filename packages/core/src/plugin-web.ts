@@ -1,0 +1,295 @@
+import type { Agent, Session, SessionArtifact, RuntimeSource } from './index.ts';
+export interface PierWebState {
+  sessions: readonly Session[];
+  selectedSessionId?: string;
+  devices: readonly { id: string; name: string; online: boolean }[];
+  catalogRevision?: number;
+  runtimes: readonly RuntimeSource[];
+  dismissals?: Readonly<Record<string, string>>;
+}
+export interface SidebarSessionPill {
+  label: string;
+  tone?: 'neutral' | 'active' | 'warning' | 'danger' | 'muted';
+  title?: string;
+}
+export type SidebarSessionActionIcon =
+  | 'close'
+  | 'check'
+  | 'archive'
+  | 'restore'
+  | 'folder'
+  | 'more'
+  | 'star'
+  | 'pencil'
+  | 'logout';
+export interface SidebarSessionAction {
+  label: string;
+  title?: string;
+  icon?: SidebarSessionActionIcon;
+  testId?: string;
+  onClick(): void;
+}
+export interface SidebarSessionMenuItem {
+  id: string;
+  label: string;
+  description?: string;
+  icon?: SidebarSessionActionIcon;
+  indent?: number;
+  tone?: 'default' | 'danger';
+  disabled?: boolean;
+  dividerBefore?: boolean;
+  children?: readonly SidebarSessionMenuItem[];
+  onSelect?(): void;
+}
+export interface SidebarSessionRowOptions {
+  session: Session;
+  pills?: readonly SidebarSessionPill[];
+  indent?: number;
+  muted?: boolean;
+  subtitle?: string;
+  subtitleTitle?: string;
+  action?: SidebarSessionAction;
+  quickAction?: SidebarSessionAction;
+  menuItems?: readonly SidebarSessionMenuItem[];
+}
+export interface SidebarSessionRowHandle {
+  update(options: SidebarSessionRowOptions): void;
+  dispose(): void;
+}
+// Resolve the DOM constructor even when a bundled adapter inlines React's empty HTMLElement interface.
+type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
+
+export interface PierSidePaneClient {
+  request<T = unknown>(path: string, init?: RequestInit): Promise<T>;
+  readArtifact?(
+    sessionId: string,
+    filePath: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<SessionArtifact>;
+}
+export interface PierComposerContextImage {
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+export interface PierComposerContextPayload {
+  text?: string;
+  markdown?: string;
+  images?: readonly PierComposerContextImage[];
+  focus?: boolean;
+  sessionId?: string;
+}
+export interface PierWebCommand {
+  id: string;
+  title: string;
+  subtitle?: string;
+  shortcut?: string;
+  group?: string;
+  when?: () => boolean;
+  run: () => void | Promise<void>;
+}
+export interface PierRegisteredCommand extends PierWebCommand {
+  key: string;
+  pluginId: string;
+}
+export interface PierSidePaneContext {
+  sessionId?: string;
+  deviceId?: string;
+  cwd?: string;
+  client: PierSidePaneClient;
+  locale: 'zh' | 'en';
+  theme: 'light' | 'dark';
+  isActive: boolean;
+  close(): void;
+  /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
+  appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
+  /** Register a global workspace command (automatically disposed when this pane unmounts). */
+  registerCommand(command: PierWebCommand): () => void;
+}
+export type PierSidePaneVisibilityContext = Pick<
+  PierSidePaneContext,
+  'sessionId' | 'deviceId' | 'cwd' | 'locale' | 'theme'
+>;
+export type PierSidePaneCleanup =
+  | (() => void)
+  | { update?(ctx: PierSidePaneContext): void; dispose?(): void }
+  | void;
+export interface PierSidePaneTabRegistration {
+  id: string;
+  title: string;
+  icon?: string;
+  order?: number;
+  keepMounted?: boolean;
+  isVisible?(ctx: PierSidePaneVisibilityContext): boolean;
+  /**
+   * Optional reactive visibility watcher invoked when the active visibility context changes.
+   * Call `notify()` when asynchronous capability probes resolve so the host re-evaluates `isVisible(ctx)`.
+   */
+  watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
+  mount(container: PierWebContainer, ctx: PierSidePaneContext): PierSidePaneCleanup;
+}
+export interface PierWorkspaceViewContext {
+  client: PierSidePaneClient;
+  locale: 'zh' | 'en';
+  isEn: boolean;
+  theme: 'light' | 'dark';
+  isActive: boolean;
+  selectSession(id: string): void;
+  openSidePaneTab(tabId: string): void;
+  navigateView(viewId: string): void;
+}
+export type PierWorkspaceViewCleanup =
+  | (() => void)
+  | { update?(ctx: PierWorkspaceViewContext): void; dispose?(): void }
+  | void;
+export interface PierWorkspaceViewRegistration {
+  id: string;
+  title: string | { zh: string; en: string };
+  description?: string | { zh: string; en: string };
+  icon?: string;
+  order?: number;
+  /**
+   * Optional placement hint in the primary navigation rail.
+   * `'primary'` (default) shows directly in the top primary view strip;
+   * `'secondary'` groups lower-frequency views into the rail's overflow "More" menu and command palette.
+   */
+  placement?: 'primary' | 'secondary';
+  keepMounted?: boolean;
+  mount(container: PierWebContainer, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
+}
+export interface PierWebSlotContexts {
+  'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
+  'home.context-pills': {
+    supportsPierMcp?: boolean;
+    pluginData: Record<string, unknown>;
+    setPluginData(value: unknown): void;
+    busy: boolean;
+    enableMcp(): void;
+    disableMcp?(): void;
+    isEn: boolean;
+    locale: 'zh' | 'en';
+    cwd?: string;
+    agent?: Agent;
+    deviceId?: string;
+    text?: string;
+  };
+  'settings.plugin': { isEn: boolean };
+  'sidebar.top': {
+    sessions: readonly Session[];
+    selectedSessionId?: string;
+    search: string;
+    triage: string;
+    hasActiveFilter: boolean;
+    isEn: boolean;
+    grouped: boolean;
+    dismissals?: Readonly<Record<string, string>>;
+    dismissible: ReadonlySet<string>;
+    dismiss(session: Session): void;
+    mountSessionRow(
+      container: PierWebContainer,
+      options: SidebarSessionRowOptions,
+    ): SidebarSessionRowHandle;
+  };
+  'session.header.actions': { session: Session; isEn: boolean };
+  'thread.top': {
+    session: Session;
+    locale: 'zh' | 'en';
+    isEn: boolean;
+    theme: 'light' | 'dark';
+    canReply: boolean;
+    sendMessage(text: string): Promise<void>;
+  };
+  'new-session.fields': {
+    pluginData: Record<string, unknown>;
+    setPluginData(value: unknown): void;
+    busy: boolean;
+    enableMcp(): void;
+  };
+  'workbench.sidePane': PierSidePaneContext;
+  overlay: Record<string, never>;
+}
+export type PierWebSlot = keyof PierWebSlotContexts;
+export type PierWebMount<C> = (
+  container: PierWebContainer,
+  context: C,
+) => void | { update?(context: C): void; dispose?(): void };
+export interface BubblePresentation {
+  text: string;
+  pills?: Array<{ label: string; title?: string; tone?: string; sessionId?: string }>;
+}
+export interface MentionGroup {
+  /** Stable across searches and locale changes. Use the same metadata for every member. */
+  id: string;
+  /** Displayed once per group and matched by the picker. */
+  label: string;
+  /** Lower comes first. Ties use the most recently updated matching session. */
+  order?: number;
+  badge?: string;
+}
+export interface MentionRank {
+  group?: MentionGroup;
+  /** Inside a group, higher scores come first, then most recently updated. */
+  score: number;
+  label?: string;
+  search?: string;
+  highlight?: boolean;
+}
+export type MentionRanks = ReadonlyMap<string, MentionRank>;
+export interface PierWebPluginHost {
+  request<T>(path: string, init?: RequestInit): Promise<T>;
+  getState(): PierWebState;
+  subscribe(fn: () => void): () => void;
+  selectSession(id: string): void;
+  openNewSession(opts?: {
+    pluginData?: Record<string, unknown>;
+    titleHint?: string;
+    enableMcp?: boolean;
+    sourceSessionId?: string;
+  }): void;
+  refreshCatalog(): void;
+  invalidate(): void;
+  /** Re-evaluate registered side-pane tab visibility and metadata (e.g. after async context probes settle). */
+  invalidateSidePaneTabs(): void;
+  registerSlot<K extends PierWebSlot>(
+    name: K,
+    mount: PierWebMount<PierWebSlotContexts[K]>,
+  ): () => void;
+  registerSidePaneTab(tab: PierSidePaneTabRegistration): () => void;
+  openSidePaneTab(tabId: string): void;
+  registerWorkspaceView(view: PierWorkspaceViewRegistration): () => void;
+  openWorkspaceView(viewId: string): void;
+  /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
+  appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
+  /** Register a global workspace command available to the CommandBar palette and shortcut dispatcher. */
+  registerCommand(command: PierWebCommand): () => void;
+  /** Return currently registered global workspace commands (filtered by `when()` unless `includeUnavailable` is true). */
+  getRegisteredCommands(options?: {
+    includeUnavailable?: boolean;
+  }): readonly PierRegisteredCommand[];
+  registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
+  registerMentionRanker(
+    fn: (context: {
+      excludeSessionId?: string;
+      pluginData?: Record<string, unknown>;
+      isEn: boolean;
+    }) => MentionRanks,
+  ): () => void;
+  registerSidebarPartitioner(
+    fn: (
+      sessions: readonly Session[],
+      context?: { hasActiveFilter: boolean },
+    ) => {
+      hiddenSessionIds: Iterable<string>;
+      attentionSessionIds?: Iterable<string>;
+      searchLabels?: ReadonlyMap<string, string>;
+      hasGroups?: boolean;
+      suppressStandalone?: boolean;
+    },
+  ): () => void;
+  registerSidebarSessionMenuProvider(
+    fn: (
+      session: Session,
+      context: { isEn: boolean },
+    ) => readonly SidebarSessionMenuItem[] | undefined,
+  ): () => void;
+}

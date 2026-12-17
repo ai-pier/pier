@@ -140,6 +140,43 @@ test('web plugin state, shared events, commands and async visibility have one di
   assert.equal(watcherClosed, 1);
 });
 
+test('mention groups survive independent score contributions and invalid groups stay isolated', async () => {
+  const group = { id: 'team', label: 'Product', order: -1, badge: 'Current' };
+  const client = new PierClient({ fetch: async () => Response.json([]) });
+  const host = createPierWebPluginHost(client, {
+    builtinPlugins: [
+      {
+        id: 'teams',
+        register(plugin) {
+          plugin.registerMentionRanker(() => new Map([['a', { score: 10, label: 'Lead', group }]]));
+        },
+      },
+      {
+        id: 'scores',
+        register(plugin) {
+          plugin.registerMentionRanker(() => new Map([['a', { score: 2 }]]));
+        },
+      },
+      {
+        id: 'invalid',
+        register(plugin) {
+          plugin.registerMentionRanker(
+            () => new Map([['a', { score: 90, group: { ...group, id: '' } }]]),
+          );
+        },
+      },
+    ],
+  });
+  try {
+    await host.ready;
+    assert.deepEqual(host.ranks({ isEn: true }).get('a'), { score: 12, label: 'Lead', group });
+    assert.deepEqual(host.failures, [{ pluginId: 'invalid', phase: 'rank' }]);
+    assert.deepEqual(host.ranks({ isEn: true }).get('a'), { score: 12, label: 'Lead', group });
+  } finally {
+    host.dispose();
+  }
+});
+
 test('a closed event stream rolls back the host state subscription before discovery', () => {
   const stream = createSharedEventStream({ subscribe: () => () => {} });
   stream.close();
