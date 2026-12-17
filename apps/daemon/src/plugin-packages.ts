@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
+import { runNpm } from './npm-command.ts';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import type { PluginManifestEntry } from './plugins.ts';
 import { NPM_SPEC_PATTERN, resolvePackageEntry, splitNpmSpec } from './runtimes.ts';
 
@@ -167,8 +166,7 @@ export async function installPackage<T>(
   try {
     await writeFile(join(dir, 'package.json'), '{"private":true}');
     try {
-      await promisify(execFile)(
-        process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      await runNpm(
         [
           'install',
           '--prefix',

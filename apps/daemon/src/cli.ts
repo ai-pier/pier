@@ -24,6 +24,7 @@ import { FederatedService } from './federated-service.ts';
 import { certificatePin } from './device-tls.ts';
 import { readFileSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
+import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import { restartCommand, runRestartHandoff } from './daemon-restart.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
@@ -173,9 +174,11 @@ program
         ...(onEvent && { onEvent }),
         webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
       });
-      const gracefulShutdown = (signal: NodeJS.Signals) => {
+      let control: Awaited<ReturnType<typeof listenForWindowsShutdown>> | undefined;
+      const gracefulShutdown = (signal: NodeJS.Signals | 'shutdown') => {
         if (shuttingDown) return;
         shuttingDown = true;
+        control?.close();
         app.log.info({ signal }, 'pier.shutdown.start');
         void app.close().then(
           () => {
@@ -194,7 +197,10 @@ program
         process.once(signal, () => gracefulShutdown(signal));
       await app.listen({ host: config.host, port: config.port });
       await node.start();
+      if (process.platform === 'win32' && process.send)
+        control = await listenForWindowsShutdown(() => gracefulShutdown('shutdown'));
       process.send?.({
+        ...(control && { shutdownKey: control.shutdownKey }),
         type: 'pier.ready',
         canJoin: !(await devices.joined()) && (await devices.list()).length === 0,
       });

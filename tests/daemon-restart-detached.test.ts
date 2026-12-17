@@ -45,6 +45,7 @@ async function setup(t: TestContext) {
   const env = {
     PATH: process.env.PATH,
     HOME: root,
+    USERPROFILE: root,
     PIER_STATE_DIR: state,
     PIER_PORT: String(port),
     PIER_PROJECTS: JSON.stringify([root]),
@@ -164,12 +165,13 @@ test(
     });
     await ready();
     await stop(pid);
+    assert.match(readFileSync(join(state, 'daemon.log'), 'utf8'), /pier.shutdown.complete/);
   },
 );
 
 test(
-  'a stuck old PID retains ownership and excludes concurrent launch and stop',
-  { timeout: 30_000 },
+  'a process ignoring POSIX SIGTERM retains ownership and excludes concurrent launch and stop',
+  { skip: process.platform === 'win32', timeout: 30_000 },
   async (t) => {
     const { state, port, cli, json } = await setup(t);
     const old = spawn(

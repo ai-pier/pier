@@ -37,6 +37,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
     if (direct) return direct;
     if (opts.authCommand) {
       return execSync(opts.authCommand, {
+        windowsHide: true,
         encoding: 'utf8',
         stdio: ['inherit', 'pipe', 'inherit'],
       }).trim();

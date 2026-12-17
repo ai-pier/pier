@@ -105,7 +105,7 @@ _基于公开的 HTTP/SSE 契约、SDK、标准 MCP 工具与可嵌入 React/Vue
 
 ```mermaid
 flowchart LR
-  subgraph Devices["源设备（macOS / Linux）"]
+  subgraph Devices["源设备（macOS / Linux / Windows）"]
     R1["Codex CLI"]
     R2["Claude Code"]
     R3["自定义 RuntimeExtension v1"]
@@ -173,9 +173,15 @@ Pier 默认加载 0 个能力插件，核心 MCP 只读 7 个工具、读写 16 
 
 ## 快速开始
 
-### 1. 1 分钟开箱 — 本机 Mac/Linux 与 SSH 开发机自动适配
+### 1. 1 分钟开箱 — 本机 Mac、Linux、Windows 与 SSH 开发机自动适配
 
 无需克隆仓库、无需先用 `nvm` 切 Node 24（兼容 **Node.js 18+**），也不用背 SSH 端口转发命令。
+
+在 **Windows x64 或 arm64** 上打开 Windows PowerShell 5.1 或更高版本，运行[一键安装脚本](./packages/setup/README.md#windows)即可自动准备 Node。
+
+```powershell
+irm https://raw.githubusercontent.com/ai-pier/pier/main/packages/setup/install.ps1 | iex
+```
 
 **方式 A：直接发给你的 Agent（最省心，推荐）**
 
@@ -273,7 +279,7 @@ pier share revoke "$SESSION_ID" "$SHARE_ID"
 | `@ai-pier/sdk`       | 类型安全 HTTP/SSE 客户端、本机鉴权入口（`/local`）、MCP 配置生成与框架无关生命周期（`/lifecycle`）                                               | [packages/sdk/README.zh-CN.md](./packages/sdk/README.zh-CN.md)     |
 | `@ai-pier/react`     | 可嵌入 React 19 的 `MessageFlow`、`RunningBar`、`TurnImages`、`CardHost` 与 QuickJS `HtmlPreview`                                                | [packages/react/README.zh-CN.md](./packages/react/README.zh-CN.md) |
 | `@ai-pier/vue`       | 可嵌入 Vue 3（`>= 3.3.8`）的 `MessageFlow`、`MessageBlock`、作用域插槽、自定义卡片注册表与 `HtmlPreview`                                         | [packages/vue/README.zh-CN.md](./packages/vue/README.zh-CN.md)     |
-| `@ai-pier/setup`     | 零依赖一键开箱引导包（`npx -y @ai-pier/setup` / `install.sh`，兼容 Node 18+，自动准备 Node 24、运行时、插件与 SSH 适配）                         | [packages/setup/README.md](./packages/setup/README.md)             |
+| `@ai-pier/setup`     | 零依赖一键开箱引导包（`npx -y @ai-pier/setup` / `install.sh` / `install.ps1`，兼容 Node 18+，自动准备 Node 24、运行时、插件与 SSH 适配）         | [packages/setup/README.md](./packages/setup/README.md)             |
 | `@ai-pier/runtime-*` | 独立运行时适配器（Codex CLI、Claude Code、Agy CLI、Agy App），位于 [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | [docs/runtime-extensions.md](./docs/runtime-extensions.md)         |
 
 ### 官方插件矩阵（`@ai-pier/plugin-*`，10 大内置短名别名）
