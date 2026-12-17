@@ -12,6 +12,8 @@ import { type Adapter, type Message, type ReplyImage } from '../packages/core/sr
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { callWithRestartBackoff, isLocalConnectionRefused } from '../apps/daemon/src/agent-mcp.ts';
+import { PierClientError } from '../packages/sdk/src/index.ts';
 
 test(
   'stdio MCP client discovers, reads, sends to, and checks one authorized original session',
@@ -458,5 +460,115 @@ test(
     assert.equal(replay.isError, undefined);
     assert.equal(replay.structuredContent?.sessionId, spawned.structuredContent?.sessionId);
     assert.equal(createdCount, 1);
+  },
+);
+
+test('MCP restart backoff retries strictly on ECONNREFUSED and never on post-connect errors', async () => {
+  const errWithCode = (code: string) => Object.assign(new Error(code), { code });
+  const fetchRefused = Object.assign(new TypeError('fetch failed'), {
+    cause: errWithCode('ECONNREFUSED'),
+  });
+  const aggregateRefused = Object.assign(new TypeError('fetch failed'), {
+    cause: new AggregateError([errWithCode('ECONNREFUSED'), errWithCode('ECONNREFUSED')], 'refused'),
+  });
+  const aggregateMixed = Object.assign(new TypeError('fetch failed'), {
+    cause: new AggregateError([errWithCode('ECONNREFUSED'), errWithCode('ECONNRESET')], 'mixed'),
+  });
+  const fetchReset = Object.assign(new TypeError('fetch failed'), {
+    cause: errWithCode('ECONNRESET'),
+  });
+  const clientError = new PierClientError('delivery_unknown', 'unknown', 502);
+
+  assert.equal(isLocalConnectionRefused(fetchRefused), true);
+  assert.equal(isLocalConnectionRefused(aggregateRefused), true);
+  assert.equal(isLocalConnectionRefused(aggregateMixed), false);
+  assert.equal(isLocalConnectionRefused(fetchReset), false);
+  assert.equal(isLocalConnectionRefused(clientError), false);
+  assert.equal(isLocalConnectionRefused(null), false);
+
+  let attempts = 0;
+  const recovered = await callWithRestartBackoff(async () => {
+    attempts++;
+    if (attempts < 3) throw aggregateRefused;
+    return { ok: true };
+  }, [5, 5, 5]);
+  assert.deepEqual(recovered, { ok: true });
+  assert.equal(attempts, 3);
+
+  for (const fatal of [fetchReset, aggregateMixed, clientError]) {
+    let calls = 0;
+    await assert.rejects(
+      callWithRestartBackoff(async () => {
+        calls++;
+        throw fatal;
+      }, [5, 5]),
+      (err) => err === fatal,
+    );
+    assert.equal(calls, 1, 'must never retry after connect or on non-ECONNREFUSED errors');
+  }
+
+  let exhausted = 0;
+  await assert.rejects(
+    callWithRestartBackoff(async () => {
+      exhausted++;
+      throw fetchRefused;
+    }, [5, 5]),
+    (err) => err === fetchRefused,
+  );
+  assert.equal(exhausted, 3);
+});
+
+test(
+  'stdio MCP server rides through a brief pier serve restart ECONNREFUSED window',
+  { timeout: 30_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-mcp-restart-'));
+    const nativeId = randomUUID();
+    const session = { nativeId, cwd: dir, title: 'Restart check', updatedAt: '2026-01-01T00:00:00Z' };
+    const adapter: Adapter = {
+      agent: 'claude',
+      list: async () => [session],
+      lookup: async () => session,
+      read: async () => ({ session, access: { mode: 'reply' }, messages: [] }),
+      send: async (id) => ({ nativeId: id }),
+    };
+    let daemon = buildServer({
+      service: new PierService([{ adapter, source: dir }], () => true),
+      journal: new SendJournal(dir),
+    });
+    const base = await daemon.listen({ host: '127.0.0.1', port: 0 });
+    const port = Number(new URL(base).port);
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url)), 'mcp'],
+      env: { PIER_STATE_DIR: dir, PIER_PORT: String(port) },
+      stderr: 'pipe',
+    });
+    const mcp = new Client({ name: 'mcp-restart-host', version: '1' });
+    t.after(async () => {
+      await mcp.close();
+      await daemon.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    await mcp.connect(transport);
+    const call = async (name: string, args: Record<string, unknown>) =>
+      CallToolResultSchema.parse(await mcp.callTool({ name, arguments: args }));
+
+    const before = await call('workspace_devices', {});
+    assert.equal(before.isError, undefined, JSON.stringify(before.structuredContent));
+
+    // Close daemon to simulate pier connect --restart ECONNREFUSED gap, then bring replacement up.
+    await daemon.close();
+    const pending = call('workspace_devices', {});
+    await new Promise((r) => setTimeout(r, 120));
+    daemon = buildServer({
+      service: new PierService([{ adapter, source: dir }], () => true),
+      journal: new SendJournal(dir),
+    });
+    await daemon.listen({ host: '127.0.0.1', port });
+
+    const after = await pending;
+    assert.equal(after.isError, undefined, JSON.stringify(after.structuredContent));
+    assert.equal(Array.isArray(after.structuredContent?.devices), true);
   },
 );
