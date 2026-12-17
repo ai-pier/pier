@@ -2491,3 +2491,192 @@ test('review regressions: Agy markdown-adopt rollback preserves outside edits, c
   );
   assert.equal(afterRollbackText.includes('<!-- pier-sync:begin -->'), false);
 });
+
+test('sync MCP update preserves unmanaged native TOML & JSON fields (disabled_tools, startup_timeout_sec, subtables, timeout)', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-sync-mcp-preserve-extras-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const hubDir = join(root, 'hub-state');
+  const hubHome = join(root, 'hub-home');
+  const devEnv = await createIsolatedDeviceEnv(root, 'linux-mcp-extras');
+  await mkdir(hubDir, { recursive: true, mode: 0o700 });
+  await mkdir(hubHome, { recursive: true });
+
+  const hub = await createPierHub({
+    stateDir: hubDir,
+    bindings: [{ adapter: fakeAdapter('codex'), source: join(hubHome, '.codex') }],
+    plugins: [createSyncPlugin({ homeDir: hubHome, os: 'linux' })],
+  });
+  t.after(() => hub.close());
+  await hub.app.ready();
+  const origin = await hub.listen();
+  const adminAuth = { authorization: `Bearer ${hub.masterToken}` };
+
+  const node = createPierNode({
+    stateDir: devEnv.stateDir,
+    name: 'mcp-extras-node',
+    bindings: [
+      { adapter: fakeAdapter('codex'), source: devEnv.codexHome },
+      { adapter: fakeAdapter('claude'), source: devEnv.claudeHome },
+    ],
+    plugins: [createSyncPlugin({ homeDir: devEnv.homeDir, os: 'linux' })],
+  });
+  t.after(() => node.close());
+  await node.pairWithCode({ origin, code: (await hub.issuePairCode({ origin })).code });
+  await waitFor(() => hub.hub.online(node.deviceId));
+
+  // 1. Seed MCP on Hub and push v1 to device (both Codex TOML and Claude JSON).
+  const createRes = await hub.app.inject({
+    method: 'POST',
+    url: '/api/sync/assets',
+    headers: adminAuth,
+    payload: {
+      kind: 'mcp',
+      key: 'guarded-mcp',
+      payload: {
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@example/mcp@1'],
+        env: { LOG_LEVEL: 'info' },
+      },
+    },
+  });
+  assert.equal(createRes.statusCode, 200, createRes.body);
+  const p1 = (
+    (
+      await hub.app.inject({
+        method: 'POST',
+        url: '/api/sync/plans',
+        headers: adminAuth,
+        payload: { deviceIds: [node.deviceId] },
+      })
+    ).json() as { plan: SyncPlan }
+  ).plan;
+  const a1 = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/plans/${p1.id}/apply`,
+    headers: adminAuth,
+  });
+  assert.equal(a1.statusCode, 200, a1.body);
+
+  // 2. User manually adds unmanaged native settings to Codex config.toml and Claude .claude.json.
+  const codexTomlPath = join(devEnv.codexHome, 'config.toml');
+  const codexBefore = await readFile(codexTomlPath, 'utf8');
+  await writeFile(
+    codexTomlPath,
+    codexBefore.replace(
+      '[mcp_servers.guarded-mcp]\n',
+      '[mcp_servers.guarded-mcp]\ndisabled_tools = ["shell", "delete"]\nstartup_timeout_sec = 45\n',
+    ) + '\n[mcp_servers.guarded-mcp.local_ext]\nretry = 2\n',
+    'utf8',
+  );
+
+  const claudeJsonPath = join(devEnv.homeDir, '.claude.json');
+  const claudeBeforeObj = JSON.parse(await readFile(claudeJsonPath, 'utf8')) as {
+    mcpServers: Record<string, Record<string, unknown>>;
+  };
+  claudeBeforeObj.mcpServers['guarded-mcp']!.disabledTools = ['shell'];
+  claudeBeforeObj.mcpServers['guarded-mcp']!.timeout = 30000;
+  await writeFile(claudeJsonPath, JSON.stringify(claudeBeforeObj, null, 2) + '\n', 'utf8');
+
+  // 3. Hub updates ONLY args -> plan & apply MUST update args AND preserve every native extra field!
+  const updRes = await hub.app.inject({
+    method: 'PUT',
+    url: '/api/sync/assets/mcp/guarded-mcp',
+    headers: adminAuth,
+    payload: {
+      payload: {
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '@example/mcp@2'],
+        env: { LOG_LEVEL: 'info' },
+      },
+    },
+  });
+  assert.equal(updRes.statusCode, 200, updRes.body);
+
+  const p2 = (
+    (
+      await hub.app.inject({
+        method: 'POST',
+        url: '/api/sync/plans',
+        headers: adminAuth,
+        payload: { deviceIds: [node.deviceId] },
+      })
+    ).json() as { plan: SyncPlan }
+  ).plan;
+  const codexPlanItem = p2.items.find(
+    (i) => i.key === 'guarded-mcp' && i.runtimeIds.includes('codex'),
+  );
+  assert.equal(codexPlanItem?.action, 'push_to_device');
+  assert.ok(codexPlanItem?.afterPreview?.includes('disabled_tools'));
+  assert.ok(codexPlanItem?.afterPreview?.includes('startup_timeout_sec = 45'));
+
+  const a2 = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/plans/${p2.id}/apply`,
+    headers: adminAuth,
+  });
+  assert.equal(a2.statusCode, 200, a2.body);
+
+  // Verify Codex TOML kept disabled_tools, startup_timeout_sec, and local_ext subtable alongside updated args
+  const codexAfter = await readFile(codexTomlPath, 'utf8');
+  assert.ok(codexAfter.includes('@example/mcp@2'), 'Codex args must be updated');
+  assert.ok(codexAfter.includes('disabled_tools'), 'Codex disabled_tools must be preserved');
+  assert.ok(codexAfter.includes('"shell"'), 'Codex disabled_tools entries must be preserved');
+  assert.ok(
+    codexAfter.includes('startup_timeout_sec = 45'),
+    'Codex startup_timeout_sec must be preserved',
+  );
+  assert.ok(
+    codexAfter.includes('[mcp_servers.guarded-mcp.local_ext]') && codexAfter.includes('retry = 2'),
+    'Codex extra sub-table must be preserved',
+  );
+
+  // Verify Claude JSON kept disabledTools and timeout alongside updated args
+  const claudeAfterObj = JSON.parse(await readFile(claudeJsonPath, 'utf8')) as {
+    mcpServers: Record<string, Record<string, unknown>>;
+  };
+  assert.deepEqual(claudeAfterObj.mcpServers['guarded-mcp']!.args, ['-y', '@example/mcp@2']);
+  assert.deepEqual(claudeAfterObj.mcpServers['guarded-mcp']!.disabledTools, ['shell']);
+  assert.equal(claudeAfterObj.mcpServers['guarded-mcp']!.timeout, 30000);
+
+  // 4. Next plan converges cleanly with zero diffs, and rollback restores pre-update state cleanly.
+  const p3 = (
+    (
+      await hub.app.inject({
+        method: 'POST',
+        url: '/api/sync/plans',
+        headers: adminAuth,
+        payload: { deviceIds: [node.deviceId] },
+      })
+    ).json() as { plan: SyncPlan }
+  ).plan;
+  assert.equal(
+    p3.items.some((i) => i.key === 'guarded-mcp' && i.action !== 'noop'),
+    false,
+    'subsequent plan should converge cleanly with native extras intact',
+  );
+
+  const snaps = (
+    (
+      await hub.app.inject({
+        method: 'GET',
+        url: `/api/sync/snapshots?deviceId=${encodeURIComponent(node.deviceId)}`,
+        headers: adminAuth,
+      })
+    ).json() as { snapshots: SyncSnapshot[] }
+  ).snapshots;
+  const latestTomlSnap = snaps.find((s) => s.kind === 'toml-codex' && !s.rolledBackAt)!;
+  assert.ok(latestTomlSnap);
+  const rbRes = await hub.app.inject({
+    method: 'POST',
+    url: `/api/sync/snapshots/${encodeURIComponent(latestTomlSnap.id)}/rollback`,
+    headers: adminAuth,
+  });
+  assert.equal(rbRes.statusCode, 200, rbRes.body);
+  const codexRolledBack = await readFile(codexTomlPath, 'utf8');
+  assert.ok(codexRolledBack.includes('@example/mcp@1'));
+  assert.ok(codexRolledBack.includes('disabled_tools'));
+  assert.ok(codexRolledBack.includes('startup_timeout_sec = 45'));
+});

@@ -657,13 +657,14 @@ export function registerSyncDevice(
 
         if (item.action === 'push_to_device' && item.payload) {
           if (target.format === 'json-claude' || target.format === 'json-agy') {
+            const curServers = parseJsonMcpServers(await safeReadFile(allowedRoot, filePath));
             const nativeObj = toNativeJsonMcp(
               item.payload as McpPayload,
               target.format,
               homeDir,
               target.supportsEnvVarRef !== false,
+              curServers[item.key],
             );
-            const curServers = parseJsonMcpServers(await safeReadFile(allowedRoot, filePath));
             refined.push({
               ...item,
               filePath,
@@ -673,13 +674,14 @@ export function registerSyncDevice(
             continue;
           }
           if (target.format === 'toml-codex') {
+            const curServers = parseTomlMcpServers(await safeReadFile(allowedRoot, filePath));
             const block = renderTomlMcpServerBlock(
               item.key,
               item.payload as McpPayload,
               homeDir,
               target.supportsEnvVarRef !== false,
+              curServers[item.key],
             );
-            const curServers = parseTomlMcpServers(await safeReadFile(allowedRoot, filePath));
             refined.push({
               ...item,
               filePath,
@@ -1127,6 +1129,7 @@ export function registerSyncDevice(
                 target.format as JsonMcpFormat,
                 homeDir,
                 target.supportsEnvVarRef !== false,
+                existingServers[it.key],
               ),
             });
           } else {
@@ -1205,6 +1208,7 @@ export function registerSyncDevice(
                 it.payload as McpPayload,
                 homeDir,
                 target.supportsEnvVarRef !== false,
+                existingServers[it.key],
               ),
             });
           } else {

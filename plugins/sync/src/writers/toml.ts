@@ -1,4 +1,4 @@
-import { parse as parseToml } from 'smol-toml';
+import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { PierError } from '@ai-pier/core';
 import {
   canonicalizePayload,
@@ -78,11 +78,60 @@ function tomlString(val: string): string {
   return JSON.stringify(val);
 }
 
+const MANAGED_TOML_MCP_KEYS = new Set([
+  'command',
+  'args',
+  'cwd',
+  'enabled',
+  'env_vars',
+  'env',
+  'url',
+  'bearer_token_env_var',
+  'http_headers',
+  'env_http_headers',
+]);
+
+function extractPreservedTomlExtras(
+  key: string,
+  existingEntry?: unknown,
+): { topLines: string[]; subTableLines: string[] } {
+  if (!existingEntry || typeof existingEntry !== 'object' || Array.isArray(existingEntry)) {
+    return { topLines: [], subTableLines: [] };
+  }
+  const extraEntries = Object.entries(existingEntry as Record<string, unknown>)
+    .filter(([k, v]) => !MANAGED_TOML_MCP_KEYS.has(k) && v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (extraEntries.length === 0) {
+    return { topLines: [], subTableLines: [] };
+  }
+  const serialized = normalizeLineEndings(
+    stringifyToml({ mcp_servers: { [key]: Object.fromEntries(extraEntries) } }),
+  ).replace(/\n$/, '');
+  const rawLines = serialized ? serialized.split('\n') : [];
+  const sections = scanTomlSections(rawLines);
+  const topLines: string[] = [];
+  const subTableLines: string[] = [];
+  for (const sec of sections) {
+    if (!sec.header || sec.header[0] !== 'mcp_servers' || sec.header[1] !== key) continue;
+    if (sec.header.length === 2) {
+      for (const ln of rawLines.slice(sec.startLine + 1, sec.endLine)) {
+        if (ln.trim() !== '') topLines.push(ln);
+      }
+    } else {
+      const slice = rawLines.slice(sec.startLine, sec.endLine);
+      while (slice.length > 0 && slice[slice.length - 1].trim() === '') slice.pop();
+      if (slice.length > 0) subTableLines.push(...slice);
+    }
+  }
+  return { topLines, subTableLines };
+}
+
 export function renderTomlMcpServerBlock(
   key: string,
   payload: McpPayload,
   homeDir: string,
   supportsEnvVarRef = true,
+  existingEntry?: unknown,
 ): string {
   const usesEnvRef =
     payload.transport === 'stdio'
@@ -99,19 +148,21 @@ export function renderTomlMcpServerBlock(
   }
 
   const headerKey = `mcp_servers.${tomlKey(key)}`;
-  const lines: string[] = [`[${headerKey}]`];
+  const topLines: string[] = [`[${headerKey}]`];
+  const subTableLines: string[] = [];
+  const extras = extractPreservedTomlExtras(key, existingEntry);
 
   if (payload.transport === 'stdio') {
-    lines.push(`command = ${tomlString(expandHome(payload.command, homeDir))}`);
+    topLines.push(`command = ${tomlString(expandHome(payload.command, homeDir))}`);
     if (payload.args && payload.args.length > 0) {
       const renderedArgs = payload.args.map((a) => tomlString(expandHome(a, homeDir))).join(', ');
-      lines.push(`args = [${renderedArgs}]`);
+      topLines.push(`args = [${renderedArgs}]`);
     }
     if (payload.cwd) {
-      lines.push(`cwd = ${tomlString(expandHome(payload.cwd, homeDir))}`);
+      topLines.push(`cwd = ${tomlString(expandHome(payload.cwd, homeDir))}`);
     }
     if (payload.enabled === false) {
-      lines.push('enabled = false');
+      topLines.push('enabled = false');
     }
 
     const envVars: string[] = [];
@@ -139,15 +190,15 @@ export function renderTomlMcpServerBlock(
     }
 
     if (envVars.length > 0) {
-      lines.push(`env_vars = [${envVars.map(tomlString).join(', ')}]`);
+      topLines.push(`env_vars = [${envVars.map(tomlString).join(', ')}]`);
     }
     if (literalEnv.length > 0) {
-      lines.push(`[${headerKey}.env]`);
+      subTableLines.push(`[${headerKey}.env]`);
       for (const [k, v] of literalEnv) {
-        lines.push(`${tomlKey(k)} = ${tomlString(v)}`);
+        subTableLines.push(`${tomlKey(k)} = ${tomlString(v)}`);
       }
     }
-    return lines.join('\n');
+    return [...topLines, ...extras.topLines, ...subTableLines, ...extras.subTableLines].join('\n');
   }
 
   if (payload.transport === 'sse') {
@@ -158,9 +209,9 @@ export function renderTomlMcpServerBlock(
     );
   }
 
-  lines.push(`url = ${tomlString(payload.url)}`);
+  topLines.push(`url = ${tomlString(payload.url)}`);
   if (payload.enabled === false) {
-    lines.push('enabled = false');
+    topLines.push('enabled = false');
   }
 
   let bearerVar = payload.bearerTokenEnvVar;
@@ -196,22 +247,22 @@ export function renderTomlMcpServerBlock(
     if (!envVarNamePattern.test(bearerVar)) {
       throw new PierError('secret_rejected', 'bearer_token_env_var 必须是环境变量名。', 400);
     }
-    lines.push(`bearer_token_env_var = ${tomlString(bearerVar)}`);
+    topLines.push(`bearer_token_env_var = ${tomlString(bearerVar)}`);
   }
   if (envHeaders.length > 0) {
-    lines.push(`[${headerKey}.env_http_headers]`);
+    subTableLines.push(`[${headerKey}.env_http_headers]`);
     for (const [k, v] of envHeaders) {
-      lines.push(`${tomlKey(k)} = ${tomlString(v)}`);
+      subTableLines.push(`${tomlKey(k)} = ${tomlString(v)}`);
     }
   }
   if (literalHeaders.length > 0) {
-    lines.push(`[${headerKey}.http_headers]`);
+    subTableLines.push(`[${headerKey}.http_headers]`);
     for (const [k, v] of literalHeaders) {
-      lines.push(`${tomlKey(k)} = ${tomlString(v)}`);
+      subTableLines.push(`${tomlKey(k)} = ${tomlString(v)}`);
     }
   }
 
-  return lines.join('\n');
+  return [...topLines, ...extras.topLines, ...subTableLines, ...extras.subTableLines].join('\n');
 }
 
 export function fromNativeTomlMcp(entry: unknown, homeDir: string): McpPayload {

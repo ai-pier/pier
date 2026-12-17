@@ -75,11 +75,25 @@ function mcpUsesEnvVarRef(payload: McpPayload): boolean {
   return Object.values(payload.headers ?? {}).some((v) => /\$\{[A-Z_][A-Z0-9_]*\}/.test(v));
 }
 
+const MANAGED_JSON_MCP_KEYS = new Set([
+  'command',
+  'args',
+  'cwd',
+  'env',
+  'disabled',
+  'type',
+  'transport',
+  'url',
+  'serverUrl',
+  'headers',
+]);
+
 export function toNativeJsonMcp(
   payload: McpPayload,
   format: JsonMcpFormat,
   homeDir: string,
   supportsEnvVarRef = true,
+  existingEntry?: unknown,
 ): Record<string, unknown> {
   if (!supportsEnvVarRef && mcpUsesEnvVarRef(payload)) {
     throw new PierError(
@@ -89,8 +103,9 @@ export function toNativeJsonMcp(
     );
   }
 
+  let out: Record<string, unknown>;
   if (payload.transport === 'stdio') {
-    const out: Record<string, unknown> = {
+    out = {
       command: expandHome(payload.command, homeDir),
     };
     if (payload.args && payload.args.length > 0) {
@@ -107,37 +122,46 @@ export function toNativeJsonMcp(
     if (payload.enabled === false) {
       out.disabled = true;
     }
-    return out;
-  }
+  } else {
+    const headers: Record<string, string> = {};
+    if (payload.headers) {
+      for (const [k, v] of Object.entries(payload.headers)) {
+        headers[k] = v;
+      }
+    }
+    if (payload.bearerTokenEnvVar && !headers.Authorization && !headers.authorization) {
+      headers.Authorization = `Bearer \${${payload.bearerTokenEnvVar}}`;
+    }
+    const sortedHeaders = Object.keys(headers).length
+      ? Object.fromEntries(Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)))
+      : undefined;
 
-  const headers: Record<string, string> = {};
-  if (payload.headers) {
-    for (const [k, v] of Object.entries(payload.headers)) {
-      headers[k] = v;
+    if (format === 'json-agy') {
+      out = {
+        serverUrl: payload.url,
+        ...(payload.transport === 'sse' ? { transport: 'sse' } : {}),
+        ...(sortedHeaders ? { headers: sortedHeaders } : {}),
+        ...(payload.enabled === false ? { disabled: true } : {}),
+      };
+    } else {
+      out = {
+        type: payload.transport,
+        url: payload.url,
+        ...(sortedHeaders ? { headers: sortedHeaders } : {}),
+        ...(payload.enabled === false ? { disabled: true } : {}),
+      };
     }
   }
-  if (payload.bearerTokenEnvVar && !headers.Authorization && !headers.authorization) {
-    headers.Authorization = `Bearer \${${payload.bearerTokenEnvVar}}`;
-  }
-  const sortedHeaders = Object.keys(headers).length
-    ? Object.fromEntries(Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)))
-    : undefined;
 
-  if (format === 'json-agy') {
-    return {
-      serverUrl: payload.url,
-      ...(payload.transport === 'sse' ? { transport: 'sse' } : {}),
-      ...(sortedHeaders ? { headers: sortedHeaders } : {}),
-      ...(payload.enabled === false ? { disabled: true } : {}),
-    };
+  // Preserve unmanaged native fields (e.g. autoApprove, disabledTools, timeout) on existing entries.
+  if (existingEntry && typeof existingEntry === 'object' && !Array.isArray(existingEntry)) {
+    for (const [k, v] of Object.entries(existingEntry as Record<string, unknown>)) {
+      if (!MANAGED_JSON_MCP_KEYS.has(k) && v !== undefined) {
+        out[k] = structuredClone(v);
+      }
+    }
   }
-
-  return {
-    type: payload.transport,
-    url: payload.url,
-    ...(sortedHeaders ? { headers: sortedHeaders } : {}),
-    ...(payload.enabled === false ? { disabled: true } : {}),
-  };
+  return out;
 }
 
 export function fromNativeJsonMcp(
