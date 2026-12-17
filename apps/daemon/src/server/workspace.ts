@@ -10,7 +10,6 @@ import { resolveAndFormatMentions } from '../mentions.ts';
 import { FederatedService } from '../federated-service.ts';
 import { resolveSessionOwner } from '../hub-policy.ts';
 import { params } from './schemas.ts';
-import { sanitizeSharedDetail } from './access-helpers.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
 export function registerWorkspaceRoutes(
@@ -24,7 +23,7 @@ export function registerWorkspaceRoutes(
     eventBus,
     shutdown,
     directory,
-    withRememberedPermission,
+    detailForRequest,
     shareGrants,
     principals,
     isDelegatedReadOnlyOwner,
@@ -150,11 +149,7 @@ export function registerWorkspaceRoutes(
           }))
         : [],
     async () => !!(await hub?.store.joined()),
-    async (req, detail) => {
-      const annotated = await withRememberedPermission(detail.session.id, detail);
-      const grant = shareGrants.get(req);
-      return grant ? sanitizeSharedDetail(annotated, grant) : annotated;
-    },
+    detailForRequest,
     (req) => {
       const principal = principals.get(req);
       if (!principal || principal.role === 'admin') {

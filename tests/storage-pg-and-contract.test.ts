@@ -436,6 +436,28 @@ async function runSymmetricStorageContract(
     assert.equal(await storage.journal.sessionTitle(secondTitleSession), undefined);
     assert.equal((await storage.journal.allSessionTitles()).has(secondTitleSession), false);
 
+    // An unescaped LIKE on the encoded scope "team%25_ops" would also match "teamX25Yops".
+    const scope = 'team%_ops';
+    const { journal } = storage;
+    assert.equal(await journal.setSessionArchived(sCodex.id, true), true);
+    assert.equal(await journal.isSessionArchived(sCodex.id, 'admin'), true);
+    assert.equal(await journal.isSessionArchived(sCodex.id, scope), false);
+    await journal.setSessionArchived(lockedSessionId, true, 'teamX25Yops');
+    await journal.setSessionArchived(sCodex.id, true, scope);
+    await journal.setSessionArchived(` ${sClaude.id} `, true, ` ${scope} `);
+    assert.deepEqual(await journal.archivedSessionIds(scope), new Set([sCodex.id, sClaude.id]));
+    assert.equal(await journal.setSessionArchived(sCodex.id, false, scope), false);
+    assert.equal(await journal.isSessionArchived(sCodex.id, scope), false);
+    assert.deepEqual(await journal.archivedSessionIds(), new Set([sCodex.id]));
+    await assert.rejects(() => journal.setSessionArchived(' ', true), {
+      code: 'invalid_request',
+      status: 400,
+    });
+    await assert.rejects(() => journal.archivedSessionIds(' '), {
+      code: 'invalid_request',
+      status: 400,
+    });
+
     // SessionGrant lifecycle: validation, issue, resolve, list, revoke.
     await assert.rejects(
       () => storage.journal.issueSessionGrant(lockedSessionId, 'read-only', { ttlSeconds: 30 }),
@@ -625,6 +647,9 @@ async function runSymmetricStorageContract(
       );
       assert.equal(await reopened.journal.setSessionTitle(lockedSessionId, null), null);
       assert.equal(await reopened.journal.sessionTitle(lockedSessionId), undefined);
+      assert.equal(await reopened.journal.isSessionArchived(sCodex.id), true);
+      assert.equal(await reopened.journal.isSessionArchived(sClaude.id, scope), true);
+      assert.deepEqual(await reopened.journal.archivedSessionIds(scope), new Set([sClaude.id]));
       assert.equal(
         (await reopened.journal.resolveSessionGrant(grant.token))?.grantId,
         grant.grantId,
@@ -1171,6 +1196,30 @@ test(
         'SELECT count(*) AS count FROM "pier_external_pool"."pier_session_grants"',
       );
       assert.equal(Number(stillAlive.rows[0].count), 1);
+
+      // Non-C collation guard: under ICU collation (matching glibc UTF-8 locales where punctuation
+      // sorts differently from ASCII), starts_with() MUST still return archived sessions.
+      const collationStorage = createPostgresHubStorage({
+        stateDir: join(root, 'icu-collation'),
+        pool: externalPool,
+        schema: 'pier_archive_icu',
+      });
+      await collationStorage.init();
+      await externalPool.query(
+        'ALTER TABLE "pier_archive_icu"."pier_journal_settings" ALTER COLUMN key TYPE TEXT COLLATE "und-x-icu"',
+      );
+      await collationStorage.journal.setSessionArchived('codex.a123.b', true, 'admin');
+      await collationStorage.journal.setSessionArchived('codex.a123.c', true, 'team%_ops');
+      await collationStorage.journal.setSessionArchived('codex.a123.d', true, 'teamX25Yops');
+      assert.deepEqual(
+        await collationStorage.journal.archivedSessionIds('admin'),
+        new Set(['codex.a123.b']),
+      );
+      assert.deepEqual(
+        await collationStorage.journal.archivedSessionIds('team%_ops'),
+        new Set(['codex.a123.c']),
+      );
+      await collationStorage.close();
     } finally {
       await externalPool.end();
     }

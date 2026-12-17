@@ -15,6 +15,7 @@ export function registerAttentionRoutes(
     directory,
     publishBusMessage,
     principals,
+    archiveScopeForPrincipal,
     filterCatalogForPrincipal,
     authorizePrincipalSession,
     attentionProviders,
@@ -36,7 +37,10 @@ export function registerAttentionRoutes(
     async (req): Promise<AttentionSnapshot> => {
       const principal = principals.get(req);
       const scope = principal?.id ?? 'admin';
-      const dismissals = await journal.attentionDismissals(scope);
+      const [dismissals, archivedIds] = await Promise.all([
+        journal.attentionDismissals(scope),
+        journal.archivedSessionIds(archiveScopeForPrincipal(principal)),
+      ]);
       const requestedIds =
         req.query.sessionIds !== undefined
           ? req.query.sessionIds
@@ -46,7 +50,8 @@ export function registerAttentionRoutes(
               .slice(0, 500)
           : undefined;
       const rawCatalog = await directory.read();
-      let visibleSessions = (await filterCatalogForPrincipal(rawCatalog, principal)).sessions;
+      const visible = await filterCatalogForPrincipal(rawCatalog, principal, { archivedIds });
+      let visibleSessions = visible.sessions;
       if (principal?.role === 'user' && requestedIds?.length && policy?.authorizeSession) {
         const visibleSet = new Set(visibleSessions.map((s) => s.id));
         const byId = new Map(rawCatalog.sessions.map((s) => [s.id, s]));
@@ -57,7 +62,7 @@ export function registerAttentionRoutes(
           if (!candidate) continue;
           try {
             await authorizePrincipalSession(principal, 'read', id, req);
-            extras.push(candidate);
+            extras.push(archivedIds.has(id) ? { ...candidate, archived: true } : candidate);
           } catch {
             /* Unauthorized session remains invisible. */
           }

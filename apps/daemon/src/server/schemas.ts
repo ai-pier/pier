@@ -250,15 +250,23 @@ export const batchSessionStatusSchema = {
     },
   },
 };
-export const renameSessionSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['title'],
-  properties: {
-    title: {
-      anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }],
+export const patchSessionSchema = {
+  oneOf: [
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['title'],
+      properties: {
+        title: { anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }] },
+      },
     },
-  },
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['archived'],
+      properties: { archived: { type: 'boolean' } },
+    },
+  ],
 };
 export const messageBody = {
   type: 'object',

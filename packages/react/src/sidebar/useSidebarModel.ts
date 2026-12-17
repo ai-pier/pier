@@ -18,6 +18,12 @@ function isRunningSession(session: Session) {
   return session.activity.state === 'running';
 }
 
+export function isEffectivelyArchived(session: Pick<Session, 'activity' | 'archived'>): boolean {
+  if (!session.archived) return false;
+  const state = session.activity.state;
+  return state !== 'running' && state !== 'waiting-approval' && state !== 'waiting-input';
+}
+
 const unpartitioned = {
   hidden: new Set<string>(),
   attention: new Set<string>(),
@@ -87,8 +93,12 @@ export function useSidebarModel(
   );
   const dismissedCount = useMemo(
     () =>
-      sessions.filter((s) => isRecentFailedSession(s) && isSessionAttentionDismissed(s, dismissals))
-        .length,
+      sessions.filter(
+        (s) =>
+          !isEffectivelyArchived(s) &&
+          isRecentFailedSession(s) &&
+          isSessionAttentionDismissed(s, dismissals),
+      ).length,
     [sessions, dismissals],
   );
   const runningCount = useMemo(() => sessions.filter(isRunningSession).length, [sessions]);
@@ -126,12 +136,27 @@ export function useSidebarModel(
     [triage, filtered, dismissals],
   );
 
+  const partitioned = groupMode === 'none' && partition.groups;
+  const hostFiltered = useMemo(
+    () => (partitioned ? filtered.filter((s) => !partition.hidden.has(s.id)) : filtered),
+    [partitioned, filtered, partition.hidden],
+  );
+  const standaloneActive = useMemo(
+    () => hostFiltered.filter((s) => !isEffectivelyArchived(s)),
+    [hostFiltered],
+  );
+  const archivedItems = useMemo(
+    () =>
+      partitioned && partition.suppressStandalone ? [] : hostFiltered.filter(isEffectivelyArchived),
+    [partitioned, partition.suppressStandalone, hostFiltered],
+  );
+
   const groups = useMemo(() => {
     if (groupMode === 'none') {
-      return filtered.length ? [{ key: 'all', title: '', items: filtered }] : [];
+      return standaloneActive.length ? [{ key: 'all', title: '', items: standaloneActive }] : [];
     }
     const buckets = new Map<string, { title: string; items: Session[] }>();
-    for (const s of filtered) {
+    for (const s of standaloneActive) {
       const key =
         groupMode === 'space'
           ? s.cwd || (isEn ? 'No workspace' : '未指定工作区')
@@ -150,15 +175,7 @@ export function useSidebarModel(
         if (aLive !== bLive) return bLive - aLive;
         return b.items.length - a.items.length;
       });
-  }, [filtered, groupMode, dismissals, partition.attention, isEn, centerLabel]);
-
-  const partitioned = groupMode === 'none' && partition.groups;
-  const standaloneFiltered = partitioned
-    ? filtered.filter((s) => !partition.hidden.has(s.id))
-    : filtered;
-  const hasMore = partitioned
-    ? !partition.suppressStandalone && standaloneFiltered.length > shown
-    : groups.some((g) => g.items.length > shown);
+  }, [standaloneActive, groupMode, dismissals, partition.attention, isEn, centerLabel]);
 
   return {
     groupMode,
@@ -179,8 +196,8 @@ export function useSidebarModel(
     hasActiveFilter,
     partition,
     partitioned,
-    standaloneFiltered,
-    hasMore,
+    standaloneActive,
+    archivedItems,
     filtered,
     groups,
     attentionCount,

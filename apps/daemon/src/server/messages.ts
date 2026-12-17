@@ -30,6 +30,7 @@ export function registerMessageRoutes(
     enforceMessagePermissionCeiling,
     shareGrants,
     principals,
+    archiveScopeForPrincipal,
     requireAdmin,
     authorizePrincipalSession,
     isInternalAgentToolRequest,
@@ -172,6 +173,22 @@ export function registerMessageRoutes(
               500,
             );
           }
+        }
+        if (shareGrants.has(req)) return;
+        const scope = archiveScopeForPrincipal(principals.get(req));
+        try {
+          if (await journal.isSessionArchived(req.params.id, scope)) {
+            await journal.setSessionArchived(req.params.id, false, scope);
+            await events.notifyDirectoryChange();
+          }
+        } catch (err) {
+          req.log.warn(
+            {
+              session: req.params.id,
+              code: err instanceof PierError ? err.code : 'archive_restore_failed',
+            },
+            'pier.session.archive_restore_failed',
+          );
         }
       };
       const effectiveSettings = await enforceMessagePermissionCeiling(

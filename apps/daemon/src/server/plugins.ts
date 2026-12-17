@@ -50,7 +50,7 @@ export async function registerPluginRoutes(
       return node.callAgentTool(call);
     }
     const principal = principals.get(req);
-    return executeAgentTool(call, principal?.role === 'user' ? { principal } : undefined);
+    return executeAgentTool(call, principal ? { principal } : undefined);
   }
   await syncWorkspaceInfo(false);
   await localNodeRuntime.init();

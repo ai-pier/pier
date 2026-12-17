@@ -63,15 +63,21 @@ export function createSessionState({ service, hub, journal, events, directory }:
     return { ...settings, permissionMode: enforcedMode };
   }
 
-  async function annotateSingleSession(sessionId: string, session: Session): Promise<Session> {
-    const [meta, lock, customTitle] = await Promise.all([
+  async function annotateSingleSession(
+    sessionId: string,
+    session: Session,
+    archiveScope?: string,
+  ): Promise<Session> {
+    const [meta, lock, customTitle, archived] = await Promise.all([
       journal.sessionIsolation(sessionId),
       journal.sessionPermissionLock(sessionId),
       journal.sessionTitle(sessionId),
+      archiveScope !== undefined && journal.isSessionArchived(sessionId, archiveScope),
     ]);
-    if (!meta && !lock && customTitle === undefined) return session;
+    if (!meta && !lock && customTitle === undefined && !archived) return session;
     return {
       ...session,
+      ...(archived && { archived: true }),
       ...(customTitle !== undefined && { title: customTitle, customTitle }),
       ...(meta && { visibility: meta.visibility }),
       ...(meta?.ephemeral && { ephemeral: true }),
@@ -79,10 +85,14 @@ export function createSessionState({ service, hub, journal, events, directory }:
     };
   }
 
-  async function withRememberedPermission(sessionId: string, detail: Detail): Promise<Detail> {
+  async function withRememberedPermission(
+    sessionId: string,
+    detail: Detail,
+    archiveScope?: string,
+  ): Promise<Detail> {
     const [replySelection, session] = await Promise.all([
       applyRememberedPermissionMode(sessionId, detail.replySelection),
-      annotateSingleSession(sessionId, detail.session),
+      annotateSingleSession(sessionId, detail.session, archiveScope),
     ]);
     if (replySelection === detail.replySelection && session === detail.session) return detail;
     return { ...detail, replySelection, session };

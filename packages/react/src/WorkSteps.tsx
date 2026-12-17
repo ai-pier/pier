@@ -6,14 +6,24 @@ import { Disclosure, StepChevron, StepIcon } from './flow/Steps.tsx';
 interface WorkStepsProps {
   entries: readonly WorkEntry[];
   lastId?: string;
+  /** Message ID currently streaming; pass `null` when newer hidden steps followed all visible steps. Defaults to `lastId`. */
+  activeId?: string | null;
   live: boolean;
   renderStep: (message: Message, active: boolean) => ReactNode;
 }
 
 /** Render an ordered trace, sharing command grouping across host applications. */
-export function WorkSteps({ entries, lastId, live, renderStep }: WorkStepsProps) {
+export function WorkSteps({
+  entries,
+  lastId,
+  activeId = lastId,
+  live,
+  renderStep,
+}: WorkStepsProps) {
   const render = (message: Message) => (
-    <Fragment key={message.id}>{renderStep(message, live && message.id === lastId)}</Fragment>
+    <Fragment key={message.id}>
+      {renderStep(message, live && activeId != null && message.id === activeId)}
+    </Fragment>
   );
 
   return (

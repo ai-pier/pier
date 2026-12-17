@@ -26,7 +26,9 @@ export function createInternalAuth() {
   }
 
   function agentToolAuth(principal?: HubPrincipal) {
-    const scope = principal?.role === 'user' ? scopePrincipal(principal) : undefined;
+    const isDefaultAdmin =
+      principal?.role === 'admin' && principal.id === 'admin' && principal.metadata === undefined;
+    const scope = principal && !isDefaultAdmin ? scopePrincipal(principal) : undefined;
     const headers: Record<string, string> = {
       ...(scope?.headers ?? { 'x-pier-internal-secret': secret }),
       'x-pier-agent-tool': '1',

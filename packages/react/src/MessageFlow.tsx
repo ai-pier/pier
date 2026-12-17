@@ -197,12 +197,7 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
         renderers?.plan,
         scope,
         { message, presentation: p },
-        <PlanStep
-          plan={p}
-          text={text}
-          active={p.steps?.length ? scope.exchange.live : live}
-          compact={scope.exchange.supersededPlanIds.has(message.id)}
-        />,
+        <PlanStep plan={p} text={text} active={live} />,
       );
       break;
     case 'notice':
@@ -289,6 +284,7 @@ function Exchange() {
                 entries={exchange.workEntries}
                 live={live}
                 lastId={steps.at(-1)?.id}
+                activeId={exchange.activeStepId ?? null}
                 renderStep={(message, active) => <Step message={message} live={active} />}
               />
             ) : undefined}

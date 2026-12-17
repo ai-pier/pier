@@ -2,8 +2,10 @@ import { hostname } from 'node:os';
 import { writeDiscovery } from '../agent-routes.ts';
 import {
   PierError,
+  canArchiveSession,
   historyLimits,
   isPermissionModeWithinCeiling,
+  type SessionArchiveResult,
   type SessionRenameResult,
   type SessionStatusSummary,
   type ToolBodyRef,
@@ -16,9 +18,8 @@ import {
   historyTurnCounts,
   toolBodyMode,
   batchSessionStatusSchema,
-  renameSessionSchema,
+  patchSessionSchema,
 } from './schemas.ts';
-import { sanitizeSharedDetail } from './access-helpers.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
 export function registerCatalogRoutes(
@@ -30,7 +31,8 @@ export function registerCatalogRoutes(
     events,
     directory,
     observer,
-    withRememberedPermission,
+    detailForRequest,
+    archiveScopeForPrincipal,
     resolveSessionForRename,
     shareGrants,
     principals,
@@ -101,7 +103,10 @@ export function registerCatalogRoutes(
     },
     async (req): Promise<{ statuses: SessionStatusSummary[] }> => {
       const principal = principals.get(req);
-      const catalog = await directory.read();
+      const [catalog, archivedIds] = await Promise.all([
+        directory.read(),
+        journal.archivedSessionIds(archiveScopeForPrincipal(principal)),
+      ]);
       const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
       const statuses: SessionStatusSummary[] = [];
       for (const id of req.body.sessionIds) {
@@ -129,6 +134,7 @@ export function registerCatalogRoutes(
           cwd: found.cwd,
           updatedAt: found.updatedAt,
           activity: found.activity,
+          ...(archivedIds.has(id) && { archived: true }),
           ...(meta && { visibility: meta.visibility }),
           ...(meta?.ephemeral && { ephemeral: true }),
           ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
@@ -161,12 +167,10 @@ export function registerCatalogRoutes(
         recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
         toolBodies: req.query.toolBodies,
       };
-      const rawDetail = await withRememberedPermission(
-        req.params.id,
+      const detail = await detailForRequest(
+        req,
         await events.read(req.params.id, () => service.read(req.params.id, options)),
       );
-      const grant = shareGrants.get(req);
-      const detail = grant ? sanitizeSharedDetail(rawDetail, grant) : rawDetail;
       req.log.debug(
         {
           agent: detail.session.agent,
@@ -181,15 +185,37 @@ export function registerCatalogRoutes(
       return detail;
     },
   );
-  api.patch<{ Params: { id: string }; Body: { title: string | null } }>(
+  api.patch<{ Params: { id: string }; Body: { title: string | null } | { archived: boolean } }>(
     '/sessions/:id',
     {
       bodyLimit: 8192,
-      schema: { params, body: renameSessionSchema },
+      schema: { params, body: patchSessionSchema },
     },
-    async (req): Promise<SessionRenameResult> => {
+    async (req): Promise<SessionRenameResult | SessionArchiveResult> => {
       if (shareGrants.has(req)) {
         throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+      }
+      if ('archived' in req.body) {
+        const sessionId = req.params.id;
+        const scope = archiveScopeForPrincipal(principals.get(req));
+        if (req.body.archived) {
+          const detail = await service.read(sessionId, {
+            recentTurns: 1,
+            toolBodies: 'on-demand',
+          });
+          if (!canArchiveSession(detail.session)) {
+            throw new PierError(
+              'session_active',
+              '运行中、等待确认或状态未知的会话不能归档。',
+              409,
+            );
+          }
+        } else {
+          await resolveSessionForRename(sessionId);
+        }
+        const archived = await journal.setSessionArchived(sessionId, req.body.archived, scope);
+        await events.notifyDirectoryChange();
+        return { sessionId, archived };
       }
       const target = await resolveSessionForRename(req.params.id);
       const customTitle = await journal.setSessionTitle(req.params.id, req.body.title);

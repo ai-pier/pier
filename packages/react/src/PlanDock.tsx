@@ -3,6 +3,7 @@ import type { Message, TurnSummary } from '@ai-pier/core';
 import { selectActivePlan } from '@ai-pier/core/timeline';
 import type { PierLocale } from './primitives/shared.ts';
 import { planDockHeadline, summarizePlanSteps } from './flow/plan-presentation.ts';
+import type { FileLinkRef } from './flow/file-link.ts';
 import { RichText } from './flow/RichText.tsx';
 import { PlanProgressBar, PlanStepList, StepIcon } from './flow/Steps.tsx';
 
@@ -15,6 +16,8 @@ export interface PlanDockProps {
   active: boolean;
   /** UI language (default `'zh'`). */
   locale?: PierLocale;
+  /** Invoked when the user clicks a `file://` artifact link inside the plan note. */
+  onOpenFile?: (ref: FileLinkRef) => void;
   className?: string;
 }
 
@@ -24,6 +27,7 @@ export function PlanDock({
   turns,
   active,
   locale = 'zh',
+  onOpenFile,
   className,
 }: PlanDockProps) {
   const isEn = locale === 'en';
@@ -101,7 +105,7 @@ export function PlanDock({
           <div className="flow-plan-dock-scroll">
             {note && (
               <div className="flow-plan-note">
-                <RichText text={plan.text} active={false} />
+                <RichText text={plan.text} active={false} onOpenFile={onOpenFile} />
               </div>
             )}
             <PlanStepList steps={plan.steps} active={true} locale={locale} />

@@ -1,6 +1,7 @@
 import { hostname } from 'node:os';
 import { type FastifyRequest } from 'fastify';
-import { PierError, isReadOnlyPermissionMode, type SessionList } from '@ai-pier/core';
+import { sanitizeSharedDetail } from './access-helpers.ts';
+import { PierError, isReadOnlyPermissionMode, type Detail, type SessionList } from '@ai-pier/core';
 import type { PluginRouteOptions, TrustedCallerSession } from '@ai-pier/core/plugin';
 import {
   type SessionIsolationMetadata,
@@ -16,10 +17,25 @@ export function createAccessPolicy({
   localDeviceId,
   pluginAllowCallFrom,
   isInternalAgentToolRequest,
+  withRememberedPermission,
 }: SessionContext) {
   const shareGrants = new WeakMap<object, ShareGrant & { token: string }>();
   const principals = new WeakMap<object, HubPrincipal>();
   const assetScopedRequests = new WeakSet<object>();
+  function archiveScopeForPrincipal(principal?: HubPrincipal): string {
+    if (!principal) return 'admin';
+    if (principal.role === 'admin' && principal.id === 'admin') return 'admin';
+    return `${principal.role}:${principal.id}`;
+  }
+  async function detailForRequest(req: FastifyRequest, detail: Detail) {
+    const grant = shareGrants.get(req);
+    const annotated = await withRememberedPermission(
+      detail.session.id,
+      detail,
+      grant ? undefined : archiveScopeForPrincipal(principals.get(req)),
+    );
+    return grant ? sanitizeSharedDetail(annotated, grant) : annotated;
+  }
   function requireAdmin(req: object) {
     if (principals.get(req)?.role !== 'admin') {
       throw new PierError('forbidden', '此操作仅限工作区管理员执行。', 403);
@@ -50,10 +66,15 @@ export function createAccessPolicy({
   async function filterCatalogForPrincipal<T extends SessionList>(
     list: T,
     principal?: HubPrincipal,
-    options: { includeHidden?: boolean } = {},
+    options: { includeHidden?: boolean; archivedIds?: ReadonlySet<string> } = {},
   ): Promise<T> {
     const includeHidden = options.includeHidden === true;
-    const annotatedSessions = list.sessions;
+    const archivedIds =
+      options.archivedIds ??
+      (await journal.archivedSessionIds(archiveScopeForPrincipal(principal)));
+    const annotatedSessions = archivedIds.size
+      ? list.sessions.map((s) => (archivedIds.has(s.id) ? { ...s, archived: true } : s))
+      : list.sessions;
     if (!principal || principal.role === 'admin') {
       const visibleSessions = includeHidden
         ? annotatedSessions
@@ -241,6 +262,8 @@ export function createAccessPolicy({
     principals,
     requireAdmin,
     isDelegatedReadOnlyOwner,
+    archiveScopeForPrincipal,
+    detailForRequest,
     filterCatalogForPrincipal,
     checkPrincipalSession,
     authorizePrincipalSession,

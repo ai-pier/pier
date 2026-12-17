@@ -25,6 +25,7 @@ export const PlanDock = defineComponent({
     turns: Array as PropType<PlanDockProps['turns']>,
     active: { type: Boolean, default: false },
     locale: String as PropType<PlanDockProps['locale']>,
+    onOpenFile: Function as PropType<PlanDockProps['onOpenFile']>,
     className: String,
   },
   setup(props) {
@@ -39,6 +40,7 @@ export const PlanDock = defineComponent({
         turns: turns.value,
         active: props.active,
         locale: props.locale,
+        onOpenFile: props.onOpenFile,
         className: props.className,
       } satisfies ReactPlanDockProps);
   },

@@ -120,6 +120,7 @@ export function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail 
   const projectName = detail.session.cwd.split(/[\\/]/).filter(Boolean).pop() ?? detail.session.cwd;
   const {
     customTitle: _omitCustomTitle,
+    archived: _omitArchived,
     pierMcp: _omitMcp,
     device: _omitDevice,
     provider: _omitSessionProvider,

@@ -45,7 +45,7 @@ const selectedId = ref('');
 <script setup lang="ts">
 import type { Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { MessageFlow, RunningBar } from '@ai-pier/vue';
+import { MessageFlow, PlanDock, RunningBar } from '@ai-pier/vue';
 import '@ai-pier/vue/styles.css';
 
 defineProps<{ detail: Detail; client: PierClient }>();
@@ -65,13 +65,19 @@ defineProps<{ detail: Detail; client: PierClient }>();
       <section class="team-answer"><component :is="preset" /></section>
     </template>
   </MessageFlow>
+  <PlanDock
+    :session-id="detail.session.id"
+    :messages="detail.messages"
+    :turns="detail.turns"
+    :active="detail.session.activity.state === 'running'"
+  />
   <RunningBar :activity="detail.session.activity" :turns="detail.turns" />
 </template>
 ```
 
 同一轮追加消息、原地修改工具结果或替换整份详情都会更新视图。稳定的会话 ID 和原生消息 ID 用于保留展开状态。切换到另一会话后，即使两段会话有相同的消息 ID，其状态也各自独立。
 
-`MessageFlow` 提供 `user`、`answer`、`work`、`tool`、`reasoning`、`plan`、`notice`、`visualization`、`attachment` 插槽。每种插槽都能访问本段类型化数据、`exchange`、`sessionId`、`agent` 和默认内容 `preset`。省略插槽即可使用预设。`RunningBar` 的 `#leading` 和 `#trailing` 可放入自己的图标、中断或审批控件。颜色和排版使用和 React 预设相同的 `--pier-*` CSS 变量。
+`MessageFlow` 提供 `user`、`answer`、`work`、`tool`、`reasoning`、`plan`、`notice`、`visualization`、`attachment` 插槽。每种插槽都能访问本段类型化数据、`exchange`、`sessionId`、`agent` 和默认内容 `preset`。省略插槽即可使用预设。其中 `#plan` 插槽仅用于执行过程中的纯 Markdown 计划文档；结构化步骤清单不在执行过程中重复展示，需单独挂载 `PlanDock` 在运行中显示（支持 `:on-open-file` 打开附注中的 `file://` 链接）。`RunningBar` 的 `#leading` 和 `#trailing` 可放入自己的图标、中断或审批控件。颜色和排版使用和 React 预设相同的 `--pier-*` CSS 变量。
 
 ## 保留现有会话框架的接入
 

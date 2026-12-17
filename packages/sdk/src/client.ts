@@ -22,6 +22,7 @@ import type {
   SessionArtifact,
   SessionGrantSummary,
   SessionMention,
+  SessionArchiveResult,
   SessionRenameResult,
   SessionShare,
   SessionShareStatus,
@@ -254,11 +255,25 @@ export class PierClient extends WorkspaceClient {
     title: string | null,
     options: { signal?: AbortSignal } = {},
   ): Promise<SessionRenameResult> {
-    return this.request<SessionRenameResult>('/api/sessions/' + encodeURIComponent(sessionId), {
-      signal: options.signal,
+    return this.patchSession<SessionRenameResult>(sessionId, { title }, options.signal);
+  }
+  setSessionArchived(
+    sessionId: string,
+    archived: boolean,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SessionArchiveResult> {
+    return this.patchSession<SessionArchiveResult>(sessionId, { archived }, options.signal);
+  }
+  private patchSession<T extends SessionRenameResult | SessionArchiveResult>(
+    sessionId: string,
+    change: { title: string | null } | { archived: boolean },
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.request<T>('/api/sessions/' + encodeURIComponent(sessionId), {
+      signal,
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify(change),
     });
   }
   sessionPermissionModes(id: string, options: { signal?: AbortSignal } = {}) {

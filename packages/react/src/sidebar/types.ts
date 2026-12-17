@@ -15,6 +15,7 @@ export type PierSessionSidebarClient = Pick<PierClient, 'list' | 'renameSession'
       | 'attentionDismissals'
       | 'dismissAttention'
       | 'restoreAttention'
+      | 'setSessionArchived'
     >
   >;
 
@@ -35,6 +36,8 @@ export interface PierSessionSidebarProps {
   onNewSession?: PierWebPluginHost['openNewSession'];
   /** Replaces the default PATCH. A null title restores the runtime title. */
   onRenameSession?(sessionId: string, title: string | null): void | Promise<void>;
+  /** Replaces the default PATCH for archiving or restoring a stopped session. */
+  onArchiveSession?(sessionId: string, archived: boolean): void | Promise<void>;
   sessionMenuItems?(session: Session): readonly SidebarSessionMenuItem[];
   renderSessionExtra?(session: Session): ReactNode;
   headerExtra?: ReactNode;
@@ -44,6 +47,7 @@ export interface PierSessionSidebarProps {
   /** Disable if the application already provides an overlay slot. */
   showPluginOverlays?: boolean;
   allowRename?: boolean;
+  allowArchive?: boolean;
   className?: string;
   heading?: string;
   providerLabels?: ReadonlyMap<string, string>;

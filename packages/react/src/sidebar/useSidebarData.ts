@@ -189,6 +189,12 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
   useLayoutEffect(() => binding.current?.update(next));
 
   const [mutationError, setMutationError] = useState('');
+  const [archiveError, setArchiveError] = useState('');
+  const archivingRef = useRef(new Set<string>());
+  const [archivingIds, setArchivingIds] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    setArchiveError('');
+  }, [client]);
   const writing = useRef(Promise.resolve());
   function changeAlerts(write: () => Promise<Record<string, string>>) {
     writing.current = writing.current.then(async () => {
@@ -221,6 +227,25 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
     else await client.renameSession(id, title);
     if (!controlled) await reload();
   }
+  const archive =
+    props.onArchiveSession || client.setSessionArchived
+      ? async (id: string, archived: boolean) => {
+          if (archivingRef.current.has(id)) return;
+          archivingRef.current.add(id);
+          setArchivingIds(new Set(archivingRef.current));
+          setArchiveError('');
+          try {
+            if (props.onArchiveSession) await props.onArchiveSession(id, archived);
+            else await client.setSessionArchived!(id, archived);
+            if (!controlled) await reload();
+          } catch (cause) {
+            setArchiveError(formatError(cause, archived ? 'Archive failed' : 'Restore failed'));
+          } finally {
+            archivingRef.current.delete(id);
+            setArchivingIds(new Set(archivingRef.current));
+          }
+        }
+      : undefined;
   return {
     sessions,
     devices,
@@ -229,6 +254,9 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
     restore,
     refresh,
     rename,
+    archive,
+    archivingIds,
+    archiveError,
     loading: props.loading ?? (!controlled && !catalog.data && !catalog.error),
     refreshing: props.refreshing ?? catalog.pending,
     issues: props.issues ?? catalog.data?.issues ?? [],

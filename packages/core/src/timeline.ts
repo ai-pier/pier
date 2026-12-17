@@ -354,12 +354,14 @@ export interface Exchange {
   lastInput: boolean;
   prompt: Message[];
   steps: Message[];
-  /** Grouped trace, retaining narration and plan boundaries even when a message is shown in the answer slot. */
+  /** Grouped trace, retaining narration and document plan boundaries even when a message is shown in the answer slot. Structured steps checklists are omitted here (rendered in PlanDock). */
   workEntries: WorkEntry[];
   /** Structured steps-plan message IDs superseded by a newer steps snapshot in this exchange. */
   supersededPlanIds: ReadonlySet<string>;
   /** Latest structured steps-plan snapshot in this exchange, excluding pure document plans. */
   latestStepsPlan?: ActivePlan;
+  /** ID of the newest visible work step when it is still the latest trace item (not followed by hidden steps snapshots). */
+  activeStepId?: string;
   answer: Message[];
   images: Message[];
   live: boolean;
@@ -406,7 +408,7 @@ export function selectExchanges(
           .map((m) => m.id),
       );
     const uniqueImages = new Map<string, Message>();
-    const history = rest.filter((m) => {
+    const trace = rest.filter((m) => {
       const p = m.presentation;
       if (p?.kind === 'attachment' && m.role !== 'user' && p.imageKey) {
         if (!uniqueImages.has(p.imageKey)) uniqueImages.set(p.imageKey, m);
@@ -414,10 +416,17 @@ export function selectExchanges(
       }
       return p?.kind !== 'reasoning' || (!p.redacted && !!m.text.trim());
     });
+    const latestTraceStepId = trace.findLast((m) => !outside.has(m.id))?.id;
+    const history = trace.filter((m) => !isStepsPlan(m));
     const steps = history.filter((m) => !outside.has(m.id));
     const workEntries = groupWorkSteps(history, outside);
-    const supersededPlans = supersededPlanIds(steps);
-    const latestPlanMessage = steps.findLast(isStepsPlan);
+    const planMessages = rest.filter(isStepsPlan).filter((m) => !outside.has(m.id));
+    const supersededPlans = supersededPlanIds(planMessages);
+    const latestPlanMessage = planMessages.at(-1);
+    const activeStepId =
+      live && latestTraceStepId !== undefined && steps.at(-1)?.id === latestTraceStepId
+        ? latestTraceStepId
+        : undefined;
     const latestStepsPlan: ActivePlan | undefined = latestPlanMessage
       ? {
           messageId: latestPlanMessage.id,
@@ -445,6 +454,7 @@ export function selectExchanges(
       workEntries,
       supersededPlanIds: supersededPlans,
       ...(latestStepsPlan && { latestStepsPlan }),
+      ...(activeStepId !== undefined && { activeStepId }),
       images,
       answer,
       turn,
@@ -487,16 +497,18 @@ export type WorkAction = {
 export type WorkEntry =
   | { kind: 'step'; message: Message }
   | { kind: 'actions'; messages: Message[]; actions: WorkAction[] };
-/** Narration and plan updates delimit runs. Thoughts, notices and tools keep their
- * original positions inside the run; the header counts tool calls only. */
+/** Narration and document plans delimit runs. Structured steps checklists are omitted from
+ * work traces (rendered in PlanDock) so adjacent tool runs merge cleanly. Thoughts, notices and
+ * tools keep their original positions inside the run; the header counts tool calls only. */
 export function groupWorkSteps(
   steps: readonly Message[],
   outside: ReadonlySet<string> = new Set(),
 ): WorkEntry[] {
+  const visibleSteps = steps.filter((m) => !isStepsPlan(m));
   const result: WorkEntry[] = [];
   const narration = (m: Message) => m.role === 'assistant' && !m.presentation && !!m.text.trim();
-  const narrated = steps.some(
-    (m, i) => narration(m) && (!outside.has(m.id) || i < steps.length - 1),
+  const narrated = visibleSteps.some(
+    (m, i) => narration(m) && (!outside.has(m.id) || i < visibleSteps.length - 1),
   );
   let run: Message[] = [];
   function flush() {
@@ -535,7 +547,7 @@ export function groupWorkSteps(
     } else for (const message of run) result.push({ kind: 'step', message });
     run = [];
   }
-  for (const m of steps) {
+  for (const m of visibleSteps) {
     if (narration(m) || m.role === 'user' || m.presentation?.kind === 'plan') {
       flush();
       if (!outside.has(m.id)) result.push({ kind: 'step', message: m });

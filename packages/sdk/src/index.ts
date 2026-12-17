@@ -2,6 +2,7 @@ export type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core
 export {
   FAILED_ATTENTION_WINDOW_MS,
   attentionEventStamp,
+  canArchiveSession,
   computeSessionAttention,
   extractMentionDigest,
   formatMentionEnvelope,
@@ -83,6 +84,7 @@ export type {
   Receipt,
   Session,
   SessionList,
+  SessionArchiveResult,
   SessionRenameResult,
   RuntimeSource,
   ToolBody,
