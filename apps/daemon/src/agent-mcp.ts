@@ -22,8 +22,7 @@ const readOnly = {
   openWorldHint: false,
 };
 
-const mcpSendInput = z.strictObject({
-  sessionId: agentToolInputs.session_send.shape.sessionId,
+const mcpSendInput = agentToolInputs.session_send.extend({
   text: z.string().max(64_000).default('').describe('发送给目标会话的文本消息；附带图片时可省略。'),
   imagePaths: z
     .array(z.string().min(1).max(4096))
@@ -36,7 +35,6 @@ const mcpSendInput = z.strictObject({
   settings: agentToolInputs.session_send.shape.settings.describe(
     '可选下一轮模型、思考深度或权限模式设置（切换 provider 请改用 session_fork）。',
   ),
-  requestId: agentToolInputs.session_send.shape.requestId,
 });
 
 const mcpForkInput = z.strictObject({
@@ -320,7 +318,7 @@ export async function serveAgentMcp(
     {
       title: '向原会话发送消息',
       description:
-        '在用户授权的协作任务中，把文本或图片附件（通过 imagePaths 传本机图片绝对路径，支持跨设备转发）投递到选中的原生 Agent 会话。请描述问题、所需产出和发送方上下文。回执代表投递，使用 session_read 查看进展；投递状态不明确时，以同一 requestId 调用 operation_get 核对。',
+        '在用户授权的协作任务中，把文本或图片附件（通过 imagePaths 传本机图片绝对路径，支持跨设备转发）投递到选中的原生 Agent 会话。可传 fromSessionId 和 replyMode。需主动回传时指定 send-back，回执务必用 none。回执代表投递，使用 session_read 查看进展；投递状态不明确时，以同一 requestId 调用 operation_get 核对。',
       inputSchema: mcpSendInput,
       annotations: {
         readOnlyHint: false,
@@ -335,13 +333,12 @@ export async function serveAgentMcp(
         if (!args.text.trim() && !images?.length) {
           throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
         }
-        return client.callAgentTool('session_send', {
-          sessionId: args.sessionId,
-          text: args.text,
-          requestId: args.requestId,
-          ...(images?.length && { images }),
-          ...(args.settings && { settings: args.settings }),
-        });
+        const { imagePaths: _paths, ...payload } = args;
+        return client.callAgentTool(
+          'session_send',
+          { ...payload, images },
+          args.fromSessionId === undefined ? process.env.PIER_SESSION_ID : undefined,
+        );
       }, args.requestId),
   );
 

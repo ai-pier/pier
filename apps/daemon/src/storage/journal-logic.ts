@@ -1,3 +1,4 @@
+import { messageIdentity } from './message-identity.ts';
 import { createHash, createHmac, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import type {
@@ -277,7 +278,7 @@ export function computeDispatchDigest(text: string, scope: JournalDispatchScope)
   return hashSecret(
     JSON.stringify([
       scope.kind,
-      text,
+      scope.kind === 'message' && !scope.creation ? messageIdentity(text) : text,
       ...(scope.delivery ? ['delivery', scope.delivery.mode, scope.delivery.turnId] : []),
       ...(scope.creation ? ['create', scope.cwd] : []),
       ...(scope.sourceSession ? ['fork', scope.sourceSession] : []),

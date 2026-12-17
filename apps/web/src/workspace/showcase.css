@@ -1,0 +1,194 @@
+/* ==========================================================================
+   Showcase Narrative Guide Strip (/examples/ ONLY — Crisp Philosophy Clarity)
+   ========================================================================== */
+.showcase-strip {
+  flex-shrink: 0;
+  padding: 12px 24px 12px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.showcase-strip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.showcase-strip-intro {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.showcase-kicker {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.showcase-tagline {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.showcase-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  gap: 2px;
+}
+
+.lang-switch button {
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.lang-switch button:hover {
+  color: var(--ink-primary);
+}
+
+.lang-switch button[aria-pressed='true'] {
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.showcase-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.showcase-card {
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.showcase-card:hover {
+  border-color: var(--border-strong);
+}
+
+.showcase-card.is-active {
+  border-color: var(--ink-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.showcase-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.showcase-card-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ink-faint);
+}
+
+.showcase-card.is-active .showcase-card-num {
+  color: var(--ink-primary);
+}
+
+.showcase-card-head strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.showcase-active-tag {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.showcase-card-principle {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+}
+
+.showcase-card-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.showcase-walkthrough {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  padding-top: 2px;
+}
+
+.walkthrough-label {
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.showcase-walkthrough ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.showcase-walkthrough li span {
+  font-family: var(--font-mono);
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.showcase-compact-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.showcase-compact-note {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}

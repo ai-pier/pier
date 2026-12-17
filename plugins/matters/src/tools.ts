@@ -184,7 +184,12 @@ const inputs = {
       .string()
       .min(1)
       .max(200)
-      .describe('当前主控会话的完整 ID（完成后回调通知它）。'),
+      .optional()
+      .describe('回调主控会话的完整 ID（省略时自动绑定当前事项唯一主控；多主控时必填）。'),
+    delegate: z
+      .boolean()
+      .optional()
+      .describe('默认 true 自动建立托管与完成回调；显式传 false 可跳过托管。'),
     agent: z.string().regex(agentIdPattern).optional().describe('默认继承主控运行时。'),
     cwd: z.string().min(1).max(4096).optional().describe('默认继承主控工作目录。'),
     text: z.string().min(1).max(64_000).describe('发给子会话的首条任务指令。'),

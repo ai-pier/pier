@@ -1,0 +1,117 @@
+/* Unified Control Chips & Floating Pickers */
+.ctrl-chip,
+.permission-trigger,
+.reply-model-trigger {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 210px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.ctrl-chip svg,
+.permission-trigger svg,
+.reply-model-trigger svg {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.ctrl-chip:hover:not(:disabled):not(.is-static),
+.permission-trigger:hover:not(:disabled),
+.reply-model-trigger:hover:not(:disabled):not(.is-static) {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.ctrl-chip.is-open,
+.permission-trigger.is-open,
+.reply-model-trigger.is-open {
+  background: var(--bg-active);
+  border-color: var(--border-default);
+  color: var(--ink-primary);
+}
+
+.ctrl-chip:focus-visible,
+.permission-trigger:focus-visible,
+.reply-model-trigger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--border-strong);
+}
+
+.ctrl-chip:disabled,
+.permission-trigger:disabled,
+.reply-model-trigger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ctrl-chip.is-static {
+  cursor: default;
+  color: var(--ink-muted);
+}
+
+.ctrl-chip.runtime-trigger {
+  color: var(--ink-primary);
+  font-weight: 550;
+}
+
+.ctrl-chip.provider-trigger.is-proxy {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.ctrl-chip.provider-trigger.is-proxy:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.ctrl-chip.provider-trigger.is-armed {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--ink-primary);
+  font-weight: 550;
+}
+
+.ctrl-chip.permission-trigger.is-elevated svg:first-child {
+  color: var(--tone-attention);
+}
+
+.ctrl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ctrl-dot.is-proxy {
+  background: var(--dot-mesh);
+}
+
+.ctrl-chip-label,
+.reply-model-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-model-last-used {
+  font-size: 11px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

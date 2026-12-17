@@ -1,3 +1,4 @@
+import { parsePromptEnvelopes } from '@ai-pier/core';
 import { writeComposerDraft } from './composer-draft.ts';
 
 import { MarkdownEditor } from './MarkdownEditor.tsx';
@@ -159,11 +160,12 @@ export function Composer(props: ComposerProps) {
           {!!queuedMessages?.length && (
             <details className="reply-queue" data-testid="reply-queue">
               <summary>
-                已排队 {queuedMessages.length} 条<span>{queuedMessages[0].text || '图片'}</span>
+                已排队 {queuedMessages.length} 条
+                <span>{parsePromptEnvelopes(queuedMessages[0].text).text || '图片'}</span>
               </summary>
               <ol>
                 {queuedMessages.map((m) => (
-                  <li key={m.id}>{m.text || '图片'}</li>
+                  <li key={m.id}>{parsePromptEnvelopes(m.text).text || '图片'}</li>
                 ))}
               </ol>
             </details>

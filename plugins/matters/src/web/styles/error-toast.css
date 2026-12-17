@@ -1,0 +1,161 @@
+/* ==========================================================================
+   Floating Error Toast (overlay slot — --pier-* Design Tokens + Safe Area)
+   ========================================================================== */
+@keyframes matter-error-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.matter-error-toast {
+  position: fixed;
+  right: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 100;
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 280px;
+  max-width: min(400px, calc(100vw - 40px));
+  padding: 11px 10px 11px 12px;
+  border-radius: var(--pier-radius-md, var(--radius-md, 10px));
+  border: 1px solid var(--pier-danger-border, var(--tone-danger-border, rgba(220, 38, 38, 0.24)));
+  background: var(--pier-surface-elevated, var(--bg-elevated, #ffffff));
+  color: var(--pier-text, var(--ink-primary, #111827));
+  box-shadow: var(--pier-shadow-md, var(--shadow-lg, 0 14px 36px rgba(17, 24, 39, 0.14)));
+  font-family: var(
+    --pier-font,
+    var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif)
+  );
+  animation: matter-error-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition:
+    opacity 200ms ease,
+    transform 200ms ease;
+}
+
+.app-frame:has(.shell.has-selection .composer) .matter-error-toast {
+  bottom: calc(174px + env(safe-area-inset-bottom, 0px));
+  right: 24px;
+}
+
+.matter-error-toast.is-closing {
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+}
+
+.matter-error-toast-icon {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  background: var(--pier-danger-bg, var(--tone-danger-bg, #fef2f2));
+  color: var(--pier-danger, var(--pier-error, var(--tone-danger, #dc2626)));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.matter-error-toast-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 1px;
+}
+
+.matter-error-toast-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--pier-text, var(--ink-primary, #111827));
+}
+
+.matter-error-toast-detail {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.42;
+  color: var(--pier-muted, var(--ink-secondary, #4b5563));
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.matter-error-toast-close {
+  appearance: none;
+  -webkit-appearance: none;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin: -1px -2px 0 0;
+  border: 1px solid transparent;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  background: transparent;
+  color: var(--pier-muted, var(--ink-muted, #6b7280));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+@media (hover: hover) {
+  .matter-error-toast-close:hover {
+    background: var(--pier-hover-fill, var(--bg-hover, #eceef1));
+    border-color: var(--pier-border, var(--border-subtle, rgba(17, 24, 39, 0.08)));
+    color: var(--pier-text, var(--ink-primary, #111827));
+  }
+}
+
+.matter-error-toast-close:active {
+  background: var(--pier-subtle-fill, var(--bg-active, #e9ecf0));
+  color: var(--pier-text, var(--ink-primary, #111827));
+}
+
+.matter-error-toast-close:focus-visible {
+  outline: 2px solid var(--pier-focus, var(--link-color, #2563eb));
+  outline-offset: 1px;
+}
+
+@media (max-width: 760px) {
+  .matter-error-toast {
+    left: 16px;
+    right: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    min-width: 0;
+    max-width: 420px;
+    margin: 0 auto;
+    padding: 12px 10px 12px 12px;
+  }
+
+  .app-frame:has(.shell.has-selection .composer) .matter-error-toast {
+    right: 16px;
+    bottom: calc(174px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .matter-error-toast-close {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .matter-error-toast {
+    animation: none;
+    transition: none;
+  }
+}

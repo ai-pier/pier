@@ -1,0 +1,237 @@
+import { PierError } from './error.ts';
+export type Decision = 'accept' | 'decline';
+export interface Approval {
+  key: string;
+  title: string;
+  description: string;
+  choices: Decision[];
+}
+export interface Question {
+  id: string;
+  title: string;
+  options?: { label: string; value: string; description?: string }[];
+  allowCustom: boolean;
+  /** Native field for a write-in when it differs from the choice field. */
+  customId?: string;
+  multiple?: boolean;
+  /** Questions are required unless the source explicitly marks them optional. */
+  required?: boolean;
+}
+export interface PendingQuestion {
+  /** Opaque identity of the live request, including its source turn and questions. */
+  key: string;
+  turnId: string;
+  blocking: boolean;
+  skip: 'local' | 'decline' | 'none';
+  questions: Question[];
+}
+export type QuestionResponse =
+  | { key: string; action: 'submit'; answers: Record<string, string[]> }
+  | { key: string; action: 'skip' };
+
+/** Validate against the originating adapter's current request immediately before delivery. */
+export function validateQuestionResponse(
+  pending: PendingQuestion | undefined,
+  response: QuestionResponse,
+): PendingQuestion {
+  if (!pending || pending.key !== response.key)
+    throw new PierError('question_stale', '问题已失效或已在其他客户端回答。', 409);
+  if (response.action === 'skip') {
+    if (pending.skip !== 'decline')
+      throw new PierError('invalid_request', '此问题不支持向原会话提交跳过操作。', 400);
+    return pending;
+  }
+  const answers = new Map(Object.entries(response.answers));
+  if (!answers.size || [...answers.values()].some((values) => !values.length))
+    throw new PierError('invalid_request', '请填写回答。', 400);
+  for (const q of pending.questions) {
+    const values = answers.get(q.id) ?? [];
+    const custom = q.customId ? (answers.get(q.customId) ?? []) : [];
+    const count = values.length + custom.length;
+    const freeText = q.allowCustom && !q.customId;
+    if (
+      (!count && q.required !== false) ||
+      (!q.multiple && count > 1) ||
+      custom.length > 1 ||
+      custom.some((v) => !q.allowCustom || !v.trim()) ||
+      new Set(values).size !== values.length ||
+      values.some((v) => !v.trim() || (!freeText && !q.options?.some((o) => o.value === v)))
+    )
+      throw new PierError('invalid_request', '请按问题要求填写回答。', 400);
+    answers.delete(q.id);
+    if (q.customId) answers.delete(q.customId);
+  }
+  if (answers.size) throw new PierError('invalid_request', '回答包含未知的问题。', 400);
+  return pending;
+}
+export interface ReplyImage {
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  data: string;
+}
+export interface ReplySettings {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+  /** Model provider profile ID ('native' or a configured proxy gateway ID). */
+  provider?: string;
+}
+export interface PermissionMode {
+  id: string;
+  label: string;
+  description: string;
+  isDefault?: boolean;
+  requiresConfirmation?: boolean;
+}
+export type PermissionSemanticTier = 'full' | 'auto' | 'plan' | 'ask' | 'deny';
+const permissionSemanticTiers: Readonly<Record<PermissionSemanticTier, readonly string[]>> = {
+  full: ['full-access', 'bypassPermissions', 'turbo', 'danger-full-access'],
+  auto: ['auto-review', 'auto', 'acceptEdits', 'accept-edits'],
+  plan: ['plan', 'read-only'],
+  ask: ['ask-user', 'default', 'manual', 'ask'],
+  deny: ['dontAsk'],
+};
+const permissionTierPrivilegeRank: Readonly<Record<PermissionSemanticTier, number>> = {
+  plan: 0,
+  deny: 0,
+  ask: 1,
+  auto: 2,
+  full: 3,
+};
+export function permissionSemanticTier(
+  mode: string | undefined,
+): PermissionSemanticTier | undefined {
+  const normalized = mode?.trim();
+  if (!normalized) return undefined;
+  for (const [tier, ids] of Object.entries(permissionSemanticTiers) as Array<
+    [PermissionSemanticTier, readonly string[]]
+  >) {
+    if (ids.includes(normalized)) return tier;
+  }
+  return undefined;
+}
+/**
+ * Return the semantic privilege rank for a permission mode:
+ * `0` = read-only (`read-only` / `plan` / `dontAsk`), `1` = `ask`, `2` = `auto`, `3` = `full-access`.
+ * Unknown modes return `undefined` so ceiling checks fail closed.
+ */
+export function permissionPrivilegeRank(mode: string | undefined): number | undefined {
+  const tier = permissionSemanticTier(mode);
+  return tier ? permissionTierPrivilegeRank[tier] : undefined;
+}
+/** True when `mode` belongs to the lowest read-only privilege tier (`read-only` / `plan` / `dontAsk`). */
+export function isReadOnlyPermissionMode(mode: string | undefined): boolean {
+  return permissionPrivilegeRank(mode) === 0;
+}
+/**
+ * Check whether `requestedMode` does not exceed an immutable `maxPermissionMode` ceiling.
+ * Fails closed: unrecognized modes are rejected unless identical to `maxPermissionMode`.
+ */
+export function isPermissionModeWithinCeiling(
+  requestedMode: string | undefined,
+  maxPermissionMode: string,
+): boolean {
+  const max = maxPermissionMode.trim();
+  const req = requestedMode?.trim();
+  if (!max || !req) return false;
+  if (req === max) return true;
+  const maxRank = permissionPrivilegeRank(max);
+  const reqRank = permissionPrivilegeRank(req);
+  if (maxRank === undefined || reqRank === undefined) return false;
+  return reqRank <= maxRank;
+}
+/**
+ * Resolve a concrete runtime permission mode compatible with `ceiling` without ever escalating above it.
+ */
+export function resolvePermissionModeForCeiling(
+  ceiling: string,
+  targetModes: readonly PermissionMode[],
+): string | undefined {
+  const max = ceiling.trim();
+  if (!max || targetModes.length === 0) return undefined;
+  const exact = targetModes.find((mode) => mode.id === max);
+  if (exact) return exact.id;
+  const inherited = resolveInheritedPermissionMode(max, targetModes);
+  if (inherited && isPermissionModeWithinCeiling(inherited, max)) return inherited;
+  if (isReadOnlyPermissionMode(max)) {
+    const readOnlyFallback = targetModes.find((mode) => isReadOnlyPermissionMode(mode.id));
+    if (readOnlyFallback) return readOnlyFallback.id;
+  }
+  return undefined;
+}
+/**
+ * Map a source runtime's permission mode to a compatible mode on the target runtime.
+ * Prefers exact ID match, then same-tier semantic match. Never silently escalates a
+ * lower-privilege mode into a confirmation-gated / full-access tier.
+ */
+export function resolveInheritedPermissionMode(
+  sourceMode: string | undefined,
+  targetModes: readonly PermissionMode[],
+): string | undefined {
+  const source = sourceMode?.trim();
+  if (!source || targetModes.length === 0) return undefined;
+  const exact = targetModes.find((mode) => mode.id === source);
+  if (exact) return exact.id;
+  const tier = permissionSemanticTier(source);
+  if (!tier) return undefined;
+  const candidates =
+    source === 'acceptEdits'
+      ? ['accept-edits', ...permissionSemanticTiers.auto]
+      : permissionSemanticTiers[tier];
+  for (const candidate of candidates) {
+    const matched = targetModes.find((mode) => mode.id === candidate);
+    if (!matched) continue;
+    if (tier !== 'full' && matched.requiresConfirmation) continue;
+    return matched.id;
+  }
+  return undefined;
+}
+export interface ReplyControls {
+  model: boolean;
+  effort: boolean;
+}
+export interface ReplyModel {
+  id: string;
+  name: string;
+  aliases?: string[];
+  description?: string;
+  isDefault?: boolean;
+  efforts: { id: string; description: string }[];
+  defaultEffort?: string;
+  acceptsImages?: boolean;
+}
+export interface ReplyModels {
+  current?: ReplySettings;
+  controls?: ReplyControls;
+  models: ReplyModel[];
+}
+export function findReplyModel(models: readonly ReplyModel[], id?: string): ReplyModel | undefined {
+  if (!id) return;
+  return (
+    models.find((model) => model.id === id) ?? models.find((model) => model.aliases?.includes(id))
+  );
+}
+
+export function validateReplySettings(
+  catalog: ReplyModels,
+  settings: ReplySettings,
+  hasImages: boolean,
+) {
+  if (
+    (settings.model && catalog.controls?.model === false) ||
+    (settings.effort && catalog.controls?.effort === false)
+  ) {
+    throw new PierError('reply_settings_unavailable', '该会话的这项设置由原生客户端管理。', 409);
+  }
+  if (!settings.model && !settings.effort) return;
+  const model = findReplyModel(catalog.models, settings.model ?? catalog.current?.model);
+  if (!model || (settings.effort && !model.efforts.some(({ id }) => id === settings.effort))) {
+    throw new PierError('reply_settings_invalid', '原生客户端当前不支持所选模型或思考深度。', 409);
+  }
+  if (hasImages && model.acceptsImages === false)
+    throw new PierError('image_input_unavailable', '所选模型不支持图片输入。', 409);
+}
+export const replyImageLimits = {
+  count: 4,
+  bytesPerImage: 4 * 1024 * 1024,
+  totalBytes: 8 * 1024 * 1024,
+} as const;

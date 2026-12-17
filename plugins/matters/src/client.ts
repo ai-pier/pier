@@ -239,6 +239,7 @@ export class MattersClient {
     input: {
       matterId: string;
       supervisorSessionId?: string;
+      delegate?: boolean;
       agent?: Agent;
       cwd?: string;
       text: string;

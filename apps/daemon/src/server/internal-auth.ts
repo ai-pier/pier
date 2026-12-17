@@ -1,0 +1,50 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import type { HubPrincipal } from '../hub-policy.ts';
+
+// Only in-process HTTP injections can present this server's secret and a live principal nonce.
+export function createInternalAuth() {
+  const secret = randomBytes(32).toString('base64url');
+  const expected = Buffer.from(secret);
+  const principals = new Map<string, HubPrincipal>();
+
+  function hasInternalSecret(headers: Record<string, unknown>) {
+    const value = headers['x-pier-internal-secret'];
+    if (typeof value !== 'string') return false;
+    const provided = Buffer.from(value);
+    return provided.length === expected.length && timingSafeEqual(provided, expected);
+  }
+
+  function scopePrincipal(principal: HubPrincipal) {
+    const nonce = randomBytes(16).toString('base64url');
+    principals.set(nonce, principal);
+    return {
+      headers: { 'x-pier-internal-secret': secret, 'x-pier-internal-principal': nonce },
+      cleanup() {
+        principals.delete(nonce);
+      },
+    };
+  }
+
+  function agentToolAuth(principal?: HubPrincipal) {
+    const scope = principal?.role === 'user' ? scopePrincipal(principal) : undefined;
+    const headers: Record<string, string> = {
+      ...(scope?.headers ?? { 'x-pier-internal-secret': secret }),
+      'x-pier-agent-tool': '1',
+    };
+    return { headers, cleanup: scope?.cleanup };
+  }
+
+  return {
+    agentToolAuth,
+    scopePrincipal,
+    internalPrincipal(headers: Record<string, unknown>, nonce: string) {
+      return hasInternalSecret(headers) ? principals.get(nonce) : undefined;
+    },
+    isInternalAgentToolRequest(headers: Record<string, unknown>) {
+      return headers['x-pier-agent-tool'] === '1' && hasInternalSecret(headers);
+    },
+    isInternalAutomationRequest(headers: Record<string, unknown>) {
+      return headers['x-pier-internal-origin'] === 'automation' && hasInternalSecret(headers);
+    },
+  };
+}

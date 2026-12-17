@@ -1,0 +1,370 @@
+import { timingSafeEqual } from 'node:crypto';
+import { PierError } from '@ai-pier/core';
+import { accessLinkPattern } from '../journal.ts';
+import { type PendingDeviceStream } from '../device-hub.ts';
+import { isLocalBrowser, localBrowserApprovalRoutes } from '../local-browser-approval.ts';
+import { checkRequestOrigin, matchesServiceToken } from '../hub-policy.ts';
+import {
+  passwordSchema,
+  shareIdParams,
+  sharePasswordSchema,
+  deviceEnrollBodySchema,
+} from './schemas.ts';
+import { passwordHash, verifyPasswordHash } from './access-helpers.ts';
+import type { ServerContext } from '../server.ts';
+export function registerPublicRoutes({
+  storage,
+  hub,
+  localBrowserApproval,
+  policy,
+  isShuttingDown,
+  journal,
+  serverVersion,
+  allowedOrigins,
+  serviceTokens,
+  app,
+  events,
+  shutdown,
+  expected,
+  executeAgentTool,
+  authenticateSessionMcp,
+}: ServerContext) {
+  // The opaque preview frame renders vetted DOM instructions. Only its dedicated worker runs guest JS.
+  const appPolicy =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; frame-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  const previewPolicies = new Map([
+    [
+      '/assets/pier-html/frame.html',
+      "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+    ],
+    ['/assets/pier-html/worker.js', "default-src 'none'; script-src 'wasm-unsafe-eval'"],
+    [
+      '/assets/pier-artifact-sandbox.html',
+      "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+    ],
+  ]);
+  app.addHook('onRequest', async (req, reply) => {
+    authenticateSessionMcp(req);
+    reply
+      .header('X-Request-Id', req.id)
+      .header('Cache-Control', 'no-store')
+      .header('Referrer-Policy', 'no-referrer')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header(
+        'Content-Security-Policy',
+        previewPolicies.get(req.url.split('?', 1)[0]) ?? appPolicy,
+      );
+    const originCheck = checkRequestOrigin(req, allowedOrigins);
+    if (originCheck.corsOrigin) {
+      reply
+        .header('Access-Control-Allow-Origin', originCheck.corsOrigin)
+        .header('Access-Control-Allow-Credentials', 'true')
+        .header('Access-Control-Expose-Headers', 'ETag, X-Request-Id')
+        .header('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS' && req.url.startsWith('/api/')) {
+      if (!originCheck.allowed) {
+        throw new PierError('origin_denied', '请求来源未在允许列表中。', 403);
+      }
+      if (
+        originCheck.corsOrigin &&
+        req.headers['access-control-request-private-network'] === 'true'
+      ) {
+        reply.header('Access-Control-Allow-Private-Network', 'true');
+      }
+      reply
+        .header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+        .header(
+          'Access-Control-Allow-Headers',
+          'Authorization, Content-Type, If-None-Match, Last-Event-ID, X-Request-Id',
+        )
+        .header('Access-Control-Max-Age', '600');
+      return reply.code(204).send();
+    }
+  });
+  app.setErrorHandler((error, req, reply) => {
+    const native = error instanceof PierError;
+    const validation =
+      !native &&
+      error instanceof Error &&
+      'statusCode' in error &&
+      typeof error.statusCode === 'number' &&
+      error.statusCode >= 400 &&
+      error.statusCode < 500;
+    const status = native ? error.status : validation ? Number(error.statusCode) : 500;
+    const code = native ? error.code : validation ? 'invalid_request' : 'internal_error';
+    req.log.warn(
+      {
+        code,
+        status,
+        route: req.routeOptions.url,
+        ...(status === 500 && error instanceof Error
+          ? { location: error.stack?.split('\n').slice(1, 4).join('\n') }
+          : {}),
+      },
+      'pier.request.failed',
+    );
+    reply.status(status).send({
+      error: {
+        code,
+        message: native ? error.message : validation ? '请求格式无效' : '服务内部错误',
+      },
+      requestId: req.id,
+    });
+  });
+  // Standard unauthenticated read-only liveness & readiness probes for containers / load balancers.
+  app.get('/healthz', async () => ({
+    ok: true,
+    status: 'alive',
+    version: serverVersion,
+  }));
+  app.get('/readyz', async (_req, reply) => {
+    const draining = shutdown.signal.aborted || Boolean(isShuttingDown?.());
+    if (draining) {
+      return reply.code(503).send({ ok: false, status: 'shutting_down' });
+    }
+    const storageReady = storage
+      ? await storage.ping()
+      : (await journal.ping()) && (hub ? await hub.store.ping() : true) && (await events.ping());
+    if (!storageReady) {
+      return reply.code(503).send({ ok: false, status: 'not_ready' });
+    }
+    return { ok: true, status: 'ready' };
+  });
+  if (hub) {
+    app.post<{ Body: { code: string; deviceId: string; name: string; token: string } }>(
+      '/api/device-pair',
+      {
+        bodyLimit: 2048,
+        schema: {
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['code', 'deviceId', 'name', 'token'],
+            properties: {
+              code: { type: 'string', pattern: accessLinkPattern },
+              token: { type: 'string', pattern: accessLinkPattern },
+              deviceId: { type: 'string', format: 'uuid' },
+              name: { type: 'string', minLength: 1, maxLength: 128 },
+            },
+          },
+        },
+      },
+      async (req) => {
+        const result = await hub.store.redeem(
+          req.body.code,
+          req.body.deviceId,
+          req.body.name,
+          req.body.token,
+        );
+        if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
+        return result;
+      },
+    );
+    app.post<{ Body: { deviceId: string; name: string; token: string; ownerId?: string } }>(
+      '/api/device-enroll',
+      {
+        bodyLimit: 4096,
+        schema: { body: deviceEnrollBodySchema },
+      },
+      async (req) => {
+        const header = req.headers.authorization ?? '';
+        const authBuf = Buffer.from(header);
+        const isMaster = authBuf.length === expected.length && timingSafeEqual(authBuf, expected);
+        const isAdmin = isMaster || matchesServiceToken(header, serviceTokens);
+        const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+        let ownerId: string | undefined;
+        let deviceName = req.body.name;
+        if (isAdmin) {
+          ownerId = req.body.ownerId;
+        } else if (policy?.authenticateEnroll) {
+          const enrolled = await policy.authenticateEnroll({
+            request: req,
+            bearerToken: bearer || undefined,
+            deviceId: req.body.deviceId,
+            name: req.body.name,
+          });
+          if (!enrolled?.ownerId?.trim()) {
+            throw new PierError('unauthorized', '设备登录凭证无效。', 401);
+          }
+          ownerId = enrolled.ownerId.trim();
+          if (enrolled.name?.trim()) deviceName = enrolled.name.trim();
+        } else {
+          throw new PierError('unauthorized', '当前服务未启用直接登录入网或凭证无效。', 401);
+        }
+        const result = await hub.store.enroll(
+          req.body.deviceId,
+          deviceName,
+          req.body.token,
+          ownerId,
+        );
+        if (hub.busy(req.body.deviceId)) hub.disconnect(req.body.deviceId);
+        return {
+          ...result,
+          deviceId: req.body.deviceId,
+          name: deviceName.trim(),
+        };
+      },
+    );
+    const pendingDeviceStreamByReq = new WeakMap<object, PendingDeviceStream>();
+    app.register(async (wsScope) => {
+      wsScope.get(
+        '/api/device-link',
+        {
+          websocket: true,
+          onRequest: async (req) => {
+            const id = req.headers['x-pier-device'];
+            const auth = req.headers.authorization;
+            if (
+              typeof id !== 'string' ||
+              !auth?.startsWith('Bearer ') ||
+              !(await hub.store.authorized(id, auth.slice(7)))
+            )
+              throw new PierError('unauthorized', '设备凭证无效。', 401);
+            if (await hub.store.joined())
+              throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
+            if (hub.busy(id)) throw new PierError('device_connected', '此设备已有连接。', 409);
+          },
+        },
+        (socket, req) => {
+          void hub.attach(String(req.headers['x-pier-device']), socket, executeAgentTool);
+        },
+      );
+      wsScope.get(
+        '/api/device-stream',
+        {
+          websocket: true,
+          onRequest: async (req) => {
+            const id = req.headers['x-pier-device'];
+            const auth = req.headers.authorization;
+            if (
+              typeof id !== 'string' ||
+              !auth?.startsWith('Bearer ') ||
+              !(await hub.store.authorized(id, auth.slice(7)))
+            )
+              throw new PierError('unauthorized', '设备凭证无效。', 401);
+            if (await hub.store.joined())
+              throw new PierError('node_not_hub', '此设备不是汇总中心。', 409);
+            if (!req.ws)
+              throw new PierError('upgrade_required', '此接口仅支持 WebSocket 升级连接。', 426);
+            const headerTicket = req.headers['x-pier-stream-ticket'];
+            const queryTicket = (req.query as Record<string, unknown> | undefined)?.ticket;
+            const ticket =
+              typeof headerTicket === 'string'
+                ? headerTicket
+                : typeof queryTicket === 'string'
+                  ? queryTicket
+                  : '';
+            const pending = hub.consumeDeviceStreamTicket(ticket, id);
+            pendingDeviceStreamByReq.set(req, pending);
+          },
+        },
+        (socket, req) => {
+          const pending = pendingDeviceStreamByReq.get(req);
+          if (!pending) {
+            socket.close(4001, 'invalid stream ticket');
+            return;
+          }
+          hub.attachDeviceStream(pending, socket);
+        },
+      );
+    });
+  }
+  if (localBrowserApproval) localBrowserApprovalRoutes(app, journal, localBrowserApproval);
+  app.get('/api/access/password/status', async () => ({
+    enabled: !!(await journal.passwordVerifier()),
+  }));
+  app.post<{ Body: { password: string } }>(
+    '/api/access/password/login',
+    {
+      bodyLimit: 8192,
+      schema: { body: passwordSchema },
+    },
+    async (req) => {
+      const originCheck = checkRequestOrigin(req, allowedOrigins);
+      if (
+        !req.headers.origin ||
+        !originCheck.allowed ||
+        (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
+      )
+        throw new PierError('origin_denied', '请在工作区页面登录。', 403);
+      await journal.takePasswordAttempt();
+      const verifier = await journal.passwordVerifier();
+      if (!verifier) throw new PierError('password_unavailable', '尚未设置访问密码。', 401);
+      const [salt, encoded] = verifier.split(':');
+      const actual = await passwordHash(req.body.password, salt);
+      const expectedHash = Buffer.from(encoded, 'base64url');
+      if (actual.length !== expectedHash.length || !timingSafeEqual(actual, expectedHash))
+        throw new PierError('invalid_password', '密码不正确，请重新输入。', 401);
+      const token = await journal.issuePasswordSession(verifier);
+      if (!token) throw new PierError('password_changed', '密码已更改，请重新登录。', 401);
+      return { token };
+    },
+  );
+  app.post<{ Body: { invite: string } }>(
+    '/api/access/redeem',
+    {
+      bodyLimit: 1024,
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['invite'],
+          properties: { invite: { type: 'string', pattern: accessLinkPattern } },
+        },
+      },
+    },
+    async (req) => {
+      if (!req.headers.origin || !checkRequestOrigin(req, allowedOrigins).allowed) {
+        throw new PierError('origin_denied', '请在工作区页面打开授权链接。', 403);
+      }
+      const token = await journal.redeemAccessLink(req.body.invite);
+      return {
+        token,
+        ...(localBrowserApproval &&
+          isLocalBrowser(req) && { grant: await journal.issueBrowserGrant() }),
+      };
+    },
+  );
+  app.get<{ Params: { shareId: string } }>(
+    '/share/:shareId',
+    { schema: { params: shareIdParams } },
+    async (req, reply) =>
+      reply
+        .code(302)
+        .header('Location', '/#share=' + req.params.shareId)
+        .send(),
+  );
+  app.get<{ Params: { shareId: string } }>(
+    '/api/shares/:shareId/status',
+    { schema: { params: shareIdParams } },
+    async (req) => {
+      const share = await journal.getSessionShare(req.params.shareId);
+      if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);
+      return { available: true, mode: share.mode, expiresAt: share.expiresAt };
+    },
+  );
+  app.post<{ Params: { shareId: string }; Body: { password: string } }>(
+    '/api/shares/:shareId/login',
+    {
+      bodyLimit: 8192,
+      schema: { params: shareIdParams, body: sharePasswordSchema },
+    },
+    async (req) => {
+      const originCheck = checkRequestOrigin(req, allowedOrigins);
+      if (
+        !originCheck.allowed ||
+        (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
+      )
+        throw new PierError('origin_denied', '请在分享页面输入访问密码。', 403);
+      await journal.takePasswordAttempt();
+      const share = await journal.getSessionShare(req.params.shareId);
+      if (!share) throw new PierError('share_not_found', '该分享链接无效、已过期或已被撤销。', 404);
+      if (!(await verifyPasswordHash(req.body.password, share.verifier)))
+        throw new PierError('invalid_password', '分享密码不正确，请重新输入。', 401);
+      const issued = await journal.issueShareSession(share.id, share.verifier);
+      if (!issued) throw new PierError('share_changed', '分享状态已变更，请重新输入密码。', 401);
+      return issued;
+    },
+  );
+}

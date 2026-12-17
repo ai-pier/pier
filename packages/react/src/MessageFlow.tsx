@@ -51,6 +51,7 @@ type FlowScope = FlowContext & {
   toolBodyLoader?: PierToolBodyLoader;
   renderers?: MessageRenderers;
   imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
+  onPreviewSession?: (sessionId: string) => void;
   onOpenMention?: (mention: ParsedSessionMention) => void;
   onOpenFile?: (ref: FileLinkRef) => void;
 };
@@ -223,7 +224,11 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
         message.role === 'assistant' ? (
           <RichText messageId={message.id} text={text} active={live} />
         ) : message.role === 'user' ? (
-          <UserBubble messages={[message]} onOpenMention={scope.onOpenMention} />
+          <UserBubble
+            messages={[message]}
+            onPreviewSession={scope.onPreviewSession}
+            onOpenMention={scope.onOpenMention}
+          />
         ) : (
           <Disclosure label={message.role === 'tool' ? '工具记录' : '系统记录'}>
             <pre>{text}</pre>
@@ -259,6 +264,7 @@ function Exchange() {
           <UserBubble
             messages={prompt}
             pinnedTime={exchange.lastInput}
+            onPreviewSession={scope.onPreviewSession}
             onOpenMention={scope.onOpenMention}
             attachments={
               inputAttachments.length ? <Attachments items={inputAttachments} /> : undefined
@@ -349,6 +355,8 @@ export interface MessageFlowProps {
   renderers?: MessageRenderers;
   /** Local previews keyed by the matching native image. The native gallery owns the handoff. */
   imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
+  /** Preview the sender when the user clicks a peer message badge. */
+  onPreviewSession?: (sessionId: string) => void;
   /** Invoked when the user clicks an inline or trailing @session mention chip. */
   onOpenMention?: (mention: ParsedSessionMention) => void;
   /** Invoked when the user clicks a `file://` inline artifact chip. */
@@ -368,6 +376,7 @@ export function MessageFlow({
   sessionId,
   renderers,
   imagePreviews,
+  onPreviewSession,
   onOpenMention,
   onOpenFile,
 }: MessageFlowProps) {
@@ -393,6 +402,7 @@ export function MessageFlow({
                   renderers,
                   hideClock,
                   imagePreviews,
+                  onPreviewSession,
                   onOpenMention,
                   onOpenFile,
                 }}

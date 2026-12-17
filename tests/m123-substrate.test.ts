@@ -467,6 +467,7 @@ test('host.captureSubject and host.requestAs enforce allowlist, multi-tenant ACL
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const humanSends: string[] = [];
+  const sendFlags: boolean[] = [];
   const captured: Record<string, PluginSubject | undefined> = {};
   let hostRef!: PierPluginServerHost;
 
@@ -477,6 +478,10 @@ test('host.captureSubject and host.requestAs enforce allowlist, multi-tenant ACL
     server(host) {
       hostRef = host;
       const off = host.onHumanSend((id) => humanSends.push(id));
+      host.registerSendPromptContributor(({ text, isHumanSend }) => {
+        sendFlags.push(isHumanSend);
+        return { text };
+      });
       host.registerRoutes(
         (rawApi) => {
           const api = rawApi as TestPluginApi;
@@ -652,6 +657,33 @@ test('host.captureSubject and host.requestAs enforce allowlist, multi-tenant ACL
     payload: { text: 'feishu human reply', requestId: randomUUID() },
   });
   assert.deepEqual(humanSends, [aliceSessionId]);
+  assert.deepEqual(sendFlags, [false, true]);
+
+  // A plugin origin cannot grant peer privileges, or turn a peer message into a human send.
+  const peer = {
+    origin: 'human',
+    method: 'POST',
+    url: '/api/sessions/' + encodeURIComponent(aliceSessionId) + '/messages',
+    payload: { text: 'peer update', requestId: randomUUID(), fromSessionId: bobSessionId },
+  } as const;
+  await assert.rejects(hostRef.requestAs(aliceSub, peer), { status: 403 });
+  await hostRef.requestAs(captured.admin!, peer);
+  assert.deepEqual(humanSends, [aliceSessionId]);
+  assert.deepEqual(sendFlags, [false, true, false]);
+
+  // External callers cannot suppress human hooks by forging the internal origin.
+  const external = await hub.app.inject({
+    method: 'POST',
+    url: peer.url,
+    headers: {
+      authorization: 'Bearer ' + hub.masterToken,
+      'x-pier-internal-origin': 'automation',
+    },
+    payload: { text: 'direct reply', requestId: randomUUID() },
+  });
+  assert.equal(external.statusCode, 200);
+  assert.deepEqual(humanSends, [aliceSessionId, aliceSessionId]);
+  assert.deepEqual(sendFlags, [false, true, false, true]);
 });
 
 test('host.watchEvents replays native and plugin.* events with reset semantics, and EventStore emits session.capabilities on first pendingQuestions', async (t) => {
@@ -771,6 +803,20 @@ test('host.watchEvents replays native and plugin.* events with reset semantics, 
   await waitFor(() => resetBatches.some((b) => !b.reset && b.events.length === 1));
   const pingEvent = resetBatches.find((b) => !b.reset)!.events[0];
   assert.equal(pingEvent.type, 'plugin.watcher-demo.ping');
+
+  // Subscribe and append in the same turn while the initial bounds are still resolving.
+  const live: PierEvent[] = [];
+  const stopLive = hostRef.watchEvents({ types: ['plugin.watcher-demo.*'] }, (batch) => {
+    live.push(...batch.events);
+  });
+  hostRef.emitPluginEvent({ type: 'pong', payload: { n: 2 } });
+  await waitFor(() => live.length > 0);
+  stopLive();
+  assert.deepEqual(
+    live.map((event) => event.type),
+    ['plugin.watcher-demo.pong'],
+  );
+  assert.ok(live[0].cursor > pingEvent.cursor);
 
   // Replay from cursor 0 catches BOTH native session.capabilities AND plugin.watcher-demo.ping
   const replayed: PierEvent[] = [];

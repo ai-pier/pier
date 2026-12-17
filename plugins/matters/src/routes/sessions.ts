@@ -1,0 +1,317 @@
+import type { FastifyInstance } from 'fastify';
+import { PierError } from '@ai-pier/core';
+import {
+  matterContextModes,
+  matterLimits,
+  matterMemoryKeyPattern,
+  matterSessionRoles,
+  computeMatterSessionIndexStatus,
+  matterSessionWorkStates,
+  type UpdateMatterSessionIndexInput,
+  type UpsertMatterMemoryInput,
+} from '../model.ts';
+import { emitMemoryUpserted, emitTransition } from '../events.ts';
+import type { MatterRouteContext } from './context.ts';
+import {
+  uuidParam,
+  sessionIdParam,
+  flag,
+  rosterQuerySchema,
+  rosterFilters,
+  matterIdParams,
+  sessionIdParams,
+  type RosterQuery,
+} from './schemas.ts';
+
+export function registerSessionRoutes(
+  api: FastifyInstance,
+  {
+    host,
+    store,
+    assertMatterAccess,
+    assertNoMatterGrant,
+    buildMatterContext,
+    buildEffectiveMemoryForRequest,
+  }: MatterRouteContext,
+) {
+  api.patch<{ Params: { sessionId: string }; Body: UpdateMatterSessionIndexInput }>(
+    '/matters/sessions/:sessionId/index',
+    {
+      schema: {
+        params: sessionIdParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            summary: {
+              anyOf: [
+                { type: 'string', maxLength: matterLimits.sessionSummaryChars },
+                { type: 'null' },
+              ],
+            },
+            tags: {
+              type: 'array',
+              maxItems: matterLimits.maxSessionTags,
+              items: {
+                type: 'string',
+                minLength: 1,
+                maxLength: matterLimits.sessionTagChars,
+              },
+            },
+            workState: { type: 'string', enum: [...matterSessionWorkStates] },
+            indexedSessionUpdatedAt: { type: 'string', minLength: 1, maxLength: 100 },
+            indexedBy: sessionIdParam,
+          },
+        },
+      },
+    },
+    async (req) => {
+      const { sessionId } = req.params;
+      const existingBinding = await store.getBinding(sessionId);
+      if (!existingBinding) {
+        assertNoMatterGrant(req);
+        throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
+      }
+      await assertMatterAccess(req, 'write', await store.requireMatter(existingBinding.matterId));
+      const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
+      const input = { ...req.body };
+      if (input.summary?.trim() && input.indexedSessionUpdatedAt === undefined) {
+        if (!live?.updatedAt)
+          throw new PierError(
+            'session_unavailable',
+            '当前目录中缺少会话更新时间，无法确认索引水位。',
+            409,
+          );
+        input.indexedSessionUpdatedAt = live.updatedAt;
+      }
+      const binding = await store.updateSessionIndex(sessionId, input);
+      if (input.workState === 'done' || input.workState === 'archived') {
+        const reviewingDelegations = await store.listDelegations({
+          childSessionId: sessionId,
+          statuses: ['reviewing'],
+        });
+        for (const del of reviewingDelegations) {
+          const completed = await store.transitionDelegation(del.id, {
+            status: 'completed',
+            pendingCallback: false,
+            lastSummary:
+              del.lastSummary ??
+              (input.workState === 'archived'
+                ? '会话已归档，同步收口待验收托管单。'
+                : '会话已标为已完成，同步收口待验收托管单。'),
+          });
+          if (completed) {
+            await emitTransition(
+              host,
+              store,
+              'delegation.completed',
+              completed,
+              input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
+            );
+          }
+        }
+      }
+      host.notifyWorkspaceChange();
+      return {
+        binding,
+        ...computeMatterSessionIndexStatus({
+          ...binding,
+          sessionUpdatedAt: live?.updatedAt,
+        }),
+      };
+    },
+  );
+
+  api.get<{ Params: { sessionId: string }; Querystring: RosterQuery }>(
+    '/matters/sessions/:sessionId/context',
+    {
+      schema: {
+        querystring: rosterQuerySchema,
+        params: sessionIdParams,
+      },
+    },
+    async (req) => {
+      const binding = await store.getBinding(req.params.sessionId);
+      if (!binding) {
+        assertNoMatterGrant(req);
+        return { bound: false, sessionId: req.params.sessionId };
+      }
+      await assertMatterAccess(req, 'read', await store.requireMatter(binding.matterId));
+      const context = await buildMatterContext(
+        binding.matterId,
+        req.params.sessionId,
+        rosterFilters(req.query),
+        req,
+      );
+      return { bound: true, ...context };
+    },
+  );
+
+  api.post<{
+    Params: { matterId: string };
+    Body: {
+      sessionId: string;
+      role?: 'member' | 'coordinator';
+      contextMode?: 'organize' | 'collaborate';
+    };
+  }>(
+    '/matters/:matterId/sessions',
+    {
+      schema: {
+        params: matterIdParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['sessionId'],
+          properties: {
+            sessionId: sessionIdParam,
+            role: { type: 'string', enum: [...matterSessionRoles] },
+            contextMode: { type: 'string', enum: [...matterContextModes] },
+          },
+        },
+      },
+    },
+    async (req) => {
+      const targetMatter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', targetMatter);
+      const existingBinding = await store.getBinding(req.body.sessionId);
+      if (existingBinding && existingBinding.matterId !== req.params.matterId) {
+        const previousMatter = await store.getMatter(existingBinding.matterId);
+        if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
+      }
+      const binding = await store.assignSession(req.params.matterId, req.body);
+      host.notifyWorkspaceChange();
+      return binding;
+    },
+  );
+
+  api.delete<{
+    Params: { sessionId: string };
+    Querystring: { cancelDelegations?: string };
+  }>(
+    '/matters/sessions/:sessionId',
+    {
+      schema: {
+        params: sessionIdParams,
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            cancelDelegations: flag,
+          },
+        },
+      },
+    },
+    async (req) => {
+      const existingBinding = await store.getBinding(req.params.sessionId);
+      if (existingBinding) {
+        await assertMatterAccess(req, 'write', await store.requireMatter(existingBinding.matterId));
+      } else {
+        assertNoMatterGrant(req);
+      }
+      const cancelDelegations =
+        req.query.cancelDelegations === undefined
+          ? true
+          : !['0', 'false'].includes(req.query.cancelDelegations);
+      const result = await store.unassignSessionWithDetails(req.params.sessionId, {
+        cancelDelegations,
+      });
+      for (const cancelled of result.cancelledDelegations) {
+        await emitTransition(host, store, 'delegation.cancelled', cancelled, 'session_unassigned');
+      }
+      if (result.unbound) host.notifyWorkspaceChange();
+      return {
+        unbound: result.unbound,
+        sessionId: req.params.sessionId,
+        cancelledDelegationIds: result.cancelledDelegations.map((d) => d.id),
+      };
+    },
+  );
+
+  api.get<{ Params: { matterId: string } }>(
+    '/matters/:matterId/memory',
+    {
+      schema: {
+        params: matterIdParams,
+      },
+    },
+    async (req) => {
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'read', matter);
+      return buildEffectiveMemoryForRequest(req.params.matterId, req);
+    },
+  );
+
+  api.put<{
+    Params: { matterId: string; key: string };
+    Body: Omit<UpsertMatterMemoryInput, 'key'>;
+  }>(
+    '/matters/:matterId/memory/:key',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['matterId', 'key'],
+          properties: {
+            matterId: uuidParam,
+            key: { type: 'string', pattern: matterMemoryKeyPattern.source },
+          },
+        },
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['title', 'content'],
+          properties: {
+            title: {
+              type: 'string',
+              minLength: 1,
+              maxLength: matterLimits.memoryTitleChars,
+            },
+            content: {
+              type: 'string',
+              minLength: 1,
+              maxLength: matterLimits.memoryContentChars,
+            },
+            updatedBy: { type: 'string', maxLength: 200 },
+          },
+        },
+      },
+    },
+    async (req) => {
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', matter);
+      const entry = await store.upsertMemory(req.params.matterId, {
+        key: req.params.key,
+        ...req.body,
+      });
+      emitMemoryUpserted(host, matter);
+      host.notifyWorkspaceChange();
+      return entry;
+    },
+  );
+
+  api.delete<{ Params: { matterId: string; key: string } }>(
+    '/matters/:matterId/memory/:key',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['matterId', 'key'],
+          properties: {
+            matterId: uuidParam,
+            key: { type: 'string', pattern: matterMemoryKeyPattern.source },
+          },
+        },
+      },
+    },
+    async (req) => {
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', matter);
+      const deleted = await store.removeMemory(req.params.matterId, req.params.key);
+      if (!deleted) throw new PierError('memory_not_found', '未找到指定的分组记忆条目。', 404);
+      host.notifyWorkspaceChange();
+      return { deleted: true, matterId: req.params.matterId, key: req.params.key };
+    },
+  );
+}

@@ -1,0 +1,311 @@
+import { text as readText } from 'node:stream/consumers';
+import { randomUUID } from 'node:crypto';
+import { InvalidArgumentError, Option } from 'commander';
+import { conversationLimits } from '@ai-pier/core/agent-view';
+import {
+  agentIdPattern,
+  peerMessageReplyModes,
+  type PeerMessageReplyMode,
+  pierMcpAccessModes,
+  providerIdPattern,
+  sessionMentionModes,
+  type PierMcpAccess,
+  type ReplySettings,
+  type SessionMention,
+  type SessionMentionMode,
+} from '@ai-pier/core';
+
+import type { CliContext } from './cli.ts';
+import { countOption } from './cli-options.ts';
+export function registerSessionsCommands(cli: CliContext) {
+  const { program, base, client, output } = cli;
+  program
+    .command('find [query]')
+    .description('从授权目录中按标题、项目或完整会话 ID 查找，默认列出最近 10 条')
+    .addOption(
+      new Option('--agent <agent>', '限定原生来源').argParser((id) => {
+        if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
+        return id;
+      }),
+    )
+    .option('--limit <n>', '最多返回的匹配条数', countOption(conversationLimits.maxMatches))
+    .option('--workspace', '检索配对工作区中的所有设备')
+    .option('--device <id>', '限定工作区设备 ID')
+    .option('--cursor <cursor>', '继续查看上次工作区检索的下一页')
+    .option('--if-revision <revision>', '复核同一页检索，未变化时仅返回版本')
+    .action(async (query, { workspace, device, cursor, ifRevision, ...options }) =>
+      output(
+        workspace || device || cursor || ifRevision
+          ? await client().findWorkspaceSessions(query, {
+              ...options,
+              deviceId: device,
+              cursor,
+              ifRevision,
+            })
+          : await client().find(query, options),
+      ),
+    );
+  program
+    .command('workspace-devices')
+    .description('查看配对工作区的设备、在线状态和已发布会话数')
+    .option('--if-revision <revision>', '复核上次读取，未变化时仅返回版本')
+    .action(async ({ ifRevision }) => output(await client().workspaceDevices({ ifRevision })));
+  program
+    .command('read <session>')
+    .description('读取最近几段对话、工具摘要与当前可发送状态，默认 2 段')
+    .option('--turns <n>', '读取最近 1 至 10 段', countOption(conversationLimits.maxTurns))
+    .option('--workspace', '通过配对中心读取工作区检索返回的完整会话 ID')
+    .option('--if-revision <revision>', '复核上次读取，未变化时仅返回版本')
+    .action(async (id, { workspace, ...options }) =>
+      output(
+        workspace
+          ? await client().readWorkspaceConversation(id, options)
+          : await client().readConversation(id, options),
+      ),
+    );
+  program
+    .command('mcp')
+    .description('通过标准输入与输出为 Agent 提供工作区会话工具')
+    .addOption(
+      new Option('--access <mode>', '会话工具的访问模式')
+        .choices([...pierMcpAccessModes])
+        .default('read-write'),
+    )
+    .addOption(new Option('--restricted').hideHelp())
+    .action(async ({ access, restricted }: { access: PierMcpAccess; restricted?: boolean }) => {
+      if (restricted && !process.env.PIER_MCP_SESSION_CREDENTIAL)
+        throw new Error('Missing restricted MCP session credential');
+      const { serveAgentMcp } = await import('./agent-mcp.ts');
+      await serveAgentMcp(base, client, access);
+    });
+  program
+    .command('list')
+    .description('输出授权范围内的会话目录')
+    .action(async () => output(await client().list()));
+  program
+    .command('show <session>')
+    .description('读取指定原会话、历史和当前能力')
+    .action(async (id) => output(await client().read(id)));
+  program
+    .command('rename <session> [title]')
+    .description('重命名会话显示标题，或使用 --reset 恢复运行时原始标题')
+    .option('--reset', '清除自定义标题并恢复运行时原始标题')
+    .action(async (id: string, title: string | undefined, opts: { reset?: boolean }) => {
+      if (opts.reset && title !== undefined) {
+        throw new InvalidArgumentError('不能同时传入 <title> 与 --reset');
+      }
+      if (!opts.reset && title === undefined) {
+        throw new InvalidArgumentError('请传入新的会话标题，或使用 --reset 恢复默认标题');
+      }
+      output(await client().renameSession(id, opts.reset ? null : (title ?? null)));
+    });
+  function parseMentionOption(value: string, prev: SessionMention[]): SessionMention[] {
+    const trimmed = value.trim();
+    if (!trimmed) throw new InvalidArgumentError('提及会话 ID 不能为空');
+    const match = /:([a-z]+)$/.exec(trimmed);
+    if (match && (sessionMentionModes as readonly string[]).includes(match[1])) {
+      const id = trimmed.slice(0, match.index).trim();
+      if (!id) throw new InvalidArgumentError('提及会话 ID 不能为空');
+      return [...prev, { sessionId: id, mode: match[1] as SessionMentionMode }];
+    }
+    return [...prev, { sessionId: trimmed, mode: 'auto' }];
+  }
+
+  program
+    .command('create')
+    .description('新建原生或代理通道 Agent 会话（支持本机及跨设备）')
+    .requiredOption('--agent <agent>', '目标运行时 ID（如 codex、claude）', (id) => {
+      if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
+      return id;
+    })
+    .option('--cwd <dir>', '工作目录绝对路径（默认当前目录）')
+    .option('--device <deviceId>', '可选：在指定配对工作区设备上新建协作会话')
+    .option('--provider <id>', '模型通道 ID（native 或自定义/扩展网关 ID）')
+    .option('--model <model>', '可选模型名称')
+    .option('--effort <effort>', '可选思考深度')
+    .option('--permission-mode <mode>', '可选权限模式')
+    .addOption(
+      new Option('--mcp <mode>', '接入 Pier MCP 访问模式').choices([...pierMcpAccessModes]),
+    )
+    .option(
+      '--mention <sessionId[:mode]>',
+      '提及关联会话（可重复，支持 :auto / :reference / :summary）',
+      parseMentionOption,
+      [] as SessionMention[],
+    )
+    .option('--text <text>', '首条消息文本（省略时从标准输入读取）')
+    .option('--stdin', '强制从标准输入读取首条消息')
+    .option('--request-id <uuid>', '调用者生成的幂等操作标识')
+    .action(
+      async (options: {
+        agent: string;
+        cwd?: string;
+        device?: string;
+        provider?: string;
+        model?: string;
+        effort?: string;
+        permissionMode?: string;
+        mcp?: PierMcpAccess;
+        mention: SessionMention[];
+        text?: string;
+        stdin?: boolean;
+        requestId?: string;
+      }) => {
+        if (options.provider && !providerIdPattern.test(options.provider))
+          throw new InvalidArgumentError('无效的通道 ID');
+        const requestId = options.requestId ?? randomUUID();
+        const cwd = options.cwd ?? process.cwd();
+        const text =
+          options.stdin || options.text === undefined
+            ? await readText(process.stdin)
+            : options.text;
+        const settings: ReplySettings | undefined =
+          options.provider || options.model || options.effort || options.permissionMode
+            ? {
+                ...(options.provider && { provider: options.provider }),
+                ...(options.model && { model: options.model }),
+                ...(options.effort && { effort: options.effort }),
+                ...(options.permissionMode && { permissionMode: options.permissionMode }),
+              }
+            : undefined;
+        console.error('operationId=' + requestId);
+        if (options.device) {
+          output(
+            await client().createWorkspaceSession({
+              deviceId: options.device,
+              agent: options.agent,
+              cwd,
+              text,
+              requestId,
+              pierMcp: options.mcp ?? 'read-write',
+              ...(settings && { settings }),
+              ...(options.mention.length && { mentions: options.mention }),
+            }),
+          );
+          return;
+        }
+        output(
+          await client().create(options.agent, cwd, text, requestId, {
+            ...(settings && { settings }),
+            ...(options.mention.length && { mentions: options.mention }),
+            ...(options.mcp && { pierMcp: options.mcp }),
+          }),
+        );
+      },
+    );
+  program
+    .command('send <session>')
+    .option('--as-agent', '作为 Agent 发送，使用已绑定的 PIER_SESSION_ID，不触发人工接管')
+    .option('--from <sessionId>', '发送方完整会话 ID（隐含 --as-agent，默认 caller-waits）')
+    .addOption(
+      new Option(
+        '--reply-mode <mode>',
+        'send-back 回传一次，caller-waits 由发送方等待读取，none 单向通知或回执（隐含 --as-agent）',
+      ).choices([...peerMessageReplyModes]),
+    )
+    .addOption(
+      new Option('--reply-back', '等价于 --reply-mode send-back，需要来源 ID').conflicts(
+        'replyMode',
+      ),
+    )
+    .description('向指定原会话发送追问（支持 --text 或标准输入）')
+    .option('--text <text>', '追问文本（省略时从标准输入读取）')
+    .option('--model <model>', '可选本轮模型名称')
+    .option('--effort <effort>', '可选本轮思考深度')
+    .option('--permission-mode <mode>', '可选本轮权限模式')
+    .option(
+      '--mention <sessionId[:mode]>',
+      '提及关联会话（可重复，支持 :auto / :reference / :summary）',
+      parseMentionOption,
+      [] as SessionMention[],
+    )
+    .option('--request-id <uuid>', '调用者生成的幂等操作标识')
+    .action(
+      async (
+        id: string,
+        options: {
+          text?: string;
+          model?: string;
+          effort?: string;
+          permissionMode?: string;
+          asAgent?: boolean;
+          from?: string;
+          replyMode?: PeerMessageReplyMode;
+          replyBack?: boolean;
+          mention: SessionMention[];
+          requestId?: string;
+        },
+      ) => {
+        const replyMode = options.replyBack ? 'send-back' : options.replyMode;
+        const asAgent = options.asAgent || options.from !== undefined || replyMode !== undefined;
+        const fromSessionId = options.from ?? (asAgent ? process.env.PIER_SESSION_ID : undefined);
+        if (replyMode === 'send-back' && !fromSessionId)
+          throw new InvalidArgumentError('send-back 需要 --from <sessionId> 或已绑定的会话。');
+        const requestId = options.requestId ?? randomUUID();
+        const text = options.text !== undefined ? options.text : await readText(process.stdin);
+        const settings: ReplySettings | undefined =
+          options.model || options.effort || options.permissionMode
+            ? {
+                ...(options.model && { model: options.model }),
+                ...(options.effort && { effort: options.effort }),
+                ...(options.permissionMode && { permissionMode: options.permissionMode }),
+              }
+            : undefined;
+        console.error('operationId=' + requestId);
+        output(
+          await client().send(id, text, requestId, {
+            ...(asAgent && { actor: 'agent', fromSessionId, replyMode }),
+            ...(settings && { settings }),
+            ...(options.mention.length && { mentions: options.mention }),
+          }),
+        );
+      },
+    );
+  program
+    .command('fork <session>')
+    .description('从已有会话 Fork 一个新会话（支持切换原生/代理模型通道）')
+    .option('--provider <id>', '目标模型通道 ID（如 native 或自定义网关 ID）')
+    .option('--model <model>', '可选覆盖目标模型名称')
+    .option('--text <text>', '可选在 Fork 后立即发送的首条消息')
+    .option('--stdin', '从标准输入读取首条消息')
+    .option(
+      '--mention <sessionId[:mode]>',
+      '提及关联会话（可重复，支持 :auto / :reference / :summary）',
+      parseMentionOption,
+      [] as SessionMention[],
+    )
+    .option('--request-id <uuid>', '调用者生成的幂等操作标识')
+    .action(
+      async (
+        id: string,
+        options: {
+          provider?: string;
+          model?: string;
+          text?: string;
+          stdin?: boolean;
+          mention: SessionMention[];
+          requestId?: string;
+        },
+      ) => {
+        if (options.provider && !providerIdPattern.test(options.provider))
+          throw new InvalidArgumentError('无效的通道 ID');
+        const requestId = options.requestId ?? randomUUID();
+        const text = options.stdin ? await readText(process.stdin) : options.text;
+        const settings: ReplySettings | undefined =
+          options.provider || options.model
+            ? {
+                ...(options.provider && { provider: options.provider }),
+                ...(options.model && { model: options.model }),
+              }
+            : undefined;
+        console.error('operationId=' + requestId);
+        output(
+          await client().fork(id, requestId, {
+            ...(text !== undefined && { text }),
+            ...(settings && { settings }),
+            ...(options.mention.length && { mentions: options.mention }),
+          }),
+        );
+      },
+    );
+}
