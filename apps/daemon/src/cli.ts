@@ -1,3 +1,4 @@
+import { pluginCommands } from './plugin-commands.ts';
 import {
   addPluginEntries,
   ensurePluginDataDir,
@@ -1766,6 +1767,7 @@ async function removeManagedPluginSkills(removedPluginId: string): Promise<strin
   return removed;
 }
 const pluginCommand = program.command('plugin').description('管理全栈插件（plugins.json）');
+pluginCommands(pluginCommand, config.state, output);
 pluginCommand.command('list').action(async () => output(await listPluginEntries(config.state)));
 async function syncSkillsAfterPluginChange(opts: {
   mode: 'add' | 'remove';
