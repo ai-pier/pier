@@ -15,8 +15,13 @@ import {
   type MatterSessionRole,
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
+import {
+  COORDINATOR_COLDSTART_PREVIEW_EN,
+  COORDINATOR_COLDSTART_PREVIEW_ZH,
+} from '../cold-start.ts';
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
+import { MatterBootstrapSection } from './MatterBootstrapSection.tsx';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
 }
@@ -218,6 +223,7 @@ export function MatterDrawer({
   const [newMaxRounds, setNewMaxRounds] = useState(3);
   const [newAutoWake, setNewAutoWake] = useState(true);
   const [newPermissionMode, setNewPermissionMode] = useState<MatterDefaultPermissionMode | ''>('');
+  const [launchCoordinator, setLaunchCoordinator] = useState(false);
   const [launchPrompt, setLaunchPrompt] = useState('');
   const [launchAgent, setLaunchAgent] = useState(defaultAgent);
   const [launchCwd, setLaunchCwd] = useState(defaultCwd);
@@ -310,7 +316,7 @@ export function MatterDrawer({
       const trimmedPrompt = launchPrompt.trim();
       const trimmedCwd = launchCwd.trim();
       const inheritedDeviceId =
-        trimmedPrompt &&
+        launchCoordinator &&
         currentSession?.device?.id &&
         launchAgent === currentSession.agent &&
         trimmedCwd === (currentSession.cwd ?? '')
@@ -325,8 +331,10 @@ export function MatterDrawer({
           autoWakeSupervisors: newAutoWake,
           ...(newPermissionMode && { defaultPermissionMode: newPermissionMode }),
         },
-        ...(trimmedPrompt && {
-          prompt: trimmedPrompt,
+        ...(launchCoordinator && {
+          ...(trimmedPrompt
+            ? { prompt: trimmedPrompt }
+            : { launchCoordinator: true, locale: isEn ? 'en' : 'zh' }),
           ...(launchAgent && { agent: launchAgent }),
           cwd: trimmedCwd,
           ...(inheritedDeviceId && { deviceId: inheritedDeviceId }),
@@ -338,6 +346,7 @@ export function MatterDrawer({
       setNewTitle('');
       setNewSummary('');
       setNewPermissionMode('');
+      setLaunchCoordinator(false);
       setLaunchPrompt('');
       invalidate();
       if (result.coordinatorSessionId && onBootstrapped) {
@@ -576,7 +585,7 @@ export function MatterDrawer({
                 e.preventDefault();
                 if (
                   !newTitle.trim() ||
-                  (launchPrompt.trim() && !launchCwd.trim()) ||
+                  (launchCoordinator && !launchCwd.trim()) ||
                   createMutation.isPending
                 ) {
                   return;
@@ -632,102 +641,36 @@ export function MatterDrawer({
                 />
               </label>
 
-              <div
-                className={'matter-bootstrap-card' + (launchPrompt.trim() ? ' is-armed' : '')}
-                data-testid="matter-bootstrap-section"
-              >
-                <div className="matter-bootstrap-head">
-                  <label className="matter-bootstrap-title" htmlFor="matter-bootstrap-prompt">
-                    {isEn ? 'Launch Coordinator Session (Optional)' : '顺手启动主控会话（可选）'}
-                  </label>
-                  {launchPrompt.trim() && (
-                    <span className="matter-bootstrap-badge">
-                      {isEn ? 'Lead · Collaborate' : '主控 · 协作'}
-                    </span>
-                  )}
-                </div>
-                <textarea
-                  id="matter-bootstrap-prompt"
-                  data-testid="matter-bootstrap-prompt"
-                  rows={2}
-                  maxLength={64_000}
-                  placeholder={
-                    isEn
-                      ? 'Enter first goal and press Enter to create Matter + launch Coordinator; leave blank for empty Matter'
-                      : '输入目标后回车即可自动建事项 + 拉起主控开工；留空则仅建空事项'
-                  }
-                  value={launchPrompt}
-                  onChange={(e) => setLaunchPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === 'Enter' &&
-                      !e.shiftKey &&
-                      !e.nativeEvent.isComposing &&
-                      newTitle.trim() &&
-                      launchPrompt.trim() &&
-                      launchCwd.trim() &&
-                      !createMutation.isPending
-                    ) {
-                      e.preventDefault();
-                      createMutation.mutate();
-                    }
-                  }}
-                />
-                {launchPrompt.trim() && (
-                  <div className="matter-bootstrap-env" data-testid="matter-bootstrap-env">
-                    <div className="matter-bootstrap-env-grid">
-                      <label className="matter-field">
-                        <span>{isEn ? 'Runtime (Agent)' : '运行时（Agent）'}</span>
-                        <select
-                          aria-label={isEn ? 'Coordinator runtime' : '主控运行时'}
-                          data-testid="matter-bootstrap-agent"
-                          value={launchAgent}
-                          onChange={(e) => setLaunchAgent(e.target.value)}
-                        >
-                          {agentOptions.length === 0 ? (
-                            <option value="">{isEn ? 'Default runtime' : '默认运行时'}</option>
-                          ) : (
-                            agentOptions.map((rt) => (
-                              <option key={rt.id} value={rt.id}>
-                                {rt.label}
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </label>
-                      <label className="matter-field">
-                        <span>{isEn ? 'Working Directory' : '工作目录'}</span>
-                        <input
-                          type="text"
-                          required
-                          aria-label={isEn ? 'Coordinator working directory' : '主控工作目录'}
-                          data-testid="matter-bootstrap-cwd"
-                          list="matter-bootstrap-cwds"
-                          placeholder={isEn ? '/path/to/repo' : '输入或选择工作目录路径'}
-                          value={launchCwd}
-                          onChange={(e) => setLaunchCwd(e.target.value)}
-                        />
-                        {recentCwds.length > 0 && (
-                          <datalist id="matter-bootstrap-cwds">
-                            {recentCwds.map((dir) => (
-                              <option key={dir} value={dir} />
-                            ))}
-                          </datalist>
-                        )}
-                      </label>
-                    </div>
-                    <p className="matter-bootstrap-hint">
-                      {currentSession
-                        ? isEn
-                          ? 'Inherits current session runtime & directory by default; collaboration context enabled.'
-                          : '默认继承当前会话的运行时与工作目录，自动绑定为主控并开启协作模式。'
-                        : isEn
-                          ? 'Launches a fresh coordinator session with collaboration mode enabled.'
-                          : '创建后立即启动全新主控会话并开启协作模式。'}
-                    </p>
-                  </div>
+              <MatterBootstrapSection
+                isEn={isEn}
+                launchCoordinator={launchCoordinator}
+                launchPrompt={launchPrompt}
+                launchAgent={launchAgent}
+                launchCwd={launchCwd}
+                agentOptions={agentOptions}
+                recentCwds={recentCwds}
+                hasCurrentSession={Boolean(currentSession)}
+                canQuickSubmit={Boolean(
+                  newTitle.trim() &&
+                  launchCoordinator &&
+                  launchCwd.trim() &&
+                  !createMutation.isPending,
                 )}
-              </div>
+                onToggleLaunch={setLaunchCoordinator}
+                onPromptChange={(next) => {
+                  setLaunchPrompt(next);
+                  if (next.trim()) setLaunchCoordinator(true);
+                }}
+                onFillTemplate={() => {
+                  setLaunchCoordinator(true);
+                  setLaunchPrompt(
+                    isEn ? COORDINATOR_COLDSTART_PREVIEW_EN : COORDINATOR_COLDSTART_PREVIEW_ZH,
+                  );
+                }}
+                onAgentChange={setLaunchAgent}
+                onCwdChange={setLaunchCwd}
+                onQuickSubmit={() => createMutation.mutate()}
+              />
 
               <label className="matter-field">
                 <span>{isEn ? 'Default Permission' : '默认权限'}</span>
@@ -780,19 +723,19 @@ export function MatterDrawer({
                   data-testid="matter-create-submit"
                   disabled={
                     !newTitle.trim() ||
-                    (Boolean(launchPrompt.trim()) && !launchCwd.trim()) ||
+                    (launchCoordinator && !launchCwd.trim()) ||
                     createMutation.isPending
                   }
                 >
                   {createMutation.isPending
-                    ? launchPrompt.trim()
+                    ? launchCoordinator
                       ? isEn
                         ? 'Launching…'
                         : '创建并启动中…'
                       : isEn
                         ? 'Creating…'
                         : '创建中…'
-                    : launchPrompt.trim()
+                    : launchCoordinator
                       ? isEn
                         ? 'Create & Launch Lead'
                         : '创建并启动主控'

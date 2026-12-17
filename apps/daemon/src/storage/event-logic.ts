@@ -1,0 +1,220 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type {
+  Agent,
+  Detail,
+  EventKind,
+  HistoryObservation,
+  LiveMessage,
+  Message,
+  NativeLiveText,
+  PierEvent,
+  Session,
+} from '@ai-pier/core';
+import type { ObservationWork, PluginEventPublishInput, StoredEventRow } from './event-types.ts';
+
+export type StoredObservedSession = {
+  id: string;
+  cwd: string;
+  agent: Agent;
+  summary: string;
+  state: string;
+  seen: boolean;
+  pending: boolean;
+  fresh: boolean;
+};
+
+export type EventEmission = Omit<
+  PierEvent,
+  'cursor' | 'observedAt' | 'sessionId' | 'agent' | 'source'
+>;
+
+export type StoredLiveItem = {
+  turn: string;
+  item: string;
+  observer: string;
+  fromStart: boolean;
+  text: string;
+  at: string;
+  phase: Message['phase'] | null;
+};
+
+export type StoredLiveSubmission = {
+  request: string;
+  message: string;
+  source: string | null;
+  text: string;
+  at: string;
+};
+
+export type LiveRow = LiveMessage & { item: string };
+
+export const EVENT_RETENTION_LIMIT = 20_000;
+export const MAX_LIVE_MESSAGE_BYTES = 4_000_000;
+export const EVENT_PAGE_LIMIT = 128;
+
+export const PLUGIN_EVENT_TYPE_PATTERN = /^[a-z][a-z0-9._-]{0,127}$/;
+
+export const TOOL_STATUS_EVENTS: Readonly<Record<string, EventKind>> = {
+  running: 'tool.started',
+  completed: 'tool.completed',
+  failed: 'tool.failed',
+  interrupted: 'tool.interrupted',
+};
+
+export function eventHash(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+export function sessionSummaryHash(session: Session): string {
+  return eventHash([
+    session.title,
+    session.cwd,
+    session.updatedAt,
+    session.device?.id,
+    session.device?.name,
+    session.device?.online,
+    ...(session.pierMcp ? [session.pierMcp] : []),
+  ]);
+}
+
+export function isWorkingActivityState(state?: string): boolean {
+  return state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
+}
+
+export function detailCapabilitiesHash(detail: Detail): string {
+  return eventHash([
+    detail.access,
+    Boolean(detail.canReview),
+    ...(detail.pendingQuestions?.length ? [['questions', detail.pendingQuestions]] : []),
+    ...(detail.steerableTurnId || detail.queueableTurnId || detail.queuedMessages?.length
+      ? [['delivery', detail.steerableTurnId, detail.queueableTurnId, detail.queuedMessages]]
+      : []),
+    ...(detail.interruptibleTurnId ? [detail.interruptibleTurnId] : []),
+    ...(detail.acceptsImages ? [true] : []),
+    ...(detail.canConfigureReply ? ['configure-reply'] : []),
+    ...(detail.replySelection
+      ? [detail.replySelection.model ?? null, detail.replySelection.effort ?? null]
+      : []),
+    ...(detail.lastReplyModel ? [['last-reply-model', detail.lastReplyModel]] : []),
+    ...(detail.resumesOnSend ? ['resume-on-send'] : []),
+  ]);
+}
+
+export function buildPluginEventBody(pluginId: string, input: PluginEventPublishInput) {
+  if (!PLUGIN_EVENT_TYPE_PATTERN.test(input.type)) {
+    throw new Error('Invalid plugin event type: ' + input.type);
+  }
+  const eventId = randomUUID();
+  const fullType = `plugin.${pluginId}.${input.type}` as EventKind;
+  return {
+    eventId,
+    type: fullType,
+    source: 'plugin' as const,
+    pluginId,
+    ...(input.resourceId && { resourceId: input.resourceId }),
+    ...(input.ownerId && { ownerId: input.ownerId }),
+    ...(input.payload && { payload: input.payload }),
+  };
+}
+
+export function evaluateNativeTextUpdate(
+  previous: StoredLiveItem | undefined,
+  sample: NativeLiveText,
+): 'skip' | 'apply' {
+  if (!previous) return 'apply';
+  const upgradeToFullPrefix = sample.fromStart && !previous.fromStart;
+  // Two mid-item subscriptions have no common offset. Keep the selected
+  // observation unless a connection can prove the prefix from the start.
+  const sameOrigin =
+    previous.observer === sample.observerId || (sample.fromStart && previous.fromStart);
+  if (!upgradeToFullPrefix && (!sameOrigin || previous.text.startsWith(sample.text))) {
+    return 'skip';
+  }
+  if (!upgradeToFullPrefix && !sample.text.startsWith(previous.text)) {
+    throw new Error('Native text prefix diverged for the same turn and item');
+  }
+  return 'apply';
+}
+
+export function buildLiveRows(
+  items: readonly StoredLiveItem[],
+  submissions: readonly StoredLiveSubmission[],
+): LiveRow[] {
+  return [
+    ...items.map(
+      (row): LiveRow => ({
+        id: `live:${row.turn}:${row.item}`,
+        turnId: row.turn,
+        item: row.item,
+        anchor: 'turn',
+        sourceMessageId: row.item,
+        at: row.at,
+        text: row.text,
+        phase: row.phase ?? undefined,
+        ...(row.fromStart ? {} : { provisionalFrom: 'mid-message' }),
+      }),
+    ),
+    ...submissions.map(
+      (row): LiveRow => ({
+        id: `live:${row.request}:${row.message}`,
+        turnId: row.request,
+        item: row.message,
+        anchor: 'submission',
+        sourceMessageId: row.source ?? undefined,
+        at: row.at,
+        text: row.text,
+      }),
+    ),
+  ];
+}
+
+export function validateHistoryCoverage(
+  messages: readonly Message[],
+  history: HistoryObservation,
+  work?: ObservationWork,
+): string[] {
+  const ids = history.turns.map(({ id }) => id);
+  const inventory = new Set(ids);
+  const read = new Set(history.readTurns);
+  if (
+    inventory.size !== ids.length ||
+    read.size !== history.readTurns.length ||
+    history.readTurns.some((id) => !inventory.has(id)) ||
+    work?.changedTurns.some((id) => inventory.has(id) && !read.has(id)) ||
+    messages.some(({ turnId }) => !turnId || !read.has(turnId)) ||
+    ((!work?.checkpoint || work.rewritten) && read.size !== inventory.size)
+  ) {
+    throw new Error('Inconsistent native transcript coverage');
+  }
+  return ids;
+}
+
+export function parseStoredEventPayload(payload: unknown): Record<string, unknown> {
+  if (typeof payload === 'string') {
+    return JSON.parse(payload) as Record<string, unknown>;
+  }
+  if (payload && typeof payload === 'object') {
+    return payload as Record<string, unknown>;
+  }
+  return {};
+}
+
+export function formatStoredEventRow(row: {
+  id: number | string;
+  session: string;
+  agent: string;
+  cwd: string;
+  at: string;
+  payload: unknown;
+}): StoredEventRow {
+  return {
+    cwd: String(row.cwd),
+    event: {
+      ...parseStoredEventPayload(row.payload),
+      cursor: Number(row.id),
+      sessionId: String(row.session),
+      agent: row.agent,
+      observedAt: String(row.at),
+    } as PierEvent,
+  };
+}

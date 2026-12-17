@@ -31,6 +31,7 @@ export { WorkSteps } from './WorkSteps.tsx';
 export type { PierToolBodyLoader } from './tool-body-loader.ts';
 export { WorkDisclosure, type WorkDisclosureProps } from './WorkDisclosure.tsx';
 export { RunningBar, type RunningBarProps } from './RunningBar.tsx';
+export { PlanDock, type PlanDockProps } from './PlanDock.tsx';
 
 export { RichText } from './flow/RichText.tsx';
 export {
@@ -53,7 +54,7 @@ export {
   type PierArtifactLoader,
   type PierArtifactPreviewProps,
 } from './PierArtifactPreview.tsx';
-export { Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
+export { Notice, PlanStep, Reasoning, ToolStep, type PlanStepProps } from './flow/Steps.tsx';
 export {
   runningBarPresentation,
   runningSparklePaths,
@@ -62,7 +63,7 @@ export {
 
 export { BubbleTransformer, UserBubbleMarkdown } from './flow/UserBubble.tsx';
 
-export type { PierLocale, PierConnectionProps } from './primitives/shared.ts';
+export type { PierLocale, PierTheme, PierConnectionProps } from './primitives/shared.ts';
 export {
   ACCEPT_COMPOSER_IMAGES,
   SUPPORTED_COMPOSER_IMAGE_TYPES,
@@ -119,7 +120,13 @@ export {
   PierForkDialog,
   type PierForkDialogClient,
   type PierForkDialogProps,
+  type PierForkMode,
 } from './primitives/ForkDialog.tsx';
+export {
+  resolveForkState,
+  buildForkRequestOptions,
+  type ResolvedForkState,
+} from './primitives/fork-logic.ts';
 export {
   PierQuestionCard,
   type PierQuestionCardClient,

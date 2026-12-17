@@ -83,20 +83,55 @@ await build({
   platform: 'neutral',
   target: 'es2022',
 });
-const [indexTypes, lifecycleTypes] = generateDtsBundle(
-  ['index', 'lifecycle'].map((entry) => ({
-    filePath: join(root, 'packages/sdk/src', entry + '.ts'),
-    libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
-  })),
+await build({
+  absWorkingDir: root,
+  entryPoints: ['packages/sdk/src/vite.ts'],
+  outfile: join(sdk, 'vite.js'),
+  external: ['node:*'],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node24',
+});
+const [indexTypes, lifecycleTypes, viteTypes] = generateDtsBundle(
+  [
+    {
+      filePath: join(root, 'packages/sdk/src/index.ts'),
+      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+    },
+    {
+      filePath: join(root, 'packages/sdk/src/lifecycle.ts'),
+      libraries: { inlinedLibraries: ['@ai-pier/core'], allowedTypesLibraries: [] },
+    },
+    {
+      filePath: join(root, 'packages/sdk/src/vite.ts'),
+      libraries: {
+        inlinedLibraries: [],
+        importedLibraries: ['node:http'],
+        allowedTypesLibraries: [],
+      },
+    },
+  ],
   { preferredConfigPath: join(root, 'packages/sdk/tsconfig.package.json') },
 );
 await writeFile(join(sdk, 'index.d.ts'), indexTypes);
 await writeFile(join(sdk, 'lifecycle.d.ts'), lifecycleTypes);
+await writeFile(join(sdk, 'vite.d.ts'), viteTypes);
 await writeFile(
   join(sdk, 'local.d.ts'),
   `import type { PierClient } from './index.js';
 export declare function openLocalPier(env?: Record<string, string | undefined>): PierClient;
 `,
+);
+await buildHtmlRuntime(sdk);
+const sdkReactRequire = createRequire(join(root, 'packages/react/package.json'));
+await includeNotices(
+  [
+    sdkReactRequire.resolve('quickjs-emscripten-core'),
+    sdkReactRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'),
+  ],
+  join(root, 'packages/react'),
+  sdk,
 );
 await cp(join(root, 'packages/sdk/README.md'), join(sdk, 'README.md'));
 await writeFile(
@@ -110,15 +145,18 @@ await writeFile(
       type: 'module',
       description:
         'Typed SDK and framework-agnostic lifecycle for AI Pier — discover, stream, orchestrate, and share multi-device native agent sessions',
-      exports: Object.fromEntries(
-        sdkEntries.map((name) => [
-          name === 'index' ? '.' : './' + name,
-          {
-            types: `./${name}.d.ts`,
-            import: `./${name}.js`,
-          },
-        ]),
-      ),
+      exports: {
+        ...Object.fromEntries(
+          [...sdkEntries, 'vite'].map((name) => [
+            name === 'index' ? '.' : './' + name,
+            {
+              types: `./${name}.d.ts`,
+              import: `./${name}.js`,
+            },
+          ]),
+        ),
+        './assets/pier-html/*': './assets/pier-html/*',
+      },
       dependencies: { eventsource: '4.1.0', '@tanstack/query-core': '5.90.20' },
     },
     null,
@@ -495,6 +533,12 @@ async function buildOfficialPlugin({
   return targetPkg;
 }
 
+const mattersNextPluginPkg = await buildOfficialPlugin({
+  dir: 'plugins/matters-next',
+  stagingName: 'plugin-matters-next',
+  description: 'AI Pier session grouping, shared memory and versioned delegation reviews',
+});
+
 const terminalPluginPkg = await buildOfficialPlugin({
   dir: 'plugins/terminal',
   stagingName: 'plugin-terminal',
@@ -726,8 +770,8 @@ await writeFile(
   join(reactPkg, 'build-html-runtime.d.mts'),
   'export declare function buildHtmlRuntime(publicRoot: string): Promise<void>;\n',
 );
-await copyFile(join(reactRoot, 'vite.mjs'), join(reactPkg, 'vite.mjs'));
-await copyFile(join(reactRoot, 'vite.d.mts'), join(reactPkg, 'vite.d.mts'));
+await copyFile(join(sdk, 'vite.js'), join(reactPkg, 'vite.mjs'));
+await copyFile(join(sdk, 'vite.d.ts'), join(reactPkg, 'vite.d.mts'));
 await cp(join(reactRoot, 'licenses'), join(reactPkg, 'licenses'), { recursive: true });
 const reactRequire = createRequire(join(reactRoot, 'package.json'));
 await includeNotices(
@@ -808,6 +852,7 @@ await writeFile(
 try {
   for (const packageDir of [
     pluginPkg,
+    mattersNextPluginPkg,
     terminalPluginPkg,
     previewPluginPkg,
     usagePkg,
@@ -830,6 +875,7 @@ try {
       // Keep the web installer's allowlisted plugins on the exact CLI build, including offline.
       for (const [id, dir] of Object.entries({
         matters: pluginPkg,
+        'matters-next': mattersNextPluginPkg,
         terminal: terminalPluginPkg,
         preview: previewPluginPkg,
         usage: usagePkg,

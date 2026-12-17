@@ -192,12 +192,8 @@ export function useDictation(
       if (!transcript.trim()) {
         setError(errors['no-speech']);
       } else if (field.current === input) {
+        input.queueCaret(transcript.length);
         commit(transcript);
-        requestAnimationFrame(() => {
-          if (field.current === input && input.getValue() === transcript) {
-            input.setCaret(transcript.length);
-          }
-        });
       }
     };
     function escape(event: KeyboardEvent) {

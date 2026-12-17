@@ -10,7 +10,7 @@ import type { UsageRescanResult } from './model.ts';
 import { parseAgyFileIncremental, readAgyConversationMetadata } from './parsers/agy.ts';
 import { parseClaudeFileIncremental, type ParsedFileResult } from './parsers/claude.ts';
 import { parseCodexFileIncremental } from './parsers/codex.ts';
-import type { UsageStore } from './store.ts';
+import type { ScanWatermark, UsageStoreLike } from './store-types.ts';
 
 export type RuntimeFamily = 'claude' | 'codex' | 'agy';
 
@@ -201,10 +201,10 @@ async function discoverAgyFiles(
 }
 
 async function processFileIncremental(input: {
-  store: UsageStore;
+  store: UsageStoreLike;
   filePath: string;
   root: PluginRuntimeRoot;
-  parse: (watermark: ReturnType<UsageStore['getWatermark']>) => Promise<ParsedFileResult>;
+  parse: (watermark: ScanWatermark | undefined) => Promise<ParsedFileResult>;
   onError?: (err: unknown) => void;
 }): Promise<{ updated: boolean; callsUpserted: number }> {
   let st;
@@ -213,7 +213,7 @@ async function processFileIncremental(input: {
   } catch {
     return { updated: false, callsUpserted: 0 };
   }
-  const wm = input.store.getWatermark(input.filePath);
+  const wm = await input.store.getWatermark(input.filePath);
   if (
     wm &&
     wm.inode === String(st.ino) &&
@@ -232,13 +232,13 @@ async function processFileIncremental(input: {
   }
 
   if (result.truncated) {
-    input.store.deleteCallsBySourceFile(input.filePath);
+    await input.store.deleteCallsBySourceFile(input.filePath);
   } else if (result.purgeSourceKind) {
-    input.store.deleteCallsBySourceFile(input.filePath, result.purgeSourceKind);
+    await input.store.deleteCallsBySourceFile(input.filePath, result.purgeSourceKind);
   }
 
-  const callsUpserted = input.store.upsertCalls(result.calls);
-  input.store.saveWatermark({
+  const callsUpserted = await input.store.upsertCalls(result.calls);
+  await input.store.saveWatermark({
     filePath: input.filePath,
     runtime: input.root.agent,
     rootDir: input.root.rootDir,
@@ -249,7 +249,7 @@ async function processFileIncremental(input: {
 }
 
 export interface ScanRootsInput {
-  store: UsageStore;
+  store: UsageStoreLike;
   roots: readonly PluginRuntimeRoot[];
   deviceId: string;
   providersById: ReadonlyMap<string, ProviderProfile>;
@@ -271,8 +271,8 @@ export interface ScanRootsInput {
 export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<UsageRescanResult> {
   const started = performance.now();
   if (input.full) {
-    input.store.resetAllWatermarks();
-    input.store.bumpEpoch();
+    await input.store.resetAllWatermarks();
+    await input.store.bumpEpoch();
   }
 
   let scannedFiles = 0;
@@ -384,7 +384,7 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
   }
 
   const lastScanAt = new Date().toISOString();
-  input.store.setMeta('last_scan_at', lastScanAt);
+  await input.store.setMeta('last_scan_at', lastScanAt);
   const durationMs = Number((performance.now() - started).toFixed(2));
   return { scannedFiles, updatedFiles, callsUpserted, durationMs, lastScanAt };
 }

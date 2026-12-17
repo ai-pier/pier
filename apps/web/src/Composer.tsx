@@ -26,6 +26,7 @@ import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
 import { useDictation } from './useDictation.tsx';
 import { MarkdownEditor, type EditorHandle } from './MarkdownEditor.tsx';
+import { PlanDock } from '@ai-pier/react';
 import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
@@ -91,7 +92,13 @@ export function Composer({
   photosInThread: ReadonlySet<string>;
   example?: { text: string; label: string };
   onManageProviders?(): void;
-  onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
+  onSwitchRuntime?(seed: {
+    deviceId?: string;
+    agent: Agent;
+    cwd?: string;
+    text?: string;
+    permissionMode?: string;
+  }): void;
   onPreviewSession?(sessionId: string): void;
   onMentionSent?(fromSessionId: string, mentions: readonly SessionMention[]): void;
   shortcutsActive?: boolean;
@@ -539,6 +546,13 @@ export function Composer({
     <>
       <div className="composer">
         <div className="reading">
+          <PlanDock
+            sessionId={id}
+            messages={detail.messages}
+            turns={detail.turns}
+            active={detail.session.activity.state === 'running'}
+            locale={isEn ? 'en' : 'zh'}
+          />
           <RunningBar
             detail={detail}
             client={client}
@@ -890,6 +904,9 @@ export function Composer({
                               agent: runtimeId,
                               cwd: detail.session.cwd,
                               text: draft.text,
+                              permissionMode:
+                                draft.settings?.permissionMode ??
+                                detail.replySelection?.permissionMode,
                             })
                         : undefined
                     }

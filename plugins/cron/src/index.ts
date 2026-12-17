@@ -13,6 +13,8 @@ export * from './model.ts';
 export * from './schedule.ts';
 export * from './client.ts';
 export { CronStore, cronDatabaseFile, resolveCronDataDir } from './store.ts';
+export { PostgresCronStore } from './store-postgres.ts';
+export type { CronStoreLike } from './store-types.ts';
 export { CronEngine, type CronEngineDiagnostics } from './engine.ts';
 export { registerCronServer } from './server.ts';
 export { cronTools } from './tools.ts';

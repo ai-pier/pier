@@ -1,0 +1,448 @@
+import { randomUUID } from 'node:crypto';
+import type { EventKind, NativeTransition, PierEvent, Session, SessionList } from '@ai-pier/core';
+import { buildPluginEventBody, EVENT_PAGE_LIMIT, formatStoredEventRow } from './event-logic.ts';
+import type {
+  CatalogWorkState,
+  DeviceCatalogSync,
+  EventBounds,
+  EventReplayResult,
+  EventStorage,
+  EventStoreListener,
+  PluginEventPublishInput,
+  PublishedCatalogSnapshot,
+  StoredEventRow,
+} from './event-types.ts';
+import { PostgresEventObserverStorage } from './postgres-events-observe.ts';
+import type { PostgresEventTableNames } from './postgres-events-schema.ts';
+import type { PgRunner } from './postgres.ts';
+import type { SqlExecutor } from './types.ts';
+
+type EventRow = {
+  id: number | string;
+  session: string;
+  agent: string;
+  cwd: string;
+  at: string;
+  payload: unknown;
+};
+
+export class PostgresEventStorage extends PostgresEventObserverStorage implements EventStorage {
+  private _epoch?: string;
+  private collectorRunning = false;
+  private closed = false;
+
+  constructor(runner: PgRunner, tables: PostgresEventTableNames) {
+    super(runner, tables);
+  }
+
+  get epoch(): string {
+    if (!this._epoch) {
+      throw new Error('PostgresEventStorage has not been initialized; call await storage.init()');
+    }
+    return this._epoch;
+  }
+
+  async init(): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO ${this.tables.settings} (key, value) VALUES ('epoch', $1)
+       ON CONFLICT (key) DO NOTHING`,
+      [randomUUID()],
+    );
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key = 'epoch'`,
+    );
+    const epoch = res.rows[0]?.value;
+    if (!epoch) throw new Error('Failed to load event epoch from PostgreSQL');
+    this._epoch = epoch;
+  }
+
+  subscribe(listener: EventStoreListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  subscribeDirectoryChanges(listener: (revision: number) => void): () => void {
+    this.directoryListeners.add(listener);
+    return () => {
+      this.directoryListeners.delete(listener);
+    };
+  }
+
+  private async deviceCursorInTx(tx: SqlExecutor, device: string, epoch: string): Promise<number> {
+    const res = await tx.query<{ cursor: number | string }>(
+      `SELECT cursor FROM ${this.tables.remoteCursors} WHERE device = $1 AND epoch = $2`,
+      [device, epoch],
+    );
+    return Number(res.rows[0]?.cursor ?? 0);
+  }
+
+  private async saveDeviceCursorInTx(
+    tx: SqlExecutor,
+    device: string,
+    epoch: string,
+    cursor: number,
+  ): Promise<void> {
+    await tx.query(
+      `INSERT INTO ${this.tables.remoteCursors} (device, epoch, cursor) VALUES ($1, $2, $3)
+       ON CONFLICT (device, epoch) DO UPDATE SET cursor = EXCLUDED.cursor`,
+      [device, epoch, cursor],
+    );
+  }
+
+  async appendDeviceEvents(
+    device: string,
+    epoch: string,
+    rows: { cwd: string; event: PierEvent }[],
+  ): Promise<number> {
+    return this.txWithNotifications(async (tx, batch) => {
+      let cursor = await this.deviceCursorInTx(tx, device, epoch);
+      let maxInsertedId = 0;
+      for (const { cwd, event } of rows) {
+        if (event.cursor <= cursor) continue;
+        const { cursor: sourceCursor, sessionId, agent, observedAt, ...payload } = event;
+        const fullSessionId = 'device.' + device + '.' + sessionId;
+        const inserted = await tx.query<{ id: number | string }>(
+          `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+          [fullSessionId, agent, cwd, observedAt, JSON.stringify(payload)],
+        );
+        if (inserted.rows[0]) {
+          const newId = Number(inserted.rows[0].id);
+          if (newId > maxInsertedId) maxInsertedId = newId;
+          batch.rows.push({
+            cwd,
+            event: {
+              ...payload,
+              cursor: newId,
+              sessionId: fullSessionId,
+              agent,
+              observedAt,
+            } as PierEvent,
+          });
+        }
+        cursor = sourceCursor;
+      }
+      if (maxInsertedId > 0) await this.recordLastEventCursor(tx, maxInsertedId);
+      await this.saveDeviceCursorInTx(tx, device, epoch, cursor);
+      return cursor;
+    });
+  }
+
+  async requestCatalog(): Promise<number> {
+    const res = await this.runner.query<{ value: string }>(
+      `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_requested', '1')
+       ON CONFLICT (key) DO UPDATE SET value = (CAST(${this.tables.settings}.value AS BIGINT) + 1)::text
+       RETURNING value`,
+    );
+    return Number(res.rows[0].value);
+  }
+
+  async catalogWork(): Promise<CatalogWorkState> {
+    const res = await this.runner.query<{
+      requested: string | null;
+      completed: string | null;
+      reconciled_at: string | null;
+    }>(
+      `SELECT
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_requested') AS requested,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_completed') AS completed,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_reconciled_at') AS reconciled_at`,
+    );
+    const row = res.rows[0];
+    return {
+      requested: Number(row?.requested ?? 0),
+      completed: Number(row?.completed ?? 0),
+      reconciledAt: Number(row?.reconciled_at ?? 0),
+    };
+  }
+
+  async catalogNeedsScan(): Promise<boolean> {
+    const { requested, completed } = await this.catalogWork();
+    return requested > completed;
+  }
+
+  async directoryRevision(): Promise<number> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key = 'directory_revision'`,
+    );
+    return Number(res.rows[0]?.value ?? 0);
+  }
+
+  async catalogAfter(revision: number): Promise<PublishedCatalogSnapshot | undefined> {
+    const res = await this.runner.query<{
+      revision: string;
+      directory_revision: string | null;
+      completed: string;
+      observed_at: string | null;
+      reconciled_at: string | null;
+      issues: string;
+      sessions: unknown;
+    }>(
+      `SELECT
+        value AS revision,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'directory_revision') AS directory_revision,
+        COALESCE((SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_completed'), '0') AS completed,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_observed_at') AS observed_at,
+        (SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_reconciled_at') AS reconciled_at,
+        COALESCE((SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_issues'), '[]') AS issues,
+        COALESCE((SELECT jsonb_agg(payload) FROM ${this.tables.localCatalog}), '[]'::jsonb) AS sessions
+       FROM ${this.tables.settings}
+       WHERE key = 'catalog_revision' AND CAST(value AS BIGINT) > $1`,
+      [revision],
+    );
+    const row = res.rows[0];
+    if (!row) return undefined;
+    const sessions =
+      typeof row.sessions === 'string'
+        ? (JSON.parse(row.sessions) as Session[])
+        : Array.isArray(row.sessions)
+          ? (row.sessions as Session[])
+          : [];
+    return {
+      revision: Number(row.revision),
+      directoryRevision: Number(row.directory_revision ?? 0),
+      completed: Number(row.completed),
+      observedAt: typeof row.observed_at === 'string' ? row.observed_at : undefined,
+      reconciledAt:
+        row.reconciled_at == null ? undefined : new Date(Number(row.reconciled_at)).toISOString(),
+      list: {
+        sessions,
+        issues: JSON.parse(String(row.issues)),
+      } as SessionList,
+    };
+  }
+
+  async notifyDirectoryChange(): Promise<number> {
+    return this.txWithNotifications((tx, batch) => this.bumpDirectoryInTx(tx, batch));
+  }
+
+  async publishPluginEvent(pluginId: string, input: PluginEventPublishInput): Promise<PierEvent> {
+    const body = buildPluginEventBody(pluginId, input);
+    const sessionId = input.sessionId?.trim() ?? '';
+    return this.txWithNotifications(async (tx, batch) => {
+      const at = new Date().toISOString();
+      const res = await tx.query<{ id: number | string }>(
+        `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+         VALUES ($1, $2, '', $3, $4::jsonb)
+         RETURNING id`,
+        [sessionId, pluginId, at, JSON.stringify(body)],
+      );
+      const cursor = Number(res.rows[0].id);
+      await this.recordLastEventCursor(tx, cursor);
+      const event: PierEvent = {
+        ...body,
+        cursor,
+        sessionId,
+        agent: pluginId,
+        observedAt: at,
+      };
+      batch.rows.push({ cwd: '', event });
+      return event;
+    });
+  }
+
+  async queueNative(id: string, fact: NativeTransition): Promise<void> {
+    const key = JSON.stringify([id, fact.type, fact.turnId, fact.itemId]);
+    await this.runner.query(
+      `INSERT INTO ${this.tables.nativeQueue} (key, session, at, payload)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (key) DO NOTHING`,
+      [key, id, new Date().toISOString(), JSON.stringify({ ...fact, source: 'native' })],
+    );
+  }
+
+  async publishHints(hints: ReadonlyMap<string, 'session' | 'messages'>): Promise<void> {
+    if (!hints.size) return;
+    await this.txWithNotifications(async (tx, batch) => {
+      for (const [id, scope] of hints) {
+        const res = await tx.query<{ id: string; cwd: string; agent: string }>(
+          `SELECT id, cwd, agent FROM ${this.tables.observed} WHERE id = $1`,
+          [id],
+        );
+        const session = res.rows[0];
+        if (!session) continue;
+        await this.emitInTx(
+          tx,
+          batch,
+          session,
+          { type: (scope === 'session' ? 'session.updated' : 'transcript.changed') as EventKind },
+          'native',
+        );
+      }
+    });
+  }
+
+  async deviceCatalog(
+    deviceId: string,
+    previous: Session[],
+    current: Session[],
+    sync: DeviceCatalogSync = {},
+  ): Promise<void> {
+    await this.txWithNotifications(async (tx, batch) => {
+      const { baseline } = sync;
+      const expiredReplay =
+        !!baseline && baseline.cursor > (await this.deviceCursorInTx(tx, deviceId, baseline.epoch));
+      if (expiredReplay) {
+        await this.saveDeviceCursorInTx(tx, deviceId, baseline.epoch, baseline.cursor);
+      }
+      const force = Boolean(sync.force || expiredReplay);
+      const old = new Map(previous.map((session) => [session.id, session]));
+      let changed = force;
+      for (const session of current) {
+        const prior = old.get(session.id);
+        old.delete(session.id);
+        if (!prior || force || JSON.stringify(prior) !== JSON.stringify(session)) {
+          changed = true;
+          await this.emitInTx(
+            tx,
+            batch,
+            { ...session, id: `device.${deviceId}.${session.id}` },
+            { type: prior ? 'session.updated' : 'session.discovered' },
+          );
+        }
+      }
+      for (const session of old.values()) {
+        await this.emitInTx(
+          tx,
+          batch,
+          { ...session, id: `device.${deviceId}.${session.id}` },
+          { type: 'session.removed' },
+        );
+      }
+      if (changed || old.size) await this.bumpDirectoryInTx(tx, batch);
+    });
+  }
+
+  async removeDevice(deviceId: string, sessions: Session[]): Promise<void> {
+    const prefix = 'device.' + deviceId + '.';
+    await this.txWithNotifications(async (tx, batch) => {
+      const rows = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.tables.observed} WHERE LEFT(id, $1) = $2`,
+        [prefix.length, prefix],
+      );
+      for (const row of rows.rows) {
+        await tx.query(`DELETE FROM ${this.tables.events} WHERE session = $1`, [row.id]);
+        await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1`, [row.id]);
+        await tx.query(`DELETE FROM ${this.tables.capabilities} WHERE session = $1`, [row.id]);
+        await tx.query(`DELETE FROM ${this.tables.observed} WHERE id = $1`, [row.id]);
+        await tx.query(`DELETE FROM ${this.tables.nativeQueue} WHERE session = $1`, [row.id]);
+      }
+      for (const session of sessions) {
+        await this.emitInTx(
+          tx,
+          batch,
+          { ...session, id: prefix + session.id },
+          { type: 'session.removed' },
+        );
+      }
+      await this.bumpDirectoryInTx(tx, batch);
+      await tx.query(`DELETE FROM ${this.tables.liveMessages} WHERE LEFT(session, $1) = $2`, [
+        prefix.length,
+        prefix,
+      ]);
+    });
+  }
+
+  async publishNative(): Promise<void> {
+    await this.txWithNotifications(async (tx, batch) => {
+      const inserted = await tx.query<EventRow>(
+        `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+         SELECT q.session, s.agent, s.cwd, q.at, q.payload::jsonb
+           FROM ${this.tables.nativeQueue} q
+           JOIN ${this.tables.observed} s ON s.id = q.session
+          ORDER BY q.seq ASC
+         ON CONFLICT DO NOTHING
+         RETURNING id, session, agent, cwd, at, payload`,
+      );
+      let maxId = 0;
+      for (const row of inserted.rows) {
+        const formatted = formatStoredEventRow(row);
+        if (formatted.event.cursor > maxId) maxId = formatted.event.cursor;
+        batch.rows.push(formatted);
+      }
+      if (maxId > 0) await this.recordLastEventCursor(tx, maxId);
+      const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
+      await tx.query(
+        `DELETE FROM ${this.tables.nativeQueue}
+          WHERE session IN (SELECT id FROM ${this.tables.observed}) OR at < $1`,
+        [oneHourAgo],
+      );
+    });
+  }
+
+  private async boundsWith(executor: SqlExecutor): Promise<EventBounds> {
+    const res = await executor.query<{ first: string | number | null; last: string | number }>(
+      `SELECT
+        (SELECT MIN(id) FROM ${this.tables.events}) AS first,
+        COALESCE(
+          (SELECT CAST(value AS BIGINT) FROM ${this.tables.settings} WHERE key = 'events_last_id'),
+          0
+        ) AS last`,
+    );
+    const row = res.rows[0];
+    const last = Number(row?.last ?? 0);
+    const first = row?.first != null ? Number(row.first) : last ? last + 1 : 0;
+    return { first, last };
+  }
+
+  async bounds(): Promise<EventBounds> {
+    return this.boundsWith(this.runner);
+  }
+
+  private async pageWith(
+    executor: SqlExecutor,
+    after: number,
+    sessionId?: string,
+  ): Promise<StoredEventRow[]> {
+    const sql =
+      `SELECT id, session, agent, cwd, at, payload FROM ${this.tables.events} WHERE id > $1` +
+      (sessionId ? ' AND session = $2' : '') +
+      ` ORDER BY id ASC LIMIT ${EVENT_PAGE_LIMIT}`;
+    const res = await executor.query<EventRow>(sql, sessionId ? [after, sessionId] : [after]);
+    return res.rows.map(formatStoredEventRow);
+  }
+
+  async page(after: number, sessionId?: string): Promise<StoredEventRow[]> {
+    return this.pageWith(this.runner, after, sessionId);
+  }
+
+  async replay(after: number, sessionId?: string): Promise<EventReplayResult> {
+    return this.runner.transaction(async (tx) => {
+      const { first, last } = await this.boundsWith(tx);
+      const reset = after < first - 1 || after > last ? last : undefined;
+      return {
+        head: last,
+        reset,
+        rows: reset === undefined ? await this.pageWith(tx, after, sessionId) : [],
+      };
+    });
+  }
+
+  async withCollectorLock<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }> {
+    if (this.collectorRunning || this.closed) return { acquired: false };
+    this.collectorRunning = true;
+    try {
+      const value = await fn();
+      return { acquired: true, value };
+    } finally {
+      this.collectorRunning = false;
+    }
+  }
+
+  async ping(): Promise<boolean> {
+    if (this.closed) return false;
+    return this.runner.ping();
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.listeners.clear();
+    this.directoryListeners.clear();
+  }
+}

@@ -3,6 +3,7 @@ import { agentName, type Agent } from '@ai-pier/core';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
 
 export type PierLocale = 'zh' | 'en';
+export type PierTheme = 'light' | 'dark';
 
 export interface PierConnectionProps<TClient> {
   /** Pre-configured PierClient (or compatible structural client; takes precedence over `hubOrigin` / `token`). */
@@ -13,6 +14,8 @@ export interface PierConnectionProps<TClient> {
   token?: string;
   /** Optional custom fetch implementation (e.g. passing `{ credentials: 'include' }`). */
   fetch?: typeof fetch;
+  /** Optional explicit theme override (`'light'` or `'dark'`); omits to inherit host `[data-theme]` / `[data-pier-theme]`. */
+  theme?: PierTheme;
 }
 
 export function usePierClient<TClient>(
@@ -53,6 +56,16 @@ export function authErrorStatus(cause: unknown): number | undefined {
     if (typeof status === 'number') return status;
   }
   return undefined;
+}
+
+export function isAbortError(cause: unknown): boolean {
+  return cause instanceof Error && cause.name === 'AbortError';
+}
+
+export function isExpectedCapabilityStatus(cause: unknown): boolean {
+  if (isAbortError(cause)) return true;
+  const status = authErrorStatus(cause);
+  return status === 403 || status === 404 || status === 409;
 }
 
 export function formatError(cause: unknown, fallback: string): string {

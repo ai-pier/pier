@@ -1,9 +1,19 @@
 import { mkdirSync } from 'node:fs';
-import type { PoolConfig } from 'pg';
+import type { ClientConfig, PoolConfig } from 'pg';
+import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
+import {
+  createPostgresHubEventBus,
+  type DirectListenSqlExecutor,
+  type HubEventBus,
+  type PgListenClientLike,
+} from './event-bus.ts';
 import { PostgresDevicesStorage } from './postgres-devices.ts';
+import { POSTGRES_EVENT_MIGRATION_V2, postgresEventTables } from './postgres-events-schema.ts';
+import { PostgresEventStorage } from './postgres-events.ts';
 import { PostgresJournalStorage } from './postgres-journal.ts';
 import {
+  POSTGRES_MIGRATIONS,
   postgresTables,
   runPostgresMigrations,
   validatePostgresSchema,
@@ -279,12 +289,22 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
   }
 
   const tables = postgresTables(schema);
+  const eventTables = postgresEventTables(schema);
   let runner: PgRunner | undefined;
   let devicesImpl: PostgresDevicesStorage | undefined;
   let journalImpl: PostgresJournalStorage | undefined;
+  let eventsImpl: PostgresEventStorage | undefined;
+  let eventBusImpl: HubEventBus | undefined;
+  let ownsEventBus = false;
   let initPromise: Promise<void> | undefined;
   let closed = false;
 
+  const requireRunner = (): PgRunner => {
+    if (!runner) {
+      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
+    }
+    return runner;
+  };
   const requireDevices = (): PostgresDevicesStorage => {
     if (!devicesImpl) {
       throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
@@ -297,8 +317,20 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
     }
     return journalImpl;
   };
+  const requireEvents = (): PostgresEventStorage => {
+    if (!eventsImpl) {
+      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
+    }
+    return eventsImpl;
+  };
+  const requireEventBus = (): HubEventBus => {
+    if (!eventBusImpl) {
+      throw new Error('PostgresHubStorage has not been initialized; call await storage.init()');
+    }
+    return eventBusImpl;
+  };
 
-  // Stable proxy delegates so `storage.devices` / `storage.journal` references remain valid before/after init.
+  // Stable proxy delegates so `storage.*` references remain valid before/after init.
   const devicesProxy = new Proxy({} as PostgresDevicesStorage, {
     get(_target, prop) {
       const target = requireDevices();
@@ -315,10 +347,44 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
     },
   });
 
+  const eventsProxy = new Proxy({} as PostgresEventStorage, {
+    get(_target, prop) {
+      const target = requireEvents();
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const eventBusProxy = new Proxy({} as HubEventBus, {
+    get(_target, prop) {
+      const target = requireEventBus();
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const pluginDatabase: PluginPostgresDatabaseContext = {
+    driver: 'postgres',
+    schema,
+    query(sql, params) {
+      return requireRunner().query(sql, params);
+    },
+    transaction(fn) {
+      return requireRunner().transaction(fn);
+    },
+    ping() {
+      if (closed || !runner) return Promise.resolve(false);
+      return runner.ping();
+    },
+  };
+
   return {
     driver: 'postgres',
     devices: devicesProxy,
     journal: journalProxy,
+    events: eventsProxy,
+    eventBus: eventBusProxy,
+    pluginDatabase,
     async init() {
       if (closed) {
         throw new Error('Cannot initialize PostgresHubStorage after close()');
@@ -330,15 +396,37 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
 
           let createdRunner: PgRunner;
           let createdInternalPool = false;
+          let connectListener: (() => Promise<PgListenClientLike>) | undefined;
+          let directListener: DirectListenSqlExecutor | undefined;
+
           if (options.pool) {
             createdRunner = new PoolPgRunner(options.pool, options.closePoolOnClose === true);
+            const poolWithOpts = options.pool as PgPoolLike & { options?: ClientConfig };
+            if (
+              poolWithOpts.options &&
+              (poolWithOpts.options.connectionString || poolWithOpts.options.host)
+            ) {
+              const clientConfig = poolWithOpts.options;
+              connectListener = async () => {
+                const pgMod = await import('pg');
+                const ClientCtor = pgMod.Client ?? pgMod.default?.Client;
+                if (!ClientCtor) {
+                  throw new Error('Failed to load pg.Client from the installed "pg" package');
+                }
+                const client = new ClientCtor(clientConfig);
+                await client.connect();
+                return client as unknown as PgListenClientLike;
+              };
+            }
           } else if (options.executor) {
             createdRunner = new SingleExecutorPgRunner(options.executor);
+            directListener = options.executor as DirectListenSqlExecutor;
           } else {
             const pgMod = await import('pg');
             const PoolCtor = pgMod.Pool ?? pgMod.default?.Pool;
-            if (!PoolCtor) {
-              throw new Error('Failed to load pg.Pool from the installed "pg" package');
+            const ClientCtor = pgMod.Client ?? pgMod.default?.Client;
+            if (!PoolCtor || !ClientCtor) {
+              throw new Error('Failed to load pg.Pool/pg.Client from the installed "pg" package');
             }
             const poolConfig = buildPoolConfig(options);
             const pool = new PoolCtor(poolConfig);
@@ -347,20 +435,56 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             });
             createdRunner = new PoolPgRunner(pool as unknown as PgPoolLike, true);
             createdInternalPool = true;
+            connectListener = async () => {
+              const client = new ClientCtor(poolConfig);
+              await client.connect();
+              return client as unknown as PgListenClientLike;
+            };
           }
 
+          let createdBus: HubEventBus | undefined;
+          let createdOwnsBus = false;
           try {
             // Fail-fast connectivity & authentication probe before running migrations.
             await createdRunner.query('SELECT 1 AS ok');
-            await runPostgresMigrations((fn) => createdRunner.transaction(fn), schema);
+            await runPostgresMigrations((fn) => createdRunner.transaction(fn), schema, [
+              ...POSTGRES_MIGRATIONS,
+              POSTGRES_EVENT_MIGRATION_V2,
+            ]);
             const devices = new PostgresDevicesStorage(createdRunner, tables, options.name);
             const journal = new PostgresJournalStorage(createdRunner, tables, options.stateDir);
+            const events = new PostgresEventStorage(createdRunner, eventTables);
             await devices.init();
             await journal.init();
+            await events.init();
+
+            if (options.eventBus) {
+              createdBus = options.eventBus;
+              createdOwnsBus = false;
+              await createdBus.init();
+            } else {
+              createdBus = createPostgresHubEventBus({
+                schema,
+                channel: options.eventBusChannel,
+                instanceId: options.instanceId,
+                publisher: createdRunner,
+                connectListener,
+                directListener,
+              });
+              createdOwnsBus = true;
+              await createdBus.init();
+            }
+
             runner = createdRunner;
             devicesImpl = devices;
             journalImpl = journal;
+            eventsImpl = events;
+            eventBusImpl = createdBus;
+            ownsEventBus = createdOwnsBus;
           } catch (error) {
+            if (createdOwnsBus && createdBus) {
+              await createdBus.close().catch(() => {});
+            }
             if (createdInternalPool) {
               await createdRunner.close().catch(() => {});
             }
@@ -385,17 +509,24 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
       await initPromise;
     },
     async ping() {
-      if (closed || !runner) return false;
-      return runner.ping();
+      if (closed || !runner || !eventsImpl || !eventBusImpl) return false;
+      return (await runner.ping()) && (await eventsImpl.ping()) && (await eventBusImpl.ping());
     },
     async close() {
       if (closed) return;
       closed = true;
       try {
-        await journalImpl?.close();
-        await devicesImpl?.close();
+        if (ownsEventBus) {
+          await eventBusImpl?.close();
+        }
       } finally {
-        await runner?.close();
+        try {
+          await eventsImpl?.close();
+          await journalImpl?.close();
+          await devicesImpl?.close();
+        } finally {
+          await runner?.close();
+        }
       }
     },
   };

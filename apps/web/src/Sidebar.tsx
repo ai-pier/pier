@@ -46,10 +46,12 @@ interface Props {
   attentionError?: string;
   onDismissAttention?(sessions: readonly Session[]): void;
   onRestoreAttention?(sessionIds?: readonly string[]): void;
+  onRenameSession?(session: Session): void;
   demo?: string;
   demoControls?: ReactNode;
   forcedTriage?: TriageFilter;
   onClearForcedTriage?(): void;
+  onCloseMobile?(): void;
 }
 
 export function Sidebar({
@@ -67,10 +69,12 @@ export function Sidebar({
   attentionError,
   onDismissAttention,
   onRestoreAttention,
+  onRenameSession,
   demo,
   demoControls,
   forcedTriage,
   onClearForcedTriage,
+  onCloseMobile,
 }: Props) {
   const { locale, isEn } = useLocale();
   const centerLabel = centerDeviceLabel(locale);
@@ -343,6 +347,23 @@ export function Sidebar({
     return prefix + [...new Set(reasons)].join(' · ');
   }
 
+  function buildSessionMenuItems(
+    s: Session,
+    rawItems?: readonly SidebarSessionMenuItem[],
+  ): readonly SidebarSessionMenuItem[] {
+    const pluginItems = rawItems ?? plugins.sessionMenuItems(s, { isEn });
+    if (!onRenameSession) return pluginItems;
+    const renameItem: SidebarSessionMenuItem = {
+      id: 'rename',
+      label: isEn ? 'Rename' : '重命名',
+      icon: 'pencil',
+      onSelect: () => onRenameSession(s),
+    };
+    if (!pluginItems.length) return [renameItem];
+    const [first, ...rest] = pluginItems;
+    return [renameItem, { ...first, dividerBefore: true }, ...rest];
+  }
+
   function renderSessionItemContent(
     s: Session,
     rowOptions?: Pick<
@@ -353,7 +374,7 @@ export function Sidebar({
     const pills = rowOptions?.pills;
     const rowAction = rowOptions?.action;
     const quickAction = rowOptions?.quickAction;
-    const menuItems = rowOptions?.menuItems ?? plugins.sessionMenuItems(s, { isEn });
+    const menuItems = buildSessionMenuItems(s, rowOptions?.menuItems);
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
     const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
@@ -515,7 +536,7 @@ export function Sidebar({
   function renderSessionItem(s: Session) {
     const isDismissed = isSessionAttentionDismissed(s, dismissals);
     const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
-    const hasMenu = plugins.sessionMenuItems(s, { isEn }).length > 0;
+    const hasMenu = Boolean(onRenameSession) || plugins.sessionMenuItems(s, { isEn }).length > 0;
     const isMenuOpenHere = openRowMenu?.sessionId === s.id;
     return (
       <li
@@ -539,7 +560,9 @@ export function Sidebar({
       const isDismissed = isSessionAttentionDismissed(s, dismissals);
       const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
       const hasTrailingAction = Boolean(row.options.action || canDismiss);
-      const hasMenu = (row.options.menuItems ?? plugins.sessionMenuItems(s, { isEn })).length > 0;
+      const hasMenu =
+        Boolean(onRenameSession) ||
+        (row.options.menuItems ?? plugins.sessionMenuItems(s, { isEn })).length > 0;
       const hasQuickAction = Boolean(!hasTrailingAction && row.options.quickAction);
       const isMenuOpenHere = openRowMenu?.sessionId === s.id;
       const indentPx = row.options.indent ? Math.min(row.options.indent, 4) * 12 : 0;
@@ -554,7 +577,16 @@ export function Sidebar({
         (row.options.muted ? ' is-muted-session' : '');
       row.container.style.paddingLeft = indentPx ? `${indentPx}px` : '';
     }
-  }, [pluginRows, dismissals, onDismissAttention, triage, openRowMenu, plugins, isEn]);
+  }, [
+    pluginRows,
+    dismissals,
+    onDismissAttention,
+    onRenameSession,
+    triage,
+    openRowMenu,
+    plugins,
+    isEn,
+  ]);
 
   const secondaryFilterCount =
     (activeAgent ? 1 : 0) + (activeDevice !== 'all' ? 1 : 0) + (groupMode !== 'none' ? 1 : 0);
@@ -565,6 +597,19 @@ export function Sidebar({
   return (
     <aside aria-label={isEn ? 'Session list' : '会话列表'} className="sidebar">
       <div className="side-tools">
+        <button
+          type="button"
+          className={'sidebar-new-chat-btn' + (!selected ? ' is-home' : '')}
+          data-testid="sidebar-new-chat"
+          aria-current={!selected ? 'page' : undefined}
+          onClick={create}
+        >
+          <span className="sidebar-new-chat-copy">
+            <Icon name="plus" size={14} />
+            <span>{isEn ? 'New chat' : '新对话'}</span>
+          </span>
+        </button>
+
         <div className="section-row">
           <h1>
             <span>{demo || (isEn ? 'Sessions' : '会话')}</span>
@@ -583,10 +628,17 @@ export function Sidebar({
             >
               <Icon name="refresh" size={14} />
             </button>
-            <button type="button" className="btn btn-primary" onClick={create}>
-              <Icon name="plus" size={13} />
-              <span>{isEn ? 'New' : '新建'}</span>
-            </button>
+            {onCloseMobile && (
+              <button
+                type="button"
+                className="icon-button sidebar-mobile-close"
+                onClick={onCloseMobile}
+                aria-label={isEn ? 'Close session list' : '收起会话列表'}
+                title={isEn ? 'Close session list' : '收起会话列表'}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            )}
           </div>
         </div>
 

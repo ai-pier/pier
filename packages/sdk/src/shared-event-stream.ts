@@ -54,6 +54,7 @@ export interface SharedEventSubscriptionOptions {
   after?: number;
   onReady?: (cursor: number, reset: boolean) => void;
   onCatalog?: (revision: number) => void;
+  onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   onStateChange?: (state: SharedEventStreamState) => void;
 }
@@ -64,6 +65,7 @@ interface SubscriberEntry {
   types?: ReadonlySet<EventKind>;
   onReady?: (cursor: number, reset: boolean) => void;
   onCatalog?: (revision: number) => void;
+  onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   onStateChange?: (state: SharedEventStreamState) => void;
 }
@@ -198,6 +200,7 @@ export class SharedEventStream {
       types: typeList.length ? new Set(typeList) : undefined,
       onReady: options.onReady,
       onCatalog: options.onCatalog,
+      onPluginEvent: options.onPluginEvent,
       onError: options.onError,
       onStateChange: options.onStateChange,
     };
@@ -387,6 +390,15 @@ export class SharedEventStream {
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
               this.invokeCallback(() => sub.onCatalog?.(revision));
+            }
+          },
+          onPluginEvent: (event) => {
+            if (gen !== this.generation || this.disposed) return;
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              if (sub.sessions && event.sessionId && !sub.sessions.has(event.sessionId)) continue;
+              if (sub.types && !sub.types.has(event.type)) continue;
+              this.invokeCallback(() => sub.onPluginEvent?.(event));
             }
           },
           onError: (message, closed, status) => {

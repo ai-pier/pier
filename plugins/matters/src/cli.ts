@@ -50,27 +50,34 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--summary <text>', '事项背景与目标说明')
     .option('--parent <matterId>', '上级事项 ID（支持多级嵌套）')
     .addOption(
-      new Option('--session <sessionId>', '原地升格已有会话为新事项主控（collaborate）').conflicts(
+      new Option('--session <sessionId>', '原地升格已有会话为新事项主控（collaborate）').conflicts([
         'prompt',
-      ),
+        'coldStart',
+      ]),
     )
     .addOption(
       new Option('--prompt <text>', '一步启动全新主控会话的首条目标/指令').conflicts('session'),
     )
-    .option('--agent <agent>', '配合 --prompt 指定目标运行时（省略自动推断）')
-    .option('--cwd <dir>', '配合 --prompt 指定工作目录（默认当前目录）')
-    .option('--device <deviceId>', '配合 --prompt 指定目标设备')
+    .addOption(
+      new Option(
+        '--cold-start',
+        '自动以主控冷启动模式开工（先摸底目录/线索再确认偏好），无需手写 --prompt',
+      ).conflicts('session'),
+    )
+    .option('--agent <agent>', '配合 --prompt / --cold-start 指定目标运行时（省略自动推断）')
+    .option('--cwd <dir>', '配合 --prompt / --cold-start 指定工作目录（默认当前目录）')
+    .option('--device <deviceId>', '配合 --prompt / --cold-start 指定目标设备')
     .option(
       '--permission-mode <mode>',
-      '权限模式（配合 --prompt 传给新主控，否则设为事项默认策略）',
+      '权限模式（配合 --prompt / --cold-start 传给新主控，否则设为事项默认策略）',
     )
-    .option('--provider <id>', '配合 --prompt 指定模型通道')
-    .option('--model <model>', '配合 --prompt 指定模型')
-    .option('--effort <effort>', '配合 --prompt 指定思考深度')
+    .option('--provider <id>', '配合 --prompt / --cold-start 指定模型通道')
+    .option('--model <model>', '配合 --prompt / --cold-start 指定模型')
+    .option('--effort <effort>', '配合 --prompt / --cold-start 指定思考深度')
     .addOption(
       new Option(
         '--mcp <mode>',
-        '配合 --prompt 指定 Pier MCP 模式（省略时按能力自动启用）',
+        '配合 --prompt / --cold-start 指定 Pier MCP 模式（省略时按能力自动启用）',
       ).choices([...pierMcpAccessModes]),
     )
     .option('--memory <text>', '一步写入新事项初始共享记忆正文')
@@ -91,6 +98,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           parent?: string;
           session?: string;
           prompt?: string;
+          coldStart?: boolean;
           agent?: string;
           cwd?: string;
           device?: string;
@@ -119,24 +127,26 @@ export function registerCli(ctx: PierPluginCliContext) {
             '记忆键仅支持小写字母、数字、点、横线或下划线（1-64 字符）',
           );
         }
+        const trimmedPrompt = opts.prompt?.trim();
+        const shouldLaunch = opts.prompt !== undefined || Boolean(opts.coldStart);
         const policy: MatterPolicyInput = {
           ...(opts.maxAutoRounds !== undefined && { defaultMaxAutoRounds: opts.maxAutoRounds }),
           ...(opts.autoWake === false && { autoWakeSupervisors: false }),
         };
-        if (!opts.prompt && opts.permissionMode) {
+        if (!shouldLaunch && opts.permissionMode) {
           if (
             !matterDefaultPermissionModes.includes(
               opts.permissionMode as MatterDefaultPermissionMode,
             )
           ) {
             throw new InvalidArgumentError(
-              `未传 --prompt 时 --permission-mode 仅支持：${matterDefaultPermissionModes.join(', ')}`,
+              `未传 --prompt 或 --cold-start 时 --permission-mode 仅支持：${matterDefaultPermissionModes.join(', ')}`,
             );
           }
           policy.defaultPermissionMode = opts.permissionMode as MatterDefaultPermissionMode;
         }
-        const requestId = opts.prompt ? (opts.requestId ?? randomUUID()) : opts.requestId;
-        if (opts.prompt && requestId) {
+        const requestId = shouldLaunch ? (opts.requestId ?? randomUUID()) : opts.requestId;
+        if (shouldLaunch && requestId) {
           console.error('operationId=' + requestId);
         }
         output(
@@ -146,8 +156,12 @@ export function registerCli(ctx: PierPluginCliContext) {
             ...(opts.parent && { parentId: opts.parent }),
             ...(Object.keys(policy).length > 0 && { policy }),
             ...(opts.session && { coordinatorSessionId: opts.session }),
-            ...(opts.prompt !== undefined && {
-              prompt: opts.prompt,
+            ...(shouldLaunch && {
+              ...(trimmedPrompt
+                ? { prompt: opts.prompt }
+                : opts.prompt !== undefined && !opts.coldStart
+                  ? { prompt: opts.prompt }
+                  : { launchCoordinator: true }),
               cwd: opts.cwd ?? process.cwd(),
               ...(opts.agent && { agent: opts.agent }),
               ...(opts.device && { deviceId: opts.device }),

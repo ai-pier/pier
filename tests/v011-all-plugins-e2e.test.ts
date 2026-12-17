@@ -828,6 +828,13 @@ test(
           { timeout: 15_000 },
         );
 
+        if (q.mobile) {
+          // Mobile lands directly on the minimal Home Composer; open sidebar to inspect Matters tree.
+          await page.waitForSelector('[data-testid="home-composer"]', { timeout: 15_000 });
+          await assertNoHorizontalOverflow('home-composer');
+          await page.locator('[data-testid="mobile-sidebar-toggle"]').click();
+        }
+
         // Verify Matters sidebar renders our seeded Matter.
         await page.waitForSelector('aside.sidebar [data-plugin="matters"]', { timeout: 15_000 });
         await page.waitForFunction(

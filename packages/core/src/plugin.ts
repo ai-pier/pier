@@ -2,6 +2,7 @@ import type {
   Agent,
   AttentionItem,
   Detail,
+  Operation,
   PermissionMode,
   ProviderProfile,
   Session,
@@ -142,6 +143,12 @@ export interface PierPluginDeviceInfo {
   plugins: readonly PierDevicePluginDescriptor[];
   capabilities: PierDeviceCapabilities;
 }
+export interface PluginWorkspaceRole {
+  readonly role: 'hub' | 'node';
+  readonly hubId?: string;
+  readonly hubOrigin?: string;
+  readonly connection?: string;
+}
 export interface PierNodeMethodContext {
   readonly pluginId: string;
   readonly method: string;
@@ -254,6 +261,10 @@ export interface PierPlugin {
   name: string;
   version?: string;
   description?: string;
+  /** Plugin IDs that cannot be active alongside this plugin. */
+  readonly conflicts?: readonly string[];
+  /** Capability names for which only one plugin can be active. */
+  readonly exclusiveCapabilities?: readonly string[];
   /** Optional explicit allowlist of other plugin IDs permitted to invoke this plugin's `node()` RPC/streams. */
   allowPluginCallFrom?: readonly string[];
   server?(
@@ -495,6 +506,58 @@ export interface PluginWebSocketHandle {
   /** Current number of active connections on this registered WebSocket route. */
   activeCount(): number;
 }
+export interface PluginSqlQueryResult<
+  TRow extends Record<string, unknown> = Record<string, unknown>,
+> {
+  readonly rows: readonly TRow[];
+  readonly rowCount?: number | null;
+}
+
+export interface PluginSqlExecutor {
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PluginSqlQueryResult<TRow>>;
+}
+
+/**
+ * Controlled Hub-managed PostgreSQL execution context passed to plugins when the Hub
+ * is configured with PostgreSQL storage. Undefined when the Hub uses default local SQLite.
+ */
+export interface PluginPostgresDatabaseContext {
+  readonly driver: 'postgres';
+  /** Validated PostgreSQL schema identifier (e.g. `'public'` or custom `PIER_DATABASE_SCHEMA`). */
+  readonly schema: string;
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PluginSqlQueryResult<TRow>>;
+  transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T>;
+  ping(): Promise<boolean>;
+}
+
+export type HumanSendLifecycleEvent = { sessionId: string; requestId: string } & (
+  | { phase: 'dispatching'; textPreview: string; delivery?: 'start' | 'steer' | 'queue' }
+  | { phase: 'delivered'; receipt: Receipt; delivery?: 'start' | 'steer' | 'queue' }
+  | { phase: 'failed'; code: string; deliveryUnknown?: boolean }
+);
+export type PluginOperationRecord = Pick<
+  Operation,
+  'requestId' | 'sessionId' | 'state' | 'receipt' | 'error'
+>;
+export interface TrustedCallerSession {
+  requestId: string;
+  sessionId?: string;
+  restrictedPluginId: string;
+  access?: PierMcpAccess;
+}
+export type SessionCreationHook = (input: {
+  requestId: string;
+  agent: Agent;
+  cwd: string;
+  text: string;
+  pluginData?: Record<string, unknown>;
+}) => { text: string; restrictedMcp: true } | undefined;
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
@@ -511,6 +574,11 @@ export interface PierPluginServerHost {
     options: PluginEventWatchOptions,
     consume: (batch: PluginEventBatch) => void | Promise<void>,
   ): () => void;
+  /**
+   * Optional Hub-managed PostgreSQL context when the Hub is backed by PostgreSQL.
+   * When undefined, plugins retain zero-config local `node:sqlite` persistence.
+   */
+  readonly database?: PluginPostgresDatabaseContext;
   registerAgentTool(tool: PluginAgentToolDefinition): void;
   /** Mount extension HTTP routes inside the authenticated Pier /api scope. */
   registerRoutes(register: (api: unknown) => void, options?: PluginRouteOptions): void;
@@ -529,6 +597,8 @@ export interface PierPluginServerHost {
   consumeStreamTicket(ticket: string): ConsumedPluginStreamTicket | undefined;
   /** List the local Hub and paired remote devices with online state, announced `plugins`, and capabilities. */
   listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
+  /** Read-only workspace role of this daemon (`'hub'` standalone/center vs `'node'` joined to a Hub). */
+  getWorkspaceRole(): Promise<PluginWorkspaceRole>;
   /**
    * Invoke a `node()`-registered plugin RPC method on the local Hub or a paired remote DeviceNode.
    * Local and remote devices share the exact same contract.
@@ -547,6 +617,12 @@ export interface PierPluginServerHost {
   openDeviceStream(deviceId: string, options: OpenDeviceStreamOptions): Promise<PierDeviceStream>;
   /** Read the authenticated caller principal for a route request, if present. */
   getRequestPrincipal(request: unknown): PluginPrincipal | undefined;
+  /** Only returned for a daemon-authenticated session credential scoped to this plugin. */
+  getTrustedCallerSession?(request: unknown): TrustedCallerSession | undefined;
+  /** Recover the public ID only for a creation scoped to this plugin. */
+  readCreatedSessionId?(requestId: string): string | undefined;
+  /** Enforce the daemon's project visibility policy on a local directory before accessing it. */
+  authorizeDirectory?(cwd: string): void;
   /**
    * Authorize a route request against a plugin-owned resource. The host automatically attaches `pluginId`.
    * Standalone/admin callers return `true`; `role: 'user'` callers pass when `resource.ownerId === principal.id`,
@@ -577,6 +653,10 @@ export interface PierPluginServerHost {
   onEvent(listener: (event: PierEvent, meta: { cwd: string }) => void): () => void;
   /** Notified when a human directly posts a message to a session (excludes automated callbacks and agent tools). */
   onHumanSend(listener: (sessionId: string) => void): () => void;
+  /** Observe human delivery attempts and their journal outcomes, keyed by request ID. */
+  onHumanSendLifecycle(listener: (event: HumanSendLifecycleEvent) => void): () => void;
+  /** Undefined only when no operation was recorded. Lookup and authorization failures propagate. */
+  readOperation(requestId: string): Promise<PluginOperationRecord | undefined>;
   /** Notified after a new native session is created (local or remote). */
   onSessionCreated(
     listener: (info: {
@@ -589,6 +669,8 @@ export interface PierPluginServerHost {
       pluginData?: Record<string, unknown>;
     }) => void | Promise<void>,
   ): () => void;
+  /** Opt a local web creation into only this plugin's tools on MCP-capable runtimes. */
+  registerSessionCreationHook?(hook: SessionCreationHook): void;
   /** Validate the plugin’s creation data before dispatch. Return unmodified text for unrelated sessions. */
   registerCreatePromptContributor(
     contributor: (input: {
@@ -641,6 +723,8 @@ export interface PierPluginServerHost {
     text: string;
     requestId: string;
     pierMcp?: PierMcpAccess;
+    /** Request a new, independent credential for this plugin's tools only. Local sessions only. */
+    restrictedMcp?: boolean;
     settings?: ReplySettings;
     pluginData?: Record<string, unknown>;
     request?: unknown;
@@ -674,6 +758,7 @@ export type SidebarSessionActionIcon =
   | 'folder'
   | 'more'
   | 'star'
+  | 'pencil'
   | 'logout';
 export interface SidebarSessionAction {
   label: string;
@@ -808,6 +893,21 @@ export interface PierWorkspaceViewRegistration {
   mount(container: HTMLElement, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
 }
 export interface PierWebSlotContexts {
+  'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
+  'home.context-pills': {
+    supportsPierMcp?: boolean;
+    pluginData: Record<string, unknown>;
+    setPluginData(value: unknown): void;
+    busy: boolean;
+    enableMcp(): void;
+    disableMcp?(): void;
+    isEn: boolean;
+    locale: 'zh' | 'en';
+    cwd?: string;
+    agent?: Agent;
+    deviceId?: string;
+    text?: string;
+  };
   'settings.plugin': { isEn: boolean };
   'sidebar.top': {
     sessions: readonly Session[];
@@ -869,6 +969,7 @@ export interface PierWebPluginHost {
     pluginData?: Record<string, unknown>;
     titleHint?: string;
     enableMcp?: boolean;
+    sourceSessionId?: string;
   }): void;
   refreshCatalog(): void;
   invalidate(): void;

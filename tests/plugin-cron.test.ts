@@ -190,6 +190,9 @@ function createStubHost(
     async listDevices() {
       return [];
     },
+    async getWorkspaceRole() {
+      return { role: 'hub' };
+    },
     async callDevicePlugin() {
       throw new Error('Not implemented');
     },
@@ -221,6 +224,12 @@ function createStubHost(
     },
     onHumanSend() {
       return () => {};
+    },
+    onHumanSendLifecycle() {
+      return () => {};
+    },
+    async readOperation() {
+      return undefined;
     },
     onSessionCreated() {
       return () => {};

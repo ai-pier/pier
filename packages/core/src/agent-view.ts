@@ -206,7 +206,7 @@ function compactText(m: Message) {
     case 'attachment':
       return p.name || p.mediaType || '附件';
     case 'plan':
-      return m.text || (p.steps?.length ? '计划（' + p.steps.length + ' 步）' : '计划');
+      return m.text.trim() || (p.steps?.length ? '计划（' + p.steps.length + ' 步）' : '计划');
     // Older items without a structured tool may carry the entire raw output in text.
     default:
       return m.role === 'tool' ? '工具记录' : m.text;

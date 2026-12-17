@@ -2,25 +2,37 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PierError } from '@ai-pier/core';
 import type { SessionList } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
-import type { EventStore } from './event-store.ts';
+import type {
+  EventStorage,
+  EventStoreInput,
+  PublishedCatalogSnapshot,
+} from './storage/event-types.ts';
+import { asEventStorage } from './storage/sqlite.ts';
 
-type PublishedCatalog = NonNullable<ReturnType<EventStore['catalogAfter']>>;
+type PublishedCatalog = PublishedCatalogSnapshot;
 
 /** All directory consumers read the observer's published inventory. Native authority stays with session operations. */
 export class SessionDirectory {
-  private readonly events: EventStore;
+  private readonly events: EventStorage;
   private readonly service: PierService;
   private readonly shutdown: AbortSignal;
-  constructor(events: EventStore, service: PierService, shutdown: AbortSignal) {
-    this.events = events;
+  private readonly annotate?: (list: SessionList) => Promise<SessionList>;
+  constructor(
+    events: EventStoreInput,
+    service: PierService,
+    shutdown: AbortSignal,
+    annotate?: (list: SessionList) => Promise<SessionList>,
+  ) {
+    this.events = asEventStorage(events);
     this.service = service;
     this.shutdown = shutdown;
+    this.annotate = annotate;
   }
 
   async local(minimumRequest = 0) {
     const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(45_000)]);
     while (!signal.aborted) {
-      const current = this.events.catalogAfter(0);
+      const current = await this.events.catalogAfter(0);
       if (current && current.completed >= minimumRequest) return this.scoped(current);
       try {
         await delay(50, undefined, { signal });
@@ -61,6 +73,7 @@ export class SessionDirectory {
             this.service as { mergeCatalogAsync: (l: SessionList) => Promise<SessionList> }
           ).mergeCatalogAsync(list)
         : this.service.mergeCatalog(list);
-    return { ...merged, catalog: { revision, observedAt, reconciledAt } };
+    const decorated = this.annotate ? await this.annotate(merged) : merged;
+    return { ...decorated, catalog: { revision, observedAt, reconciledAt } };
   }
 }

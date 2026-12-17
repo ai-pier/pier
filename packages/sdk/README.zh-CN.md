@@ -128,6 +128,26 @@ await pier.send(targetId, '请对照 @问题排查 核对口径', crypto.randomU
 });
 ```
 
+## 官方 Vite 插件（`@ai-pier/sdk/vite`）
+
+在 React / Vue Vite 宿主应用中一行配置 QuickJS HTML 沙箱静态资产（dev/preview 自动附严格 CSP、build 自动发射）、反代子路径前缀适配、HTTP/SSE/WS 开发态代理与虚拟模块（`virtual:ai-pier/runtime`、`virtual:ai-pier/styles.css`）：
+
+```ts
+import { defineConfig } from 'vite';
+import { pierHtmlRuntime } from '@ai-pier/sdk/vite';
+
+export default defineConfig({
+  base: '/console/',
+  plugins: [
+    pierHtmlRuntime({
+      outDir: 'pier-html',
+      proxy: { target: 'http://127.0.0.1:4477', prefix: '/pier-hub' },
+      styles: 'react', // 或 'vue'
+    }),
+  ],
+});
+```
+
 ## 单会话密码分享
 
 支持为任意单个会话签发独立密码和有效期的隔离分享链接。服务端严格限制访客令牌只能读取（或按需续聊）该单个会话，无法访问目录、其他会话、设备或权限审批。

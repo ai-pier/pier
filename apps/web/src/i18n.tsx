@@ -59,9 +59,11 @@ const LocaleContext = createContext<LocaleContextValue>(defaultValue);
 
 export function LocaleProvider({
   initialLocale,
+  syncTitle = true,
   children,
 }: {
   initialLocale?: UiLocale;
+  syncTitle?: boolean;
   children: ReactNode;
 }) {
   const [locale, setLocaleState] = useState<UiLocale>(() => {
@@ -103,8 +105,10 @@ export function LocaleProvider({
 
   useEffect(() => {
     document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN';
-    document.title = locale === 'en' ? 'AI Pier — Interactive Showcase' : 'AI Pier — 能力样板间';
-  }, [locale]);
+    if (syncTitle) {
+      document.title = locale === 'en' ? 'AI Pier — Interactive Showcase' : 'AI Pier — 能力样板间';
+    }
+  }, [locale, syncTitle]);
 
   const value = useMemo<LocaleContextValue>(
     () => ({

@@ -43,6 +43,7 @@ export const MessageBlock = defineComponent({
     message: { type: Object as PropType<Message>, required: true },
     sessionId: String,
     active: Boolean,
+    compact: Boolean,
     htmlRuntimeAssets: String,
     extensions: Object as PropType<PierCards>,
     toolBodyLoader: Object as PropType<PierToolBodyLoader>,
@@ -74,7 +75,7 @@ export const MessageBlock = defineComponent({
         case 'reasoning':
           return presentation.redacted || !text.trim() ? null : h(ReasoningView, { text });
         case 'plan':
-          return h(PlanView, { plan: presentation, text, active });
+          return h(PlanView, { plan: presentation, text, active, compact: props.compact });
         case 'notice':
           return h(NoticeView, { notice: presentation, text });
         case 'attachment':

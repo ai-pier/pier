@@ -143,11 +143,11 @@
   height: 28px;
   padding: 0 6px 0 7px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -2319,10 +2319,67 @@
 
 .matter-bootstrap-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
+}
+
+.matter-bootstrap-toggle {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--pier-text, var(--ink-primary));
+  cursor: pointer;
+  min-width: 0;
+  flex: 1 1 190px;
+}
+
+.matter-bootstrap-toggle input {
+  margin: 2px 0 0;
+  accent-color: var(--pier-focus, var(--accent));
+  flex-shrink: 0;
+}
+
+.matter-bootstrap-head-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.matter-bootstrap-template-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text-secondary, var(--ink-secondary));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.matter-bootstrap-template-btn:hover {
+  background: var(--pier-hover, var(--bg-hover));
+  border-color: var(--pier-focus, var(--border-strong));
+  color: var(--pier-text, var(--ink-primary));
 }
 
 .matter-bootstrap-title {
@@ -2414,6 +2471,10 @@
   font-size: 11px;
   line-height: 1.4;
   color: var(--pier-muted, var(--ink-muted));
+}
+
+.matter-bootstrap-coldstart-hint {
+  color: var(--pier-text-secondary, var(--ink-secondary));
 }
 
 /* Lightweight Session -> Matter Coordinator Promotion Modal */

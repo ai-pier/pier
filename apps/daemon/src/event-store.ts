@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
@@ -21,6 +21,16 @@ import type {
   SessionList,
 } from '@ai-pier/core';
 import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
+import {
+  buildPluginEventBody,
+  detailCapabilitiesHash,
+  evaluateNativeTextUpdate,
+  eventHash,
+  isWorkingActivityState,
+  sessionSummaryHash,
+  TOOL_STATUS_EVENTS,
+  validateHistoryCoverage,
+} from './storage/event-logic.ts';
 
 type StoredSession = {
   id: string;
@@ -53,31 +63,18 @@ export interface StoredEventRow {
   event: PierEvent;
 }
 export type EventStoreListener = (row: StoredEventRow) => void;
-const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const summaryHash = (s: Session) =>
-  hash([
-    s.title,
-    s.cwd,
-    s.updatedAt,
-    s.device?.id,
-    s.device?.name,
-    s.device?.online,
-    ...(s.pierMcp ? [s.pierMcp] : []),
-  ]);
-const working = (state?: string) =>
-  ['running', 'waiting-input', 'waiting-approval'].includes(state ?? '');
-const toolEvent: Record<string, EventKind> = {
-  running: 'tool.started',
-  completed: 'tool.completed',
-  failed: 'tool.failed',
-  interrupted: 'tool.interrupted',
-};
+const hash = eventHash;
+const summaryHash = sessionSummaryHash;
+const working = isWorkingActivityState;
+const toolEvent = TOOL_STATUS_EVENTS;
 
 /** The native transcript owns history. Partial native output is retained until its transcript row is observed. */
 export class EventStore {
   private readonly db: DatabaseSync;
   private readonly listeners = new Set<EventStoreListener>();
+  private readonly directoryListeners = new Set<(revision: number) => void>();
   private pendingNotifications: StoredEventRow[] | null = null;
+  private pendingDirectoryRevision: number | undefined;
   private closed = false;
   readonly collectorLock: DatabaseSync;
   readonly epoch: string;
@@ -135,6 +132,22 @@ export class EventStore {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+  subscribeDirectoryChanges(listener: (revision: number) => void): () => void {
+    this.directoryListeners.add(listener);
+    return () => {
+      this.directoryListeners.delete(listener);
+    };
+  }
+  private notifyDirectory(revision: number) {
+    if (!this.directoryListeners.size) return;
+    for (const listener of [...this.directoryListeners]) {
+      try {
+        listener(revision);
+      } catch {
+        /* Isolate listener failures from durable directory updates. */
+      }
+    }
   }
   private notify(rows: readonly StoredEventRow[]) {
     if (!rows.length || !this.listeners.size) return;
@@ -316,12 +329,20 @@ export class EventStore {
       ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
     this.bumpDirectory();
   }
-  notifyDirectoryChange() {
-    this.bumpDirectory();
+  notifyDirectoryChange(): number {
+    return this.bumpDirectory();
   }
-  private bumpDirectory() {
-    this.db.exec(`INSERT INTO event_settings VALUES('directory_revision','1')
-      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`);
+  private bumpDirectory(): number {
+    const row = this.db
+      .prepare(
+        `INSERT INTO event_settings VALUES('directory_revision','1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1 RETURNING value`,
+      )
+      .get();
+    const revision = Number(row?.value ?? 0);
+    if (this.pendingNotifications) this.pendingDirectoryRevision = revision;
+    else this.notifyDirectory(revision);
+    return revision;
   }
   nativeText(session: Scope, sample: NativeLiveText) {
     this.transaction(() => {
@@ -330,14 +351,23 @@ export class EventStore {
       const previous = this.db
         .prepare('SELECT * FROM live_items WHERE session=? AND turn=? AND item=?')
         .get(...args) as LiveItem | undefined;
-      if (previous) {
-        const upgradeToFullPrefix = fromStart && !previous.from_start;
-        // Two mid-item subscriptions have no common offset. Keep the selected
-        // observation unless a connection can prove the prefix from the start.
-        const sameOrigin = previous.observer === observerId || (fromStart && !!previous.from_start);
-        if (!upgradeToFullPrefix && (!sameOrigin || previous.text.startsWith(text))) return;
-        if (!upgradeToFullPrefix && !text.startsWith(previous.text))
-          throw new Error('Native text prefix diverged for the same turn and item');
+      if (
+        evaluateNativeTextUpdate(
+          previous
+            ? {
+                turn: previous.turn,
+                item: previous.item,
+                observer: previous.observer,
+                fromStart: Boolean(previous.from_start),
+                text: previous.text,
+                at: previous.at,
+                phase: previous.phase,
+              }
+            : undefined,
+          sample,
+        ) === 'skip'
+      ) {
+        return;
       }
       this.db
         .prepare(
@@ -461,15 +491,26 @@ export class EventStore {
   private transaction<T>(work: () => T, write = true): T {
     this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
     const batch = write ? ([] as StoredEventRow[]) : null;
-    if (batch) this.pendingNotifications = batch;
+    if (batch) {
+      this.pendingNotifications = batch;
+      this.pendingDirectoryRevision = undefined;
+    }
     try {
       const result = work();
       this.db.exec('COMMIT');
-      if (batch) this.pendingNotifications = null;
+      const dirRev = this.pendingDirectoryRevision;
+      if (batch) {
+        this.pendingNotifications = null;
+        this.pendingDirectoryRevision = undefined;
+      }
       if (batch?.length) this.notify(batch);
+      if (dirRev !== undefined) this.notifyDirectory(dirRev);
       return result;
     } catch (err) {
-      if (batch) this.pendingNotifications = null;
+      if (batch) {
+        this.pendingNotifications = null;
+        this.pendingDirectoryRevision = undefined;
+      }
       this.db.exec('ROLLBACK');
       throw err;
     }
@@ -501,23 +542,10 @@ export class EventStore {
       payload?: Record<string, unknown>;
     },
   ): PierEvent {
-    if (!/^[a-z][a-z0-9._-]{0,127}$/.test(input.type)) {
-      throw new Error('Invalid plugin event type: ' + input.type);
-    }
+    const body = buildPluginEventBody(pluginId, input);
     return this.transaction(() => {
       const at = new Date().toISOString();
-      const eventId = randomUUID();
       const sessionId = input.sessionId?.trim() ?? '';
-      const fullType = `plugin.${pluginId}.${input.type}` as EventKind;
-      const body = {
-        eventId,
-        type: fullType,
-        source: 'plugin' as const,
-        pluginId,
-        ...(input.resourceId && { resourceId: input.resourceId }),
-        ...(input.ownerId && { ownerId: input.ownerId }),
-        ...(input.payload && { payload: input.payload }),
-      };
       const result = this.db
         .prepare('INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)')
         .run(sessionId, pluginId, '', at, JSON.stringify(body));
@@ -834,20 +862,22 @@ export class EventStore {
       if (!session.device && this.saveSummary(session)) this.bumpCatalog();
       const signature = summaryHash(session);
       this.announceSummary(session, observed, signature);
-      const caps = hash([
+      const caps = detailCapabilitiesHash({
+        session,
+        messages,
         access,
-        Boolean(canReview),
-        ...(pendingQuestions?.length ? [['questions', pendingQuestions]] : []),
-        ...(steerableTurnId || queueableTurnId || queuedMessages?.length
-          ? [['delivery', steerableTurnId, queueableTurnId, queuedMessages]]
-          : []),
-        ...(interruptibleTurnId ? [interruptibleTurnId] : []),
-        ...(acceptsImages ? [true] : []),
-        ...(canConfigureReply ? ['configure-reply'] : []),
-        ...(replySelection ? [replySelection.model ?? null, replySelection.effort ?? null] : []),
-        ...(lastReplyModel ? [['last-reply-model', lastReplyModel]] : []),
-        ...(resumesOnSend ? ['resume-on-send'] : []),
-      ]);
+        canReview,
+        pendingQuestions,
+        steerableTurnId,
+        queueableTurnId,
+        queuedMessages,
+        interruptibleTurnId,
+        acceptsImages,
+        canConfigureReply,
+        replySelection,
+        lastReplyModel,
+        resumesOnSend,
+      });
       const priorCaps = this.db
         .prepare('SELECT digest FROM capabilities WHERE session=?')
         .get(session.id);
@@ -858,18 +888,7 @@ export class EventStore {
       }
       let priorMarks;
       if (history) {
-        const ids = history.turns.map(({ id }) => id);
-        const inventory = new Set(ids),
-          read = new Set(history.readTurns);
-        if (
-          inventory.size !== ids.length ||
-          read.size !== history.readTurns.length ||
-          history.readTurns.some((id) => !inventory.has(id)) ||
-          work?.changedTurns.some((id) => inventory.has(id) && !read.has(id)) ||
-          messages.some(({ turnId }) => !turnId || !read.has(turnId)) ||
-          ((!work?.checkpoint || work.rewritten) && read.size !== inventory.size)
-        )
-          throw new Error('Inconsistent native transcript coverage');
+        const ids = validateHistoryCoverage(messages, history, work);
         // Missing messages are removals only inside a hydrated turn or a turn absent from the native inventory.
         priorMarks = this.db
           .prepare(
@@ -980,6 +999,24 @@ export class EventStore {
           observedAt: String(row.at),
         } as PierEvent,
       }));
+  }
+  async withCollectorLock<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }> {
+    try {
+      this.collectorLock.exec('BEGIN IMMEDIATE');
+    } catch (error) {
+      if (error instanceof Error && 'errcode' in error && error.errcode === 5) {
+        return { acquired: false };
+      }
+      throw error;
+    }
+    try {
+      const value = await fn();
+      return { acquired: true, value };
+    } finally {
+      this.collectorLock.exec('ROLLBACK');
+    }
   }
   ping(): boolean {
     if (this.closed) return false;

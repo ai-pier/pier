@@ -26,6 +26,8 @@ import {
   type UsageTimeseriesQuery,
 } from './model.ts';
 import { UsageStore } from './store.ts';
+import { PostgresUsageStore } from './store-postgres.ts';
+import type { UsageStoreLike } from './store-types.ts';
 import { usageTools } from './tools.ts';
 
 type RawFilterQuery = {
@@ -231,17 +233,24 @@ function resolvePluginOptions(
   };
 }
 
-export function registerUsageServer(
+export async function registerUsageServer(
   host: PierPluginServerHost,
   directOptions: UsagePluginOptions = {},
-): {
-  store: UsageStore;
+): Promise<{
+  store: UsageStoreLike;
   collector: UsageCollector;
   federation: UsageFederationSync;
   close(): Promise<void>;
-} {
+}> {
   const options = resolvePluginOptions(host, directOptions);
-  const store = new UsageStore(host.stateDir);
+  let store: UsageStoreLike;
+  if (host.database) {
+    const pgStore = new PostgresUsageStore(host.database);
+    await pgStore.init();
+    store = pgStore;
+  } else {
+    store = new UsageStore(host.stateDir);
+  }
   const collector = new UsageCollector(host, store, options);
   const federation = new UsageFederationSync(host, store, options);
 
@@ -330,7 +339,7 @@ export function registerUsageServer(
             ...(req.query.groupBy && { groupBy: req.query.groupBy as UsageGroupBy }),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
           };
-          return store.querySummary(query, {
+          return await store.querySummary(query, {
             visibleSessionIds: scope.visibleSessionIds,
             providersById: ctx.providersById,
             devicesById: ctx.devicesById,
@@ -356,7 +365,7 @@ export function registerUsageServer(
             ...(req.query.groupBy && { groupBy: req.query.groupBy as UsageGroupBy }),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
           };
-          const sum = store.querySummary(query, {
+          const sum = await store.querySummary(query, {
             visibleSessionIds: scope.visibleSessionIds,
             providersById: ctx.providersById,
             devicesById: ctx.devicesById,
@@ -393,7 +402,7 @@ export function registerUsageServer(
             ...(req.query.splitBy && { splitBy: req.query.splitBy as UsageSplitBy }),
             includeHeatmap: parseBool(req.query.includeHeatmap, true),
           };
-          return store.queryTimeseries(query, {
+          return await store.queryTimeseries(query, {
             visibleSessionIds: scope.visibleSessionIds,
             providersById: ctx.providersById,
             devicesById: ctx.devicesById,
@@ -418,7 +427,7 @@ export function registerUsageServer(
             ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
           };
-          return store.querySessions(query, {
+          return await store.querySessions(query, {
             visibleSessionIds: scope.visibleSessionIds,
             providersById: ctx.providersById,
             devicesById: ctx.devicesById,
@@ -457,7 +466,7 @@ export function registerUsageServer(
             visibleSessionIds: principal.role === 'admin' ? undefined : [req.params.sessionId],
             localDeviceId: localDevice.id,
           });
-          return store.querySession(req.params.sessionId, {
+          return await store.querySession(req.params.sessionId, {
             includeSubagents: parseBool(req.query.includeSubagents, true),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
             ...(normalizedDevice && { device: normalizedDevice }),
@@ -478,7 +487,7 @@ export function registerUsageServer(
             refresh,
             device: req.query?.device,
           });
-          return store.queryChannels({
+          return await store.queryChannels({
             visibleSessionIds: scope.visibleSessionIds,
             providersById: ctx.providersById,
             ...(ctx.normalizedDevice && { device: ctx.normalizedDevice }),
@@ -522,7 +531,7 @@ export function registerUsageServer(
           };
 
           if (view === 'calls') {
-            const calls = store.queryCallsForExport(
+            const calls = await store.queryCallsForExport(
               query,
               {
                 visibleSessionIds: scope.visibleSessionIds,
@@ -551,7 +560,7 @@ export function registerUsageServer(
               });
           }
 
-          const summary = store.querySummary(query, {
+          const summary = await store.querySummary(query, {
             visibleSessionIds: scope.visibleSessionIds,
             providersById: ctx.providersById,
             devicesById: ctx.devicesById,
@@ -592,13 +601,13 @@ export function registerUsageServer(
           const [localRes, federatedRes] = await Promise.all([
             shouldScanLocal
               ? collector.scan({ full })
-              : Promise.resolve({
+              : (async () => ({
                   scannedFiles: 0,
                   updatedFiles: 0,
                   callsUpserted: 0,
                   durationMs: 0,
-                  lastScanAt: store.getMeta('last_scan_at') ?? new Date().toISOString(),
-                }),
+                  lastScanAt: (await store.getMeta('last_scan_at')) ?? new Date().toISOString(),
+                }))(),
             shouldSyncRemote
               ? federation.syncDevices({
                   force: true,
@@ -631,7 +640,7 @@ export function registerUsageServer(
     async close() {
       await federation.close();
       await collector.close();
-      store.close();
+      await store.close();
     },
   };
 }

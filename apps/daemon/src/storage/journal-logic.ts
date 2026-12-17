@@ -9,7 +9,7 @@ import type {
   SessionVisibility,
   ShareMode,
 } from '@ai-pier/core';
-import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
+import { isPermissionModeWithinCeiling, PierError, sessionTitleLimits } from '@ai-pier/core';
 import type {
   JournalDispatchScope,
   SessionIsolationMetadata,
@@ -44,6 +44,7 @@ export const MAX_PASSWORD_ATTEMPTS = 20;
 export const GENERATED_PASSWORD_KEY = 'generated-password-verifier';
 export const ACCESS_LINK_PATTERN = '^[A-Za-z0-9_-]{43}$';
 export const TOKEN_43_REGEX = /^[A-Za-z0-9_-]{43}$/;
+export const SESSION_TITLE_MAX_CHARS = sessionTitleLimits.maxChars;
 
 export function hashSecret(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -134,6 +135,31 @@ export function normalizeSessionIsolationInput(
     ...(delegatedOwnerId && { delegatedOwnerId }),
     updatedAt: nowIso,
   };
+}
+
+export function normalizeSessionTitleInput(
+  sessionId: string,
+  title: string | null,
+): { id: string; title: string | null } {
+  const id = sessionId.trim();
+  if (!id) throw new PierError('invalid_request', '会话标识不能为空。', 400);
+  if (title === null) return { id, title: null };
+  if (typeof title !== 'string') {
+    throw new PierError('invalid_request', '会话标题必须是字符串或 null。', 400);
+  }
+  const normalized = title
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return { id, title: null };
+  if (normalized.length > SESSION_TITLE_MAX_CHARS) {
+    throw new PierError(
+      'invalid_request',
+      `会话标题不能超过 ${SESSION_TITLE_MAX_CHARS} 个字符。`,
+      400,
+    );
+  }
+  return { id, title: normalized };
 }
 
 export function mapSessionIsolationRow(row: {
@@ -256,6 +282,7 @@ export function computeDispatchDigest(text: string, scope: JournalDispatchScope)
       ...(scope.creation ? ['create', scope.cwd] : []),
       ...(scope.sourceSession ? ['fork', scope.sourceSession] : []),
       ...(scope.pierMcp ? [scope.pierMcp] : []),
+      ...(scope.restrictedPluginId ? ['plugin', scope.restrictedPluginId] : []),
       ...(scope.images?.length ? [scope.images] : []),
       ...(scope.settings
         ? [

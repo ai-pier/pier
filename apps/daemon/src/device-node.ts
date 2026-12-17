@@ -16,7 +16,8 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { z } from 'zod';
-import { asDevicesStorage, asJournalStorage } from './storage/sqlite.ts';
+import { asDevicesStorage, asEventStorage, asJournalStorage } from './storage/sqlite.ts';
+import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
 import type {
   DevicesStorage,
   DevicesStoreInput,
@@ -25,7 +26,6 @@ import type {
 } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
-import type { EventStore } from './event-store.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import { pinnedAgent } from './device-tls.ts';
 import type { AgentToolCall } from './agent-tools.ts';
@@ -82,7 +82,7 @@ export class DeviceNode {
   private socket?: WebSocket;
   private rpc?: MessageConnection;
   private timer?: NodeJS.Timeout;
-  private events?: EventStore;
+  private events?: EventStorage;
   private directory?: SessionDirectory;
   private eventTimer?: NodeJS.Timeout;
   private cursor = 0;
@@ -159,8 +159,8 @@ export class DeviceNode {
     }
     this.activeStreams.clear();
   }
-  bindEvents(events: EventStore, directory: SessionDirectory) {
-    this.events = events;
+  bindEvents(events: EventStoreInput, directory: SessionDirectory) {
+    this.events = asEventStorage(events);
     this.directory = directory;
   }
   status() {
@@ -236,7 +236,7 @@ export class DeviceNode {
     this.cursor = await this.store.eventCursor(
       hub.id,
       this.events.epoch,
-      this.events.bounds().last,
+      (await this.events.bounds()).last,
     );
     await this.connect();
   }
@@ -342,7 +342,7 @@ export class DeviceNode {
       return;
     this.pumping = true;
     try {
-      const { head, reset, rows: page } = events.replay(this.cursor);
+      const { head, reset, rows: page } = await events.replay(this.cursor);
       if (this.cursor > head) throw new Error('Device event history moved backwards');
       if (reset !== undefined) {
         const catalog = await directory.local();
@@ -359,7 +359,7 @@ export class DeviceNode {
           (row) =>
             row.event.source !== 'plugin' && localSessionId.safeParse(row.event.sessionId).success,
         );
-        const catalog = events.catalogAfter(this.catalogRevision);
+        const catalog = await events.catalogAfter(this.catalogRevision);
         if (catalog) {
           const latest = directory.scoped(catalog);
           await rpc.sendRequest('catalog', latest.list);
@@ -662,7 +662,7 @@ export class DeviceNode {
     serve('live', session, async (p) => {
       if (!this.events) throw new Error('The node event store is required');
       await this.service.authorize(p.id);
-      return this.events.readLive(p.id);
+      return await this.events.readLive(p.id);
     });
     serve('models', session, async (p) => this.service.replyModels(p.id));
     serve('permissions', session, async (p) => this.service.sessionPermissionModes(p.id));
@@ -779,7 +779,7 @@ export class DeviceNode {
           p.requestId,
           () =>
             prepared.deliver((forkedId, update) => {
-              this.events?.stream(
+              void this.events?.stream(
                 { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },
                 p.requestId,
                 update,
@@ -881,13 +881,13 @@ export class DeviceNode {
           p.text,
           p.requestId,
           () =>
-            prepared.deliver((update) =>
-              events.stream(
+            prepared.deliver((update) => {
+              void events.stream(
                 { id: p.id, cwd: prepared.cwd, agent: prepared.agent },
                 p.requestId,
                 update,
-              ),
-            ),
+              );
+            }),
           {
             cwd: prepared.cwd,
             kind: 'message',

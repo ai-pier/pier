@@ -5,6 +5,12 @@ export const bundledPluginDisplay = {
     zh: '多级事项分组、共享记忆与多主控调度。',
     en: 'Group sessions, share inherited memory and coordinate work.',
   },
+  'matters-next': {
+    name: 'Matters Next',
+    icon: 'layers',
+    zh: '按事项派发对话、共享记忆并逐轮验收成果。',
+    en: 'Delegate sessions, share memory and review each round of work.',
+  },
   terminal: {
     name: 'Terminal',
     icon: 'terminal',

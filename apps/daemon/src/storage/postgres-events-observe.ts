@@ -1,0 +1,429 @@
+import type {
+  Activity,
+  Agent,
+  CatalogScan,
+  Detail,
+  HistoryObservation,
+  ObservedTurn,
+  Session,
+  SessionList,
+} from '@ai-pier/core';
+import {
+  detailCapabilitiesHash,
+  EVENT_RETENTION_LIMIT,
+  eventHash,
+  isWorkingActivityState,
+  sessionSummaryHash,
+  TOOL_STATUS_EVENTS,
+  validateHistoryCoverage,
+  type StoredObservedSession,
+} from './event-logic.ts';
+import type { EventSessionScope, ObservationWork } from './event-types.ts';
+import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
+import type { SqlExecutor } from './types.ts';
+
+type ObservedRow = {
+  id: string;
+  cwd: string;
+  agent: Agent;
+  summary: string;
+  state: string;
+  seen: boolean;
+  pending: boolean;
+  fresh: boolean;
+};
+
+type MarkRow = {
+  id: string;
+  digest: string;
+  status: string | null;
+  turn_id: string | null;
+};
+
+function mapObserved(row: ObservedRow): StoredObservedSession {
+  return {
+    id: row.id,
+    cwd: row.cwd,
+    agent: row.agent,
+    summary: row.summary,
+    state: row.state,
+    seen: Boolean(row.seen),
+    pending: Boolean(row.pending),
+    fresh: Boolean(row.fresh),
+  };
+}
+
+/**
+ * PostgreSQL catalog reconciliation, history checkpoints, and observed session diffing
+ * (`catalog`, `detail`, `historyWork`, `alignSourceAgents`, `trackedScope`, `known`, `pending`).
+ */
+export abstract class PostgresEventObserverStorage extends PostgresEventLiveStorage {
+  async trackedScope(id: string): Promise<EventSessionScope | undefined> {
+    const res = await this.runner.query<EventSessionScope>(
+      `SELECT id, cwd, agent FROM ${this.tables.observed} WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0];
+  }
+
+  async alignSourceAgents(
+    sources: ReadonlyArray<{ prefix: string; agent: Agent }>,
+  ): Promise<number> {
+    return this.txWithNotifications(async (tx, batch) => {
+      let changed = 0;
+      for (const { prefix, agent } of sources) {
+        const prefixDot = prefix + '.';
+        const r1 = await tx.query(
+          `UPDATE ${this.tables.observed} SET agent = $1 WHERE LEFT(id, $2) = $3 AND agent <> $1`,
+          [agent, prefixDot.length, prefixDot],
+        );
+        const r2 = await tx.query(
+          `UPDATE ${this.tables.events} SET agent = $1 WHERE LEFT(session, $2) = $3 AND agent <> $1`,
+          [agent, prefixDot.length, prefixDot],
+        );
+        const r3 = await tx.query(
+          `UPDATE ${this.tables.localCatalog}
+              SET payload = jsonb_set(payload, '{agent}', to_jsonb($1::text))
+            WHERE LEFT(id, $2) = $3 AND COALESCE(payload->>'agent', '') <> $1`,
+          [agent, prefixDot.length, prefixDot],
+        );
+        changed += (r1.rowCount ?? 0) + (r2.rowCount ?? 0);
+        if (r3.rowCount) await this.bumpCatalogInTx(tx, batch);
+      }
+      return changed;
+    });
+  }
+
+  async queueHistory(id: string, turnId: string): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO ${this.tables.historyWork} (session, turn_id, revision)
+       SELECT id, $1, 1 FROM ${this.tables.observed} WHERE id = $2
+       ON CONFLICT (session, turn_id) DO UPDATE
+         SET revision = ${this.tables.historyWork}.revision + 1`,
+      [turnId, id],
+    );
+  }
+
+  async historyWork(id: string): Promise<ObservationWork> {
+    const cpRes = await this.runner.query<{ turns: string }>(
+      `SELECT turns FROM ${this.tables.historyCheckpoints} WHERE session = $1`,
+      [id],
+    );
+    const pendingRes = await this.runner.query<{ turn_id: string; revision: number | string }>(
+      `SELECT turn_id, revision FROM ${this.tables.historyWork} WHERE session = $1`,
+      [id],
+    );
+    const pending = pendingRes.rows.map((r) => ({
+      turnId: r.turn_id,
+      revision: Number(r.revision),
+    }));
+    const checkpoint = cpRes.rows[0]
+      ? (JSON.parse(cpRes.rows[0].turns) as ObservedTurn[])
+      : undefined;
+    return {
+      checkpoint,
+      changedTurns: pending.map(({ turnId }) => turnId).filter(Boolean),
+      rewritten: pending.some(({ turnId }) => !turnId),
+      pending,
+    };
+  }
+
+  protected async announceSummaryInTx(
+    tx: SqlExecutor,
+    batch: TxNotificationBatch,
+    session: Session,
+    old: StoredObservedSession | undefined,
+    signature: string,
+  ): Promise<void> {
+    const activity = session.activity;
+    if (!old) {
+      await this.emitInTx(tx, batch, session, { type: 'session.discovered', activity });
+      return;
+    }
+    if (old.state !== activity.state) {
+      await this.emitInTx(tx, batch, session, {
+        type: 'session.activity',
+        activity,
+        previousState: old.state as Activity['state'],
+      });
+    }
+    if (old.summary !== signature) {
+      await this.emitInTx(tx, batch, session, { type: 'session.updated' });
+    }
+  }
+
+  async catalog(
+    list: SessionList,
+    visible: (id: string, cwd: string) => boolean,
+    agents: Agent[],
+    scan?: { mode: CatalogScan; request: number },
+  ): Promise<void> {
+    await this.txWithNotifications(async (tx, batch) => {
+      const issuesRes = await tx.query(
+        `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_issues', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+         WHERE ${this.tables.settings}.value <> EXCLUDED.value`,
+        [JSON.stringify(list.issues)],
+      );
+      let changed = issuesRes.rowCount ?? 0;
+      const prevRes = await tx.query<ObservedRow>(
+        `SELECT id, cwd, agent, summary, state, seen, pending, fresh
+           FROM ${this.tables.observed}
+          WHERE LEFT(id, 7) <> 'device.'`,
+      );
+      const previous = new Map(prevRes.rows.map((r) => [r.id, mapObserved(r)]));
+      const sourcesRes = await tx.query<{ agent: string }>(
+        `SELECT agent FROM ${this.tables.sources}`,
+      );
+      const known = new Set(sourcesRes.rows.map((r) => r.agent));
+      const healthy = agents.filter((a) => !list.issues.some((i) => i.agent === a));
+
+      for (const s of list.sessions) {
+        changed += await this.saveSummaryInTx(tx, s);
+        const old = previous.get(s.id);
+        previous.delete(s.id);
+        const signature = sessionSummaryHash(s);
+        const activity = s.activity;
+        const fresh = !old && known.has(s.agent);
+        await this.announceSummaryInTx(tx, batch, s, old, signature);
+        const pending = Boolean(
+          fresh ||
+          isWorkingActivityState(activity.state) ||
+          (old && (old.summary !== signature || old.state !== activity.state)),
+        );
+        await tx.query(
+          `INSERT INTO ${this.tables.observed} (id, cwd, agent, summary, state, pending, fresh)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (id) DO UPDATE SET
+             cwd = EXCLUDED.cwd,
+             summary = EXCLUDED.summary,
+             state = EXCLUDED.state,
+             pending = (${this.tables.observed}.pending OR EXCLUDED.pending)`,
+          [s.id, s.cwd, s.agent, signature, activity.state, pending, fresh],
+        );
+      }
+
+      for (const s of previous.values()) {
+        if (!visible(s.id, s.cwd)) {
+          const delCat = await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE id = $1`, [
+            s.id,
+          ]);
+          changed += delCat.rowCount ?? 0;
+          await tx.query(`DELETE FROM ${this.tables.historyWork} WHERE session = $1`, [s.id]);
+          continue;
+        }
+        if (!healthy.includes(s.agent)) continue;
+        await this.emitInTx(tx, batch, s, { type: 'session.removed' });
+        await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1`, [s.id]);
+        await tx.query(`DELETE FROM ${this.tables.historyCheckpoints} WHERE session = $1`, [s.id]);
+        await tx.query(`DELETE FROM ${this.tables.historyWork} WHERE session = $1`, [s.id]);
+        await tx.query(`DELETE FROM ${this.tables.capabilities} WHERE session = $1`, [s.id]);
+        await tx.query(`DELETE FROM ${this.tables.observed} WHERE id = $1`, [s.id]);
+        await tx.query(`DELETE FROM ${this.tables.liveItems} WHERE session = $1`, [s.id]);
+        const delCat = await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE id = $1`, [
+          s.id,
+        ]);
+        changed += delCat.rowCount ?? 0;
+      }
+
+      for (const agent of healthy) {
+        await tx.query(
+          `INSERT INTO ${this.tables.sources} (agent) VALUES ($1) ON CONFLICT (agent) DO NOTHING`,
+          [agent],
+        );
+      }
+      const publishedAt = new Date();
+      await tx.query(
+        `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_observed_at', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [publishedAt.toISOString()],
+      );
+      if (scan?.mode === 'reconcile') {
+        await tx.query(
+          `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_completed', $1)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [String(scan.request)],
+        );
+        await tx.query(
+          `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_reconciled_at', $1)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [String(publishedAt.getTime())],
+        );
+      }
+      if (changed) await this.bumpCatalogInTx(tx, batch);
+      await tx.query(
+        `DELETE FROM ${this.tables.events}
+          WHERE id <= (SELECT MAX(id) - $1 FROM ${this.tables.events})`,
+        [EVENT_RETENTION_LIMIT],
+      );
+    });
+  }
+
+  async known(id: string): Promise<boolean> {
+    const res = await this.runner.query<{ ok: number }>(
+      `SELECT 1 AS ok FROM ${this.tables.observed} WHERE id = $1`,
+      [id],
+    );
+    return res.rows.length > 0;
+  }
+
+  async pending(): Promise<string[]> {
+    const res = await this.runner.query<{ id: string }>(
+      `SELECT id FROM ${this.tables.observed} WHERE pending = TRUE
+       UNION
+       SELECT w.session AS id
+         FROM ${this.tables.historyWork} w
+         JOIN ${this.tables.observed} o ON o.id = w.session
+       ORDER BY id ASC`,
+    );
+    return res.rows.map((r) => r.id);
+  }
+
+  async detail(
+    detail: Detail,
+    history?: HistoryObservation,
+    work?: ObservationWork,
+  ): Promise<void> {
+    const { session, messages } = detail;
+    await this.txWithNotifications(async (tx, batch) => {
+      const obsRes = await tx.query<ObservedRow>(
+        `SELECT id, cwd, agent, summary, state, seen, pending, fresh
+           FROM ${this.tables.observed}
+          WHERE id = $1
+          FOR UPDATE`,
+        [session.id],
+      );
+      if (!obsRes.rows[0]) return;
+      const observed = mapObserved(obsRes.rows[0]);
+      const activity = session.activity;
+      if (!session.device && (await this.saveSummaryInTx(tx, session))) {
+        await this.bumpCatalogInTx(tx, batch);
+      }
+      const signature = sessionSummaryHash(session);
+      await this.announceSummaryInTx(tx, batch, session, observed, signature);
+
+      const caps = detailCapabilitiesHash(detail);
+      const capRes = await tx.query<{ digest: string }>(
+        `SELECT digest FROM ${this.tables.capabilities} WHERE session = $1`,
+        [session.id],
+      );
+      if (capRes.rows[0]?.digest !== caps) {
+        if (capRes.rows[0])
+          await this.emitInTx(tx, batch, session, { type: 'session.capabilities' });
+        await tx.query(
+          `INSERT INTO ${this.tables.capabilities} (session, digest) VALUES ($1, $2)
+           ON CONFLICT (session) DO UPDATE SET digest = EXCLUDED.digest`,
+          [session.id, caps],
+        );
+      }
+
+      let priorMarks: readonly MarkRow[];
+      if (history) {
+        const ids = validateHistoryCoverage(messages, history, work);
+        const marksRes = await tx.query<MarkRow>(
+          `SELECT id, digest, status, turn_id
+             FROM ${this.tables.marks}
+            WHERE session = $1
+              AND (
+                turn_id IS NULL
+                OR turn_id = ANY($2::text[])
+                OR NOT (turn_id = ANY($3::text[]))
+              )`,
+          [session.id, history.readTurns, ids],
+        );
+        priorMarks = marksRes.rows;
+        await tx.query(
+          `INSERT INTO ${this.tables.historyCheckpoints} (session, turns) VALUES ($1, $2)
+           ON CONFLICT (session) DO UPDATE SET turns = EXCLUDED.turns
+           WHERE ${this.tables.historyCheckpoints}.turns <> EXCLUDED.turns`,
+          [session.id, JSON.stringify(history.turns)],
+        );
+      } else {
+        const marksRes = await tx.query<MarkRow>(
+          `SELECT id, digest, status, turn_id FROM ${this.tables.marks} WHERE session = $1`,
+          [session.id],
+        );
+        priorMarks = marksRes.rows;
+        await tx.query(`DELETE FROM ${this.tables.historyCheckpoints} WHERE session = $1`, [
+          session.id,
+        ]);
+      }
+
+      const old = new Map(priorMarks.map((row) => [row.id, row]));
+      const announce = observed.seen || observed.fresh;
+      for (const m of messages) {
+        const before = old.get(m.id);
+        old.delete(m.id);
+        const digest = eventHash(m);
+        const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
+        const turnId = m.turnId ?? null;
+        if (before?.digest === digest) {
+          if (before.turn_id !== turnId) {
+            await tx.query(
+              `INSERT INTO ${this.tables.marks} (session, id, digest, status, turn_id)
+               VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT (session, id) DO UPDATE SET
+                 digest = EXCLUDED.digest, status = EXCLUDED.status, turn_id = EXCLUDED.turn_id`,
+              [session.id, m.id, digest, tool?.status ?? null, turnId],
+            );
+          }
+          continue;
+        }
+        if (announce || tool?.status === 'running') {
+          const type = tool
+            ? before?.status === tool.status
+              ? 'tool.updated'
+              : (TOOL_STATUS_EVENTS[tool.status] ?? 'tool.updated')
+            : before
+              ? 'message.updated'
+              : 'message.added';
+          await this.emitInTx(tx, batch, session, {
+            type,
+            messageId: m.id,
+            nativeType: m.nativeType,
+            turnId: m.turnId,
+            ...(tool && { tool: { name: tool.name, callId: tool.callId, status: tool.status } }),
+          });
+        }
+        await tx.query(
+          `INSERT INTO ${this.tables.marks} (session, id, digest, status, turn_id)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (session, id) DO UPDATE SET
+             digest = EXCLUDED.digest, status = EXCLUDED.status, turn_id = EXCLUDED.turn_id`,
+          [session.id, m.id, digest, tool?.status ?? null, turnId],
+        );
+      }
+
+      for (const [id, row] of old) {
+        await this.emitInTx(tx, batch, session, {
+          type: 'message.removed',
+          messageId: id,
+          ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+        });
+        await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1 AND id = $2`, [
+          session.id,
+          id,
+        ]);
+      }
+
+      const orderChanged = history?.turns.some(
+        ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
+      );
+      if (!observed.seen || work?.rewritten || orderChanged) {
+        await this.emitInTx(tx, batch, session, { type: 'transcript.changed' });
+      }
+      for (const { turnId, revision } of work?.pending ?? []) {
+        await tx.query(
+          `DELETE FROM ${this.tables.historyWork} WHERE session = $1 AND turn_id = $2 AND revision = $3`,
+          [session.id, turnId, revision],
+        );
+      }
+      await tx.query(
+        `UPDATE ${this.tables.observed}
+            SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1, cwd = $2, summary = $3
+          WHERE id = $4`,
+        [activity.state, session.cwd, signature, session.id],
+      );
+    });
+  }
+}

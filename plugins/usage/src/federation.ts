@@ -12,7 +12,7 @@ import {
   type UsageNodeDeltaResponse,
   type UsagePluginOptions,
 } from './model.ts';
-import type { StoredDeviceSyncState, UsageStore } from './store.ts';
+import type { StoredDeviceSyncState, UsageStoreLike } from './store-types.ts';
 
 export function qualifyRemoteCallKey(deviceId: string, rawCallKey: string): string {
   const prefix = `dev:${deviceId}:`;
@@ -116,7 +116,7 @@ async function runWithConcurrency<T, R>(
 
 export class UsageFederationSync {
   private readonly host: PierPluginServerHost;
-  private readonly store: UsageStore;
+  private readonly store: UsageStoreLike;
   private readonly options: UsagePluginOptions;
   private readonly syncIntervalMs: number;
   private readonly staleMs: number;
@@ -128,7 +128,7 @@ export class UsageFederationSync {
   private syncTimer?: ReturnType<typeof setInterval>;
   private closed = false;
 
-  constructor(host: PierPluginServerHost, store: UsageStore, options: UsagePluginOptions = {}) {
+  constructor(host: PierPluginServerHost, store: UsageStoreLike, options: UsagePluginOptions = {}) {
     this.host = host;
     this.store = store;
     this.options = options;
@@ -200,8 +200,8 @@ export class UsageFederationSync {
     }
   }
 
-  private isDeviceStale(deviceId: string, nowMs = Date.now()): boolean {
-    const prev = this.store.getDeviceSyncState(deviceId);
+  private async isDeviceStale(deviceId: string, nowMs = Date.now()): Promise<boolean> {
+    const prev = await this.store.getDeviceSyncState(deviceId);
     if (!prev?.lastSyncAt) return true;
     const lastMs = Date.parse(prev.lastSyncAt);
     if (!Number.isFinite(lastMs)) return true;
@@ -246,12 +246,12 @@ export class UsageFederationSync {
     },
   ): Promise<UsageDeviceSyncResult> {
     const started = performance.now();
-    const prev = this.store.getDeviceSyncState(device.id);
+    const prev = await this.store.getDeviceSyncState(device.id);
     const nowIso = new Date().toISOString();
 
     if (!device.online) {
       const status: UsageDeviceSyncStatus = prev?.lastSuccessAt ? 'offline_cached' : 'offline';
-      this.store.upsertDeviceSyncState({
+      await this.store.upsertDeviceSyncState({
         deviceId: device.id,
         deviceName: device.name,
         role: device.role,
@@ -284,7 +284,7 @@ export class UsageFederationSync {
     }
 
     if (!deviceHasUsagePlugin(device)) {
-      this.store.upsertDeviceSyncState({
+      await this.store.upsertDeviceSyncState({
         deviceId: device.id,
         deviceName: device.name,
         role: device.role,
@@ -392,7 +392,7 @@ export class UsageFederationSync {
           return rec;
         });
 
-        const upserted = this.store.upsertCalls(mapped);
+        const upserted = await this.store.upsertCalls(mapped);
         totalCallsUpserted += upserted;
 
         const prevCursor = cursor;
@@ -415,12 +415,12 @@ export class UsageFederationSync {
       }
 
       if (fullEpochReconcile && completedEpochStream) {
-        this.store.pruneDeviceCallsExcept(device.id, seenEpochCallKeys);
+        await this.store.pruneDeviceCallsExcept(device.id, seenEpochCallKeys);
       }
 
       const durationMs = Number((performance.now() - started).toFixed(2));
       const completedAt = new Date().toISOString();
-      this.store.upsertDeviceSyncState({
+      await this.store.upsertDeviceSyncState({
         deviceId: device.id,
         deviceName: device.name,
         role: device.role,
@@ -463,7 +463,7 @@ export class UsageFederationSync {
               : 'offline'
             : 'error';
       const failedAt = new Date().toISOString();
-      this.store.upsertDeviceSyncState({
+      await this.store.upsertDeviceSyncState({
         deviceId: device.id,
         deviceName: device.name,
         role: device.role,
@@ -517,11 +517,12 @@ export class UsageFederationSync {
     const remotes = visible.filter((d) => !d.local && (!opts.deviceId || d.id === opts.deviceId));
     const nowMs = Date.now();
 
-    const targets = remotes.filter((d) => {
-      if (!d.online) return true; // Keep offline_cached status fresh in DB (instant, zero RPC)
-      if (opts.force || opts.full) return true;
-      return this.isDeviceStale(d.id, nowMs);
-    });
+    const targets: PierPluginDeviceInfo[] = [];
+    for (const d of remotes) {
+      if (!d.online || opts.force || opts.full || (await this.isDeviceStale(d.id, nowMs))) {
+        targets.push(d);
+      }
+    }
 
     const results = await runWithConcurrency(
       targets,
@@ -537,7 +538,7 @@ export class UsageFederationSync {
 
     const syncedAt = new Date().toISOString();
     if (results.some((r) => r.status === 'synced')) {
-      this.store.setMeta('last_federated_sync_at', syncedAt);
+      await this.store.setMeta('last_federated_sync_at', syncedAt);
     }
 
     return {
@@ -572,8 +573,15 @@ export class UsageFederationSync {
     if (onlineRemotes.length === 0) return;
 
     const nowMs = Date.now();
-    const needsSync =
-      Boolean(opts.refresh) || onlineRemotes.some((d) => this.isDeviceStale(d.id, nowMs));
+    let needsSync = Boolean(opts.refresh);
+    if (!needsSync) {
+      for (const d of onlineRemotes) {
+        if (await this.isDeviceStale(d.id, nowMs)) {
+          needsSync = true;
+          break;
+        }
+      }
+    }
     if (!needsSync) return;
 
     const syncPromise = this.syncDevices({
@@ -616,14 +624,14 @@ export class UsageFederationSync {
   }> {
     const visible = await this.listVisibleDevices(opts.request);
     const storedStates = new Map<string, StoredDeviceSyncState>(
-      this.store.listDeviceSyncStates().map((s) => [s.deviceId, s]),
+      (await this.store.listDeviceSyncStates()).map((s) => [s.deviceId, s]),
     );
-    const totals30d = this.store.queryDevice30dTotals({
+    const totals30d = await this.store.queryDevice30dTotals({
       visibleSessionIds: opts.visibleSessionIds,
       nowMs: opts.nowMs,
     });
-    const localLastScanAt = this.store.getMeta('last_scan_at');
-    const lastFederatedSyncAt = this.store.getMeta('last_federated_sync_at');
+    const localLastScanAt = await this.store.getMeta('last_scan_at');
+    const lastFederatedSyncAt = await this.store.getMeta('last_federated_sync_at');
 
     const map = new Map<string, UsageDeviceStatus>();
     const isRestrictedUser = opts.visibleSessionIds !== undefined;
@@ -677,7 +685,7 @@ export class UsageFederationSync {
 
     // For admin view, surface any historical cached devices that still have stored usage rows.
     if (!isRestrictedUser) {
-      for (const deviceId of this.store.listHistoricalDeviceIds()) {
+      for (const deviceId of await this.store.listHistoricalDeviceIds()) {
         if (map.has(deviceId)) continue;
         // Avoid duplicating legacy 'local' row if the real local Hub device already covers it and 'local' has 0 rows.
         const t30 = totals30d.get(deviceId);

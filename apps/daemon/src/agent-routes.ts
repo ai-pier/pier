@@ -19,7 +19,8 @@ import {
   type WorkspaceDeviceSummary,
 } from '@ai-pier/core/agent-view';
 import type { PierService } from '@ai-pier/core/service';
-import type { EventStore } from './event-store.ts';
+import type { EventStoreInput } from './storage/event-types.ts';
+import { asEventStorage } from './storage/sqlite.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { MaybePromise } from './storage/types.ts';
 
@@ -84,7 +85,7 @@ export interface AgentReadScope {
 export function agentReadRoutes(
   api: FastifyInstance,
   service: PierService,
-  events: EventStore,
+  eventsInput: EventStoreInput,
   directory: SessionDirectory,
   center: Device,
   devices: () => MaybePromise<Device[]>,
@@ -92,6 +93,7 @@ export function agentReadRoutes(
   sanitizeDetail?: (req: FastifyRequest, detail: Detail) => MaybePromise<Detail>,
   scopeForRequest?: (req: FastifyRequest) => AgentReadScope | undefined,
 ) {
+  const events = asEventStorage(eventsInput);
   api.get('/workspace/devices', async (req, reply) => {
     if (await isPairedNode())
       throw new PierError(

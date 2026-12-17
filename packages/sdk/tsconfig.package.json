@@ -10,5 +10,5 @@
       "@ai-pier/core/*": ["../core/src/*.ts"]
     }
   },
-  "include": ["src/index.ts", "src/lifecycle.ts"]
+  "include": ["src/index.ts", "src/lifecycle.ts", "src/vite.ts"]
 }

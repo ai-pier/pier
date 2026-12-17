@@ -1,3 +1,4 @@
+import { SessionMcpCredentials } from '../journal.ts';
 import type { Operation, PierMcpAccess, Receipt, SessionMcpProvider } from '@ai-pier/core';
 import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
 import { accessTokenKey } from '@ai-pier/core/local';
@@ -13,6 +14,7 @@ import {
   mergeAttentionDismissals,
   normalizeSendFailure,
   normalizeSessionIsolationInput,
+  normalizeSessionTitleInput,
   parseAttentionDismissals,
   removeAttentionDismissals,
   resolveRecalledEntry,
@@ -36,6 +38,10 @@ import type {
 
 export class PostgresJournalStorage extends PostgresJournalAccess implements JournalStorage {
   readonly directory: string;
+  private credentials!: SessionMcpCredentials;
+  get sessionCredentials() {
+    return this.credentials;
+  }
   private _token?: string;
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
@@ -82,6 +88,20 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       native_id: string;
       provider_id: string;
     }>(`SELECT source, native_id, provider_id FROM ${this.tables.sessionProviders}`);
+    const restricted = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key LIKE 'mcp-session:%'`,
+    );
+    this.credentials = new SessionMcpCredentials(
+      this.token,
+      restricted.rows,
+      async (key, value) => {
+        await this.runner.query(
+          `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [key, value],
+        );
+      },
+    );
     this.mcpCache.clear();
     for (const row of mcpRes.rows) {
       this.mcpCache.set(`${row.source}\0${row.native_id}`, row.access);
@@ -109,7 +129,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
   }
 
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
-    return {
+    return this.sessionCredentials.wrap(source, {
       servers,
       access: (nativeId) => this.mcpCache.get(`${source}\0${nativeId}`),
       remember: (nativeId, access) => {
@@ -123,7 +143,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
           ),
         );
       },
-    };
+    });
   }
 
   sessionProviders(source: string): SessionProvidersHandle {
@@ -337,6 +357,46 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     return out;
   }
 
+  async setSessionTitle(sessionId: string, title: string | null): Promise<string | null> {
+    const normalized = normalizeSessionTitleInput(sessionId, title);
+    if (normalized.title === null) {
+      await this.runner.query(`DELETE FROM ${this.tables.sessionTitles} WHERE session_id = $1`, [
+        normalized.id,
+      ]);
+      return null;
+    }
+    await this.runner.query(
+      `INSERT INTO ${this.tables.sessionTitles} (session_id, title, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id) DO UPDATE
+         SET title = EXCLUDED.title,
+             updated_at = EXCLUDED.updated_at`,
+      [normalized.id, normalized.title, new Date().toISOString()],
+    );
+    return normalized.title;
+  }
+
+  async sessionTitle(sessionId: string): Promise<string | undefined> {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const res = await this.runner.query<{ title: string }>(
+      `SELECT title FROM ${this.tables.sessionTitles} WHERE session_id = $1`,
+      [id],
+    );
+    return res.rows[0]?.title;
+  }
+
+  async allSessionTitles(): Promise<Map<string, string>> {
+    const res = await this.runner.query<{ session_id: string; title: string }>(
+      `SELECT session_id, title FROM ${this.tables.sessionTitles}`,
+    );
+    const out = new Map<string, string>();
+    for (const row of res.rows) {
+      out.set(row.session_id, row.title);
+    }
+    return out;
+  }
+
   private async findSend(id: string): Promise<JournalSendEntry | undefined> {
     const res = await this.runner.query<JournalSendEntry & Record<string, unknown>>(
       `SELECT session, digest, state, result, cwd, kind, created FROM ${this.tables.sends} WHERE id = $1`,
@@ -421,7 +481,9 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
       // never starve the PostgreSQL connection pool.
       try {
-        receipt = await send();
+        receipt = scope.creation
+          ? await this.sessionCredentials.create(id, scope, send)
+          : await send();
       } catch (cause) {
         const error = normalizeSendFailure(cause);
         await this.runner.query(

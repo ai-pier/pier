@@ -13,6 +13,7 @@ import {
   type PierDirectoryPickerProps,
   type PierForkDialogClient,
   type PierForkDialogProps,
+  type PierForkMode,
   type PierLocale,
   type PierNewSessionDialogClient,
   type PierNewSessionDialogProps,
@@ -22,6 +23,7 @@ import {
   type PierShareDialogClient,
   type PierShareDialogProps,
   type PierShareTab,
+  type PierTheme,
 } from '@ai-pier/react';
 import type {
   AttentionItem,
@@ -31,6 +33,7 @@ import type {
   QuestionResponse,
   Receipt,
   SessionShare,
+  SessionVisibility,
 } from '@ai-pier/core';
 import { defineComponent, getCurrentInstance, h, toRaw, type PropType } from 'vue';
 import { wrapReactComponent } from './bridge.ts';
@@ -45,6 +48,7 @@ export type {
   PierDirectoryPickerProps,
   PierForkDialogClient,
   PierForkDialogProps,
+  PierForkMode,
   PierLocale,
   PierNewSessionDialogClient,
   PierNewSessionDialogProps,
@@ -54,6 +58,7 @@ export type {
   PierShareDialogClient,
   PierShareDialogProps,
   PierShareTab,
+  PierTheme,
 };
 
 const AttentionListView = wrapReactComponent(ReactPierAttentionList);
@@ -72,6 +77,7 @@ export const PierAttentionList = defineComponent({
     hubOrigin: String,
     token: String,
     fetch: Function as PropType<PierAttentionListProps['fetch']>,
+    theme: String as PropType<PierTheme>,
     sessionIds: Array as PropType<PierAttentionListProps['sessionIds']>,
     items: Array as PropType<PierAttentionListProps['items']>,
     selectedId: String,
@@ -83,17 +89,21 @@ export const PierAttentionList = defineComponent({
   },
   emits: {
     selectSession: (_sessionId: string, _item: AttentionItem) => true,
+    action: (_item: AttentionItem) => true,
     dismiss: (_item: AttentionItem) => true,
     error: (_error: Error) => true,
   },
   setup(props, { emit }) {
-    return () =>
-      h(AttentionListView, {
+    const instance = getCurrentInstance();
+    return () => {
+      const hasAction = Boolean(instance?.vnode.props?.onAction);
+      return h(AttentionListView, {
         client: props.client ? toRaw(props.client) : undefined,
         eventStream: props.eventStream ? toRaw(props.eventStream) : undefined,
         hubOrigin: props.hubOrigin,
         token: props.token,
         fetch: props.fetch,
+        theme: props.theme,
         sessionIds: props.sessionIds,
         items: props.items,
         selectedId: props.selectedId,
@@ -104,9 +114,11 @@ export const PierAttentionList = defineComponent({
         className: props.className,
         onSelectSession: (sessionId: string, item: AttentionItem) =>
           emit('selectSession', sessionId, item),
+        ...(hasAction && { onAction: (item: AttentionItem) => emit('action', item) }),
         onDismiss: (item: AttentionItem) => emit('dismiss', item),
         onError: (error: Error) => emit('error', error),
       } satisfies PierAttentionListProps);
+    };
   },
 });
 
@@ -118,6 +130,7 @@ export const PierDevicesPanel = defineComponent({
     hubOrigin: String,
     token: String,
     fetch: Function as PropType<PierDevicesPanelProps['fetch']>,
+    theme: String as PropType<PierTheme>,
     defaultOrigin: String,
     allowPairCode: { type: Boolean, default: true },
     allowRevoke: { type: Boolean, default: true },
@@ -141,6 +154,7 @@ export const PierDevicesPanel = defineComponent({
         hubOrigin: props.hubOrigin,
         token: props.token,
         fetch: props.fetch,
+        theme: props.theme,
         defaultOrigin: props.defaultOrigin,
         allowPairCode: props.allowPairCode,
         allowRevoke: props.allowRevoke,
@@ -204,6 +218,7 @@ export const PierNewSessionDialog = defineComponent({
     hubOrigin: String,
     token: String,
     fetch: Function as PropType<PierNewSessionDialogProps['fetch']>,
+    theme: String as PropType<PierTheme>,
     open: { type: Boolean, default: true },
     inline: { type: Boolean, default: false },
     initialDeviceId: String,
@@ -216,6 +231,7 @@ export const PierNewSessionDialog = defineComponent({
     sourceDeviceId: String,
     sessions: Array as PropType<PierNewSessionDialogProps['sessions']>,
     pluginData: Object as PropType<PierNewSessionDialogProps['pluginData']>,
+    maxPermissionMode: String,
     locale: { type: String as PropType<PierLocale>, default: 'zh' },
     className: String,
   },
@@ -233,6 +249,7 @@ export const PierNewSessionDialog = defineComponent({
         hubOrigin: props.hubOrigin,
         token: props.token,
         fetch: props.fetch,
+        theme: props.theme,
         open: props.open,
         inline: props.inline,
         initialDeviceId: props.initialDeviceId,
@@ -245,6 +262,7 @@ export const PierNewSessionDialog = defineComponent({
         sourceDeviceId: props.sourceDeviceId,
         sessions: props.sessions,
         pluginData: props.pluginData,
+        maxPermissionMode: props.maxPermissionMode,
         locale: props.locale,
         className: props.className,
         onCreated: (receipt: Receipt) => emit('created', receipt),
@@ -262,6 +280,7 @@ export const PierShareDialog = defineComponent({
     hubOrigin: String,
     token: String,
     fetch: Function as PropType<PierShareDialogProps['fetch']>,
+    theme: String as PropType<PierTheme>,
     sessionId: { type: String, required: true },
     sessionTitle: String,
     open: { type: Boolean, default: true },
@@ -288,6 +307,7 @@ export const PierShareDialog = defineComponent({
         hubOrigin: props.hubOrigin,
         token: props.token,
         fetch: props.fetch,
+        theme: props.theme,
         sessionId: props.sessionId,
         sessionTitle: props.sessionTitle,
         open: props.open,
@@ -314,6 +334,7 @@ export const PierForkDialog = defineComponent({
     hubOrigin: String,
     token: String,
     fetch: Function as PropType<PierForkDialogProps['fetch']>,
+    theme: String as PropType<PierTheme>,
     sessionId: { type: String, required: true },
     detail: Object as PropType<PierForkDialogProps['detail']>,
     open: { type: Boolean, default: true },
@@ -322,6 +343,12 @@ export const PierForkDialog = defineComponent({
     initialModel: String,
     initialPermissionMode: String,
     initialText: String,
+    defaultForkMode: { type: String as PropType<PierForkMode>, default: 'normal' },
+    allowReadOnlyFork: { type: Boolean, default: true },
+    readOnlyOnly: { type: Boolean, default: false },
+    visibility: String as PropType<SessionVisibility>,
+    ephemeral: { type: Boolean, default: undefined },
+    delegatedOwnerId: String,
     locale: { type: String as PropType<PierLocale>, default: 'zh' },
     className: String,
   },
@@ -339,6 +366,7 @@ export const PierForkDialog = defineComponent({
         hubOrigin: props.hubOrigin,
         token: props.token,
         fetch: props.fetch,
+        theme: props.theme,
         sessionId: props.sessionId,
         detail: props.detail,
         open: props.open,
@@ -347,6 +375,12 @@ export const PierForkDialog = defineComponent({
         initialModel: props.initialModel,
         initialPermissionMode: props.initialPermissionMode,
         initialText: props.initialText,
+        defaultForkMode: props.defaultForkMode,
+        allowReadOnlyFork: props.allowReadOnlyFork,
+        readOnlyOnly: props.readOnlyOnly,
+        visibility: props.visibility,
+        ephemeral: props.ephemeral,
+        delegatedOwnerId: props.delegatedOwnerId,
         locale: props.locale,
         className: props.className,
         onForked: (receipt: Receipt) => emit('forked', receipt),

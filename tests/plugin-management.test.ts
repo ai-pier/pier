@@ -16,6 +16,7 @@ import { PierService } from '../packages/core/src/service.ts';
 const root = '/api/plugin-management';
 const officialIds = [
   'matters',
+  'matters-next',
   'terminal',
   'preview',
   'usage',
@@ -59,7 +60,7 @@ async function fixture(t: TestContext) {
   return { state, file, env, journal, start };
 }
 
-test('all 10 official plugins install offline, serialize changes and take effect only at restart', async (t) => {
+test('compatible official plugins install offline, serialize changes and take effect only at restart', async (t) => {
   const { state, file, env, start } = await fixture(t);
   const request = await start();
   const before = (await request()).json();
@@ -72,29 +73,37 @@ test('all 10 official plugins install offline, serialize changes and take effect
     assert.ok(p.official && p.managed && !p.installed && !p.active);
     assert.ok(p.version && p.description && p.display?.icon && p.display?.zh && p.display?.en);
   }
-  const results = await Promise.all(officialIds.map((id) => request('/' + id + '/install')));
+  const compatible = officialIds.filter((id) => id !== 'matters-next');
+  const results = await Promise.all(compatible.map((id) => request('/' + id + '/install')));
   for (const result of results) {
     assert.equal(result.statusCode, 200, result.body);
     assert.equal(result.json().restartRequired, true);
   }
-  for (const p of (await request()).json().plugins) assert.ok(p.installed && !p.active);
+  for (const p of (await request()).json().plugins) {
+    assert.equal(p.installed, compatible.includes(p.id));
+    assert.equal(p.active, false);
+  }
   assert.deepEqual(
     (await loadServerPlugins(state, env)).map((p) => p.id).sort(),
-    [...officialIds].sort(),
+    [...compatible].sort(),
   );
   assert.equal((await request('/matters/install')).statusCode, 200);
-  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, officialIds.length);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).length, compatible.length);
   const restarted = await loadPluginHost(state, env);
   const running = await restarted.pluginManagement();
   assert.equal(running.restartRequired, false);
-  for (const p of running.plugins) assert.ok(p.installed && p.active && p.managed);
+  for (const p of running.plugins) {
+    assert.equal(p.installed, p.id !== 'matters-next');
+    assert.equal(p.active, p.installed);
+    assert.ok(p.managed);
+  }
   const removed = await restarted.pluginManagement({ id: 'terminal', action: 'remove' });
   const terminal = removed.plugins.find((p) => p.id === 'terminal');
   assert.ok(terminal?.active && !terminal.installed);
   assert.equal(removed.restartRequired, true);
   assert.deepEqual(
     (await loadServerPlugins(state, env)).map((p) => p.id).sort(),
-    officialIds.filter((id) => id !== 'terminal').sort(),
+    compatible.filter((id) => id !== 'terminal').sort(),
   );
 });
 

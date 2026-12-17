@@ -85,6 +85,26 @@ await pier.updateSessionSharePassword(sessionId, share.id, 'new-password');
 await pier.revokeSessionShare(sessionId, share.id);
 ```
 
+## Official Vite Plugin (`@ai-pier/sdk/vite`)
+
+One-line Vite configuration for QuickJS HTML sandbox assets (with strict CSP headers in dev/preview and automatic build emission), subpath reverse-proxy prefix adaptation, HTTP/SSE/WS dev proxy, and virtual style/runtime modules (`virtual:ai-pier/runtime`, `virtual:ai-pier/styles.css`):
+
+```ts
+import { defineConfig } from 'vite';
+import { pierHtmlRuntime } from '@ai-pier/sdk/vite';
+
+export default defineConfig({
+  base: '/console/',
+  plugins: [
+    pierHtmlRuntime({
+      outDir: 'pier-html',
+      proxy: { target: 'http://127.0.0.1:4477', prefix: '/pier-hub' },
+      styles: 'react', // or 'vue'
+    }),
+  ],
+});
+```
+
 ## Framework-Agnostic Lifecycle (`@ai-pier/sdk/lifecycle`)
 
 Pair `createPierLifecycle(source, queryClient, { scope })` with TanStack Query in React, Vue, or Node.js for coalesced SSE updates, windowed history pagination (`createPierHistoryView`), lazy tool-body hydration, and live delta merging. See [Architecture & Lifecycle](../../docs/architecture.md) and [Runnable Examples](../../examples/README.md).

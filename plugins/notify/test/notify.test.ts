@@ -237,6 +237,11 @@ async function createHarness(opts: HarnessOptions = {}) {
     async listDevices() {
       return [];
     },
+    async getWorkspaceRole() {
+      return workspace.role === 'node'
+        ? { role: 'node', ...(workspace.hubId && { hubId: workspace.hubId }) }
+        : { role: 'hub' };
+    },
     async callDevicePlugin() {
       throw new Error('Not used in notify tests');
     },
@@ -274,6 +279,8 @@ async function createHarness(opts: HarnessOptions = {}) {
     emitPluginEvent() {},
     onEvent: () => () => {},
     onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
+    readOperation: async () => undefined,
     onSessionCreated: () => () => {},
     registerCreatePromptContributor() {},
     registerSendPromptContributor() {},
@@ -1326,6 +1333,7 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
       return undefined;
     },
     listDevices: async () => [],
+    getWorkspaceRole: async () => ({ role: 'hub' }),
     callDevicePlugin: async () => {
       throw new Error('unused');
     },
@@ -1364,6 +1372,8 @@ test('Feishu question card callbacks (single-select, form validation, expiry), r
     },
     onEvent: () => () => {},
     onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
+    readOperation: async () => undefined,
     onSessionCreated: () => () => {},
     registerCreatePromptContributor() {},
     registerSendPromptContributor() {},
@@ -1664,6 +1674,7 @@ test('deferred startup reconcile prevents Fastify plugin boot deadlock when subs
       return undefined;
     },
     listDevices: async () => [],
+    getWorkspaceRole: async () => ({ role: 'hub' }),
     callDevicePlugin: async () => {
       throw new Error('unused');
     },
@@ -1684,6 +1695,8 @@ test('deferred startup reconcile prevents Fastify plugin boot deadlock when subs
     emitPluginEvent() {},
     onEvent: () => () => {},
     onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
+    readOperation: async () => undefined,
     onSessionCreated: () => () => {},
     registerCreatePromptContributor() {},
     registerSendPromptContributor() {},

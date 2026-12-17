@@ -180,20 +180,20 @@ test(
     assert.equal(originals.get(remoteWorker.nativeId)[0].text, '验收任务：' + input);
     assert.equal(originals.get(localWorker.nativeId)[0].text, '验收任务：' + input);
 
-    await page.getByRole('button', { name: '新建', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '新建会话' });
-    const device = dialog.getByRole('combobox', { name: '设备' });
+    await page.getByTestId('sidebar-new-chat').click();
+    const home = page.getByTestId('home-composer');
+    const device = home.getByRole('combobox', { name: '设备' });
     await device.click();
-    await dialog.locator(`[role="option"][data-value="${node.store.id}"]`).click();
-    await dialog.getByLabel('所选设备的工作目录').fill(root);
+    await page.locator(`[role="option"][data-value="${node.store.id}"]`).click();
+    await home.getByLabel('所选设备的工作目录').fill(root);
     const first = '远程新建协作会话';
-    await dialog.getByRole('textbox', { name: '首条消息' }).fill(first);
+    await home.getByRole('textbox', { name: '首条消息' }).fill(first);
     const post = page.waitForRequest(
       (request) =>
         new URL(request.url()).pathname === '/api/agent-tools' &&
         request.postDataJSON()?.tool === 'workspace_session_create',
     );
-    await dialog.getByRole('button', { name: '创建并发送' }).click();
+    await home.getByRole('button', { name: '创建并发送' }).click();
     const submission = (await post).postDataJSON().args;
     assert.equal(submission.agent, 'claude');
     await page.getByRole('heading', { name: first }).waitFor();

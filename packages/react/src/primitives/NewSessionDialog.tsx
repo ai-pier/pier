@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   findReplyModel,
+  isPermissionModeWithinCeiling,
   nativeProviderId,
   resolveInheritedPermissionMode,
   type Agent,
@@ -70,6 +71,8 @@ export interface PierNewSessionDialogProps extends PierConnectionProps<PierNewSe
   sessions?: readonly Session[];
   /** Optional opaque plugin metadata forwarded on session creation. */
   pluginData?: Record<string, unknown>;
+  /** Optional immutable server-enforced permission ceiling for newly created sessions. */
+  maxPermissionMode?: string;
   /** UI language (default `'zh'`). */
   locale?: PierLocale;
   /** Fired with the server receipt once the new session is created. */
@@ -107,6 +110,7 @@ export function PierNewSessionDialog({
   hubOrigin,
   token,
   fetch: customFetch,
+  theme,
   open = true,
   inline = false,
   initialDeviceId = '',
@@ -119,6 +123,7 @@ export function PierNewSessionDialog({
   sourceDeviceId,
   sessions: providedSessions,
   pluginData,
+  maxPermissionMode,
   locale = 'zh',
   onCreated,
   onClose,
@@ -200,19 +205,24 @@ export function PierNewSessionDialog({
         })
         .catch(() => {});
     }
-    if (!initialCwd && !deviceId) {
-      void client
-        .directories({ signal })
-        .then((dir) => {
-          if (!signal.aborted) {
-            setCwd((prev) => prev || dir.current || dir.home || '');
-          }
-        })
-        .catch(() => {});
-    }
 
     return () => controller.abort();
-  }, [open, client, providedSessions, initialCwd, deviceId]);
+  }, [open, client, providedSessions]);
+
+  // Populate default local working directory once when opened on local device without initialCwd.
+  useEffect(() => {
+    if (!open || initialCwd || deviceId) return;
+    const controller = new AbortController();
+    void client
+      .directories({ signal: controller.signal })
+      .then((dir) => {
+        if (!controller.signal.aborted) {
+          setCwd((prev) => prev || dir.current || dir.home || '');
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [open, client, initialCwd, deviceId]);
 
   const effectiveRemoteDevices = useMemo(
     () => remoteDevices.filter((d) => !localDeviceId || d.id !== localDeviceId),
@@ -349,14 +359,20 @@ export function PierNewSessionDialog({
     return () => controller.abort();
   }, [open, client, agent, cwd, deviceId, usingProxy, activeProviderId]);
 
+  const allowedPermissionModes = useMemo(() => {
+    const ceiling = maxPermissionMode?.trim();
+    if (!ceiling) return permissionModes;
+    return permissionModes.filter((pm) => isPermissionModeWithinCeiling(pm.id, ceiling));
+  }, [permissionModes, maxPermissionMode]);
+
   const inheritedPermissionMode = useMemo(() => {
     const seed = preferredPermissionMode ?? sourceSettings?.permissionMode;
-    if (!seed || !permissionModes.length) return undefined;
-    return resolveInheritedPermissionMode(seed, permissionModes);
-  }, [preferredPermissionMode, sourceSettings?.permissionMode, permissionModes]);
+    if (!seed || !allowedPermissionModes.length) return undefined;
+    return resolveInheritedPermissionMode(seed, allowedPermissionModes);
+  }, [preferredPermissionMode, sourceSettings?.permissionMode, allowedPermissionModes]);
 
   const effectivePermissionMode = permissionTouched ? permissionMode : inheritedPermissionMode;
-  const defaultPermission = permissionModes.find((m) => m.isDefault);
+  const defaultPermission = allowedPermissionModes.find((m) => m.isDefault);
 
   const models = modelCatalog?.models ?? [];
   const activeModel = findReplyModel(models, model || modelCatalog?.current?.model);
@@ -380,7 +396,7 @@ export function PierNewSessionDialog({
       setPermissionMode(undefined);
       return;
     }
-    const target = permissionModes.find((m) => m.id === nextId);
+    const target = allowedPermissionModes.find((m) => m.id === nextId);
     const currentEffective = effectivePermissionMode ?? defaultPermission?.id;
     if (requiresPermissionConfirmation(target, currentEffective)) {
       setPendingPermission(target ?? null);
@@ -422,6 +438,7 @@ export function PierNewSessionDialog({
           : await client.create(agent, cwd.trim(), text.trim(), requestId, {
               ...(settings && { settings }),
               ...(pluginData && { pluginData }),
+              ...(maxPermissionMode?.trim() && { maxPermissionMode: maxPermissionMode.trim() }),
             });
 
       setText('');
@@ -441,6 +458,7 @@ export function PierNewSessionDialog({
     <section
       data-pier-ui=""
       data-pier-primitive="new-session-dialog"
+      data-pier-theme={theme}
       role={inline ? 'region' : 'dialog'}
       aria-modal={inline ? undefined : true}
       aria-label={isEn ? 'New Session' : '新建会话'}
@@ -680,7 +698,7 @@ export function PierNewSessionDialog({
             </label>
           )}
 
-          {permissionModes.length > 0 && (
+          {allowedPermissionModes.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Permission Mode' : '权限模式'}</span>
               <select
@@ -699,7 +717,7 @@ export function PierNewSessionDialog({
                       ? 'Runtime default'
                       : '沿用运行时默认'}
                 </option>
-                {permissionModes.map((pm) => (
+                {allowedPermissionModes.map((pm) => (
                   <option key={pm.id} value={pm.id}>
                     {formatPermissionLabel(pm, pm.id, locale)}
                     {pm.requiresConfirmation ? (isEn ? ' (Elevated)' : '（高权限）') : ''}
@@ -773,6 +791,7 @@ export function PierNewSessionDialog({
   return (
     <div
       data-pier-ui=""
+      data-pier-theme={theme}
       className="pier-dialog-overlay"
       role="presentation"
       onClick={(e) => {

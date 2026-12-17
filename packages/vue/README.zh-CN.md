@@ -35,7 +35,7 @@ const selectedId = ref('');
 </template>
 ```
 
-`PierSessionEmbed` 与 React 版本对称支持按需开启 `enable-mentions`、`enable-images`、`enable-reply-controls`、`enable-delivery-controls`（运行中插话引导/排队待发切换与排队预览条）及 `enable-questions`（原生提问答题卡），并同步导出可独立复用的 `PierQuestionCard` 原语。
+`PierSessionEmbed` 与 React 版本对称支持按需开启 `enable-mentions`、`enable-images`、`enable-reply-controls`、`enable-delivery-controls`（运行中插话引导/排队待发切换与排队预览条）及 `enable-questions`（原生提问答题卡），并对称导出 `PierQuestionCard` 与 **5 个 Wave 3 独立嵌入式原语**：`PierAttentionList`、`PierDevicesPanel`、`PierNewSessionDialog`、`PierShareDialog`、`PierForkDialog`（含普通 Fork 与锁定只读上限的只读 Fork，均支持 `theme` 与 `locale`）。详见 [架构、接入与扩展](../../docs/integration.md#嵌入式原语矩阵react-19--vue-3-对称导出wave-3)。
 
 ## 自由组装：接入底层 `MessageFlow`
 
@@ -96,7 +96,7 @@ const extensions = createPierCards([
 
 `MessageBlock`、`MessageFlow` 和独立的 `PierCard` 共用扩展注册表。通过 `:extensions` 提供会话级配置，或用 `app.use(extensions)` 注册应用默认值。卡片数据仅包含类型、版本、文案和 JSON 数据。业务动作通过宿主的权限和命令入口执行。
 
-部署 HTML 预览资产时，Vite 项目推荐直接引入官方插件 `import { pierHtmlRuntimePlugin } from '@ai-pier/vue/vite'`（默认输出与 dev 挂载路径为 `pier-html`，支持 `{ outDir?: string; base?: string }`，dev/preview 自动附带严格 CSP 响应头，build 自动发射静态资产）；非 Vite 构建可用 `buildHtmlRuntime(publicRoot)` 复制打包产物。`MessageFlow`、`PierSessionEmbed` 与 `SubmissionPreview` 均支持 `:on-open-mention` 透传 `@session` 芯片点击事件。若应用从子路径或可信 CDN 提供静态资源，向 `MessageFlow`、`MessageBlock` 或 `HtmlPreview` 传入完整的 `htmlRuntimeAssets` 目录地址。跨域模式要求 CDN 支持 CORS，宿主 CSP 允许使用 Blob Worker。
+部署 HTML 预览资产与开发态反代时，Vite 项目推荐直接引入官方插件 `import { pierHtmlRuntime } from '@ai-pier/sdk/vite'`（同时由 `@ai-pier/vue/vite` 以 `pierHtmlRuntime` / `pierHtmlRuntimePlugin` 复出，支持 `outDir`、`base`、`proxy`、`styles: 'vue'` 与 `themeTokens`，dev/preview 自动附带严格 CSP 响应头，build 自动发射静态资产）；非 Vite 构建可用 `buildHtmlRuntime(publicRoot)` 复制打包产物。`MessageFlow`、`PierSessionEmbed` 与 `SubmissionPreview` 均支持 `:on-open-mention` 透传 `@session` 芯片点击事件。若应用从子路径或可信 CDN 提供静态资源，向 `MessageFlow`、`MessageBlock` 或 `HtmlPreview` 传入完整的 `htmlRuntimeAssets` 目录地址。跨域模式要求 CDN 支持 CORS，宿主 CSP 允许使用 Blob Worker。
 
 ## 附件和卡片
 

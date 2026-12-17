@@ -69,6 +69,7 @@ export {
   type RunningBarProps,
   type WorkDisclosureProps,
 } from './run-controls.ts';
+export { PlanDock, type PlanDockProps } from './PlanDock.ts';
 export {
   PierSessionPicker,
   PierSessionEmbed,
@@ -92,6 +93,7 @@ export {
   type PierDirectoryPickerProps,
   type PierForkDialogClient,
   type PierForkDialogProps,
+  type PierForkMode,
   type PierLocale,
   type PierNewSessionDialogClient,
   type PierNewSessionDialogProps,
@@ -101,4 +103,5 @@ export {
   type PierShareDialogClient,
   type PierShareDialogProps,
   type PierShareTab,
+  type PierTheme,
 } from './primitives.ts';

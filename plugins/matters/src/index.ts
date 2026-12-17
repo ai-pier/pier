@@ -62,10 +62,15 @@ import {
   type PierPluginServerHost,
   type PluginResourceAction,
 } from '@ai-pier/core/runtime';
+import { buildCoordinatorColdStartPrompt, coldStartLocales } from './cold-start.ts';
 import { RecursiveDelegationEngine } from './engine.ts';
 import { MattersStore, type MatterMemoryStore } from './store.ts';
+import { PostgresMatterMemoryStore, PostgresMattersStore } from './store-postgres.ts';
+import type { MatterMemoryStoreLike, MattersStoreLike } from './store-types.ts';
 
 export { MattersStore, SqliteMatterMemoryStore, type MatterMemoryStore } from './store.ts';
+export { PostgresMatterMemoryStore, PostgresMattersStore } from './store-postgres.ts';
+export type { MatterMemoryStoreLike, MattersStoreLike } from './store-types.ts';
 export { RecursiveDelegationEngine } from './engine.ts';
 
 const uuidParam = { type: 'string', minLength: 1, maxLength: 128 };
@@ -206,7 +211,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       entryFile: fileURLToPath(new URL('entry.js', webRoot)),
       cssFile: fileURLToPath(new URL('style.css', webRoot)),
     },
-    server(host) {
+    async server(host) {
       const unsubscribes: Array<() => void> = [];
       for (const tool of matterTools) host.registerAgentTool(tool);
       const coalesceMs = options.coalesceMs ?? host.options.coalesceMs;
@@ -215,7 +220,14 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         (typeof coalesceMs !== 'number' || !Number.isFinite(coalesceMs) || coalesceMs < 0)
       )
         throw new Error('Invalid coalesceMs');
-      const store = new MattersStore(host.stateDir, options.memoryStore);
+      let store: MattersStoreLike;
+      if (host.database) {
+        const pgStore = new PostgresMattersStore(host.database, options.memoryStore);
+        await pgStore.init();
+        store = pgStore;
+      } else {
+        store = new MattersStore(host.stateDir, options.memoryStore);
+      }
       const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
       const matterGrants = new WeakMap<object, MatterGrantSummary>();
 
@@ -259,12 +271,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         }
       }
 
-      function emitDelegationTransitionEvent(
+      async function emitDelegationTransitionEvent(
         type: 'delegation.escalated' | 'delegation.completed' | 'delegation.cancelled',
         delegation: MatterDelegation,
         extra?: Record<string, unknown>,
       ) {
-        const matter = store.getMatter(delegation.matterId);
+        const matter = await store.getMatter(delegation.matterId);
         host.emitPluginEvent({
           type,
           resourceId: delegation.id,
@@ -291,14 +303,14 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
       host.registerAttentionProvider(async (ctx) => {
-        const needingHuman = store.listDelegations({ statuses: ['needs-human'] });
+        const needingHuman = await store.listDelegations({ statuses: ['needs-human'] });
         const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
         const items: AttentionItem[] = [];
         for (const delegation of needingHuman) {
           if (filterSet && !filterSet.has(delegation.childSessionId)) {
             continue;
           }
-          const matter = store.getMatter(delegation.matterId);
+          const matter = await store.getMatter(delegation.matterId);
           if (!matter) continue;
           if (ctx.principal?.role === 'user') {
             const allowed = ctx.request
@@ -348,7 +360,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       host.registerCreatePromptContributor(async ({ text, pierMcp, pluginData, request }) => {
         const matterContext = readMatterContext(pluginData);
         if (!matterContext) return text;
-        const matter = store.requireMatter(matterContext.matterId);
+        const matter = await store.requireMatter(matterContext.matterId);
         if (request) {
           await assertMatterAccess(request, 'write', matter);
         }
@@ -359,8 +371,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           'collaborate'
         )
           return text;
-        const ancestors = store.ancestorChain(matter.id);
-        const memory = store.effectiveMemory(matter.id);
+        const ancestors = await store.ancestorChain(matter.id);
+        const memory = await store.effectiveMemory(matter.id);
         const memoryKeys = [
           ...memory.ancestors.flatMap((g) => g.entries.map((e) => e.key)),
           ...memory.own.map((e) => e.key),
@@ -380,26 +392,28 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
       // 2b. One-time lazy introduction for existing sessions explicitly switched to collaborate mode.
       //     Standalone & organize-only sessions return unmodified text with ZERO injection.
-      host.registerSendPromptContributor(({ sessionId, text, requestId, pierMcp }) => {
-        const binding = store.getBinding(sessionId);
+      host.registerSendPromptContributor(async ({ sessionId, text, requestId, pierMcp }) => {
+        const binding = await store.getBinding(sessionId);
         if (!binding || binding.contextMode !== 'collaborate') return { text };
-        const matter = store.getMatter(binding.matterId);
+        const matter = await store.getMatter(binding.matterId);
         if (!matter || matter.status !== 'active') return { text };
         const targetSig = `${binding.matterId}:${binding.role}`;
-        const intro = store.getIntroductionState(sessionId);
+        const intro = await store.getIntroductionState(sessionId);
         if (intro.signature === targetSig && intro.requestId !== requestId) {
           return { text };
         }
-        const ancestors = store.ancestorChain(matter.id);
-        const memory = store.effectiveMemory(matter.id);
+        const ancestors = await store.ancestorChain(matter.id);
+        const memory = await store.effectiveMemory(matter.id);
         const memoryKeys = [
           ...memory.ancestors.flatMap((g) => g.entries.map((e) => e.key)),
           ...memory.own.map((e) => e.key),
         ];
-        const openSupervised = store.listDelegations({
-          childSessionId: sessionId,
-          onlyOpen: true,
-        })[0];
+        const openSupervised = (
+          await store.listDelegations({
+            childSessionId: sessionId,
+            onlyOpen: true,
+          })
+        )[0];
         const enriched = formatMatterEnvelope(text, {
           matterId: matter.id,
           matterTitle: matter.title,
@@ -413,8 +427,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         });
         return {
           text: enriched,
-          onDelivered: () => {
-            store.markSessionIntroduced(sessionId, targetSig, requestId);
+          onDelivered: async () => {
+            await store.markSessionIntroduced(sessionId, targetSig, requestId);
             host.notifyWorkspaceChange();
           },
         };
@@ -433,32 +447,36 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             ? (await host.listSessions()).sessions.find((s) => s.id === sessionId)
             : undefined;
           // A journal replay must not overwrite reviewed notes or reopen closed work.
-          if (store.getBinding(sessionId)) return;
-          store.assignSession(matterContext.matterId, {
+          if (await store.getBinding(sessionId)) return;
+          await store.assignSession(matterContext.matterId, {
             sessionId,
             role,
             contextMode,
           });
           if (goal)
-            store.updateSessionIndex(sessionId, {
+            await store.updateSessionIndex(sessionId, {
               summary: goal.slice(0, matterLimits.sessionSummaryChars),
               workState: 'active',
               indexedBy: 'dispatch',
               indexedSessionUpdatedAt: createdSession?.updatedAt ?? now,
             });
           if (contextMode === 'collaborate') {
-            store.markSessionIntroduced(sessionId, `${matterContext.matterId}:${role}`, requestId);
+            await store.markSessionIntroduced(
+              sessionId,
+              `${matterContext.matterId}:${role}`,
+              requestId,
+            );
           }
           if (matterContext.supervisorSessionId && goal) {
-            const existing = store
-              .listDelegations({
+            const existing = (
+              await store.listDelegations({
                 supervisorSessionId: matterContext.supervisorSessionId,
                 childSessionId: sessionId,
                 onlyOpen: true,
               })
-              .find((d) => d.matterId === matterContext.matterId);
+            ).find((d) => d.matterId === matterContext.matterId);
             if (!existing) {
-              const delegation = store.createDelegation({
+              const delegation = await store.createDelegation({
                 matterId: matterContext.matterId,
                 supervisorSessionId: matterContext.supervisorSessionId,
                 childSessionId: sessionId,
@@ -466,7 +484,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 acceptanceCriteria: matterContext.acceptanceCriteria,
                 maxAutoRounds: matterContext.maxAutoRounds,
               });
-              engine.markChildRunning(delegation.id, sessionId);
+              await engine.markChildRunning(delegation.id, sessionId);
             }
           }
           host.notifyWorkspaceChange();
@@ -474,7 +492,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       );
 
       async function buildEffectiveMemoryForRequest(matterId: string, req?: unknown) {
-        const memory = store.effectiveMemory(matterId);
+        const memory = await store.effectiveMemory(matterId);
         if (!req) return memory;
         if (typeof req === 'object' && matterGrants.has(req)) {
           return { matterId: memory.matterId, ancestors: [], own: memory.own };
@@ -483,7 +501,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         if (!principal || principal.role === 'admin') return memory;
         const visibleAncestors = [];
         for (const group of memory.ancestors) {
-          const ancestor = store.getMatter(group.matterId);
+          const ancestor = await store.getMatter(group.matterId);
           if (ancestor && (await canAccessMatter(req, 'read', ancestor))) {
             visibleAncestors.push(group);
           }
@@ -499,8 +517,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       ): Promise<MatterContextSnapshot> {
         const catalog = await host.listSessions();
         const sessionsById = new Map(catalog.sessions.map((s) => [s.id, s]));
-        const matter = store.requireMatter(matterId);
-        const allMatters = store.listMatters({ includeArchived: true });
+        const matter = await store.requireMatter(matterId);
+        const allMatters = await store.listMatters({ includeArchived: true });
         const byMatterId = new Map(allMatters.map((m) => [m.id, m]));
         const readableMatterIds = new Set<string>([matterId]);
         if (req) {
@@ -518,8 +536,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         } else {
           for (const m of allMatters) readableMatterIds.add(m.id);
         }
-        const ancestors = store
-          .ancestorChain(matterId)
+        const ancestors = (await store.ancestorChain(matterId))
           .filter((a) => readableMatterIds.has(a.id))
           .map((a) => ({
             id: a.id,
@@ -527,43 +544,43 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             title: a.title,
             summary: a.summary,
           }));
-        const allBindings = store.listBindings();
-        const allDelegations = store.listDelegations();
+        const allBindings = await store.listBindings();
+        const allDelegations = await store.listDelegations();
 
         const rawScope = filters.includeDescendants
-          ? store.subtreeIds(matterId)
+          ? await store.subtreeIds(matterId)
           : new Set([matterId]);
         const scope = new Set([...rawScope].filter((id) => readableMatterIds.has(id)));
         const titles = new Map(allMatters.map((m) => [m.id, m.title]));
-        const directChildren = allMatters
-          .filter((m) => m.parentId === matterId && readableMatterIds.has(m.id))
-          .map((child) => {
-            const subtree = new Set(
-              [...store.subtreeIds(child.id)].filter((id) => readableMatterIds.has(id)),
-            );
-            const subBindings = allBindings.filter((b) => subtree.has(b.matterId));
-            const subDelegations = allDelegations.filter((d) => subtree.has(d.matterId));
-            return {
-              id: child.id,
-              parentId: child.parentId,
-              title: child.title,
-              summary: child.summary,
-              status: child.status,
-              memberCount: subBindings.length,
-              coordinatorCount: subBindings.filter((b) => b.role === 'coordinator').length,
-              activeDelegations: subDelegations.filter(
-                (d) =>
-                  d.status === 'active' ||
-                  d.status === 'reviewing' ||
-                  d.status === 'waiting-approval',
-              ).length,
-              needsHumanCount: new Set(
-                subDelegations
-                  .filter((d) => d.status === 'needs-human' || d.status === 'waiting-approval')
-                  .map((d) => d.childSessionId),
-              ).size,
-            };
+        const directChildren = [];
+        for (const child of allMatters) {
+          if (child.parentId !== matterId || !readableMatterIds.has(child.id)) continue;
+          const subtree = new Set(
+            [...(await store.subtreeIds(child.id))].filter((id) => readableMatterIds.has(id)),
+          );
+          const subBindings = allBindings.filter((b) => subtree.has(b.matterId));
+          const subDelegations = allDelegations.filter((d) => subtree.has(d.matterId));
+          directChildren.push({
+            id: child.id,
+            parentId: child.parentId,
+            title: child.title,
+            summary: child.summary,
+            status: child.status,
+            memberCount: subBindings.length,
+            coordinatorCount: subBindings.filter((b) => b.role === 'coordinator').length,
+            activeDelegations: subDelegations.filter(
+              (d) =>
+                d.status === 'active' ||
+                d.status === 'reviewing' ||
+                d.status === 'waiting-approval',
+            ).length,
+            needsHumanCount: new Set(
+              subDelegations
+                .filter((d) => d.status === 'needs-human' || d.status === 'waiting-approval')
+                .map((d) => d.childSessionId),
+            ).size,
           });
+        }
 
         const members: MatterMemberSummary[] = allBindings
           .filter((b) => scope.has(b.matterId))
@@ -596,7 +613,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           });
 
         const delegations = allDelegations.filter((d) => d.matterId === matterId);
-        const focusBinding = focusSessionId ? store.getBinding(focusSessionId) : undefined;
+        const focusBinding = focusSessionId ? await store.getBinding(focusSessionId) : undefined;
         const focusAllowed =
           focusBinding &&
           readableMatterIds.has(focusBinding.matterId) &&
@@ -641,7 +658,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           api.get('/matters/workspace', async (req) => {
             assertNoMatterGrant(req);
             const snapshot = {
-              ...store.workspaceSnapshot(),
+              ...(await store.workspaceSnapshot()),
               capabilities: {
                 serverEscalationResolve: supportsServerEscalationResolve,
               },
@@ -690,7 +707,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     : req.query.parentId;
               const includeArchived =
                 req.query.includeArchived === '1' || req.query.includeArchived === 'true';
-              const listed = store.listMatters({ parentId, includeArchived });
+              const listed = await store.listMatters({ parentId, includeArchived });
               const principal = host.getRequestPrincipal(req);
               if (!principal || principal.role === 'admin') return { matters: listed };
               const visible: Matter[] = [];
@@ -741,7 +758,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               assertNoMatterGrant(req);
               const principal = host.getRequestPrincipal(req);
               if (req.body.parentId) {
-                const parent = store.requireMatter(req.body.parentId);
+                const parent = await store.requireMatter(req.body.parentId);
                 await assertMatterAccess(req, 'write', parent);
               }
               let ownerId = req.body.ownerId;
@@ -751,7 +768,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 }
                 ownerId = principal.id;
               }
-              const matter = store.createMatter({ ...req.body, ownerId });
+              const matter = await store.createMatter({ ...req.body, ownerId });
               host.notifyWorkspaceChange();
               return matter;
             },
@@ -790,7 +807,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                       },
                     },
                     coordinatorSessionId: sessionIdParam,
-                    prompt: { type: 'string', minLength: 1, maxLength: 64_000 },
+                    prompt: { type: 'string', maxLength: 64_000 },
+                    launchCoordinator: { type: 'boolean' },
+                    locale: { type: 'string', enum: [...coldStartLocales] },
                     agent: { type: 'string', pattern: agentIdPattern.source },
                     cwd: { type: 'string', minLength: 1, maxLength: 4096 },
                     deviceId: { type: 'string', minLength: 1, maxLength: 128 },
@@ -843,6 +862,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 policy,
                 coordinatorSessionId: rawCoordinatorSessionId,
                 prompt: rawPrompt,
+                launchCoordinator,
+                locale,
                 agent: rawAgent,
                 cwd: rawCwd,
                 deviceId,
@@ -859,11 +880,15 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 throw new PierError('invalid_request', '事项标题不能为空。', 400);
               }
               const hasCoordinatorSession = rawCoordinatorSessionId !== undefined;
-              const hasPrompt = rawPrompt !== undefined;
-              if (hasCoordinatorSession && hasPrompt) {
+              const hasRawPrompt = rawPrompt !== undefined;
+              const trimmedPrompt = rawPrompt?.trim();
+              const hasPrompt = Boolean(trimmedPrompt);
+              const wantsColdStart = launchCoordinator === true && !hasPrompt;
+              const wantsLaunch = hasPrompt || wantsColdStart;
+              if (hasCoordinatorSession && (hasRawPrompt || launchCoordinator === true)) {
                 throw new PierError(
                   'invalid_request',
-                  '不能同时指定 coordinatorSessionId 与 prompt；请二选一：原地升格已有会话或启动新主控会话。',
+                  '不能同时指定 coordinatorSessionId 与启动新主控（prompt / launchCoordinator）；请二选一：原地升格已有会话或启动新主控会话。',
                   400,
                 );
               }
@@ -871,8 +896,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               if (hasCoordinatorSession && !coordinatorId) {
                 throw new PierError('invalid_request', '主控会话 ID 不能为空。', 400);
               }
-              const prompt = rawPrompt?.trim();
-              if (hasPrompt && !prompt) {
+              if (hasRawPrompt && !hasPrompt && !launchCoordinator) {
                 throw new PierError('invalid_request', '首条目标（prompt）不能为空。', 400);
               }
               const hasLaunchOptions = Boolean(
@@ -886,17 +910,17 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 rawSettings !== undefined ||
                 pierMcp !== undefined,
               );
-              if (!hasPrompt && hasLaunchOptions) {
+              if (!wantsLaunch && hasLaunchOptions) {
                 throw new PierError(
                   'invalid_request',
-                  '仅在提供 prompt 启动新主控会话时可指定 agent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
+                  '仅在提供 prompt 或开启 launchCoordinator 启动新主控会话时可指定 agent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
                   400,
                 );
               }
 
               const principal = host.getRequestPrincipal(req);
               if (parentId) {
-                const parent = store.requireMatter(parentId);
+                const parent = await store.requireMatter(parentId);
                 await assertMatterAccess(req, 'write', parent);
               }
               let ownerId = req.body.ownerId;
@@ -968,9 +992,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     404,
                   );
                 }
-                const existingBinding = store.getBinding(coordinatorId);
+                const existingBinding = await store.getBinding(coordinatorId);
                 if (existingBinding) {
-                  const previousMatter = store.getMatter(existingBinding.matterId);
+                  const previousMatter = await store.getMatter(existingBinding.matterId);
                   if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
                 }
               }
@@ -984,7 +1008,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     pierMcp?: PierMcpAccess;
                   }
                 | undefined;
-              if (prompt) {
+              if (wantsLaunch) {
                 const cwd = rawCwd?.trim();
                 if (!cwd) {
                   throw new PierError(
@@ -1055,7 +1079,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 };
               }
 
-              const matter = store.createMatter({
+              const matter = await store.createMatter({
                 title,
                 parentId,
                 summary,
@@ -1066,28 +1090,36 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               let memory: MatterMemoryEntry | undefined;
               try {
                 if (normalizedMemory) {
-                  memory = store.upsertMemory(matter.id, normalizedMemory);
+                  memory = await store.upsertMemory(matter.id, normalizedMemory);
                 }
                 if (coordinatorId) {
-                  const binding = store.assignSession(matter.id, {
+                  const binding = await store.assignSession(matter.id, {
                     sessionId: coordinatorId,
                     role: 'coordinator',
                     contextMode: 'collaborate',
                   });
                   host.notifyWorkspaceChange();
                   return {
-                    matter: store.requireMatter(matter.id),
+                    matter: await store.requireMatter(matter.id),
                     coordinatorSessionId: binding.sessionId,
                     binding,
                     ...(memory && { memory }),
                   };
                 }
-                if (prompt && launchTarget) {
+                if (wantsLaunch && launchTarget) {
+                  const effectivePrompt = trimmedPrompt
+                    ? trimmedPrompt
+                    : buildCoordinatorColdStartPrompt({
+                        title,
+                        summary,
+                        cwd: launchTarget.cwd,
+                        locale,
+                      });
                   const receipt = await host.createSession({
                     agent: launchTarget.agent,
                     cwd: launchTarget.cwd,
                     ...(launchTarget.deviceId && { deviceId: launchTarget.deviceId }),
-                    text: prompt,
+                    text: effectivePrompt,
                     requestId,
                     request: req,
                     ...(launchTarget.pierMcp && { pierMcp: launchTarget.pierMcp }),
@@ -1102,16 +1134,16 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   });
                   const createdSessionId = receipt.sessionId;
                   const binding = createdSessionId
-                    ? (store.getBinding(createdSessionId) ??
-                      store.assignSession(matter.id, {
+                    ? ((await store.getBinding(createdSessionId)) ??
+                      (await store.assignSession(matter.id, {
                         sessionId: createdSessionId,
                         role: 'coordinator',
                         contextMode: 'collaborate',
-                      }))
+                      })))
                     : undefined;
                   host.notifyWorkspaceChange();
                   return {
-                    matter: store.requireMatter(matter.id),
+                    matter: await store.requireMatter(matter.id),
                     ...(createdSessionId && { coordinatorSessionId: createdSessionId }),
                     ...(binding && { binding }),
                     ...(memory && { memory }),
@@ -1124,7 +1156,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   ...(memory && { memory }),
                 };
               } catch (error) {
-                store.deleteMatter(matter.id);
+                await store.deleteMatter(matter.id);
                 throw error;
               }
             },
@@ -1143,7 +1175,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'read', matter);
               return buildMatterContext(
                 req.params.matterId,
@@ -1198,13 +1230,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               assertNoMatterGrant(req);
-              const existing = store.requireMatter(req.params.matterId);
+              const existing = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'write', existing);
               if (req.body.parentId && req.body.parentId !== existing.parentId) {
-                const parent = store.requireMatter(req.body.parentId);
+                const parent = await store.requireMatter(req.body.parentId);
                 await assertMatterAccess(req, 'write', parent);
               }
-              const matter = store.updateMatter(req.params.matterId, req.body);
+              const matter = await store.updateMatter(req.params.matterId, req.body);
               host.notifyWorkspaceChange();
               return matter;
             },
@@ -1223,9 +1255,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               assertNoMatterGrant(req);
-              const existing = store.requireMatter(req.params.matterId);
+              const existing = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'manage', existing);
-              const deleted = store.deleteMatter(req.params.matterId);
+              const deleted = await store.deleteMatter(req.params.matterId);
               if (!deleted) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
               host.notifyWorkspaceChange();
               return { deleted: true, matterId: req.params.matterId };
@@ -1245,9 +1277,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               assertNoMatterGrant(req);
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'manage', matter);
-              return store.listMatterGrants(req.params.matterId);
+              return await store.listMatterGrants(req.params.matterId);
             },
           );
 
@@ -1273,10 +1305,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               assertNoMatterGrant(req);
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'manage', matter);
               const principal = host.getRequestPrincipal(req);
-              return store.issueMatterGrant(req.params.matterId, {
+              return await store.issueMatterGrant(req.params.matterId, {
                 ...(req.body ?? {}),
                 issuedBy: principal?.id ?? 'admin',
               });
@@ -1299,9 +1331,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               assertNoMatterGrant(req);
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'manage', matter);
-              if (!store.revokeMatterGrant(req.params.matterId, req.params.grantId)) {
+              if (!(await store.revokeMatterGrant(req.params.matterId, req.params.grantId))) {
                 throw new PierError('grant_not_found', '该事项授权凭证不存在。', 404);
               }
               return { ok: true };
@@ -1346,12 +1378,16 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               const { sessionId } = req.params;
-              const existingBinding = store.getBinding(sessionId);
+              const existingBinding = await store.getBinding(sessionId);
               if (!existingBinding) {
                 assertNoMatterGrant(req);
                 throw new PierError('matter_session_not_found', '会话尚未归入事项。', 404);
               }
-              await assertMatterAccess(req, 'write', store.requireMatter(existingBinding.matterId));
+              await assertMatterAccess(
+                req,
+                'write',
+                await store.requireMatter(existingBinding.matterId),
+              );
               const live = (await host.listSessions()).sessions.find((s) => s.id === sessionId);
               const input = { ...req.body };
               if (input.summary?.trim() && input.indexedSessionUpdatedAt === undefined) {
@@ -1363,14 +1399,14 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   );
                 input.indexedSessionUpdatedAt = live.updatedAt;
               }
-              const binding = store.updateSessionIndex(sessionId, input);
+              const binding = await store.updateSessionIndex(sessionId, input);
               if (input.workState === 'done' || input.workState === 'archived') {
-                const reviewingDelegations = store.listDelegations({
+                const reviewingDelegations = await store.listDelegations({
                   childSessionId: sessionId,
                   statuses: ['reviewing'],
                 });
                 for (const del of reviewingDelegations) {
-                  const completed = store.transitionDelegation(del.id, {
+                  const completed = await store.transitionDelegation(del.id, {
                     status: 'completed',
                     pendingCallback: false,
                     lastSummary:
@@ -1380,7 +1416,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                         : '会话已标为已完成，同步收口待验收托管单。'),
                   });
                   if (completed) {
-                    emitDelegationTransitionEvent('delegation.completed', completed, {
+                    await emitDelegationTransitionEvent('delegation.completed', completed, {
                       trigger:
                         input.workState === 'archived' ? 'session_archived' : 'session_marked_done',
                     });
@@ -1411,12 +1447,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const binding = store.getBinding(req.params.sessionId);
+              const binding = await store.getBinding(req.params.sessionId);
               if (!binding) {
                 assertNoMatterGrant(req);
                 return { bound: false, sessionId: req.params.sessionId };
               }
-              await assertMatterAccess(req, 'read', store.requireMatter(binding.matterId));
+              await assertMatterAccess(req, 'read', await store.requireMatter(binding.matterId));
               const context = await buildMatterContext(
                 binding.matterId,
                 req.params.sessionId,
@@ -1456,14 +1492,14 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const targetMatter = store.requireMatter(req.params.matterId);
+              const targetMatter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'write', targetMatter);
-              const existingBinding = store.getBinding(req.body.sessionId);
+              const existingBinding = await store.getBinding(req.body.sessionId);
               if (existingBinding && existingBinding.matterId !== req.params.matterId) {
-                const previousMatter = store.getMatter(existingBinding.matterId);
+                const previousMatter = await store.getMatter(existingBinding.matterId);
                 if (previousMatter) await assertMatterAccess(req, 'write', previousMatter);
               }
-              const binding = store.assignSession(req.params.matterId, req.body);
+              const binding = await store.assignSession(req.params.matterId, req.body);
               host.notifyWorkspaceChange();
               return binding;
             },
@@ -1491,12 +1527,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const existingBinding = store.getBinding(req.params.sessionId);
+              const existingBinding = await store.getBinding(req.params.sessionId);
               if (existingBinding) {
                 await assertMatterAccess(
                   req,
                   'write',
-                  store.requireMatter(existingBinding.matterId),
+                  await store.requireMatter(existingBinding.matterId),
                 );
               } else {
                 assertNoMatterGrant(req);
@@ -1505,11 +1541,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 req.query.cancelDelegations === undefined
                   ? true
                   : !['0', 'false'].includes(req.query.cancelDelegations);
-              const result = store.unassignSessionWithDetails(req.params.sessionId, {
+              const result = await store.unassignSessionWithDetails(req.params.sessionId, {
                 cancelDelegations,
               });
               for (const cancelled of result.cancelledDelegations) {
-                emitDelegationTransitionEvent('delegation.cancelled', cancelled, {
+                await emitDelegationTransitionEvent('delegation.cancelled', cancelled, {
                   trigger: 'session_unassigned',
                 });
               }
@@ -1534,7 +1570,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'read', matter);
               return buildEffectiveMemoryForRequest(req.params.matterId, req);
             },
@@ -1576,9 +1612,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'write', matter);
-              const entry = store.upsertMemory(req.params.matterId, {
+              const entry = await store.upsertMemory(req.params.matterId, {
                 key: req.params.key,
                 ...req.body,
               });
@@ -1602,9 +1638,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const matter = store.requireMatter(req.params.matterId);
+              const matter = await store.requireMatter(req.params.matterId);
               await assertMatterAccess(req, 'write', matter);
-              const deleted = store.removeMemory(req.params.matterId, req.params.key);
+              const deleted = await store.removeMemory(req.params.matterId, req.params.key);
               if (!deleted)
                 throw new PierError('memory_not_found', '未找到指定的分组记忆条目。', 404);
               host.notifyWorkspaceChange();
@@ -1660,10 +1696,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 }
                 matterId = grant.matterId;
               } else if (matterId) {
-                const matter = store.requireMatter(matterId);
+                const matter = await store.requireMatter(matterId);
                 await assertMatterAccess(req, 'read', matter);
               }
-              const listed = store.listDelegations({
+              const listed = await store.listDelegations({
                 ...(matterId && { matterId }),
                 ...(statuses?.length && { statuses: statuses as DelegationStatus[] }),
                 ...(req.query.supervisorSessionId && {
@@ -1680,7 +1716,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               for (const delegation of listed) {
                 let allowed = cache.get(delegation.matterId);
                 if (allowed === undefined) {
-                  const matter = store.getMatter(delegation.matterId);
+                  const matter = await store.getMatter(delegation.matterId);
                   allowed = matter ? await canAccessMatter(req, 'read', matter) : false;
                   cache.set(delegation.matterId, allowed);
                 }
@@ -1717,12 +1753,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const matter = store.requireMatter(req.body.matterId);
+              const matter = await store.requireMatter(req.body.matterId);
               await assertMatterAccess(req, 'write', matter);
-              const delegation = store.createDelegation(req.body);
-              engine.observeDelegationCreated(delegation);
+              const delegation = await store.createDelegation(req.body);
+              await engine.observeDelegationCreated(delegation);
               host.notifyWorkspaceChange();
-              return store.requireDelegation(delegation.id);
+              return await store.requireDelegation(delegation.id);
             },
           );
 
@@ -1797,7 +1833,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 maxAutoRounds,
                 requestId = randomUUID(),
               } = req.body;
-              const matter = store.requireMatter(matterId);
+              const matter = await store.requireMatter(matterId);
               await assertMatterAccess(req, 'write', matter);
               if (!goal.trim() || !text.trim())
                 throw new PierError('invalid_request', '任务目标和首条指令不能为空。', 400);
@@ -1864,9 +1900,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               const childSessionId = receipt.sessionId;
               let delegation: MatterDelegation | undefined;
               if (childSessionId && supervisorSessionId) {
-                delegation = store
-                  .listDelegations({ supervisorSessionId, childSessionId })
-                  .find((d) => d.matterId === matterId);
+                delegation = (
+                  await store.listDelegations({ supervisorSessionId, childSessionId })
+                ).find((d) => d.matterId === matterId);
               }
               return { receipt, delegation };
             },
@@ -1940,8 +1976,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const previous = store.requireDelegation(req.params.delegationId);
-              await assertMatterAccess(req, 'write', store.requireMatter(previous.matterId));
+              const previous = await store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', await store.requireMatter(previous.matterId));
               const sanitizedBody = req.body.escalation
                 ? {
                     ...req.body,
@@ -1957,7 +1993,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     })(),
                   }
                 : req.body;
-              let delegation = store.updateDelegation(req.params.delegationId, sanitizedBody);
+              let delegation = await store.updateDelegation(req.params.delegationId, sanitizedBody);
               if (previous.status !== 'active' && delegation.status === 'active') {
                 delegation = await engine.observeDelegationResumed(previous, delegation);
               }
@@ -1967,11 +2003,11 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   (previous.escalation?.escalationRevision ?? 0);
               if (delegation.status !== previous.status || escalationRevisionChanged) {
                 if (delegation.status === 'needs-human') {
-                  emitDelegationTransitionEvent('delegation.escalated', delegation);
+                  await emitDelegationTransitionEvent('delegation.escalated', delegation);
                 } else if (delegation.status === 'completed') {
-                  emitDelegationTransitionEvent('delegation.completed', delegation);
+                  await emitDelegationTransitionEvent('delegation.completed', delegation);
                 } else if (delegation.status === 'cancelled') {
-                  emitDelegationTransitionEvent('delegation.cancelled', delegation);
+                  await emitDelegationTransitionEvent('delegation.cancelled', delegation);
                 }
               }
               host.notifyWorkspaceChange();
@@ -2018,8 +2054,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               },
             },
             async (req) => {
-              const existing = store.requireDelegation(req.params.delegationId);
-              await assertMatterAccess(req, 'write', store.requireMatter(existing.matterId));
+              const existing = await store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', await store.requireMatter(existing.matterId));
               return engine.escalate(req.params.delegationId, req.body);
             },
           );
@@ -2055,8 +2091,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req, reply) => {
               assertNoMatterGrant(req);
-              const existing = store.requireDelegation(req.params.delegationId);
-              await assertMatterAccess(req, 'write', store.requireMatter(existing.matterId));
+              const existing = await store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', await store.requireMatter(existing.matterId));
               if (!supportsServerEscalationResolve) {
                 throw new PierError(
                   'host_upgrade_required',
@@ -2107,7 +2143,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     optionIndex: pendingClaim.optionIndex,
                   },
                 });
-              let claim = store.claimEscalationResolution(existing.id, {
+              let claim = await store.claimEscalationResolution(existing.id, {
                 escalationRevision,
                 optionIndex,
                 target,
@@ -2144,22 +2180,20 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 }
                 if (op.state === 'completed') {
                   const savedSeq = pendingClaimSeqBeforeSend.get(pending.requestId);
-                  const { delegation: resolved, settled } = store.completeEscalationResolution(
-                    existing.id,
-                    {
+                  const { delegation: resolved, settled } =
+                    await store.completeEscalationResolution(existing.id, {
                       escalationRevision,
                       requestId: pending.requestId,
                       target: pending.target,
                       optionIndex: pending.optionIndex,
                       optionText: pending.optionText,
-                    },
-                  );
+                    });
                   pendingClaimSeqBeforeSend.delete(pending.requestId);
                   if (settled) {
                     if (pending.target === 'child') {
                       const baselineSeq =
                         savedSeq ?? engine.sessionEventSequence(resolved.childSessionId);
-                      engine.observeEscalationResolvedChild(
+                      await engine.observeEscalationResolvedChild(
                         resolved,
                         op.receipt?.turnStatus,
                         baselineSeq,
@@ -2168,7 +2202,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     host.notifyWorkspaceChange();
                   }
                   return {
-                    delegation: store.requireDelegation(resolved.id),
+                    delegation: await store.requireDelegation(resolved.id),
                     receipt: op.receipt,
                     duplicate: true,
                   };
@@ -2185,7 +2219,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 }
                 // op.state === 'failed': confirmed failed -> release old claim and notify workspace.
                 pendingClaimSeqBeforeSend.delete(pending.requestId);
-                store.releaseEscalationClaim(
+                await store.releaseEscalationClaim(
                   existing.id,
                   escalationRevision,
                   pending.requestId,
@@ -2202,7 +2236,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                     409,
                   );
                 }
-                claim = store.claimEscalationResolution(existing.id, {
+                claim = await store.claimEscalationResolution(existing.id, {
                   escalationRevision,
                   optionIndex,
                   target,
@@ -2265,7 +2299,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                   return replyUnknownClaim({ requestId, target, optionIndex });
                 } else {
                   pendingClaimSeqBeforeSend.delete(requestId);
-                  store.releaseEscalationClaim(
+                  await store.releaseEscalationClaim(
                     existing.id,
                     escalationRevision,
                     requestId,
@@ -2276,7 +2310,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 }
               }
               pendingClaimSeqBeforeSend.delete(requestId);
-              const { delegation: resolved, settled } = store.completeEscalationResolution(
+              const { delegation: resolved, settled } = await store.completeEscalationResolution(
                 existing.id,
                 {
                   escalationRevision,
@@ -2288,7 +2322,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               );
               if (settled) {
                 if (target === 'child') {
-                  engine.observeEscalationResolvedChild(
+                  await engine.observeEscalationResolvedChild(
                     resolved,
                     receipt?.turnStatus,
                     seqBeforeSend,
@@ -2296,7 +2330,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 }
                 host.notifyWorkspaceChange();
               }
-              return { delegation: store.requireDelegation(resolved.id), receipt };
+              return { delegation: await store.requireDelegation(resolved.id), receipt };
             },
           );
 
@@ -2313,9 +2347,9 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             },
             async (req) => {
               assertNoMatterGrant(req);
-              const existing = store.requireDelegation(req.params.delegationId);
-              await assertMatterAccess(req, 'write', store.requireMatter(existing.matterId));
-              const deleted = store.deleteDelegation(req.params.delegationId);
+              const existing = await store.requireDelegation(req.params.delegationId);
+              await assertMatterAccess(req, 'write', await store.requireMatter(existing.matterId));
+              const deleted = await store.deleteDelegation(req.params.delegationId);
               if (!deleted)
                 throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
               host.notifyWorkspaceChange();
@@ -2329,13 +2363,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             { method: 'POST', path: '/matters/dispatch' },
             { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
           ],
-          authenticateRequest(rawReq) {
+          async authenticateRequest(rawReq) {
             if (!rawReq || typeof rawReq !== 'object') return false;
             const headers = (rawReq as { headers?: Record<string, unknown> }).headers;
             const auth = typeof headers?.authorization === 'string' ? headers.authorization : '';
             if (!auth.startsWith('Bearer ')) return false;
             const token = auth.slice(7).trim();
-            const grant = store.resolveMatterGrant(token);
+            const grant = await store.resolveMatterGrant(token);
             if (!grant) return false;
             matterGrants.set(rawReq, grant);
             return true;
@@ -2343,16 +2377,17 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         },
       );
       return {
-        close() {
+        async close() {
           pendingClaimSeqBeforeSend.clear();
           for (const stop of unsubscribes.splice(0)) stop();
           engine.close();
-          store.close();
+          await store.close();
         },
       };
     },
   };
 }
+export * from './cold-start.ts';
 export * from './model.ts';
 export * from './client.ts';
 export * from './tools.ts';

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PierError, resolveInheritedPermissionMode } from '@ai-pier/core';
 import type { Activity, Agent, PierMcpAccess, Receipt, ReplySettings } from '@ai-pier/core';
+import type { ColdStartLocale } from './cold-start.ts';
 
 export { resolveInheritedPermissionMode };
 
@@ -366,6 +367,10 @@ export interface BootstrapMatterInput extends CreateMatterInput {
   coordinatorSessionId?: string;
   /** Mode B: launch a brand-new coordinator session immediately with this initial prompt/goal. */
   prompt?: string;
+  /** Mode B (cold-start): launch a brand-new coordinator with the default onboarding prompt when `prompt` is omitted or blank. */
+  launchCoordinator?: boolean;
+  /** Language locale for generated cold-start coordinator prompt. */
+  locale?: ColdStartLocale;
   agent?: Agent;
   cwd?: string;
   deviceId?: string;

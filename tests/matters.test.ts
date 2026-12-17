@@ -1694,7 +1694,6 @@ test(
     );
     assert.equal(await page.getByLabel('所属事项', { exact: true }).inputValue(), sub.id);
     assert.equal(await page.getByLabel('事项角色').inputValue(), 'coordinator');
-    assert.equal(await page.locator('.launch-mcp-toggle input').isChecked(), true);
     await page.getByLabel('事项角色').selectOption('member');
     await page.waitForFunction(
       () =>
@@ -3497,6 +3496,10 @@ test(
       await route.continue();
     });
 
+    await page.getByTestId('matter-picker-btn').click();
+    await page
+      .locator(`[data-testid="matter-picker-item"][data-matter-id="${rootMatter.id}"]`)
+      .click();
     const task1Row = page.locator('.session-item').filter({ hasText: 'Toast Member Task 1' });
     await task1Row.hover();
     await task1Row.getByTestId('session-quick-archive-btn').click();
@@ -4727,6 +4730,28 @@ test(
     const coordList = page.getByTestId('matter-coordinators-list');
     await coordList.waitFor();
 
+    // Inactive matter dropdown resets to neutral「事项 (N)」without stale matter title or active border
+    await waitFor(async () => {
+      const state = await pickerBtn.evaluate((el) => {
+        const standalone = document.querySelector<HTMLElement>(
+          '[data-testid="matter-scope-standalone"]',
+        );
+        return {
+          activeMatterId: el.getAttribute('data-active-matter-id'),
+          isActive: el.classList.contains('is-active'),
+          label: el.querySelector('.matter-scope-dropdown-label')?.textContent?.trim() ?? '',
+          borderColor: getComputedStyle(el).borderTopColor,
+          standaloneBorderColor: standalone ? getComputedStyle(standalone).borderTopColor : '',
+        };
+      });
+      return (
+        state.activeMatterId === '' &&
+        !state.isActive &&
+        state.label === '事项 (4)' &&
+        state.borderColor === state.standaloneBorderColor
+      );
+    });
+
     // Excluded items: archived coordinator, archived matter's coordinator, members, standalone
     assert.equal(await page.locator(`[data-session-id="${archivedCoordId}"]`).count(), 0);
     assert.equal(await page.locator(`[data-session-id="${archivedMatterCoordId}"]`).count(), 0);
@@ -4825,9 +4850,10 @@ test(
       return firstId === coordBOldId;
     });
 
-    // 9. Mobile viewport (390x844) single-row top bar check (navigate back to sidebar root first)
+    // 9. Mobile viewport (390x844) single-row top bar check (open sidebar from mobile home first)
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.locator('[data-testid="mobile-sidebar-toggle"]').click();
     await page.waitForSelector('[data-testid="matter-scope-bar"]');
     await assertSingleRowTopBar('mobile-390');
 
@@ -5486,6 +5512,7 @@ test(
     // Mobile 390px zero-overflow check on New Matter Drawer (expanded bootstrap env) in light & dark
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.locator('[data-testid="mobile-sidebar-toggle"]').click();
     await page.waitForSelector('[data-testid="create-matter-btn"]');
     await page.getByTestId('create-matter-btn').click();
     await drawer.waitFor();

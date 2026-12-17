@@ -1,7 +1,9 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { currentSessionMcpScope } from '@ai-pier/core/service';
+import type { TrustedCallerSession } from '@ai-pier/core/plugin';
 import type {
   IssuedSessionGrant,
   Operation,
@@ -12,7 +14,12 @@ import type {
   SessionShare,
   ShareMode,
 } from '@ai-pier/core';
-import { isPermissionModeWithinCeiling, PierError, shareIdPattern } from '@ai-pier/core';
+import {
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
+  PierError,
+  shareIdPattern,
+} from '@ai-pier/core';
 import { accessTokenKey, pierDatabase, requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
   ACCESS_LINK_LIFETIME_MS,
@@ -38,6 +45,7 @@ import {
   mergeAttentionDismissals,
   normalizeSendFailure,
   normalizeSessionIsolationInput,
+  normalizeSessionTitleInput,
   parseAttentionDismissals,
   PASSWORD_ATTEMPT_WINDOW_MS,
   prepareSessionGrant,
@@ -73,7 +81,145 @@ export type {
   StoredSessionShare,
 };
 
+type SessionCredentialRecord = TrustedCallerSession & {
+  source?: string;
+  nativeId?: string;
+  access?: PierMcpAccess;
+};
+
+// Keep the native launch path synchronous on either journal backend. Persist only the
+// binding, and derive the opaque environment value again when a session is resumed.
+export class SessionMcpCredentials {
+  private readonly requests = new Map<string, SessionCredentialRecord>();
+  private readonly sessions = new Map<string, SessionCredentialRecord>();
+  private readonly native = new Map<string, SessionCredentialRecord>();
+  private readonly digests = new Map<string, SessionCredentialRecord>();
+  private readonly key: string;
+  private readonly write: (key: string, value: string) => MaybePromise<void>;
+
+  constructor(
+    key: string,
+    entries: readonly { value: string }[],
+    write: (key: string, value: string) => MaybePromise<void>,
+  ) {
+    this.key = key;
+    this.write = write;
+    for (const row of entries) this.index(JSON.parse(row.value));
+  }
+
+  private credential(requestId: string) {
+    return createHmac('sha256', this.key)
+      .update('pier/session-mcp/v1/' + requestId)
+      .digest('base64url');
+  }
+
+  private index(entry: SessionCredentialRecord) {
+    const { requestId, sessionId, source, nativeId } = entry;
+    this.requests.set(requestId, entry);
+    this.digests.set(hashSecret(this.credential(requestId)), entry);
+    if (sessionId) this.sessions.set(sessionId, entry);
+    if (source && nativeId) this.native.set(source + '\0' + nativeId, entry);
+  }
+
+  resolve(credential: string): TrustedCallerSession | undefined {
+    if (!TOKEN_43_REGEX.test(credential)) return;
+    const entry = this.digests.get(hashSecret(credential));
+    if (!entry) return;
+    const { requestId, sessionId, restrictedPluginId, access } = entry;
+    return { requestId, sessionId, restrictedPluginId, access: access ?? 'read-write' };
+  }
+
+  readCreatedSessionId(pluginId: string, requestId: string) {
+    const entry = this.requests.get(requestId);
+    return entry?.restrictedPluginId === pluginId ? entry.sessionId : undefined;
+  }
+
+  isRestrictedSession(sessionId: string) {
+    return this.sessions.has(sessionId);
+  }
+
+  // Called only after claiming the operation. Forks inherit the restriction, never
+  // the original credential. A native ID may arrive before the first turn settles.
+  async create(requestId: string, scope: JournalDispatchScope, send: () => Promise<Receipt>) {
+    const parent = scope.sourceSession ? this.sessions.get(scope.sourceSession) : undefined;
+    const restrictedPluginId = scope.restrictedPluginId ?? parent?.restrictedPluginId;
+    if (!restrictedPluginId) return send();
+    const access: PierMcpAccess =
+      scope.pierMcp === 'read' ||
+      parent?.access === 'read' ||
+      isReadOnlyPermissionMode(scope.settings?.permissionMode)
+        ? 'read'
+        : 'read-write';
+    const key = 'mcp-session:' + requestId;
+    const entry: SessionCredentialRecord = { requestId, restrictedPluginId, access };
+    await this.write(key, JSON.stringify(entry));
+    this.index(entry);
+    try {
+      const receipt = await send();
+      if (receipt.sessionId && this.sessions.has(receipt.sessionId))
+        throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
+      entry.sessionId = receipt.sessionId;
+      return receipt;
+    } finally {
+      await this.write(key, JSON.stringify(entry));
+      this.index(entry);
+    }
+  }
+
+  wrap(source: string, provider: SessionMcpProvider): SessionMcpProvider {
+    const native = (id: string) => this.native.get(source + '\0' + id);
+    return {
+      access: (id) => native(id)?.access ?? provider.access(id),
+      servers: (access, provided) => {
+        const scope = currentSessionMcpScope() ?? provided;
+        const sessionId = scope?.sessionId;
+        const entry = scope?.requestId
+          ? this.requests.get(scope.requestId)
+          : ((scope?.nativeId ? native(scope.nativeId) : undefined) ??
+            (sessionId ? this.sessions.get(sessionId) : undefined));
+        if (!entry) return provider.servers(access, scope);
+        if (
+          (entry.source && entry.source !== source) ||
+          (sessionId && entry.sessionId && entry.sessionId !== sessionId)
+        )
+          throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
+        const credential = this.credential(entry.requestId);
+        const effectiveAccess: PierMcpAccess =
+          entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
+        const servers = provider.servers(effectiveAccess, {
+          ...scope,
+          restrictedPluginId: entry.restrictedPluginId,
+        });
+        const server = servers.pier_sessions;
+        if (!server) throw new PierError('pier_mcp_unavailable', '无法启动受限工具。', 409);
+        // A runtime that drops env must never start a workspace-authorized subprocess.
+        return {
+          pier_sessions: {
+            ...server,
+            args: [...server.args, '--restricted'],
+            env: { ...server.env, PIER_MCP_SESSION_CREDENTIAL: credential },
+          },
+        };
+      },
+      remember: (nativeId, access, provided) => {
+        const scope = currentSessionMcpScope() ?? provided;
+        const entry = scope?.requestId ? this.requests.get(scope.requestId) : undefined;
+        const existing = native(nativeId);
+        if ((existing && existing !== entry) || (entry?.source && existing !== entry))
+          throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
+        if (!entry) return provider.remember(nativeId, access, scope);
+        // Never retain a generic workspace grant or widen a read-only ceiling for a restricted session.
+        const effectiveAccess: PierMcpAccess =
+          entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
+        Object.assign(entry, { source, nativeId, access: effectiveAccess });
+        this.index(entry);
+      },
+    };
+  }
+}
+
 export class SendJournal {
+  readonly sessionCredentials: SessionMcpCredentials;
   private readonly db: DatabaseSync;
   private readonly locks: string;
   private closed = false;
@@ -150,12 +296,29 @@ export class SendJournal {
         delegated_owner_id TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS session_titles (
+        session_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());
     this.token = this.db.prepare('SELECT value FROM settings WHERE key=?').get(accessTokenKey)!
       .value as string;
+    const saveCredential = this.db.prepare(
+      'INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)',
+    );
+    this.sessionCredentials = new SessionMcpCredentials(
+      this.token,
+      this.db.prepare("SELECT value FROM settings WHERE key LIKE 'mcp-session:%'").all() as {
+        value: string;
+      }[],
+      (key, value) => {
+        saveCredential.run(key, value);
+      },
+    );
     this.initializePassword();
   }
 
@@ -191,7 +354,7 @@ export class SendJournal {
     const write = this.db.prepare(
       'INSERT OR REPLACE INTO session_mcp(source,native_id,access) VALUES(?,?,?)',
     );
-    return {
+    return this.sessionCredentials.wrap(source, {
       servers,
       access(nativeId) {
         return read.get(source, nativeId)?.access as PierMcpAccess | undefined;
@@ -199,7 +362,7 @@ export class SendJournal {
       remember(nativeId, access) {
         write.run(source, nativeId, access);
       },
-    };
+    });
   }
 
   sessionProviders(source: string): SessionProvidersHandle {
@@ -379,6 +542,38 @@ export class SendJournal {
     const out = new Map<string, SessionIsolationMetadata>();
     for (const row of rows) {
       out.set(row.session_id, mapSessionIsolationRow(row));
+    }
+    return out;
+  }
+
+  setSessionTitle(sessionId: string, title: string | null): string | null {
+    const normalized = normalizeSessionTitleInput(sessionId, title);
+    if (normalized.title === null) {
+      this.db.prepare('DELETE FROM session_titles WHERE session_id=?').run(normalized.id);
+      return null;
+    }
+    this.db
+      .prepare('INSERT OR REPLACE INTO session_titles(session_id, title, updated_at) VALUES(?,?,?)')
+      .run(normalized.id, normalized.title, new Date().toISOString());
+    return normalized.title;
+  }
+
+  sessionTitle(sessionId: string): string | undefined {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    return this.db.prepare('SELECT title FROM session_titles WHERE session_id=?').get(id)?.title as
+      | string
+      | undefined;
+  }
+
+  allSessionTitles(): Map<string, string> {
+    const rows = this.db.prepare('SELECT session_id, title FROM session_titles').all() as Array<{
+      session_id: string;
+      title: string;
+    }>;
+    const out = new Map<string, string>();
+    for (const row of rows) {
+      out.set(row.session_id, row.title);
     }
     return out;
   }
@@ -785,7 +980,9 @@ export class SendJournal {
       if (!claim.changes) return this.recall(id, session, digest)!;
       let receipt: Receipt;
       try {
-        receipt = await send();
+        receipt = scope.creation
+          ? await this.sessionCredentials.create(id, scope, send)
+          : await send();
       } catch (cause) {
         const error = normalizeSendFailure(cause);
         this.db

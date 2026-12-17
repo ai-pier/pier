@@ -22,7 +22,7 @@ import {
   validateRunAt,
   validateTimezone,
 } from './schedule.ts';
-import type { CronStore } from './store.ts';
+import type { CronStoreLike } from './store-types.ts';
 
 const DEFAULT_MISFIRE_GRACE_MS = 60_000;
 const DEFAULT_MAX_TIMER_SLICE_MS = 3_600_000;
@@ -61,7 +61,7 @@ export interface CronEngineDiagnostics {
 }
 
 export class CronEngine {
-  private readonly store: CronStore;
+  private readonly store: CronStoreLike;
   private readonly host: PierPluginServerHost;
   private readonly defaultMisfirePolicy: CronMisfirePolicy;
   private readonly misfireGraceMs: number;
@@ -77,7 +77,7 @@ export class CronEngine {
   private readonly inFlightJobs = new Set<string>();
   private readonly activeExecutions = new Set<Promise<void>>();
 
-  constructor(store: CronStore, host: PierPluginServerHost, options: CronPluginOptions = {}) {
+  constructor(store: CronStoreLike, host: PierPluginServerHost, options: CronPluginOptions = {}) {
     this.store = store;
     this.host = host;
     this.defaultMisfirePolicy = options.defaultMisfirePolicy ?? 'skip';
@@ -93,14 +93,22 @@ export class CronEngine {
     this.allowElevatedPermissionModes = Boolean(options.allowElevatedPermissionModes);
   }
 
-  start(): void {
-    if (this.closed || this.started) return;
+  start(): Promise<void> {
+    if (this.closed || this.started) return Promise.resolve();
     this.started = true;
-    const recovered = this.store.recoverStaleRuns(new Date(this.now()).toISOString());
-    if (recovered > 0) {
-      this.host.log('warn', 'pier.cron.recovered_stale_runs', { count: recovered });
+    const recoveredOrPromise = this.store.recoverStaleRuns(new Date(this.now()).toISOString());
+    if (recoveredOrPromise instanceof Promise) {
+      return recoveredOrPromise.then((recovered) => {
+        if (recovered > 0) {
+          this.host.log('warn', 'pier.cron.recovered_stale_runs', { count: recovered });
+        }
+        return this.armTimer();
+      });
     }
-    this.armTimer();
+    if (recoveredOrPromise > 0) {
+      this.host.log('warn', 'pier.cron.recovered_stale_runs', { count: recoveredOrPromise });
+    }
+    return this.armTimer();
   }
 
   diagnostics(): CronEngineDiagnostics {
@@ -122,21 +130,29 @@ export class CronEngine {
     this.scheduledForMs = null;
   }
 
-  armTimer(): void {
+  armTimer(): Promise<void> {
     this.clearTimer();
-    if (this.closed || !this.started || this.store.isClosed()) return;
-    const earliest = this.store.getEarliestScheduledJob();
-    if (!earliest || !earliest.nextRunAt) return;
-    const targetMs = Date.parse(earliest.nextRunAt);
-    if (!Number.isFinite(targetMs)) return;
-    const rawDelay = targetMs - this.now();
-    const delayMs = Math.max(0, Math.min(rawDelay, this.maxTimerSliceMs));
-    this.scheduledForMs = targetMs;
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      this.scheduledForMs = null;
-      void this.tick();
-    }, delayMs);
+    if (this.closed || !this.started || this.store.isClosed()) return Promise.resolve();
+    const apply = (earliest: CronJob | undefined) => {
+      if (this.closed || !this.started || this.store.isClosed()) return;
+      if (!earliest || !earliest.nextRunAt) return;
+      const targetMs = Date.parse(earliest.nextRunAt);
+      if (!Number.isFinite(targetMs)) return;
+      const rawDelay = targetMs - this.now();
+      const delayMs = Math.max(0, Math.min(rawDelay, this.maxTimerSliceMs));
+      this.scheduledForMs = targetMs;
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.scheduledForMs = null;
+        void this.tick();
+      }, delayMs);
+    };
+    const earliestOrPromise = this.store.getEarliestScheduledJob();
+    if (earliestOrPromise instanceof Promise) {
+      return earliestOrPromise.then(apply);
+    }
+    apply(earliestOrPromise);
+    return Promise.resolve();
   }
 
   private async validatePermissionMode(
@@ -442,17 +458,17 @@ export class CronEngine {
       { requireFutureRunAt: true },
     );
 
-    const job = this.store.insertJob({
+    const job = await this.store.insertJob({
       ...normalized,
       ownerId,
     });
-    this.armTimer();
+    await this.armTimer();
     this.host.notifyWorkspaceChange();
     return job;
   }
 
   async updateJob(id: string, patch: UpdateCronJobInput): Promise<CronJob> {
-    const existing = this.store.requireJob(id);
+    const existing = await this.store.requireJob(id);
     const nextKind = patch.kind ?? existing.kind;
     const nextTargetMode = patch.targetMode ?? existing.targetMode;
     const nextEnabled = patch.enabled ?? existing.enabled;
@@ -517,19 +533,19 @@ export class CronEngine {
         ? existing.nextRunAt
         : normalized.nextRunAt;
 
-    const updated = this.store.updateJob(id, {
+    const updated = await this.store.updateJob(id, {
       ...normalized,
       nextRunAt: preservedNextRunAt,
     });
-    this.armTimer();
+    await this.armTimer();
     this.host.notifyWorkspaceChange();
     return updated;
   }
 
-  deleteJob(id: string): boolean {
-    const deleted = this.store.deleteJob(id);
+  async deleteJob(id: string): Promise<boolean> {
+    const deleted = await this.store.deleteJob(id);
     if (deleted) {
-      this.armTimer();
+      await this.armTimer();
       this.host.notifyWorkspaceChange();
     }
     return deleted;
@@ -537,7 +553,7 @@ export class CronEngine {
 
   /** Manually execute a job right now and wait for the dispatch attempt to settle. */
   async runJobNow(id: string): Promise<{ job: CronJob; run: CronRun }> {
-    const job = this.store.requireJob(id);
+    const job = await this.store.requireJob(id);
     return this.executeJob(job, 'manual');
   }
 
@@ -548,7 +564,7 @@ export class CronEngine {
     try {
       const nowMs = this.now();
       const nowIso = new Date(nowMs).toISOString();
-      const dueJobs = this.store.listDueJobs(nowIso);
+      const dueJobs = await this.store.listDueJobs(nowIso);
 
       for (const job of dueJobs) {
         if (this.closed || this.store.isClosed()) break;
@@ -566,7 +582,7 @@ export class CronEngine {
           }
         }
 
-        this.store.updateJobRuntimeState(job.id, {
+        await this.store.updateJobRuntimeState(job.id, {
           enabled: nextEnabled,
           nextRunAt,
           updatedAt: nowIso,
@@ -575,7 +591,7 @@ export class CronEngine {
         // Handle misfires beyond grace window (e.g., system sleep or daemon downtime).
         if (lagMs > this.misfireGraceMs && job.misfirePolicy === 'skip') {
           const error = `Skipped missed schedule window (delayed by ${Math.round(lagMs / 1000)}s, misfirePolicy=skip)`;
-          const skippedRun = this.store.insertRun({
+          const skippedRun = await this.store.insertRun({
             jobId: job.id,
             trigger: 'schedule',
             status: 'skipped',
@@ -586,7 +602,7 @@ export class CronEngine {
             durationMs: 0,
             error,
           });
-          this.store.updateJobRuntimeState(job.id, {
+          await this.store.updateJobRuntimeState(job.id, {
             lastRunAt: nowIso,
             lastStatus: 'skipped',
             lastError: error,
@@ -598,7 +614,7 @@ export class CronEngine {
         }
 
         // Launch execution non-blocking so one slow runtime never stalls other scheduled jobs.
-        const freshJob = this.store.getJob(job.id);
+        const freshJob = await this.store.getJob(job.id);
         if (!freshJob) continue;
         const execPromise = this.executeJob(freshJob, 'schedule')
           .then(() => undefined)
@@ -615,7 +631,7 @@ export class CronEngine {
       }
     } finally {
       this.ticking = false;
-      this.armTimer();
+      await this.armTimer();
     }
   }
 
@@ -656,7 +672,7 @@ export class CronEngine {
     // Per-job reentrancy guard: never overlap concurrent runs of the same job.
     if (this.inFlightJobs.has(job.id)) {
       const error = 'Skipped: previous run is still in progress';
-      const skippedRun = this.store.insertRun({
+      const skippedRun = await this.store.insertRun({
         jobId: job.id,
         trigger,
         status: 'skipped',
@@ -668,12 +684,12 @@ export class CronEngine {
         error,
       });
       const updated =
-        this.store.updateJobRuntimeState(job.id, {
+        (await this.store.updateJobRuntimeState(job.id, {
           lastRunAt: startIso,
           lastStatus: 'skipped',
           lastError: error,
           updatedAt: startIso,
-        }) ?? job;
+        })) ?? job;
       this.emitRunEvent('job.skipped', updated, skippedRun);
       this.host.notifyWorkspaceChange();
       return { job: updated, run: skippedRun };
@@ -681,7 +697,7 @@ export class CronEngine {
 
     this.inFlightJobs.add(job.id);
     const requestId = randomUUID();
-    const run = this.store.insertRun({
+    const run = await this.store.insertRun({
       jobId: job.id,
       trigger,
       status: 'running',
@@ -693,7 +709,7 @@ export class CronEngine {
       error: null,
     });
 
-    this.store.updateJobRuntimeState(job.id, {
+    await this.store.updateJobRuntimeState(job.id, {
       lastRunAt: startIso,
       lastStatus: 'running',
       lastError: null,
@@ -786,28 +802,28 @@ export class CronEngine {
       }
 
       const finishedRun =
-        this.store.finishRun(run.id, {
+        (await this.store.finishRun(run.id, {
           status: 'succeeded',
           sessionId: resolvedSessionId,
           requestId: resolvedRequestId,
           finishedAt: finishIso,
           durationMs,
           error: null,
-        }) ?? run;
+        })) ?? run;
 
-      const latest = this.store.getJob(job.id);
+      const latest = await this.store.getJob(job.id);
       let updatedJob = job;
       if (latest) {
         const nextRunCount = latest.runCount + 1;
         const reachedMax = latest.maxRuns !== null && nextRunCount >= latest.maxRuns;
         updatedJob =
-          this.store.updateJobRuntimeState(job.id, {
+          (await this.store.updateJobRuntimeState(job.id, {
             runCount: nextRunCount,
             lastStatus: 'succeeded',
             lastError: null,
             ...(reachedMax ? { enabled: false, nextRunAt: null } : {}),
             updatedAt: finishIso,
-          }) ?? latest;
+          })) ?? latest;
       }
 
       this.emitRunEvent('job.succeeded', updatedJob, finishedRun);
@@ -840,26 +856,26 @@ export class CronEngine {
       }
 
       const failedRun =
-        this.store.finishRun(run.id, {
+        (await this.store.finishRun(run.id, {
           status: 'failed',
           finishedAt: finishIso,
           durationMs,
           error: errorMsg,
-        }) ?? run;
+        })) ?? run;
 
-      const latest = this.store.getJob(job.id);
+      const latest = await this.store.getJob(job.id);
       let updatedJob = job;
       if (latest) {
         const nextRunCount = latest.runCount + 1;
         const reachedMax = latest.maxRuns !== null && nextRunCount >= latest.maxRuns;
         updatedJob =
-          this.store.updateJobRuntimeState(job.id, {
+          (await this.store.updateJobRuntimeState(job.id, {
             runCount: nextRunCount,
             lastStatus: 'failed',
             lastError: errorMsg,
             ...(reachedMax ? { enabled: false, nextRunAt: null } : {}),
             updatedAt: finishIso,
-          }) ?? latest;
+          })) ?? latest;
       }
 
       this.emitRunEvent('job.failed', updatedJob, failedRun);
@@ -868,7 +884,7 @@ export class CronEngine {
     } finally {
       this.inFlightJobs.delete(job.id);
       if (!this.closed && !this.store.isClosed()) {
-        this.armTimer();
+        await this.armTimer();
       }
     }
   }
@@ -886,6 +902,6 @@ export class CronEngine {
     if (this.activeExecutions.size > 0) {
       await Promise.allSettled([...this.activeExecutions]);
     }
-    this.store.close();
+    await this.store.close();
   }
 }

@@ -18,7 +18,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { PierClient, PierClientError } from '@ai-pier/sdk';
-import { UserBubbleMarkdown, type FileLinkRef } from '@ai-pier/react';
+import { SubmissionPreview, UserBubbleMarkdown, type FileLinkRef } from '@ai-pier/react';
 import {
   historyLimits,
   type Agent,
@@ -41,12 +41,14 @@ import { SettingsPage } from './SettingsPage.tsx';
 import { PluginManager } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { Composer } from './Composer.tsx';
-import { NewSession, hasPendingCreation } from './NewSession.tsx';
+import { NewSession, type CreatedSessionHandoff } from './NewSession.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { Devices } from './Devices.tsx';
+import { NodeRedirectView } from './NodeRedirectView.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
+import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
@@ -120,6 +122,9 @@ function SessionThreadPane({
   shortcutsActive = true,
   onActivatePane,
   ariaLabel,
+  initialHandoff,
+  onClearHandoff,
+  onOpenSidebar,
 }: {
   api: PierClient;
   sendMode: TurnDelivery['mode'];
@@ -138,7 +143,13 @@ function SessionThreadPane({
   demo?: DemoSource;
   onShare?(session: Session): void;
   onManageProviders?(): void;
-  onSwitchRuntime?(seed: { deviceId?: string; agent: Agent; cwd?: string; text?: string }): void;
+  onSwitchRuntime?(seed: {
+    deviceId?: string;
+    agent: Agent;
+    cwd?: string;
+    text?: string;
+    permissionMode?: string;
+  }): void;
   onPreviewSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, ref: FileLinkRef): void;
   sidePaneTriggers?: ReactNode;
@@ -146,6 +157,9 @@ function SessionThreadPane({
   shortcutsActive?: boolean;
   onActivatePane?(): void;
   ariaLabel?: string;
+  initialHandoff?: CreatedSessionHandoff;
+  onClearHandoff?(): void;
+  onOpenSidebar?(): void;
 }) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
@@ -167,6 +181,19 @@ function SessionThreadPane({
   const listed = !forbidden
     ? catalogSessions.find((session) => session.id === selected)
     : undefined;
+  const catalogRevision = catalogData?.catalog?.revision;
+  const syncedCatalogRef = useRef<number | undefined>(catalogRevision);
+  useEffect(() => {
+    if (catalogRevision === undefined || syncedCatalogRef.current === catalogRevision) return;
+    syncedCatalogRef.current = catalogRevision;
+    if (
+      listed &&
+      head &&
+      (listed.title !== head.session.title || listed.customTitle !== head.session.customTitle)
+    ) {
+      void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
+    }
+  }, [cache, catalogRevision, head, lifecycle.keys, listed, selected]);
   const offline = !!(
     listed?.device?.online === false ||
     isDeviceOffline(detail.error) ||
@@ -207,7 +234,29 @@ function SessionThreadPane({
     () => (page ? userPrompts(page.messages, plugins.transform) : []),
     [page?.messages, plugins],
   );
-  const session = current?.session ?? listed;
+  const activeHandoff = initialHandoff?.sessionId === selected ? initialHandoff : undefined;
+  const handoffSession = useMemo<Session | undefined>(
+    () =>
+      !current && !listed && activeHandoff
+        ? {
+            id: selected,
+            nativeId: activeHandoff.nativeId ?? '',
+            agent: activeHandoff.agent,
+            agentLabel: activeHandoff.agentLabel,
+            cwd: activeHandoff.cwd,
+            title: activeHandoff.text.trim().slice(0, 60) || (isEn ? 'New chat' : '新对话'),
+            updatedAt: activeHandoff.at,
+            activity: { state: 'running' },
+          }
+        : undefined,
+    [current, listed, activeHandoff, selected, isEn],
+  );
+  useEffect(() => {
+    if (activeHandoff && transcript?.messages.some((m) => m.role === 'user')) {
+      onClearHandoff?.();
+    }
+  }, [activeHandoff, transcript, onClearHandoff]);
+  const session = current?.session ?? listed ?? handoffSession;
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
   const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
   const directSend = useMutation({
@@ -266,6 +315,7 @@ function SessionThreadPane({
         showDevice={catalogSessions.some((item) => item.device)}
         onShare={onShare}
         sidePaneTriggers={sidePaneTriggers}
+        onOpenSidebar={onOpenSidebar}
       />
       {(detail.error || live.error) && !offline && (
         <div role="alert" className="detail-error problem">
@@ -303,6 +353,7 @@ function SessionThreadPane({
                   prompts={prompts}
                   detail={transcript}
                   submissionView={submissionView}
+                  initialSubmission={activeHandoff}
                   earlier={offline ? undefined : earlier}
                   toolBodyLoader={toolBodyLoader}
                   client={api}
@@ -342,6 +393,31 @@ function SessionThreadPane({
             </>
           )}
         </SubmissionHandoff>
+      ) : activeHandoff ? (
+        <div className="transcript-shell">
+          <div className="transcript" data-testid="transcript">
+            <div className="reading">
+              <SubmissionPreview
+                requestId={activeHandoff.requestId}
+                text={activeHandoff.text}
+                at={activeHandoff.at}
+                accepted
+                mentions={activeHandoff.mentions?.map((m) => ({
+                  sessionId: m.sessionId,
+                  title: m.title || m.sessionId,
+                  agent: m.agent,
+                  deviceName: m.deviceName,
+                  cwd: m.cwd,
+                }))}
+                onOpenMention={
+                  onPreviewSession
+                    ? (mention: ParsedSessionMention) => onPreviewSession(mention.sessionId)
+                    : undefined
+                }
+              />
+            </div>
+          </div>
+        </div>
       ) : (
         <div className="standby" role="status">
           {selected
@@ -411,15 +487,19 @@ function PluginWorkspaceViewOutlet({
 function Workspace({
   api,
   onGranted,
+  theme,
+  onToggleTheme,
   demo,
 }: {
   api: PierClient;
   onGranted(token: string): void;
+  theme: ThemeMode;
+  onToggleTheme(): void;
   demo?: DemoSource;
 }) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
-  const { theme, toggle: toggleTheme } = useTheme();
+  const toggleTheme = onToggleTheme;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
   const lifecycle = useMemo(
@@ -443,6 +523,15 @@ function Workspace({
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
 
+  const catalogRevision = catalogData?.catalog?.revision;
+  const prevCatalogRevisionRef = useRef(catalogRevision);
+  useEffect(() => {
+    if (catalogRevision === undefined || prevCatalogRevisionRef.current === catalogRevision) return;
+    prevCatalogRevisionRef.current = catalogRevision;
+    void cache.invalidateQueries({ queryKey: ['new-session-devices'] });
+    void cache.invalidateQueries({ queryKey: ['devices'] });
+  }, [cache, catalogRevision]);
+
   const [view, setView] = useState<string>(() => initialView());
   useEffect(() => {
     const restore = () => setView(initialView());
@@ -461,18 +550,24 @@ function Workspace({
     },
     [view],
   );
-  const [creating, setCreating] = useState(() => hasPendingCreation(!!demo));
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [demoDismissedPrimary, setDemoDismissedPrimary] = useState(false);
+  const [creationSeedKey, setCreationSeedKey] = useState(0);
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
   const [creationSeed, setCreationSeed] = useState<
     | {
         deviceId?: string;
         agent?: Agent;
+        preferredAgent?: Agent;
+        preferredPermissionMode?: string;
         cwd?: string;
         text?: string;
         pluginData?: Record<string, unknown>;
+        preserveForm?: boolean;
       }
     | undefined
   >();
+  const [createdHandoff, setCreatedHandoff] = useState<CreatedSessionHandoff | undefined>();
   const [showDevices, setShowDevices] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
   const [showProtocol, setShowProtocol] = useState(false);
@@ -614,6 +709,10 @@ function Workspace({
     [api, cache, demo, applyPendingDismissals],
   );
   const [shareTarget, setShareTarget] = useState<Session | null>(null);
+  const [renameTarget, setRenameTarget] = useState<Session | null>(null);
+  const activeRenameTarget = renameTarget
+    ? (sessions.find((s) => s.id === renameTarget.id) ?? renameTarget)
+    : null;
   const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
   const [activeSideTabId, setActiveSideTabId] = useState<string>('');
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
@@ -719,18 +818,13 @@ function Workspace({
   const first = demo?.primarySessionId ?? sessions[0]?.id;
   const isDesktop =
     typeof window !== 'undefined' && window.matchMedia('(min-width: 761px)').matches;
-  const selected = locationId || (demo && isDesktop && first ? first : '');
+  const selected = locationId || (demo && isDesktop && !demoDismissedPrimary && first ? first : '');
 
   useEffect(() => {
-    if (!locationId && first && window.matchMedia('(min-width: 761px)').matches) {
-      history.replaceState(
-        history.state,
-        '',
-        '#' + new URLSearchParams({ session: first }).toString(),
-      );
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    if (createdHandoff && selected !== createdHandoff.sessionId) {
+      setCreatedHandoff(undefined);
     }
-  }, [locationId, first]);
+  }, [createdHandoff, selected]);
 
   useEffect(() => {
     if (catalog.error instanceof PierClientError && catalog.error.status === 401) {
@@ -738,6 +832,75 @@ function Workspace({
       if (token) forgetPasswordSession(token);
     }
   }, [catalog.error]);
+
+  const openNewSessionHome = useCallback(
+    (seed?: {
+      deviceId?: string;
+      agent?: Agent;
+      preferredAgent?: Agent;
+      preferredPermissionMode?: string;
+      cwd?: string;
+      text?: string;
+      pluginData?: Record<string, unknown>;
+      enableMcp?: boolean;
+      preserveForm?: boolean;
+    }) => {
+      closeSidePane();
+      setMobileSidebarOpen(false);
+      if (demo) setDemoDismissedPrimary(true);
+      setCreationPreset(seed?.enableMcp ? 'mesh' : 'standard');
+      setCreationSeed((prev) =>
+        seed?.preserveForm
+          ? {
+              ...prev,
+              pluginData: seed.pluginData,
+              ...(seed.text !== undefined ? { text: seed.text } : {}),
+              preserveForm: true,
+            }
+          : seed
+            ? {
+                deviceId: seed.deviceId,
+                agent: seed.agent,
+                preferredAgent: seed.preferredAgent,
+                preferredPermissionMode: seed.preferredPermissionMode,
+                cwd: seed.cwd,
+                text: seed.text,
+                pluginData: seed.pluginData,
+                preserveForm: false,
+              }
+            : undefined,
+      );
+      setCreationSeedKey((prev) => prev + 1);
+      navigate('');
+      selectView('console');
+    },
+    [closeSidePane, demo, selectView],
+  );
+
+  const selectedSession = sessions.find((s) => s.id === selected);
+
+  const sessionCreationContext = useCallback(
+    (sourceSessionId?: string) => {
+      const targetId = sourceSessionId ?? selected;
+      if (!targetId) return undefined;
+      const targetSession = sessions.find((s) => s.id === targetId);
+      if (!targetSession) return undefined;
+      const cachedDetail = cache.getQueryData<Detail>(
+        lifecycle.detailOptions(targetId, {
+          recentTurns: historyLimits.recentTurns,
+          toolBodies: 'on-demand',
+        }).queryKey,
+      );
+      return {
+        preferredAgent: targetSession.agent,
+        preferredPermissionMode: cachedDetail?.replySelection?.permissionMode,
+        ...(targetSession.device ? {} : { cwd: targetSession.cwd }),
+      };
+    },
+    [cache, lifecycle, selected, sessions],
+  );
+
+  const clearCreatedHandoff = useCallback(() => setCreatedHandoff(undefined), []);
 
   if (catalog.error instanceof PierClientError && catalog.error.status === 401)
     return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
@@ -749,19 +912,9 @@ function Workspace({
     }
   };
 
-  const selectedSession = sessions.find((s) => s.id === selected);
-  const selectedDetail = useQuery({
-    ...lifecycle.detailOptions(selected, {
-      recentTurns: historyLimits.recentTurns,
-      toolBodies: 'on-demand',
-    }),
-    enabled: !!selected && creating,
-    staleTime: 30_000,
-  });
-  const selectedDetailData = visiblePierData(selectedDetail.data, selectedDetail.error);
-
   function openInConsole(sessionId: string) {
     closeSideTab(`session:${sessionId}`);
+    setMobileSidebarOpen(false);
     navigate(sessionId);
     selectView('console');
   }
@@ -892,10 +1045,13 @@ function Workspace({
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
           onSwitchRuntime={(seed) => {
-            closeSidePane();
-            setCreationSeed(seed);
-            setCreationPreset('standard');
-            setCreating(true);
+            openNewSessionHome({
+              deviceId: seed.deviceId,
+              agent: seed.agent,
+              cwd: seed.cwd,
+              text: seed.text,
+              preferredPermissionMode: seed.permissionMode,
+            });
           }}
         />
       )}
@@ -919,10 +1075,15 @@ function Workspace({
           openSidePaneTab: openPluginSideTab,
           openWorkspaceView: selectView,
           openNewSession(opts) {
-            closeSidePane();
-            setCreationPreset(opts?.enableMcp ? 'mesh' : 'standard');
-            setCreationSeed({ pluginData: opts?.pluginData, text: opts?.titleHint });
-            setCreating(true);
+            const sourceContext = sessionCreationContext(opts?.sourceSessionId);
+            const preserveForm = !opts?.sourceSessionId && !selected;
+            openNewSessionHome({
+              ...(sourceContext ?? {}),
+              pluginData: opts?.pluginData,
+              text: opts?.titleHint,
+              enableMcp: opts?.enableMcp,
+              preserveForm,
+            });
           },
         }}
       >
@@ -978,13 +1139,17 @@ function Workspace({
                 className={
                   'shell' +
                   (selected ? ' has-selection' : '') +
+                  (mobileSidebarOpen ? ' is-mobile-sidebar-open' : '') +
                   (sidePaneOpen ? ' has-side-pane' : '')
                 }
               >
                 <Sidebar
                   sessions={sessions}
                   selected={selected}
-                  onPick={navigate}
+                  onPick={(id) => {
+                    setMobileSidebarOpen(false);
+                    navigate(id);
+                  }}
                   issues={catalogData?.issues ?? []}
                   loading={catalog.isPending}
                   failure={
@@ -994,61 +1159,95 @@ function Workspace({
                   }
                   refresh={refresh}
                   refreshing={refreshCatalog.isPending}
-                  create={() => {
-                    setCreationSeed(undefined);
-                    setCreationPreset('standard');
-                    setCreating(true);
-                  }}
+                  create={() => openNewSessionHome(sessionCreationContext())}
                   providerLabels={providerLabels}
                   dismissals={dismissals}
                   attentionError={attentionError}
                   onDismissAttention={dismissAttention}
                   onRestoreAttention={restoreAttention}
+                  onRenameSession={demo ? undefined : setRenameTarget}
                   demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
                   demoControls={demoControls}
                   forcedTriage={forcedTriage}
                   onClearForcedTriage={() => setForcedTriage(undefined)}
+                  onCloseMobile={() => setMobileSidebarOpen(false)}
                 />
                 <div className="shell-workspace">
-                  <SessionThreadPane
-                    api={api}
-                    sendMode={sendMode.mode}
-                    editorMarkdown={editorMarkdown.enabled}
-                    theme={theme}
-                    lifecycle={lifecycle}
-                    toolBodyLoader={toolBodyLoader}
-                    selected={selected}
-                    catalogSessions={sessions}
-                    catalogData={catalogData}
-                    providerLabels={providerLabels}
-                    dismissals={dismissals}
-                    onDismissAttention={dismissAttention}
-                    disconnected={disconnected}
-                    onRefresh={refresh}
-                    demo={demo}
-                    onShare={demo ? undefined : setShareTarget}
-                    onManageProviders={() => setShowProviders(true)}
-                    onPreviewSession={openSessionSideTab}
-                    onOpenFile={openArtifactTab}
-                    paneActive={view === 'console' && mainShortcutsActive}
-                    shortcutsActive={mainShortcutsActive}
-                    onActivatePane={() => setActivePane('main')}
-                    sidePaneTriggers={
-                      <PluginSidePaneTriggers
-                        session={selectedSession}
-                        locale={locale}
-                        theme={theme}
-                        openEntries={sidePaneEntries}
-                        activeTabId={activeSideTabId}
-                        onOpenPluginTab={openPluginSideTab}
-                      />
-                    }
-                    onSwitchRuntime={(seed) => {
-                      setCreationSeed(seed);
-                      setCreationPreset('standard');
-                      setCreating(true);
-                    }}
-                  />
+                  {selected ? (
+                    <SessionThreadPane
+                      api={api}
+                      sendMode={sendMode.mode}
+                      editorMarkdown={editorMarkdown.enabled}
+                      theme={theme}
+                      lifecycle={lifecycle}
+                      toolBodyLoader={toolBodyLoader}
+                      selected={selected}
+                      catalogSessions={sessions}
+                      catalogData={catalogData}
+                      providerLabels={providerLabels}
+                      dismissals={dismissals}
+                      onDismissAttention={dismissAttention}
+                      disconnected={disconnected}
+                      onRefresh={refresh}
+                      demo={demo}
+                      onShare={demo ? undefined : setShareTarget}
+                      onManageProviders={() => setShowProviders(true)}
+                      onPreviewSession={openSessionSideTab}
+                      onOpenFile={openArtifactTab}
+                      paneActive={view === 'console' && mainShortcutsActive}
+                      shortcutsActive={mainShortcutsActive}
+                      onActivatePane={() => setActivePane('main')}
+                      initialHandoff={createdHandoff}
+                      onClearHandoff={clearCreatedHandoff}
+                      onOpenSidebar={() => setMobileSidebarOpen(true)}
+                      sidePaneTriggers={
+                        <PluginSidePaneTriggers
+                          session={selectedSession}
+                          locale={locale}
+                          theme={theme}
+                          openEntries={sidePaneEntries}
+                          activeTabId={activeSideTabId}
+                          onOpenPluginTab={openPluginSideTab}
+                        />
+                      }
+                      onSwitchRuntime={(seed) =>
+                        openNewSessionHome({
+                          deviceId: seed.deviceId,
+                          agent: seed.agent,
+                          cwd: seed.cwd,
+                          text: seed.text,
+                          preferredPermissionMode: seed.permissionMode,
+                        })
+                      }
+                    />
+                  ) : (
+                    <NewSession
+                      mode="home"
+                      seedNonce={creationSeedKey}
+                      client={api}
+                      sessions={sessions}
+                      editorMarkdown={editorMarkdown.enabled}
+                      demo={!!demo}
+                      initialPreset={creationPreset}
+                      initialDeviceId={creationSeed?.deviceId}
+                      initialAgent={creationSeed?.agent}
+                      preferredAgent={creationSeed?.preferredAgent}
+                      preferredPermissionMode={creationSeed?.preferredPermissionMode}
+                      initialText={creationSeed?.text}
+                      initialPluginData={creationSeed?.pluginData}
+                      initialCwd={creationSeed?.cwd}
+                      preserveForm={creationSeed?.preserveForm}
+                      onManageProviders={() => setShowProviders(true)}
+                      onOpenSidebar={() => setMobileSidebarOpen(true)}
+                      onCreated={(handoff) => {
+                        setCreationPreset('standard');
+                        setCreationSeed(undefined);
+                        setCreatedHandoff(handoff);
+                        setMobileSidebarOpen(false);
+                        if (view !== 'console') selectView('console');
+                      }}
+                    />
+                  )}
                   {sidePaneElement}
                 </div>
               </div>
@@ -1071,54 +1270,105 @@ function Workspace({
             <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
           )}
 
+          {activeRenameTarget && (
+            <SessionRenameDialog
+              key={activeRenameTarget.id}
+              client={api}
+              session={activeRenameTarget}
+              close={() => setRenameTarget(null)}
+            />
+          )}
+
           {showProtocol && <ProtocolDrawer onClose={() => setShowProtocol(false)} />}
 
-          {showDevices && <Devices client={api} close={() => setShowDevices(false)} />}
+          {showDevices && (
+            <Devices
+              client={api}
+              close={() => {
+                setShowDevices(false);
+                void cache.invalidateQueries({ queryKey: ['new-session-devices'] });
+                void cache.invalidateQueries({ queryKey: ['devices'] });
+              }}
+            />
+          )}
 
           {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
 
           <PluginSlot name="overlay" context={{}} />
-
-          {creating && (
-            <NewSession
-              client={api}
-              sessions={sessions}
-              editorMarkdown={editorMarkdown.enabled}
-              demo={!!demo}
-              initialPreset={creationPreset}
-              initialDeviceId={creationSeed?.deviceId}
-              initialAgent={creationSeed?.agent}
-              preferredAgent={selectedSession?.agent}
-              preferredPermissionMode={selectedDetailData?.replySelection?.permissionMode}
-              initialText={creationSeed?.text}
-              initialPluginData={creationSeed?.pluginData}
-              initialCwd={
-                creationSeed?.cwd ??
-                (selectedSession?.device ? undefined : selectedSession?.cwd) ??
-                sessions.find((item) => !item.device && item.cwd)?.cwd ??
-                ''
-              }
-              close={() => {
-                setCreationSeed(undefined);
-                setCreating(false);
-              }}
-              onManageProviders={() => setShowProviders(true)}
-              onCreated={() => {
-                setCreationSeed(undefined);
-                if (view !== 'console') selectView('console');
-              }}
-            />
-          )}
         </div>
       </PluginProvider>
     </UserBubbleMarkdown.Provider>
   );
 }
 
+function AuthenticatedWorkspace({
+  api,
+  onGranted,
+  theme,
+  onToggleTheme,
+}: {
+  api: PierClient;
+  onGranted(token: string): void;
+  theme: ThemeMode;
+  onToggleTheme(): void;
+}) {
+  const cache = useQueryClient();
+  const [roleSettled, setRoleSettled] = useState(false);
+  const devicesQuery = useQuery({
+    queryKey: ['devices'],
+    queryFn: ({ signal }) => api.devices({ signal }),
+    refetchInterval: (query) => (query.state.data?.role === 'node' ? 3000 : false),
+    retry: false,
+  });
+
+  if (!roleSettled && !devicesQuery.isPending) {
+    setRoleSettled(true);
+  }
+
+  useEffect(() => {
+    if (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) {
+      const token = readToken();
+      if (token) forgetPasswordSession(token);
+    }
+  }, [devicesQuery.error]);
+
+  if (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) {
+    return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
+  }
+
+  if (!roleSettled && devicesQuery.isPending) {
+    return <div className="node-redirect-shell" aria-busy="true" />;
+  }
+
+  if (devicesQuery.data?.role === 'node') {
+    return (
+      <NodeRedirectView
+        api={api}
+        workspace={devicesQuery.data}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onLeftWorkspace={() => {
+          void Promise.all([
+            cache.invalidateQueries({ queryKey: ['devices'] }),
+            cache.invalidateQueries({ queryKey: ['new-session-devices'] }),
+            cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+          ]);
+        }}
+      />
+    );
+  }
+
+  return <Workspace api={api} onGranted={onGranted} theme={theme} onToggleTheme={onToggleTheme} />;
+}
+
 function App() {
+  const { theme, toggle: toggleTheme } = useTheme();
   const shareId = useSyncExternalStore(onNavigate, shareInUrl);
   const [access, setAccess] = useState<{ token?: string; opening?: boolean; message?: string }>(
-    () => ({ token: readToken() }),
+    () => ({
+      token: readToken(),
+      opening: new URLSearchParams(location.hash.slice(1)).has('invite'),
+    }),
   );
   const grantAccess = useCallback((token: string) => {
     storeToken(token);
@@ -1173,7 +1423,12 @@ function App() {
   if (shareId) return <SharedSessionPage key={shareId} shareId={shareId} />;
   return connection ? (
     <QueryClientProvider key={token} client={connection.queries}>
-      <Workspace api={connection.api} onGranted={grantAccess} />
+      <AuthenticatedWorkspace
+        api={connection.api}
+        onGranted={grantAccess}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+      />
     </QueryClientProvider>
   ) : (
     <AccessGate message={access.message} opening={access.opening} onGranted={grantAccess} />
@@ -1189,6 +1444,7 @@ if (
   const { createExampleSource } = await import('./examples-source.ts');
   function DemoWorkspaceInner() {
     const { locale } = useLocale();
+    const { theme, toggle: toggleTheme } = useTheme();
     const [scenario] = useState<DemoScenarioId>(() => {
       const params = new URLSearchParams(location.search);
       const id = params.get('scenario') ?? params.get('view');
@@ -1202,7 +1458,13 @@ if (
     useEffect(() => demo.close, [demo]);
     return (
       <QueryClientProvider key={`${scenario}:${locale}`} client={queries}>
-        <Workspace api={demo.client} onGranted={() => {}} demo={demo} />
+        <Workspace
+          api={demo.client}
+          onGranted={() => {}}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          demo={demo}
+        />
       </QueryClientProvider>
     );
   }
@@ -1214,4 +1476,10 @@ if (
     );
   }
   root.render(<DemoWorkspace />);
-} else root.render(<App />);
+} else {
+  root.render(
+    <LocaleProvider syncTitle={false}>
+      <App />
+    </LocaleProvider>,
+  );
+}

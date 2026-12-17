@@ -60,19 +60,33 @@ import { buildServer, type ServerDependencies } from '../../../apps/daemon/src/s
 import { SessionDirectory } from '../../../apps/daemon/src/session-directory.ts';
 import {
   createHubStorage,
+  createMemoryHubEventBus,
+  createPostgresHubEventBus,
   createPostgresHubStorage,
   createSqliteHubStorage,
+  parseHubEventBusPayload,
+  resolvePostgresEventBusChannel,
   validatePostgresSchema,
   type DevicesStorage,
+  type DirectListenSqlExecutor,
+  type EventStorage,
+  type EventStoreInput,
   type HubDatabaseOptions,
+  type HubEventBus,
+  type HubEventBusEnvelope,
+  type HubEventBusListener,
+  type HubEventBusMessage,
   type JournalStorage,
+  type PgListenClientLike,
   type PgPoolClientLike,
   type PgPoolLike,
   type PgSslMode,
   type PgSslOption,
   type PgTlsOptions,
   type PierHubStorage,
+  type PostgresHubEventBusOptions,
   type PostgresStorageOptions,
+  type PublishedCatalogSnapshot,
   type RemoteOperationRoute,
   type SessionIsolationMetadata,
   type SessionPermissionLock,
@@ -86,6 +100,8 @@ export {
   buildServer,
   certificatePin,
   createHubStorage,
+  createMemoryHubEventBus,
+  createPostgresHubEventBus,
   createPostgresHubStorage,
   createSqliteHubStorage,
   createWebhookEventListener,
@@ -93,6 +109,8 @@ export {
   isForbiddenWebhookForwardHeader,
   normalizePublicBasePath,
   normalizeWebhookForwardHeaders,
+  parseHubEventBusPayload,
+  resolvePostgresEventBusChannel,
   validatePostgresSchema,
   DeviceHub,
   DeviceNode,
@@ -117,11 +135,18 @@ export type {
   DevicePairCodeResult,
   DevicePairRedeemInput,
   DevicesStorage,
+  DirectListenSqlExecutor,
+  EventStorage,
+  EventStoreInput,
   PierEvent,
   HubAuthPolicy,
   HubDatabaseOptions,
   HubEnrollAuthInput,
   HubEnrollAuthResult,
+  HubEventBus,
+  HubEventBusEnvelope,
+  HubEventBusListener,
+  HubEventBusMessage,
   HubEventListener,
   HubEventMetadata,
   HubPrincipal,
@@ -134,13 +159,16 @@ export type {
   JoinedHub,
   JournalStorage,
   PairedDevice,
+  PgListenClientLike,
   PgPoolClientLike,
   PgPoolLike,
   PgSslMode,
   PgSslOption,
   PgTlsOptions,
   PierHubStorage,
+  PostgresHubEventBusOptions,
   PostgresStorageOptions,
+  PublishedCatalogSnapshot,
   RemoteOperationRoute,
   ServerDependencies,
   SessionGrantSummary,
@@ -169,6 +197,8 @@ export interface CreatePierHubOptions {
   databaseUrl?: string;
   /** Optional structured PostgreSQL options (SSL, schema, dynamic `password: () => Promise<string>`, or externally managed `pool` / `executor`). */
   database?: HubDatabaseOptions;
+  /** Optional custom `HubEventBus` override (defaults to in-memory for SQLite or PG LISTEN/NOTIFY for PostgreSQL). */
+  eventBus?: HubEventBus;
   /** Optional local runtime adapters exposed directly by the Hub host (defaults to none). */
   bindings?: Binding[];
   /** Optional project visibility predicate for local bindings (defaults to allow all). */
@@ -209,6 +239,8 @@ export interface PierHubInstance {
   readonly hub: DeviceHub;
   readonly service: FederatedService;
   readonly journal: JournalStorage;
+  readonly events: EventStorage;
+  readonly eventBus: HubEventBus;
   readonly storage: PierHubStorage;
   readonly providers: ProviderStore;
   /** Hub admin master Bearer token persisted in configured storage. */
@@ -276,6 +308,7 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
       service,
       journal,
       storage,
+      ...(options.eventBus && { eventBus: options.eventBus }),
       providers,
       hub,
       tls: options.tls,
@@ -297,11 +330,14 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
 
   let closing: Promise<void> | undefined;
 
+  const eventBus = options.eventBus ?? storage.eventBus;
   return {
     app,
     hub,
     service,
     journal,
+    events: storage.events,
+    eventBus,
     storage,
     providers,
     masterToken: journal.token,

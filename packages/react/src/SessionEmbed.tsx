@@ -21,6 +21,7 @@ import { PierClient, PierClientError, type SharedEventStream } from '@ai-pier/sd
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
 import { RunningBar } from './RunningBar.tsx';
+import { PlanDock } from './PlanDock.tsx';
 import {
   ACCEPT_COMPOSER_IMAGES,
   addMentionItem,
@@ -42,7 +43,7 @@ import {
   ComposerReplyControlsTrigger,
 } from './composer/ComposerControls.tsx';
 import { PierQuestionCard } from './primitives/QuestionCard.tsx';
-import { authErrorStatus, makeUuid, type PierLocale } from './primitives/shared.ts';
+import { authErrorStatus, makeUuid, type PierLocale, type PierTheme } from './primitives/shared.ts';
 
 export type PierSessionEmbedClient = Pick<
   PierClient,
@@ -107,6 +108,8 @@ export interface PierSessionEmbedProps {
   enableQuestions?: boolean;
   /** UI language (default `'zh'`). */
   locale?: PierLocale;
+  /** Optional explicit theme override (`'light'` or `'dark'`); omits to inherit host theme. */
+  theme?: PierTheme;
   /** Called on HTTP 401/403 so the host can issue a fresh token; returning a new token retries automatically. */
   onTokenExpired?: () => void | Promise<string | undefined>;
   /** Fired after a reply is acknowledged by the origin device. */
@@ -472,6 +475,7 @@ export function PierSessionEmbed({
   enableDeliveryControls = false,
   enableQuestions = false,
   locale = 'zh',
+  theme,
   onTokenExpired,
   onSent,
   onOpenMention,
@@ -1126,6 +1130,7 @@ export function PierSessionEmbed({
     <div
       data-pier-ui=""
       data-pier-embed="session"
+      data-pier-theme={theme}
       className={className ? `dlg-embed ${className}` : 'dlg-embed'}
     >
       {showHeader && (
@@ -1272,6 +1277,16 @@ export function PierSessionEmbed({
           </div>
         ) : null}
       </div>
+
+      {detail && (
+        <PlanDock
+          sessionId={detail.session.id}
+          messages={projectedMessages}
+          turns={projectedTurns}
+          active={Boolean(isRunning)}
+          locale={locale}
+        />
+      )}
 
       {canReply && approvals.length > 0 && (
         <div

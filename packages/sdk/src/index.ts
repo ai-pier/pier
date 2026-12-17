@@ -26,6 +26,7 @@ export {
   resolvePermissionModeForCeiling,
   sessionMentionLimits,
   sessionMentionModes,
+  sessionTitleLimits,
   sessionVisibilities,
   sessionWaitTargets,
   shareIdPattern,
@@ -93,6 +94,7 @@ import type {
   SessionGrantSummary,
   SessionList,
   SessionMention,
+  SessionRenameResult,
   SessionShare,
   SessionShareStatus,
   SessionStatusSummary,
@@ -133,6 +135,7 @@ export type {
   Receipt,
   Session,
   SessionList,
+  SessionRenameResult,
   RuntimeSource,
   ToolBody,
   ToolBodyRef,
@@ -760,6 +763,18 @@ export class PierClient {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name }),
+    });
+  }
+  renameSession(
+    sessionId: string,
+    title: string | null,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SessionRenameResult> {
+    return this.request<SessionRenameResult>('/api/sessions/' + encodeURIComponent(sessionId), {
+      signal: options.signal,
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
     });
   }
   revokeDevice(id: string) {

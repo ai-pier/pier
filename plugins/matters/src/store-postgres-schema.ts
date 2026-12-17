@@ -1,0 +1,278 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import { matterLimits, type MatterMemoryEntry, type UpsertMatterMemoryInput } from './model.ts';
+import { cleanMemoryKey, cleanRequired, mapMemory } from './store-logic.ts';
+import type { MatterMemoryStoreLike, MemoryRow } from './store-types.ts';
+
+const VALID_SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/i;
+
+export interface PostgresMattersTables {
+  readonly schema: string;
+  readonly migrations: string;
+  readonly settings: string;
+  readonly matters: string;
+  readonly grants: string;
+  readonly sessions: string;
+  readonly memory: string;
+  readonly delegations: string;
+}
+
+export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
+  const schema = rawSchema.trim();
+  if (!VALID_SCHEMA_RE.test(schema)) {
+    throw new Error(`Invalid PostgreSQL schema "${rawSchema}" for matters plugin`);
+  }
+  const q = (table: string) => `"${schema}"."${table}"`;
+  return {
+    schema,
+    migrations: q('pier_plugin_migrations'),
+    settings: q('pier_matters_settings'),
+    matters: q('pier_matters'),
+    grants: q('pier_matters_grants'),
+    sessions: q('pier_matters_sessions'),
+    memory: q('pier_matters_memory'),
+    delegations: q('pier_matters_delegations'),
+  };
+}
+
+function advisoryLockKey(namespace: string, scope: string): string {
+  const digest = createHash('sha256').update(`${namespace}:${scope}`).digest();
+  return digest.readBigInt64BE(0).toString();
+}
+
+/**
+ * Run idempotent PostgreSQL DDL migrations for the `matters` plugin and return the durable
+ * HMAC grant signing key stored in `pier_matters_settings`.
+ */
+export async function migrateMattersPostgresSchema(
+  db: PluginPostgresDatabaseContext,
+  tables: PostgresMattersTables,
+): Promise<string> {
+  const lockKey = advisoryLockKey('ai-pier:plugin:matters:migrations', tables.schema);
+  return db.transaction(async (tx) => {
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+    if (tables.schema !== 'public') {
+      await tx.query(`CREATE SCHEMA IF NOT EXISTS "${tables.schema}"`);
+    }
+    await tx.query(
+      `CREATE TABLE IF NOT EXISTS ${tables.migrations} (
+        plugin_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (plugin_id, version)
+      )`,
+    );
+    const applied = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 1`,
+    );
+    if (applied.rows.length === 0) {
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.settings} (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.matters} (
+          id TEXT PRIMARY KEY,
+          parent_id TEXT REFERENCES ${tables.matters}(id) ON DELETE SET NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+          owner_id TEXT,
+          scope_key TEXT,
+          default_max_auto_rounds INTEGER NOT NULL DEFAULT 3,
+          auto_wake_supervisors BOOLEAN NOT NULL DEFAULT TRUE,
+          default_permission_mode TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_parent ON ${tables.matters}(parent_id)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_owner ON ${tables.matters}(owner_id)`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.grants} (
+          id TEXT PRIMARY KEY,
+          digest TEXT UNIQUE NOT NULL,
+          matter_id TEXT NOT NULL REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+          mode TEXT NOT NULL CHECK(mode IN ('read-only','collaborate')),
+          subject TEXT,
+          issued_by TEXT,
+          expires BIGINT NOT NULL,
+          created_at TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_grants_matter ON ${tables.grants}(matter_id)`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.sessions} (
+          session_id TEXT PRIMARY KEY,
+          matter_id TEXT NOT NULL REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+          role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member','coordinator')),
+          context_mode TEXT NOT NULL DEFAULT 'organize' CHECK(context_mode IN ('organize','collaborate')),
+          summary TEXT,
+          tags_json TEXT,
+          work_state TEXT NOT NULL DEFAULT 'active' CHECK(work_state IN ('active','done','archived')),
+          last_digest TEXT,
+          last_reply_at TEXT,
+          last_reply_preview TEXT,
+          indexed_session_updated_at TEXT,
+          indexed_at TEXT,
+          indexed_by TEXT,
+          introduced_signature TEXT,
+          introduced_request_id TEXT,
+          joined_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_sessions_matter ON ${tables.sessions}(matter_id)`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.memory} (
+          id TEXT PRIMARY KEY,
+          matter_id TEXT NOT NULL REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+          key TEXT NOT NULL,
+          title TEXT NOT NULL,
+          content TEXT NOT NULL,
+          updated_by TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(matter_id, key)
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_memory_matter ON ${tables.memory}(matter_id)`,
+      );
+      await tx.query(
+        `CREATE TABLE IF NOT EXISTS ${tables.delegations} (
+          id TEXT PRIMARY KEY,
+          matter_id TEXT NOT NULL REFERENCES ${tables.matters}(id) ON DELETE CASCADE,
+          supervisor_session_id TEXT NOT NULL,
+          child_session_id TEXT NOT NULL,
+          goal TEXT NOT NULL,
+          acceptance_criteria TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','reviewing','waiting-approval','needs-human','paused-by-human','completed','cancelled')),
+          auto_rounds INTEGER NOT NULL DEFAULT 0,
+          max_auto_rounds INTEGER NOT NULL DEFAULT 3,
+          last_child_activity TEXT,
+          last_summary TEXT,
+          escalation_json TEXT,
+          pending_callback BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        )`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_matter ON ${tables.delegations}(matter_id)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_supervisor ON ${tables.delegations}(supervisor_session_id)`,
+      );
+      await tx.query(
+        `CREATE INDEX IF NOT EXISTS idx_pier_matters_delegations_child ON ${tables.delegations}(child_session_id)`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 1, '001_matters_initial')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    const appliedV2 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 2`,
+    );
+    if (appliedV2.rows.length === 0) {
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS escalation_revision INTEGER NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `ALTER TABLE ${tables.delegations}
+           ADD COLUMN IF NOT EXISTS escalation_claim_request_id TEXT`,
+      );
+      await tx.query(
+        `UPDATE ${tables.delegations}
+            SET escalation_revision = 1
+          WHERE escalation_revision = 0 AND (status = 'needs-human' OR escalation_json IS NOT NULL)`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 2, '002_matters_escalation_resolve')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
+    await tx.query(
+      `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
+       ON CONFLICT (key) DO NOTHING`,
+      [randomBytes(32).toString('base64url')],
+    );
+    const keyRes = await tx.query<{ value: string }>(
+      `SELECT value FROM ${tables.settings} WHERE key = 'grant_signing_key'`,
+    );
+    const key = keyRes.rows[0]?.value;
+    if (!key) throw new Error('Failed to load matters grant signing key from PostgreSQL');
+    return key;
+  });
+}
+
+export class PostgresMatterMemoryStore implements MatterMemoryStoreLike {
+  private readonly db: PluginPostgresDatabaseContext;
+  private readonly tables: PostgresMattersTables;
+
+  constructor(db: PluginPostgresDatabaseContext, tables: PostgresMattersTables) {
+    this.db = db;
+    this.tables = tables;
+  }
+
+  async list(matterId: string): Promise<MatterMemoryEntry[]> {
+    const res = await this.db.query<MemoryRow>(
+      `SELECT * FROM ${this.tables.memory} WHERE matter_id = $1 ORDER BY updated_at DESC, key ASC`,
+      [matterId],
+    );
+    return res.rows.map(mapMemory);
+  }
+
+  async upsert(matterId: string, input: UpsertMatterMemoryInput): Promise<MatterMemoryEntry> {
+    const key = cleanMemoryKey(input.key);
+    const title = cleanRequired(input.title, '记忆标题', matterLimits.memoryTitleChars);
+    const content = cleanRequired(input.content, '记忆内容', matterLimits.memoryContentChars);
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    const res = await this.db.query<MemoryRow>(
+      `INSERT INTO ${this.tables.memory}
+         (id, matter_id, key, title, content, updated_by, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (matter_id, key) DO UPDATE SET
+         title = EXCLUDED.title,
+         content = EXCLUDED.content,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [id, matterId, key, title, content, input.updatedBy?.trim() || null, now],
+    );
+    return mapMemory(res.rows[0]);
+  }
+
+  async remove(matterId: string, key: string): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM ${this.tables.memory} WHERE matter_id = $1 AND key = $2`,
+      [matterId, key.trim().toLowerCase()],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async countByMatter(): Promise<Record<string, number>> {
+    const res = await this.db.query<{ matter_id: string; cnt: string | number }>(
+      `SELECT matter_id, COUNT(*) AS cnt FROM ${this.tables.memory} GROUP BY matter_id`,
+    );
+    const counts: Record<string, number> = {};
+    for (const row of res.rows) counts[row.matter_id] = Number(row.cnt);
+    return counts;
+  }
+}

@@ -4,6 +4,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyRequest } from 'fastify';
 import fastifySSE from '@fastify/sse';
+import { z } from 'zod';
 import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
@@ -55,6 +56,7 @@ import {
   type Session,
   type SessionList,
   type SessionMention,
+  type SessionRenameResult,
   type SessionStatusSummary,
   type SessionVisibility,
   type SessionWaitResult,
@@ -67,6 +69,7 @@ import {
 import type { PierService } from '@ai-pier/core/service';
 import type {
   ConsumedPluginStreamTicket,
+  HumanSendLifecycleEvent,
   IssuedPluginStreamTicket,
   PierPlugin,
   PierPluginDeviceInfo,
@@ -82,6 +85,9 @@ import type {
   PluginWebSocketHandle,
   PluginWebSocketOptions,
   PluginWorkspaceInfo,
+  PluginWorkspaceRole,
+  SessionCreationHook,
+  TrustedCallerSession,
 } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
 import { pluginServer, authorizedAsset, type PluginHostBindings } from './plugin-server.ts';
@@ -96,7 +102,9 @@ import {
   type SessionPermissionLock,
   type ShareGrant,
 } from './journal.ts';
-import { asJournalStorage } from './storage/sqlite.ts';
+import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
+import type { EventStoreInput } from './storage/event-types.ts';
+import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStoreInput, PierHubStorage } from './storage/types.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
@@ -130,6 +138,10 @@ export interface ServerDependencies {
   journal: JournalStoreInput;
   /** Optional Hub storage container owned by this server (checked by `/readyz` and closed on shutdown). */
   storage?: PierHubStorage;
+  /** Optional explicit EventStore / EventStorage override (defaults to `storage.events` or local SQLite). */
+  events?: EventStoreInput;
+  /** Optional explicit HubEventBus override (defaults to `storage.eventBus` or in-memory bus). */
+  eventBus?: HubEventBus;
   providers?: ProviderStore;
   webRoot?: string;
   logLevel?: string;
@@ -390,6 +402,16 @@ const batchSessionStatusSchema = {
     },
   },
 };
+const renameSessionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['title'],
+  properties: {
+    title: {
+      anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }],
+    },
+  },
+};
 async function passwordHash(password: string, salt: string) {
   return new Promise<Buffer>((resolve, reject) => {
     scryptCallback(
@@ -497,6 +519,7 @@ function sessionActionForRoute(
   }
   const sessionId = typeof paramsObj?.id === 'string' ? paramsObj.id : undefined;
   if (!sessionId) return undefined;
+  if (method === 'PATCH' && route === '/api/sessions/:id') return { action: 'manage', sessionId };
   if (sessionReadRoutes.has(route)) return { action: 'read', sessionId };
   if (sessionReplyRoutes.has(route)) return { action: 'reply', sessionId };
   if (sessionManageRoutes.has(route)) return { action: 'manage', sessionId };
@@ -547,6 +570,7 @@ function activityAfterEvent(event: PierEvent, fallback: Activity): Activity {
 function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail {
   const projectName = detail.session.cwd.split(/[\\/]/).filter(Boolean).pop() ?? detail.session.cwd;
   const {
+    customTitle: _omitCustomTitle,
     pierMcp: _omitMcp,
     device: _omitDevice,
     provider: _omitSessionProvider,
@@ -618,6 +642,8 @@ export function buildServer({
   service,
   journal: journalInput,
   storage,
+  events: eventsInput,
+  eventBus: eventBusInput,
   providers,
   webRoot,
   logLevel,
@@ -648,7 +674,7 @@ export function buildServer({
     logger: logLevel
       ? {
           level: logLevel,
-          redact: ['req.headers.authorization'],
+          redact: ['req.headers.authorization', 'req.headers["x-pier-mcp-session-credential"]'],
           serializers: {
             // The search string can contain a user's topic. Keep routing and timing in access logs.
             req: (req) => ({
@@ -709,9 +735,16 @@ export function buildServer({
   const logDevice = (event: unknown) => app.log.warn({ event }, 'pier.device.handshake_failed');
   deviceDiagnostics.subscribe(logDevice);
   nativeDiagnostics.push(() => deviceDiagnostics.unsubscribe(logDevice));
-  const events = new EventStore(journal.directory);
+  const ownsEvents = !eventsInput && !storage?.events;
+  const events = asEventStorage(
+    eventsInput ?? storage?.events ?? new EventStore(journal.directory),
+  );
+  const ownsEventBus = !eventBusInput && !storage?.eventBus;
+  const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
   const shutdown = new AbortController();
-  const directory = new SessionDirectory(events, service, shutdown.signal);
+  const directory = new SessionDirectory(events, service, shutdown.signal, (list) =>
+    annotateCatalog(list),
+  );
   const localDeviceId = hub?.store.id ?? hostname();
   const localDeviceName = hub?.store.name ?? hostname();
   const localNodeRuntime = new NodePluginRuntime({
@@ -734,13 +767,43 @@ export function buildServer({
   hub?.bindEvents(events);
   node?.bindEvents(events, directory);
   node?.bindNodePlugins(localNodeRuntime);
+  const publishBusMessage = (message: Parameters<HubEventBus['publish']>[0]) => {
+    void eventBus.publish(message).catch((error) => {
+      if (!shutdown.signal.aborted) {
+        app.log.warn(
+          { type: message.type, error: error instanceof Error ? error.message : String(error) },
+          'pier.event_bus.publish_failed',
+        );
+      }
+    });
+  };
+  const unsubscribeBusEvents = events.subscribe(({ event }) => {
+    publishBusMessage({
+      type: 'event.appended',
+      cursor: event.cursor,
+      ...(event.sessionId && { sessionId: event.sessionId }),
+      ...(event.source && { source: event.source }),
+    });
+  });
+  const unsubscribeBusDirectory = events.subscribeDirectoryChanges?.((revision) => {
+    publishBusMessage({ type: 'catalog.changed', revision });
+  });
+  const unsubscribeBusDeviceStatus = hub?.onDeviceStatusChange(({ deviceId, online, ownerId }) => {
+    publishBusMessage({
+      type: 'device.status',
+      deviceId,
+      online,
+      ...(ownerId && { ownerId }),
+    });
+  });
   // Register @fastify/websocket once at root scope so /api/device-link, /api/device-stream,
   // and plugin WebSocket routes share a single HTTP upgrade listener without double-routing.
   app.register(websocket, { options: { maxPayload: maxDeviceFrame } });
-  const reclassified = events.alignSourceAgents(service.sourceAgents);
-  if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
   const observer = new NativeObserver(events, service, app.log);
   app.addHook('onReady', async () => {
+    if (ownsEventBus) await eventBus.init();
+    const reclassified = await events.alignSourceAgents(service.sourceAgents);
+    if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
     observer.start();
   });
   app.addHook('preClose', async () => {
@@ -1027,12 +1090,57 @@ export function buildServer({
     }
   }
   const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
+  const routeOwner = Symbol('pier.plugin.route');
   const pluginRouteAuthenticators = new Map<
     string,
     { pluginId: string; authenticate: NonNullable<PluginRouteOptions['authenticateRequest']> }
   >();
   const pluginAuthenticated = new WeakMap<object, string>();
+  const trustedCallers = new WeakMap<object, TrustedCallerSession>();
+  const mcpRequests = new Map<string, number>();
+  let mcpWindow = Date.now();
+  const sessionCredentialHeader = 'x-pier-mcp-session-credential';
+  function authenticateSessionMcp(req: FastifyRequest) {
+    const credential = req.headers[sessionCredentialHeader];
+    if (credential === undefined) return;
+    const caller = typeof credential === 'string' && journal.sessionCredentials.resolve(credential);
+    if (!caller) throw new PierError('unauthorized', '会话凭据无效。', 401);
+    const route = req.method + ':' + req.routeOptions.url;
+    const owner = (req.routeOptions.config as { [routeOwner]?: string })?.[routeOwner];
+    if (owner === caller.restrictedPluginId) {
+      if (caller.access === 'read' && req.method !== 'GET') {
+        throw new PierError('forbidden', '只读会话凭据不允许执行写操作。', 403);
+      }
+      pluginAuthenticated.set(req, caller.restrictedPluginId);
+    } else if (route !== 'GET:/api/agent/tools' && route !== 'POST:/api/agent/tools/:toolName') {
+      throw new PierError('forbidden', '会话凭据仅允许访问所属插件。', 403);
+    }
+    if (!isInternalAgentToolRequest(req.headers)) {
+      const now = Date.now();
+      if (now - mcpWindow >= 60_000) {
+        mcpRequests.clear();
+        mcpWindow = now;
+      }
+      const count = (mcpRequests.get(caller.requestId) ?? 0) + 1;
+      if (count > 120) throw new PierError('rate_limited', '会话工具请求过于频繁。', 429);
+      mcpRequests.set(caller.requestId, count);
+    }
+    trustedCallers.set(req, caller);
+  }
   const humanSendListeners = new Set<(sessionId: string) => void>();
+  const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
+  function emitHumanSend(event: HumanSendLifecycleEvent) {
+    for (const listener of [...humanSendLifecycleListeners]) {
+      try {
+        listener(event);
+      } catch {
+        app.log.warn(
+          { sessionId: event.sessionId, requestId: event.requestId, phase: event.phase },
+          'pier.plugin.human_send_hook_failed',
+        );
+      }
+    }
+  }
   const sessionCreatedListeners = new Set<
     (info: {
       sessionId: string;
@@ -1044,6 +1152,48 @@ export function buildServer({
       pluginData?: Record<string, unknown>;
     }) => void | Promise<void>
   >();
+  const creationHooks: Array<{ pluginId: string; hook: SessionCreationHook }> = [];
+  function localCreation(
+    req: FastifyRequest,
+    input: {
+      agent: Agent;
+      cwd: string;
+      text: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      settings?: ReplySettings;
+    },
+    pluginData?: Record<string, unknown>,
+  ) {
+    if (
+      !pluginData ||
+      input.pierMcp ||
+      principals.get(req)?.role !== 'admin' ||
+      isInternalAgentToolRequest(req.headers) ||
+      !service.creationCapabilities(input.agent).pierMcp
+    )
+      return;
+    let result: { text: string; restrictedPluginId: string; pierMcp: PierMcpAccess } | undefined;
+    const readOnly =
+      input.pierMcp === 'read' || isReadOnlyPermissionMode(input.settings?.permissionMode);
+    for (const { pluginId, hook } of creationHooks) {
+      const contribution = hook({
+        requestId: input.requestId,
+        agent: input.agent,
+        cwd: input.cwd,
+        text: input.text,
+        pluginData,
+      });
+      if (!contribution?.restrictedMcp) continue;
+      if (result) throw new PierError('plugin_conflict', '会话只能启用一个受限插件。', 409);
+      result = {
+        text: contribution.text,
+        restrictedPluginId: pluginId,
+        pierMcp: readOnly ? 'read' : 'read-write',
+      };
+    }
+    return result;
+  }
   const createPromptContributors: Array<
     (input: {
       text: string;
@@ -1316,12 +1466,15 @@ export function buildServer({
     session: Session,
     isolations: ReadonlyMap<string, SessionIsolationMetadata>,
     locks: ReadonlyMap<string, SessionPermissionLock>,
+    titles: ReadonlyMap<string, string>,
   ): Session {
     const meta = isolations.get(session.id);
     const lock = locks.get(session.id);
-    if (!meta && !lock) return session;
+    const customTitle = titles.get(session.id);
+    if (!meta && !lock && customTitle === undefined) return session;
     return {
       ...session,
+      ...(customTitle !== undefined && { title: customTitle, customTitle }),
       ...(meta && { visibility: meta.visibility }),
       ...(meta?.ephemeral && { ephemeral: true }),
       ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
@@ -1329,36 +1482,53 @@ export function buildServer({
   }
 
   async function annotateCatalog<T extends SessionList>(list: T): Promise<T> {
-    const [isolations, locks] = await Promise.all([
+    const [isolations, locks, titles] = await Promise.all([
       journal.allSessionIsolations(),
       journal.allSessionPermissionLocks(),
+      journal.allSessionTitles(),
     ]);
-    if (!isolations.size && !locks.size) return list;
+    if (!isolations.size && !locks.size && !titles.size) return list;
     return {
       ...list,
-      sessions: list.sessions.map((s) => annotateSession(s, isolations, locks)),
+      sessions: list.sessions.map((s) => annotateSession(s, isolations, locks, titles)),
+    };
+  }
+
+  async function annotateSingleSession(sessionId: string, session: Session): Promise<Session> {
+    const [meta, lock, customTitle] = await Promise.all([
+      journal.sessionIsolation(sessionId),
+      journal.sessionPermissionLock(sessionId),
+      journal.sessionTitle(sessionId),
+    ]);
+    if (!meta && !lock && customTitle === undefined) return session;
+    return {
+      ...session,
+      ...(customTitle !== undefined && { title: customTitle, customTitle }),
+      ...(meta && { visibility: meta.visibility }),
+      ...(meta?.ephemeral && { ephemeral: true }),
+      ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
     };
   }
 
   async function withRememberedPermission(sessionId: string, detail: Detail): Promise<Detail> {
-    const replySelection = await applyRememberedPermissionMode(sessionId, detail.replySelection);
-    let next = replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
-    const [meta, lock] = await Promise.all([
-      journal.sessionIsolation(sessionId),
-      journal.sessionPermissionLock(sessionId),
+    const [replySelection, session] = await Promise.all([
+      applyRememberedPermissionMode(sessionId, detail.replySelection),
+      annotateSingleSession(sessionId, detail.session),
     ]);
-    if (meta || lock) {
-      next = {
-        ...next,
-        session: {
-          ...next.session,
-          ...(meta && { visibility: meta.visibility }),
-          ...(meta?.ephemeral && { ephemeral: true }),
-          ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
-        },
-      };
+    if (replySelection === detail.replySelection && session === detail.session) return detail;
+    return { ...detail, replySelection, session };
+  }
+
+  async function readRecordedOperation(requestId: string) {
+    if (service instanceof FederatedService) {
+      const remote = await service.remoteOperation(requestId);
+      if (remote) return remote;
     }
-    return next;
+    return journal.operation(requestId, (id, cwd) =>
+      service instanceof FederatedService
+        ? service.authorizeRecordAsync(id, cwd)
+        : service.authorizeRecord(id, cwd),
+    );
   }
 
   async function sendSystemCallbackMessage(
@@ -1387,7 +1557,10 @@ export function buildServer({
       sessionId,
       text,
       requestId,
-      () => deliver((update) => events.stream({ id: sessionId, cwd, agent }, requestId, update)),
+      () =>
+        deliver((update) => {
+          void events.stream({ id: sessionId, cwd, agent }, requestId, update);
+        }),
       { cwd, kind: 'message', ...(effectiveSettings && { settings: effectiveSettings }) },
     );
   }
@@ -1395,11 +1568,13 @@ export function buildServer({
   const extensionHost: Omit<
     PierPluginServerHost,
     | 'registerAgentTool'
+    | 'createSession'
     | 'registerRoutes'
     | 'registerWebSocket'
     | 'issueStreamTicket'
     | 'consumeStreamTicket'
     | 'listDevices'
+    | 'getWorkspaceRole'
     | 'callDevicePlugin'
     | 'openDeviceStream'
     | 'getRequestPrincipal'
@@ -1411,6 +1586,7 @@ export function buildServer({
     | 'options'
   > = {
     stateDir: journal.directory,
+    ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
     workspace() {
       return cachedWorkspaceInfo;
     },
@@ -1504,15 +1680,21 @@ export function buildServer({
       let closed = false;
       let pumping = false;
       let dirty = false;
-      let cursor = events.bounds().last;
+      let initialized = false;
+      let cursor = 0;
+      let firstSeenLiveCursor: number | undefined;
       let needsResetNotice = false;
+      let initBoundsPromise: Promise<{ first: number; last: number }> | undefined;
       if (options.after !== undefined) {
         if (options.after.epoch !== epoch) {
-          cursor = events.bounds().last;
+          initBoundsPromise = events.bounds();
           needsResetNotice = true;
         } else {
           cursor = options.after.cursor;
+          initialized = true;
         }
+      } else {
+        initBoundsPromise = events.bounds();
       }
       const pump = async () => {
         if (closed || pumping) {
@@ -1523,13 +1705,25 @@ export function buildServer({
         try {
           do {
             dirty = false;
+            if (!initialized) {
+              const bounds = await (initBoundsPromise ?? events.bounds());
+              if (closed) return;
+              if (needsResetNotice) {
+                cursor = bounds.last;
+              } else if (firstSeenLiveCursor !== undefined) {
+                cursor = Math.min(bounds.last, firstSeenLiveCursor - 1);
+              } else {
+                cursor = bounds.last;
+              }
+              initialized = true;
+            }
             if (needsResetNotice) {
               needsResetNotice = false;
               await consume({ epoch, cursor, reset: true, events: [] });
               if (closed) return;
             }
             while (!closed) {
-              const page = events.replay(cursor);
+              const page = await events.replay(cursor);
               if (page.reset !== undefined) {
                 const nextCursor = page.reset;
                 await consume({ epoch, cursor: nextCursor, reset: true, events: [] });
@@ -1561,7 +1755,11 @@ export function buildServer({
         }
       };
       const unsubscribeStore = events.subscribe(({ event }) => {
-        if (closed || event.cursor <= cursor) return;
+        if (closed) return;
+        if (!initialized && firstSeenLiveCursor === undefined) {
+          firstSeenLiveCursor = event.cursor;
+        }
+        if (initialized && event.cursor <= cursor) return;
         dirty = true;
         if (!pumping) queueMicrotask(() => void pump());
       });
@@ -1574,6 +1772,22 @@ export function buildServer({
       watchEventUnsubscribes.add(stop);
       if (options.after !== undefined) {
         queueMicrotask(() => void pump());
+      } else {
+        // Resolve baseline bounds promptly so later events only replay from subscription time.
+        void initBoundsPromise?.then(
+          (bounds) => {
+            if (closed || initialized) return;
+            cursor =
+              firstSeenLiveCursor !== undefined
+                ? Math.min(bounds.last, firstSeenLiveCursor - 1)
+                : bounds.last;
+            initialized = true;
+            if (dirty && !pumping) queueMicrotask(() => void pump());
+          },
+          () => {
+            /* handled on next pump */
+          },
+        );
       }
       return stop;
     },
@@ -1582,6 +1796,9 @@ export function buildServer({
     },
     listRuntimeRoots() {
       return service.runtimeRoots();
+    },
+    authorizeDirectory(cwd) {
+      service.authorizeDirectory(cwd);
     },
     onEvent(listener) {
       return events.subscribe(({ cwd, event }) => {
@@ -1600,6 +1817,25 @@ export function buildServer({
       humanSendListeners.add(listener);
       return () => humanSendListeners.delete(listener);
     },
+    onHumanSendLifecycle(listener) {
+      humanSendLifecycleListeners.add(listener);
+      return () => humanSendLifecycleListeners.delete(listener);
+    },
+    async readOperation(requestId) {
+      try {
+        const { sessionId, state, receipt, error } = await readRecordedOperation(requestId);
+        return {
+          requestId,
+          sessionId,
+          state,
+          ...(receipt && { receipt }),
+          ...(error && { error }),
+        };
+      } catch (error) {
+        if (error instanceof PierError && error.code === 'operation_not_found') return undefined;
+        throw error;
+      }
+    },
     onSessionCreated(listener) {
       sessionCreatedListeners.add(listener);
       return () => sessionCreatedListeners.delete(listener);
@@ -1611,10 +1847,15 @@ export function buildServer({
       sendPromptContributors.push(contributor);
     },
     notifyWorkspaceChange() {
-      events.notifyDirectoryChange();
+      void events.notifyDirectoryChange().catch((err) => {
+        app.log.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'pier.plugin.directory_notify_failed',
+        );
+      });
     },
     async listSessions() {
-      return annotateCatalog(await directory.read());
+      return directory.read();
     },
     async readSession(sessionId, recentTurns = 1) {
       const detail = await events.read(sessionId, () =>
@@ -1644,7 +1885,8 @@ export function buildServer({
       const merged: ReplySettings | undefined =
         catalogSelection || replySelection ? { ...catalogSelection, ...replySelection } : undefined;
       const current = await applyRememberedPermissionMode(sessionId, merged);
-      return { session, provider, replySelection: current };
+      const annotatedSession = await annotateSingleSession(sessionId, session);
+      return { session: annotatedSession, provider, replySelection: current };
     },
     creationCapabilities(agent, deviceId) {
       const localDeviceId = hub?.store.id ?? hostname();
@@ -1669,73 +1911,6 @@ export function buildServer({
     },
     sendSystemMessage(sessionId, text, requestId) {
       return sendSystemCallbackMessage(sessionId, text, requestId);
-    },
-    async createSession(input) {
-      const localDeviceId = hub?.store.id ?? hostname();
-      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
-      if (input.request) {
-        const caller = principals.get(input.request as object);
-        if (caller?.role === 'user') {
-          if (!input.deviceId) {
-            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
-          }
-          const target = await hub?.store.get(input.deviceId);
-          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
-          if (target.ownerId !== caller.id) {
-            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
-          }
-        }
-      }
-      const text = await applyCreatePromptContributors(
-        input.text,
-        input.pierMcp,
-        input.pluginData,
-        input.request,
-      );
-      const creationPayload = {
-        agent: input.agent,
-        cwd: input.cwd,
-        text,
-        requestId: input.requestId,
-        ...(input.pierMcp && { pierMcp: input.pierMcp }),
-        ...(input.settings && { settings: input.settings }),
-      };
-      const receipt = isTargetRemote
-        ? await (async () => {
-            if (!(service instanceof FederatedService)) {
-              throw new PierError('device_not_found', '设备不存在。', 404);
-            }
-            return service.createRemoteSession(input.deviceId!, {
-              ...creationPayload,
-              pierMcp: input.pierMcp ?? 'read-write',
-            });
-          })()
-        : await createNativeSession(
-            service,
-            journal,
-            events,
-            creationPayload,
-            undefined,
-            providerStore,
-          );
-      if (receipt.sessionId) {
-        if (isTargetRemote && input.settings?.permissionMode) {
-          await journal.rememberSessionPermissionMode(
-            receipt.sessionId,
-            input.settings.permissionMode,
-          );
-        }
-        await notifySessionCreated({
-          sessionId: receipt.sessionId,
-          agent: input.agent,
-          cwd: input.cwd,
-          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
-          requestId: input.requestId,
-          pierMcp: input.pierMcp,
-          pluginData: input.pluginData,
-        });
-      }
-      return receipt;
     },
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);
@@ -1778,6 +1953,7 @@ export function buildServer({
     ],
   ]);
   app.addHook('onRequest', async (req, reply) => {
+    authenticateSessionMcp(req);
     reply
       .header('X-Request-Id', req.id)
       .header('Cache-Control', 'no-store')
@@ -1858,9 +2034,8 @@ export function buildServer({
     }
     const storageReady = storage
       ? await storage.ping()
-      : (await journal.ping()) && (hub ? await hub.store.ping() : true);
-    const ready = storageReady && events.ping();
-    if (!ready) {
+      : (await journal.ping()) && (hub ? await hub.store.ping() : true) && (await events.ping());
+    if (!storageReady) {
       return reply.code(503).send({ ok: false, status: 'not_ready' });
     }
     return { ok: true, status: 'ready' };
@@ -2136,22 +2311,20 @@ export function buildServer({
     principal?: HubPrincipal,
     options: { includeHidden?: boolean } = {},
   ): Promise<T> {
-    const [isolations, locks] = await Promise.all([
-      journal.allSessionIsolations(),
-      journal.allSessionPermissionLocks(),
-    ]);
     const includeHidden = options.includeHidden === true;
-    const annotatedSessions =
-      isolations.size || locks.size
-        ? list.sessions.map((s) => annotateSession(s, isolations, locks))
-        : list.sessions;
+    const annotatedSessions = list.sessions;
     if (!principal || principal.role === 'admin') {
       const visibleSessions = includeHidden
         ? annotatedSessions
         : annotatedSessions.filter((s) => s.visibility !== 'hidden');
       return visibleSessions === list.sessions ? list : { ...list, sessions: visibleSessions };
     }
-    const owned = new Set(((await hub?.store.list(principal.id)) ?? []).map((d) => d.id));
+    const [isolations, locks, ownedDevices] = await Promise.all([
+      journal.allSessionIsolations(),
+      journal.allSessionPermissionLocks(),
+      hub?.store.list(principal.id) ?? [],
+    ]);
+    const owned = new Set(ownedDevices.map((d) => d.id));
     return {
       ...list,
       sessions: annotatedSessions.filter((s) => {
@@ -2232,6 +2405,100 @@ export function buildServer({
     }
   }
   const pluginBindings: PluginHostBindings = {
+    registerSessionCreationHook(pluginId, hook) {
+      creationHooks.push({ pluginId, hook });
+    },
+    getTrustedCallerSession(request) {
+      return trustedCallers.get(request as object);
+    },
+    readCreatedSessionId(pluginId, requestId) {
+      return journal.sessionCredentials.readCreatedSessionId(pluginId, requestId);
+    },
+    async createSession(pluginId, input) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(input.deviceId && input.deviceId !== localDeviceId);
+      const trustedCaller = input.request ? trustedCallers.get(input.request as object) : undefined;
+      const restricted = input.restrictedMcp || !!trustedCaller;
+      if (restricted && isTargetRemote)
+        throw new PierError('forbidden', '受限插件会话只能在本机创建。', 403);
+      if (
+        trustedCaller?.access === 'read' &&
+        !isReadOnlyPermissionMode(input.settings?.permissionMode)
+      ) {
+        throw new PierError('forbidden', '只读会话凭据不允许创建可写会话。', 403);
+      }
+      if (input.request) {
+        const caller = principals.get(input.request as object);
+        if (caller?.role === 'user') {
+          if (!input.deviceId) {
+            throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
+          }
+          const target = await hub?.store.get(input.deviceId);
+          if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (target.ownerId !== caller.id) {
+            throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+          }
+        }
+      }
+      const text = await applyCreatePromptContributors(
+        input.text,
+        input.pierMcp,
+        input.pluginData,
+        input.request,
+      );
+      const restrictedAccess: PierMcpAccess | undefined = restricted
+        ? input.pierMcp === 'read' ||
+          trustedCaller?.access === 'read' ||
+          isReadOnlyPermissionMode(input.settings?.permissionMode)
+          ? 'read'
+          : 'read-write'
+        : input.pierMcp;
+      const creationPayload = {
+        agent: input.agent,
+        cwd: input.cwd,
+        text,
+        requestId: input.requestId,
+        ...(restrictedAccess && { pierMcp: restrictedAccess }),
+        ...(restricted && { restrictedPluginId: pluginId }),
+        ...(input.settings && { settings: input.settings }),
+      };
+      const receipt = isTargetRemote
+        ? await (async () => {
+            if (!(service instanceof FederatedService)) {
+              throw new PierError('device_not_found', '设备不存在。', 404);
+            }
+            return service.createRemoteSession(input.deviceId!, {
+              ...creationPayload,
+              pierMcp: input.pierMcp ?? 'read-write',
+            });
+          })()
+        : await createNativeSession(
+            service,
+            journal,
+            events,
+            creationPayload,
+            undefined,
+            providerStore,
+          );
+      if (receipt.sessionId) {
+        if (isTargetRemote && input.settings?.permissionMode) {
+          await journal.rememberSessionPermissionMode(
+            receipt.sessionId,
+            input.settings.permissionMode,
+          );
+        }
+        await notifySessionCreated({
+          sessionId: receipt.sessionId,
+          agent: input.agent,
+          cwd: input.cwd,
+          ...(isTargetRemote && input.deviceId && { deviceId: input.deviceId }),
+          requestId: input.requestId,
+          pierMcp: creationPayload.pierMcp,
+          pluginData: input.pluginData,
+        });
+      }
+      return receipt;
+    },
     registerRoutes(pluginId, register, options) {
       extensionRouteRegistrations.push({
         pluginId,
@@ -2349,6 +2616,16 @@ export function buildServer({
         }
       }
       return result;
+    },
+    async getWorkspaceRole(): Promise<PluginWorkspaceRole> {
+      const joined = await hub?.store.joined();
+      if (!joined) return { role: 'hub' };
+      return {
+        role: 'node',
+        hubId: joined.id,
+        hubOrigin: joined.origin,
+        connection: node?.status() ?? 'disconnected',
+      };
     },
     async callDevicePlugin(callerPluginId, deviceId, pluginId, method, params, options) {
       if (typeof deviceId !== 'string' || !deviceId.trim()) {
@@ -2487,12 +2764,19 @@ export function buildServer({
       attentionProviders.push({ pluginId, provider });
     },
     emitPluginEvent(pluginId, event) {
-      events.publishPluginEvent(pluginId, event);
+      void events.publishPluginEvent(pluginId, event).catch((err) => {
+        app.log.warn(
+          { pluginId, error: err instanceof Error ? err.message : String(err) },
+          'pier.plugin.event_publish_failed',
+        );
+      });
     },
     beginPluginRegistration(pluginId) {
+      const hookCount = creationHooks.length;
       const createCount = createPromptContributors.length;
       const sendCount = sendPromptContributors.length;
       return () => {
+        creationHooks.length = hookCount;
         createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
         sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
         for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {
@@ -2513,6 +2797,15 @@ export function buildServer({
       };
     },
     forwardInternalAuth(req) {
+      if (trustedCallers.has(req)) {
+        return {
+          headers: {
+            [sessionCredentialHeader]: req.headers[sessionCredentialHeader] as string,
+            'x-pier-internal-secret': internalAgentSecret,
+            'x-pier-agent-tool': '1',
+          },
+        };
+      }
       const principal = principals.get(req);
       const baseHeaders: Record<string, string> = {
         'x-pier-internal-secret': internalAgentSecret,
@@ -2545,6 +2838,27 @@ export function buildServer({
       throw new PierError('session_not_found', '会话不存在。', 404);
     }
     await service.authorize(id);
+  }
+  async function resolveSessionForRename(id: string): Promise<{
+    getOriginalTitle(): Promise<string>;
+  }> {
+    const remote = parseRemote(id);
+    if (remote && service instanceof FederatedService) {
+      const found = (await service.hub.store.get(remote.device))?.sessions.find(
+        (s) => s.id === remote.session,
+      );
+      if (!found) throw new PierError('session_not_found', '会话不存在。', 404);
+      return { getOriginalTitle: async () => found.title };
+    }
+    const authorized = await service.authorize(id);
+    return {
+      getOriginalTitle: async () => {
+        if ('title' in authorized.session && typeof authorized.session.title === 'string') {
+          return authorized.session.title;
+        }
+        return (await authorized.adapter.lookup(authorized.nativeId)).title;
+      },
+    };
   }
   app.register(
     async (api) => {
@@ -2667,6 +2981,7 @@ export function buildServer({
         if (!checkRequestOrigin(req, allowedOrigins).allowed) {
           throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
         }
+        if (trustedCallers.has(req)) return;
         const wsReg = req.routeOptions.url ? pluginWsRoutes.get(req.routeOptions.url) : undefined;
         if (wsReg) {
           await authenticatePluginWebSocketRequest(req, wsReg);
@@ -2769,6 +3084,9 @@ export function buildServer({
         }
       });
       if (pluginManagement) {
+        const installOptions = z
+          .strictObject({ replaceConflicts: z.boolean().optional() })
+          .optional();
         api.get('/plugin-management', async (req) => {
           requireAdmin(req);
           return pluginManagement(undefined, await collectPluginFailures());
@@ -2776,9 +3094,17 @@ export function buildServer({
         for (const action of ['install', 'remove'] as const) {
           api.post<{ Params: { id: string } }>('/plugin-management/:id/' + action, async (req) => {
             requireAdmin(req);
-            if (req.body !== undefined || Object.keys(req.query as object).length)
+            const options = installOptions.safeParse(req.body);
+            if (
+              Object.keys(req.query as object).length ||
+              !options.success ||
+              (action === 'remove' && req.body !== undefined)
+            )
               throw new PierError('invalid_request', '插件管理不接受额外参数。', 400);
-            return pluginManagement({ action, id: req.params.id }, await collectPluginFailures());
+            return pluginManagement(
+              { action, id: req.params.id, ...options.data },
+              await collectPluginFailures(),
+            );
           });
         }
       }
@@ -2953,7 +3279,13 @@ export function buildServer({
         },
         async (req) => {
           const scope = principals.get(req)?.id ?? 'admin';
-          return { dismissals: await journal.dismissAttention(req.body.items, scope) };
+          const dismissals = await journal.dismissAttention(req.body.items, scope);
+          publishBusMessage({
+            type: 'attention.changed',
+            scope,
+            sessionIds: req.body.items.map((item) => item.sessionId),
+          });
+          return { dismissals };
         },
       );
       api.post<{ Body: { sessionIds?: string[] } }>(
@@ -2976,7 +3308,13 @@ export function buildServer({
         },
         async (req) => {
           const scope = principals.get(req)?.id ?? 'admin';
-          return { dismissals: await journal.restoreAttention(req.body.sessionIds, scope) };
+          const dismissals = await journal.restoreAttention(req.body.sessionIds, scope);
+          publishBusMessage({
+            type: 'attention.changed',
+            scope,
+            ...(req.body.sessionIds && { sessionIds: req.body.sessionIds }),
+          });
+          return { dismissals };
         },
       );
       api.get<{ Querystring: { agent?: Agent; wireApi?: ProviderWireApi; deviceId?: string } }>(
@@ -3320,7 +3658,7 @@ export function buildServer({
             requireAdmin(req);
             const days = req.query.maxAgeDays ? Math.min(365, Number(req.query.maxAgeDays)) : 7;
             const removed = await hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
-            for (const item of removed) events.removeDevice(item.id, item.sessions);
+            for (const item of removed) await events.removeDevice(item.id, item.sessions);
             return { removed: removed.map((item) => item.id) };
           },
         );
@@ -3352,7 +3690,7 @@ export function buildServer({
             }
             const name = await hub.store.rename(id, req.body.name);
             if (previous && previous.name !== name)
-              events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
+              await events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
             return { id, name };
           },
         );
@@ -3378,7 +3716,7 @@ export function buildServer({
             const sessions = existing?.sessions ?? [];
             if (!(await hub.revoke(req.params.id)))
               throw new PierError('device_not_found', '设备不存在。', 404);
-            events.removeDevice(req.params.id, sessions);
+            await events.removeDevice(req.params.id, sessions);
             return { ok: true };
           },
         );
@@ -3417,6 +3755,7 @@ export function buildServer({
             );
           return false;
         },
+        eventBus,
       );
       sessionImageRoutes(api, service);
       api.get<{ Params: { id: string; key: string } }>(
@@ -3553,20 +3892,22 @@ export function buildServer({
         }
         const localDeviceId = hub?.store.id ?? hostname();
         const isTargetRemote = deviceId !== localDeviceId;
-        const resolvedMentions = mentions?.length
-          ? await resolveAndFormatMentions({
-              text: creation.text,
-              mentions,
-              receiverDeviceId: isTargetRemote ? deviceId : undefined,
-              receiverHasMcp: !!creation.pierMcp,
-              service,
-              directory,
-              authorizeMention:
-                principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
-                  : undefined,
-            })
-          : undefined;
+        const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
+          mentions?.length
+            ? await resolveAndFormatMentions({
+                text: creation.text,
+                mentions,
+                receiverDeviceId: isTargetRemote ? deviceId : undefined,
+                receiverHasMcp,
+                service,
+                directory,
+                authorizeMention:
+                  principal?.role === 'user'
+                    ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
+                    : undefined,
+              })
+            : undefined;
+        const resolvedMentions = await resolveWorkspaceMentions(!!creation.pierMcp);
         const withMentions = resolvedMentions ? resolvedMentions.text : creation.text;
         const contributedText = await applyCreatePromptContributors(
           withMentions,
@@ -3574,7 +3915,26 @@ export function buildServer({
           pluginData,
           req,
         );
-        const effectiveCreation = { ...creation, text: contributedText };
+        const restricted = !isTargetRemote
+          ? localCreation(req, { ...creation, text: contributedText }, pluginData)
+          : undefined;
+        let finalText = restricted?.text ?? contributedText;
+        if (restricted?.restrictedPluginId && mentions?.length && creation.pierMcp) {
+          const suffix = restricted.text.slice(contributedText.length);
+          const resolvedRestricted = await resolveWorkspaceMentions(false);
+          const restrictedContributed = await applyCreatePromptContributors(
+            resolvedRestricted ? resolvedRestricted.text : creation.text,
+            creation.pierMcp,
+            pluginData,
+            req,
+          );
+          finalText = restrictedContributed + suffix;
+        }
+        const effectiveCreation = {
+          ...creation,
+          ...(restricted ?? {}),
+          text: finalText,
+        };
         const receipt = isTargetRemote
           ? await (async () => {
               if (!(service instanceof FederatedService))
@@ -3757,7 +4117,7 @@ export function buildServer({
           requireAdmin(req);
           const includeHidden =
             req.query.includeHidden === 'true' || req.query.includeHidden === '1';
-          const request = events.requestCatalog();
+          const request = await events.requestCatalog();
           observer.wake();
           const refreshed = await directory.read(request);
           return {
@@ -3903,16 +4263,18 @@ export function buildServer({
               effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
             }
           }
-          const resolved = mentions?.length
-            ? await resolveAndFormatMentions({
-                text: rest.text,
-                mentions,
-                receiverDeviceId: undefined,
-                receiverHasMcp: !!rest.pierMcp,
-                service,
-                directory,
-              })
-            : undefined;
+          const resolveLocalMentions = async (receiverHasMcp: boolean) =>
+            mentions?.length
+              ? await resolveAndFormatMentions({
+                  text: rest.text,
+                  mentions,
+                  receiverDeviceId: undefined,
+                  receiverHasMcp,
+                  service,
+                  directory,
+                })
+              : undefined;
+          const resolved = await resolveLocalMentions(!!rest.pierMcp);
           const withMentions = resolved ? resolved.text : rest.text;
           const contributedText = await applyCreatePromptContributors(
             withMentions,
@@ -3920,6 +4282,27 @@ export function buildServer({
             pluginData,
             req,
           );
+          const restricted = localCreation(
+            req,
+            {
+              ...rest,
+              ...(effectiveSettings && { settings: effectiveSettings }),
+              text: contributedText,
+            },
+            pluginData,
+          );
+          let finalText = restricted?.text ?? contributedText;
+          if (restricted?.restrictedPluginId && mentions?.length && rest.pierMcp) {
+            const suffix = restricted.text.slice(contributedText.length);
+            const resolvedRestricted = await resolveLocalMentions(false);
+            const restrictedContributed = await applyCreatePromptContributors(
+              resolvedRestricted ? resolvedRestricted.text : rest.text,
+              rest.pierMcp,
+              pluginData,
+              req,
+            );
+            finalText = restrictedContributed + suffix;
+          }
           const receipt = await createNativeSession(
             service,
             journal,
@@ -3927,7 +4310,8 @@ export function buildServer({
             {
               ...rest,
               ...(effectiveSettings && { settings: effectiveSettings }),
-              text: contributedText,
+              ...restricted,
+              text: finalText,
             },
             undefined,
             providerStore,
@@ -3954,7 +4338,7 @@ export function buildServer({
               agent: rest.agent,
               cwd: rest.cwd,
               requestId: rest.requestId,
-              pierMcp: rest.pierMcp,
+              pierMcp: restricted?.pierMcp ?? rest.pierMcp,
               pluginData,
             });
           }
@@ -3995,6 +4379,31 @@ export function buildServer({
             'pier.read',
           );
           return detail;
+        },
+      );
+      api.patch<{ Params: { id: string }; Body: { title: string | null } }>(
+        '/sessions/:id',
+        {
+          bodyLimit: 8192,
+          schema: { params, body: renameSessionSchema },
+        },
+        async (req): Promise<SessionRenameResult> => {
+          if (shareGrants.has(req)) {
+            throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+          }
+          const target = await resolveSessionForRename(req.params.id);
+          const customTitle = await journal.setSessionTitle(req.params.id, req.body.title);
+          const title = customTitle ?? (await target.getOriginalTitle());
+          await events.notifyDirectoryChange();
+          req.log.info(
+            { session: req.params.id, hasCustomTitle: customTitle !== null },
+            'pier.session.renamed',
+          );
+          return {
+            sessionId: req.params.id,
+            title,
+            customTitle,
+          };
         },
       );
       api.get<{
@@ -4064,7 +4473,7 @@ export function buildServer({
           const { id } = req.params;
           if (service instanceof FederatedService && parseRemote(id)) return service.remoteLive(id);
           await service.authorize(id);
-          return events.readLive(id);
+          return await events.readLive(id);
         },
       );
       api.get<{ Params: { id: string } }>(
@@ -4130,7 +4539,9 @@ export function buildServer({
               mentions,
               receiverSessionId: req.params.id,
               receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
-              receiverHasMcp: !!receiver?.pierMcp,
+              receiverHasMcp:
+                !!receiver?.pierMcp &&
+                !journal.sessionCredentials.isRestrictedSession(req.params.id),
               service,
               directory,
               authorizeMention:
@@ -4185,18 +4596,47 @@ export function buildServer({
             settings,
             delivery,
           );
+          const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
+            const target = { sessionId: req.params.id, requestId };
+            const mode = delivery?.mode ?? 'start';
+            let started = false;
+            const begin = () => {
+              if (!isHumanSend || !humanSendLifecycleListeners.size) return;
+              started = true;
+              emitHumanSend({
+                ...target,
+                phase: 'dispatching',
+                delivery: mode,
+                textPreview: rawText.slice(0, 240),
+              });
+            };
+            try {
+              const receipt = await send(begin);
+              if (started)
+                emitHumanSend({ ...target, phase: 'delivered', delivery: mode, receipt });
+              return receipt;
+            } catch (error) {
+              if (!started) throw error;
+              const code = error instanceof PierError ? error.code : 'delivery_unknown';
+              emitHumanSend({
+                ...target,
+                phase: 'failed',
+                code,
+                deliveryUnknown: code === 'delivery_unknown',
+              });
+              throw error;
+            }
+          };
           if (service instanceof FederatedService && parseRemote(req.params.id)) {
-            const remoteReceipt = await service.dispatchRemote(
-              req.params.id,
-              'message',
-              requestId,
-              {
+            const remoteReceipt = await dispatch((begin) => {
+              begin();
+              return service.dispatchRemote(req.params.id, 'message', requestId, {
                 text,
                 ...(delivery && { delivery }),
                 ...(images?.length && { images }),
                 ...(effectiveSettings && { settings: effectiveSettings }),
-              },
-            );
+              }) as Promise<Receipt>;
+            });
             if (effectiveSettings?.permissionMode) {
               await journal.rememberSessionPermissionMode(
                 req.params.id,
@@ -4218,20 +4658,24 @@ export function buildServer({
             delivery,
           );
           const fingerprints = images?.length ? await validateReplyImages(images) : undefined;
-          const receipt = await journal.dispatch(
-            req.params.id,
-            text,
-            requestId,
-            () => {
-              req.log.info(
-                { session: req.params.id, operationId: requestId },
-                'pier.send.dispatch',
-              );
-              return deliver((update) =>
-                events.stream({ id: req.params.id, cwd, agent }, requestId, update),
-              );
-            },
-            { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+          const receipt = await dispatch((begin) =>
+            journal.dispatch(
+              req.params.id,
+              text,
+              requestId,
+              () => {
+                // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
+                begin();
+                req.log.info(
+                  { session: req.params.id, operationId: requestId },
+                  'pier.send.dispatch',
+                );
+                return deliver((update) => {
+                  void events.stream({ id: req.params.id, cwd, agent }, requestId, update);
+                });
+              },
+              { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+            ),
           );
           await commitSendDelivered();
           req.log.info(
@@ -4455,7 +4899,9 @@ export function buildServer({
               mentions,
               receiverSessionId: sourceId,
               receiverDeviceId: parseRemote(sourceId)?.device ?? receiver?.device?.id,
-              receiverHasMcp: !!(pierMcp ?? receiver?.pierMcp),
+              receiverHasMcp:
+                !journal.sessionCredentials.isRestrictedSession(sourceId) &&
+                !!(pierMcp ?? receiver?.pierMcp),
               service,
               directory,
               authorizeMention:
@@ -4526,9 +4972,13 @@ export function buildServer({
                 },
                 'pier.fork.dispatch',
               );
-              return prepared.deliver((id, update) =>
-                events.stream({ id, cwd: prepared.cwd, agent: prepared.agent }, requestId, update),
-              );
+              return prepared.deliver((id, update) => {
+                void events.stream(
+                  { id, cwd: prepared.cwd, agent: prepared.agent },
+                  requestId,
+                  update,
+                );
+              });
             },
             {
               cwd: prepared.cwd,
@@ -4674,14 +5124,14 @@ export function buildServer({
           const sessionId = req.params.id;
           const until: SessionWaitUntil = req.body?.until ?? 'turn_end';
           const timeoutSeconds = req.body?.timeoutSeconds ?? 30;
-          const startCursor = events.bounds().last;
+          const startCursor = (await events.bounds()).last;
           const detail = await service.read(sessionId, { recentTurns: 1, toolBodies: 'on-demand' });
           let activity: Activity = detail.session.activity;
           let seenCursor = req.body?.afterCursor ?? startCursor;
 
-          const scanReplay = (): SessionWaitResult | undefined => {
+          const scanReplay = async (): Promise<SessionWaitResult | undefined> => {
             while (true) {
-              const page = events.replay(seenCursor, sessionId);
+              const page = await events.replay(seenCursor, sessionId);
               if (page.reset !== undefined) {
                 seenCursor = page.reset;
                 return undefined;
@@ -4706,7 +5156,7 @@ export function buildServer({
           };
 
           if (req.body?.afterCursor !== undefined) {
-            const matched = scanReplay();
+            const matched = await scanReplay();
             if (matched) return matched;
           }
           if (until === 'idle' && activity.state === 'idle') {
@@ -4716,7 +5166,7 @@ export function buildServer({
               timedOut: false,
               reason: 'already_idle',
               activity,
-              cursor: events.bounds().last,
+              cursor: (await events.bounds()).last,
             };
           }
           if (until === 'approval' && activity.state === 'waiting-approval') {
@@ -4726,7 +5176,7 @@ export function buildServer({
               timedOut: false,
               reason: 'already_waiting_approval',
               activity,
-              cursor: events.bounds().last,
+              cursor: (await events.bounds()).last,
             };
           }
 
@@ -4736,6 +5186,7 @@ export function buildServer({
             let timer: NodeJS.Timeout | undefined;
             let poll: NodeJS.Timeout | undefined;
             let unsubscribe: (() => void) | undefined;
+            let unsubscribeBus: (() => void) | undefined;
 
             const finish = (result: SessionWaitResult) => {
               if (settled) return;
@@ -4743,6 +5194,7 @@ export function buildServer({
               if (timer) clearTimeout(timer);
               if (poll) clearInterval(poll);
               unsubscribe?.();
+              unsubscribeBus?.();
               shutdown.signal.removeEventListener('abort', onAbort);
               reply.raw.removeListener('close', onClose);
               resolve(result);
@@ -4758,6 +5210,31 @@ export function buildServer({
               });
             const onClose = () => {
               if (!reply.raw.writableEnded) onAbort();
+            };
+
+            let checking = false;
+            const checkReplay = () => {
+              if (checking || settled) return;
+              checking = true;
+              void (async () => {
+                try {
+                  if (grant && !(await journal.resolveShareSession(grant.token))) {
+                    finish({
+                      sessionId,
+                      matched: false,
+                      timedOut: true,
+                      reason: 'revoked',
+                      activity,
+                      cursor: seenCursor,
+                    });
+                    return;
+                  }
+                  const hit = await scanReplay();
+                  if (hit) finish(hit);
+                } finally {
+                  checking = false;
+                }
+              })();
             };
 
             unsubscribe = events.subscribe(({ event }) => {
@@ -4777,53 +5254,40 @@ export function buildServer({
                 });
               }
             });
+            unsubscribeBus = eventBus.subscribe((message) => {
+              if (
+                message.type === 'event.appended' &&
+                (!message.sessionId || message.sessionId === sessionId)
+              ) {
+                checkReplay();
+              }
+            });
 
-            const postSubscribeMatch = scanReplay();
-            if (postSubscribeMatch) {
-              finish(postSubscribeMatch);
-              return;
-            }
             if (shutdown.signal.aborted) {
               onAbort();
               return;
             }
+            checkReplay();
 
             shutdown.signal.addEventListener('abort', onAbort, { once: true });
             reply.raw.once('close', onClose);
-            let checking = false;
-            poll = setInterval(() => {
-              if (checking) return;
-              checking = true;
-              void (async () => {
-                try {
-                  if (grant && !(await journal.resolveShareSession(grant.token))) {
-                    finish({
-                      sessionId,
-                      matched: false,
-                      timedOut: true,
-                      reason: 'revoked',
-                      activity,
-                      cursor: seenCursor,
-                    });
-                    return;
-                  }
-                  const hit = scanReplay();
-                  if (hit) finish(hit);
-                } finally {
-                  checking = false;
-                }
-              })();
-            }, 500);
+            poll = setInterval(checkReplay, 500);
             poll.unref();
             timer = setTimeout(() => {
-              finish({
-                sessionId,
-                matched: false,
-                timedOut: true,
-                reason: 'timeout',
-                activity,
-                cursor: Math.max(seenCursor, events.bounds().last),
-              });
+              void (async () => {
+                const last = await events.bounds().then(
+                  (b) => b.last,
+                  () => seenCursor,
+                );
+                finish({
+                  sessionId,
+                  matched: false,
+                  timedOut: true,
+                  reason: 'timeout',
+                  activity,
+                  cursor: Math.max(seenCursor, last),
+                });
+              })();
             }, timeoutSeconds * 1000);
             timer.unref();
           });
@@ -4843,26 +5307,7 @@ export function buildServer({
         async (req) => {
           const grant = shareGrants.get(req);
           const principal = principals.get(req);
-          if (service instanceof FederatedService) {
-            const remote = await service.remoteOperation(req.params.requestId);
-            if (remote) {
-              if (grant && remote.sessionId !== grant.sessionId)
-                throw new PierError(
-                  'share_scope_denied',
-                  '当前分享权限仅限访问指定的单个会话。',
-                  403,
-                );
-              if (principal?.role === 'user') {
-                await authorizePrincipalSession(principal, 'read', remote.sessionId, req);
-              }
-              return remote;
-            }
-          }
-          const operation = await journal.operation(req.params.requestId, (id, cwd) =>
-            service instanceof FederatedService
-              ? service.authorizeRecordAsync(id, cwd)
-              : service.authorizeRecord(id, cwd),
-          );
+          const operation = await readRecordedOperation(req.params.requestId);
           if (grant && operation.sessionId !== grant.sessionId)
             throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
           if (principal?.role === 'user') {
@@ -4971,6 +5416,9 @@ export function buildServer({
       });
       for (const reg of extensionRouteRegistrations) {
         await api.register(async (extApi) => {
+          extApi.addHook('onRoute', (options) => {
+            options.config = { ...options.config, [routeOwner]: reg.pluginId };
+          });
           if (reg.authenticateRequest || reg.allowRequestAs?.length) {
             const declaredRequestAs = new Set(
               (reg.allowRequestAs ?? []).map(
@@ -5192,8 +5640,12 @@ export function buildServer({
       await providerStore.close();
     } finally {
       unsubscribeOnEvent?.();
+      unsubscribeBusEvents();
+      unsubscribeBusDirectory?.();
+      unsubscribeBusDeviceStatus?.();
       for (const unsubscribe of nativeDiagnostics) unsubscribe();
-      events.close();
+      if (ownsEventBus) await eventBus.close();
+      if (ownsEvents) await events.close();
       if (storage) {
         await storage.close();
       } else {

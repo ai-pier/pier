@@ -35,7 +35,6 @@ import { Icon } from './Icon.tsx';
 const STANDALONE_SCOPE = '__standalone__';
 const COORDINATORS_SCOPE = '__coordinators__';
 const SCOPE_STORAGE_KEY = 'pier.matters.sidebar.scope.v1';
-const LAST_MATTER_STORAGE_KEY = 'pier.matters.sidebar.lastMatter.v1';
 const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
 const SUB_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.subExpanded.v1';
 const HISTORY_EXPANDED_STORAGE_KEY = 'pier.matters.sidebar.historyExpanded.v1';
@@ -831,7 +830,6 @@ export function register(host: PierWebPluginHost) {
 
   // Persistent sidebar scope, coordinator read cursors, and per-scope last-opened session memory
   let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
-  let lastMatterScope = readStorageString(LAST_MATTER_STORAGE_KEY);
   let drillMatterId = readStorageString(DRILL_STORAGE_KEY);
   const coordReadAt: Record<string, string> = readStorageStringMap(COORD_READ_STORAGE_KEY);
   let coordReadVersion = 0;
@@ -977,10 +975,6 @@ export function register(host: PierWebPluginHost) {
   function setScope(nextScope: string, nextDrill = '', options?: { autoSelect?: boolean }) {
     focusedScope = nextScope;
     drillMatterId = nextDrill;
-    if (nextScope && nextScope !== STANDALONE_SCOPE && nextScope !== COORDINATORS_SCOPE) {
-      lastMatterScope = nextScope;
-      writeStorageString(LAST_MATTER_STORAGE_KEY, nextScope);
-    }
     writeStorageString(SCOPE_STORAGE_KEY, nextScope);
     writeStorageString(DRILL_STORAGE_KEY, nextDrill);
     if (options?.autoSelect && workspace && nextScope !== COORDINATORS_SCOPE) {
@@ -2946,10 +2940,6 @@ export function register(host: PierWebPluginHost) {
       effectiveScope !== STANDALONE_SCOPE &&
       effectiveScope !== COORDINATORS_SCOPE &&
       !!activeMatterTarget;
-    const lastMatter =
-      lastMatterScope && matterModel.matterById.has(lastMatterScope)
-        ? matterModel.matterById.get(lastMatterScope)
-        : undefined;
 
     let otherAttention = 0;
     let otherRunning = 0;
@@ -2969,11 +2959,9 @@ export function register(host: PierWebPluginHost) {
     const badgeRunning = isMatterActive ? otherRunning : totalMatterRunning;
     const dropdownLabel = activeMatterTarget
       ? activeMatterTarget.title
-      : lastMatter
-        ? lastMatter.title
-        : isEn
-          ? `Matters (${rootMatters.length})`
-          : `事项 (${rootMatters.length})`;
+      : isEn
+        ? `Matters (${rootMatters.length})`
+        : `事项 (${rootMatters.length})`;
 
     const coordDotTone =
       coordinatorsAttentionCount > 0

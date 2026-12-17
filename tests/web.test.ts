@@ -260,6 +260,8 @@ test(
       const authorizedLink = address + '/?open=1#invite=' + invite;
       await page.goto(authorizedLink);
       const row = (title: string) => page.getByTestId('session-row').filter({ hasText: title });
+      await page.getByTestId('home-composer').waitFor();
+      await row('登录排查').click();
       await page.getByTestId('read-only').getByText('原执行端未连接').waitFor();
       assert.ok(!page.url().includes(journal.token));
       assert.ok(!page.url().includes(invite));
@@ -481,6 +483,8 @@ test(
 
       const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
       await mobile.goto(address + '/#token=' + encodeURIComponent(journal.token));
+      await mobile.getByTestId('home-composer').waitFor();
+      await mobile.getByTestId('mobile-sidebar-toggle').click();
       await mobile.getByTestId('sidebar-filter-toggle').click();
       await mobile.getByRole('button', { name: 'Codex', exact: true }).click();
       await mobile.getByTestId('sidebar-filter-toggle').click();
@@ -645,6 +649,7 @@ test(
       const secondContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
       const phone = await secondContext.newPage();
       await phone.goto(address + '/#token=' + encodeURIComponent(journal.token));
+      await phone.getByTestId('mobile-sidebar-toggle').click();
       await phone.getByTestId('session-row').first().waitFor();
       await phone.locator('.triage-tab', { hasText: '待介入' }).click();
       await phone.getByText('暂无待介入会话。', { exact: true }).waitFor();
@@ -839,6 +844,7 @@ test(
       page.on('pageerror', (err) => scriptErrors.push(err.message));
 
       await page.goto(address + '/#token=' + encodeURIComponent(journal.token));
+      await page.getByTestId('session-row').filter({ hasText: '长历史会话 A' }).click();
       const transcript = page.getByTestId('transcript');
       await transcript.getByText('A 回复 #30', { exact: false }).waitFor();
       await page.waitForTimeout(250);
@@ -1222,6 +1228,7 @@ test(
       page.on('pageerror', (err) => scriptErrors.push(err.message));
 
       await page.goto(origin + '/#token=' + encodeURIComponent(journal.token));
+      await page.getByTestId('session-row').filter({ hasText: '多轮唤醒已完成会话' }).click();
       const transcript = page.getByTestId('transcript');
       await transcript.getByText('正式回复 3：全部门禁已通过，可交付').waitFor();
       // All 3 formal replies must be directly visible at top-level without expanding any disclosure.

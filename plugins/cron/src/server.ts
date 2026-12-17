@@ -14,6 +14,8 @@ import {
   type UpdateCronJobInput,
 } from './model.ts';
 import { getDefaultTimezone } from './schedule.ts';
+import { PostgresCronStore } from './store-postgres.ts';
+import type { CronStoreLike } from './store-types.ts';
 import { CronStore } from './store.ts';
 import { cronTools } from './tools.ts';
 
@@ -109,16 +111,23 @@ function resolveOptions(host: PierPluginServerHost, direct: CronPluginOptions): 
   };
 }
 
-export function registerCronServer(
+export async function registerCronServer(
   host: PierPluginServerHost,
   directOptions: CronPluginOptions = {},
-): {
-  store: CronStore;
+): Promise<{
+  store: CronStoreLike;
   engine: CronEngine;
   close(): Promise<void>;
-} {
+}> {
   const options = resolveOptions(host, directOptions);
-  const store = new CronStore(host.stateDir, { dataDir: options.dataDir });
+  let store: CronStoreLike;
+  if (host.database) {
+    const pgStore = new PostgresCronStore(host.database);
+    await pgStore.init();
+    store = pgStore;
+  } else {
+    store = new CronStore(host.stateDir, { dataDir: options.dataDir });
+  }
   const engine = new CronEngine(store, host, options);
 
   async function requireAuthenticatedPrincipal(req: FastifyRequest) {
@@ -202,7 +211,7 @@ export function registerCronServer(
         { schema: { querystring: listQuerySchema } },
         async (req) => {
           const principal = await requireAuthenticatedPrincipal(req);
-          const allJobs = store.listJobs({
+          const allJobs = await store.listJobs({
             enabled: parseBoolParam(req.query.enabled),
             sessionId: req.query.sessionId,
             kind: req.query.kind,
@@ -258,7 +267,7 @@ export function registerCronServer(
         '/plugins/cron/jobs/:id',
         { schema: { params: idParamSchema } },
         async (req) => {
-          const job = store.requireJob(req.params.id);
+          const job = await store.requireJob(req.params.id);
           await assertJobAccess(req, 'read', job);
           return { job };
         },
@@ -268,7 +277,7 @@ export function registerCronServer(
         '/plugins/cron/jobs/:id',
         { schema: { params: idParamSchema, body: updateBodySchema } },
         async (req) => {
-          const existing = store.requireJob(req.params.id);
+          const existing = await store.requireJob(req.params.id);
           await assertJobAccess(req, 'write', existing);
           const nextTargetMode = req.body.targetMode ?? existing.targetMode;
           if (
@@ -291,9 +300,9 @@ export function registerCronServer(
         '/plugins/cron/jobs/:id',
         { schema: { params: idParamSchema } },
         async (req) => {
-          const existing = store.requireJob(req.params.id);
+          const existing = await store.requireJob(req.params.id);
           await assertJobAccess(req, 'manage', existing);
-          const deleted = engine.deleteJob(req.params.id);
+          const deleted = await engine.deleteJob(req.params.id);
           return { deleted, id: req.params.id };
         },
       );
@@ -302,7 +311,7 @@ export function registerCronServer(
         '/plugins/cron/jobs/:id/run',
         { schema: { params: idParamSchema } },
         async (req) => {
-          const existing = store.requireJob(req.params.id);
+          const existing = await store.requireJob(req.params.id);
           await assertJobAccess(req, 'write', existing);
           return engine.runJobNow(req.params.id);
         },
@@ -312,10 +321,10 @@ export function registerCronServer(
         '/plugins/cron/jobs/:id/runs',
         { schema: { params: idParamSchema, querystring: runsQuerySchema } },
         async (req) => {
-          const existing = store.requireJob(req.params.id);
+          const existing = await store.requireJob(req.params.id);
           await assertJobAccess(req, 'read', existing);
           const limit = req.query.limit ? Number(req.query.limit) : cronLimits.defaultHistoryLimit;
-          const runs = store.listRuns(req.params.id, limit);
+          const runs = await store.listRuns(req.params.id, limit);
           return { jobId: req.params.id, runs };
         },
       );
@@ -323,7 +332,7 @@ export function registerCronServer(
     { allowUserPrincipals: true },
   );
 
-  engine.start();
+  await engine.start();
 
   return {
     store,
