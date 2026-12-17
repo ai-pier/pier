@@ -129,7 +129,7 @@ export function SessionRow({
     !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
-  const indent = Math.min(rowOptions.indent ?? 0, 4) * 12;
+  const indent = Math.min(rowOptions.indent ?? 0, 4);
   const className =
     'session-item' +
     (hasPrimaryDismiss ? ' has-dismiss' : '') +
@@ -142,7 +142,7 @@ export function SessionRow({
   useLayoutEffect(() => {
     if (!container) return;
     container.className = className;
-    container.style.paddingLeft = indent ? indent + 'px' : '';
+    container.style.setProperty('--session-depth', String(indent));
   }, [container, className, indent]);
   const content = (
     <>

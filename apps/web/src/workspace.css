@@ -5058,6 +5058,7 @@
   border: 0 !important;
   background: transparent !important;
   padding: 0 !important;
+  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: 12px !important;
   color: var(--ink-primary) !important;
@@ -5447,7 +5448,7 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 10px 4px 0;
+  padding: 10px 0 8px;
   min-width: 0;
 }
 
@@ -5781,76 +5782,10 @@
   .exec-provider-name {
     max-width: 82px;
   }
-  .app-frame {
-    flex-direction: column;
-  }
-  .nav-rail {
-    width: 100%;
-    height: 46px;
-    flex-direction: row;
-    padding: 0 6px;
-    gap: 2px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border-subtle);
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-  }
-  @media (max-width: 445px) {
-    .nav-rail .nav-rail-brand {
-      display: none;
-    }
-    .nav-rail .rail-btn {
-      padding-inline: 5px;
-    }
-  }
-  @media (max-width: 365px) {
-    .nav-rail .rail-btn .rail-label {
-      display: none;
-    }
-    .nav-rail [role='tab'] {
-      width: 32px;
-      height: 32px;
-    }
-  }
-  .nav-rail::-webkit-scrollbar {
-    display: none;
-  }
-  .nav-rail-group[role='tablist'] {
-    flex: 0 0 auto;
-    min-height: 0;
-    overflow: visible;
-  }
-  .nav-rail-spacer {
-    flex: 1 0 4px;
-    min-height: 0;
-  }
-  .rail-btn {
-    width: auto;
-    padding: 4px 6px;
-    flex-direction: row;
-    gap: 3px;
-    flex-shrink: 0;
-  }
-  .rail-btn-dot {
-    top: 3px;
-    right: 3px;
-  }
   .side-filter-tray .filters button {
     height: 28px;
     padding: 0 9px;
     font-size: 12px;
-  }
-  .nav-rail-utilities .rail-btn {
-    width: 24px;
-    height: 26px;
-    padding: 0;
-  }
-  .nav-rail-utilities .rail-label {
-    display: none;
-  }
-  .rail-label {
-    font-size: 11px;
   }
   .showcase-strip {
     padding: 10px 14px;
@@ -5859,130 +5794,12 @@
   .showcase-walkthrough {
     display: none;
   }
-  .nav-rail-brand {
-    width: auto;
-    padding: 0 4px 0 0;
-    margin: 0 2px 0 0;
-    border-bottom: 0;
-  }
-  .nav-rail-brand .brand-mark {
-    width: 24px !important;
-    height: 24px !important;
-  }
-  .nav-rail-group {
-    flex-direction: row;
-    width: auto;
-    gap: 1px;
-  }
-  .rail-divider {
-    display: none;
-  }
   .shell:not(.is-mobile-sidebar-open) .sidebar {
     display: none;
   }
   .shell.is-mobile-sidebar-open .thread,
   .shell.is-mobile-sidebar-open .home-stage {
     display: none;
-  }
-  .home-stage {
-    justify-content: flex-start;
-    padding: 58px 14px max(28px, var(--pier-safe-bottom));
-  }
-  .home-mobile-bar {
-    display: flex;
-    align-items: center;
-    position: absolute;
-    top: 8px;
-    left: 10px;
-    z-index: 5;
-  }
-  .home-title {
-    margin-bottom: 16px;
-  }
-  .home-composer-box {
-    padding: 12px 12px 9px;
-    border-radius: var(--radius-lg);
-  }
-  .home-context-dir {
-    flex: 1 1 100%;
-    max-width: 100%;
-  }
-  .thread-head {
-    height: auto;
-    min-height: 46px;
-    padding: 7px 10px;
-    gap: 6px;
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .thread-head-identity {
-    gap: 7px;
-    min-width: 0;
-    flex: 1 1 120px;
-  }
-  .thread-head-copy {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 1px;
-  }
-  .thread-head h2 {
-    width: 100%;
-    line-height: 1.25;
-  }
-  .thread-head-meta {
-    display: inline-flex;
-    max-width: 100%;
-    overflow: hidden;
-    gap: 4px;
-    font-size: 11px;
-    line-height: 1.25;
-  }
-  .thread-head-meta .activity,
-  .thread-head-meta .collaboration-badge,
-  .thread-head-meta .device-badge {
-    font-size: 11px;
-  }
-  .thread-head-meta:not(
-    :has(> :not(.meta-sep-local-device):not(.device-badge:not([data-remote])))
-  ) {
-    display: none;
-  }
-  .thread-head-actions {
-    gap: 3px;
-    max-width: 100%;
-  }
-  .thread-head-actions .pier-sp-tools-label {
-    display: inline;
-  }
-  .thread-head-actions .icon-button {
-    width: 28px;
-    height: 28px;
-  }
-  .thread-head .head-menu {
-    position: static;
-  }
-  .thread-head .head-menu > nav,
-  .thread-head .head-menu > dl {
-    left: 10px;
-    right: 10px;
-    top: calc(100% + 4px);
-    width: auto;
-    max-width: calc(100% - 20px);
-    max-height: min(65dvh, calc(100dvh - 140px));
-  }
-  .thread-action-mesh,
-  .thread-head .device-badge:not([data-remote]),
-  .thread-head .meta-sep-local-device {
-    display: none;
-  }
-  .thread-head .device-badge[data-remote] {
-    max-width: 96px;
-    flex-shrink: 1;
-    min-width: 0;
-  }
-  .thread-head .back {
-    display: inline-flex;
-    flex-shrink: 0;
   }
   .ops-topbar {
     height: auto;

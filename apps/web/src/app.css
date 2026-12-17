@@ -7,5 +7,6 @@
 @import './node-redirect.css';
 @import './side-pane.css';
 @import './viewport.css';
+@import './workspace-mobile.css';
 @import './docs-site/showcase/showcase-workbench.css';
 @import './docs-site/showcase/showcase-views.css';

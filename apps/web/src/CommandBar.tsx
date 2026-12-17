@@ -134,9 +134,7 @@ export function CommandBar({
     const rect = moreBtnRef.current.getBoundingClientRect();
     const isMobile = window.innerWidth <= 760;
     if (isMobile) {
-      const menuWidth = Math.min(220, window.innerWidth - 16);
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
-      setMoreStyle({ top: `${Math.round(rect.bottom + 6)}px`, left: `${Math.round(left)}px` });
+      setMoreStyle({ top: `${Math.round(rect.bottom + 6)}px`, right: '8px' });
     } else {
       const bottom = Math.max(12, window.innerHeight - rect.bottom);
       setMoreStyle({ left: `${Math.round(rect.right + 8)}px`, bottom: `${Math.round(bottom)}px` });

@@ -494,7 +494,7 @@
 .matter-sub-head {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   min-height: 30px;
 }
 
@@ -532,6 +532,7 @@
 
 .matter-sub-title {
   flex: 1;
+  margin-right: 3px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -871,6 +872,8 @@
   .matter-scope-coordinators-btn,
   .matter-scope-dropdown {
     height: 31px;
+    background: var(--bg-subtle);
+    border-color: var(--border-subtle);
     font-size: 12.5px;
   }
   .matter-scope-action-btn {
@@ -971,12 +974,6 @@
   min-width: 0;
 }
 
-.session-item.is-delegated-child > .session-row {
-  border-left: 1.5px solid var(--border-default);
-  border-top-left-radius: 2px;
-  border-bottom-left-radius: 2px;
-}
-
 .matter-role-pill,
 .matter-status-pill,
 .matter-alert-pill,
@@ -1051,6 +1048,12 @@
   max-width: 220px;
 }
 
+.matter-thread-pill > svg,
+.matter-thread-pill em {
+  flex: none;
+  white-space: nowrap;
+}
+
 .matter-thread-pill span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1069,50 +1072,6 @@
 .matter-thread-pill:hover {
   border-color: var(--border-strong);
   color: var(--ink-primary);
-}
-
-.launch-matter-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-height: 34px;
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.launch-matter-row > svg {
-  flex-shrink: 0;
-}
-
-.launch-matter-row select {
-  width: auto !important;
-  flex: 1 1 160px;
-  min-width: 120px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
-  color: var(--ink-primary);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.launch-matter-row select + select {
-  flex: 0 0 auto;
-  min-width: 104px;
-}
-
-.launch-matter-hint {
-  flex-basis: 100%;
-  font-size: 11px;
-  color: var(--ink-muted);
-  padding-left: 21px;
 }
 
 .matter-drawer {
@@ -2700,6 +2659,11 @@
 
 @media (max-width: 760px) {
   .thread-head-actions .matter-thread-pill {
-    max-width: 110px;
+    flex: 1 1 68px;
+    max-width: 148px;
+    justify-content: center;
+  }
+  .thread-head-actions .matter-thread-pill > svg {
+    display: none;
   }
 }
