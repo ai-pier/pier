@@ -9,6 +9,7 @@ export interface SubmissionPreviewProps {
   at?: string;
   attachments?: ReactNode;
   mentions?: readonly ParsedSessionMention[];
+  onPreviewSession?: (sessionId: string) => void;
   onOpenMention?: (mention: ParsedSessionMention) => void;
   accepted?: boolean;
 }
@@ -20,6 +21,7 @@ export function SubmissionPreview({
   at,
   attachments,
   mentions,
+  onPreviewSession,
   onOpenMention,
   accepted,
 }: SubmissionPreviewProps) {
@@ -29,6 +31,7 @@ export function SubmissionPreview({
         messages={[{ id: 'submission:' + requestId, role: 'user', text, at }]}
         attachments={attachments}
         mentions={mentions}
+        onPreviewSession={onPreviewSession}
         onOpenMention={onOpenMention}
       />
       <div className="flow-submission-status" role="status">

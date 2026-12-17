@@ -1,0 +1,245 @@
+import {
+  PierError,
+  type DeviceEnrollInput,
+  type DevicePairCodeResult,
+  type DevicePairRedeemInput,
+} from '@ai-pier/core';
+import { hubOrigin } from '../device-wire.ts';
+import { enrollWithHub, invitationLink, joinHub, pairWithCode } from '../device-pairing.ts';
+import { nodeEnrollBodySchema, nodePairCodeRedeemSchema } from './schemas.ts';
+import type { FastifyInstance } from 'fastify';
+import type { ServerContext } from '../server.ts';
+export function registerDeviceRoutes(
+  api: FastifyInstance,
+  { hub, node, suggestOrigin, events, principals, requireAdmin }: ServerContext,
+) {
+  if (hub) {
+    api.get('/devices', async (req) => {
+      const principal = principals.get(req);
+      const ownerScope = principal?.role === 'user' ? principal.id : undefined;
+      const joined = await hub.store.joined();
+      const suggestedOrigin =
+        !joined && suggestOrigin ? await suggestOrigin().catch(() => undefined) : undefined;
+      return {
+        id: hub.store.id,
+        name: hub.store.name,
+        role: joined ? 'node' : 'hub',
+        ...(suggestedOrigin && { suggestedOrigin }),
+        ...(joined && {
+          hub: {
+            id: joined.id,
+            origin: joined.origin,
+            connection: node?.status() ?? 'disconnected',
+          },
+        }),
+        devices: (await hub.store.list(ownerScope)).map((d) => {
+          const online = hub.online(d.id);
+          const devicePlugins = online ? hub.devicePlugins(d.id) : [];
+          return {
+            id: d.id,
+            name: d.name,
+            ...(d.ownerId && { ownerId: d.ownerId }),
+            ...(d.platform && { platform: d.platform }),
+            ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),
+            lastSeen: d.lastSeen,
+            online,
+            ...(devicePlugins.length > 0 && { plugins: devicePlugins }),
+          };
+        }),
+      };
+    });
+    api.post<{ Body: { origin: string } }>(
+      '/devices/invitation',
+      {
+        schema: {
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['origin'],
+            properties: { origin: { type: 'string', minLength: 1, maxLength: 2048 } },
+          },
+        },
+      },
+      async (req) => {
+        const principal = principals.get(req);
+        const ownerId = principal?.role === 'user' ? principal.id : undefined;
+        const normalizedOrigin = hubOrigin(req.body.origin);
+        return {
+          link: invitationLink(
+            normalizedOrigin,
+            hub.store.id,
+            await hub.store.issueInvitation(ownerId),
+            normalizedOrigin.startsWith('https:') ? hub.publicPin : undefined,
+          ),
+          expiresIn: 600,
+        };
+      },
+    );
+    api.post<{ Body: { origin?: string } }>(
+      '/devices/pair-code',
+      {
+        schema: {
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { origin: { type: 'string', minLength: 1, maxLength: 2048 } },
+          },
+        },
+      },
+      async (req): Promise<DevicePairCodeResult> => {
+        const principal = principals.get(req);
+        const ownerId = principal?.role === 'user' ? principal.id : undefined;
+        const code = await hub.store.issueInvitation(ownerId);
+        const normalizedOrigin = req.body?.origin ? hubOrigin(req.body.origin) : undefined;
+        const pinFlag =
+          normalizedOrigin?.startsWith('https:') && hub.publicPin ? ` --pin ${hub.publicPin}` : '';
+        return {
+          code,
+          hubId: hub.store.id,
+          expiresIn: 600,
+          ...(normalizedOrigin && {
+            command: `pier connect --hub ${normalizedOrigin} --pair ${code}${pinFlag}`,
+          }),
+        };
+      },
+    );
+    if (node)
+      api.post<{ Body: { invitation: string } }>(
+        '/devices/join',
+        {
+          bodyLimit: 4096,
+          schema: {
+            body: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['invitation'],
+              properties: { invitation: { type: 'string', minLength: 1, maxLength: 3000 } },
+            },
+          },
+        },
+        async (req) => {
+          requireAdmin(req);
+          const joined = await joinHub(hub.store, req.body.invitation);
+          await node.start();
+          return joined;
+        },
+      );
+    if (node)
+      api.post<{ Body: DevicePairRedeemInput }>(
+        '/devices/pair-with-code',
+        {
+          bodyLimit: 4096,
+          schema: { body: nodePairCodeRedeemSchema },
+        },
+        async (req) => {
+          requireAdmin(req);
+          const paired = await pairWithCode(hub.store, req.body);
+          await node.reconnect();
+          return paired;
+        },
+      );
+    if (node)
+      api.post<{ Body: DeviceEnrollInput }>(
+        '/devices/enroll',
+        {
+          bodyLimit: 8192,
+          schema: { body: nodeEnrollBodySchema },
+        },
+        async (req) => {
+          requireAdmin(req);
+          const enrolled = await enrollWithHub(hub.store, req.body);
+          await node.reconnect();
+          return enrolled;
+        },
+      );
+    if (node)
+      api.post('/devices/leave', async (req) => {
+        requireAdmin(req);
+        const force =
+          typeof req.body === 'object' &&
+          req.body !== null &&
+          (req.body as { force?: unknown }).force === true;
+        await node.leaveRevoked(force);
+        return { ok: true };
+      });
+    api.delete<{ Querystring: { maxAgeDays?: string } }>(
+      '/devices/offline',
+      {
+        schema: {
+          querystring: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              maxAgeDays: { type: 'string', pattern: '^(?:0|[1-9][0-9]{0,2})$' },
+            },
+          },
+        },
+      },
+      async (req) => {
+        requireAdmin(req);
+        const days = req.query.maxAgeDays ? Math.min(365, Number(req.query.maxAgeDays)) : 7;
+        const removed = await hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
+        for (const item of removed) await events.removeDevice(item.id, item.sessions);
+        return { removed: removed.map((item) => item.id) };
+      },
+    );
+    api.patch<{ Params: { id: string }; Body: { name: string } }>(
+      '/devices/:id',
+      {
+        schema: {
+          params: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string', format: 'uuid' } },
+          },
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['name'],
+            properties: { name: { type: 'string', minLength: 1, maxLength: 128 } },
+          },
+        },
+      },
+      async (req) => {
+        const { id } = req.params;
+        const previous = await hub.store.get(id);
+        const principal = principals.get(req);
+        if (principal?.role === 'user') {
+          if (!previous) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (previous.ownerId !== principal.id)
+            throw new PierError('device_access_denied', '无权操作该设备。', 403);
+        }
+        const name = await hub.store.rename(id, req.body.name);
+        if (previous && previous.name !== name)
+          await events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
+        return { id, name };
+      },
+    );
+    api.delete<{ Params: { id: string } }>(
+      '/devices/:id',
+      {
+        schema: {
+          params: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string', format: 'uuid' } },
+          },
+        },
+      },
+      async (req) => {
+        const existing = await hub.store.get(req.params.id);
+        const principal = principals.get(req);
+        if (principal?.role === 'user') {
+          if (!existing) throw new PierError('device_not_found', '设备不存在。', 404);
+          if (existing.ownerId !== principal.id)
+            throw new PierError('device_access_denied', '无权操作该设备。', 403);
+        }
+        const sessions = existing?.sessions ?? [];
+        if (!(await hub.revoke(req.params.id)))
+          throw new PierError('device_not_found', '设备不存在。', 404);
+        await events.removeDevice(req.params.id, sessions);
+        return { ok: true };
+      },
+    );
+  }
+}

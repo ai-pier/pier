@@ -1,3 +1,4 @@
+import { messageIdentity } from './message-identity.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { PierError, type Session, type SessionList } from '@ai-pier/core';
 import type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute } from './types.ts';
@@ -115,6 +116,15 @@ export function computeRemoteOperationDigest(
   kind: string,
   payload: unknown,
 ): string {
+  if (
+    kind === 'message' &&
+    payload &&
+    typeof payload === 'object' &&
+    'text' in payload &&
+    typeof payload.text === 'string'
+  ) {
+    payload = { ...payload, text: messageIdentity(payload.text) };
+  }
   return digestSecret(JSON.stringify([device, session, kind, payload]));
 }
 

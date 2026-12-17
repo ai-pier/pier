@@ -88,6 +88,7 @@ export const PierSessionEmbed = defineComponent({
     /** Optional async callback returning a refreshed token when HTTP 401/403 occurs. */
     onTokenExpired: Function as PropType<PierSessionEmbedProps['onTokenExpired']>,
     /** Invoked when the user clicks an inline or trailing @session mention chip. */
+    onPreviewSession: Function as PropType<PierSessionEmbedProps['onPreviewSession']>,
     onOpenMention: Function as PropType<PierSessionEmbedProps['onOpenMention']>,
     /** Invoked when the user clicks a `file://` inline artifact chip. */
     onOpenFile: [Function, Array] as PropType<PierSessionEmbedProps['onOpenFile']>,
@@ -147,6 +148,7 @@ export const PierSessionEmbed = defineComponent({
         theme: props.theme,
         className: props.className,
         onSent: (receipt: Receipt) => emit('sent', receipt),
+        onPreviewSession: props.onPreviewSession,
         onOpenMention: props.onOpenMention,
         onOpenFile: hasOpenFile ? dispatchOpenFile : undefined,
         onError: (error: Error) => emit('error', error),

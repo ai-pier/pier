@@ -1,0 +1,165 @@
+import { hostname } from 'node:os';
+import { PierError, type ReplySettings } from '@ai-pier/core';
+import type { PluginAttentionProvider } from '@ai-pier/core/plugin';
+import { type PluginServerHost } from '../plugin-server.ts';
+import { FederatedService } from '../federated-service.ts';
+import type { HookContext } from '../server.ts';
+export function createPluginHost({
+  service,
+  storage,
+  hub,
+  journal,
+  providerStore,
+  app,
+  events,
+  directory,
+  applyRememberedPermissionMode,
+  annotateSingleSession,
+  withRememberedPermission,
+  readRecordedOperation,
+  sendSystemCallbackMessage,
+  humanSendListeners,
+  humanSendLifecycleListeners,
+  sessionCreatedListeners,
+  createPromptContributors,
+  sendPromptContributors,
+}: HookContext) {
+  const attentionProviders: Array<{ pluginId: string; provider: PluginAttentionProvider }> = [];
+  const extensionHost: PluginServerHost = {
+    stateDir: journal.directory,
+    ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
+    listProviders() {
+      return providerStore.list();
+    },
+    listRuntimeRoots() {
+      return service.runtimeRoots();
+    },
+    authorizeDirectory(cwd) {
+      service.authorizeDirectory(cwd);
+    },
+    onPluginEvent(listener) {
+      return events.subscribe(({ event }) => {
+        if (event.source !== 'plugin') return;
+        listener(event);
+      });
+    },
+    onEvent(listener) {
+      return events.subscribe(({ cwd, event }) => {
+        if (event.source === 'plugin') return;
+        try {
+          listener(event, { cwd });
+        } catch (err) {
+          app.log.warn(
+            { code: err instanceof PierError ? err.code : 'plugin_event_failed' },
+            'pier.plugin.event_failed',
+          );
+        }
+      });
+    },
+    onHumanSend(listener) {
+      humanSendListeners.add(listener);
+      return () => humanSendListeners.delete(listener);
+    },
+    onHumanSendLifecycle(listener) {
+      humanSendLifecycleListeners.add(listener);
+      return () => humanSendLifecycleListeners.delete(listener);
+    },
+    async readOperation(requestId) {
+      try {
+        const { sessionId, state, receipt, error } = await readRecordedOperation(requestId);
+        return {
+          requestId,
+          sessionId,
+          state,
+          ...(receipt && { receipt }),
+          ...(error && { error }),
+        };
+      } catch (error) {
+        if (error instanceof PierError && error.code === 'operation_not_found') return undefined;
+        throw error;
+      }
+    },
+    onSessionCreated(listener) {
+      sessionCreatedListeners.add(listener);
+      return () => sessionCreatedListeners.delete(listener);
+    },
+    registerCreatePromptContributor(contributor) {
+      createPromptContributors.push(contributor);
+    },
+    registerSendPromptContributor(contributor) {
+      sendPromptContributors.push(contributor);
+    },
+    notifyWorkspaceChange() {
+      void events.notifyDirectoryChange().catch((err) => {
+        app.log.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'pier.plugin.directory_notify_failed',
+        );
+      });
+    },
+    async listSessions() {
+      return directory.read();
+    },
+    async readSession(sessionId, recentTurns = 1) {
+      const detail = await events.read(sessionId, () =>
+        service.read(sessionId, { recentTurns, toolBodies: 'on-demand' }),
+      );
+      return withRememberedPermission(sessionId, detail);
+    },
+    async readSessionConfiguration(sessionId) {
+      const { session, provider, replySelection, canConfigureReply } = await service.read(
+        sessionId,
+        { recentTurns: 1, toolBodies: 'on-demand' },
+      );
+      // Some runtimes expose the current selection only in the model catalog.
+      let catalogSelection: ReplySettings | undefined;
+      if (canConfigureReply && !replySelection?.model) {
+        try {
+          catalogSelection = (await service.replyModels(sessionId)).current;
+        } catch (error) {
+          if (
+            !(error instanceof PierError) ||
+            !['reply_settings_unavailable', 'read_only', 'session_read_only'].includes(error.code)
+          ) {
+            throw error;
+          }
+        }
+      }
+      const merged: ReplySettings | undefined =
+        catalogSelection || replySelection ? { ...catalogSelection, ...replySelection } : undefined;
+      const current = await applyRememberedPermissionMode(sessionId, merged);
+      const annotatedSession = await annotateSingleSession(sessionId, session);
+      return { session: annotatedSession, provider, replySelection: current };
+    },
+    creationCapabilities(agent, deviceId) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(deviceId && deviceId !== localDeviceId);
+      if (isTargetRemote) {
+        return {
+          pierMcp: Boolean(hub?.pierCreationSources(deviceId!).some((s) => s.agent === agent)),
+        };
+      }
+      return service.creationCapabilities(agent);
+    },
+    permissionModes(agent, deviceId) {
+      const localDeviceId = hub?.store.id ?? hostname();
+      const isTargetRemote = Boolean(deviceId && deviceId !== localDeviceId);
+      if (isTargetRemote) {
+        if (!(service instanceof FederatedService)) {
+          throw new PierError('device_not_found', '设备不存在。', 404);
+        }
+        return service.remotePermissionModes(deviceId!, agent);
+      }
+      return service.permissionModes(agent);
+    },
+    sendSystemMessage(sessionId, text, requestId) {
+      return sendSystemCallbackMessage(sessionId, text, requestId);
+    },
+    log(level, msg, fields) {
+      if (fields) app.log[level](fields, msg);
+      else app.log[level](msg);
+    },
+  };
+
+  return { attentionProviders, extensionHost };
+}

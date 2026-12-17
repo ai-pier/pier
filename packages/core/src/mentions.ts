@@ -1,3 +1,4 @@
+import { parsePeerMessageEnvelope } from './peer-message.ts';
 import type { Agent, Detail } from './index.ts';
 import { selectExchanges } from './timeline.ts';
 
@@ -45,7 +46,7 @@ export const sessionMentionLimits = {
 
 const ENVELOPE_OPEN = '<pier-mentions>';
 const ENVELOPE_CLOSE = '</pier-mentions>';
-const ENVELOPE_REGEX = /\n*<pier-mentions>\n([\s\S]*?)\n<\/pier-mentions>\s*$/;
+const ENVELOPE_REGEX = /^<pier-mentions>\n([\s\S]*?)\n<\/pier-mentions>\s*$/;
 
 function sanitizeInlineField(value: string, maxChars: number): string {
   const cleaned = value
@@ -97,7 +98,7 @@ export function extractMentionDigest(detail: Detail): string {
   if (!latest) return statusTag ? statusTag.trim() : '暂无历史消息';
 
   const cleanProse = (raw: string) =>
-    parseMentionEnvelope(raw)
+    parsePromptEnvelopes(raw)
       .text.replace(/```persona-view[\s\S]*?```/g, ' ')
       .replace(/```pier-html[\s\S]*?```/g, ' ')
       .replace(/```[\s\S]*?```/g, (block) => {
@@ -175,8 +176,7 @@ export function formatMentionEnvelope(
   }
 
   const block = `${ENVELOPE_OPEN}\n${lines.join('\n')}\n${ENVELOPE_CLOSE}`;
-  const base = text.trimEnd();
-  return base ? `${base}\n\n${block}` : block;
+  return text ? `${text}\n\n${block}` : block;
 }
 
 /** Parse a trailing <pier-mentions> block out of a user message cleanly. */
@@ -184,10 +184,11 @@ export function parseMentionEnvelope(rawText: string): {
   text: string;
   mentions: ParsedSessionMention[];
 } {
-  if (!rawText || !rawText.includes(ENVELOPE_OPEN)) {
+  // A path or device label can itself end with the opening tag.
+  const start = rawText.lastIndexOf('\n' + ENVELOPE_OPEN + '\n') + 1;
+  if (start === 0 && !rawText.startsWith(ENVELOPE_OPEN + '\n'))
     return { text: rawText, mentions: [] };
-  }
-  const match = ENVELOPE_REGEX.exec(rawText);
+  const match = ENVELOPE_REGEX.exec(rawText.slice(start));
   if (!match) return { text: rawText, mentions: [] };
 
   const mentions: ParsedSessionMention[] = [];
@@ -238,6 +239,11 @@ export function parseMentionEnvelope(rawText: string): {
   }
 
   if (!mentions.length) return { text: rawText, mentions: [] };
-  const cleanText = rawText.slice(0, match.index).trimEnd();
+  const cleanText = rawText.slice(0, start).replace(/\n\n$/, '');
   return { text: cleanText, mentions };
+}
+
+export function parsePromptEnvelopes(raw: string) {
+  const { text, meta } = parsePeerMessageEnvelope(raw);
+  return { ...parseMentionEnvelope(text), peer: meta };
 }
