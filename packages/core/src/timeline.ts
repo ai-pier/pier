@@ -105,6 +105,7 @@ export function advanceTranscript(
   const prefix = previous.turns.slice(0, boundary);
   const ids = new Set(prefix.map(({ id }) => id));
   return {
+    ...(latest.latestPlan && { latestPlan: latest.latestPlan }),
     turns: [...prefix, ...latest.turns!],
     messages: [
       ...previous.messages.filter(
@@ -127,6 +128,7 @@ export function prependTranscript(
   if (older.turns?.some(({ id }) => ids.has(id)))
     throw new Error('The source returned overlapping history pages');
   return {
+    ...(current.latestPlan && { latestPlan: current.latestPlan }),
     messages: [...older.messages, ...current.messages],
     turns: [...(older.turns ?? []), ...(current.turns ?? [])],
     history: older.history,
@@ -422,20 +424,11 @@ export function selectExchanges(
     const workEntries = groupWorkSteps(history, outside);
     const planMessages = rest.filter(isStepsPlan).filter((m) => !outside.has(m.id));
     const supersededPlans = supersededPlanIds(planMessages);
-    const latestPlanMessage = planMessages.at(-1);
     const activeStepId =
       live && latestTraceStepId !== undefined && steps.at(-1)?.id === latestTraceStepId
         ? latestTraceStepId
         : undefined;
-    const latestStepsPlan: ActivePlan | undefined = latestPlanMessage
-      ? {
-          messageId: latestPlanMessage.id,
-          exchangeId: id,
-          ...(latestPlanMessage.turnId !== undefined && { turnId: latestPlanMessage.turnId }),
-          text: latestPlanMessage.text,
-          steps: latestPlanMessage.presentation.steps,
-        }
-      : undefined;
+    const latestStepsPlan = selectLatestPlan(planMessages, id);
     const timing = clock(items, wholeTurn);
     const images = [...uniqueImages.values()];
     const hasTurnStatusBadge =
@@ -466,27 +459,45 @@ export function selectExchanges(
   });
 }
 
-/** Extract the latest structured steps checklist for the active live exchange, or undefined when idle/completed. */
+/** Project the last snapshot, including terminal plans which supersede earlier open steps. */
+export function selectLatestPlan(
+  messages: readonly Message[],
+  exchangeId?: string,
+): ActivePlan | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (!isStepsPlan(message)) continue;
+    return {
+      messageId: message.id,
+      exchangeId: exchangeId ?? messages[exchangeStartAt(messages, i)].id,
+      ...(message.turnId !== undefined && { turnId: message.turnId }),
+      text: message.text,
+      steps: message.presentation.steps,
+    };
+  }
+}
+
+/** Open work spans exchanges. A settled list only belongs to its own live exchange. */
 export function selectActivePlan(
   messages: readonly Message[],
-  opts: { active?: boolean; turns?: readonly TurnSummary[] } = {},
+  opts: { active?: boolean; turns?: readonly TurnSummary[]; latestPlan?: ActivePlan } = {},
 ): ActivePlan | undefined {
-  if (!opts.active || !messages.length) return undefined;
-  const current = selectExchanges(messages, {
-    start: exchangeStartAt(messages, messages.length - 1),
-    active: true,
-    turns: opts.turns,
-  }).at(-1);
-  if (!current?.live || !current.latestStepsPlan) return undefined;
-  const runningTurn = opts.turns?.findLast((turn) => turn.status === 'running');
+  const plan = opts.latestPlan ?? selectLatestPlan(messages);
+  if (!plan?.steps.length) return;
   if (
-    runningTurn &&
-    current.latestStepsPlan.turnId !== undefined &&
-    current.latestStepsPlan.turnId !== runningTurn.id
-  ) {
-    return undefined;
-  }
-  return current.latestStepsPlan;
+    plan.steps.some(({ status }) => {
+      const state = normalizePlanStepStatus(status);
+      return state === 'pending' || state === 'in_progress';
+    })
+  )
+    return plan;
+  if (!opts.active || !messages.length) return;
+  const current = messages[exchangeStartAt(messages, messages.length - 1)];
+  if (current.id !== plan.exchangeId) return;
+  const running = opts.turns?.findLast((turn) => turn.status === 'running');
+  if (running && plan.turnId !== undefined && running.id !== plan.turnId) return;
+  const turn = opts.turns?.find(({ id }) => id === plan.turnId);
+  if (!turn || turn.status === 'unknown' || turn.status === 'running') return plan;
 }
 
 export type WorkAction = {

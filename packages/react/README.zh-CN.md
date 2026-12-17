@@ -109,9 +109,11 @@ import { CardHost, MessageFlow } from '@ai-pier/react';
 
 HTML 预览需要同源静态运行时。在宿主构建中调用 `import { buildHtmlRuntime } from '@ai-pier/react/build-html-runtime'` 并执行 `await buildHtmlRuntime(dist)`，产物发布到站点根的 `/assets/pier-html/`。宿主的 CSP 需要允许同源 Worker、iframe 及 WebAssembly 编译，图片需要 `blob:`。Worker 和显示壳的独立 CSP 可参考 [daemon 的响应头](../../apps/daemon/src/server.ts)。原生文件预览由 `client.html(sessionId, htmlKey, { signal })` 返回片段，独立的字符串可交给 `HtmlPreview`。普通网页链接保留正常浏览器导航语义。
 
-### 运行状态栏
+### 步骤清单和运行状态栏
 
-`RunningBar` 接收 `activity` 和可选的 `turns`，在执行、等待审批、等待输入时显示对应状态。计时以正在进行的原生轮次的开始时间为先，其次取当前活动的开始时间。有可靠时间时才显示时钟。可用 `leading` 自定义图标，`trailing` 放置宿主的中断或审批控件，`className` 提供样式入口。组件挂载范围内采用同一份 `@ai-pier/react/styles.css`。
+将最新详情的 `latestPlan`、`messages`、`turns` 和会话 ID 传给 `PlanDock`，并在会话运行时设置 `active`。清单中的待办和进行中步骤会跨轮保留，空闲时停止动效。清单结束且会话空闲后自动隐藏。
+
+`RunningBar` 接收 `activity` 和可选的 `turns`，在执行、等待审批、等待输入时显示对应状态。运行时优先显示 `activity.focus.text`。计时依次采用 `activity.focus.since`、运行轮次开始时间和当前活动开始时间。有可靠时间时才显示时钟。可用 `leading` 自定义图标，`trailing` 放置宿主的中断或审批控件，`className` 提供样式入口。组件挂载范围内采用同一份 `@ai-pier/react/styles.css`。
 
 ```tsx
 import { RunningBar } from '@ai-pier/react';

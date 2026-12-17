@@ -89,6 +89,7 @@ export function Composer(props: ComposerProps) {
           <PlanDock
             sessionId={id}
             messages={detail.messages}
+            latestPlan={detail.latestPlan}
             turns={detail.turns}
             active={detail.session.activity.state === 'running'}
             locale={isEn ? 'en' : 'zh'}

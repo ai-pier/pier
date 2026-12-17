@@ -34,11 +34,14 @@ defineProps<{ detail: Detail; client: PierClient }>();
     :session-id="detail.session.id"
     :messages="detail.messages"
     :turns="detail.turns"
+    :latest-plan="detail.latestPlan"
     :active="detail.session.activity.state === 'running'"
   />
   <RunningBar :activity="detail.session.activity" :turns="detail.turns" />
 </template>
 ```
+
+Pass the latest detail’s `latestPlan` through pagination. Pending and in-progress steps stay visible between turns. The dock closes when the list is settled and the turn ends. While running, `RunningBar` displays `activity.focus.text` and measures elapsed time from `activity.focus.since` when provided.
 
 ## High-Level Drop-In Embedding (`PierSessionPicker` & `PierSessionEmbed`)
 

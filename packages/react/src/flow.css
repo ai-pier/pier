@@ -309,8 +309,17 @@
 }
 :where([data-pier-ui])[data-running-bar] > svg {
   color: var(--pier-link, #0066c9);
+  flex: none;
+}
+:where([data-pier-ui])[data-running-bar] > [role='status'] {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 :where([data-pier-ui]) .flow-running-controls {
+  flex: none;
+  max-width: 65%;
   margin-inline-start: auto;
   display: flex;
   align-items: center;
@@ -319,6 +328,9 @@
 }
 :where([data-pier-ui]) .flow-running-clock {
   font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--pier-muted, #696a73);
+  white-space: nowrap;
 }
 
 :where([data-pier-ui]).flow-submission-preview {
@@ -334,8 +346,10 @@
   text-align: right;
 }
 
-/* PlanDock (Scheme A: lightweight collapsible steps bar docked above RunningBar/Composer) */
+/* Keep the checklist in the composer layout, with its own scroll area. */
 :where([data-pier-ui])[data-plan-dock] {
+  box-sizing: border-box;
+  flex: none;
   width: 100%;
   min-width: 0;
   margin: 0 0 8px;
@@ -351,8 +365,8 @@
   gap: 8px;
   width: 100%;
   min-width: 0;
-  min-height: 36px;
-  padding: 6px 11px;
+  min-height: 40px;
+  padding: 7px 12px;
   border: 0;
   background: transparent;
   color: var(--pier-text, #17171b);
@@ -361,6 +375,11 @@
   text-align: start;
   cursor: pointer;
   transition: background-color 140ms ease;
+}
+:where([data-pier-ui]) .flow-plan-dock-bar:focus-visible {
+  outline: 2px solid var(--pier-focus, #2563eb);
+  outline-offset: -2px;
+  border-radius: 9px;
 }
 :where([data-pier-ui]) .flow-plan-dock-bar:hover {
   background: var(--pier-hover-fill, rgba(17, 24, 39, 0.04));
@@ -388,9 +407,8 @@
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--pier-subtle-fill, #f0f1f4);
-  border: 1px solid var(--pier-border, #dcdde2);
   color: var(--pier-text, #17171b);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -436,13 +454,59 @@
 :where([data-pier-ui])[data-plan-dock][data-expanded='true'] .flow-plan-dock-chevron svg {
   transform: rotate(90deg);
 }
+:where([data-pier-ui]) .flow-plan-dock-reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+}
+:where([data-pier-ui])[data-expanded='true'] .flow-plan-dock-reveal {
+  grid-template-rows: 1fr;
+  visibility: visible;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :where([data-pier-ui]) .flow-plan-dock-reveal {
+    transition:
+      grid-template-rows 180ms ease,
+      visibility 180ms;
+  }
+}
 :where([data-pier-ui]) .flow-plan-dock-panel {
-  border-top: 1px solid var(--pier-border, #dcdde2);
-  padding: 0 12px 10px;
+  padding-inline: 12px;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+:where([data-pier-ui]) .flow-plan-dock-panel .flow-plan-progress {
+  margin-top: 0;
+}
+:where([data-pier-ui]) .flow-plan-dock-panel .flow-plan-item {
+  border: 0;
+  border-radius: 6px;
+  padding: 6px;
+}
+:where([data-pier-ui]) .flow-plan-dock-panel .flow-plan-item[data-plan-status='in_progress'] {
+  background: var(--pier-info-bg, rgba(37, 99, 235, 0.1));
+}
+:where([data-pier-ui])
+  .flow-plan-dock-panel
+  .flow-plan-item-status[data-plan-status='in_progress'] {
+  background: transparent;
+}
+:where([data-pier-ui])
+  .flow-plan-dock-panel
+  .flow-plan-item-status:is([data-plan-status='completed'], [data-plan-status='pending']) {
+  display: none;
+}
+:where([data-pier-ui])
+  .flow-plan-dock-panel
+  .flow-plan-item[data-plan-status='completed']
+  .flow-plan-item-text {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
 }
 :where([data-pier-ui]) .flow-plan-dock-scroll {
-  max-height: min(36vh, 260px);
+  max-height: min(32dvh, 260px);
+  margin-bottom: 8px;
   overflow-y: auto;
   overscroll-behavior: contain;
   margin-top: 4px;
@@ -458,8 +522,11 @@
     padding: 8px 10px;
     gap: 7px;
   }
+  :where([data-pier-ui]) .flow-plan-dock-flag.is-skipped {
+    display: none;
+  }
   :where([data-pier-ui]) .flow-plan-dock-panel {
-    padding: 0 10px 9px;
+    padding-inline: 8px;
   }
 }
 :where([data-pier-embed]) [data-plan-dock] {

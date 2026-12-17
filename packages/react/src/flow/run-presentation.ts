@@ -14,7 +14,8 @@ export function runningBarPresentation(
   awaitingReply?: { since?: number },
 ) {
   const { state } = activity;
-  if (awaitingReply && (state === 'running' || state === 'idle' || state === 'unknown'))
+  const focus = state === 'running' ? activity.focus?.text.trim() : undefined;
+  if (!focus && awaitingReply && (state === 'running' || state === 'idle' || state === 'unknown'))
     return {
       state: 'awaiting-reply' as const,
       label: '等待 Agent 回复…',
@@ -25,9 +26,16 @@ export function runningBarPresentation(
       return { state: 'awaiting-reply' as const, label: '等待 Agent 回复…', start: pendingSince };
     return undefined;
   }
-  const since = turns?.findLast((turn) => turn.status === 'running')?.startedAt ?? activity.since;
+  const since =
+    (focus ? activity.focus?.since : undefined) ??
+    turns?.findLast((turn) => turn.status === 'running')?.startedAt ??
+    activity.since;
   const start = since ? Date.parse(since) : NaN;
-  return { state, label: runningLabels[state], start: Number.isFinite(start) ? start : undefined };
+  return {
+    state,
+    label: focus || runningLabels[state],
+    start: Number.isFinite(start) ? start : undefined,
+  };
 }
 
 function isEnglishDocument() {

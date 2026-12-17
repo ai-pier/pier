@@ -38,6 +38,7 @@ import {
   nativeIdPattern,
   nativeProviderId,
 } from './index.ts';
+import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
 
 export interface Binding {
@@ -292,7 +293,13 @@ export class PierService {
     const detail = await mcpScope.run({ nativeId, sessionId: id }, () =>
       options ? adapter.read(nativeId, options) : adapter.read(nativeId),
     );
-    return this.scopedDetail(id, adapter, nativeId, detail);
+    const scoped = this.scopedDetail(id, adapter, nativeId, detail);
+    // Windowed sources own this projection. Never walk older pages on a bounded read.
+    if (!scoped.latestPlan && !scoped.history?.before) {
+      const plan = selectLatestPlan(scoped.messages);
+      if (plan) scoped.latestPlan = plan;
+    }
+    return scoped;
   }
 
   async readObserved(id: string, request: HistoryObservationRequest) {
