@@ -354,7 +354,7 @@ export interface Exchange {
   lastInput: boolean;
   prompt: Message[];
   steps: Message[];
-  /** Grouped trace, retaining narration and plan boundaries even when a message is shown in the answer slot. */
+  /** Grouped trace, retaining narration and document plan boundaries even when a message is shown in the answer slot. Structured steps checklists are omitted here (rendered in PlanDock). */
   workEntries: WorkEntry[];
   /** Structured steps-plan message IDs superseded by a newer steps snapshot in this exchange. */
   supersededPlanIds: ReadonlySet<string>;
@@ -412,12 +412,14 @@ export function selectExchanges(
         if (!uniqueImages.has(p.imageKey)) uniqueImages.set(p.imageKey, m);
         return false;
       }
+      if (isStepsPlanPresentation(p)) return false;
       return p?.kind !== 'reasoning' || (!p.redacted && !!m.text.trim());
     });
     const steps = history.filter((m) => !outside.has(m.id));
     const workEntries = groupWorkSteps(history, outside);
-    const supersededPlans = supersededPlanIds(steps);
-    const latestPlanMessage = steps.findLast(isStepsPlan);
+    const planMessages = rest.filter(isStepsPlan).filter((m) => !outside.has(m.id));
+    const supersededPlans = supersededPlanIds(planMessages);
+    const latestPlanMessage = planMessages.at(-1);
     const latestStepsPlan: ActivePlan | undefined = latestPlanMessage
       ? {
           messageId: latestPlanMessage.id,
@@ -487,16 +489,18 @@ export type WorkAction = {
 export type WorkEntry =
   | { kind: 'step'; message: Message }
   | { kind: 'actions'; messages: Message[]; actions: WorkAction[] };
-/** Narration and plan updates delimit runs. Thoughts, notices and tools keep their
- * original positions inside the run; the header counts tool calls only. */
+/** Narration and document plans delimit runs. Structured steps checklists are omitted from
+ * work traces (rendered in PlanDock) so adjacent tool runs merge cleanly. Thoughts, notices and
+ * tools keep their original positions inside the run; the header counts tool calls only. */
 export function groupWorkSteps(
   steps: readonly Message[],
   outside: ReadonlySet<string> = new Set(),
 ): WorkEntry[] {
+  const visibleSteps = steps.filter((m) => !isStepsPlan(m));
   const result: WorkEntry[] = [];
   const narration = (m: Message) => m.role === 'assistant' && !m.presentation && !!m.text.trim();
-  const narrated = steps.some(
-    (m, i) => narration(m) && (!outside.has(m.id) || i < steps.length - 1),
+  const narrated = visibleSteps.some(
+    (m, i) => narration(m) && (!outside.has(m.id) || i < visibleSteps.length - 1),
   );
   let run: Message[] = [];
   function flush() {
@@ -535,7 +539,7 @@ export function groupWorkSteps(
     } else for (const message of run) result.push({ kind: 'step', message });
     run = [];
   }
-  for (const m of steps) {
+  for (const m of visibleSteps) {
     if (narration(m) || m.role === 'user' || m.presentation?.kind === 'plan') {
       flush();
       if (!outside.has(m.id)) result.push({ kind: 'step', message: m });

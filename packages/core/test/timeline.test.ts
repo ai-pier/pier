@@ -710,7 +710,7 @@ test('single-round commentary, shared-sourceMessageId blocks, and trailing attac
   );
 });
 
-test('groupWorkSteps separates plan updates from adjacent action groups without swallowing them', () => {
+test('groupWorkSteps omits structured steps checklists so adjacent tools merge while preserving document plans as boundaries', () => {
   const cmd = (id: string): Message => ({
     id,
     role: 'tool',
@@ -748,8 +748,21 @@ test('groupWorkSteps separates plan updates from adjacent action groups without 
     entries.map((entry) =>
       entry.kind === 'actions' ? entry.messages.map((m) => m.id) : entry.message.id,
     ),
-    [['c1', 'c2'], 'plan-1', 'c3', 'plan-doc', ['c4', 'c5']],
+    [['c1', 'c2', 'c3'], 'plan-doc', ['c4', 'c5']],
   );
+  assert.deepEqual(groupWorkSteps([structuredPlan]), []);
+
+  // Trailing hidden structured steps must not trick narration detection for an outside final answer.
+  const answerOutside: Message = {
+    id: 'a-out',
+    role: 'assistant',
+    text: 'Done',
+  };
+  const trailingHidden = groupWorkSteps(
+    [cmd('only'), answerOutside, structuredPlan],
+    new Set([answerOutside.id]),
+  );
+  assert.deepEqual(trailingHidden, [{ kind: 'step', message: cmd('only') }]);
 });
 
 test('plan helpers normalize statuses, mark superseded snapshots per exchange, and select active steps plans only while live', () => {
@@ -814,11 +827,41 @@ test('plan helpers normalize statuses, mark superseded snapshots per exchange, a
     active: true,
     turns: [{ id: 't1', status: 'running' }],
   });
+  assert.deepEqual(
+    liveExchange.steps.map((m) => m.id),
+    ['d1', 'd2'],
+  );
+  assert.deepEqual(
+    liveExchange.workEntries.map((entry) =>
+      entry.kind === 'actions' ? entry.messages.map((m) => m.id) : entry.message.id,
+    ),
+    ['d1', 'd2'],
+  );
   assert.deepEqual([...liveExchange.supersededPlanIds], ['p1']);
   assert.equal(liveExchange.latestStepsPlan?.messageId, 'p2');
   assert.equal(liveExchange.latestStepsPlan?.turnId, 't1');
   assert.equal(liveExchange.latestStepsPlan?.text, 'Progress note');
   assert.equal(liveExchange.latestStepsPlan?.steps.length, 2);
+
+  // Live exchange with only structured steps keeps steps/workEntries empty while still feeding PlanDock.
+  const stepsOnlyMessages: Message[] = [
+    { id: 'u-only', turnId: 't-only', role: 'user', text: 'Track steps only' },
+    stepsPlan('p-only', 't-only', '', [{ text: 'Only step', status: 'in_progress' }]),
+  ];
+  const [stepsOnlyExchange] = selectExchanges(stepsOnlyMessages, {
+    active: true,
+    turns: [{ id: 't-only', status: 'running' }],
+  });
+  assert.deepEqual(stepsOnlyExchange.steps, []);
+  assert.deepEqual(stepsOnlyExchange.workEntries, []);
+  assert.equal(stepsOnlyExchange.latestStepsPlan?.messageId, 'p-only');
+  assert.equal(
+    selectActivePlan(stepsOnlyMessages, {
+      active: true,
+      turns: [{ id: 't-only', status: 'running' }],
+    })?.messageId,
+    'p-only',
+  );
 
   // Active running exchange returns latest structured steps plan (not doc plan).
   const activePlan = selectActivePlan(liveTranscript, {
@@ -911,5 +954,26 @@ test('plan helpers normalize statuses, mark superseded snapshots per exchange, a
   assert.equal(
     selectActivePlan(wakeup, { active: true, turns: [{ id: 'tw', status: 'running' }] }),
     undefined,
+  );
+
+  // Wakeup round 2 opening directly with a structured steps plan starts a new round for PlanDock
+  // without leaking into workEntries.
+  const wakeupWithNewPlan: Message[] = [
+    ...wakeup.slice(0, 3),
+    stepsPlan('wp2', 'tw', '', [{ text: 'Verify wakeup', status: 'in_progress' }]),
+  ];
+  const wakeupRounds = selectExchanges(wakeupWithNewPlan, {
+    active: true,
+    turns: [{ id: 'tw', status: 'running' }],
+  });
+  assert.equal(wakeupRounds.length, 2);
+  assert.deepEqual(wakeupRounds[1].steps, []);
+  assert.equal(wakeupRounds[1].latestStepsPlan?.messageId, 'wp2');
+  assert.equal(
+    selectActivePlan(wakeupWithNewPlan, {
+      active: true,
+      turns: [{ id: 'tw', status: 'running' }],
+    })?.messageId,
+    'wp2',
   );
 });
