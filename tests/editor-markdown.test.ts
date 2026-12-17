@@ -404,14 +404,14 @@ test(
     await input.press('Enter');
     await input.pressSequentially('```');
     await input.press('Control+Enter');
-    await page.getByTestId('submission-preview').waitFor({ state: 'detached' });
 
     const richBubble = page
       .getByTestId('transcript')
-      .locator('.flow-user')
+      .locator('.flow-user:not([data-message-id^="submission:"])')
       .filter({ hasText: '排查结论' })
       .last();
     await richBubble.locator('.flow-user-words.is-markdown h1', { hasText: '排查结论' }).waitFor();
+    await page.getByTestId('submission-preview').waitFor({ state: 'detached' });
     assert.equal(
       await richBubble.locator('.flow-user-words strong', { hasText: '加粗' }).count(),
       1,
