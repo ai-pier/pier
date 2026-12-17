@@ -59,6 +59,23 @@
     $bin = Join-Path $root 'bin'
     $utf8 = New-Object Text.UTF8Encoding($false)
 
+    function Get-Sha256Hex([string]$Path) {
+        # Pure .NET SHA-256 works even when PSModulePath lacks WindowsPowerShell utility modules.
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+            $sha.Dispose()
+        }
+    }
+
+    function Expand-ZipArchive([string]$ZipPath, [string]$Destination) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $Destination)
+    }
+
     function Test-NodeRuntime([string]$File) {
         if (!$File -or !(Test-Path -LiteralPath $File -PathType Leaf)) { return $false }
         $dir = Split-Path -Parent $File
@@ -90,17 +107,21 @@
             Invoke-WebRequest -UseBasicParsing -Uri "$url/SHASUMS256.txt" -OutFile $sums -TimeoutSec 60
             $expected = $checksums[$arch]
             $pattern = '^' + $expected + '\s+\*?' + [regex]::Escape("$asset.zip") + '$'
-            if (!(Select-String -LiteralPath $sums -Pattern $pattern -Quiet)) {
+            $matched = $false
+            foreach ($line in [IO.File]::ReadAllLines($sums)) {
+                if ($line -match $pattern) { $matched = $true; break }
+            }
+            if (!$matched) {
                 throw 'Unexpected Node.js release checksum.'
             }
             Invoke-WebRequest -UseBasicParsing -Uri "$url/$asset.zip" -OutFile $archive -TimeoutSec 300
         } finally {
             [Net.ServicePointManager]::SecurityProtocol = $tls
         }
-        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+        if ((Get-Sha256Hex $archive) -ne $expected) {
             throw 'Node.js SHA-256 verification failed.'
         }
-        Expand-Archive -LiteralPath $archive -DestinationPath $stage
+        Expand-ZipArchive $archive $stage
         $unpacked = Join-Path $stage $asset
         if (!(Test-NodeRuntime (Join-Path $unpacked 'node.exe'))) { throw 'Invalid portable Node.js.' }
         [IO.Directory]::Move($unpacked, $portable)
@@ -164,7 +185,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             throw 'Missing AI Pier CLI entry point.'
         }
         # Keep running daemons on their immutable release until connect --restart.
-        $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $build 'package-lock.json')).Hash
+        $digest = Get-Sha256Hex (Join-Path $build 'package-lock.json')
         $releaseName = 'pier-' + $digest.Substring(0, 24)
         $release = Join-Path $root $releaseName
         $cliBin = Join-Path $release $entry
