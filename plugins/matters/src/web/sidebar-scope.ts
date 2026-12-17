@@ -1,0 +1,393 @@
+import type { Session } from '@ai-pier/core';
+import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import {
+  compareMatterTimestamps,
+  type BootstrapMatterResult,
+  type MatterSessionBinding,
+  type MatterWorkspaceSnapshot,
+} from '../model.ts';
+import {
+  STANDALONE_SCOPE,
+  COORDINATORS_SCOPE,
+  model,
+  type MatterModel,
+  findRootMatterId,
+  getMatterAncestors,
+  collectActiveSubtreeIds,
+  computeSubtreeStats,
+} from './sidebar-model.ts';
+const SCOPE_STORAGE_KEY = 'pier.matters.sidebar.scope.v1';
+const DRILL_STORAGE_KEY = 'pier.matters.sidebar.drill.v1';
+const COORD_READ_STORAGE_KEY = 'pier.matters.coordReadAt.v1';
+const LAST_SESSION_BY_SCOPE_KEY = 'pier.matters.lastSessionByScope.v1';
+function readStorageString(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStorageString(key: string, value: string) {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function readStorageMap(key: string): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeStorageMap(key: string, value: Record<string, boolean>) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+function readStorageStringMap(key: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeStorageStringMap(key: string, value: Record<string, string>) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export type SidebarScope = ReturnType<typeof createSidebarScope>;
+export function createSidebarScope(
+  host: PierWebPluginHost,
+  getWorkspace: () => MatterWorkspaceSnapshot | undefined,
+  refresh: () => void,
+) {
+  let revision = host.getState().catalogRevision;
+  // Persistent sidebar scope, coordinator read cursors, and per-scope last-opened session memory
+  let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
+  let drillMatterId = readStorageString(DRILL_STORAGE_KEY);
+  const coordReadAt: Record<string, string> = readStorageStringMap(COORD_READ_STORAGE_KEY);
+  let coordReadVersion = 0;
+  const lastSessionByScope: Record<string, string> =
+    readStorageStringMap(LAST_SESSION_BY_SCOPE_KEY);
+  let selectionInitialized = false;
+  let lastSyncedSessionId = host.getState().selectedSessionId ?? '';
+
+  function syncCoordReadCursors(explicitReadSessionId?: string): boolean {
+    const workspace = getWorkspace();
+    if (!workspace) return false;
+    const m = model(workspace);
+    const state = host.getState();
+    const sessionById = new Map(state.sessions.map((s) => [s.id, s]));
+    const visibleNow = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const activeSelected = visibleNow ? (state.selectedSessionId ?? '') : '';
+    let changed = false;
+    for (const b of m.bindingBySession.values()) {
+      if (b.role !== 'coordinator') continue;
+      const session = sessionById.get(b.sessionId);
+      const existing = coordReadAt[b.sessionId];
+      // Initialize baseline on first sight so pre-existing coordinators do not flash blue dots on upgrade.
+      if (!existing) {
+        const baseline = b.lastReplyAt || session?.updatedAt || b.updatedAt;
+        if (baseline) {
+          coordReadAt[b.sessionId] = baseline;
+          changed = true;
+        }
+        continue;
+      }
+      if (
+        (b.sessionId === activeSelected || b.sessionId === explicitReadSessionId) &&
+        b.lastReplyAt &&
+        compareMatterTimestamps(b.lastReplyAt, existing) > 0
+      ) {
+        coordReadAt[b.sessionId] = b.lastReplyAt;
+        changed = true;
+      }
+    }
+    if (changed) {
+      coordReadVersion += 1;
+      writeStorageStringMap(COORD_READ_STORAGE_KEY, coordReadAt);
+    }
+    return changed;
+  }
+
+  function markCoordinatorRead(sessionId: string) {
+    if (syncCoordReadCursors(sessionId)) {
+      host.invalidate();
+    }
+  }
+
+  function recordSessionForScope(sessionId: string) {
+    const workspace = getWorkspace();
+    if (!sessionId || !workspace) return;
+    const m = model(workspace);
+    const binding = m.bindingBySession.get(sessionId);
+    let changed = false;
+    if (binding) {
+      for (const anc of getMatterAncestors(m, binding.matterId)) {
+        if (lastSessionByScope[anc.id] !== sessionId) {
+          lastSessionByScope[anc.id] = sessionId;
+          changed = true;
+        }
+      }
+    } else if (host.getState().sessions.some((s) => s.id === sessionId)) {
+      if (lastSessionByScope[STANDALONE_SCOPE] !== sessionId) {
+        lastSessionByScope[STANDALONE_SCOPE] = sessionId;
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeStorageStringMap(LAST_SESSION_BY_SCOPE_KEY, lastSessionByScope);
+    }
+  }
+
+  function resolveAutoSessionForTarget(
+    m: MatterModel,
+    targetScope: string,
+    sessions: readonly Session[],
+  ): string | undefined {
+    const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    if (targetScope === STANDALONE_SCOPE) {
+      const rememberedId = lastSessionByScope[STANDALONE_SCOPE];
+      if (rememberedId && sessionById.has(rememberedId) && !m.bindingBySession.has(rememberedId)) {
+        return rememberedId;
+      }
+      const standalones = sessions
+        .filter((s) => !m.bindingBySession.has(s.id))
+        .sort(
+          (a, b) =>
+            compareMatterTimestamps(b.updatedAt ?? '', a.updatedAt ?? '') ||
+            a.id.localeCompare(b.id),
+        );
+      return standalones[0]?.id;
+    }
+    if (!m.matterById.has(targetScope)) return undefined;
+    const subtree = collectActiveSubtreeIds(m, targetScope);
+    // 1. Restore last opened session if still in this matter's active subtree and not archived.
+    const rememberedId = lastSessionByScope[targetScope];
+    if (rememberedId) {
+      const rememberedBinding = m.bindingBySession.get(rememberedId);
+      if (
+        rememberedBinding &&
+        subtree.has(rememberedBinding.matterId) &&
+        rememberedBinding.workState !== 'archived' &&
+        sessionById.has(rememberedId)
+      ) {
+        return rememberedId;
+      }
+    }
+    const candidates: Array<{ binding: MatterSessionBinding; session: Session }> = [];
+    for (const mid of subtree) {
+      for (const b of m.bindingsByMatter.get(mid) ?? []) {
+        if (b.workState === 'archived') continue;
+        const s = sessionById.get(b.sessionId);
+        if (s) candidates.push({ binding: b, session: s });
+      }
+    }
+    if (candidates.length === 0) return undefined;
+    // 2. Fallback to the most recently active unarchived coordinator (lastReplyAt || updatedAt desc).
+    const coordinators = candidates
+      .filter((c) => c.binding.role === 'coordinator')
+      .sort(
+        (a, b) =>
+          compareMatterTimestamps(
+            b.binding.lastReplyAt || b.session.updatedAt || '',
+            a.binding.lastReplyAt || a.session.updatedAt || '',
+          ) || a.session.id.localeCompare(b.session.id),
+      );
+    if (coordinators.length > 0) return coordinators[0].session.id;
+    // 3. Fallback to the most recently active unarchived member session.
+    const members = [...candidates].sort((a, b) => {
+      const aActive = a.binding.workState === 'active' ? 1 : 0;
+      const bActive = b.binding.workState === 'active' ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return (
+        compareMatterTimestamps(b.session.updatedAt ?? '', a.session.updatedAt ?? '') ||
+        a.session.id.localeCompare(b.session.id)
+      );
+    });
+    return members[0]?.session.id;
+  }
+
+  function setScope(nextScope: string, nextDrill = '', options?: { autoSelect?: boolean }) {
+    focusedScope = nextScope;
+    drillMatterId = nextDrill;
+    writeStorageString(SCOPE_STORAGE_KEY, nextScope);
+    writeStorageString(DRILL_STORAGE_KEY, nextDrill);
+    const workspace = getWorkspace();
+    if (options?.autoSelect && workspace && nextScope !== COORDINATORS_SCOPE) {
+      const isSplitPane = typeof window === 'undefined' || window.innerWidth > 760;
+      if (isSplitPane) {
+        const targetKey = nextDrill || nextScope;
+        const m = model(workspace);
+        const state = host.getState();
+        const pickedId = resolveAutoSessionForTarget(m, targetKey, state.sessions);
+        if (pickedId) {
+          selectionInitialized = true;
+          lastSyncedSessionId = pickedId;
+          recordSessionForScope(pickedId);
+          syncCoordReadCursors(pickedId);
+          if (pickedId !== state.selectedSessionId) {
+            host.selectSession(pickedId);
+          }
+        }
+      }
+    }
+    host.invalidate();
+  }
+
+  function resolveEffectiveScope(
+    m: MatterModel,
+    allSessions: readonly Session[],
+    selectedSessionId?: string,
+    dismissals?: Readonly<Record<string, string>>,
+  ): string {
+    const roots = m.childrenByParent.get('__root__') ?? [];
+    if (roots.length === 0) return STANDALONE_SCOPE;
+    if (focusedScope === STANDALONE_SCOPE) return STANDALONE_SCOPE;
+    if (focusedScope === COORDINATORS_SCOPE) return COORDINATORS_SCOPE;
+    if (focusedScope && m.matterById.has(focusedScope)) {
+      return findRootMatterId(m, focusedScope) ?? roots[0].id;
+    }
+    const sessionMap = new Map(allSessions.map((s) => [s.id, s]));
+    const attentionRoot = roots.find(
+      (r) => computeSubtreeStats(m, r.id, sessionMap, dismissals).needsHuman > 0,
+    );
+    if (attentionRoot) return attentionRoot.id;
+    if (selectedSessionId) {
+      const b = m.bindingBySession.get(selectedSessionId);
+      if (b) {
+        const rootId = findRootMatterId(m, b.matterId);
+        if (rootId) return rootId;
+      }
+    }
+    return roots[0].id;
+  }
+
+  function focusCreated(result: BootstrapMatterResult) {
+    const latestWorkspace = getWorkspace();
+    let rootId = result.matter.id;
+    let drill = '';
+    if (latestWorkspace) {
+      const m = model(latestWorkspace);
+      const resolvedRoot = findRootMatterId(m, result.matter.id);
+      if (resolvedRoot) {
+        rootId = resolvedRoot;
+        drill = result.matter.id === resolvedRoot ? '' : result.matter.id;
+      }
+    }
+    setScope(rootId, drill);
+    if (result.coordinatorSessionId) {
+      selectionInitialized = true;
+      lastSyncedSessionId = result.coordinatorSessionId;
+      recordSessionForScope(result.coordinatorSessionId);
+      syncCoordReadCursors(result.coordinatorSessionId);
+      host.selectSession(result.coordinatorSessionId);
+    }
+    host.invalidate();
+  }
+  host.subscribe(() => {
+    const state = host.getState();
+    if (state.catalogRevision !== revision) {
+      revision = state.catalogRevision;
+      refresh();
+    }
+    const workspace = getWorkspace();
+    const nextSelected = state.selectedSessionId ?? '';
+    if (!nextSelected) {
+      lastSyncedSessionId = '';
+      if (workspace && syncCoordReadCursors()) {
+        host.invalidate();
+      }
+      return;
+    }
+    if (!selectionInitialized) {
+      selectionInitialized = true;
+      lastSyncedSessionId = nextSelected;
+      if (workspace) {
+        recordSessionForScope(nextSelected);
+        if (syncCoordReadCursors()) host.invalidate();
+      }
+      return;
+    }
+    if (nextSelected !== lastSyncedSessionId && workspace) {
+      lastSyncedSessionId = nextSelected;
+      recordSessionForScope(nextSelected);
+      const cursorChanged = syncCoordReadCursors(nextSelected);
+      const m = model(workspace);
+      if ((m.childrenByParent.get('__root__')?.length ?? 0) === 0) {
+        if (cursorChanged) host.invalidate();
+        return;
+      }
+      const binding = m.bindingBySession.get(nextSelected);
+      if (binding) {
+        if (
+          focusedScope === COORDINATORS_SCOPE &&
+          binding.role === 'coordinator' &&
+          binding.workState !== 'archived'
+        ) {
+          if (cursorChanged) host.invalidate();
+          return;
+        }
+        const rootId = findRootMatterId(m, binding.matterId);
+        const insideDrillSubtree =
+          !!drillMatterId && collectActiveSubtreeIds(m, drillMatterId).has(binding.matterId);
+        if (rootId && (focusedScope !== rootId || (drillMatterId && !insideDrillSubtree))) {
+          setScope(rootId, '');
+          return;
+        }
+      } else if (state.sessions.some((s) => s.id === nextSelected)) {
+        if (focusedScope !== STANDALONE_SCOPE) {
+          setScope(STANDALONE_SCOPE, '');
+          return;
+        }
+      }
+      if (cursorChanged) host.invalidate();
+      return;
+    }
+    if (workspace) {
+      recordSessionForScope(nextSelected);
+      if (syncCoordReadCursors()) host.invalidate();
+    }
+  });
+
+  return {
+    setScope,
+    focusCreated,
+    syncCoordReadCursors,
+    markCoordinatorRead,
+    recordSessionForScope,
+    resolveEffectiveScope,
+    get drillMatterId() {
+      return drillMatterId;
+    },
+    coordReadAt,
+    get coordReadVersion() {
+      return coordReadVersion;
+    },
+  };
+}
