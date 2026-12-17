@@ -80,7 +80,7 @@ jobs:
       - run: pnpm format:check
       - run: pnpm build
       - run: pnpm build:pages
-      - name: Pack all 15 distribution tarballs
+      - name: Pack all 16 distribution tarballs
         env:
           PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
         run: pnpm pack:distribution

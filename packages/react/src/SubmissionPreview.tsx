@@ -24,7 +24,7 @@ export function SubmissionPreview({
   accepted,
 }: SubmissionPreviewProps) {
   return (
-    <div data-pier-ui="" data-testid="submission-preview">
+    <div data-pier-ui="" className="flow-submission-preview" data-testid="submission-preview">
       <UserBubble
         messages={[{ id: 'submission:' + requestId, role: 'user', text, at }]}
         attachments={attachments}

@@ -1245,6 +1245,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+:where([data-pier-ui]).flow-submission-preview {
+  margin-top: 32px;
+}
+:where([data-pier-ui]).flow-submission-preview:first-child {
+  margin-top: 0;
+}
 :where([data-pier-ui]) .flow-submission-status {
   color: #737b89;
   font-size: 12px;
