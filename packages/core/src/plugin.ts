@@ -123,6 +123,7 @@ export interface PierDevicePluginDescriptor {
   streams?: readonly string[];
 }
 export interface PierDeviceCapabilities {
+  chunkedRpc?: boolean;
   pluginCall?: boolean;
   deviceStream?: boolean;
   historyWindows?: boolean;

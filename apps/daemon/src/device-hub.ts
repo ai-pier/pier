@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { channel } from 'node:diagnostics_channel';
-import type { MessageConnection } from 'vscode-jsonrpc/node';
+import { CancellationTokenSource, type MessageConnection } from 'vscode-jsonrpc/node';
 import {
   agentIdPattern,
   PierError,
@@ -148,16 +148,11 @@ export class DeviceHub {
     const link = this.links.get(id);
     if (!link?.ready) return {};
     return {
+      ...link.capabilities,
       ...(link.historyWindows !== undefined && { historyWindows: link.historyWindows }),
       ...(link.lazyToolBodies !== undefined && { lazyToolBodies: link.lazyToolBodies }),
       ...(link.creationControls !== undefined && { creationControls: link.creationControls }),
       ...(link.artifacts !== undefined && { artifacts: link.artifacts }),
-      ...(link.capabilities?.pluginCall !== undefined && {
-        pluginCall: link.capabilities.pluginCall,
-      }),
-      ...(link.capabilities?.deviceStream !== undefined && {
-        deviceStream: link.capabilities.deviceStream,
-      }),
     };
   }
   onDeviceDisconnect(listener: (deviceId: string) => void): () => void {
@@ -364,6 +359,13 @@ export class DeviceHub {
         .parse(await rpc.sendRequest('identity', {}));
       if (hello.deviceId !== id || hello.hubId !== this.store.id)
         throw new Error('identity mismatch');
+      // Legacy nodes require identity({}) with no extra keys. Confirm support
+      // only with advertising nodes, before even the initial list response.
+      if (hello.capabilities?.chunkedRpc) {
+        stage = 'capabilities';
+        await rpc.sendNotification('capabilities', { chunkedRpc: true });
+        rpc.enableChunkedRpc();
+      }
       if (hello.platform || hello.nodeVersion) {
         await this.store.updateMetadata(id, {
           platform: hello.platform,
@@ -386,10 +388,9 @@ export class DeviceHub {
         ...(plugin.streams && { streams: [...plugin.streams] }),
       }));
       link.capabilities = {
-        ...(hello.historyWindows !== undefined && { historyWindows: hello.historyWindows }),
-        ...(hello.lazyToolBodies !== undefined && { lazyToolBodies: hello.lazyToolBodies }),
-        ...(hello.creationControls !== undefined && { creationControls: hello.creationControls }),
-        ...(hello.artifacts !== undefined && { artifacts: hello.artifacts }),
+        ...(hello.capabilities?.chunkedRpc !== undefined && {
+          chunkedRpc: hello.capabilities.chunkedRpc,
+        }),
         ...(hello.capabilities?.pluginCall !== undefined && {
           pluginCall: hello.capabilities.pluginCall,
         }),
@@ -510,12 +511,17 @@ export class DeviceHub {
     if (input.signal?.aborted) {
       throw new PierError('plugin_call_aborted', '跨设备插件调用已取消。', 499);
     }
-    const rpcPromise = link.rpc.sendRequest<T>('plugin.call', {
-      pluginId: input.pluginId,
-      callerPluginId: input.callerPluginId,
-      method: input.method,
-      ...(input.params !== undefined && { params: input.params }),
-    });
+    const cancellation = new CancellationTokenSource();
+    const rpcPromise = link.rpc.sendRequest<T>(
+      'plugin.call',
+      {
+        pluginId: input.pluginId,
+        callerPluginId: input.callerPluginId,
+        method: input.method,
+        ...(input.params !== undefined && { params: input.params }),
+      },
+      cancellation.token,
+    );
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
     try {
@@ -548,6 +554,8 @@ export class DeviceHub {
         });
       });
     } finally {
+      cancellation.cancel();
+      cancellation.dispose();
       if (timer) clearTimeout(timer);
       if (onAbort && input.signal) input.signal.removeEventListener('abort', onAbort);
     }
