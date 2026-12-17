@@ -4,6 +4,7 @@ import { EventSource } from 'eventsource';
 export {
   FAILED_ATTENTION_WINDOW_MS,
   attentionEventStamp,
+  canArchiveSession,
   computeSessionAttention,
   extractMentionDigest,
   formatMentionEnvelope,
@@ -90,6 +91,7 @@ import type {
   TurnDelivery,
   RuntimeSource,
   PermissionMode,
+  SessionArchiveResult,
   SessionArtifact,
   SessionGrantSummary,
   SessionList,
@@ -135,6 +137,7 @@ export type {
   LiveVersion,
   Receipt,
   Session,
+  SessionArchiveResult,
   SessionList,
   SessionRenameResult,
   RuntimeSource,
@@ -796,6 +799,18 @@ export class PierClient {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title }),
+    });
+  }
+  setSessionArchived(
+    sessionId: string,
+    archived: boolean,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SessionArchiveResult> {
+    return this.request<SessionArchiveResult>('/api/sessions/' + encodeURIComponent(sessionId), {
+      signal: options.signal,
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived }),
     });
   }
   revokeDevice(id: string) {

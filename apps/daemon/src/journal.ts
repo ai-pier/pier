@@ -51,6 +51,9 @@ import {
   prepareSessionGrant,
   removeAttentionDismissals,
   resolveRecalledEntry,
+  sessionArchiveKey,
+  sessionArchiveKeyBounds,
+  sessionIdFromArchiveKey,
   SHARE_TOKEN_LIFETIME_MS,
   TOKEN_43_REGEX,
   UNCONFIRMED_DELIVERY_ERROR,
@@ -576,6 +579,36 @@ export class SendJournal {
       out.set(row.session_id, row.title);
     }
     return out;
+  }
+
+  setSessionArchived(sessionId: string, archived: boolean, scope?: string): boolean {
+    const key = sessionArchiveKey(sessionId, scope);
+    if (archived) {
+      this.db
+        .prepare('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)')
+        .run(key, new Date().toISOString());
+    } else {
+      this.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+    }
+    return archived;
+  }
+
+  isSessionArchived(sessionId: string, scope?: string): boolean {
+    const key = sessionArchiveKey(sessionId, scope);
+    return Boolean(this.db.prepare('SELECT 1 FROM settings WHERE key=?').get(key));
+  }
+
+  archivedSessionIds(scope?: string): Set<string> {
+    const { prefix, upperBound } = sessionArchiveKeyBounds(scope);
+    const rows = this.db
+      .prepare('SELECT key FROM settings WHERE key >= ? AND key < ?')
+      .all(prefix, upperBound) as Array<{ key: string }>;
+    const ids = new Set<string>();
+    for (const { key } of rows) {
+      const id = sessionIdFromArchiveKey(key, prefix);
+      if (id) ids.add(id);
+    }
+    return ids;
   }
 
   issueAccessLink() {

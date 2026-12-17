@@ -128,9 +128,15 @@ export interface SessionRenameResult {
   title: string;
   customTitle: string | null;
 }
+export interface SessionArchiveResult {
+  sessionId: string;
+  archived: boolean;
+}
 export interface Session extends NativeSession {
   /** User-defined display title override; absent when using the native runtime title. */
   customTitle?: string;
+  /** Whether the current Pier principal archived this session in the sidebar (host-side only; never touches native transcripts). */
+  archived?: boolean;
   /** Pier tool access saved by this session's owning runtime. */
   pierMcp?: PierMcpAccess;
   /** Bound proxy provider profile ID; absent means native runtime default. */
@@ -744,6 +750,7 @@ export {
 export {
   FAILED_ATTENTION_WINDOW_MS,
   attentionEventStamp,
+  canArchiveSession,
   computeSessionAttention,
   isAttentionSession,
   isDismissibleAttention,
@@ -912,6 +919,7 @@ export interface DevicePairRedeemInput {
 export interface SessionStatusSummary {
   sessionId: string;
   found: boolean;
+  archived?: boolean;
   title?: string;
   agent?: Agent;
   cwd?: string;

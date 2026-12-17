@@ -179,6 +179,15 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async allSessionTitles() {
       return journal.allSessionTitles();
     },
+    async setSessionArchived(sessionId, archived, scope) {
+      return journal.setSessionArchived(sessionId, archived, scope);
+    },
+    async isSessionArchived(sessionId, scope) {
+      return journal.isSessionArchived(sessionId, scope);
+    },
+    async archivedSessionIds(scope) {
+      return journal.archivedSessionIds(scope);
+    },
     async issueAccessLink() {
       return journal.issueAccessLink();
     },

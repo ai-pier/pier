@@ -162,6 +162,24 @@ export function normalizeSessionTitleInput(
   return { id, title: normalized };
 }
 
+export function sessionArchiveKeyBounds(scope = 'admin'): { prefix: string; upperBound: string } {
+  const normalizedScope = scope.trim();
+  if (!normalizedScope) throw new PierError('invalid_request', '归档作用域不能为空。', 400);
+  const base = `session-archive:${encodeURIComponent(normalizedScope)}`;
+  return { prefix: `${base}:`, upperBound: `${base};` };
+}
+
+export function sessionArchiveKey(sessionId: string, scope?: string): string {
+  const id = sessionId.trim();
+  if (!id) throw new PierError('invalid_request', '会话标识不能为空。', 400);
+  return sessionArchiveKeyBounds(scope).prefix + id;
+}
+
+export function sessionIdFromArchiveKey(key: string, prefix: string): string | undefined {
+  if (!key.startsWith(prefix)) return undefined;
+  return key.slice(prefix.length).trim() || undefined;
+}
+
 export function mapSessionIsolationRow(row: {
   session_id: string;
   visibility: string;

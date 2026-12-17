@@ -18,6 +18,9 @@ import {
   parseAttentionDismissals,
   removeAttentionDismissals,
   resolveRecalledEntry,
+  sessionArchiveKey,
+  sessionArchiveKeyBounds,
+  sessionIdFromArchiveKey,
   UNCONFIRMED_DELIVERY_ERROR,
   validatePermissionLockInput,
   type JournalSendEntry,
@@ -395,6 +398,42 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       out.set(row.session_id, row.title);
     }
     return out;
+  }
+
+  async setSessionArchived(sessionId: string, archived: boolean, scope?: string): Promise<boolean> {
+    const key = sessionArchiveKey(sessionId, scope);
+    if (archived) {
+      await this.runner.query(
+        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [key, new Date().toISOString()],
+      );
+    } else {
+      await this.runner.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [key]);
+    }
+    return archived;
+  }
+
+  async isSessionArchived(sessionId: string, scope?: string): Promise<boolean> {
+    const res = await this.runner.query(
+      `SELECT 1 FROM ${this.tables.journalSettings} WHERE key = $1`,
+      [sessionArchiveKey(sessionId, scope)],
+    );
+    return res.rows.length > 0;
+  }
+
+  async archivedSessionIds(scope?: string): Promise<Set<string>> {
+    const { prefix } = sessionArchiveKeyBounds(scope);
+    const res = await this.runner.query<{ key: string }>(
+      `SELECT key FROM ${this.tables.journalSettings} WHERE starts_with(key, $1)`,
+      [prefix],
+    );
+    const ids = new Set<string>();
+    for (const { key } of res.rows) {
+      const id = sessionIdFromArchiveKey(key, prefix);
+      if (id) ids.add(id);
+    }
+    return ids;
   }
 
   private async findSend(id: string): Promise<JournalSendEntry | undefined> {

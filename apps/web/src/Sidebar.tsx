@@ -24,6 +24,21 @@ export function Sidebar(props: PierSessionSidebarProps) {
           cache.invalidateQueries({ queryKey: pierKeys.session(id) }),
         ]);
       }}
+      onArchiveSession={
+        props.client.setSessionArchived
+          ? async (id, archived) => {
+              try {
+                await props.client.setSessionArchived!(id, archived);
+              } catch (error) {
+                throw new Error(problem(error), { cause: error });
+              }
+              await Promise.all([
+                cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+                cache.invalidateQueries({ queryKey: pierKeys.session(id) }),
+              ]);
+            }
+          : undefined
+      }
     />
   );
 }

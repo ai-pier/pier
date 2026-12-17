@@ -20,6 +20,7 @@ import serveStatic from '@fastify/static';
 import { replyImageSchema, validateReplyImages } from './reply-images.ts';
 import {
   PierError,
+  canArchiveSession,
   computeSessionAttention,
   historyLimits,
   isPermissionModeWithinCeiling,
@@ -55,6 +56,7 @@ import {
   type ReplySettings,
   type TurnDelivery,
   type Session,
+  type SessionArchiveResult,
   type SessionList,
   type SessionMention,
   type SessionRenameResult,
@@ -407,15 +409,23 @@ const batchSessionStatusSchema = {
     },
   },
 };
-const renameSessionSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['title'],
-  properties: {
-    title: {
-      anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }],
+const patchSessionSchema = {
+  oneOf: [
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['title'],
+      properties: {
+        title: { anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }] },
+      },
     },
-  },
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['archived'],
+      properties: { archived: { type: 'boolean' } },
+    },
+  ],
 };
 async function passwordHash(password: string, salt: string) {
   return new Promise<Buffer>((resolve, reject) => {
@@ -576,6 +586,7 @@ function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail {
   const projectName = detail.session.cwd.split(/[\\/]/).filter(Boolean).pop() ?? detail.session.cwd;
   const {
     customTitle: _omitCustomTitle,
+    archived: _omitArchived,
     pierMcp: _omitMcp,
     device: _omitDevice,
     provider: _omitSessionProvider,
@@ -827,7 +838,12 @@ export function buildServer({
       'x-pier-internal-secret': internalAgentSecret,
       'x-pier-agent-tool': '1',
     };
-    if (!principal || principal.role === 'admin') return { headers: baseHeaders };
+    if (
+      !principal ||
+      (principal.role === 'admin' && principal.id === 'admin' && principal.metadata === undefined)
+    ) {
+      return { headers: baseHeaders };
+    }
     const nonce = randomBytes(16).toString('base64url');
     internalPrincipals.set(nonce, principal);
     return {
@@ -1500,15 +1516,21 @@ export function buildServer({
     };
   }
 
-  async function annotateSingleSession(sessionId: string, session: Session): Promise<Session> {
-    const [meta, lock, customTitle] = await Promise.all([
+  async function annotateSingleSession(
+    sessionId: string,
+    session: Session,
+    archiveScope?: string,
+  ): Promise<Session> {
+    const [meta, lock, customTitle, archived] = await Promise.all([
       journal.sessionIsolation(sessionId),
       journal.sessionPermissionLock(sessionId),
       journal.sessionTitle(sessionId),
+      archiveScope !== undefined && journal.isSessionArchived(sessionId, archiveScope),
     ]);
-    if (!meta && !lock && customTitle === undefined) return session;
+    if (!meta && !lock && customTitle === undefined && !archived) return session;
     return {
       ...session,
+      ...(archived && { archived: true }),
       ...(customTitle !== undefined && { title: customTitle, customTitle }),
       ...(meta && { visibility: meta.visibility }),
       ...(meta?.ephemeral && { ephemeral: true }),
@@ -1516,10 +1538,14 @@ export function buildServer({
     };
   }
 
-  async function withRememberedPermission(sessionId: string, detail: Detail): Promise<Detail> {
+  async function withRememberedPermission(
+    sessionId: string,
+    detail: Detail,
+    archiveScope?: string,
+  ): Promise<Detail> {
     const [replySelection, session] = await Promise.all([
       applyRememberedPermissionMode(sessionId, detail.replySelection),
-      annotateSingleSession(sessionId, detail.session),
+      annotateSingleSession(sessionId, detail.session, archiveScope),
     ]);
     if (replySelection === detail.replySelection && session === detail.session) return detail;
     return { ...detail, replySelection, session };
@@ -2284,6 +2310,20 @@ export function buildServer({
   const shareGrants = new WeakMap<object, ShareGrant & { token: string }>();
   const principals = new WeakMap<object, HubPrincipal>();
   const assetScopedRequests = new WeakSet<object>();
+  function archiveScopeForPrincipal(principal?: HubPrincipal): string {
+    if (!principal) return 'admin';
+    if (principal.role === 'admin' && principal.id === 'admin') return 'admin';
+    return `${principal.role}:${principal.id}`;
+  }
+  async function detailForRequest(req: FastifyRequest, detail: Detail) {
+    const grant = shareGrants.get(req);
+    const annotated = await withRememberedPermission(
+      detail.session.id,
+      detail,
+      grant ? undefined : archiveScopeForPrincipal(principals.get(req)),
+    );
+    return grant ? sanitizeSharedDetail(annotated, grant) : annotated;
+  }
   function requireAdmin(req: object) {
     if (principals.get(req)?.role !== 'admin') {
       throw new PierError('forbidden', '此操作仅限工作区管理员执行。', 403);
@@ -2314,10 +2354,15 @@ export function buildServer({
   async function filterCatalogForPrincipal<T extends SessionList>(
     list: T,
     principal?: HubPrincipal,
-    options: { includeHidden?: boolean } = {},
+    options: { includeHidden?: boolean; archivedIds?: ReadonlySet<string> } = {},
   ): Promise<T> {
     const includeHidden = options.includeHidden === true;
-    const annotatedSessions = list.sessions;
+    const archivedIds =
+      options.archivedIds ??
+      (await journal.archivedSessionIds(archiveScopeForPrincipal(principal)));
+    const annotatedSessions = archivedIds.size
+      ? list.sessions.map((s) => (archivedIds.has(s.id) ? { ...s, archived: true } : s))
+      : list.sessions;
     if (!principal || principal.role === 'admin') {
       const visibleSessions = includeHidden
         ? annotatedSessions
@@ -2817,7 +2862,12 @@ export function buildServer({
         'x-pier-internal-secret': internalAgentSecret,
         'x-pier-agent-tool': '1',
       };
-      if (!principal || principal.role === 'admin') return { headers: baseHeaders };
+      if (
+        !principal ||
+        (principal.role === 'admin' && principal.id === 'admin' && principal.metadata === undefined)
+      ) {
+        return { headers: baseHeaders };
+      }
       const nonce = randomBytes(16).toString('base64url');
       internalPrincipals.set(nonce, principal);
       return {
@@ -3159,7 +3209,10 @@ export function buildServer({
         async (req): Promise<AttentionSnapshot> => {
           const principal = principals.get(req);
           const scope = principal?.id ?? 'admin';
-          const dismissals = await journal.attentionDismissals(scope);
+          const [dismissals, archivedIds] = await Promise.all([
+            journal.attentionDismissals(scope),
+            journal.archivedSessionIds(archiveScopeForPrincipal(principal)),
+          ]);
           const requestedIds =
             req.query.sessionIds !== undefined
               ? req.query.sessionIds
@@ -3169,7 +3222,8 @@ export function buildServer({
                   .slice(0, 500)
               : undefined;
           const rawCatalog = await directory.read();
-          let visibleSessions = (await filterCatalogForPrincipal(rawCatalog, principal)).sessions;
+          const visible = await filterCatalogForPrincipal(rawCatalog, principal, { archivedIds });
+          let visibleSessions = visible.sessions;
           if (principal?.role === 'user' && requestedIds?.length && policy?.authorizeSession) {
             const visibleSet = new Set(visibleSessions.map((s) => s.id));
             const byId = new Map(rawCatalog.sessions.map((s) => [s.id, s]));
@@ -3180,7 +3234,7 @@ export function buildServer({
               if (!candidate) continue;
               try {
                 await authorizePrincipalSession(principal, 'read', id, req);
-                extras.push(candidate);
+                extras.push(archivedIds.has(id) ? { ...candidate, archived: true } : candidate);
               } catch {
                 /* Unauthorized session remains invisible. */
               }
@@ -3819,11 +3873,7 @@ export function buildServer({
               }))
             : [],
         async () => !!(await hub?.store.joined()),
-        async (req, detail) => {
-          const annotated = await withRememberedPermission(detail.session.id, detail);
-          const grant = shareGrants.get(req);
-          return grant ? sanitizeSharedDetail(annotated, grant) : annotated;
-        },
+        detailForRequest,
         (req) => {
           const principal = principals.get(req);
           if (!principal || principal.role === 'admin') {
@@ -3962,7 +4012,7 @@ export function buildServer({
           return node.callAgentTool(call);
         }
         const principal = principals.get(req);
-        return executeAgentTool(call, principal?.role === 'user' ? { principal } : undefined);
+        return executeAgentTool(call, principal ? { principal } : undefined);
       }
       api.get<{ Params: { agent: Agent } }>(
         '/sources/:agent/creation-capabilities',
@@ -4110,7 +4160,10 @@ export function buildServer({
         },
         async (req): Promise<{ statuses: SessionStatusSummary[] }> => {
           const principal = principals.get(req);
-          const catalog = await directory.read();
+          const [catalog, archivedIds] = await Promise.all([
+            directory.read(),
+            journal.archivedSessionIds(archiveScopeForPrincipal(principal)),
+          ]);
           const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
           const statuses: SessionStatusSummary[] = [];
           for (const id of req.body.sessionIds) {
@@ -4138,6 +4191,7 @@ export function buildServer({
               cwd: found.cwd,
               updatedAt: found.updatedAt,
               activity: found.activity,
+              ...(archivedIds.has(id) && { archived: true }),
               ...(meta && { visibility: meta.visibility }),
               ...(meta?.ephemeral && { ephemeral: true }),
               ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
@@ -4337,12 +4391,10 @@ export function buildServer({
             recentTurns: req.query.turns ? Number(req.query.turns) : undefined,
             toolBodies: req.query.toolBodies,
           };
-          const rawDetail = await withRememberedPermission(
-            req.params.id,
+          const detail = await detailForRequest(
+            req,
             await events.read(req.params.id, () => service.read(req.params.id, options)),
           );
-          const grant = shareGrants.get(req);
-          const detail = grant ? sanitizeSharedDetail(rawDetail, grant) : rawDetail;
           req.log.debug(
             {
               agent: detail.session.agent,
@@ -4357,15 +4409,37 @@ export function buildServer({
           return detail;
         },
       );
-      api.patch<{ Params: { id: string }; Body: { title: string | null } }>(
+      api.patch<{ Params: { id: string }; Body: { title: string | null } | { archived: boolean } }>(
         '/sessions/:id',
         {
           bodyLimit: 8192,
-          schema: { params, body: renameSessionSchema },
+          schema: { params, body: patchSessionSchema },
         },
-        async (req): Promise<SessionRenameResult> => {
+        async (req): Promise<SessionRenameResult | SessionArchiveResult> => {
           if (shareGrants.has(req)) {
             throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+          }
+          if ('archived' in req.body) {
+            const sessionId = req.params.id;
+            const scope = archiveScopeForPrincipal(principals.get(req));
+            if (req.body.archived) {
+              const detail = await service.read(sessionId, {
+                recentTurns: 1,
+                toolBodies: 'on-demand',
+              });
+              if (!canArchiveSession(detail.session)) {
+                throw new PierError(
+                  'session_active',
+                  '运行中、等待确认或状态未知的会话不能归档。',
+                  409,
+                );
+              }
+            } else {
+              await resolveSessionForRename(sessionId);
+            }
+            const archived = await journal.setSessionArchived(sessionId, req.body.archived, scope);
+            await events.notifyDirectoryChange();
+            return { sessionId, archived };
           }
           const target = await resolveSessionForRename(req.params.id);
           const customTitle = await journal.setSessionTitle(req.params.id, req.body.title);
@@ -4567,6 +4641,24 @@ export function buildServer({
               }
             }
           };
+          const restoreArchivedSession = async () => {
+            if (shareGrants.has(req)) return;
+            const scope = archiveScopeForPrincipal(principals.get(req));
+            try {
+              if (await journal.isSessionArchived(req.params.id, scope)) {
+                await journal.setSessionArchived(req.params.id, false, scope);
+                await events.notifyDirectoryChange();
+              }
+            } catch (err) {
+              req.log.warn(
+                {
+                  session: req.params.id,
+                  code: err instanceof PierError ? err.code : 'archive_restore_failed',
+                },
+                'pier.session.archive_restore_failed',
+              );
+            }
+          };
           const effectiveSettings = await enforceMessagePermissionCeiling(
             req.params.id,
             settings,
@@ -4620,6 +4712,7 @@ export function buildServer({
               );
             }
             await commitSendDelivered();
+            await restoreArchivedSession();
             return remoteReceipt;
           }
           if (await hub?.store.operationRoute(requestId))
@@ -4654,6 +4747,7 @@ export function buildServer({
             ),
           );
           await commitSendDelivered();
+          await restoreArchivedSession();
           req.log.info(
             {
               session: req.params.id,

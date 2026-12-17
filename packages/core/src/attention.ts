@@ -93,11 +93,17 @@ export function isSessionAttentionDismissed(
   return stamp >= eventStamp;
 }
 
+export function canArchiveSession(session: Pick<Session, 'activity'>): boolean {
+  const state = session.activity.state;
+  return state === 'idle' || state === 'failed' || state === 'interrupted';
+}
+
 export function isAttentionSession(
-  session: Pick<Session, 'id' | 'activity' | 'updatedAt'>,
+  session: Pick<Session, 'id' | 'activity' | 'updatedAt' | 'archived'>,
   dismissals?: Readonly<Record<string, string>>,
   now = Date.now(),
 ): boolean {
+  if (session.archived && canArchiveSession(session)) return false;
   const state = session.activity.state;
   if (state === 'waiting-approval' || state === 'waiting-input') return true;
   // Manually paused/interrupted turns and stale (>72h) failures stay visible on their own row,

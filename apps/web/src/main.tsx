@@ -1182,6 +1182,7 @@ function Workspace({
                   onDismissAttention={dismissAttention}
                   onRestoreAttention={restoreAttention}
                   allowRename={!demo}
+                  allowArchive={!demo}
                   heading={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
                   footerExtra={demoControls}
                   forcedTriage={forcedTriage}
