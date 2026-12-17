@@ -52,9 +52,9 @@ export function useSidebarModel(
     }
   }, [forcedTriage, onClearForcedTriage]);
   const deviceEntries = useMemo(() => {
-    const map = new Map<string, { name: string; online: boolean }>();
+    const map = new Map<string, NonNullable<Session['device']>>();
     for (const { device: d } of sessions) {
-      if (d) map.set(d.id, { name: d.name, online: d.online });
+      if (d) map.set(d.id, d);
     }
     for (const d of devices) map.set(d.id, d);
     return map;

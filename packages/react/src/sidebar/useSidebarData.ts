@@ -1,5 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { attentionEventStamp, type Session, type SessionList } from '@ai-pier/core';
+import {
+  maintenanceExpiry,
+  attentionEventStamp,
+  type Session,
+  type SessionList,
+} from '@ai-pier/core';
 import type { PierWebState } from '@ai-pier/core/plugin';
 import { createSharedEventStream, type PierWebPluginRuntime } from '@ai-pier/sdk';
 import { formatError } from '../primitives/shared.ts';
@@ -135,7 +140,10 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
         if (/^(session|turn|approval)\./.test(event.type)) schedule();
       },
       {
-        onCatalog: schedule,
+        onCatalog: () => {
+          schedule();
+          void refreshDevices();
+        },
         onReady() {
           setStreamError('');
           schedule();
@@ -152,8 +160,34 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
     };
   }, [client, controlled, stream, reload, refreshDevices, refreshAlerts]);
 
-  const sessions = props.sessions ?? catalog.data?.sessions ?? empty.sessions;
-  const devices = props.devices ?? inventory.data ?? empty.devices;
+  const rawSessions = props.sessions ?? catalog.data?.sessions ?? empty.sessions;
+  const rawDevices = props.devices ?? inventory.data ?? empty.devices;
+  // A lost node cannot announce the end of a lease. Expire all its badges
+  // together, including in a controlled sidebar with no polling owner.
+  const [tick, setTick] = useState(0);
+  const { sessions, devices, nextExpiry } = useMemo(() => {
+    const now = Date.now();
+    let nextExpiry = Infinity;
+    function visible<T extends NonNullable<Session['device']>>(device: T) {
+      if (!device.maintenance) return device;
+      const deadline = maintenanceExpiry(device.maintenance);
+      if (deadline <= now) return { ...device, maintenance: undefined };
+      nextExpiry = Math.min(nextExpiry, deadline);
+      return device;
+    }
+    const sessions = rawSessions.map((session) => {
+      if (!session.device?.maintenance) return session;
+      const device = visible(session.device);
+      return device === session.device ? session : { ...session, device };
+    });
+    const devices = rawDevices.map(visible);
+    return { sessions, devices, nextExpiry };
+  }, [rawSessions, rawDevices, tick]);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => setTick((n) => n + 1), Math.max(0, nextExpiry - Date.now() + 1));
+    return () => clearTimeout(timer);
+  }, [nextExpiry]);
   const dismissals = props.dismissals ?? alerts.data;
   const state = useMemo<PierWebState>(
     () => ({

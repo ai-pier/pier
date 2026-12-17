@@ -246,6 +246,7 @@ export function createPluginBindings({
             role: 'node',
             local: false,
             online: hub.online(d.id),
+            ...(d.maintenance && { maintenance: d.maintenance }),
             ...(d.ownerId && { ownerId: d.ownerId }),
             ...(d.platform && { platform: d.platform }),
             ...(d.nodeVersion && { nodeVersion: d.nodeVersion }),

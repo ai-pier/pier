@@ -29,7 +29,6 @@ type EventRow = {
 export class PostgresEventStorage extends PostgresEventObserverStorage implements EventStorage {
   private _epoch?: string;
   private collectorRunning = false;
-  private closed = false;
 
   constructor(runner: PgRunner, tables: PostgresEventTableNames) {
     super(runner, tables);

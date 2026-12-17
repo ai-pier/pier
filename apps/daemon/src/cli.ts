@@ -1,3 +1,4 @@
+import { readUpgrade } from './upgrade-state.ts';
 import {
   ensurePluginDataDir,
   loadPluginHost,
@@ -30,7 +31,7 @@ import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhoo
 import { createTailscaleOriginSuggester } from './tailscale.ts';
 
 import { warnPluginFailures } from './cli-options.ts';
-import { registerWorkspaceCommands } from './cli-workspace.ts';
+import { registerWorkspaceCommands, reportOfflineMaintenance } from './cli-workspace.ts';
 import { registerSessionsCommands } from './cli-sessions.ts';
 import { registerProvidersCommands } from './cli-providers.ts';
 import { registerSharingCommands } from './cli-sharing.ts';
@@ -89,8 +90,9 @@ export type CliContext = typeof cli;
 program
   .command(restartCommand, { hidden: true })
   .option('--execute')
+  .option('--read-plan')
   .action((opts: { execute?: boolean }) =>
-    runRestartHandoff(process.argv[1], daemonOptions, !!opts.execute),
+    runRestartHandoff(process.argv[1], daemonOptions, !!opts.execute, cliVersion),
   );
 program
   .command('serve')
@@ -179,17 +181,33 @@ program
         if (shuttingDown) return;
         shuttingDown = true;
         control?.close();
+        const timeout = setTimeout(() => {
+          app.log.error({ signal }, 'pier.shutdown.timeout');
+          process.exit(1);
+        }, 7000);
+        const finish = (code: number) => {
+          const drain = () =>
+            process.stdout.write('', () =>
+              process.stderr.write('', () => {
+                clearTimeout(timeout);
+                process.exit(code);
+              }),
+            );
+          if ('flush' in app.log && typeof app.log.flush === 'function') app.log.flush(drain);
+          else drain();
+        };
         app.log.info({ signal }, 'pier.shutdown.start');
         void app.close().then(
           () => {
             app.log.info({ signal }, 'pier.shutdown.complete');
+            finish(0);
           },
           (error) => {
             app.log.error(
               { signal, error: error instanceof Error ? error.message : String(error) },
               'pier.shutdown.failed',
             );
-            process.exitCode = 1;
+            finish(1);
           },
         );
       };
@@ -202,6 +220,8 @@ program
       process.send?.({
         ...(control && { shutdownKey: control.shutdownKey }),
         type: 'pier.ready',
+        version: cliVersion,
+        pluginIssues: pluginLoadFailures.length,
         canJoin: !(await devices.joined()) && (await devices.list()).length === 0,
       });
       app.log.info(
@@ -227,8 +247,10 @@ program
   .command('doctor')
   .description('检查连接和来源发现，不输出对话内容')
   .action(async () => {
+    if (await reportOfflineMaintenance(cli)) return;
     const local = client();
-    const [list, runtimes, pluginDiagnostics] = await Promise.all([
+    const [workspace, list, runtimes, pluginDiagnostics] = await Promise.all([
+      local.devices(),
       local.list(),
       local.runtimes(),
       local
@@ -241,6 +263,9 @@ program
     const pluginIssues = pluginDiagnostics?.failures ?? [];
     output({
       url: base,
+      upgrade: readUpgrade(config.state),
+      maintenance: workspace.maintenance,
+      devices: workspace.devices,
       runtimes,
       projects: config.roots,
       counts: Object.fromEntries(
@@ -292,6 +317,10 @@ try {
   const firstArg = process.argv[2];
   const skipPluginInit =
     firstArg === restartCommand ||
+    firstArg === 'upgrade' ||
+    firstArg === 'connect' ||
+    firstArg === 'devices' ||
+    firstArg === 'doctor' ||
     (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
     firstArg === 'plugin' ||
     firstArg === 'extension' ||

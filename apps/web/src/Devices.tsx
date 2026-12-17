@@ -1,3 +1,4 @@
+import { maintenanceLabel } from '@ai-pier/core';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
@@ -96,6 +97,9 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
           <p role="alert" className="problem">
             {problem(error)}
           </p>
+        )}
+        {devices.data?.maintenance && (
+          <p role="status">{maintenanceLabel(devices.data.maintenance)}</p>
         )}
         <section className="device-password">
           <h3>远程访问密码</h3>
@@ -258,7 +262,8 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                         ) : (
                           <>
                             <span className="paired-device-name">
-                              {d.name} · {d.online ? '在线' : '离线'}
+                              {d.name} ·{' '}
+                              {maintenanceLabel(d.maintenance) || (d.online ? '在线' : '离线')}
                             </span>
                             <button
                               type="button"

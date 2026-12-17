@@ -1,3 +1,5 @@
+import { localNotice } from './upgrade-state.ts';
+import { type DeviceMaintenance } from '@ai-pier/core';
 import { channel } from 'node:diagnostics_channel';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
 import { PierError } from '@ai-pier/core';
@@ -62,6 +64,13 @@ export class DeviceNode {
   private cursor = 0;
   private catalogRevision = 0;
   private blockedRevision?: number;
+  private maintenanceSupported = false;
+  async announceMaintenance(notice?: DeviceMaintenance) {
+    if (!this.ready || !this.rpc) return 'disconnected';
+    if (!this.maintenanceSupported) return 'unsupported';
+    await this.rpc.sendRequest('device.maintenance', { notice: notice ?? null });
+    return 'acknowledged';
+  }
   private ready = false;
   private agentTools = false;
   private workspaceDiscovery = false;
@@ -378,6 +387,7 @@ export class DeviceNode {
     }
   }
   private handlers(rpc: ReturnType<typeof connection>, hubId: string) {
+    let handshakeNotice: DeviceMaintenance | undefined;
     rpc.onNotification('capabilities', (input: unknown) => {
       const capabilities = deviceCapabilitiesSchema.safeParse(input);
       if (capabilities.success && capabilities.data.chunkedRpc === true) rpc.enableChunkedRpc();
@@ -389,6 +399,7 @@ export class DeviceNode {
           agentTools: z.boolean().optional(),
           workspaceDiscovery: z.boolean().optional(),
           workspaceSessionCreation: z.boolean().optional(),
+          maintenance: z.boolean().optional(),
           deviceStreams: z.boolean().optional(),
         })
         .safeParse(value);
@@ -397,6 +408,7 @@ export class DeviceNode {
         return;
       }
       if (this.rpc === rpc) {
+        this.maintenanceSupported = ready.data.maintenance === true;
         this.ready = true;
         this.blockedRevision = undefined;
         this.agentTools = ready.data.agentTools === true;
@@ -405,12 +417,30 @@ export class DeviceNode {
         this.deviceStreams = ready.data.deviceStreams === true;
         this.setConnectionState('connected');
         this.scheduleEvents(0);
+        // The initial catalog may take longer than the verification window.
+        // Reconcile a transition that happened between identity and ready.
+        if (this.maintenanceSupported) {
+          const publish = async () => {
+            const current = localNotice(this.journal.directory, true);
+            if (current?.at !== handshakeNotice?.at || current?.state !== handshakeNotice?.state)
+              await this.announceMaintenance(current);
+          };
+          void publish().catch((error) =>
+            channel('ai-pier.device.maintenance').publish({
+              deviceId: this.store.id,
+              error: error instanceof Error ? error.name : 'unknown',
+            }),
+          );
+        }
       }
     });
     const serve = deviceRequestHandler(rpc);
     serve('identity', z.object({}).strict(), async () => {
       await this.ensureNodePlugins();
+      const notice = localNotice(this.journal.directory, true);
+      handshakeNotice = notice;
       return {
+        ...(notice && { maintenance: notice }),
         deviceId: this.store.id,
         hubId,
         version: 1,

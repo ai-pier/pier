@@ -1,3 +1,4 @@
+export { maintenanceLabel, type DeviceMaintenance } from '@ai-pier/core';
 export { SubmissionPreview, type SubmissionPreviewProps } from './SubmissionPreview.ts';
 export { submissionObserved } from '@ai-pier/core';
 export {

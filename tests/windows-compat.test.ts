@@ -1,3 +1,4 @@
+import { windowsServeEntry } from '../apps/daemon/src/daemon-owner.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -383,5 +384,40 @@ test(
       ],
       { env, timeout: 60000 },
     );
+  },
+);
+
+test('Windows owner checks preserve quoted Unicode paths and reject extra arguments', () => {
+  const entry = String.raw`C:\Users\测试 用户\ai-pier\cli.js`;
+  assert.equal(windowsServeEntry(`"C:\\Program Files\\node.exe" "${entry}" serve`), entry);
+  assert.equal(windowsServeEntry('node.exe C:\\pier\\cli.js serve'), 'C:\\pier\\cli.js');
+  assert.equal(windowsServeEntry(`node.exe "${entry}" --profile other serve`), undefined);
+  assert.equal(windowsServeEntry(`node.exe "${entry}" serve --other`), undefined);
+});
+
+test(
+  'Windows IPC carries a real upgrade plan through failed activation and verified recovery',
+  { timeout: 45000 },
+  async (t) => {
+    const options = await isolatedDaemon(t);
+    const { stateDir, port } = options;
+    const first = await ensureBackgroundDaemon(entry, options);
+    const candidate = join(stateDir, 'new 版本.mjs');
+    await writeFile(candidate, 'process.exit(17)');
+    const log = openSync(daemonPaths(stateDir).logFile, 'a');
+    try {
+      await assert.rejects(
+        restartWithIpc(entry, options, log, { entry: candidate, version: '9.9.9' }),
+        /已自动回退/,
+      );
+      const state = JSON.parse(await readFile(join(stateDir, 'upgrade-state.json'), 'utf8'));
+      assert.equal(state.phase, 'rolled_back');
+      assert.equal(state.targetVersion, '9.9.9');
+      assert.notEqual(state.activePid, first.pid);
+      assert.equal(state.activePid, readLiveDaemonPid(stateDir));
+      assert.ok(await isLocalDaemonReachable(port));
+    } finally {
+      closeSync(log);
+    }
   },
 );

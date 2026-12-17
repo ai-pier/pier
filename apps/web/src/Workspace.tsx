@@ -3,7 +3,7 @@ import { Activity, useEffect, useMemo, useRef, useState, type ReactNode } from '
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown } from '@ai-pier/react';
-import type { Session, ToolBodyRef } from '@ai-pier/core';
+import { duringMaintenance, maintenanceLabel, type Session, type ToolBodyRef } from '@ai-pier/core';
 import { createPierLifecycle, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
@@ -103,7 +103,7 @@ export function Workspace({
     }),
     [cache, lifecycle],
   );
-  const disconnected = usePierEvents(lifecycle);
+  const { disconnected, maintenance } = usePierEvents(lifecycle);
   const catalog = useQuery(lifecycle.catalogOptions());
   const refreshCatalog = useMutation({
     mutationFn: () => api.refreshCatalog(),
@@ -285,7 +285,7 @@ export function Workspace({
           providerLabels={providerLabels}
           dismissals={dismissals}
           onDismissAttention={dismissAttention}
-          disconnected={disconnected}
+          disconnected={disconnected && !duringMaintenance(maintenance)}
           onRefresh={refresh}
           demo={demo}
           onShare={demo ? undefined : setShareTarget}
@@ -340,6 +340,15 @@ export function Workspace({
         }}
       >
         <div className="app-frame">
+          {maintenance && (!disconnected || duringMaintenance(maintenance)) && (
+            <p role="status" className="connection-note maintenance-note">
+              {disconnected
+                ? isEn
+                  ? 'Upgrading and restarting, reconnecting automatically…'
+                  : '正在升级重启，自动重连中…'
+                : maintenanceLabel(maintenance, isEn)}
+            </p>
+          )}
           {view !== 'settings' && (
             <CommandBar
               view={view}
@@ -441,7 +450,7 @@ export function Workspace({
                       providerLabels={providerLabels}
                       dismissals={dismissals}
                       onDismissAttention={dismissAttention}
-                      disconnected={disconnected}
+                      disconnected={disconnected && !duringMaintenance(maintenance)}
                       onRefresh={refresh}
                       demo={demo}
                       onShare={demo ? undefined : setShareTarget}

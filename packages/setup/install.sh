@@ -321,6 +321,8 @@ if [[ ! -f "$release/$bin_path" ]]; then
   printf '%s\n' '正在安装 Pier…'
   cli_stage=$(mktemp -d "$install_root_path/.pier.XXXXXXXX")
   install_log=$(mktemp "$install_root_path/install.XXXXXXXX.log")
+  # npm searches ancestor directories for a project even after cd. Pin the
+  # install so a parent package.json cannot receive Pier's dependencies.
   if ! (cd -- "$cli_stage" && "$npm_bin" install --prefix "$cli_stage" --cache "$install_root_path/cache" \
       --registry "$registry" --omit=dev --no-audit --no-fund --no-progress --loglevel=error \
       "$cli_package" ${module_packages[@]+"${module_packages[@]}"}) </dev/null >"$install_log" 2>&1; then

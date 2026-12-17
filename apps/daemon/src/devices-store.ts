@@ -93,6 +93,13 @@ export class DevicesStore {
         .some((row) => row.name === 'node_version')
     )
       this.db.exec('ALTER TABLE devices ADD COLUMN node_version TEXT');
+    if (
+      !this.db
+        .prepare('PRAGMA table_info(devices)')
+        .all()
+        .some((row) => row.name === 'maintenance')
+    )
+      this.db.exec('ALTER TABLE devices ADD COLUMN maintenance TEXT');
     this.db.prepare('INSERT OR IGNORE INTO settings VALUES(?,?)').run('device_id', randomUUID());
     this.id = String(
       this.db.prepare('SELECT value FROM settings WHERE key=?').get('device_id')!.value,
@@ -204,6 +211,11 @@ export class DevicesStore {
       .run(JSON.stringify(complete), JSON.stringify(issues), new Date().toISOString(), id);
   }
 
+  setMaintenance(id: string, value?: PairedDevice['maintenance']) {
+    this.db
+      .prepare('UPDATE devices SET maintenance=? WHERE id=?')
+      .run(value ? JSON.stringify(value) : null, id);
+  }
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }) {
     const normalized = normalizeDeviceMetadata(meta);
     if (!normalized) return;
@@ -227,12 +239,12 @@ export class DevicesStore {
     const rows = (ownerId !== undefined
       ? this.db
           .prepare(
-            'SELECT id,name,owner_id,platform,node_version,last_seen,sessions,issues FROM devices WHERE owner_id=? ORDER BY name,id',
+            'SELECT id,name,owner_id,platform,node_version,maintenance,last_seen,sessions,issues FROM devices WHERE owner_id=? ORDER BY name,id',
           )
           .all(ownerId)
       : this.db
           .prepare(
-            'SELECT id,name,owner_id,platform,node_version,last_seen,sessions,issues FROM devices ORDER BY name,id',
+            'SELECT id,name,owner_id,platform,node_version,maintenance,last_seen,sessions,issues FROM devices ORDER BY name,id',
           )
           .all()) as unknown as RawDeviceRow[];
     return rows.map((row) => mapDeviceRow(row));
@@ -241,7 +253,7 @@ export class DevicesStore {
   get(id: string) {
     const row = this.db
       .prepare(
-        'SELECT id,name,owner_id,platform,node_version,last_seen,sessions,issues FROM devices WHERE id=?',
+        'SELECT id,name,owner_id,platform,node_version,maintenance,last_seen,sessions,issues FROM devices WHERE id=?',
       )
       .get(id) as unknown as RawDeviceRow | undefined;
     return row ? mapDeviceRow(row) : undefined;

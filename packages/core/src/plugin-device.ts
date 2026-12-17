@@ -28,6 +28,7 @@ export interface PierPluginDeviceInfo {
   role: 'hub' | 'node';
   local: boolean;
   online: boolean;
+  maintenance?: import('./maintenance.ts').DeviceMaintenance;
   ownerId?: string;
   platform?: string;
   nodeVersion?: string;

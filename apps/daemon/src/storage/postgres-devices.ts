@@ -209,6 +209,12 @@ export class PostgresDevicesStorage implements DevicesStorage {
     });
   }
 
+  async setMaintenance(id: string, value?: PairedDevice['maintenance']) {
+    await this.runner.query(`UPDATE ${this.tables.devices} SET maintenance=$1 WHERE id=$2`, [
+      value ? JSON.stringify(value) : null,
+      id,
+    ]);
+  }
   async updateMetadata(
     id: string,
     meta: { platform?: string; nodeVersion?: string },
@@ -242,14 +248,14 @@ export class PostgresDevicesStorage implements DevicesStorage {
     const res =
       ownerId !== undefined
         ? await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-            `SELECT id, name, owner_id, platform, node_version, last_seen, sessions, issues
+            `SELECT id, name, owner_id, platform, node_version, maintenance, last_seen, sessions, issues
                FROM ${this.tables.devices}
               WHERE owner_id = $1
               ORDER BY name, id`,
             [ownerId],
           )
         : await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-            `SELECT id, name, owner_id, platform, node_version, last_seen, sessions, issues
+            `SELECT id, name, owner_id, platform, node_version, maintenance, last_seen, sessions, issues
                FROM ${this.tables.devices}
               ORDER BY name, id`,
           );
@@ -258,7 +264,7 @@ export class PostgresDevicesStorage implements DevicesStorage {
 
   async get(id: string): Promise<PairedDevice | undefined> {
     const res = await this.runner.query<RawDeviceRow & Record<string, unknown>>(
-      `SELECT id, name, owner_id, platform, node_version, last_seen, sessions, issues
+      `SELECT id, name, owner_id, platform, node_version, maintenance, last_seen, sessions, issues
          FROM ${this.tables.devices}
         WHERE id = $1`,
       [id],

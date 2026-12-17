@@ -5,6 +5,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import { SubmissionPreview, type FileLinkRef, type PierToolBodyLoader } from '@ai-pier/react';
 import {
   historyLimits,
+  maintenanceLabel,
   type Agent,
   type Detail,
   type ParsedSessionMention,
@@ -243,7 +244,8 @@ export function SessionThreadPane({
       )}
       {offline && current && (
         <p role="status" className="connection-note">
-          原设备已离线，当前显示已读取的会话记录。
+          {maintenanceLabel(listed?.device?.maintenance, isEn) || '原设备已离线'}
+          ，当前显示已读取的会话记录。
         </p>
       )}
       <ThreadHeader
@@ -368,7 +370,8 @@ export function SessionThreadPane({
             ? detail.isPending
               ? '正在读取会话…'
               : offline
-                ? '原设备已离线，连接后可读取会话。'
+                ? maintenanceLabel(listed?.device?.maintenance, isEn) ||
+                  '原设备已离线，连接后可读取会话。'
                 : '暂时无法打开这段会话。'
             : '选择一段会话，查看历史和最新进展。'}
         </div>

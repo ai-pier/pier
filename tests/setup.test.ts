@@ -113,6 +113,7 @@ test(
         await readFile(join(data.directory, 'package.json'), 'utf8'),
         '{"name":"parent-fixture","private":true}',
       );
+      await assert.rejects(lstat(join(data.directory, 'node_modules')), { code: 'ENOENT' });
       return { child, closed, output };
     }
 

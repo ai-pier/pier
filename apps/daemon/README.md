@@ -71,6 +71,14 @@ Run `pier --help` for the full command tree. Programmatic Node.js tools can reus
 
 ---
 
+## Managed upgrades
+
+Run `pier upgrade` from an npm global installation, optionally with `--target-version 1.2.3`. For an independently staged build, use `pier upgrade --entry /absolute/path/to/cli.js --target-version 1.2.3`. The latter changes the managed daemon entry and leaves the caller's shell installation alone. Use `pier connect --restart` for a reload of the invoking CLI.
+
+The detached executor serializes changes with daemon control. It keeps one private `upgrade-snapshot` in the state directory, including CLI code, extension manifests and managed packages. Allow disk space for these copies. Pairing, conversation databases and live plugin data stay in place. The executor checks IPC readiness, plugin diagnostics and local HTTP health across a two-second observation window. Failed upgrades return a nonzero exit code even when the previous version is back online. If the executor itself was interrupted, the next `pier connect` or guarded upgrade restores the recorded snapshot first.
+
+`pier doctor` and `pier devices` show the local and remote maintenance notices. A node needs a compatible running daemon and Hub to send a live notice. A maintenance lease lasts 180 seconds and is renewed during installation. The independent `online` flag controls reachability. Recovery summaries remain visible for up to 24 hours. Inspect `upgrade-state.json` for the last transition and `daemon.log` for local details.
+
 ## 中文简介
 
 **AI Pier** 的主命令行、HTTP/SSE/WSS 服务、多设备汇总/采集节点、按需安装的事项插件、stdio MCP 服务（16 个核心工具）、内置 `ai-pier` Agent Skill 与内置 Web 样板间（需要 Node.js `>= 24.12`，开发机默认 Node 20/22 时可先 `nvm install 24 && nvm use 24` 或使用 [`@ai-pier/setup`](../../packages/setup/README.md)）。

@@ -54,6 +54,7 @@ export interface WorkspaceDeviceSummary {
   name: string;
   role: 'center' | 'node';
   online: boolean;
+  maintenance?: import('./maintenance.ts').DeviceMaintenance;
   sessionCount: number;
   creationAgents?: Agent[];
   creationAgentLabels?: Record<string, string>;

@@ -1,3 +1,4 @@
+export { maintenanceLabel, type DeviceMaintenance } from '@ai-pier/core';
 export type { PierPluginSummary, PluginAgentToolDescriptor } from '@ai-pier/core/plugin';
 export {
   FAILED_ATTENTION_WINDOW_MS,

@@ -102,10 +102,7 @@ export class FederatedService extends PierService {
     if (!device) throw new PierError('session_not_found', '设备不存在或已解除配对。', 404);
     return { ...ref, info: device };
   }
-  private decorate(
-    device: { id: string; name: string; lastSeen?: string; issues: SessionList['issues'] },
-    s: Session,
-  ): Session {
+  private decorate(device: import('./storage/types.ts').PairedDevice, s: Session): Session {
     const online = this.hub.online(device.id);
     const sourceUnavailable = device.issues.some((issue) => issue.agent === s.agent);
     return {
@@ -116,6 +113,7 @@ export class FederatedService extends PierService {
         id: device.id,
         name: device.name,
         online,
+        ...(device.maintenance && { maintenance: device.maintenance }),
         ...(sourceUnavailable && { sourceUnavailable: true }),
         ...(device.lastSeen && { lastSeen: device.lastSeen }),
       },

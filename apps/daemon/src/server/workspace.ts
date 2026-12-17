@@ -1,3 +1,4 @@
+import { localNotice } from '../upgrade-state.ts';
 import { hostname } from 'node:os';
 import { sessionImageRoutes } from '../session-images.ts';
 import { eventRoutes } from '../event-stream.ts';
@@ -32,6 +33,7 @@ export function registerWorkspaceRoutes(
     localCreation,
     applyCreatePromptContributors,
     notifySessionCreated,
+    maintenanceListeners,
   }: ServerContext,
 ) {
   eventRoutes(
@@ -69,6 +71,8 @@ export function registerWorkspaceRoutes(
       return false;
     },
     eventBus,
+    maintenanceListeners,
+    () => localNotice(journal.directory),
   );
   sessionImageRoutes(api, service);
   api.get<{ Params: { id: string; key: string } }>(
@@ -145,6 +149,7 @@ export function registerWorkspaceRoutes(
             name: d.name,
             role: 'node' as const,
             online: hub.online(d.id),
+            ...(d.maintenance && { maintenance: d.maintenance }),
             ...creationFields(hub.pierCreationSources(d.id)),
           }))
         : [],
@@ -163,6 +168,7 @@ export function registerWorkspaceRoutes(
                   name: d.name,
                   role: 'node' as const,
                   online: hub.online(d.id),
+                  ...(d.maintenance && { maintenance: d.maintenance }),
                   ...creationFields(hub.pierCreationSources(d.id)),
                 }))
               : [],
@@ -179,6 +185,7 @@ export function registerWorkspaceRoutes(
                 name: d.name,
                 role: 'node' as const,
                 online: hub.online(d.id),
+                ...(d.maintenance && { maintenance: d.maintenance }),
                 ...creationFields(hub.pierCreationSources(d.id)),
               }))
             : [],
