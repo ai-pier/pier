@@ -701,6 +701,7 @@ export type SidebarSessionActionIcon =
   | 'folder'
   | 'more'
   | 'star'
+  | 'pencil'
   | 'logout';
 export interface SidebarSessionAction {
   label: string;

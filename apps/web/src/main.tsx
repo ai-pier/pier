@@ -47,6 +47,7 @@ import { Sidebar } from './Sidebar.tsx';
 import { Devices } from './Devices.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
+import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
@@ -177,6 +178,19 @@ function SessionThreadPane({
   const listed = !forbidden
     ? catalogSessions.find((session) => session.id === selected)
     : undefined;
+  const catalogRevision = catalogData?.catalog?.revision;
+  const syncedCatalogRef = useRef<number | undefined>(catalogRevision);
+  useEffect(() => {
+    if (catalogRevision === undefined || syncedCatalogRef.current === catalogRevision) return;
+    syncedCatalogRef.current = catalogRevision;
+    if (
+      listed &&
+      head &&
+      (listed.title !== head.session.title || listed.customTitle !== head.session.customTitle)
+    ) {
+      void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
+    }
+  }, [cache, catalogRevision, head, lifecycle.keys, listed, selected]);
   const offline = !!(
     listed?.device?.online === false ||
     isDeviceOffline(detail.error) ||
@@ -686,6 +700,10 @@ function Workspace({
     [api, cache, demo, applyPendingDismissals],
   );
   const [shareTarget, setShareTarget] = useState<Session | null>(null);
+  const [renameTarget, setRenameTarget] = useState<Session | null>(null);
+  const activeRenameTarget = renameTarget
+    ? (sessions.find((s) => s.id === renameTarget.id) ?? renameTarget)
+    : null;
   const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
   const [activeSideTabId, setActiveSideTabId] = useState<string>('');
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
@@ -1121,6 +1139,7 @@ function Workspace({
                   attentionError={attentionError}
                   onDismissAttention={dismissAttention}
                   onRestoreAttention={restoreAttention}
+                  onRenameSession={demo ? undefined : setRenameTarget}
                   demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
                   demoControls={demoControls}
                   forcedTriage={forcedTriage}
@@ -1222,6 +1241,15 @@ function Workspace({
 
           {shareTarget && (
             <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
+          )}
+
+          {activeRenameTarget && (
+            <SessionRenameDialog
+              key={activeRenameTarget.id}
+              client={api}
+              session={activeRenameTarget}
+              close={() => setRenameTarget(null)}
+            />
           )}
 
           {showProtocol && <ProtocolDrawer onClose={() => setShowProtocol(false)} />}

@@ -120,7 +120,17 @@ export const sessionVisibilities = ['normal', 'hidden'] as const;
 export type SessionVisibility = (typeof sessionVisibilities)[number];
 /** Source-owned IDs keep their original spelling, including identifiers from existing links. */
 export const nativeIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
+export const sessionTitleLimits = {
+  maxChars: 160,
+} as const;
+export interface SessionRenameResult {
+  sessionId: string;
+  title: string;
+  customTitle: string | null;
+}
 export interface Session extends NativeSession {
+  /** User-defined display title override; absent when using the native runtime title. */
+  customTitle?: string;
   /** Pier tool access saved by this session's owning runtime. */
   pierMcp?: PierMcpAccess;
   /** Bound proxy provider profile ID; absent means native runtime default. */

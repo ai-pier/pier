@@ -45,6 +45,7 @@ import {
   mergeAttentionDismissals,
   normalizeSendFailure,
   normalizeSessionIsolationInput,
+  normalizeSessionTitleInput,
   parseAttentionDismissals,
   PASSWORD_ATTEMPT_WINDOW_MS,
   prepareSessionGrant,
@@ -295,6 +296,11 @@ export class SendJournal {
         delegated_owner_id TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS session_titles (
+        session_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
@@ -536,6 +542,38 @@ export class SendJournal {
     const out = new Map<string, SessionIsolationMetadata>();
     for (const row of rows) {
       out.set(row.session_id, mapSessionIsolationRow(row));
+    }
+    return out;
+  }
+
+  setSessionTitle(sessionId: string, title: string | null): string | null {
+    const normalized = normalizeSessionTitleInput(sessionId, title);
+    if (normalized.title === null) {
+      this.db.prepare('DELETE FROM session_titles WHERE session_id=?').run(normalized.id);
+      return null;
+    }
+    this.db
+      .prepare('INSERT OR REPLACE INTO session_titles(session_id, title, updated_at) VALUES(?,?,?)')
+      .run(normalized.id, normalized.title, new Date().toISOString());
+    return normalized.title;
+  }
+
+  sessionTitle(sessionId: string): string | undefined {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    return this.db.prepare('SELECT title FROM session_titles WHERE session_id=?').get(id)?.title as
+      | string
+      | undefined;
+  }
+
+  allSessionTitles(): Map<string, string> {
+    const rows = this.db.prepare('SELECT session_id, title FROM session_titles').all() as Array<{
+      session_id: string;
+      title: string;
+    }>;
+    const out = new Map<string, string>();
+    for (const row of rows) {
+      out.set(row.session_id, row.title);
     }
     return out;
   }

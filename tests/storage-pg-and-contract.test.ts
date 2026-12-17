@@ -411,6 +411,31 @@ async function runSymmetricStorageContract(
       'bob',
     );
 
+    // Session custom titles: normalize, update, length guard, clear, and persist across restart.
+    assert.equal(await storage.journal.sessionTitle(lockedSessionId), undefined);
+    const savedTitle = await storage.journal.setSessionTitle(
+      lockedSessionId,
+      '  Release\r\n\tChecklist \u0007 v1  ',
+    );
+    assert.equal(savedTitle, 'Release Checklist v1');
+    assert.equal(await storage.journal.sessionTitle(lockedSessionId), 'Release Checklist v1');
+    assert.equal(
+      (await storage.journal.allSessionTitles()).get(lockedSessionId),
+      'Release Checklist v1',
+    );
+    await assert.rejects(
+      () => storage.journal.setSessionTitle(lockedSessionId, 'a'.repeat(161)),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_request',
+    );
+    const secondTitleSession = 'codex.bbbbbbbbbbbbbbbbbbbbbbbb.reset-me';
+    assert.equal(
+      await storage.journal.setSessionTitle(secondTitleSession, 'Temp Title'),
+      'Temp Title',
+    );
+    assert.equal(await storage.journal.setSessionTitle(secondTitleSession, '  \n\t  '), null);
+    assert.equal(await storage.journal.sessionTitle(secondTitleSession), undefined);
+    assert.equal((await storage.journal.allSessionTitles()).has(secondTitleSession), false);
+
     // SessionGrant lifecycle: validation, issue, resolve, list, revoke.
     await assert.rejects(
       () => storage.journal.issueSessionGrant(lockedSessionId, 'read-only', { ttlSeconds: 30 }),
@@ -593,6 +618,13 @@ async function runSymmetricStorageContract(
         (await reopened.journal.sessionIsolation(lockedSessionId))?.delegatedOwnerId,
         'bob',
       );
+      assert.equal(await reopened.journal.sessionTitle(lockedSessionId), 'Release Checklist v1');
+      assert.equal(
+        (await reopened.journal.allSessionTitles()).get(lockedSessionId),
+        'Release Checklist v1',
+      );
+      assert.equal(await reopened.journal.setSessionTitle(lockedSessionId, null), null);
+      assert.equal(await reopened.journal.sessionTitle(lockedSessionId), undefined);
       assert.equal(
         (await reopened.journal.resolveSessionGrant(grant.token))?.grantId,
         grant.grantId,
@@ -658,7 +690,7 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded versions 1 and 2 in the custom schema.
+    // Verify migration ledger recorded versions 1, 2, and 3 in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -667,6 +699,7 @@ test(
       [
         { version: 1, name: '001_phase1_devices_and_journal' },
         { version: 2, name: '002_phase2_events' },
+        { version: 3, name: '003_session_titles' },
       ],
     );
 

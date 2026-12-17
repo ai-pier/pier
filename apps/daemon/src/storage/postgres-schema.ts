@@ -31,6 +31,7 @@ export interface PostgresTableNames {
   readonly sessionPermissions: string;
   readonly sessionPermissionLocks: string;
   readonly sessionIsolation: string;
+  readonly sessionTitles: string;
 }
 
 /**
@@ -86,6 +87,7 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     sessionPermissions: qualifiedTable(schema, 'pier_session_permissions'),
     sessionPermissionLocks: qualifiedTable(schema, 'pier_session_permission_locks'),
     sessionIsolation: qualifiedTable(schema, 'pier_session_isolation'),
+    sessionTitles: qualifiedTable(schema, 'pier_session_titles'),
   };
 }
 
@@ -228,6 +230,20 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 3,
+    name: '003_session_titles',
+    statements(rawSchema: string): readonly string[] {
+      const t = postgresTables(rawSchema);
+      return [
+        `CREATE TABLE IF NOT EXISTS ${t.sessionTitles} (
+          session_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      ];
+    },
+  },
 ];
 
 /**
@@ -261,7 +277,8 @@ export async function runPostgresMigrations(
     const applied = new Set(appliedResult.rows.map((row) => Number(row.version)));
     const newlyApplied: number[] = [];
 
-    for (const migration of migrations) {
+    const ordered = [...migrations].sort((a, b) => a.version - b.version);
+    for (const migration of ordered) {
       if (applied.has(migration.version)) continue;
       for (const statement of migration.statements(schema)) {
         await tx.query(statement);

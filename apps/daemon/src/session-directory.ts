@@ -16,10 +16,17 @@ export class SessionDirectory {
   private readonly events: EventStorage;
   private readonly service: PierService;
   private readonly shutdown: AbortSignal;
-  constructor(events: EventStoreInput, service: PierService, shutdown: AbortSignal) {
+  private readonly annotate?: (list: SessionList) => Promise<SessionList>;
+  constructor(
+    events: EventStoreInput,
+    service: PierService,
+    shutdown: AbortSignal,
+    annotate?: (list: SessionList) => Promise<SessionList>,
+  ) {
     this.events = asEventStorage(events);
     this.service = service;
     this.shutdown = shutdown;
+    this.annotate = annotate;
   }
 
   async local(minimumRequest = 0) {
@@ -66,6 +73,7 @@ export class SessionDirectory {
             this.service as { mergeCatalogAsync: (l: SessionList) => Promise<SessionList> }
           ).mergeCatalogAsync(list)
         : this.service.mergeCatalog(list);
-    return { ...merged, catalog: { revision, observedAt, reconciledAt } };
+    const decorated = this.annotate ? await this.annotate(merged) : merged;
+    return { ...decorated, catalog: { revision, observedAt, reconciledAt } };
   }
 }

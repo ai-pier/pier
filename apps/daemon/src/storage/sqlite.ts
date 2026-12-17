@@ -165,6 +165,15 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async allSessionIsolations() {
       return journal.allSessionIsolations();
     },
+    async setSessionTitle(sessionId, title) {
+      return journal.setSessionTitle(sessionId, title);
+    },
+    async sessionTitle(sessionId) {
+      return journal.sessionTitle(sessionId);
+    },
+    async allSessionTitles() {
+      return journal.allSessionTitles();
+    },
     async issueAccessLink() {
       return journal.issueAccessLink();
     },

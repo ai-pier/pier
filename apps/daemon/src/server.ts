@@ -56,6 +56,7 @@ import {
   type Session,
   type SessionList,
   type SessionMention,
+  type SessionRenameResult,
   type SessionStatusSummary,
   type SessionVisibility,
   type SessionWaitResult,
@@ -398,6 +399,16 @@ const batchSessionStatusSchema = {
     },
   },
 };
+const renameSessionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['title'],
+  properties: {
+    title: {
+      anyOf: [{ type: 'null' }, { type: 'string', maxLength: 2000 }],
+    },
+  },
+};
 async function passwordHash(password: string, salt: string) {
   return new Promise<Buffer>((resolve, reject) => {
     scryptCallback(
@@ -505,6 +516,7 @@ function sessionActionForRoute(
   }
   const sessionId = typeof paramsObj?.id === 'string' ? paramsObj.id : undefined;
   if (!sessionId) return undefined;
+  if (method === 'PATCH' && route === '/api/sessions/:id') return { action: 'manage', sessionId };
   if (sessionReadRoutes.has(route)) return { action: 'read', sessionId };
   if (sessionReplyRoutes.has(route)) return { action: 'reply', sessionId };
   if (sessionManageRoutes.has(route)) return { action: 'manage', sessionId };
@@ -555,6 +567,7 @@ function activityAfterEvent(event: PierEvent, fallback: Activity): Activity {
 function sanitizeSharedDetail(detail: Detail, grant: ShareGrant): Detail {
   const projectName = detail.session.cwd.split(/[\\/]/).filter(Boolean).pop() ?? detail.session.cwd;
   const {
+    customTitle: _omitCustomTitle,
     pierMcp: _omitMcp,
     device: _omitDevice,
     provider: _omitSessionProvider,
@@ -726,7 +739,9 @@ export function buildServer({
   const ownsEventBus = !eventBusInput && !storage?.eventBus;
   const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
   const shutdown = new AbortController();
-  const directory = new SessionDirectory(events, service, shutdown.signal);
+  const directory = new SessionDirectory(events, service, shutdown.signal, (list) =>
+    annotateCatalog(list),
+  );
   const localDeviceId = hub?.store.id ?? hostname();
   const localDeviceName = hub?.store.name ?? hostname();
   const localNodeRuntime = new NodePluginRuntime({
@@ -1307,12 +1322,15 @@ export function buildServer({
     session: Session,
     isolations: ReadonlyMap<string, SessionIsolationMetadata>,
     locks: ReadonlyMap<string, SessionPermissionLock>,
+    titles: ReadonlyMap<string, string>,
   ): Session {
     const meta = isolations.get(session.id);
     const lock = locks.get(session.id);
-    if (!meta && !lock) return session;
+    const customTitle = titles.get(session.id);
+    if (!meta && !lock && customTitle === undefined) return session;
     return {
       ...session,
+      ...(customTitle !== undefined && { title: customTitle, customTitle }),
       ...(meta && { visibility: meta.visibility }),
       ...(meta?.ephemeral && { ephemeral: true }),
       ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
@@ -1320,36 +1338,41 @@ export function buildServer({
   }
 
   async function annotateCatalog<T extends SessionList>(list: T): Promise<T> {
-    const [isolations, locks] = await Promise.all([
+    const [isolations, locks, titles] = await Promise.all([
       journal.allSessionIsolations(),
       journal.allSessionPermissionLocks(),
+      journal.allSessionTitles(),
     ]);
-    if (!isolations.size && !locks.size) return list;
+    if (!isolations.size && !locks.size && !titles.size) return list;
     return {
       ...list,
-      sessions: list.sessions.map((s) => annotateSession(s, isolations, locks)),
+      sessions: list.sessions.map((s) => annotateSession(s, isolations, locks, titles)),
+    };
+  }
+
+  async function annotateSingleSession(sessionId: string, session: Session): Promise<Session> {
+    const [meta, lock, customTitle] = await Promise.all([
+      journal.sessionIsolation(sessionId),
+      journal.sessionPermissionLock(sessionId),
+      journal.sessionTitle(sessionId),
+    ]);
+    if (!meta && !lock && customTitle === undefined) return session;
+    return {
+      ...session,
+      ...(customTitle !== undefined && { title: customTitle, customTitle }),
+      ...(meta && { visibility: meta.visibility }),
+      ...(meta?.ephemeral && { ephemeral: true }),
+      ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
     };
   }
 
   async function withRememberedPermission(sessionId: string, detail: Detail): Promise<Detail> {
-    const replySelection = await applyRememberedPermissionMode(sessionId, detail.replySelection);
-    let next = replySelection !== detail.replySelection ? { ...detail, replySelection } : detail;
-    const [meta, lock] = await Promise.all([
-      journal.sessionIsolation(sessionId),
-      journal.sessionPermissionLock(sessionId),
+    const [replySelection, session] = await Promise.all([
+      applyRememberedPermissionMode(sessionId, detail.replySelection),
+      annotateSingleSession(sessionId, detail.session),
     ]);
-    if (meta || lock) {
-      next = {
-        ...next,
-        session: {
-          ...next.session,
-          ...(meta && { visibility: meta.visibility }),
-          ...(meta?.ephemeral && { ephemeral: true }),
-          ...(lock && { maxPermissionMode: lock.maxPermissionMode }),
-        },
-      };
-    }
-    return next;
+    if (replySelection === detail.replySelection && session === detail.session) return detail;
+    return { ...detail, replySelection, session };
   }
 
   async function readRecordedOperation(requestId: string) {
@@ -1483,7 +1506,7 @@ export function buildServer({
       });
     },
     async listSessions() {
-      return annotateCatalog(await directory.read());
+      return directory.read();
     },
     async readSession(sessionId, recentTurns = 1) {
       const detail = await events.read(sessionId, () =>
@@ -1513,7 +1536,8 @@ export function buildServer({
       const merged: ReplySettings | undefined =
         catalogSelection || replySelection ? { ...catalogSelection, ...replySelection } : undefined;
       const current = await applyRememberedPermissionMode(sessionId, merged);
-      return { session, provider, replySelection: current };
+      const annotatedSession = await annotateSingleSession(sessionId, session);
+      return { session: annotatedSession, provider, replySelection: current };
     },
     creationCapabilities(agent, deviceId) {
       const localDeviceId = hub?.store.id ?? hostname();
@@ -1937,22 +1961,20 @@ export function buildServer({
     principal?: HubPrincipal,
     options: { includeHidden?: boolean } = {},
   ): Promise<T> {
-    const [isolations, locks] = await Promise.all([
-      journal.allSessionIsolations(),
-      journal.allSessionPermissionLocks(),
-    ]);
     const includeHidden = options.includeHidden === true;
-    const annotatedSessions =
-      isolations.size || locks.size
-        ? list.sessions.map((s) => annotateSession(s, isolations, locks))
-        : list.sessions;
+    const annotatedSessions = list.sessions;
     if (!principal || principal.role === 'admin') {
       const visibleSessions = includeHidden
         ? annotatedSessions
         : annotatedSessions.filter((s) => s.visibility !== 'hidden');
       return visibleSessions === list.sessions ? list : { ...list, sessions: visibleSessions };
     }
-    const owned = new Set(((await hub?.store.list(principal.id)) ?? []).map((d) => d.id));
+    const [isolations, locks, ownedDevices] = await Promise.all([
+      journal.allSessionIsolations(),
+      journal.allSessionPermissionLocks(),
+      hub?.store.list(principal.id) ?? [],
+    ]);
+    const owned = new Set(ownedDevices.map((d) => d.id));
     return {
       ...list,
       sessions: annotatedSessions.filter((s) => {
@@ -2455,6 +2477,27 @@ export function buildServer({
       throw new PierError('session_not_found', '会话不存在。', 404);
     }
     await service.authorize(id);
+  }
+  async function resolveSessionForRename(id: string): Promise<{
+    getOriginalTitle(): Promise<string>;
+  }> {
+    const remote = parseRemote(id);
+    if (remote && service instanceof FederatedService) {
+      const found = (await service.hub.store.get(remote.device))?.sessions.find(
+        (s) => s.id === remote.session,
+      );
+      if (!found) throw new PierError('session_not_found', '会话不存在。', 404);
+      return { getOriginalTitle: async () => found.title };
+    }
+    const authorized = await service.authorize(id);
+    return {
+      getOriginalTitle: async () => {
+        if ('title' in authorized.session && typeof authorized.session.title === 'string') {
+          return authorized.session.title;
+        }
+        return (await authorized.adapter.lookup(authorized.nativeId)).title;
+      },
+    };
   }
   app.register(
     async (api) => {
@@ -3961,6 +4004,31 @@ export function buildServer({
             'pier.read',
           );
           return detail;
+        },
+      );
+      api.patch<{ Params: { id: string }; Body: { title: string | null } }>(
+        '/sessions/:id',
+        {
+          bodyLimit: 8192,
+          schema: { params, body: renameSessionSchema },
+        },
+        async (req): Promise<SessionRenameResult> => {
+          if (shareGrants.has(req)) {
+            throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
+          }
+          const target = await resolveSessionForRename(req.params.id);
+          const customTitle = await journal.setSessionTitle(req.params.id, req.body.title);
+          const title = customTitle ?? (await target.getOriginalTitle());
+          await events.notifyDirectoryChange();
+          req.log.info(
+            { session: req.params.id, hasCustomTitle: customTitle !== null },
+            'pier.session.renamed',
+          );
+          return {
+            sessionId: req.params.id,
+            title,
+            customTitle,
+          };
         },
       );
       api.get<{

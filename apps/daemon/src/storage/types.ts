@@ -180,6 +180,9 @@ export interface JournalStorage {
   ): Promise<SessionIsolationMetadata>;
   sessionIsolation(sessionId: string): Promise<SessionIsolationMetadata | undefined>;
   allSessionIsolations(): Promise<Map<string, SessionIsolationMetadata>>;
+  setSessionTitle(sessionId: string, title: string | null): Promise<string | null>;
+  sessionTitle(sessionId: string): Promise<string | undefined>;
+  allSessionTitles(): Promise<Map<string, string>>;
   issueAccessLink(): Promise<string>;
   redeemAccessLink(invite: string): Promise<string>;
   issueBrowserGrant(): Promise<string>;
@@ -421,6 +424,9 @@ export type JournalStoreInput =
       ): MaybePromise<SessionIsolationMetadata>;
       sessionIsolation(sessionId: string): MaybePromise<SessionIsolationMetadata | undefined>;
       allSessionIsolations(): MaybePromise<Map<string, SessionIsolationMetadata>>;
+      setSessionTitle(sessionId: string, title: string | null): MaybePromise<string | null>;
+      sessionTitle(sessionId: string): MaybePromise<string | undefined>;
+      allSessionTitles(): MaybePromise<Map<string, string>>;
       issueAccessLink(): MaybePromise<string>;
       redeemAccessLink(invite: string): MaybePromise<string>;
       issueBrowserGrant(): MaybePromise<string>;

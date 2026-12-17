@@ -5914,10 +5914,59 @@
   gap: 14px;
 }
 
+.rename-panel {
+  width: min(480px, 94vw);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
 .share-panel > header,
 .provider-panel > header,
-.fork-panel > header {
+.fork-panel > header,
+.rename-panel > header {
   margin-bottom: 0;
+}
+
+.rename-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rename-counter {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.rename-counter.is-over {
+  color: var(--dot-attention);
+  font-weight: 600;
+}
+
+.rename-hint {
+  margin: -4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.rename-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rename-actions-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .provider-templates {

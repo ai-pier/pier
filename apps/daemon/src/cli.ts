@@ -697,6 +697,19 @@ program
   .command('show <session>')
   .description('读取指定原会话、历史和当前能力')
   .action(async (id) => output(await client().read(id)));
+program
+  .command('rename <session> [title]')
+  .description('重命名会话显示标题，或使用 --reset 恢复运行时原始标题')
+  .option('--reset', '清除自定义标题并恢复运行时原始标题')
+  .action(async (id: string, title: string | undefined, opts: { reset?: boolean }) => {
+    if (opts.reset && title !== undefined) {
+      throw new InvalidArgumentError('不能同时传入 <title> 与 --reset');
+    }
+    if (!opts.reset && title === undefined) {
+      throw new InvalidArgumentError('请传入新的会话标题，或使用 --reset 恢复默认标题');
+    }
+    output(await client().renameSession(id, opts.reset ? null : (title ?? null)));
+  });
 function parseHeaderPairs(pairs: readonly string[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const pair of pairs) {

@@ -14,6 +14,7 @@ import {
   mergeAttentionDismissals,
   normalizeSendFailure,
   normalizeSessionIsolationInput,
+  normalizeSessionTitleInput,
   parseAttentionDismissals,
   removeAttentionDismissals,
   resolveRecalledEntry,
@@ -352,6 +353,46 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     const out = new Map<string, SessionIsolationMetadata>();
     for (const row of res.rows) {
       out.set(row.session_id, mapSessionIsolationRow(row));
+    }
+    return out;
+  }
+
+  async setSessionTitle(sessionId: string, title: string | null): Promise<string | null> {
+    const normalized = normalizeSessionTitleInput(sessionId, title);
+    if (normalized.title === null) {
+      await this.runner.query(`DELETE FROM ${this.tables.sessionTitles} WHERE session_id = $1`, [
+        normalized.id,
+      ]);
+      return null;
+    }
+    await this.runner.query(
+      `INSERT INTO ${this.tables.sessionTitles} (session_id, title, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id) DO UPDATE
+         SET title = EXCLUDED.title,
+             updated_at = EXCLUDED.updated_at`,
+      [normalized.id, normalized.title, new Date().toISOString()],
+    );
+    return normalized.title;
+  }
+
+  async sessionTitle(sessionId: string): Promise<string | undefined> {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const res = await this.runner.query<{ title: string }>(
+      `SELECT title FROM ${this.tables.sessionTitles} WHERE session_id = $1`,
+      [id],
+    );
+    return res.rows[0]?.title;
+  }
+
+  async allSessionTitles(): Promise<Map<string, string>> {
+    const res = await this.runner.query<{ session_id: string; title: string }>(
+      `SELECT session_id, title FROM ${this.tables.sessionTitles}`,
+    );
+    const out = new Map<string, string>();
+    for (const row of res.rows) {
+      out.set(row.session_id, row.title);
     }
     return out;
   }
