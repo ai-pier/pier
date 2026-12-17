@@ -66,6 +66,13 @@ export interface PierWebPluginSnapshot {
 
 export type PierWebPluginRuntime = ReturnType<typeof createPierWebPluginHost>;
 
+type SidebarBinding = Pick<
+  PierWebPluginActions,
+  'selectSession' | 'openNewSession' | 'refreshCatalog'
+> & {
+  state: PierWebState;
+};
+
 export function createPierWebPluginHost(
   client: PierWebPluginClient,
   options: PierWebPluginHostOptions = {},
@@ -88,7 +95,40 @@ export function createPierWebPluginHost(
   let activeTabId: string | undefined;
   let sidePaneContext: PierSidePaneVisibilityContext | undefined;
   let defaultState: PierWebState = { sessions: [], devices: [], runtimes: [] };
-  const getState = () => actions.getState?.() ?? defaultState;
+  let sidebar: { current: SidebarBinding } | undefined;
+  function getState(): PierWebState {
+    if (actions.getState) return actions.getState();
+    if (!sidebar) return defaultState;
+    const { state } = sidebar.current;
+    return state.catalogRevision === undefined
+      ? { ...state, catalogRevision: defaultState.catalogRevision }
+      : state;
+  }
+
+  // Explicit workspace actions keep ownership. Embedded sidebars supply the same
+  // contract for plugins without replacing unrelated host callbacks.
+  function bindSidebar(initial: SidebarBinding) {
+    if (sidebar) throw new Error('A plugin host can bind only one session sidebar');
+    const owner = { current: initial };
+    sidebar = owner;
+    function notify() {
+      if (controller && !actions.getState && registry.pluginIds().length) publish();
+    }
+    notify();
+    return {
+      update(next: SidebarBinding) {
+        if (sidebar !== owner) return;
+        const previous = owner.current.state;
+        owner.current = next;
+        if (previous !== next.state) notify();
+      },
+      dispose() {
+        if (sidebar !== owner) return;
+        sidebar = undefined;
+        notify();
+      },
+    };
+  }
 
   function invalidate() {
     snapshot = undefined;
@@ -148,9 +188,9 @@ export function createPierWebPluginHost(
       invalidate,
       openSidePaneTab,
       appendComposerContext,
-      selectSession: (id) => actions.selectSession?.(id),
-      openNewSession: (opts) => actions.openNewSession?.(opts),
-      refreshCatalog: () => actions.refreshCatalog?.(),
+      selectSession: (id) => (actions.selectSession ?? sidebar?.current.selectSession)?.(id),
+      openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
+      refreshCatalog: () => (actions.refreshCatalog ?? sidebar?.current.refreshCatalog)?.(),
       openWorkspaceView: (id) => actions.openWorkspaceView?.(id),
     },
     report,
@@ -273,6 +313,7 @@ export function createPierWebPluginHost(
       }
     }
     registry.stop();
+    sidebar = undefined;
     sidePaneContext = undefined;
     activeTabId = undefined;
     openTabIds = [];
@@ -285,6 +326,8 @@ export function createPierWebPluginHost(
 
   return {
     api,
+    eventStream: options.eventStream,
+    bindSidebar,
     start,
     dispose,
     getState,

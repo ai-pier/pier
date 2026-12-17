@@ -1,0 +1,92 @@
+@import './tools.css';
+@import './select.css';
+@import './rows.css';
+@import './workbench.css';
+@import './menu.css';
+
+/* Native slot styles inherit the workbench palette inside this boundary,
+   including menus and dialogs mounted outside the sidebar. */
+:where([data-pier-sidebar]) {
+  --bg-canvas: var(--pier-surface);
+  --bg-elevated: var(--pier-surface-elevated);
+  --bg-rail: var(
+    --pier-sidebar-surface,
+    color-mix(in srgb, var(--pier-surface) 40%, var(--pier-subtle-fill))
+  );
+  --bg-subtle: var(--pier-subtle-fill);
+  --bg-active: var(--pier-hover-fill);
+  --bg-hover: var(--pier-hover-fill);
+  --bg-overlay: var(--pier-overlay);
+  --ink-primary: var(--pier-text);
+  --ink-secondary: var(--pier-text);
+  --ink-muted: var(--pier-muted);
+  --ink-faint: var(--pier-muted);
+  --ink-inverse: var(--pier-accent-fg);
+  --accent: var(--pier-accent);
+  --accent-strong: var(--pier-accent);
+  --accent-soft: var(--pier-hover-fill);
+  --border-subtle: var(--pier-border);
+  --border-default: var(--pier-border);
+  --border-strong: var(--pier-border-strong);
+  --dot-attention: var(--pier-warning);
+  --dot-danger: var(--pier-danger);
+  --dot-running: var(--pier-success);
+  --dot-mesh: var(--pier-info);
+  --tone-running: var(--pier-success);
+  --tone-running-bg: var(--pier-success-bg);
+  --tone-attention: var(--pier-warning);
+  --tone-attention-bg: var(--pier-warning-bg);
+  --tone-attention-border: var(--pier-warning-border);
+  --tone-danger: var(--pier-danger);
+  --tone-danger-bg: var(--pier-danger-bg);
+  --tone-danger-border: var(--pier-danger-border);
+  --link-color: var(--pier-info);
+  --radius-xs: 5px;
+  --radius-sm: var(--pier-radius-sm);
+  --radius-md: var(--pier-radius-md);
+  --radius-lg: var(--pier-radius-lg);
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+  --shadow-xs: var(--pier-shadow-sm);
+  --shadow-sm: var(--pier-shadow-sm);
+  --shadow-md: var(--pier-shadow-md);
+  --shadow-lg: var(--pier-shadow-lg);
+  --font-sans: var(--pier-font, system-ui, sans-serif);
+  --font-mono: var(--pier-mono, ui-monospace, monospace);
+
+  font: 14px/1.5 var(--font-sans);
+  color: var(--pier-text);
+  text-align: start;
+  min-width: 0;
+}
+:where([data-pier-sidebar], [data-pier-sidebar] *) {
+  box-sizing: border-box;
+}
+:where([data-pier-sidebar] button, [data-pier-sidebar] input, [data-pier-sidebar] select) {
+  font: inherit;
+  color: inherit;
+}
+:where([data-pier-sidebar] button:not(:disabled)) {
+  cursor: pointer;
+}
+:where([data-pier-sidebar]) .problem {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--pier-danger);
+}
+.pier-session-sidebar {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-height: 0;
+  width: var(--pier-sidebar-width, 300px);
+  max-width: 100%;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border-subtle);
+}
+@media (max-width: 760px) {
+  .pier-session-sidebar {
+    width: 100%;
+    border-right: 0;
+  }
+}

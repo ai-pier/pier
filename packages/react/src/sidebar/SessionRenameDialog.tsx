@@ -1,11 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useLayoutEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { sessionTitleLimits, type Session } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
-import { useLocale } from './i18n.tsx';
-import { problem } from './environment.ts';
-import { pierKeys } from './pier-cache.ts';
+import { formatError, type PierLocale, type PierTheme } from '../primitives/shared.ts';
 
 const normalizeDraft = (value: string) =>
   value
@@ -14,49 +10,51 @@ const normalizeDraft = (value: string) =>
     .trim();
 
 export function SessionRenameDialog({
-  client,
   session,
+  locale,
+  theme,
+  rename,
   close,
 }: {
-  client: PierClient;
   session: Session;
+  locale: PierLocale;
+  theme?: PierTheme;
+  rename(id: string, title: string | null): Promise<void>;
   close(): void;
 }) {
-  const { isEn, pick } = useLocale();
-  const cache = useQueryClient();
-  const [title, setTitle] = useState(session.title ?? '');
+  const isEn = locale === 'en';
+  const pick = (zh: string, en: string) => (isEn ? en : zh);
+  const id = useId();
+  const [title, setTitle] = useState(session.title);
   const [localError, setLocalError] = useState('');
+  const [pending, setPending] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
-    inputRef.current?.focus();
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
     inputRef.current?.select();
-  }, [session.id]);
+    return () => el.close();
+  }, []);
 
-  const renameMutation = useMutation({
-    mutationFn: (nextTitle: string | null) => client.renameSession(session.id, nextTitle),
-    onSuccess: async () => {
-      await Promise.allSettled([
-        cache.invalidateQueries({ queryKey: pierKeys.catalog }),
-        cache.invalidateQueries({ queryKey: pierKeys.session(session.id) }),
-      ]);
+  async function save(next: string | null) {
+    if (pending) return;
+    setLocalError('');
+    setPending(true);
+    try {
+      await rename(session.id, next);
       close();
-    },
-  });
-
-  const pending = renameMutation.isPending;
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !event.defaultPrevented && !pending) close();
+    } catch (error) {
+      setLocalError(formatError(error, pick('重命名失败', 'Rename failed')));
+      setPending(false);
     }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [close, pending]);
+  }
 
   const normalized = normalizeDraft(title);
   const maxChars = sessionTitleLimits.maxChars;
   const overLimit = normalized.length > maxChars;
-  const errorText = localError || (renameMutation.error ? problem(renameMutation.error) : '');
+
   const hintText = !normalized
     ? pick(
         '留空保存将清除自定义标题并恢复运行时原始标题。',
@@ -87,26 +85,31 @@ export function SessionRenameDialog({
       return;
     }
     setLocalError('');
-    renameMutation.mutate(normalized || null);
+    void save(normalized || null);
   }
 
   return (
-    <div
-      className="new-session-overlay"
-      role="presentation"
-      onClick={(e) => e.target === e.currentTarget && !pending && close()}
+    <dialog
+      ref={dialog}
+      data-pier-sidebar=""
+      data-pier-ui=""
+      data-pier-theme={theme}
+      aria-labelledby={id}
+      className="pier-rename-dialog"
+      data-testid="session-rename-dialog"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!pending) close();
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !pending) close();
+      }}
     >
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="session-rename-title"
-        className="new-session rename-panel"
-        data-testid="session-rename-dialog"
-      >
+      <section className="pier-dialog-card">
         <header>
-          <div className="share-panel-head">
-            <h2 id="session-rename-title">{pick('重命名会话', 'Rename session')}</h2>
-            <p className="share-panel-sub">
+          <div>
+            <h2 id={id}>{pick('重命名会话', 'Rename session')}</h2>
+            <p className="rename-hint">
               {pick(
                 '重命名后将在侧边栏、会话顶栏、CLI 与 MCP 中统一生效。',
                 'Applies across sidebar, thread header, CLI, and MCP.',
@@ -115,6 +118,7 @@ export function SessionRenameDialog({
           </div>
           <button
             type="button"
+            className="pier-icon-btn"
             aria-label={isEn ? 'Close' : '关闭'}
             disabled={pending}
             onClick={close}
@@ -122,7 +126,7 @@ export function SessionRenameDialog({
             ×
           </button>
         </header>
-        <form className="fork-form" onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit}>
           <label>
             <span className="rename-field-head">
               <span>{pick('会话标题', 'Session title')}</span>
@@ -135,6 +139,7 @@ export function SessionRenameDialog({
             </span>
             <input
               ref={inputRef}
+              className="pier-input"
               type="text"
               value={title}
               disabled={pending}
@@ -142,31 +147,30 @@ export function SessionRenameDialog({
                 '输入自定义标题，留空恢复默认',
                 'Enter a custom title, or leave empty to reset',
               )}
-              aria-invalid={overLimit || Boolean(errorText)}
+              aria-invalid={overLimit || Boolean(localError)}
               data-testid="session-rename-input"
               onChange={(e) => {
                 setTitle(e.target.value);
                 if (localError) setLocalError('');
-                if (renameMutation.error) renameMutation.reset();
               }}
             />
           </label>
           <p className="rename-hint">{hintText}</p>
-          {errorText && (
+          {localError && (
             <p role="alert" className="problem" data-testid="session-rename-error">
-              {errorText}
+              {localError}
             </p>
           )}
           <div className="rename-actions">
             <button
               type="button"
-              className="btn"
+              className="pier-btn"
               disabled={pending || !session.customTitle}
               data-testid="session-rename-reset"
               onClick={() => {
                 if (pending) return;
                 setLocalError('');
-                renameMutation.mutate(null);
+                void save(null);
               }}
             >
               <Icon name="restore" size={14} />
@@ -175,7 +179,7 @@ export function SessionRenameDialog({
             <div className="rename-actions-right">
               <button
                 type="button"
-                className="btn"
+                className="pier-btn"
                 disabled={pending}
                 data-testid="session-rename-cancel"
                 onClick={close}
@@ -184,7 +188,7 @@ export function SessionRenameDialog({
               </button>
               <button
                 type="submit"
-                className={'btn' + (!overLimit ? ' btn-primary' : '')}
+                className="pier-btn is-primary"
                 disabled={pending || overLimit}
                 data-testid="session-rename-save"
               >
@@ -195,6 +199,6 @@ export function SessionRenameDialog({
           </div>
         </form>
       </section>
-    </div>
+    </dialog>
   );
 }

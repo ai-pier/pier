@@ -116,3 +116,9 @@ export {
   type PierPluginSlotProps,
   type PierToolsMenuProps,
 } from './PluginHost.ts';
+export {
+  PierSessionSidebar,
+  type PierSessionSidebarClient,
+  type PierSessionSidebarProps,
+  type PierSessionSidebarSlots,
+} from './SessionSidebar.ts';

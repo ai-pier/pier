@@ -48,7 +48,6 @@ import { Devices } from './Devices.tsx';
 import { NodeRedirectView } from './NodeRedirectView.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
-import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
 import { SharedSessionPage } from './SharedSessionPage.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
@@ -705,10 +704,6 @@ function Workspace({
     [api, cache, demo, applyPendingDismissals],
   );
   const [shareTarget, setShareTarget] = useState<Session | null>(null);
-  const [renameTarget, setRenameTarget] = useState<Session | null>(null);
-  const activeRenameTarget = renameTarget
-    ? (sessions.find((s) => s.id === renameTarget.id) ?? renameTarget)
-    : null;
   const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
   const [activeSideTabId, setActiveSideTabId] = useState<string>('');
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
@@ -1123,9 +1118,10 @@ function Workspace({
                 }
               >
                 <Sidebar
+                  client={api}
                   sessions={sessions}
-                  selected={selected}
-                  onPick={(id) => {
+                  selectedSessionId={selected}
+                  onSelectSession={(id) => {
                     setMobileSidebarOpen(false);
                     navigate(id);
                   }}
@@ -1136,17 +1132,17 @@ function Workspace({
                       ? problem(catalog.error ?? refreshCatalog.error)
                       : ''
                   }
-                  refresh={refresh}
+                  onRefresh={refresh}
                   refreshing={refreshCatalog.isPending}
-                  create={() => openNewSessionHome(sessionCreationContext())}
+                  onNewSession={() => openNewSessionHome(sessionCreationContext())}
                   providerLabels={providerLabels}
                   dismissals={dismissals}
                   attentionError={attentionError}
                   onDismissAttention={dismissAttention}
                   onRestoreAttention={restoreAttention}
-                  onRenameSession={demo ? undefined : setRenameTarget}
-                  demo={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
-                  demoControls={demoControls}
+                  allowRename={!demo}
+                  heading={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
+                  footerExtra={demoControls}
                   forcedTriage={forcedTriage}
                   onClearForcedTriage={() => setForcedTriage(undefined)}
                   onCloseMobile={() => setMobileSidebarOpen(false)}
@@ -1246,15 +1242,6 @@ function Workspace({
 
           {shareTarget && (
             <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
-          )}
-
-          {activeRenameTarget && (
-            <SessionRenameDialog
-              key={activeRenameTarget.id}
-              client={api}
-              session={activeRenameTarget}
-              close={() => setRenameTarget(null)}
-            />
           )}
 
           {showProtocol && <ProtocolDrawer onClose={() => setShowProtocol(false)} />}

@@ -141,3 +141,5 @@ export {
 } from './PierPluginHost.tsx';
 export { PierToolsMenu, type PierToolsMenuProps } from './PierToolsMenu.tsx';
 export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';
+export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';
+export type { PierSessionSidebarClient, PierSessionSidebarProps } from './sidebar/types.ts';

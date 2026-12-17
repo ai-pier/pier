@@ -303,3 +303,48 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
   assert.ok(requested.includes(root + '/good/web/style.css'));
   assert.ok(requested.includes(root + '/good/web/entry.js'));
 });
+
+test('sidebar state and commands follow the attached sidebar across host restarts', async () => {
+  const client = new PierClient({ fetch: async () => Response.json([]) });
+  let bridge!: PierWebPluginHost;
+  const host = createPierWebPluginHost(client, {
+    builtinPlugins: [
+      {
+        id: 'demo',
+        register(plugin) {
+          bridge = plugin;
+        },
+      },
+    ],
+  });
+  const state: PierWebState = { sessions: [], devices: [], runtimes: [], selectedSessionId: 'a' };
+  const calls: string[] = [];
+  const first = host.bindSidebar({ state });
+  await host.ready;
+  assert.equal(bridge.getState().selectedSessionId, 'a');
+  assert.throws(() => host.bindSidebar({ state }), /only one session sidebar/);
+  host.dispose();
+  await host.start();
+  assert.equal(bridge.getState().selectedSessionId, undefined);
+  const second = host.bindSidebar({
+    state: { ...state, selectedSessionId: 'b' },
+    selectSession(id) {
+      calls.push(id);
+    },
+  });
+  first.update({ state });
+  first.dispose();
+  assert.equal(bridge.getState().selectedSessionId, 'b');
+  bridge.selectSession('c');
+  host.setActions({
+    getState: () => state,
+    selectSession(id) {
+      calls.push('workspace-' + id);
+    },
+  });
+  assert.equal(bridge.getState().selectedSessionId, 'a');
+  bridge.selectSession('d');
+  second.dispose();
+  assert.deepEqual(calls, ['c', 'workspace-d']);
+  host.dispose();
+});

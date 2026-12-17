@@ -1,5 +1,6 @@
 @import './lightbox.css';
 @import '../fonts/faces.css';
+@import '@ai-pier/react/workbench.css';
 @import '../design-system.css';
 
 html,

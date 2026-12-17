@@ -117,6 +117,49 @@ With React 19, import the components and `@ai-pier/react/styles.css` from the Re
 - `usePierPluginHost()` exposes the runtime in React and a shallow ref in Vue. The menu passes the active session context to the pane. To control tab state, pass `openTabIds` and `activeTabId` to both, handle `onOpenTab` / `onToggleTab` and the pane's select and close events, and supply `pluginTabs={host.sidePaneTabs}` for explicit registrations. Keys use `pluginId:tabId`.
 - The proxy preserves the browser's Host header, strips the prefix on the upstream request and forwards the asset cookie. Configure `publicBasePath: '/pier-hub'` on the Hub. See [browser plugin integration](plugins.en.md#embedding-the-browser-host) for filtering, errors and cleanup.
 
+## Shared session sidebar (RFC-7 Phase 2)
+
+The Web app, React 19 and Vue 3 use the same sidebar model, row renderer and rename dialog. The Web app supplies its cached catalog, dismissal watermarks and mutation callbacks. In an embed, omit `sessions` for a live catalog from `client.list()` and the shared event stream. Passing an array, even an empty one, gives the caller ownership of catalog updates. Selection always uses the public session ID.
+
+The following examples assume a configured `client` and `eventStream = createSharedEventStream(client)`. Import the components and `styles.css` from the corresponding framework package. The [integration guide](integration.md#拼装带会话侧栏的工作台rfc-7-phase-2) includes complete imports.
+
+```tsx
+// React 19
+const [id, select] = useState('');
+return (
+  <PierPluginHost client={client} eventStream={eventStream}>
+    <PierSessionSidebar
+      client={client}
+      selectedSessionId={id}
+      onSelectSession={select}
+      renderSessionExtra={(session) => <small>{session.agent}</small>}
+      locale="en"
+    />
+    {id && <PierToolsMenu sessionId={id} locale="en" />}
+    {id && (
+      <PierSessionEmbed client={client} eventStream={eventStream} sessionId={id} locale="en" />
+    )}
+    <PierSidePane />
+  </PierPluginHost>
+);
+```
+
+```vue
+<!-- Vue 3, with const id = ref('') in setup -->
+<PierPluginHost :client="client" :event-stream="eventStream">
+  <PierSessionSidebar :client="client" :selected-session-id="id" locale="en" @select-session="id = $event">
+    <template #session-extra="{ session }"><small>{{ session.agent }}</small></template>
+  </PierSessionSidebar>
+  <PierToolsMenu v-if="id" :session-id="id" locale="en" />
+  <PierSessionEmbed v-if="id" :client="client" :event-stream="eventStream" :session-id="id" locale="en" />
+  <PierSidePane />
+</PierPluginHost>
+```
+
+A runtime binds one mounted sidebar. Explicit host actions take precedence, including `getState`, `selectSession`, `openNewSession` and `refreshCatalog`. Otherwise the binding exposes the complete catalog and forwards actions to the sidebar callbacks. The partitioner sees the full catalog, while `sidebar.top` receives filtered sessions and a stable `mountSessionRow` handle. Plugin-owned containers host the same row through a portal. This preserves menus, theme and host content in each group. No tree is mounted when the slot has no registrations. The sidebar supplies the plugin overlay slot by default. Set `showPluginOverlays={false}` if the application mounts it separately.
+
+Use `onNewSession` / `@new-session` to open a form with the optional plugin seed. The default rename action calls `PATCH /api/sessions/:id` through the client. An `onRenameSession` / `@rename-session` handler takes over persistence and receives `(id, title)`, with `null` for reset. React's `headerExtra` and `footerExtra` map to Vue's `#header-extra` and `#footer-extra`.
+
 ## Official Vite Plugin (`@ai-pier/sdk/vite` -> `pierHtmlRuntime()`)
 
 Configure QuickJS HTML sandbox assets, strict CSP headers, subpath reverse-proxy prefixes, dev HTTP/SSE/WS proxying, and optional virtual style/runtime modules in one line (re-exported by `@ai-pier/react/vite` and `@ai-pier/vue/vite` as `pierHtmlRuntime` / `pierHtmlRuntimePlugin`):
