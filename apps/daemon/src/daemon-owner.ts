@@ -28,6 +28,33 @@ export function windowsServeEntry(command: string) {
   return match?.[1] ?? match?.[2];
 }
 
+function windowsProcessStartTicks(pid: number): string | undefined {
+  // Query kernel process creation ticks directly via .NET without slow WMI/DCOM calls.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'),
+  );
+  const text = execFileSync(
+    'powershell.exe',
+    [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-InputFormat',
+      'None',
+      '-Command',
+      `try { [Console]::Out.Write([System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().Ticks) } catch [System.ArgumentException] {}`,
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 15_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    },
+  ).trim();
+  return /^\d+$/.test(text) ? text : undefined;
+}
+
 function identity(pid: number) {
   if (process.platform === 'linux') {
     const stat = readFileSync('/proc/' + pid + '/stat', 'utf8');
@@ -38,44 +65,7 @@ function identity(pid: number) {
     return { started, entry: command === 'serve' && rest.length === 1 ? entry : undefined };
   }
   if (process.platform === 'win32') {
-    // Do not load pwsh modules into Windows PowerShell 5.1. Use an explicit
-    // UTF-8 stream and invariant ticks instead of locale-dependent dates.
-    const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'),
-    );
-    const text = execFileSync(
-      'powershell.exe',
-      [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-InputFormat',
-        'None',
-        '-Command',
-        `$ErrorActionPreference='Stop'
-        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"
-        if ($null -ne $p) {
-          @{CreationDate=$p.CreationDate.ToUniversalTime().Ticks.ToString();CommandLine=[string]$p.CommandLine} | ConvertTo-Json -Compress
-        }`,
-      ],
-      {
-        encoding: 'utf8',
-        timeout: 15_000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env,
-      },
-    );
-    if (!text.trim()) return { started: undefined, entry: undefined };
-    const info = z
-      .object({ CreationDate: z.string(), CommandLine: z.string() })
-      .parse(JSON.parse(text));
-    const parsedEntry = windowsServeEntry(info.CommandLine);
-    return {
-      started: info.CreationDate,
-      entry: parsedEntry ? resolve(parsedEntry) : undefined,
-    };
+    return { started: windowsProcessStartTicks(pid), entry: undefined };
   }
   const ps = (field: string) =>
     execFileSync('ps', ['-ww', '-p', String(pid), '-o', field + '='], {
@@ -120,6 +110,19 @@ export function managedOwner(
   pid: number,
   shutdownKey?: string,
 ): DaemonOwner | undefined {
+  let owner: DaemonOwner | undefined;
+  try {
+    owner = schema.parse(JSON.parse(readFileSync(join(stateDir, 'daemon-owner.json'), 'utf8')));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (process.platform === 'win32') {
+    if (!owner) return;
+    if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
+    const started = windowsProcessStartTicks(pid);
+    if (owner.pid === pid && started !== undefined && owner.started === started) return owner;
+    return;
+  }
   let current;
   try {
     current = identity(pid);
@@ -128,11 +131,7 @@ export function managedOwner(
     throw error;
   }
   if (!current.entry || !current.started) return;
-  let owner: DaemonOwner;
-  try {
-    owner = schema.parse(JSON.parse(readFileSync(join(stateDir, 'daemon-owner.json'), 'utf8')));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  if (!owner) {
     const entry = realpathSync(current.entry);
     if (!/[/\\]apps[/\\]daemon[/\\]src[/\\]cli\.(js|ts)$/.test(entry)) return;
     if (
@@ -148,9 +147,6 @@ export function managedOwner(
     return owner;
   }
   if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
-  const sameEntry =
-    process.platform === 'win32'
-      ? resolve(owner.entry).toLowerCase() === resolve(current.entry).toLowerCase()
-      : owner.entry === current.entry;
-  if (owner.pid === pid && owner.started === current.started && sameEntry) return owner;
+  if (owner.pid === pid && owner.started === current.started && owner.entry === current.entry)
+    return owner;
 }
