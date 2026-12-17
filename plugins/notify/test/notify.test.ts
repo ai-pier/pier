@@ -1115,9 +1115,12 @@ test('Feishu surfaces SDK errors logged without an onError callback', async (t) 
   await channel.updateAppConfig({ appId: 'cli_0123456789abcdef' });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(channel.getAppConfigPublic().lastError, '[ws] | ECONNRESET [REDACTED]');
+  // Switching to standby / stopping transport clears stale connection error.
+  await channel.stop();
+  assert.equal(channel.getAppConfigPublic().lastError, undefined);
+});
 
-  // Guard: even when credentials come from an injected `options.env` without proxy vars,
-  // SDK requests still check live `process.env` so Axios never falls into a SOCKS5 hang.
+test('Feishu SDK requests bypass process.env SOCKS proxy even when credentials come from options.env', async (t) => {
   const savedEnv = {
     HTTPS_PROXY: process.env.HTTPS_PROXY,
     https_proxy: process.env.https_proxy,

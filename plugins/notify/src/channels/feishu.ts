@@ -653,7 +653,7 @@ export class FeishuChannel implements NotifyChannel {
       secretSource: creds?.source ?? 'none',
       domain: creds?.domain ?? (stored?.domain === 'lark' ? 'lark' : 'feishu'),
       connected: Boolean(this.hubActive && this.transport?.isConnected()),
-      ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(this.hubActive && this.lastError ? { lastError: this.lastError } : {}),
     };
   }
 
@@ -689,6 +689,7 @@ export class FeishuChannel implements NotifyChannel {
     const creds = this.activeCredentials;
     this.transport = undefined;
     this.activeCredentials = undefined;
+    this.lastError = undefined;
     this.finishInitialConnect?.();
     if (!prev) return;
     try {

@@ -299,6 +299,37 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
     }
   };
 
+  const handleRefreshFeishuStatus = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const feishuRes = await host.request<{
+        app: FeishuAppConfigPublic;
+        binding: FeishuBindingPublic;
+      }>('/api/notify/feishu/binding');
+      const wasBound = Boolean(feishuBinding?.bound);
+      setFeishuApp(feishuRes.app);
+      setFeishuBinding(feishuRes.binding);
+      if (!wasBound && feishuRes.binding.bound) {
+        setPairCode(null);
+        const dt = feishuRes.binding.defaultTarget;
+        if (dt) {
+          setTargetMode(dt.mode);
+          setTargetDeviceId(dt.deviceId ?? '');
+          setTargetAgent(dt.agent ?? '');
+          setTargetCwd(dt.cwd ?? '');
+          setTargetMatterId(dt.mode === 'matter' ? dt.matterId : '');
+          setTargetSupervisorSessionId(dt.mode === 'matter' ? (dt.supervisorSessionId ?? '') : '');
+          setTargetMcp(dt.pierMcp ?? 'read');
+        }
+      }
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errMsg(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleGeneratePairCode = async () => {
     setBusy(true);
     setFeedback(null);
@@ -756,10 +787,7 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             type="button"
             className="notify-btn"
             disabled={busy}
-            onClick={() => {
-              setFeedback(null);
-              void loadAll();
-            }}
+            onClick={() => void handleRefreshFeishuStatus()}
           >
             {isEn ? 'Refresh Status' : '刷新连接与绑定状态'}
           </button>
