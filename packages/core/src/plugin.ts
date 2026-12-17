@@ -459,9 +459,44 @@ export interface PluginWebSocketHandle {
   /** Current number of active connections on this registered WebSocket route. */
   activeCount(): number;
 }
+export interface PluginSqlQueryResult<
+  TRow extends Record<string, unknown> = Record<string, unknown>,
+> {
+  readonly rows: readonly TRow[];
+  readonly rowCount?: number | null;
+}
+
+export interface PluginSqlExecutor {
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PluginSqlQueryResult<TRow>>;
+}
+
+/**
+ * Controlled Hub-managed PostgreSQL execution context passed to plugins when the Hub
+ * is configured with PostgreSQL storage. Undefined when the Hub uses default local SQLite.
+ */
+export interface PluginPostgresDatabaseContext {
+  readonly driver: 'postgres';
+  /** Validated PostgreSQL schema identifier (e.g. `'public'` or custom `PIER_DATABASE_SCHEMA`). */
+  readonly schema: string;
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<PluginSqlQueryResult<TRow>>;
+  transaction<T>(fn: (tx: PluginSqlExecutor) => Promise<T>): Promise<T>;
+  ping(): Promise<boolean>;
+}
+
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
+  /**
+   * Optional Hub-managed PostgreSQL context when the Hub is backed by PostgreSQL.
+   * When undefined, plugins retain zero-config local `node:sqlite` persistence.
+   */
+  readonly database?: PluginPostgresDatabaseContext;
   registerAgentTool(tool: PluginAgentToolDefinition): void;
   /** Mount extension HTTP routes inside the authenticated Pier /api scope. */
   registerRoutes(register: (api: unknown) => void, options?: PluginRouteOptions): void;

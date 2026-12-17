@@ -8,7 +8,7 @@ import {
   registerLocalServerBridge,
   scanRuntimeRootsIntoStore,
 } from './scanner.ts';
-import type { UsageStore } from './store.ts';
+import type { UsageStoreLike } from './store-types.ts';
 
 const TRIGGER_EVENTS = new Set([
   'turn.completed',
@@ -21,7 +21,7 @@ const TRIGGER_EVENTS = new Set([
 
 export class UsageCollector {
   private readonly host: PierPluginServerHost;
-  private readonly store: UsageStore;
+  private readonly store: UsageStoreLike;
   private readonly options: UsagePluginOptions;
   private readonly projectResolver = new ProjectKeyResolver();
   private resolvedDeviceId?: string;
@@ -36,7 +36,7 @@ export class UsageCollector {
   private pendingRescan = false;
   private closed = false;
 
-  constructor(host: PierPluginServerHost, store: UsageStore, options: UsagePluginOptions = {}) {
+  constructor(host: PierPluginServerHost, store: UsageStoreLike, options: UsagePluginOptions = {}) {
     this.host = host;
     this.store = store;
     this.options = options;
@@ -239,9 +239,9 @@ export class UsageCollector {
       log: (level, msg, fields) => this.host.log(level, msg, fields),
     });
 
-    const prev = this.store.getDeviceSyncState(localDevice.id);
-    const snap = this.store.getNodeStatusSnapshot();
-    this.store.upsertDeviceSyncState({
+    const prev = await this.store.getDeviceSyncState(localDevice.id);
+    const snap = await this.store.getNodeStatusSnapshot();
+    await this.store.upsertDeviceSyncState({
       deviceId: localDevice.id,
       deviceName: localDevice.name,
       role: 'hub',

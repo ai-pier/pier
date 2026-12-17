@@ -94,7 +94,9 @@ import {
   type SessionPermissionLock,
   type ShareGrant,
 } from './journal.ts';
-import { asJournalStorage } from './storage/sqlite.ts';
+import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
+import type { EventStoreInput } from './storage/event-types.ts';
+import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStoreInput, PierHubStorage } from './storage/types.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
@@ -128,6 +130,10 @@ export interface ServerDependencies {
   journal: JournalStoreInput;
   /** Optional Hub storage container owned by this server (checked by `/readyz` and closed on shutdown). */
   storage?: PierHubStorage;
+  /** Optional explicit EventStore / EventStorage override (defaults to `storage.events` or local SQLite). */
+  events?: EventStoreInput;
+  /** Optional explicit HubEventBus override (defaults to `storage.eventBus` or in-memory bus). */
+  eventBus?: HubEventBus;
   providers?: ProviderStore;
   webRoot?: string;
   logLevel?: string;
@@ -616,6 +622,8 @@ export function buildServer({
   service,
   journal: journalInput,
   storage,
+  events: eventsInput,
+  eventBus: eventBusInput,
   providers,
   webRoot,
   logLevel,
@@ -707,7 +715,12 @@ export function buildServer({
   const logDevice = (event: unknown) => app.log.warn({ event }, 'pier.device.handshake_failed');
   deviceDiagnostics.subscribe(logDevice);
   nativeDiagnostics.push(() => deviceDiagnostics.unsubscribe(logDevice));
-  const events = new EventStore(journal.directory);
+  const ownsEvents = !eventsInput && !storage?.events;
+  const events = asEventStorage(
+    eventsInput ?? storage?.events ?? new EventStore(journal.directory),
+  );
+  const ownsEventBus = !eventBusInput && !storage?.eventBus;
+  const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
   const shutdown = new AbortController();
   const directory = new SessionDirectory(events, service, shutdown.signal);
   const localDeviceId = hub?.store.id ?? hostname();
@@ -731,13 +744,43 @@ export function buildServer({
   hub?.bindEvents(events);
   node?.bindEvents(events, directory);
   node?.bindNodePlugins(localNodeRuntime);
+  const publishBusMessage = (message: Parameters<HubEventBus['publish']>[0]) => {
+    void eventBus.publish(message).catch((error) => {
+      if (!shutdown.signal.aborted) {
+        app.log.warn(
+          { type: message.type, error: error instanceof Error ? error.message : String(error) },
+          'pier.event_bus.publish_failed',
+        );
+      }
+    });
+  };
+  const unsubscribeBusEvents = events.subscribe(({ event }) => {
+    publishBusMessage({
+      type: 'event.appended',
+      cursor: event.cursor,
+      ...(event.sessionId && { sessionId: event.sessionId }),
+      ...(event.source && { source: event.source }),
+    });
+  });
+  const unsubscribeBusDirectory = events.subscribeDirectoryChanges?.((revision) => {
+    publishBusMessage({ type: 'catalog.changed', revision });
+  });
+  const unsubscribeBusDeviceStatus = hub?.onDeviceStatusChange(({ deviceId, online, ownerId }) => {
+    publishBusMessage({
+      type: 'device.status',
+      deviceId,
+      online,
+      ...(ownerId && { ownerId }),
+    });
+  });
   // Register @fastify/websocket once at root scope so /api/device-link, /api/device-stream,
   // and plugin WebSocket routes share a single HTTP upgrade listener without double-routing.
   app.register(websocket, { options: { maxPayload: maxDeviceFrame } });
-  const reclassified = events.alignSourceAgents(service.sourceAgents);
-  if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
   const observer = new NativeObserver(events, service, app.log);
   app.addHook('onReady', async () => {
+    if (ownsEventBus) await eventBus.init();
+    const reclassified = await events.alignSourceAgents(service.sourceAgents);
+    if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
     observer.start();
   });
   app.addHook('preClose', async () => {
@@ -1244,7 +1287,10 @@ export function buildServer({
       sessionId,
       text,
       requestId,
-      () => deliver((update) => events.stream({ id: sessionId, cwd, agent }, requestId, update)),
+      () =>
+        deliver((update) => {
+          void events.stream({ id: sessionId, cwd, agent }, requestId, update);
+        }),
       { cwd, kind: 'message', ...(effectiveSettings && { settings: effectiveSettings }) },
     );
   }
@@ -1268,6 +1314,7 @@ export function buildServer({
     | 'options'
   > = {
     stateDir: journal.directory,
+    ...(storage?.pluginDatabase && { database: storage.pluginDatabase }),
     listProviders() {
       return providerStore.list();
     },
@@ -1302,7 +1349,12 @@ export function buildServer({
       sendPromptContributors.push(contributor);
     },
     notifyWorkspaceChange() {
-      events.notifyDirectoryChange();
+      void events.notifyDirectoryChange().catch((err) => {
+        app.log.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'pier.plugin.directory_notify_failed',
+        );
+      });
     },
     async listSessions() {
       return annotateCatalog(await directory.read());
@@ -1549,9 +1601,8 @@ export function buildServer({
     }
     const storageReady = storage
       ? await storage.ping()
-      : (await journal.ping()) && (hub ? await hub.store.ping() : true);
-    const ready = storageReady && events.ping();
-    if (!ready) {
+      : (await journal.ping()) && (hub ? await hub.store.ping() : true) && (await events.ping());
+    if (!storageReady) {
       return reply.code(503).send({ ok: false, status: 'not_ready' });
     }
     return { ok: true, status: 'ready' };
@@ -2176,7 +2227,12 @@ export function buildServer({
       attentionProviders.push({ pluginId, provider });
     },
     emitPluginEvent(pluginId, event) {
-      events.publishPluginEvent(pluginId, event);
+      void events.publishPluginEvent(pluginId, event).catch((err) => {
+        app.log.warn(
+          { pluginId, error: err instanceof Error ? err.message : String(err) },
+          'pier.plugin.event_publish_failed',
+        );
+      });
     },
     beginPluginRegistration(pluginId) {
       const createCount = createPromptContributors.length;
@@ -2632,7 +2688,13 @@ export function buildServer({
         },
         async (req) => {
           const scope = principals.get(req)?.id ?? 'admin';
-          return { dismissals: await journal.dismissAttention(req.body.items, scope) };
+          const dismissals = await journal.dismissAttention(req.body.items, scope);
+          publishBusMessage({
+            type: 'attention.changed',
+            scope,
+            sessionIds: req.body.items.map((item) => item.sessionId),
+          });
+          return { dismissals };
         },
       );
       api.post<{ Body: { sessionIds?: string[] } }>(
@@ -2655,7 +2717,13 @@ export function buildServer({
         },
         async (req) => {
           const scope = principals.get(req)?.id ?? 'admin';
-          return { dismissals: await journal.restoreAttention(req.body.sessionIds, scope) };
+          const dismissals = await journal.restoreAttention(req.body.sessionIds, scope);
+          publishBusMessage({
+            type: 'attention.changed',
+            scope,
+            ...(req.body.sessionIds && { sessionIds: req.body.sessionIds }),
+          });
+          return { dismissals };
         },
       );
       api.get<{ Querystring: { agent?: Agent; wireApi?: ProviderWireApi; deviceId?: string } }>(
@@ -2995,7 +3063,7 @@ export function buildServer({
             requireAdmin(req);
             const days = req.query.maxAgeDays ? Math.min(365, Number(req.query.maxAgeDays)) : 7;
             const removed = await hub.store.pruneOffline(days * 86_400_000, (id) => hub.online(id));
-            for (const item of removed) events.removeDevice(item.id, item.sessions);
+            for (const item of removed) await events.removeDevice(item.id, item.sessions);
             return { removed: removed.map((item) => item.id) };
           },
         );
@@ -3027,7 +3095,7 @@ export function buildServer({
             }
             const name = await hub.store.rename(id, req.body.name);
             if (previous && previous.name !== name)
-              events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
+              await events.deviceCatalog(id, previous.sessions, previous.sessions, { force: true });
             return { id, name };
           },
         );
@@ -3053,7 +3121,7 @@ export function buildServer({
             const sessions = existing?.sessions ?? [];
             if (!(await hub.revoke(req.params.id)))
               throw new PierError('device_not_found', '设备不存在。', 404);
-            events.removeDevice(req.params.id, sessions);
+            await events.removeDevice(req.params.id, sessions);
             return { ok: true };
           },
         );
@@ -3092,6 +3160,7 @@ export function buildServer({
             );
           return false;
         },
+        eventBus,
       );
       sessionImageRoutes(api, service);
       api.get<{ Params: { id: string; key: string } }>(
@@ -3432,7 +3501,7 @@ export function buildServer({
           requireAdmin(req);
           const includeHidden =
             req.query.includeHidden === 'true' || req.query.includeHidden === '1';
-          const request = events.requestCatalog();
+          const request = await events.requestCatalog();
           observer.wake();
           const refreshed = await directory.read(request);
           return {
@@ -3739,7 +3808,7 @@ export function buildServer({
           const { id } = req.params;
           if (service instanceof FederatedService && parseRemote(id)) return service.remoteLive(id);
           await service.authorize(id);
-          return events.readLive(id);
+          return await events.readLive(id);
         },
       );
       api.get<{ Params: { id: string } }>(
@@ -3900,9 +3969,9 @@ export function buildServer({
                 { session: req.params.id, operationId: requestId },
                 'pier.send.dispatch',
               );
-              return deliver((update) =>
-                events.stream({ id: req.params.id, cwd, agent }, requestId, update),
-              );
+              return deliver((update) => {
+                void events.stream({ id: req.params.id, cwd, agent }, requestId, update);
+              });
             },
             { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
           );
@@ -4199,9 +4268,13 @@ export function buildServer({
                 },
                 'pier.fork.dispatch',
               );
-              return prepared.deliver((id, update) =>
-                events.stream({ id, cwd: prepared.cwd, agent: prepared.agent }, requestId, update),
-              );
+              return prepared.deliver((id, update) => {
+                void events.stream(
+                  { id, cwd: prepared.cwd, agent: prepared.agent },
+                  requestId,
+                  update,
+                );
+              });
             },
             {
               cwd: prepared.cwd,
@@ -4347,14 +4420,14 @@ export function buildServer({
           const sessionId = req.params.id;
           const until: SessionWaitUntil = req.body?.until ?? 'turn_end';
           const timeoutSeconds = req.body?.timeoutSeconds ?? 30;
-          const startCursor = events.bounds().last;
+          const startCursor = (await events.bounds()).last;
           const detail = await service.read(sessionId, { recentTurns: 1, toolBodies: 'on-demand' });
           let activity: Activity = detail.session.activity;
           let seenCursor = req.body?.afterCursor ?? startCursor;
 
-          const scanReplay = (): SessionWaitResult | undefined => {
+          const scanReplay = async (): Promise<SessionWaitResult | undefined> => {
             while (true) {
-              const page = events.replay(seenCursor, sessionId);
+              const page = await events.replay(seenCursor, sessionId);
               if (page.reset !== undefined) {
                 seenCursor = page.reset;
                 return undefined;
@@ -4379,7 +4452,7 @@ export function buildServer({
           };
 
           if (req.body?.afterCursor !== undefined) {
-            const matched = scanReplay();
+            const matched = await scanReplay();
             if (matched) return matched;
           }
           if (until === 'idle' && activity.state === 'idle') {
@@ -4389,7 +4462,7 @@ export function buildServer({
               timedOut: false,
               reason: 'already_idle',
               activity,
-              cursor: events.bounds().last,
+              cursor: (await events.bounds()).last,
             };
           }
           if (until === 'approval' && activity.state === 'waiting-approval') {
@@ -4399,7 +4472,7 @@ export function buildServer({
               timedOut: false,
               reason: 'already_waiting_approval',
               activity,
-              cursor: events.bounds().last,
+              cursor: (await events.bounds()).last,
             };
           }
 
@@ -4409,6 +4482,7 @@ export function buildServer({
             let timer: NodeJS.Timeout | undefined;
             let poll: NodeJS.Timeout | undefined;
             let unsubscribe: (() => void) | undefined;
+            let unsubscribeBus: (() => void) | undefined;
 
             const finish = (result: SessionWaitResult) => {
               if (settled) return;
@@ -4416,6 +4490,7 @@ export function buildServer({
               if (timer) clearTimeout(timer);
               if (poll) clearInterval(poll);
               unsubscribe?.();
+              unsubscribeBus?.();
               shutdown.signal.removeEventListener('abort', onAbort);
               reply.raw.removeListener('close', onClose);
               resolve(result);
@@ -4431,6 +4506,31 @@ export function buildServer({
               });
             const onClose = () => {
               if (!reply.raw.writableEnded) onAbort();
+            };
+
+            let checking = false;
+            const checkReplay = () => {
+              if (checking || settled) return;
+              checking = true;
+              void (async () => {
+                try {
+                  if (grant && !(await journal.resolveShareSession(grant.token))) {
+                    finish({
+                      sessionId,
+                      matched: false,
+                      timedOut: true,
+                      reason: 'revoked',
+                      activity,
+                      cursor: seenCursor,
+                    });
+                    return;
+                  }
+                  const hit = await scanReplay();
+                  if (hit) finish(hit);
+                } finally {
+                  checking = false;
+                }
+              })();
             };
 
             unsubscribe = events.subscribe(({ event }) => {
@@ -4450,53 +4550,40 @@ export function buildServer({
                 });
               }
             });
+            unsubscribeBus = eventBus.subscribe((message) => {
+              if (
+                message.type === 'event.appended' &&
+                (!message.sessionId || message.sessionId === sessionId)
+              ) {
+                checkReplay();
+              }
+            });
 
-            const postSubscribeMatch = scanReplay();
-            if (postSubscribeMatch) {
-              finish(postSubscribeMatch);
-              return;
-            }
             if (shutdown.signal.aborted) {
               onAbort();
               return;
             }
+            checkReplay();
 
             shutdown.signal.addEventListener('abort', onAbort, { once: true });
             reply.raw.once('close', onClose);
-            let checking = false;
-            poll = setInterval(() => {
-              if (checking) return;
-              checking = true;
-              void (async () => {
-                try {
-                  if (grant && !(await journal.resolveShareSession(grant.token))) {
-                    finish({
-                      sessionId,
-                      matched: false,
-                      timedOut: true,
-                      reason: 'revoked',
-                      activity,
-                      cursor: seenCursor,
-                    });
-                    return;
-                  }
-                  const hit = scanReplay();
-                  if (hit) finish(hit);
-                } finally {
-                  checking = false;
-                }
-              })();
-            }, 500);
+            poll = setInterval(checkReplay, 500);
             poll.unref();
             timer = setTimeout(() => {
-              finish({
-                sessionId,
-                matched: false,
-                timedOut: true,
-                reason: 'timeout',
-                activity,
-                cursor: Math.max(seenCursor, events.bounds().last),
-              });
+              void (async () => {
+                const last = await events.bounds().then(
+                  (b) => b.last,
+                  () => seenCursor,
+                );
+                finish({
+                  sessionId,
+                  matched: false,
+                  timedOut: true,
+                  reason: 'timeout',
+                  activity,
+                  cursor: Math.max(seenCursor, last),
+                });
+              })();
             }, timeoutSeconds * 1000);
             timer.unref();
           });
@@ -4845,8 +4932,12 @@ export function buildServer({
       await providerStore.close();
     } finally {
       unsubscribeOnEvent?.();
+      unsubscribeBusEvents();
+      unsubscribeBusDirectory?.();
+      unsubscribeBusDeviceStatus?.();
       for (const unsubscribe of nativeDiagnostics) unsubscribe();
-      events.close();
+      if (ownsEventBus) await eventBus.close();
+      if (ownsEvents) await events.close();
       if (storage) {
         await storage.close();
       } else {

@@ -14,6 +14,10 @@ import type {
   TurnDelivery,
 } from '@ai-pier/core';
 
+import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { HubEventBus } from './event-bus.ts';
+import type { EventStorage } from './event-types.ts';
+
 export type StorageDriver = 'sqlite' | 'postgres' | (string & {});
 
 export type MaybePromise<T> = T | Promise<T>;
@@ -229,13 +233,17 @@ export interface JournalStorage {
 }
 
 /**
- * Pluggable Hub persistence container (RFC-5 Phase 1: `devices` + `journal`).
- * Phase 2 can extend this interface with optional `events` and plugin storage adapters.
+ * Pluggable Hub persistence container (`devices`, `journal`, `events`, cross-replica `eventBus`,
+ * and optional controlled `pluginDatabase` context for PostgreSQL-backed plugins).
  */
 export interface PierHubStorage {
   readonly driver: StorageDriver;
   readonly devices: DevicesStorage;
   readonly journal: JournalStorage;
+  readonly events: EventStorage;
+  readonly eventBus: HubEventBus;
+  /** Controlled PostgreSQL context forwarded to plugins (undefined for default local SQLite). */
+  readonly pluginDatabase?: PluginPostgresDatabaseContext;
   /** Initialize connections, run schema migrations, and load durable Hub identity/tokens. */
   init(): Promise<void>;
   /** Verify backing storage connectivity (used by `GET /readyz`). */
@@ -294,7 +302,7 @@ export interface SqliteStorageOptions {
  * callbacks (`password: () => Promise<string>`), and externally managed `pool` / `executor`.
  */
 export interface PostgresStorageOptions {
-  /** Local state directory for Phase 1 local files (`events.sqlite`, `providers.sqlite`). */
+  /** Local state directory for local-only files (`providers.sqlite`, local locks). */
   stateDir: string;
   /** Optional Hub display name (defaults to machine hostname). */
   name?: string;
@@ -322,6 +330,12 @@ export interface PostgresStorageOptions {
   idleTimeoutMillis?: number;
   connectionTimeoutMillis?: number;
   applicationName?: string;
+  /** Optional custom `HubEventBus` override (defaults to PostgreSQL `LISTEN`/`NOTIFY`). */
+  eventBus?: HubEventBus;
+  /** Optional validated PostgreSQL `LISTEN`/`NOTIFY` channel name. */
+  eventBusChannel?: string;
+  /** Optional unique Hub replica/instance ID used for cross-replica echo suppression. */
+  instanceId?: string;
 }
 
 /** Database options passed via `createPierHub({ database })` without duplicating `stateDir` / `name`. */

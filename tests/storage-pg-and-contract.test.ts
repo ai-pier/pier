@@ -658,13 +658,17 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded exactly version 1 in the custom schema.
+    // Verify migration ledger recorded versions 1 and 2 in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
-      'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations"',
+      'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
-    assert.equal(migRes.rows.length, 1);
-    assert.equal(Number(migRes.rows[0].version), 1);
-    assert.equal(migRes.rows[0].name, '001_phase1_devices_and_journal');
+    assert.deepEqual(
+      migRes.rows.map((r) => ({ version: Number(r.version), name: r.name })),
+      [
+        { version: 1, name: '001_phase1_devices_and_journal' },
+        { version: 2, name: '002_phase2_events' },
+      ],
+    );
 
     // (c) Direct SqlExecutor injection (e.g. embedded PGlite / custom host queryable)
     const execDir1 = join(root, 'pg-exec-1');
@@ -781,6 +785,7 @@ test(
     assert.equal(hub1.storage.driver, 'postgres');
     assert.equal(existsSync(join(hubDir1, 'devices.sqlite')), false);
     assert.equal(existsSync(join(hubDir1, 'pier.sqlite')), false);
+    assert.equal(existsSync(join(hubDir1, 'events.sqlite')), false);
 
     const hubUrl1 = await hub1.listen({ host: '127.0.0.1', port: 0 });
     const readyz1 = await fetch(hubUrl1 + '/readyz');
@@ -844,6 +849,7 @@ test(
     );
     assert.equal(existsSync(join(hubDir2, 'devices.sqlite')), false);
     assert.equal(existsSync(join(hubDir2, 'pier.sqlite')), false);
+    assert.equal(existsSync(join(hubDir2, 'events.sqlite')), false);
 
     const hubUrl2 = await hub2.listen({ host: '127.0.0.1', port: 0 });
     assert.equal((await fetch(hubUrl2 + '/readyz')).status, 200);

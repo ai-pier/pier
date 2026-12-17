@@ -38,51 +38,34 @@ import {
   type UsageTokenMetrics,
 } from './model.ts';
 
-const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
+import {
+  buildDeltaPage,
+  callsGroupColumn,
+  channelMetadata,
+  computeHeatmapLevels,
+  DAY_MS,
+  deviceGroupMetadata,
+  floorDay,
+  floorHour,
+  formatLocalDay,
+  formatLocalHour,
+  HOUR_MS,
+  mapDeviceSyncRow,
+  maxNullable,
+  resolveTimeRange,
+  rollupGroupColumn,
+  startOfLocalDayMs,
+  type DeviceSyncRowLike,
+} from './store-helpers.ts';
+import type {
+  QueryScopeOptions,
+  ScanWatermark,
+  StoredDeviceSyncState,
+  UsageStoreLike,
+} from './store-types.ts';
 
-export interface ScanWatermark {
-  filePath: string;
-  runtime: string;
-  rootDir: string;
-  inode: string;
-  byteOffset: number;
-  fileSize: number;
-  mtimeMs: number;
-  parserStateJson: string | null;
-  updatedAt: string;
-}
-
-export interface StoredDeviceSyncState {
-  deviceId: string;
-  deviceName: string;
-  role: 'hub' | 'node';
-  isLocal: boolean;
-  ownerId: string | null;
-  platform: string | null;
-  lastCursor: number;
-  nodeEpoch: string | null;
-  lastSyncAt: string | null;
-  lastSuccessAt: string | null;
-  lastSeenAt: string | null;
-  lastSyncDurationMs: number | null;
-  callsSyncedTotal: number;
-  filesTracked: number;
-  runtimesScanned: string[];
-  lastError: string | null;
-  lastErrorCode: string | null;
-  status: UsageDeviceSyncStatus;
-}
-
-export interface QueryScopeOptions {
-  /** Undefined for admin (unrestricted); array of permitted Pier session IDs for `role: 'user'`. */
-  visibleSessionIds?: readonly string[];
-  providersById?: ReadonlyMap<string, ProviderProfile>;
-  devicesById?: ReadonlyMap<string, UsageDeviceStatus>;
-  devices?: UsageDeviceStatus[];
-  lastFederatedSyncAt?: string | null;
-  nowMs?: number;
-}
+export { resolveTimeRange, startOfLocalDayMs } from './store-helpers.ts';
+export type { QueryScopeOptions, ScanWatermark, StoredDeviceSyncState } from './store-types.ts';
 
 interface ExistingCallRow {
   ts_ms: number;
@@ -109,196 +92,7 @@ interface ExistingCallRow {
   source_kind: string;
 }
 
-function safeTimezone(tz?: string): string {
-  const candidate = (tz ?? '').trim();
-  if (!candidate) return 'UTC';
-  try {
-    new Intl.DateTimeFormat('en-CA', { timeZone: candidate }).format(0);
-    return candidate;
-  } catch {
-    return 'UTC';
-  }
-}
-
-function getLocalDateParts(
-  tsMs: number,
-  tz: string,
-): {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-} {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  });
-  const parts = fmt.formatToParts(new Date(tsMs));
-  let year = 1970;
-  let month = 1;
-  let day = 1;
-  let hour = 0;
-  for (const part of parts) {
-    if (part.type === 'year') year = Number(part.value);
-    else if (part.type === 'month') month = Number(part.value);
-    else if (part.type === 'day') day = Number(part.value);
-    else if (part.type === 'hour') hour = Number(part.value) % 24;
-  }
-  return { year, month, day, hour };
-}
-
-function formatDateKey(year: number, month: number, day: number): string {
-  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-}
-
-function formatLocalDay(tsMs: number, tz: string): string {
-  if (tz === 'UTC') return new Date(tsMs).toISOString().slice(0, 10);
-  const { year, month, day } = getLocalDateParts(tsMs, tz);
-  return formatDateKey(year, month, day);
-}
-
-function formatLocalHour(tsMs: number, tz: string): string {
-  if (tz === 'UTC') return new Date(tsMs).toISOString().slice(0, 13) + ':00';
-  const { year, month, day, hour } = getLocalDateParts(tsMs, tz);
-  return `${formatDateKey(year, month, day)}T${String(hour).padStart(2, '0')}:00`;
-}
-
-/** Find UTC epoch ms corresponding to 00:00:00 local time on the calendar date containing `tsMs` in `tz`. */
-export function startOfLocalDayMs(tsMs: number, tz: string): number {
-  if (tz === 'UTC') return Math.floor(tsMs / DAY_MS) * DAY_MS;
-  const { year, month, day } = getLocalDateParts(tsMs, tz);
-  const targetUtcGuess = Date.UTC(year, month - 1, day, 0, 0, 0);
-  // Compute timezone offset at that guess by comparing formatted local time vs UTC.
-  const guessLocal = getLocalDateParts(targetUtcGuess, tz);
-  const guessAsUtc = Date.UTC(
-    guessLocal.year,
-    guessLocal.month - 1,
-    guessLocal.day,
-    guessLocal.hour,
-    0,
-    0,
-  );
-  const offsetMs = guessAsUtc - targetUtcGuess;
-  let adjusted = targetUtcGuess - offsetMs;
-  // Re-verify once for DST boundary stability
-  const verify = getLocalDateParts(adjusted, tz);
-  if (verify.day !== day || verify.hour !== 0) {
-    const verifyAsUtc = Date.UTC(verify.year, verify.month - 1, verify.day, verify.hour, 0, 0);
-    adjusted -= verifyAsUtc - targetUtcGuess;
-  }
-  return adjusted;
-}
-
-function parseTimestampParam(raw?: string): number | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const relative = /^(\d+)([hdwmy])$/i.exec(trimmed);
-  if (relative) {
-    const amount = Number(relative[1]);
-    const unit = relative[2].toLowerCase();
-    const mult =
-      unit === 'h'
-        ? HOUR_MS
-        : unit === 'd'
-          ? DAY_MS
-          : unit === 'w'
-            ? 7 * DAY_MS
-            : unit === 'm'
-              ? 30 * DAY_MS
-              : 365 * DAY_MS;
-    return Date.now() - amount * mult;
-  }
-  if (/^\d{10,13}$/.test(trimmed)) {
-    const num = Number(trimmed);
-    return trimmed.length === 10 ? num * 1000 : num;
-  }
-  const parsed = Date.parse(trimmed);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-export function resolveTimeRange(
-  params: Pick<UsageFilterParams, 'range' | 'since' | 'until' | 'tz'>,
-  nowMs = Date.now(),
-): { sinceMs: number; untilMs: number; tz: string; preset?: UsageRangePreset } {
-  const tz = safeTimezone(params.tz);
-  const parsedUntil = parseTimestampParam(params.until);
-  const untilMs = parsedUntil !== undefined ? parsedUntil : nowMs;
-  const parsedSince = parseTimestampParam(params.since);
-  if (parsedSince !== undefined) {
-    return { sinceMs: Math.min(parsedSince, untilMs), untilMs, tz };
-  }
-
-  const preset: UsageRangePreset = params.range ?? '30d';
-  const todayStart = startOfLocalDayMs(untilMs, tz);
-  let sinceMs: number;
-  switch (preset) {
-    case 'today':
-      sinceMs = todayStart;
-      break;
-    case '7d':
-      sinceMs = todayStart - 6 * DAY_MS;
-      break;
-    case '30d':
-      sinceMs = todayStart - 29 * DAY_MS;
-      break;
-    case '90d':
-      sinceMs = todayStart - 89 * DAY_MS;
-      break;
-    case '365d':
-      sinceMs = todayStart - 364 * DAY_MS;
-      break;
-    case 'all':
-      sinceMs = 0;
-      break;
-  }
-  return { sinceMs, untilMs, tz, preset };
-}
-
-function maxNullable(a: number | null, b: number | null): number | null {
-  if (a === null) return b;
-  if (b === null) return a;
-  return Math.max(a, b);
-}
-
-function floorHour(tsMs: number): number {
-  return Math.floor(tsMs / HOUR_MS) * HOUR_MS;
-}
-
-function floorDay(tsMs: number): number {
-  return Math.floor(tsMs / DAY_MS) * DAY_MS;
-}
-
-function computeHeatmapLevels(
-  days: Array<{ date: string; totalTokens: number; callCount: number }>,
-): UsageHeatmapDay[] {
-  const nonZero = days
-    .map((d) => d.totalTokens)
-    .filter((v) => v > 0)
-    .sort((a, b) => a - b);
-  if (nonZero.length === 0) {
-    return days.map((d) => ({ ...d, level: 0 }));
-  }
-  const q1 = nonZero[Math.floor(nonZero.length * 0.25)] ?? 1;
-  const q2 = nonZero[Math.floor(nonZero.length * 0.5)] ?? q1;
-  const q3 = nonZero[Math.floor(nonZero.length * 0.75)] ?? q2;
-  return days.map((d) => {
-    let level: 0 | 1 | 2 | 3 | 4 = 0;
-    if (d.totalTokens > 0) {
-      if (d.totalTokens >= q3 && q3 > 0) level = 4;
-      else if (d.totalTokens >= q2 && q2 > 0) level = 3;
-      else if (d.totalTokens >= q1 && q1 > 0) level = 2;
-      else level = 1;
-    }
-    return { ...d, level };
-  });
-}
-
-export class UsageStore {
+export class UsageStore implements UsageStoreLike {
   readonly file: string;
   private readonly db: DatabaseSync;
   private readonly upsertRollupStmt: ReturnType<DatabaseSync['prepare']>;
@@ -660,54 +454,11 @@ export class UsageStore {
       source_kind: string;
     }>;
 
-    const sqlHasMore = rows.length > limit;
-    const candidates = sqlHasMore ? rows.slice(0, limit) : rows;
-    const calls: UsageDeltaCallItem[] = [];
-    let accumulatedBytes = 256; // envelope overhead
-    let truncatedPage = false;
-
-    for (const r of candidates) {
-      const item: UsageDeltaCallItem = {
-        syncSeq: r.sync_seq,
-        callKey: r.call_key,
-        tsMs: r.ts_ms,
-        runtime: r.runtime,
-        channelId: r.channel_id,
-        channelKind: r.channel_kind as UsageChannelKind,
-        ...(r.wire_api && { wireApi: r.wire_api }),
-        ...(r.endpoint_host && { endpointHost: r.endpoint_host }),
-        rawModel: r.raw_model,
-        canonicalModel: r.canonical_model,
-        sessionId: r.session_id,
-        parentSessionId: r.parent_session_id,
-        projectKey: r.project_key,
-        inputTokens: r.input_tokens,
-        outputTokens: r.output_tokens,
-        cacheReadTokens: r.cache_read_tokens,
-        cacheWriteTokens: r.cache_write_tokens,
-        cacheWrite1hTokens: r.cache_write_1h_tokens,
-        reasoningTokens: r.reasoning_tokens,
-        totalTokens: r.total_tokens,
-        accuracy: r.accuracy as UsageAccuracy,
-        sourceKind: r.source_kind,
-      };
-      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2;
-      if (calls.length > 0 && accumulatedBytes + itemBytes > maxBytes) {
-        truncatedPage = true;
-        break;
-      }
-      calls.push(item);
-      accumulatedBytes += itemBytes;
-    }
-
-    const nextCursor = calls.length > 0 ? calls[calls.length - 1].syncSeq : sinceCursor;
+    const page = buildDeltaPage(rows, limit, maxBytes, sinceCursor);
     return {
       epoch: this.getEpoch(),
-      calls,
-      nextCursor,
+      ...page,
       latestCursor: this.getLatestSyncSeq(),
-      hasMore: sqlHasMore || truncatedPage,
-      truncatedPage,
     };
   }
 
@@ -761,69 +512,18 @@ export class UsageStore {
       );
   }
 
-  private mapDeviceSyncRow(row: {
-    device_id: string;
-    device_name: string;
-    role: string;
-    is_local: number;
-    owner_id: string | null;
-    platform: string | null;
-    last_cursor: number;
-    node_epoch: string | null;
-    last_sync_at: string | null;
-    last_success_at: string | null;
-    last_seen_at: string | null;
-    last_sync_duration_ms: number | null;
-    calls_synced_total: number;
-    files_tracked: number;
-    runtimes_json: string;
-    last_error: string | null;
-    last_error_code: string | null;
-    status: string;
-  }): StoredDeviceSyncState {
-    let runtimesScanned: string[] = [];
-    try {
-      const parsed = JSON.parse(row.runtimes_json);
-      if (Array.isArray(parsed)) {
-        runtimesScanned = parsed.filter((x): x is string => typeof x === 'string');
-      }
-    } catch {
-      runtimesScanned = [];
-    }
-    return {
-      deviceId: row.device_id,
-      deviceName: row.device_name,
-      role: row.role === 'hub' ? 'hub' : 'node',
-      isLocal: row.is_local === 1,
-      ownerId: row.owner_id,
-      platform: row.platform,
-      lastCursor: nonNegativeInt(row.last_cursor),
-      nodeEpoch: row.node_epoch,
-      lastSyncAt: row.last_sync_at,
-      lastSuccessAt: row.last_success_at,
-      lastSeenAt: row.last_seen_at,
-      lastSyncDurationMs: row.last_sync_duration_ms,
-      callsSyncedTotal: nonNegativeInt(row.calls_synced_total),
-      filesTracked: nonNegativeInt(row.files_tracked),
-      runtimesScanned,
-      lastError: row.last_error,
-      lastErrorCode: row.last_error_code,
-      status: row.status as UsageDeviceSyncStatus,
-    };
-  }
-
   getDeviceSyncState(deviceId: string): StoredDeviceSyncState | undefined {
     const row = this.db
       .prepare('SELECT * FROM device_sync_state WHERE device_id = ?')
-      .get(deviceId) as Parameters<UsageStore['mapDeviceSyncRow']>[0] | undefined;
-    return row ? this.mapDeviceSyncRow(row) : undefined;
+      .get(deviceId) as DeviceSyncRowLike | undefined;
+    return row ? mapDeviceSyncRow(row) : undefined;
   }
 
   listDeviceSyncStates(): StoredDeviceSyncState[] {
     const rows = this.db
       .prepare('SELECT * FROM device_sync_state ORDER BY is_local DESC, device_name ASC')
-      .all() as Array<Parameters<UsageStore['mapDeviceSyncRow']>[0]>;
-    return rows.map((r) => this.mapDeviceSyncRow(r));
+      .all() as DeviceSyncRowLike[];
+    return rows.map(mapDeviceSyncRow);
   }
 
   listHistoricalDeviceIds(): string[] {
@@ -1602,35 +1302,11 @@ export class UsageStore {
   }
 
   private rollupGroupColumn(groupBy: Exclude<UsageGroupBy, 'session'>): string {
-    switch (groupBy) {
-      case 'channel':
-        return 'channel_id';
-      case 'runtime':
-        return 'runtime';
-      case 'model':
-        return 'canonical_model';
-      case 'device':
-        return 'device_id';
-      case 'project':
-        return 'project_key';
-    }
+    return rollupGroupColumn(groupBy);
   }
 
   private callsGroupColumn(groupBy: UsageGroupBy): string {
-    switch (groupBy) {
-      case 'channel':
-        return 'channel_id';
-      case 'runtime':
-        return 'runtime';
-      case 'model':
-        return 'canonical_model';
-      case 'device':
-        return 'device_id';
-      case 'project':
-        return 'project_key';
-      case 'session':
-        return 'COALESCE(parent_session_id, session_id)';
-    }
+    return callsGroupColumn(groupBy);
   }
 
   private queryCoverage(opts: QueryScopeOptions = {}) {
@@ -1808,58 +1484,15 @@ export class UsageStore {
     };
   }
 
-  private channelMetadata(
-    channelId: string,
-    providersById?: ReadonlyMap<string, ProviderProfile>,
-  ): { label: string; wireApi?: string; endpointHost?: string } {
-    const label = formatChannelLabel(channelId, providersById);
-    if (channelId.startsWith('provider:')) {
-      const pid = channelId.slice('provider:'.length);
-      const profile = providersById?.get(pid);
-      if (profile) {
-        let endpointHost: string | undefined;
-        if (profile.baseUrl) {
-          try {
-            endpointHost = new URL(profile.baseUrl).host || undefined;
-          } catch {
-            endpointHost = undefined;
-          }
-        }
-        return {
-          label: profile.label,
-          ...(profile.wireApi && { wireApi: profile.wireApi }),
-          ...(endpointHost && { endpointHost }),
-        };
-      }
-    }
-    return { label };
+  private channelMetadata(channelId: string, providersById?: ReadonlyMap<string, ProviderProfile>) {
+    return channelMetadata(channelId, providersById);
   }
 
   private deviceGroupMetadata(
     deviceId: string,
     devicesById?: ReadonlyMap<string, UsageDeviceStatus>,
-  ): {
-    label: string;
-    online?: boolean;
-    local?: boolean;
-    syncStatus?: UsageDeviceSyncStatus;
-    lastSyncedAt?: string | null;
-    lastSeenAt?: string | null;
-    syncError?: string;
-  } {
-    const info = devicesById?.get(deviceId);
-    if (info) {
-      return {
-        label: info.name,
-        online: info.online,
-        local: info.local,
-        syncStatus: info.syncStatus,
-        lastSyncedAt: info.lastSyncedAt,
-        lastSeenAt: info.lastSeenAt,
-        ...(info.error && { syncError: info.error }),
-      };
-    }
-    return { label: deviceId === 'local' ? 'Local' : deviceId };
+  ) {
+    return deviceGroupMetadata(deviceId, devicesById);
   }
 
   querySummary(query: UsageSummaryQuery, opts: QueryScopeOptions = {}): UsageSummaryResponse {

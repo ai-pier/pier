@@ -1,0 +1,517 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { PierError } from '@ai-pier/core';
+import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
+import {
+  delegationStatuses,
+  matterGrantModes,
+  matterLimits,
+  type AssignMatterSessionInput,
+  type CreateDelegationInput,
+  type IssueMatterGrantInput,
+  type IssuedMatterGrant,
+  type Matter,
+  type MatterDelegation,
+  type MatterEscalation,
+  type MatterGrantMode,
+  type MatterGrantSummary,
+  type MatterSessionBinding,
+  type UpdateDelegationInput,
+  type UpdateMatterSessionIndexInput,
+} from './model.ts';
+import {
+  activeDelegationStatusSet,
+  clampRounds,
+  cleanOptional,
+  cleanOptionalId,
+  cleanRequired,
+  hasDelegationCycleFromEdges,
+  mapDelegation,
+  mapMatterGrant,
+  sha256Hex,
+  signMatterGrantPayload,
+  verifyMatterGrantSignature,
+} from './store-logic.ts';
+import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
+import type {
+  DelegationRow,
+  DelegationTransitionPatch,
+  MatterDelegationFilter,
+  MatterGrantRow,
+} from './store-types.ts';
+
+/**
+ * Shared PostgreSQL MatterGrant and Delegation persistence base class for `PostgresMattersStore`.
+ */
+export abstract class PostgresMattersDelegationsBase {
+  protected readonly db: PluginPostgresDatabaseContext;
+  protected readonly tables: PostgresMattersTables;
+  protected grantSigningKey = '';
+  protected rev = 1;
+  protected initialized = false;
+  protected closed = false;
+
+  constructor(db: PluginPostgresDatabaseContext) {
+    this.db = db;
+    this.tables = postgresMattersTables(db.schema);
+  }
+
+  get revision(): number {
+    return this.rev;
+  }
+
+  protected touch(): number {
+    this.rev += 1;
+    return this.rev;
+  }
+
+  protected ensureOpen(): void {
+    if (this.closed) {
+      throw new PierError('matters_store_closed', 'Matters store is already closed.', 500);
+    }
+    if (!this.initialized) {
+      throw new Error('PostgresMattersStore has not been initialized; call await store.init()');
+    }
+  }
+
+  abstract requireMatter(id: string): Promise<Matter>;
+  abstract getBinding(sessionId: string): Promise<MatterSessionBinding | undefined>;
+  abstract assignSession(
+    matterId: string,
+    input: AssignMatterSessionInput,
+  ): Promise<MatterSessionBinding>;
+  abstract recordSessionDigest(sessionId: string, digest: string): Promise<void>;
+  abstract updateSessionIndex(
+    sessionId: string,
+    input: UpdateMatterSessionIndexInput,
+  ): Promise<MatterSessionBinding>;
+
+  async issueMatterGrant(
+    matterId: string,
+    input: IssueMatterGrantInput & { issuedBy?: string } = {},
+  ): Promise<IssuedMatterGrant> {
+    this.ensureOpen();
+    await this.requireMatter(matterId);
+    const mode: MatterGrantMode = input.mode ?? 'read-only';
+    if (!matterGrantModes.includes(mode)) {
+      throw new PierError('invalid_request', '事项授权模式无效。', 400);
+    }
+    const ttlSeconds = input.ttlSeconds ?? 3600;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 30 * 86400) {
+      throw new PierError('invalid_request', '事项授权有效期需在 1 秒至 30 天之间。', 400);
+    }
+    const subject = cleanOptionalId(input.subject, '授权主体标识', 256) ?? null;
+    const issuedBy = cleanOptionalId(input.issuedBy, '签发者标识', 256) ?? null;
+    const grantId = randomUUID();
+    const nonce = randomBytes(24).toString('base64url');
+    const payload = `${grantId}.${nonce}`;
+    const signature = signMatterGrantPayload(this.grantSigningKey, matterId, mode, payload);
+    const token = `pmg_${payload}.${signature}`;
+    const now = Date.now();
+    const expiresMs = now + Math.trunc(ttlSeconds) * 1000;
+    const createdAt = new Date(now).toISOString();
+    await this.db.transaction(async (tx) => {
+      await tx.query(`DELETE FROM ${this.tables.grants} WHERE expires <= $1`, [now]);
+      await tx.query(
+        `INSERT INTO ${this.tables.grants}
+           (id, digest, matter_id, mode, subject, issued_by, expires, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [grantId, sha256Hex(token), matterId, mode, subject, issuedBy, expiresMs, createdAt],
+      );
+    });
+    return {
+      grantId,
+      matterId,
+      mode,
+      ...(subject && { subject }),
+      ...(issuedBy && { issuedBy }),
+      expiresAt: new Date(expiresMs).toISOString(),
+      createdAt,
+      token,
+    };
+  }
+
+  async resolveMatterGrant(token: string): Promise<MatterGrantSummary | undefined> {
+    this.ensureOpen();
+    if (!token.startsWith('pmg_')) return undefined;
+    const parts = token.slice(4).split('.');
+    if (parts.length !== 3) return undefined;
+    const [grantId, nonce, providedSig] = parts;
+    if (!grantId || !nonce || !providedSig) return undefined;
+    const now = Date.now();
+    const res = await this.db.query<MatterGrantRow>(
+      `SELECT g.id, g.matter_id, g.mode, g.subject, g.issued_by, g.expires, g.created_at
+         FROM ${this.tables.grants} g
+         JOIN ${this.tables.matters} m ON m.id = g.matter_id
+        WHERE g.id = $1 AND g.digest = $2 AND g.expires > $3`,
+      [grantId, sha256Hex(token), now],
+    );
+    const row = res.rows[0];
+    if (!row) return undefined;
+    const mode = row.mode as MatterGrantMode;
+    if (
+      !verifyMatterGrantSignature(
+        this.grantSigningKey,
+        row.matter_id,
+        mode,
+        `${grantId}.${nonce}`,
+        providedSig,
+      )
+    ) {
+      return undefined;
+    }
+    return mapMatterGrant(row);
+  }
+
+  async listMatterGrants(matterId: string): Promise<MatterGrantSummary[]> {
+    this.ensureOpen();
+    await this.requireMatter(matterId);
+    const now = Date.now();
+    await this.db.query(`DELETE FROM ${this.tables.grants} WHERE expires <= $1`, [now]);
+    const res = await this.db.query<MatterGrantRow>(
+      `SELECT id, matter_id, mode, subject, issued_by, expires, created_at
+         FROM ${this.tables.grants}
+        WHERE matter_id = $1
+        ORDER BY created_at DESC`,
+      [matterId],
+    );
+    return res.rows.map(mapMatterGrant);
+  }
+
+  async revokeMatterGrant(matterId: string, grantId: string): Promise<boolean> {
+    this.ensureOpen();
+    const res = await this.db.query(
+      `DELETE FROM ${this.tables.grants} WHERE id = $1 AND matter_id = $2`,
+      [grantId, matterId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  protected async listDelegationsWith(
+    executor: PluginSqlExecutor,
+    filter?: MatterDelegationFilter,
+  ): Promise<MatterDelegation[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.matterId) {
+      params.push(filter.matterId);
+      clauses.push(`matter_id = $${params.length}`);
+    }
+    if (filter?.supervisorSessionId) {
+      params.push(filter.supervisorSessionId);
+      clauses.push(`supervisor_session_id = $${params.length}`);
+    }
+    if (filter?.childSessionId) {
+      params.push(filter.childSessionId);
+      clauses.push(`child_session_id = $${params.length}`);
+    }
+    if (filter?.statuses?.length) {
+      const valid = filter.statuses.filter((status) => delegationStatuses.includes(status));
+      if (!valid.length) return [];
+      params.push(valid);
+      clauses.push(`status = ANY($${params.length}::text[])`);
+    }
+    if (filter?.onlyOpen) {
+      clauses.push(`status NOT IN ('completed','cancelled')`);
+    }
+    if (filter?.onlyPendingCallbacks) {
+      clauses.push('pending_callback = TRUE');
+    }
+    const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
+    const res = await executor.query<DelegationRow>(
+      `SELECT * FROM ${this.tables.delegations}${where} ORDER BY updated_at DESC, created_at ASC`,
+      params,
+    );
+    return res.rows.map(mapDelegation);
+  }
+
+  async listDelegations(filter?: MatterDelegationFilter): Promise<MatterDelegation[]> {
+    this.ensureOpen();
+    return this.listDelegationsWith(this.db, filter);
+  }
+
+  async getDelegation(id: string): Promise<MatterDelegation | undefined> {
+    this.ensureOpen();
+    const res = await this.db.query<DelegationRow>(
+      `SELECT * FROM ${this.tables.delegations} WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+  }
+
+  async requireDelegation(id: string): Promise<MatterDelegation> {
+    const delegation = await this.getDelegation(id);
+    if (!delegation) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
+    return delegation;
+  }
+
+  async wouldCreateDelegationCycle(
+    supervisorSessionId: string,
+    childSessionId: string,
+    ignoreDelegationId?: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    if (supervisorSessionId === childSessionId) return true;
+    const open = await this.listDelegations({ onlyOpen: true });
+    return hasDelegationCycleFromEdges(
+      open,
+      supervisorSessionId,
+      childSessionId,
+      ignoreDelegationId,
+    );
+  }
+
+  async hasOpenChildDelegations(supervisorSessionId: string): Promise<boolean> {
+    this.ensureOpen();
+    const res = await this.db.query<{ ok: number }>(
+      `SELECT 1 AS ok
+         FROM ${this.tables.delegations}
+        WHERE supervisor_session_id = $1
+          AND (status IN ('active','reviewing','waiting-approval') OR pending_callback = TRUE)
+        LIMIT 1`,
+      [supervisorSessionId],
+    );
+    return res.rows.length > 0;
+  }
+
+  async createDelegation(input: CreateDelegationInput): Promise<MatterDelegation> {
+    this.ensureOpen();
+    const matter = await this.requireMatter(input.matterId);
+    const supervisor = cleanRequired(input.supervisorSessionId, '主控会话 ID', 200);
+    const child = cleanRequired(input.childSessionId, '子会话 ID', 200);
+    const goal = cleanRequired(input.goal, '任务目标', matterLimits.goalChars);
+    const acceptanceCriteria = cleanOptional(
+      input.acceptanceCriteria,
+      '验收标准',
+      matterLimits.acceptanceChars,
+    );
+    if (await this.wouldCreateDelegationCycle(supervisor, child)) {
+      throw new PierError(
+        'delegation_cycle',
+        '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+        409,
+      );
+    }
+    const maxAutoRounds = clampRounds(input.maxAutoRounds, matter.policy.defaultMaxAutoRounds);
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    await this.db.query(
+      `INSERT INTO ${this.tables.delegations} (
+        id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
+        status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9)`,
+      [id, matter.id, supervisor, child, goal, acceptanceCriteria || null, maxAutoRounds, now, now],
+    );
+    const supBinding = await this.getBinding(supervisor);
+    if (!supBinding) {
+      await this.assignSession(matter.id, {
+        sessionId: supervisor,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+    } else if (supBinding.role !== 'coordinator') {
+      await this.assignSession(supBinding.matterId, {
+        sessionId: supervisor,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+    }
+    const childBinding = await this.getBinding(child);
+    if (!childBinding) {
+      await this.assignSession(matter.id, {
+        sessionId: child,
+        role: 'member',
+        contextMode: 'collaborate',
+      });
+    }
+    this.touch();
+    return this.requireDelegation(id);
+  }
+
+  async updateDelegation(id: string, input: UpdateDelegationInput): Promise<MatterDelegation> {
+    this.ensureOpen();
+    const current = await this.requireDelegation(id);
+    const supervisor =
+      input.supervisorSessionId !== undefined
+        ? cleanRequired(input.supervisorSessionId, '主控会话 ID', 200)
+        : current.supervisorSessionId;
+    const status = input.status ?? current.status;
+    if (!delegationStatuses.includes(status)) {
+      throw new PierError('invalid_request', '托管任务状态无效。', 400);
+    }
+    if (
+      activeDelegationStatusSet.has(status) &&
+      (supervisor !== current.supervisorSessionId ||
+        !activeDelegationStatusSet.has(current.status)) &&
+      (await this.wouldCreateDelegationCycle(supervisor, current.childSessionId, id))
+    ) {
+      throw new PierError(
+        'delegation_cycle',
+        '不能形成循环托管关系（目标会话已是当前主控会话或其上级）。',
+        409,
+      );
+    }
+    const goal =
+      input.goal !== undefined
+        ? cleanRequired(input.goal, '任务目标', matterLimits.goalChars)
+        : current.goal;
+    const acceptanceCriteria =
+      input.acceptanceCriteria !== undefined
+        ? cleanOptional(input.acceptanceCriteria, '验收标准', matterLimits.acceptanceChars) || null
+        : (current.acceptanceCriteria ?? null);
+    const maxAutoRounds = clampRounds(input.maxAutoRounds, current.maxAutoRounds);
+    const autoRounds = input.resetAutoRounds ? 0 : current.autoRounds;
+    const lastSummary =
+      input.lastSummary !== undefined
+        ? cleanOptional(input.lastSummary, '进展摘要', 2000) || null
+        : (current.lastSummary ?? null);
+    let escalation: MatterEscalation | undefined = current.escalation;
+    if (input.escalation === null) escalation = undefined;
+    else if (input.escalation !== undefined) escalation = input.escalation;
+    const now = new Date().toISOString();
+    const isTerminal = status === 'completed' || status === 'cancelled';
+    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+    const pendingCallback =
+      isTerminal || status === 'paused-by-human' ? false : current.pendingCallback;
+
+    await this.db.query(
+      `UPDATE ${this.tables.delegations}
+          SET supervisor_session_id = $1, goal = $2, acceptance_criteria = $3, status = $4,
+              auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
+              pending_callback = $9, updated_at = $10, completed_at = $11
+        WHERE id = $12`,
+      [
+        supervisor,
+        goal,
+        acceptanceCriteria,
+        status,
+        autoRounds,
+        maxAutoRounds,
+        lastSummary,
+        escalation ? JSON.stringify(escalation) : null,
+        pendingCallback,
+        now,
+        completedAt,
+        id,
+      ],
+    );
+    if (status === 'completed' && current.status !== 'completed') {
+      const childSessionId = current.childSessionId;
+      if (input.lastSummary && lastSummary) {
+        await this.recordSessionDigest(childSessionId, lastSummary);
+      }
+      const binding = await this.getBinding(childSessionId);
+      const openForChild = await this.listDelegations({ childSessionId, onlyOpen: true });
+      if (binding?.role === 'member' && !openForChild.length) {
+        await this.updateSessionIndex(childSessionId, { workState: 'done' });
+      }
+    }
+    this.touch();
+    return this.requireDelegation(id);
+  }
+
+  async transitionDelegation(
+    id: string,
+    patch: DelegationTransitionPatch,
+  ): Promise<MatterDelegation | undefined> {
+    this.ensureOpen();
+    const current = await this.getDelegation(id);
+    if (!current) return undefined;
+    const status = patch.status ?? current.status;
+    const autoRounds = patch.autoRounds ?? current.autoRounds;
+    const lastChildActivity = patch.lastChildActivity ?? current.lastChildActivity ?? null;
+    const lastSummary =
+      patch.lastSummary !== undefined ? patch.lastSummary : (current.lastSummary ?? null);
+    let escalation = current.escalation;
+    if (patch.escalation === null) escalation = undefined;
+    else if (patch.escalation !== undefined) escalation = patch.escalation;
+    const pendingCallback =
+      patch.pendingCallback !== undefined ? patch.pendingCallback : current.pendingCallback;
+    const now = new Date().toISOString();
+    const isTerminal = status === 'completed' || status === 'cancelled';
+    const completedAt = isTerminal ? (current.completedAt ?? now) : null;
+    const res = await this.db.query<DelegationRow>(
+      `UPDATE ${this.tables.delegations}
+          SET status = $1, auto_rounds = $2, last_child_activity = $3, last_summary = $4,
+              escalation_json = $5, pending_callback = $6, updated_at = $7, completed_at = $8
+        WHERE id = $9
+       RETURNING *`,
+      [
+        status,
+        autoRounds,
+        lastChildActivity,
+        lastSummary,
+        escalation ? JSON.stringify(escalation) : null,
+        pendingCallback,
+        now,
+        completedAt,
+        id,
+      ],
+    );
+    this.touch();
+    return res.rows[0] ? mapDelegation(res.rows[0]) : undefined;
+  }
+
+  async deleteDelegation(id: string): Promise<boolean> {
+    this.ensureOpen();
+    const res = await this.db.query(`DELETE FROM ${this.tables.delegations} WHERE id = $1`, [id]);
+    if ((res.rowCount ?? 0) > 0) {
+      this.touch();
+      return true;
+    }
+    return false;
+  }
+
+  async unassignSessionWithDetails(
+    sessionId: string,
+    options: { cancelDelegations?: boolean } = {},
+  ): Promise<{ unbound: boolean; matterId?: string; cancelledDelegations: MatterDelegation[] }> {
+    this.ensureOpen();
+    const cancelDelegations = options.cancelDelegations !== false;
+    const binding = await this.getBinding(sessionId);
+    if (!binding) return { unbound: false, cancelledDelegations: [] };
+    const now = new Date().toISOString();
+    const cancelledIds = await this.db.transaction(async (tx) => {
+      const del = await tx.query(`DELETE FROM ${this.tables.sessions} WHERE session_id = $1`, [
+        sessionId,
+      ]);
+      if ((del.rowCount ?? 0) === 0) return null;
+      let ids: string[] = [];
+      if (cancelDelegations) {
+        const openRes = await tx.query<{ id: string }>(
+          `UPDATE ${this.tables.delegations}
+              SET status = 'cancelled',
+                  pending_callback = FALSE,
+                  last_summary = COALESCE(last_summary, '会话已移出事项，自动取消未完结托管单。'),
+                  updated_at = $1,
+                  completed_at = COALESCE(completed_at, $1)
+            WHERE matter_id = $2
+              AND (child_session_id = $3 OR supervisor_session_id = $3)
+              AND status NOT IN ('completed', 'cancelled')
+           RETURNING id`,
+          [now, binding.matterId, sessionId],
+        );
+        ids = openRes.rows.map((r) => r.id);
+      }
+      await tx.query(`UPDATE ${this.tables.matters} SET updated_at = $1 WHERE id = $2`, [
+        now,
+        binding.matterId,
+      ]);
+      return ids;
+    });
+    if (cancelledIds === null) return { unbound: false, cancelledDelegations: [] };
+    this.touch();
+    const cancelledDelegations: MatterDelegation[] = [];
+    for (const id of cancelledIds) {
+      const del = await this.getDelegation(id);
+      if (del) cancelledDelegations.push(del);
+    }
+    return { unbound: true, matterId: binding.matterId, cancelledDelegations };
+  }
+
+  async unassignSession(
+    sessionId: string,
+    options?: { cancelDelegations?: boolean },
+  ): Promise<boolean> {
+    return (await this.unassignSessionWithDetails(sessionId, options)).unbound;
+  }
+}

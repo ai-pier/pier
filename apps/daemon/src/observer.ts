@@ -1,8 +1,9 @@
 import type { FastifyBaseLogger } from 'fastify';
 import { PierError, type NativeLiveText, type Session } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
-import { EventStore } from './event-store.ts';
 import { parseRemote } from './device-hub.ts';
+import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
+import { asEventStorage } from './storage/sqlite.ts';
 
 const catalogReconciliationInterval = 120_000;
 
@@ -18,12 +19,17 @@ export class NativeObserver {
   private observing?: Promise<() => void>;
   private closed = false;
   private catalogDue = 0;
-  private readonly store: EventStore;
+  private readonly store: EventStorage;
   private readonly service: PierService;
   private readonly log: FastifyBaseLogger;
   private readonly interval: number;
-  constructor(store: EventStore, service: PierService, log: FastifyBaseLogger, interval = 4000) {
-    this.store = store;
+  constructor(
+    store: EventStoreInput,
+    service: PierService,
+    log: FastifyBaseLogger,
+    interval = 4000,
+  ) {
+    this.store = asEventStorage(store);
     this.service = service;
     this.log = log;
     this.interval = interval;
@@ -36,10 +42,33 @@ export class NativeObserver {
           void this.recordText(id, liveText);
           return;
         }
-        if (transition) this.store.queueNative(id, transition);
+        if (transition) {
+          void this.store.queueNative(id, transition).catch((error) => {
+            if (!this.closed) {
+              this.log.warn({ session: id, code: failureCode(error) }, 'pier.events.queue_failed');
+            }
+          });
+        }
         const turnId = changedTurn ?? transition?.turnId;
-        if (historyRewritten) this.store.queueHistory(id, '');
-        else if (turnId) this.store.queueHistory(id, turnId);
+        if (historyRewritten) {
+          void this.store.queueHistory(id, '').catch((error) => {
+            if (!this.closed) {
+              this.log.warn(
+                { session: id, code: failureCode(error) },
+                'pier.events.history_queue_failed',
+              );
+            }
+          });
+        } else if (turnId) {
+          void this.store.queueHistory(id, turnId).catch((error) => {
+            if (!this.closed) {
+              this.log.warn(
+                { session: id, code: failureCode(error) },
+                'pier.events.history_queue_failed',
+              );
+            }
+          });
+        }
         this.hints.add(id);
         if (scope === 'session' || !this.liveHints.has(id)) this.liveHints.set(id, scope);
         if (!this.hintTimer) {
@@ -47,11 +76,11 @@ export class NativeObserver {
             this.hintTimer = undefined;
             const hints = new Map(this.liveHints);
             this.liveHints.clear();
-            try {
-              this.store.publishHints(hints);
-            } catch (error) {
-              this.log.error({ code: failureCode(error) }, 'pier.events.hint_failed');
-            }
+            void this.store.publishHints(hints).catch((error) => {
+              if (!this.closed) {
+                this.log.error({ code: failureCode(error) }, 'pier.events.hint_failed');
+              }
+            });
           }, 100);
           this.hintTimer.unref();
         }
@@ -67,7 +96,7 @@ export class NativeObserver {
   }
   private async recordText(id: string, sample: NativeLiveText) {
     try {
-      let source = this.store.trackedScope(id);
+      let source = await this.store.trackedScope(id);
       if (!source) {
         let read = this.scopeReads.get(id);
         if (!read) {
@@ -80,7 +109,7 @@ export class NativeObserver {
         source = await read;
       }
       if (!this.closed && this.service.visibleRecord(id, source.cwd))
-        this.store.nativeText(source, sample);
+        await this.store.nativeText(source, sample);
     } catch (error) {
       if (!this.closed)
         this.log.warn(
@@ -102,44 +131,46 @@ export class NativeObserver {
         .catch((error) => this.log.error({ code: failureCode(error) }, 'pier.events.scan_failed'))
         .finally(() => {
           this.scan = undefined;
-          this.schedule(
-            this.hints.size || this.store.catalogNeedsScan()
-              ? 150
-              : Math.max(200, this.catalogDue - Date.now()),
-          );
+          void (async () => {
+            if (this.closed) return;
+            let needsScan = this.hints.size > 0;
+            if (!needsScan) {
+              try {
+                needsScan = await this.store.catalogNeedsScan();
+              } catch {
+                needsScan = false;
+              }
+            }
+            this.schedule(needsScan ? 150 : Math.max(200, this.catalogDue - Date.now()));
+          })();
         });
     }, delay);
     this.timer.unref();
   }
   private async collect() {
-    // A process-scoped SQLite reservation serializes native reads + commits across daemon instances.
-    try {
-      this.store.collectorLock.exec('BEGIN IMMEDIATE');
-    } catch (error) {
-      if (error instanceof Error && 'errcode' in error && error.errcode === 5) {
-        this.catalogDue = Date.now() + this.interval;
-        return;
-      }
-      throw error;
-    }
-    try {
+    const locked = await this.store.withCollectorLock(async () => {
       const hints = new Set(this.hints);
       this.hints.clear();
       // Known sessions can be refreshed without waiting for a full cross-source catalog.
       // A slow or disconnected source must not delay a different session's message hint.
-      this.store.publishNative();
+      await this.store.publishNative();
       const attempted = new Set<string>();
+      let hasUnknownHint = false;
       for (const id of hints) {
         if (this.closed) return;
-        if (parseRemote(id) || !this.store.known(id)) continue;
+        if (parseRemote(id)) continue;
+        if (!(await this.store.known(id))) {
+          hasUnknownHint = true;
+          continue;
+        }
         attempted.add(id);
         await this.collectSession(id);
       }
-      const work = this.store.catalogWork();
+      const work = await this.store.catalogWork();
       const now = Date.now();
       const reconcile =
         work.requested > work.completed || now - work.reconciledAt >= catalogReconciliationInterval;
-      if (reconcile || now >= this.catalogDue || [...hints].some((id) => !this.store.known(id))) {
+      if (reconcile || now >= this.catalogDue || hasUnknownHint) {
         const mode = reconcile ? 'reconcile' : 'indexed';
         const started = performance.now();
         const list = await this.service.localList(mode);
@@ -149,7 +180,7 @@ export class NativeObserver {
             { agent: issue.agent, code: issue.code },
             'pier.events.source_unavailable',
           );
-        this.store.catalog(
+        await this.store.catalog(
           list,
           (id, cwd) => this.service.visibleRecord(id, cwd),
           this.service.agents,
@@ -167,24 +198,27 @@ export class NativeObserver {
         );
       }
       // Catalog discovery may have made queued transitions for a new session publishable.
-      this.store.publishNative();
+      await this.store.publishNative();
       const pending = new Set(
-        [...this.store.pending(), ...hints].filter((id) => !parseRemote(id) && !attempted.has(id)),
+        [...(await this.store.pending()), ...hints].filter(
+          (id) => !parseRemote(id) && !attempted.has(id),
+        ),
       );
       for (const id of pending) {
         if (this.closed) return;
         await this.collectSession(id);
       }
-    } finally {
-      this.store.collectorLock.exec('ROLLBACK');
+    });
+    if (!locked.acquired) {
+      this.catalogDue = Date.now() + this.interval;
     }
   }
   private async collectSession(id: string) {
     try {
       const started = performance.now();
-      const work = this.store.historyWork(id);
+      const work = await this.store.historyWork(id);
       const { detail, history } = await this.service.readObserved(id, work);
-      this.store.detail(detail, history, work);
+      await this.store.detail(detail, history, work);
       this.log.debug(
         {
           session: id,

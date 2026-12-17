@@ -237,6 +237,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
 export async function runPostgresMigrations(
   runInTransaction: <T>(fn: (tx: SqlExecutor) => Promise<T>) => Promise<T>,
   rawSchema?: string,
+  migrations: readonly PostgresMigration[] = POSTGRES_MIGRATIONS,
 ): Promise<number[]> {
   const schema = validatePostgresSchema(rawSchema);
   const t = postgresTables(schema);
@@ -260,7 +261,7 @@ export async function runPostgresMigrations(
     const applied = new Set(appliedResult.rows.map((row) => Number(row.version)));
     const newlyApplied: number[] = [];
 
-    for (const migration of POSTGRES_MIGRATIONS) {
+    for (const migration of migrations) {
       if (applied.has(migration.version)) continue;
       for (const statement of migration.statements(schema)) {
         await tx.query(statement);

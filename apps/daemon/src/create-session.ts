@@ -2,8 +2,9 @@ import { agentIdPattern, pierMcpAccessModes, PierError } from '@ai-pier/core';
 import type { PierMcpAccess, ReplyImage, ReplySettings } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
+import type { EventStoreInput } from './storage/event-types.ts';
+import { asEventStorage } from './storage/sqlite.ts';
 import type { JournalStoreInput } from './storage/types.ts';
-import type { EventStore } from './event-store.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
 import { settingsSchema } from './device-wire.ts';
@@ -30,11 +31,12 @@ type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
 export async function createNativeSession(
   service: PierService,
   journal: JournalStoreInput,
-  events: EventStore,
+  eventsInput: EventStoreInput,
   request: CreateSession,
   expectedSession?: string,
   providers?: ProviderStore,
 ) {
+  const events = asEventStorage(eventsInput);
   const { agent, cwd, text, requestId, images, settings, pierMcp } = request;
   if (!text.trim() && !images?.length)
     throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
@@ -62,9 +64,9 @@ export async function createNativeSession(
     text,
     requestId,
     () =>
-      prepared.deliver((id, update) =>
-        events.stream({ id, cwd: prepared.cwd, agent }, requestId, update),
-      ),
+      prepared.deliver((id, update) => {
+        void events.stream({ id, cwd: prepared.cwd, agent }, requestId, update);
+      }),
     {
       cwd: prepared.cwd,
       kind: 'message',

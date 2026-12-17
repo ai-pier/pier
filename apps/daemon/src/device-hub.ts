@@ -19,7 +19,8 @@ import {
   type PierDeviceStream,
 } from '@ai-pier/core/plugin';
 import { z } from 'zod';
-import { asDevicesStorage } from './storage/sqlite.ts';
+import { asDevicesStorage, asEventStorage } from './storage/sqlite.ts';
+import type { DeviceCatalogSync, EventStorage, EventStoreInput } from './storage/event-types.ts';
 import type { DevicesStorage, DevicesStoreInput } from './storage/types.ts';
 import {
   catalogUpdateSchema,
@@ -41,7 +42,6 @@ import {
   validateStreamParams,
   WebSocketDeviceStream,
 } from './device-stream.ts';
-import type { DeviceCatalogSync, EventStore } from './event-store.ts';
 import { parseAgentToolCall, type AgentToolCall } from './agent-tools.ts';
 
 const linkDiagnostics = channel('ai-pier.device.link');
@@ -93,12 +93,15 @@ const DEFAULT_STREAM_CONNECT_TIMEOUT_MS = 15_000;
 export class DeviceHub {
   private readonly links = new Map<string, Link>();
   private readonly disconnectListeners = new Set<(deviceId: string) => void>();
+  private readonly statusListeners = new Set<
+    (info: { deviceId: string; online: boolean; ownerId?: string }) => void
+  >();
   private readonly pendingStreams = new Map<string, PendingDeviceStream>();
   private readonly activeStreams = new Map<string, Set<WebSocketDeviceStream>>();
   readonly store: DevicesStorage;
   readonly publicPin?: string;
   readonly maxStreamsPerDevice: number;
-  private events?: EventStore;
+  private events?: EventStorage;
   constructor(
     store: DevicesStoreInput,
     publicPin?: string,
@@ -108,8 +111,8 @@ export class DeviceHub {
     this.publicPin = publicPin;
     this.maxStreamsPerDevice = maxStreamsPerDevice;
   }
-  bindEvents(events: EventStore) {
-    this.events = events;
+  bindEvents(events: EventStoreInput) {
+    this.events = asEventStorage(events);
   }
   online(id: string) {
     return this.links.get(id)?.ready === true;
@@ -163,6 +166,23 @@ export class DeviceHub {
       this.disconnectListeners.delete(listener);
     };
   }
+  onDeviceStatusChange(
+    listener: (info: { deviceId: string; online: boolean; ownerId?: string }) => void,
+  ): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+  private notifyDeviceStatus(deviceId: string, online: boolean, ownerId?: string) {
+    for (const listener of [...this.statusListeners]) {
+      try {
+        listener({ deviceId, online, ...(ownerId && { ownerId }) });
+      } catch {
+        /* isolate device status listener errors */
+      }
+    }
+  }
   activeStreamCount(deviceId?: string): number {
     if (deviceId !== undefined) return this.activeStreams.get(deviceId)?.size ?? 0;
     let total = 0;
@@ -186,6 +206,7 @@ export class DeviceHub {
         /* isolate disconnect listener errors */
       }
     }
+    this.notifyDeviceStatus(id, false);
   }
   private teardownDeviceStreams(id: string, code = 4001, reason = 'device offline') {
     const offlineErr = new PierError('device_offline', '设备连接已中断，数据流已关闭。', 503);
@@ -259,7 +280,7 @@ export class DeviceHub {
           .get(id)
           .then((device) => {
             const sessions = device?.sessions ?? [];
-            this.events?.deviceCatalog(id, sessions, sessions, { force: true });
+            return this.events?.deviceCatalog(id, sessions, sessions, { force: true });
           })
           .catch(() => {
             /* Ignore storage errors while shutting down or closing links. */
@@ -298,7 +319,7 @@ export class DeviceHub {
           throw rpcError(new PierError('device_offline', '设备已断开。', 503));
         await this.saveCatalog(id, latest.sessions as Session[], latest.issues);
       }
-      const cursor = this.events.appendDeviceEvents(id, parsed.data.epoch, rows);
+      const cursor = await this.events.appendDeviceEvents(id, parsed.data.epoch, rows);
       return { cursor };
     });
     if (executeAgentTool) {
@@ -382,6 +403,8 @@ export class DeviceHub {
       });
       link.ready = true;
       await this.saveCatalog(id, initial.sessions as Session[], initial.issues, { force: true });
+      const connectedDevice = await this.store.get(id);
+      this.notifyDeviceStatus(id, true, connectedDevice?.ownerId);
       stage = 'ready';
       await rpc.sendNotification('ready', {
         hubId: this.store.id,
@@ -412,7 +435,7 @@ export class DeviceHub {
     const old = before?.sessions ?? [];
     await this.store.snapshot(id, sessions, issues);
     const force = sync.force || JSON.stringify(before?.issues ?? []) !== JSON.stringify(issues);
-    this.events?.deviceCatalog(id, old, (await this.store.get(id))?.sessions ?? [], {
+    await this.events?.deviceCatalog(id, old, (await this.store.get(id))?.sessions ?? [], {
       ...sync,
       force,
     });

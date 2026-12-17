@@ -2,17 +2,22 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PierError } from '@ai-pier/core';
 import type { SessionList } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
-import type { EventStore } from './event-store.ts';
+import type {
+  EventStorage,
+  EventStoreInput,
+  PublishedCatalogSnapshot,
+} from './storage/event-types.ts';
+import { asEventStorage } from './storage/sqlite.ts';
 
-type PublishedCatalog = NonNullable<ReturnType<EventStore['catalogAfter']>>;
+type PublishedCatalog = PublishedCatalogSnapshot;
 
 /** All directory consumers read the observer's published inventory. Native authority stays with session operations. */
 export class SessionDirectory {
-  private readonly events: EventStore;
+  private readonly events: EventStorage;
   private readonly service: PierService;
   private readonly shutdown: AbortSignal;
-  constructor(events: EventStore, service: PierService, shutdown: AbortSignal) {
-    this.events = events;
+  constructor(events: EventStoreInput, service: PierService, shutdown: AbortSignal) {
+    this.events = asEventStorage(events);
     this.service = service;
     this.shutdown = shutdown;
   }
@@ -20,7 +25,7 @@ export class SessionDirectory {
   async local(minimumRequest = 0) {
     const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(45_000)]);
     while (!signal.aborted) {
-      const current = this.events.catalogAfter(0);
+      const current = await this.events.catalogAfter(0);
       if (current && current.completed >= minimumRequest) return this.scoped(current);
       try {
         await delay(50, undefined, { signal });

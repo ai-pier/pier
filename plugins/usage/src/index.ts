@@ -14,9 +14,17 @@ export {
   UsageStore,
   resolveTimeRange,
   startOfLocalDayMs,
+  type QueryScopeOptions,
   type ScanWatermark,
   type StoredDeviceSyncState,
 } from './store.ts';
+export { PostgresUsageStore } from './store-postgres.ts';
+export type {
+  UsageDeltaQueryResult,
+  UsageNodeStatusSnapshot,
+  UsagePruneResult,
+  UsageStoreLike,
+} from './store-types.ts';
 export { UsageCollector } from './collector.ts';
 export { UsageNodeCollector, registerUsageNode } from './node.ts';
 export {

@@ -1,0 +1,188 @@
+import type {
+  Agent,
+  CatalogScan,
+  Detail,
+  HistoryObservation,
+  HistoryObservationRequest,
+  LiveConversation,
+  NativeLiveText,
+  NativeStreamUpdate,
+  NativeTransition,
+  PierEvent,
+  Session,
+  SessionList,
+} from '@ai-pier/core';
+import type { MaybePromise } from './types.ts';
+
+export type EventSessionScope = Pick<Session, 'id' | 'agent' | 'cwd'>;
+
+export type DeviceCatalogSync = {
+  force?: boolean;
+  baseline?: { epoch: string; cursor: number };
+};
+
+export interface StoredEventRow {
+  cwd: string;
+  event: PierEvent;
+}
+
+export type EventStoreListener = (row: StoredEventRow) => void;
+
+export interface CatalogWorkState {
+  requested: number;
+  completed: number;
+  reconciledAt: number;
+}
+
+export interface PublishedCatalogSnapshot {
+  revision: number;
+  directoryRevision: number;
+  completed: number;
+  observedAt?: string;
+  reconciledAt?: string;
+  list: SessionList;
+}
+
+export type ObservationWork = HistoryObservationRequest & {
+  pending: { turnId: string; revision: number }[];
+};
+
+export interface PluginEventPublishInput {
+  type: string;
+  resourceId?: string;
+  sessionId?: string;
+  ownerId?: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface EventBounds {
+  first: number;
+  last: number;
+}
+
+export interface EventReplayResult {
+  head: number;
+  reset?: number;
+  rows: StoredEventRow[];
+}
+
+export interface EventStorage {
+  readonly epoch: string;
+  subscribe(listener: EventStoreListener): () => void;
+  subscribeDirectoryChanges?(listener: (revision: number) => void): () => void;
+  appendDeviceEvents(
+    device: string,
+    epoch: string,
+    rows: { cwd: string; event: PierEvent }[],
+  ): Promise<number>;
+  stream(session: EventSessionScope, request: string, update: NativeStreamUpdate): Promise<void>;
+  trackedScope(id: string): Promise<EventSessionScope | undefined>;
+  requestCatalog(): Promise<number>;
+  catalogWork(): Promise<CatalogWorkState>;
+  catalogNeedsScan(): Promise<boolean>;
+  directoryRevision(): Promise<number>;
+  catalogAfter(revision: number): Promise<PublishedCatalogSnapshot | undefined>;
+  notifyDirectoryChange(): Promise<number>;
+  nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void>;
+  readLive(id: string): Promise<LiveConversation>;
+  read(id: string, load: () => Promise<Detail>): Promise<Detail>;
+  overlay(detail: Detail): Promise<Detail>;
+  alignSourceAgents(sources: ReadonlyArray<{ prefix: string; agent: Agent }>): Promise<number>;
+  publishPluginEvent(pluginId: string, input: PluginEventPublishInput): Promise<PierEvent>;
+  queueNative(id: string, fact: NativeTransition): Promise<void>;
+  queueHistory(id: string, turnId: string): Promise<void>;
+  historyWork(id: string): Promise<ObservationWork>;
+  publishHints(hints: ReadonlyMap<string, 'session' | 'messages'>): Promise<void>;
+  deviceCatalog(
+    deviceId: string,
+    previous: Session[],
+    current: Session[],
+    sync?: DeviceCatalogSync,
+  ): Promise<void>;
+  removeDevice(deviceId: string, sessions: Session[]): Promise<void>;
+  publishNative(): Promise<void>;
+  catalog(
+    list: SessionList,
+    visible: (id: string, cwd: string) => boolean,
+    agents: Agent[],
+    scan?: { mode: CatalogScan; request: number },
+  ): Promise<void>;
+  known(id: string): Promise<boolean>;
+  pending(): Promise<string[]>;
+  detail(detail: Detail, history?: HistoryObservation, work?: ObservationWork): Promise<void>;
+  bounds(): Promise<EventBounds>;
+  replay(after: number, sessionId?: string): Promise<EventReplayResult>;
+  page(after: number, sessionId?: string): Promise<StoredEventRow[]>;
+  withCollectorLock<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }>;
+  ping(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+/** Any synchronous `EventStore` or async `EventStorage` accepted at daemon boundaries. */
+export type EventStoreInput =
+  | EventStorage
+  | {
+      readonly epoch: string;
+      subscribe(listener: EventStoreListener): () => void;
+      subscribeDirectoryChanges?(listener: (revision: number) => void): () => void;
+      appendDeviceEvents(
+        device: string,
+        epoch: string,
+        rows: { cwd: string; event: PierEvent }[],
+      ): MaybePromise<number>;
+      stream(
+        session: EventSessionScope,
+        request: string,
+        update: NativeStreamUpdate,
+      ): MaybePromise<void>;
+      trackedScope(id: string): MaybePromise<EventSessionScope | undefined>;
+      requestCatalog(): MaybePromise<number>;
+      catalogWork(): MaybePromise<CatalogWorkState>;
+      catalogNeedsScan(): MaybePromise<boolean>;
+      directoryRevision(): MaybePromise<number>;
+      catalogAfter(revision: number): MaybePromise<PublishedCatalogSnapshot | undefined>;
+      notifyDirectoryChange(): MaybePromise<number | void>;
+      nativeText(session: EventSessionScope, sample: NativeLiveText): MaybePromise<void>;
+      readLive(id: string): MaybePromise<LiveConversation>;
+      read(id: string, load: () => Promise<Detail>): Promise<Detail>;
+      overlay(detail: Detail): MaybePromise<Detail>;
+      alignSourceAgents(
+        sources: ReadonlyArray<{ prefix: string; agent: Agent }>,
+      ): MaybePromise<number>;
+      publishPluginEvent(pluginId: string, input: PluginEventPublishInput): MaybePromise<PierEvent>;
+      queueNative(id: string, fact: NativeTransition): MaybePromise<void>;
+      queueHistory(id: string, turnId: string): MaybePromise<void>;
+      historyWork(id: string): MaybePromise<ObservationWork>;
+      publishHints(hints: ReadonlyMap<string, 'session' | 'messages'>): MaybePromise<void>;
+      deviceCatalog(
+        deviceId: string,
+        previous: Session[],
+        current: Session[],
+        sync?: DeviceCatalogSync,
+      ): MaybePromise<void>;
+      removeDevice(deviceId: string, sessions: Session[]): MaybePromise<void>;
+      publishNative(): MaybePromise<void>;
+      catalog(
+        list: SessionList,
+        visible: (id: string, cwd: string) => boolean,
+        agents: Agent[],
+        scan?: { mode: CatalogScan; request: number },
+      ): MaybePromise<void>;
+      known(id: string): MaybePromise<boolean>;
+      pending(): MaybePromise<string[]>;
+      detail(
+        detail: Detail,
+        history?: HistoryObservation,
+        work?: ObservationWork,
+      ): MaybePromise<void>;
+      bounds(): MaybePromise<EventBounds>;
+      replay(after: number, sessionId?: string): MaybePromise<EventReplayResult>;
+      page(after: number, sessionId?: string): MaybePromise<StoredEventRow[]>;
+      withCollectorLock<T>(
+        fn: () => Promise<T>,
+      ): Promise<{ acquired: true; value: T } | { acquired: false }>;
+      ping(): MaybePromise<boolean>;
+      close(): MaybePromise<void>;
+    };

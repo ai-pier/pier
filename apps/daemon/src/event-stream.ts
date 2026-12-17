@@ -1,20 +1,59 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
-import { EventStore } from './event-store.ts';
-
+import type { HubEventBus } from './storage/event-bus.ts';
+import type { EventStoreInput } from './storage/event-types.ts';
+import { asEventStorage } from './storage/sqlite.ts';
 import type { MaybePromise } from './storage/types.ts';
+
+function waitForBusOrTimeout(
+  eventBus: HubEventBus | undefined,
+  sessionFilter: string | undefined,
+  ms: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      unsubscribe?.();
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    signal.addEventListener('abort', done, { once: true });
+    if (eventBus) {
+      unsubscribe = eventBus.subscribe((message) => {
+        if (message.type === 'catalog.changed' && !sessionFilter) {
+          done();
+        } else if (
+          message.type === 'event.appended' &&
+          (!sessionFilter || !message.sessionId || message.sessionId === sessionFilter)
+        ) {
+          done();
+        }
+      });
+    }
+    timer = setTimeout(done, ms);
+    timer.unref?.();
+  });
+}
 
 export function eventRoutes(
   api: FastifyInstance,
-  store: EventStore,
+  storeInput: EventStoreInput,
   service: PierService,
   shutdown: AbortSignal,
   isAuthorized?: (req: FastifyRequest) => MaybePromise<boolean>,
   canReceiveEvent?: (req: FastifyRequest, sessionId: string, cwd: string) => MaybePromise<boolean>,
   canReceivePluginEvent?: (req: FastifyRequest, event: PierEvent) => MaybePromise<boolean>,
+  eventBus?: HubEventBus,
 ) {
+  const store = asEventStorage(storeInput);
   api.get<{ Querystring: { after?: string; session?: string } }>(
     '/events',
     {
@@ -41,9 +80,9 @@ export function eventRoutes(
       const closed = new AbortController();
       reply.sse.onClose(() => closed.abort());
       const signal = AbortSignal.any([closed.signal, shutdown]);
-      let cursor = since == null ? store.bounds().last : Number(since);
-      let directoryRevision = store.directoryRevision();
-      let page = store.replay(cursor, req.query.session);
+      let cursor = since == null ? (await store.bounds()).last : Number(since);
+      let directoryRevision = await store.directoryRevision();
+      let page = await store.replay(cursor, req.query.session);
       if (page.reset !== undefined) cursor = page.reset;
       await reply.sse.send({
         event: page.reset === undefined ? 'ready' : 'reset',
@@ -54,7 +93,7 @@ export function eventRoutes(
         while (!signal.aborted && reply.sse.isConnected) {
           if (isAuthorized && !(await isAuthorized(req))) break;
           if (!req.query.session) {
-            const revision = store.directoryRevision();
+            const revision = await store.directoryRevision();
             if (revision !== directoryRevision) {
               directoryRevision = revision;
               await reply.sse.send({ event: 'catalog', data: { revision } });
@@ -80,11 +119,12 @@ export function eventRoutes(
                 : service.visibleRecord(event.sessionId, cwd));
             if (visible) await reply.sse.send({ id: String(cursor), event: 'pier', data: event });
           }
-          // SQLite is shared across daemon processes, so poll the durable cursor;
-          // a short interval also lets brief native token bursts reach readers.
-          if (page.rows.length < 128) await delay(100, undefined, { signal });
+          // Wake immediately via HubEventBus (in-process or PG LISTEN/NOTIFY) with short poll backstop.
+          if (page.rows.length < 128) {
+            await waitForBusOrTimeout(eventBus, req.query.session, 100, signal);
+          }
           if (signal.aborted || !reply.sse.isConnected) break;
-          page = store.replay(cursor, req.query.session);
+          page = await store.replay(cursor, req.query.session);
           if (page.reset !== undefined) {
             cursor = page.reset;
             await reply.sse.send({ event: 'reset', id: String(cursor), data: { cursor } });

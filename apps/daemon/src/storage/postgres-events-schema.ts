@@ -1,0 +1,162 @@
+import {
+  qualifiedTable,
+  validatePostgresSchema,
+  type PostgresMigration,
+} from './postgres-schema.ts';
+
+export interface PostgresEventTableNames {
+  readonly schema: string;
+  readonly sources: string;
+  readonly observed: string;
+  readonly capabilities: string;
+  readonly marks: string;
+  readonly historyCheckpoints: string;
+  readonly historyWork: string;
+  readonly events: string;
+  readonly nativeQueue: string;
+  readonly settings: string;
+  readonly localCatalog: string;
+  readonly remoteCursors: string;
+  readonly liveMessages: string;
+  readonly liveItems: string;
+  readonly liveVersions: string;
+}
+
+export function postgresEventTables(rawSchema?: string): PostgresEventTableNames {
+  const schema = validatePostgresSchema(rawSchema);
+  return {
+    schema,
+    sources: qualifiedTable(schema, 'pier_event_sources'),
+    observed: qualifiedTable(schema, 'pier_event_observed'),
+    capabilities: qualifiedTable(schema, 'pier_event_capabilities'),
+    marks: qualifiedTable(schema, 'pier_event_marks'),
+    historyCheckpoints: qualifiedTable(schema, 'pier_event_history_checkpoints'),
+    historyWork: qualifiedTable(schema, 'pier_event_history_work'),
+    events: qualifiedTable(schema, 'pier_events'),
+    nativeQueue: qualifiedTable(schema, 'pier_event_native_queue'),
+    settings: qualifiedTable(schema, 'pier_event_settings'),
+    localCatalog: qualifiedTable(schema, 'pier_event_local_catalog'),
+    remoteCursors: qualifiedTable(schema, 'pier_event_remote_cursors'),
+    liveMessages: qualifiedTable(schema, 'pier_event_live_messages'),
+    liveItems: qualifiedTable(schema, 'pier_event_live_items'),
+    liveVersions: qualifiedTable(schema, 'pier_event_live_versions'),
+  };
+}
+
+export const POSTGRES_EVENT_MIGRATION_V2: PostgresMigration = {
+  version: 2,
+  name: '002_phase2_events',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [
+      `CREATE TABLE IF NOT EXISTS ${t.sources} (
+        agent TEXT PRIMARY KEY
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.observed} (
+        id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        state TEXT NOT NULL,
+        seen BOOLEAN NOT NULL DEFAULT FALSE,
+        pending BOOLEAN NOT NULL DEFAULT FALSE,
+        fresh BOOLEAN NOT NULL DEFAULT FALSE
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.capabilities} (
+        session TEXT PRIMARY KEY,
+        digest TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.marks} (
+        session TEXT NOT NULL,
+        id TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        status TEXT,
+        turn_id TEXT,
+        PRIMARY KEY (session, id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.historyCheckpoints} (
+        session TEXT PRIMARY KEY,
+        turns TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.historyWork} (
+        session TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (session, turn_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.events} (
+        id BIGSERIAL PRIMARY KEY,
+        session TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        at TEXT NOT NULL,
+        payload JSONB NOT NULL
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS pier_events_native_lifecycle_unique
+        ON ${t.events} (
+          session,
+          (payload->>'type'),
+          (payload->>'turnId'),
+          COALESCE(payload->>'itemId', '')
+        )
+        WHERE payload->>'source' = 'native'
+          AND payload->>'type' IN (
+            'turn.started',
+            'turn.completed',
+            'turn.failed',
+            'turn.interrupted',
+            'item.started',
+            'item.completed'
+          )`,
+      `CREATE INDEX IF NOT EXISTS pier_events_session_id ON ${t.events} (session, id)`,
+      `CREATE TABLE IF NOT EXISTS ${t.nativeQueue} (
+        seq BIGSERIAL UNIQUE NOT NULL,
+        key TEXT PRIMARY KEY,
+        session TEXT NOT NULL,
+        at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.settings} (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.localCatalog} (
+        id TEXT PRIMARY KEY,
+        payload JSONB NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.remoteCursors} (
+        device TEXT NOT NULL,
+        epoch TEXT NOT NULL,
+        cursor BIGINT NOT NULL,
+        PRIMARY KEY (device, epoch)
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.liveMessages} (
+        seq BIGSERIAL UNIQUE NOT NULL,
+        session TEXT NOT NULL,
+        request TEXT NOT NULL,
+        message TEXT NOT NULL,
+        source TEXT,
+        text TEXT NOT NULL,
+        at TEXT NOT NULL,
+        interrupted BOOLEAN NOT NULL DEFAULT FALSE,
+        PRIMARY KEY (session, request, message)
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.liveItems} (
+        seq BIGSERIAL UNIQUE NOT NULL,
+        session TEXT NOT NULL,
+        turn TEXT NOT NULL,
+        item TEXT NOT NULL,
+        observer TEXT NOT NULL,
+        from_start BOOLEAN NOT NULL,
+        text TEXT NOT NULL,
+        at TEXT NOT NULL,
+        phase TEXT,
+        PRIMARY KEY (session, turn, item)
+      )`,
+      `CREATE TABLE IF NOT EXISTS ${t.liveVersions} (
+        session TEXT PRIMARY KEY,
+        sequence INTEGER NOT NULL
+      )`,
+    ];
+  },
+};

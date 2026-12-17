@@ -1,6 +1,9 @@
 import { mkdirSync } from 'node:fs';
 import { DevicesStore } from '../devices-store.ts';
+import { EventStore } from '../event-store.ts';
 import { SendJournal } from '../journal.ts';
+import { createMemoryHubEventBus } from './event-bus.ts';
+import type { EventStorage, EventStoreInput } from './event-types.ts';
 import type {
   DevicesStorage,
   DevicesStoreInput,
@@ -12,9 +15,11 @@ import type {
 
 const ASYNC_DEVICES_STORAGE = Symbol('ai-pier.async-devices-storage');
 const ASYNC_JOURNAL_STORAGE = Symbol('ai-pier.async-journal-storage');
+const ASYNC_EVENT_STORAGE = Symbol('ai-pier.async-event-storage');
 
 type TaggedDevicesStorage = DevicesStorage & { readonly [ASYNC_DEVICES_STORAGE]?: true };
 type TaggedJournalStorage = JournalStorage & { readonly [ASYNC_JOURNAL_STORAGE]?: true };
+type TaggedEventStorage = EventStorage & { readonly [ASYNC_EVENT_STORAGE]?: true };
 
 /**
  * Wrap any synchronous `DevicesStore` (or pass through an existing async `DevicesStorage`)
@@ -245,14 +250,140 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
 }
 
 /**
- * Create the default zero-config local SQLite Hub storage backend (`devices.sqlite` + `journal.sqlite`),
+ * Wrap any synchronous `EventStore` (or pass through an existing async `EventStorage`)
+ * into a strictly-async `EventStorage` contract.
+ */
+export function asEventStorage(input: EventStoreInput): EventStorage {
+  if ((input as TaggedEventStorage)[ASYNC_EVENT_STORAGE]) {
+    return input as EventStorage;
+  }
+  if (!(input instanceof EventStore)) {
+    return input as EventStorage;
+  }
+  const store = input;
+  const wrapped: TaggedEventStorage = {
+    [ASYNC_EVENT_STORAGE]: true,
+    get epoch() {
+      return store.epoch;
+    },
+    subscribe(listener) {
+      return store.subscribe(listener);
+    },
+    subscribeDirectoryChanges(listener) {
+      return store.subscribeDirectoryChanges(listener);
+    },
+    async appendDeviceEvents(device, epoch, rows) {
+      return store.appendDeviceEvents(device, epoch, rows);
+    },
+    async stream(session, request, update) {
+      store.stream(session, request, update);
+    },
+    async trackedScope(id) {
+      return store.trackedScope(id);
+    },
+    async requestCatalog() {
+      return store.requestCatalog();
+    },
+    async catalogWork() {
+      return store.catalogWork();
+    },
+    async catalogNeedsScan() {
+      return store.catalogNeedsScan();
+    },
+    async directoryRevision() {
+      return store.directoryRevision();
+    },
+    async catalogAfter(revision) {
+      return store.catalogAfter(revision);
+    },
+    async notifyDirectoryChange() {
+      return store.notifyDirectoryChange();
+    },
+    async nativeText(session, sample) {
+      store.nativeText(session, sample);
+    },
+    async readLive(id) {
+      return store.readLive(id);
+    },
+    read(id, load) {
+      return store.read(id, load);
+    },
+    async overlay(detail) {
+      return store.overlay(detail);
+    },
+    async alignSourceAgents(sources) {
+      return store.alignSourceAgents(sources);
+    },
+    async publishPluginEvent(pluginId, body) {
+      return store.publishPluginEvent(pluginId, body);
+    },
+    async queueNative(id, fact) {
+      store.queueNative(id, fact);
+    },
+    async queueHistory(id, turnId) {
+      store.queueHistory(id, turnId);
+    },
+    async historyWork(id) {
+      return store.historyWork(id);
+    },
+    async publishHints(hints) {
+      store.publishHints(hints);
+    },
+    async deviceCatalog(deviceId, previous, current, sync) {
+      store.deviceCatalog(deviceId, previous, current, sync);
+    },
+    async removeDevice(deviceId, sessions) {
+      store.removeDevice(deviceId, sessions);
+    },
+    async publishNative() {
+      store.publishNative();
+    },
+    async catalog(list, visible, agents, scan) {
+      store.catalog(list, visible, agents, scan);
+    },
+    async known(id) {
+      return store.known(id);
+    },
+    async pending() {
+      return store.pending();
+    },
+    async detail(detail, history, work) {
+      store.detail(detail, history, work);
+    },
+    async bounds() {
+      return store.bounds();
+    },
+    async replay(after, sessionId) {
+      return store.replay(after, sessionId);
+    },
+    async page(after, sessionId) {
+      return store.page(after, sessionId);
+    },
+    withCollectorLock(fn) {
+      return store.withCollectorLock(fn);
+    },
+    async ping() {
+      return store.ping();
+    },
+    async close() {
+      store.close();
+    },
+  };
+  return wrapped;
+}
+
+/**
+ * Create the default zero-config local SQLite Hub storage backend (`devices.sqlite` + `pier.sqlite` + `events.sqlite`),
  * keeping 100% file layout, schema, WAL checkpointing, and upgrade compatibility.
  */
 export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubStorage {
   let rawDevices: DevicesStore | undefined;
   let rawJournal: SendJournal | undefined;
+  let rawEvents: EventStore | undefined;
   let devicesAdapter: DevicesStorage | undefined;
   let journalAdapter: JournalStorage | undefined;
+  let eventsAdapter: EventStorage | undefined;
+  const eventBus = createMemoryHubEventBus();
   let closed = false;
 
   const requireDevices = (): DevicesStorage => {
@@ -266,6 +397,12 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
       throw new Error('SqliteHubStorage has not been initialized; call await storage.init()');
     }
     return journalAdapter;
+  };
+  const requireEvents = (): EventStorage => {
+    if (!eventsAdapter) {
+      throw new Error('SqliteHubStorage has not been initialized; call await storage.init()');
+    }
+    return eventsAdapter;
   };
 
   const devicesProxy = new Proxy({} as DevicesStorage, {
@@ -284,39 +421,63 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
     },
   });
 
+  const eventsProxy = new Proxy({} as EventStorage, {
+    get(_target, prop) {
+      const target = requireEvents();
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
   return {
     driver: 'sqlite',
     devices: devicesProxy,
     journal: journalProxy,
+    events: eventsProxy,
+    eventBus,
     async init() {
       if (closed) {
         throw new Error('Cannot initialize SqliteHubStorage after close()');
       }
-      if (rawDevices && rawJournal) return;
+      if (rawDevices && rawJournal && rawEvents) return;
       mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
       const journal = new SendJournal(options.stateDir);
+      let devices: DevicesStore | undefined;
       try {
-        const devices = new DevicesStore(options.stateDir, options.name);
+        devices = new DevicesStore(options.stateDir, options.name);
+        const events = new EventStore(options.stateDir);
+        await eventBus.init();
         rawJournal = journal;
         rawDevices = devices;
+        rawEvents = events;
         journalAdapter = asJournalStorage(journal);
         devicesAdapter = asDevicesStorage(devices);
+        eventsAdapter = asEventStorage(events);
       } catch (error) {
+        devices?.close();
         journal.close();
         throw error;
       }
     },
     async ping() {
-      if (closed || !rawDevices || !rawJournal) return false;
-      return rawDevices.ping() && rawJournal.ping();
+      if (closed || !rawDevices || !rawJournal || !rawEvents) return false;
+      return rawDevices.ping() && rawJournal.ping() && rawEvents.ping() && (await eventBus.ping());
     },
     async close() {
       if (closed) return;
       closed = true;
       try {
-        rawJournal?.close();
+        await eventBus.close();
       } finally {
-        rawDevices?.close();
+        try {
+          rawEvents?.close();
+        } finally {
+          try {
+            rawJournal?.close();
+          } finally {
+            rawDevices?.close();
+          }
+        }
       }
     },
   };

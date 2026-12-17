@@ -1,4 +1,36 @@
+export {
+  createMemoryHubEventBus,
+  createPostgresHubEventBus,
+  parseHubEventBusPayload,
+  resolvePostgresEventBusChannel,
+  type DirectListenSqlExecutor,
+  type HubEventBus,
+  type HubEventBusEnvelope,
+  type HubEventBusListener,
+  type HubEventBusMessage,
+  type PgListenClientLike,
+  type PostgresHubEventBusOptions,
+} from './event-bus.ts';
+export type {
+  CatalogWorkState,
+  DeviceCatalogSync,
+  EventBounds,
+  EventReplayResult,
+  EventSessionScope,
+  EventStorage,
+  EventStoreInput,
+  EventStoreListener,
+  ObservationWork,
+  PluginEventPublishInput,
+  PublishedCatalogSnapshot,
+  StoredEventRow,
+} from './event-types.ts';
 export { createHubStorage, parsePostgresSslEnv, type CreateHubStorageInput } from './factory.ts';
+export {
+  POSTGRES_EVENT_MIGRATION_V2,
+  postgresEventTables,
+  type PostgresEventTableNames,
+} from './postgres-events-schema.ts';
 export {
   createPostgresHubStorage,
   normalizePgSslOption,
@@ -18,7 +50,12 @@ export {
   type PostgresMigration,
   type PostgresTableNames,
 } from './postgres-schema.ts';
-export { asDevicesStorage, asJournalStorage, createSqliteHubStorage } from './sqlite.ts';
+export {
+  asDevicesStorage,
+  asEventStorage,
+  asJournalStorage,
+  createSqliteHubStorage,
+} from './sqlite.ts';
 export type {
   DevicesStorage,
   DevicesStoreInput,
