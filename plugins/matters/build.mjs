@@ -3,7 +3,7 @@ import { build } from 'esbuild';
 
 const { metafile } = await build({
   metafile: true,
-  entryPoints: ['src/web/entry.tsx', 'src/web/style.css'],
+  entryPoints: { entry: 'src/web/entry.tsx', style: 'src/web/bundle.css' },
   outdir: 'dist/web',
   bundle: true,
   format: 'esm',

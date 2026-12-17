@@ -456,3 +456,9 @@
   overflow-x: auto;
   white-space: nowrap;
 }
+
+@media (max-width: 760px), (pointer: coarse) {
+  :where([data-pier-embed]) :is(.dlg-embed-input, .dlg-picker-search, .pier-question-custom-input) {
+    font-size: 16px;
+  }
+}

@@ -1,0 +1,189 @@
+/* Native and embedded headers share this slot, even without PierToolsMenu.
+   Standalone plugin styles can also be loaded without the primitives sheet. */
+:where([data-pier-theme='dark'], [data-theme='dark'], .dark)
+  [data-pier-slot='session.header.actions'],
+[data-pier-slot='session.header.actions'][data-pier-theme='dark'] {
+  color-scheme: dark;
+}
+
+[data-pier-slot='session.header.actions'][data-pier-theme='light'] {
+  color-scheme: light;
+}
+
+:where([data-pier-slot='session.header.actions']) {
+  --border-default: var(--pier-border, light-dark(rgb(17 24 39 / 12%), rgb(255 255 255 / 12%)));
+  --border-strong: var(
+    --pier-border-strong,
+    light-dark(rgb(17 24 39 / 22%), rgb(255 255 255 / 24%))
+  );
+  --bg-subtle: var(--pier-subtle-fill, light-dark(#f4f5f7, #1d222c));
+  --bg-elevated: var(--pier-surface-elevated, light-dark(#fff, #191d26));
+  --ink-primary: var(--pier-text, light-dark(#14171f, #f3f4f6));
+  --ink-secondary: var(--pier-muted, light-dark(#646a78, #9ca3af));
+  --radius-sm: var(--pier-radius-sm, 8px);
+  --radius-md: var(--pier-radius-md, 12px);
+  --radius-pill: 999px;
+  --shadow-md: var(--pier-shadow-md, 0 10px 28px light-dark(rgb(17 24 39 / 12%), rgb(0 0 0 / 48%)));
+}
+
+/* An explicitly themed slot also owns the hover token inside a differently themed page. */
+:where([data-pier-slot='session.header.actions'][data-pier-ui]) {
+  --bg-hover: var(--pier-hover-fill);
+}
+
+:where([data-pier-slot='session.header.actions'], .pier-sp-tools-menu, .pier-sp-plugin-launch) {
+  --pier-header-hover: var(--bg-hover, var(--pier-hover-fill, light-dark(#eceef2, #242a37)));
+}
+
+/* The native thread and PierToolsMenu mount the same slot. Leave plugin badges
+   and menu items with their own classes in control of their presentation. */
+.pier-sp-plugin-launch,
+.pier-sp-tools-trigger,
+:where([data-pier-slot='session.header.actions']) > button:where(:not([class])),
+:where([data-pier-slot='session.header.actions']) .icon-button {
+  cursor: pointer;
+  font-family: inherit;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm, var(--pier-radius-sm));
+  border: 1px solid var(--border-default, var(--pier-border));
+  background: var(--bg-subtle, var(--pier-subtle-fill));
+  color: var(--ink-secondary, var(--pier-muted));
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+
+  &:hover:where(:not(:disabled)) {
+    background: var(--pier-header-hover);
+    color: var(--ink-primary, var(--pier-text));
+    border-color: var(--border-strong, var(--pier-border-strong));
+  }
+}
+
+:where([data-pier-slot='session.header.actions']) .icon-button {
+  width: 28px;
+  height: 28px;
+  padding: 4px;
+  list-style: none;
+}
+
+:where([data-pier-slot='session.header.actions']) summary.icon-button::-webkit-details-marker {
+  display: none;
+}
+
+:where([data-pier-slot='session.header.actions']) summary.icon-button::marker {
+  content: '';
+}
+
+.pier-sp-tools-menu,
+:where([data-pier-slot='session.header.actions']) .head-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.pier-sp-tools-popover,
+:where([data-pier-slot='session.header.actions']) .head-menu > nav {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  box-sizing: border-box;
+  width: 184px;
+  max-height: min(70vh, 420px);
+  overflow: auto;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: 5px;
+  border-radius: var(--radius-md, var(--pier-radius-md));
+  background: var(--bg-elevated, var(--pier-surface-elevated));
+  border: 1px solid var(--border-default, var(--pier-border));
+  box-shadow: var(--shadow-md, var(--pier-shadow-md));
+  color: var(--ink-primary, var(--pier-text));
+}
+
+/* The host may place the actions at either end of its toolbar. */
+:where([data-pier-slot='session.header.actions']) .head-menu {
+  anchor-scope: --pier-head-menu;
+  anchor-name: --pier-head-menu;
+
+  & > nav {
+    --menu-width: min(330px, 85vw);
+    position: fixed;
+    top: 48px;
+    right: 12px;
+    width: var(--menu-width);
+    max-height: min(70dvh, 420px, 100dvh - 60px);
+    max-width: none;
+
+    @supports (anchor-scope: --pier-head-menu) {
+      position-anchor: --pier-head-menu;
+      top: calc(anchor(bottom) + 6px);
+      position-try-fallbacks: flip-block;
+      right: clamp(12px, anchor(right), 100vw - var(--menu-width) - 12px);
+    }
+  }
+
+  & > nav span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.pier-sp-tools-list,
+:where([data-pier-slot='session.header.actions']) .head-menu > nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pier-sp-tools-item,
+:where([data-pier-slot='session.header.actions']) .head-menu > nav button {
+  cursor: pointer;
+  font-family: inherit;
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm, var(--pier-radius-sm));
+  background: transparent;
+  color: var(--ink-primary, var(--pier-text));
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.pier-sp-tools-item:hover,
+:where([data-pier-slot='session.header.actions']) .head-menu > nav button:hover:not(:disabled) {
+  background: var(--pier-header-hover);
+}
+
+:where([data-pier-slot='session.header.actions']) .head-menu > nav button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+:where([data-pier-slot='session.header.actions']) .head-menu > nav small {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}

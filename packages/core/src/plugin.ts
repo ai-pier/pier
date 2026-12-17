@@ -5,9 +5,6 @@ import type {
   Operation,
   PermissionMode,
   ProviderProfile,
-  Session,
-  SessionArtifact,
-  RuntimeSource,
   PierEvent,
   PierMcpAccess,
   Receipt,
@@ -15,6 +12,30 @@ import type {
   SessionList,
 } from './index.ts';
 import type { CliExtensionContext } from './runtime.ts';
+
+import type {
+  PierPluginDeviceInfo,
+  PierDeviceStream,
+  PierNodePluginHost,
+  PierNodePluginCleanup,
+  PluginRuntimeRoot,
+  PluginWorkspaceRole,
+} from './plugin-device.ts';
+import type {
+  PluginEventBatch,
+  PluginEventWatchOptions,
+  PluginPrincipal,
+  PluginRequestAsInput,
+  PluginResourceAction,
+  PluginResourceDescriptor,
+  PluginRouteOptions,
+  PluginSessionAction,
+  PluginSubject,
+  PluginWorkspaceInfo,
+} from './plugin-access.ts';
+export type * from './plugin-access.ts';
+export type * from './plugin-device.ts';
+export type * from './plugin-web.ts';
 export const pluginProtocolVersion = 1;
 export const pluginIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const pluginToolNamePattern = /^[a-z][a-z0-9_]{1,63}$/;
@@ -128,146 +149,6 @@ export interface PierPluginWebAsset {
   entryFile: string;
   cssFile?: string;
 }
-export interface PierDevicePluginDescriptor {
-  id: string;
-  version: string;
-  methods?: readonly string[];
-  streams?: readonly string[];
-}
-export interface PierDeviceCapabilities {
-  chunkedRpc?: boolean;
-  pluginCall?: boolean;
-  deviceStream?: boolean;
-  historyWindows?: boolean;
-  lazyToolBodies?: boolean;
-  creationControls?: boolean;
-  artifacts?: boolean;
-}
-export interface PierPluginDeviceInfo {
-  id: string;
-  name: string;
-  role: 'hub' | 'node';
-  local: boolean;
-  online: boolean;
-  ownerId?: string;
-  platform?: string;
-  nodeVersion?: string;
-  lastSeen?: string;
-  plugins: readonly PierDevicePluginDescriptor[];
-  capabilities: PierDeviceCapabilities;
-}
-export interface PluginWorkspaceRole {
-  readonly role: 'hub' | 'node';
-  readonly hubId?: string;
-  readonly hubOrigin?: string;
-  readonly connection?: string;
-}
-export interface PierNodeMethodContext {
-  readonly pluginId: string;
-  readonly method: string;
-  readonly callerPluginId: string;
-  readonly deviceId: string;
-  readonly signal: AbortSignal;
-}
-export type PierNodeMethodHandler<TParams = unknown, TResult = unknown> = (
-  params: TParams,
-  ctx: PierNodeMethodContext,
-) => TResult | Promise<TResult>;
-export type PierStreamData = Uint8Array | string;
-export interface PierStreamControlMessage {
-  type: string;
-  payload?: Record<string, unknown>;
-}
-export interface PierDeviceStreamCloseInfo {
-  code?: number;
-  reason?: string;
-  error?: Error;
-}
-export interface PierDeviceStream {
-  readonly streamId: string;
-  readonly deviceId: string;
-  readonly pluginId: string;
-  readonly streamType: string;
-  /** Backpressure high-water mark in bytes (default 512 KiB). */
-  readonly maxBufferedBytes: number;
-  /** Current approximate outbound buffered bytes queued toward the peer. */
-  readonly bufferedBytes: number;
-  /** True when outbound buffering has reached or exceeded `maxBufferedBytes` or peer paused delivery. */
-  readonly backpressured: boolean;
-  /** True once the stream has closed. */
-  readonly closed: boolean;
-  /**
-   * Enqueue a binary or text frame. Returns `true` when below the backpressure threshold,
-   * or `false` when callers should pause and await `waitForDrain()` / `onDrain()`.
-   */
-  send(data: PierStreamData): boolean;
-  /** Enqueue an out-of-band JSON control/metadata frame without colliding with binary/text data. */
-  sendControl(message: PierStreamControlMessage): boolean;
-  /** Resolves once outbound buffering drops below the low-water mark (rejects if closed or aborted). */
-  waitForDrain(signal?: AbortSignal): Promise<void>;
-  /** Subscribe to inbound binary (`Uint8Array`) or text (`string`) data frames. */
-  onData(listener: (data: PierStreamData) => void): () => void;
-  /** Subscribe to inbound JSON control/metadata frames. */
-  onControl(listener: (message: PierStreamControlMessage) => void): () => void;
-  /** Subscribe to drain notifications emitted after backpressure clears. */
-  onDrain(listener: () => void): () => void;
-  /** Subscribe to backpressure state transitions (`true` = paused, `false` = resumed). */
-  onBackpressure(listener: (paused: boolean) => void): () => void;
-  /** Subscribe to stream close (invoked at most once; immediately if already closed). */
-  onClose(listener: (info: PierDeviceStreamCloseInfo) => void): () => void;
-  /** Signal flow-control backpressure to pause inbound delivery from the peer. */
-  pause(): void;
-  /** Resume inbound delivery and signal flow-control credit to the peer. */
-  resume(): void;
-  /** Close the duplex stream cleanly (idempotent). */
-  close(code?: number, reason?: string): void;
-}
-export interface PierNodeStreamContext {
-  readonly pluginId: string;
-  readonly streamType: string;
-  readonly callerPluginId: string;
-  readonly deviceId: string;
-  readonly params: Readonly<Record<string, unknown>>;
-  readonly signal: AbortSignal;
-}
-export type PierNodeStreamHandler = (
-  stream: PierDeviceStream,
-  ctx: PierNodeStreamContext,
-) => void | Promise<void>;
-export interface PierLocalPathInfo {
-  exists: boolean;
-  isFile: boolean;
-  isDirectory: boolean;
-  realPath?: string;
-}
-export interface PierNodePluginHost {
-  readonly deviceId: string;
-  readonly deviceName: string;
-  readonly stateDir: string;
-  readonly config: Readonly<Record<string, unknown>>;
-  /** Register an RPC method handler for this plugin on the local Hub or remote Node. */
-  registerMethod<TParams = unknown, TResult = unknown>(
-    method: string,
-    handler: PierNodeMethodHandler<TParams, TResult>,
-  ): void;
-  /** Register an on-demand duplex data-stream handler for `openDeviceStream`. */
-  registerStreamHandler(streamType: string, handler: PierNodeStreamHandler): void;
-  /** Resolve and validate a local path (optionally confined inside `rootDir`) without mutating disk. */
-  resolveLocalPath(targetPath: string, rootDir?: string): string;
-  /** Read-only inspection of a local path's existence, type, and canonical real path. */
-  inspectLocalPath(targetPath: string): Promise<PierLocalPathInfo>;
-  /** Optional read-only profile root directories of loaded local runtime bindings on this device. */
-  listRuntimeRoots?(): PluginRuntimeRoot[];
-  log(
-    level: 'debug' | 'info' | 'warn' | 'error',
-    msg: string,
-    fields?: Record<string, unknown>,
-  ): void;
-}
-export type PierNodePluginCleanup =
-  | void
-  | (() => void | Promise<void>)
-  | { close?(): void | Promise<void> };
 export interface PierPlugin {
   protocolVersion: typeof pluginProtocolVersion;
   id: string;
@@ -308,74 +189,6 @@ export interface PierPluginSummary extends Pick<
     websockets?: boolean;
   };
   web?: { entryUrl: string; cssUrl?: string };
-}
-export interface PluginPrincipal {
-  id: string;
-  role: 'admin' | 'user';
-  metadata?: Record<string, unknown>;
-}
-export type PluginResourceAction = 'read' | 'write' | 'manage';
-export type PluginSessionAction = 'read' | 'reply' | 'manage' | 'mention' | 'fork-readonly';
-export interface PluginRuntimeRoot {
-  agent: Agent;
-  label: string;
-  sourcePrefix: string;
-  rootDir: string;
-  identityNamespace: Agent;
-}
-export interface PluginResourceDescriptor {
-  type: string;
-  id: string;
-  ownerId?: string;
-  scopeKey?: string;
-}
-export interface PluginRouteOptions {
-  /**
-   * Allow authenticated `role: 'user'` principals to reach this plugin's routes.
-   * Plugins enabling this MUST enforce `host.authorizeResource(...)` on every resource operation.
-   * Defaults to `false` (admin-only, fail-closed).
-   */
-  allowUserPrincipals?: boolean;
-  /**
-   * Optional plugin-scoped request authenticator (e.g. short-lived capability tokens).
-   * Only consulted on routes registered by this plugin when standard Pier auth did not identify a caller.
-   * Never grants access to Core routes or other plugins.
-   */
-  authenticateRequest?: (request: unknown) => boolean | Promise<boolean>;
-  /**
-   * Optional explicit routes registered by this plugin that may be invoked through `host.requestAs(...)`.
-   * Paths are relative to `/api` (e.g. `/example/items/:id/action`) and must match routes actually registered by this plugin.
-   */
-  allowRequestAs?: readonly {
-    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
-    path: string;
-  }[];
-}
-export interface PluginWorkspaceInfo {
-  id: string;
-  role: 'hub' | 'node';
-  hubId?: string;
-}
-export interface PluginSubject {
-  id: string;
-  role: 'admin' | 'user';
-  metadata?: Record<string, unknown>;
-}
-export interface PluginRequestAsInput {
-  origin: 'human' | 'automation';
-  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
-  url: string;
-  payload?: object;
-}
-export interface PluginEventWatchOptions {
-  types: readonly string[];
-  after?: { epoch: string; cursor: number };
-}
-export interface PluginEventBatch {
-  epoch: string;
-  cursor: number;
-  reset: boolean;
-  events: readonly PierEvent[];
 }
 export interface PluginAttentionContext {
   principal?: PluginPrincipal;
@@ -753,288 +566,3 @@ export interface PierPluginServerHost {
   ): void;
 }
 export type PierPluginHost = PierPluginServerHost;
-
-export interface PierWebState {
-  sessions: readonly Session[];
-  selectedSessionId?: string;
-  devices: readonly { id: string; name: string; online: boolean }[];
-  catalogRevision?: number;
-  runtimes: readonly RuntimeSource[];
-  dismissals?: Readonly<Record<string, string>>;
-}
-export interface SidebarSessionPill {
-  label: string;
-  tone?: 'neutral' | 'active' | 'warning' | 'danger' | 'muted';
-  title?: string;
-}
-export type SidebarSessionActionIcon =
-  | 'close'
-  | 'check'
-  | 'archive'
-  | 'restore'
-  | 'folder'
-  | 'more'
-  | 'star'
-  | 'pencil'
-  | 'logout';
-export interface SidebarSessionAction {
-  label: string;
-  title?: string;
-  icon?: SidebarSessionActionIcon;
-  testId?: string;
-  onClick(): void;
-}
-export interface SidebarSessionMenuItem {
-  id: string;
-  label: string;
-  description?: string;
-  icon?: SidebarSessionActionIcon;
-  indent?: number;
-  tone?: 'default' | 'danger';
-  disabled?: boolean;
-  dividerBefore?: boolean;
-  children?: readonly SidebarSessionMenuItem[];
-  onSelect?(): void;
-}
-export interface SidebarSessionRowOptions {
-  session: Session;
-  pills?: readonly SidebarSessionPill[];
-  indent?: number;
-  muted?: boolean;
-  subtitle?: string;
-  subtitleTitle?: string;
-  action?: SidebarSessionAction;
-  quickAction?: SidebarSessionAction;
-  menuItems?: readonly SidebarSessionMenuItem[];
-}
-export interface SidebarSessionRowHandle {
-  update(options: SidebarSessionRowOptions): void;
-  dispose(): void;
-}
-// Resolve the DOM constructor even when a bundled adapter inlines React's empty HTMLElement interface.
-type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
-
-export interface PierSidePaneClient {
-  request<T = unknown>(path: string, init?: RequestInit): Promise<T>;
-  readArtifact?(
-    sessionId: string,
-    filePath: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<SessionArtifact>;
-}
-export interface PierComposerContextImage {
-  name: string;
-  mimeType: string;
-  dataUrl: string;
-}
-export interface PierComposerContextPayload {
-  text?: string;
-  markdown?: string;
-  images?: readonly PierComposerContextImage[];
-  focus?: boolean;
-  sessionId?: string;
-}
-export interface PierWebCommand {
-  id: string;
-  title: string;
-  subtitle?: string;
-  shortcut?: string;
-  group?: string;
-  when?: () => boolean;
-  run: () => void | Promise<void>;
-}
-export interface PierRegisteredCommand extends PierWebCommand {
-  key: string;
-  pluginId: string;
-}
-export interface PierSidePaneContext {
-  sessionId?: string;
-  deviceId?: string;
-  cwd?: string;
-  client: PierSidePaneClient;
-  locale: 'zh' | 'en';
-  theme: 'light' | 'dark';
-  isActive: boolean;
-  close(): void;
-  /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
-  appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
-  /** Register a global workspace command (automatically disposed when this pane unmounts). */
-  registerCommand(command: PierWebCommand): () => void;
-}
-export type PierSidePaneVisibilityContext = Pick<
-  PierSidePaneContext,
-  'sessionId' | 'deviceId' | 'cwd' | 'locale' | 'theme'
->;
-export type PierSidePaneCleanup =
-  | (() => void)
-  | { update?(ctx: PierSidePaneContext): void; dispose?(): void }
-  | void;
-export interface PierSidePaneTabRegistration {
-  id: string;
-  title: string;
-  icon?: string;
-  order?: number;
-  keepMounted?: boolean;
-  isVisible?(ctx: PierSidePaneVisibilityContext): boolean;
-  /**
-   * Optional reactive visibility watcher invoked when the active visibility context changes.
-   * Call `notify()` when asynchronous capability probes resolve so the host re-evaluates `isVisible(ctx)`.
-   */
-  watchVisibility?(ctx: PierSidePaneVisibilityContext, notify: () => void): (() => void) | void;
-  mount(container: PierWebContainer, ctx: PierSidePaneContext): PierSidePaneCleanup;
-}
-export interface PierWorkspaceViewContext {
-  client: PierSidePaneClient;
-  locale: 'zh' | 'en';
-  isEn: boolean;
-  theme: 'light' | 'dark';
-  isActive: boolean;
-  selectSession(id: string): void;
-  openSidePaneTab(tabId: string): void;
-  navigateView(viewId: string): void;
-}
-export type PierWorkspaceViewCleanup =
-  | (() => void)
-  | { update?(ctx: PierWorkspaceViewContext): void; dispose?(): void }
-  | void;
-export interface PierWorkspaceViewRegistration {
-  id: string;
-  title: string | { zh: string; en: string };
-  description?: string | { zh: string; en: string };
-  icon?: string;
-  order?: number;
-  /**
-   * Optional placement hint in the primary navigation rail.
-   * `'primary'` (default) shows directly in the top primary view strip;
-   * `'secondary'` groups lower-frequency views into the rail's overflow "More" menu and command palette.
-   */
-  placement?: 'primary' | 'secondary';
-  keepMounted?: boolean;
-  mount(container: PierWebContainer, ctx: PierWorkspaceViewContext): PierWorkspaceViewCleanup;
-}
-export interface PierWebSlotContexts {
-  'home.attention': { isEn: boolean; locale: 'zh' | 'en' };
-  'home.context-pills': {
-    supportsPierMcp?: boolean;
-    pluginData: Record<string, unknown>;
-    setPluginData(value: unknown): void;
-    busy: boolean;
-    enableMcp(): void;
-    disableMcp?(): void;
-    isEn: boolean;
-    locale: 'zh' | 'en';
-    cwd?: string;
-    agent?: Agent;
-    deviceId?: string;
-    text?: string;
-  };
-  'settings.plugin': { isEn: boolean };
-  'sidebar.top': {
-    sessions: readonly Session[];
-    selectedSessionId?: string;
-    search: string;
-    triage: string;
-    hasActiveFilter: boolean;
-    isEn: boolean;
-    grouped: boolean;
-    dismissals?: Readonly<Record<string, string>>;
-    dismissible: ReadonlySet<string>;
-    dismiss(session: Session): void;
-    mountSessionRow(
-      container: PierWebContainer,
-      options: SidebarSessionRowOptions,
-    ): SidebarSessionRowHandle;
-  };
-  'session.header.actions': { session: Session; isEn: boolean };
-  'thread.top': {
-    session: Session;
-    locale: 'zh' | 'en';
-    isEn: boolean;
-    theme: 'light' | 'dark';
-    canReply: boolean;
-    isActive: boolean;
-    sendMessage(text: string): Promise<void>;
-  };
-  'new-session.fields': {
-    pluginData: Record<string, unknown>;
-    setPluginData(value: unknown): void;
-    busy: boolean;
-    enableMcp(): void;
-  };
-  'workbench.sidePane': PierSidePaneContext;
-  overlay: Record<string, never>;
-}
-export type PierWebSlot = keyof PierWebSlotContexts;
-export type PierWebMount<C> = (
-  container: PierWebContainer,
-  context: C,
-) => void | { update?(context: C): void; dispose?(): void };
-export interface BubblePresentation {
-  text: string;
-  pills?: Array<{ label: string; title?: string; tone?: string; sessionId?: string }>;
-}
-export interface MentionRank {
-  score: number;
-  label?: string;
-  search?: string;
-  highlight?: boolean;
-}
-export type MentionRanks = ReadonlyMap<string, MentionRank>;
-export interface PierWebPluginHost {
-  request<T>(path: string, init?: RequestInit): Promise<T>;
-  getState(): PierWebState;
-  subscribe(fn: () => void): () => void;
-  selectSession(id: string): void;
-  openNewSession(opts?: {
-    pluginData?: Record<string, unknown>;
-    titleHint?: string;
-    enableMcp?: boolean;
-    sourceSessionId?: string;
-  }): void;
-  refreshCatalog(): void;
-  invalidate(): void;
-  /** Re-evaluate registered side-pane tab visibility and metadata (e.g. after async context probes settle). */
-  invalidateSidePaneTabs(): void;
-  registerSlot<K extends PierWebSlot>(
-    name: K,
-    mount: PierWebMount<PierWebSlotContexts[K]>,
-  ): () => void;
-  registerSidePaneTab(tab: PierSidePaneTabRegistration): () => void;
-  openSidePaneTab(tabId: string): void;
-  registerWorkspaceView(view: PierWorkspaceViewRegistration): () => void;
-  openWorkspaceView(viewId: string): void;
-  /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
-  appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
-  /** Register a global workspace command available to the CommandBar palette and shortcut dispatcher. */
-  registerCommand(command: PierWebCommand): () => void;
-  /** Return currently registered global workspace commands (filtered by `when()` unless `includeUnavailable` is true). */
-  getRegisteredCommands(options?: {
-    includeUnavailable?: boolean;
-  }): readonly PierRegisteredCommand[];
-  registerBubbleTransformer(fn: (text: string) => BubblePresentation): () => void;
-  registerMentionRanker(
-    fn: (context: {
-      excludeSessionId?: string;
-      pluginData?: Record<string, unknown>;
-      isEn: boolean;
-    }) => MentionRanks,
-  ): () => void;
-  registerSidebarPartitioner(
-    fn: (
-      sessions: readonly Session[],
-      context?: { hasActiveFilter: boolean },
-    ) => {
-      hiddenSessionIds: Iterable<string>;
-      attentionSessionIds?: Iterable<string>;
-      searchLabels?: ReadonlyMap<string, string>;
-      hasGroups?: boolean;
-      suppressStandalone?: boolean;
-    },
-  ): () => void;
-  registerSidebarSessionMenuProvider(
-    fn: (
-      session: Session,
-      context: { isEn: boolean },
-    ) => readonly SidebarSessionMenuItem[] | undefined,
-  ): () => void;
-}

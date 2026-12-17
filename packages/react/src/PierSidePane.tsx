@@ -1,4 +1,4 @@
-import { SidePaneIcon } from './SidePaneIcon.tsx';
+import { SidePaneTabs } from './SidePaneTabs.tsx';
 import {
   useCallback,
   useEffect,
@@ -206,15 +206,6 @@ export function SidePaneFrame({
     [tabs, activeTabId],
   );
 
-  // Ensure the active tab scrolls into view in Row 1 when programmatically focused.
-  useEffect(() => {
-    if (!open || !activeTab) return;
-    const activeEl = paneRef.current?.querySelector<HTMLElement>(
-      `.pier-sp-tab[data-tab-id="${CSS.escape(activeTab.id)}"]`,
-    );
-    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [open, activeTab?.id]);
-
   // Track visited tabs so keepMounted tabs stay mounted across switches and clean up when closed.
   const [mountedIds, setMountedIds] = useState<Set<string>>(() =>
     activeTab ? new Set([activeTab.id]) : new Set(),
@@ -364,64 +355,13 @@ export function SidePaneFrame({
             </button>
           )}
 
-          <div
-            className="pier-sp-tabs"
-            role="tablist"
-            aria-label={isEn ? 'Workbench tabs' : '工作台标签页'}
-          >
-            {tabs.map((tab) => {
-              const isActive = tab.id === activeTab.id;
-              const closable = tab.closable !== false && !!onCloseTab;
-              return (
-                <div
-                  key={tab.id}
-                  className={'pier-sp-tab' + (isActive ? ' is-active' : '')}
-                  data-testid="side-pane-tab"
-                  data-tab-id={tab.id}
-                  data-active={isActive ? 'true' : undefined}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    className="pier-sp-tab-trigger"
-                    title={tab.subtitle ?? tab.title}
-                    onClick={() => onSelectTab?.(tab.id)}
-                  >
-                    <SidePaneIcon icon={tab.icon} />
-                    <span className="pier-sp-tab-title">{tab.title}</span>
-                  </button>
-                  {closable && (
-                    <button
-                      type="button"
-                      className="pier-sp-tab-close"
-                      aria-label={isEn ? `Close ${tab.title}` : `关闭 ${tab.title}`}
-                      title={isEn ? `Close ${tab.title}` : `关闭 ${tab.title}`}
-                      data-testid="side-pane-tab-close"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onCloseTab(tab.id);
-                      }}
-                    >
-                      <svg
-                        aria-hidden="true"
-                        width="12"
-                        height="12"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="M18 6 6 18M6 6l12 12" />
-                      </svg>
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          <SidePaneTabs
+            tabs={tabs}
+            activeTabId={activeTab.id}
+            onSelectTab={onSelectTab}
+            onCloseTab={onCloseTab}
+            isEn={isEn}
+          />
 
           {headerExtras && <div className="pier-sp-header-extras">{headerExtras}</div>}
 

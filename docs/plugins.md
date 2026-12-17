@@ -240,6 +240,7 @@ export function register(host: PierWebPluginHost) {
 - **顶层工作区主/次视图分层（`registerWorkspaceView({ placement })`）**：通过 `registerWorkspaceView` / `openWorkspaceView` 注册全屏工作区视图。`placement: 'primary'`（默认，左栏主导航最多展示 3 项，如 `cron` 定时任务）直接显示在左栏主视图区；`placement: 'secondary'`（如 `usage` Token 用量看板，以及超出主区上限的视图）自动收纳至左栏底部「**更多**」菜单并注册进 `⌘K` / `Ctrl+K` 命令面板，保持左栏极简清爽。
 - **安全草稿上下文回传（`appendComposerContext`）与全局命令（`registerCommand`）**：右侧工作台上下文与浏览器宿主均提供 `appendComposerContext({ text, markdown, images, focus, sessionId })`，供终端输出、浏览器选元素/截图、文件行范围引用、Git Diff 行级批注、远程桌面截图安全追加草稿并聚焦输入框（严格仅填草稿、绝不静默自动发送）；通过 `registerCommand(...)` / `getRegisteredCommands()` 注册的命令与快捷键由 `CommandBar` 命令面板（`⌘K` / `Mod+Shift+P`）统一消费，0 插件态零渲染开销。
 - **侧栏复用与协作钩子**：在 `sidebar.top` 内渲染分组会话列表时，优先调用 `context.mountSessionRow(li, { session, pills, indent })` 复用宿主完整的 `AgentLogo`、紧凑时间、运行/协作/设备徽章与深浅色主题样式。表单调用 `context.setPluginData(value)` 只写当前插件键，传入 `undefined` 清除。通过 `request`、`getState`、`subscribe`、`selectSession`、`openNewSession`、`refreshCatalog` 协作，数据变更后调用 `invalidate()` 更新视图。`registerBubbleTransformer` 转换消息与标签，`registerMentionRanker` 按会话 ID 提供分数和标签，`registerSidebarPartitioner` 返回分组内的 `hiddenSessionIds`。
+- **会话提及分组** 在 `registerMentionRanker` 返回的会话条目中，可选的 `group` 包含稳定的非空 `id`、可搜索的 `label`、可选的 `order`（默认 0，越小越靠前）和 `badge`。同组会话使用相同的分组信息。组内按 `score` 降序，同分按最近活跃时间排序。未分组的会话排在末尾。没有分组命中时保留原来的平铺列表。
 
 ```ts
 import { createPierHub } from '@ai-pier/hub';

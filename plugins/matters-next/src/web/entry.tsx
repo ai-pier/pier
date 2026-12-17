@@ -2,13 +2,13 @@ import { useSyncExternalStore, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type {
   BubblePresentation,
-  MentionRank,
   PierWebPluginHost,
   PierWebSlot,
   PierWebSlotContexts,
 } from '@ai-pier/core/plugin';
 import { intakePrompt } from '../intake.ts';
-import { extractCreationPayload, isUrgentDelegation } from './api.ts';
+import { matterMentionRanks } from '../../../matter-mentions.ts';
+import { extractCreationPayload, isOpenDelegation, isUrgentDelegation } from './api.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
 import { PluginSettingsSlot } from './SettingsPanel.tsx';
@@ -85,36 +85,19 @@ export function register(host: PierWebPluginHost) {
 
   cleanups.push(
     host.registerMentionRanker(({ pluginData, excludeSessionId, isEn }) => {
-      const ranks = new Map<string, MentionRank>();
       const snap = store.getSnapshot();
       const seeded = extractCreationPayload(pluginData);
       const currentBinding = excludeSessionId ? store.getBinding(excludeSessionId) : undefined;
-      const focusMatterId = seeded?.matterId ?? currentBinding?.matterId;
-      if (!focusMatterId) return ranks;
-
-      const matter = store.getMatter(focusMatterId);
-      for (const b of snap.bindings) {
-        if (b.matterId !== focusMatterId || b.sessionId === excludeSessionId) continue;
-        const roleTag =
-          b.role === 'coordinator'
-            ? isEn
-              ? 'Lead'
-              : '主控'
-            : store.getOpenDelegationForChild(b.sessionId)
-              ? isEn
-                ? 'Delegated'
-                : '托管中'
-              : isEn
-                ? 'Filed'
-                : '仅归类';
-        ranks.set(b.sessionId, {
-          score: b.role === 'coordinator' ? 300 : 200,
-          label: matter ? `${matter.title} · ${roleTag}` : roleTag,
-          search: matter?.title,
-          highlight: true,
-        });
-      }
-      return ranks;
+      return matterMentionRanks({
+        matters: new Map(snap.matters.filter((m) => m.status === 'active').map((m) => [m.id, m])),
+        bindings: snap.bindings,
+        delegated: new Map(
+          snap.delegations.filter(isOpenDelegation).map((d) => [d.childSessionId, d.matterId]),
+        ),
+        currentId: seeded?.matterId ?? currentBinding?.matterId,
+        excludeSessionId,
+        isEn,
+      });
     }),
   );
 

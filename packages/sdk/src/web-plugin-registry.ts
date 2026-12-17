@@ -270,7 +270,27 @@ export function createPluginRegistry(
           (session, context) => scope.guard('sessionMenu', () => fn(session, context)) ?? [],
         ),
       registerMentionRanker: (fn) =>
-        add(rankers, (opts) => scope.guard('rank', () => fn(opts)) ?? new Map()),
+        add(
+          rankers,
+          (opts) =>
+            scope.guard('rank', () => {
+              const ranks = fn(opts);
+              for (const { group } of ranks.values()) {
+                if (group === undefined) continue;
+                if (
+                  typeof group.id !== 'string' ||
+                  !group.id.trim() ||
+                  typeof group.label !== 'string' ||
+                  !group.label.trim() ||
+                  (group.order !== undefined && !Number.isFinite(group.order)) ||
+                  (group.badge !== undefined && typeof group.badge !== 'string')
+                ) {
+                  throw new Error('Invalid mention group');
+                }
+              }
+              return ranks;
+            }) ?? new Map(),
+        ),
     };
     return { scope, host };
   }
@@ -323,8 +343,10 @@ export function createPluginRegistry(
       ranks(context: Parameters<Callback<'registerMentionRanker'>>[0]) {
         const ranks = new Map<string, MentionRank>();
         for (const fn of rankers)
-          for (const [id, item] of fn(context))
-            ranks.set(id, { ...item, score: item.score + (ranks.get(id)?.score ?? 0) });
+          for (const [id, item] of fn(context)) {
+            const previous = ranks.get(id);
+            ranks.set(id, { ...previous, ...item, score: item.score + (previous?.score ?? 0) });
+          }
         return ranks;
       },
       partition(sessions: PierWebState['sessions'], context?: { hasActiveFilter: boolean }) {

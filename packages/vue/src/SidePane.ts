@@ -19,7 +19,7 @@ import {
   type PierSidePaneTabIcon,
   type PierSidePaneTabItem as ReactPierSidePaneTabItem,
 } from '@ai-pier/react';
-import { paneContextProps, useProvidedPluginHost } from './PluginHost.ts';
+import { paneContextProps, useProvidedPluginHost, useProvidedPluginTheme } from './PluginHost.ts';
 import { slotNode, wrapReactComponent } from './bridge.ts';
 
 export type { ArtifactViewMode, PierArtifactLoader, PierSidePaneAction, PierSidePaneTabIcon };
@@ -80,6 +80,7 @@ export const PierSidePane = defineComponent({
   slots: Object as SlotsType<PierSidePaneSlots>,
   setup(props, { slots }) {
     const host = useProvidedPluginHost();
+    const theme = useProvidedPluginTheme();
     const reactTabs = computed<ReactPierSidePaneTabItem[] | undefined>(() =>
       props.tabs?.map((tab) => {
         const rawTab = toRaw(tab);
@@ -118,7 +119,7 @@ export const PierSidePane = defineComponent({
         onCloseTab: props.onCloseTab,
         onClose: props.onClose,
         locale: props.locale,
-        theme: props.theme,
+        theme: props.theme ?? theme?.value,
         maximized: props.maximized,
         onMaximizedChange: props.onMaximizedChange,
         storageKey: (props.storageKey as unknown) === true ? undefined : props.storageKey,

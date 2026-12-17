@@ -1,3 +1,5 @@
+@import './plugin-header.css';
+
 .pier-plugin-sidepane-host {
   flex: 1;
   min-width: 0;
@@ -7,65 +9,8 @@
   overflow: auto;
 }
 
-/* Embedded contributions inherit the same tokens as the adjacent tools trigger. */
 .pier-sp-header-actions {
   display: contents;
-  --border-default: var(--pier-border);
-  --border-strong: var(--pier-border-strong);
-  --bg-subtle: var(--pier-subtle-fill);
-  --bg-elevated: var(--pier-surface-elevated);
-  --bg-hover: var(--pier-hover-fill);
-  --ink-primary: var(--pier-text);
-  --ink-secondary: var(--pier-muted);
-  --radius-pill: 999px;
-}
-
-/* The native thread and PierToolsMenu mount the same slot. Leave plugin badges
-   and menu items with their own classes in control of their presentation. */
-.pier-sp-plugin-launch,
-.pier-sp-tools-trigger,
-:where([data-pier-slot='session.header.actions']) > button:where(:not([class])),
-:where([data-pier-slot='session.header.actions']) .icon-button {
-  cursor: pointer;
-  font-family: inherit;
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm, var(--pier-radius-sm));
-  border: 1px solid var(--border-default, var(--pier-border));
-  background: var(--bg-subtle, var(--pier-subtle-fill));
-  color: var(--ink-secondary, var(--pier-muted));
-  font-size: 11.5px;
-  font-weight: 550;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease,
-    color 120ms ease,
-    box-shadow 120ms ease;
-
-  &:hover:where(:not(:disabled)) {
-    background: var(--bg-hover, var(--pier-hover-fill));
-    color: var(--ink-primary, var(--pier-text));
-    border-color: var(--border-strong, var(--pier-border-strong));
-  }
-}
-
-:where([data-pier-slot='session.header.actions']) .icon-button {
-  width: 28px;
-  height: 28px;
-  padding: 4px;
-  list-style: none;
-}
-
-:where([data-pier-slot='session.header.actions']) summary.icon-button::-webkit-details-marker {
-  display: none;
 }
 
 .pier-sp-plugin-launch.is-open,
@@ -75,14 +20,6 @@
   color: var(--ink-primary, var(--pier-text));
   border-color: var(--border-strong, var(--pier-border-strong));
   box-shadow: var(--shadow-xs, var(--pier-shadow-sm));
-}
-
-.pier-sp-tools-menu,
-:where(.pier-sp-header-actions) .head-menu {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
 }
 
 .pier-sp-tools-count {
@@ -112,52 +49,9 @@
   color: var(--ink-primary, var(--pier-text));
 }
 
-.pier-sp-tools-popover,
-:where(.pier-sp-header-actions) .head-menu > nav {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 60;
-  box-sizing: border-box;
-  width: 184px;
-  max-height: min(70vh, 420px);
-  overflow: auto;
-  max-width: min(240px, calc(100vw - 24px));
-  padding: 5px;
-  border-radius: var(--radius-md, var(--pier-radius-md));
-  background: var(--bg-elevated, var(--pier-surface-elevated));
-  border: 1px solid var(--border-default, var(--pier-border));
-  box-shadow: var(--shadow-md, var(--pier-shadow-md));
-  color: var(--ink-primary, var(--pier-text));
-}
-
 .pier-sp-tools-popover.is-align-left {
   right: auto;
   left: 0;
-}
-
-/* The host may place the actions at either end of its toolbar. */
-:where(.pier-sp-header-actions) .head-menu {
-  anchor-scope: --pier-head-menu;
-  anchor-name: --pier-head-menu;
-
-  & > nav {
-    --menu-width: min(330px, 85vw);
-    width: var(--menu-width);
-    max-width: none;
-
-    @supports (anchor-scope: --pier-head-menu) {
-      position: fixed;
-      position-anchor: --pier-head-menu;
-      top: calc(anchor(bottom) + 6px);
-      right: clamp(12px, anchor(right), 100vw - var(--menu-width) - 12px);
-    }
-  }
-
-  & > nav span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 }
 
 .pier-sp-tools-header {
@@ -177,41 +71,6 @@
   font-variant-numeric: tabular-nums;
   color: var(--tone-running, var(--pier-success));
   font-weight: 550;
-}
-
-.pier-sp-tools-list,
-:where(.pier-sp-header-actions) .head-menu > nav {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pier-sp-tools-item,
-:where(.pier-sp-header-actions) .head-menu > nav button {
-  cursor: pointer;
-  font-family: inherit;
-  box-sizing: border-box;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: var(--radius-sm, var(--pier-radius-sm));
-  background: transparent;
-  color: var(--ink-primary, var(--pier-text));
-  font-size: 12.5px;
-  font-weight: 500;
-  text-align: left;
-  white-space: nowrap;
-  transition:
-    background-color 110ms ease,
-    color 110ms ease;
-}
-
-.pier-sp-tools-item:hover,
-:where(.pier-sp-header-actions) .head-menu > nav button:hover:not(:disabled) {
-  background: var(--bg-hover, var(--pier-hover-fill));
 }
 
 .pier-sp-tools-item.is-active {
