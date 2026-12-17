@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -9,8 +10,23 @@ const schema = z.strictObject({
   entry: z.string().min(1),
   started: z.string().min(1),
   version: versionSchema.optional(),
+  shutdownHash: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
 });
 export type DaemonOwner = z.infer<typeof schema>;
+
+function shutdownHash(key?: string) {
+  return key && createHash('sha256').update(key).digest('hex');
+}
+
+// Node's Windows spawn quotes executable and entry independently. Only
+// exact `node <entry> serve` invocations qualify, even with Unicode paths.
+export function windowsServeEntry(command: string) {
+  const match = /^(?:"[^"]+"|\S+) (?:"([^"]+)"|([^"\s]+)) (?:"serve"|serve)$/.exec(command);
+  return match?.[1] ?? match?.[2];
+}
 
 function identity(pid: number) {
   if (process.platform === 'linux') {
@@ -22,24 +38,33 @@ function identity(pid: number) {
     return { started, entry: command === 'serve' && rest.length === 1 ? entry : undefined };
   }
   if (process.platform === 'win32') {
+    // Do not load pwsh modules into Windows PowerShell 5.1. Use an explicit
+    // UTF-8 stream and invariant ticks instead of locale-dependent dates.
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'),
+    );
     const text = execFileSync(
       'powershell.exe',
       [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        'Get-CimInstance Win32_Process -Filter "ProcessId=' +
-          pid +
-          '" | Select-Object CreationDate,CommandLine | ConvertTo-Json -Compress',
+        `$ErrorActionPreference='Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"
+        if ($null -ne $p) {
+          @{CreationDate=$p.CreationDate.ToUniversalTime().Ticks.ToString();CommandLine=$p.CommandLine} | ConvertTo-Json -Compress
+        }`,
       ],
-      { encoding: 'utf8', timeout: 3000 },
+      { encoding: 'utf8', timeout: 8000, windowsHide: true, env },
     );
+    if (!text.trim()) return { started: undefined, entry: undefined };
     const info = z
       .object({ CreationDate: z.string(), CommandLine: z.string() })
       .parse(JSON.parse(text));
     return {
       started: info.CreationDate,
-      entry: info.CommandLine.match(/^(?:"[^"]+"|\S+) "?(.+?)"? serve$/)?.[1],
+      entry: windowsServeEntry(info.CommandLine),
     };
   }
   const ps = (field: string) =>
@@ -58,17 +83,33 @@ function identity(pid: number) {
   };
 }
 
-export function recordDaemonOwner(stateDir: string, pid: number, entry: string, version?: string) {
+export function recordDaemonOwner(
+  stateDir: string,
+  pid: number,
+  entry: string,
+  version?: string,
+  shutdownKey?: string,
+) {
   const { started } = identity(pid);
   writePrivateJson(
     join(stateDir, 'daemon-owner.json'),
-    schema.parse({ pid, entry: resolve(entry), started, version }),
+    schema.parse({
+      pid,
+      entry: resolve(entry),
+      started,
+      version,
+      shutdownHash: shutdownHash(shutdownKey),
+    }),
   );
 }
 
 // Older releases wrote only daemon.pid. Recognize their exact CLI invocation
 // and retain the kernel start time across both signals, even after npm replaces it.
-export function managedOwner(stateDir: string, pid: number): DaemonOwner | undefined {
+export function managedOwner(
+  stateDir: string,
+  pid: number,
+  shutdownKey?: string,
+): DaemonOwner | undefined {
   let current;
   try {
     current = identity(pid);
@@ -96,6 +137,7 @@ export function managedOwner(stateDir: string, pid: number): DaemonOwner | undef
     console.warn('pier.daemon.legacy_owner', pid);
     return owner;
   }
+  if (owner.shutdownHash && owner.shutdownHash !== shutdownHash(shutdownKey)) return;
   if (owner.pid === pid && owner.started === current.started && owner.entry === current.entry)
     return owner;
 }

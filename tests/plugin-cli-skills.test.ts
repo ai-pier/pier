@@ -7,6 +7,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { runNpm } from '../apps/daemon/src/npm-command.ts';
 import { promisify } from 'node:util';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import {
@@ -19,14 +21,16 @@ import { PierPluginCliError } from '../packages/core/src/plugin.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
-const pluginCorePath = resolve('packages/core/src/plugin.ts');
+const pluginCorePath = pathToFileURL(resolve('packages/core/src/plugin.ts')).href;
 
 async function runCli(
   args: string[],
   env: NodeJS.ProcessEnv,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   try {
-    const res = await execFileAsync(process.execPath, [cliEntry, ...args], { env });
+    const res = await execFileAsync(process.execPath, [cliEntry, ...args], {
+      env: { ...env, PIER_PORT: env.PIER_PORT ?? '1' },
+    });
     return { stdout: res.stdout, stderr: res.stderr, exitCode: 0 };
   } catch (error) {
     const err = error as {
@@ -66,7 +70,7 @@ async function packSamplePlugin(
     ),
   );
   await writeFile(join(pkgDir, 'index.js'), sourceCode);
-  const { stdout } = await execFileAsync('npm', ['pack', '--quiet', '--ignore-scripts'], {
+  const { stdout } = await runNpm(['pack', '--quiet', '--ignore-scripts'], {
     cwd: pkgDir,
   });
   const tarballName = stdout.trim().split(/\r?\n/).pop()!;
@@ -133,6 +137,7 @@ test('progressive multi-file skills: auto-install into detected host roots, prot
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
     PIER_SKILL_ROOTS: extraSkillRoot,
   };
@@ -482,6 +487,7 @@ test('private registry persistence, redacted stderr classification, install-* cl
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
     PIER_PORT: hubPort,
     npm_config_cache: npmCache,
@@ -653,6 +659,7 @@ export default {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
     PIER_PORT: '1',
   };
@@ -777,8 +784,10 @@ test('semantic exit codes with PierPluginCliError and pluginDataDir isolation (0
   }
   const directDir = ensurePluginDataDir(stateDir, 'sample-direct');
   assert.equal(directDir, join(stateDir, 'plugin-data', 'sample-direct'));
-  assert.equal((await stat(join(stateDir, 'plugin-data'))).mode & 0o777, 0o700);
-  assert.equal((await stat(directDir)).mode & 0o777, 0o700);
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(join(stateDir, 'plugin-data'))).mode & 0o777, 0o700);
+    assert.equal((await stat(directDir)).mode & 0o777, 0o700);
+  } else assert.ok((await stat(directDir)).isDirectory());
 
   // Verify PierPluginCliError Symbol.hasInstance contract
   const sampleErr = new PierPluginCliError('guard_blocked', 'Needs approval', {
@@ -839,6 +848,7 @@ export default {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
   };
   delete env.PIER_PLUGINS_CONFIG;
@@ -887,7 +897,7 @@ export default {
   assert.equal(storeRes.exitCode, 0, storeRes.stderr);
   const storeOut = JSON.parse(storeRes.stdout) as { dir: string; file: string };
   assert.equal(storeOut.dir, join(stateDir, 'plugin-data', 'semantic-cli'));
-  assert.equal((await stat(storeOut.dir)).mode & 0o777, 0o700);
+  if (process.platform !== 'win32') assert.equal((await stat(storeOut.dir)).mode & 0o777, 0o700);
   assert.deepEqual(JSON.parse(await readFile(storeOut.file, 'utf8')), { cached: true });
   const pluginsJsonRaw = await readFile(join(stateDir, 'plugins.json'), 'utf8');
   assert.doesNotMatch(pluginsJsonRaw, /cache\.json/);
@@ -910,6 +920,7 @@ test('plugin add strictly rejects invalid skills body/node hook and records hasN
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
   };
   delete env.PIER_PLUGINS_CONFIG;

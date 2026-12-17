@@ -6,13 +6,13 @@ import { openLocalPier } from '@ai-pier/sdk/local';
 import { z } from 'zod';
 import {
   isLocalDaemonReachable,
+  managedDaemon,
   readLiveDaemonPid,
   startManagedProcess,
   stopManagedProcess,
   withDaemonControl,
   type DaemonOptions,
 } from './daemon-control.ts';
-import { managedOwner } from './daemon-owner.ts';
 import { restoreUpgrade, snapshotUpgrade } from './upgrade-snapshot.ts';
 import {
   interruptedUpgrade,
@@ -91,11 +91,10 @@ async function verify(options: DaemonOptions, pid: number, checkPlugins: boolean
 export function runGuardedUpgrade(options: UpgradePlan) {
   const { stateDir, install, current, skipStart } = options;
   return withDaemonControl(stateDir, async () => {
-    const previousPid = readLiveDaemonPid(stateDir);
-    const owner = previousPid ? managedOwner(stateDir, previousPid) : undefined;
+    const owner = managedDaemon(stateDir);
+    const previousPid = owner?.pid;
     const entry = owner?.entry ?? current?.entry;
     const fromVersion = owner?.version ?? current?.version ?? 'none';
-    if (previousPid && !owner) throw new Error('无法确认托管身份，拒绝替换进程 ' + previousPid);
     if (install && !previousPid && !skipStart && (await isLocalDaemonReachable(options.port)))
       throw new Error('非后台托管的 Pier 正在运行，升级未开始。');
     const prior = interruptedUpgrade(stateDir);

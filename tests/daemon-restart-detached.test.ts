@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { saveUpgrade } from '../apps/daemon/src/upgrade-state.ts';
 import { snapshotUpgrade } from '../apps/daemon/src/upgrade-snapshot.ts';
 import assert from 'node:assert/strict';
@@ -22,6 +23,7 @@ import { createPierHub } from '../packages/hub/src/index.ts';
 
 const run = promisify(execFile);
 const entry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+const windowsControl = new URL('../apps/daemon/src/windows-shutdown.ts', import.meta.url).href;
 const fixture = fileURLToPath(new URL('./fixtures/restart-runtime.ts', import.meta.url));
 
 async function until(probe: () => boolean | Promise<boolean>, description: string) {
@@ -47,6 +49,12 @@ async function setup(t: TestContext) {
   const env = {
     PATH: process.env.PATH,
     HOME: root,
+    USERPROFILE: root,
+    ...(process.platform === 'win32' && {
+      SystemRoot: process.env.SystemRoot,
+      TEMP: root,
+      TMP: root,
+    }),
     PIER_STATE_DIR: state,
     PIER_PORT: String(port),
     PIER_PROJECTS: JSON.stringify([root]),
@@ -169,6 +177,7 @@ test(
     });
     await ready();
     await stop(pid);
+    assert.match(readFileSync(join(state, 'daemon.log'), 'utf8'), /pier.shutdown.complete/);
   },
 );
 
@@ -192,7 +201,12 @@ test(
     try {
       await once(old, 'message');
       assert.ok(old.pid);
-      await writeFile(join(state, 'daemon.pid'), String(old.pid));
+      await writeFile(
+        join(state, 'daemon.pid'),
+        JSON.stringify(
+          process.platform === 'win32' ? { pid: old.pid, shutdownKey: randomUUID() } : old.pid,
+        ),
+      );
       let signalled = false;
       old.once('message', () => {
         signalled = true;
@@ -270,8 +284,8 @@ test(
 );
 
 test(
-  'a managed daemon ignoring SIGTERM is reaped before its replacement takes the port',
-  { timeout: 35000, skip: process.platform === 'win32' },
+  'a managed daemon ignoring graceful shutdown is reaped before its replacement takes the port',
+  { timeout: 45000 },
   async (t) => {
     const { state, port, cli, ready, stop } = await setup(t);
     const stuck = join(state, 'stuck.mjs');
@@ -280,14 +294,16 @@ test(
       `
     import {createServer} from 'node:http';
     import {writeFileSync} from 'node:fs';
-    process.on('SIGTERM',()=>writeFileSync(process.env.PIER_STATE_DIR+'/draining','yes'));
-    createServer((_,res)=>res.end('ok')).listen(+process.env.PIER_PORT,'127.0.0.1',()=>process.send({type:'pier.ready'}));
+    const ignore=()=>writeFileSync(process.env.PIER_STATE_DIR+'/draining','yes');
+    process.on('SIGTERM',ignore);
+    const control=process.platform==='win32'?await (await import(${JSON.stringify(windowsControl)})).listenForWindowsShutdown(ignore):undefined;
+    createServer((_,res)=>res.end('ok')).listen(+process.env.PIER_PORT,'127.0.0.1',()=>process.send({type:'pier.ready',shutdownKey:control?.shutdownKey}));
   `,
     );
     const old = await ensureBackgroundDaemon(stuck, { stateDir: state, port });
     assert.ok(old.pid);
     const replacement = cli('connect', '--restart');
-    await until(() => existsSync(join(state, 'draining')), 'SIGTERM');
+    await until(() => existsSync(join(state, 'draining')), 'graceful stop request');
     await assert.rejects(ensureBackgroundDaemon(entry, { stateDir: state, port }), /操作正在执行/);
     await assert.rejects(cli('disconnect', '--stop'), { code: 1, stderr: /操作正在执行/ });
     const result = JSON.parse((await replacement).stdout);
@@ -317,13 +333,14 @@ for (const mode of ['crash', 'unhealthy', 'flash'] as const) {
     writeFileSync(process.env.PIER_STATE_DIR+'/plugins.json','broken');
     const mode=${JSON.stringify(mode)};
     if(mode==='crash')process.exit(2);
+    const control=process.platform==='win32'?await (await import(${JSON.stringify(windowsControl)})).listenForWindowsShutdown(()=>setTimeout(()=>process.exit(0),50)):undefined;
     createServer((req,res)=>{
       res.statusCode=mode==='unhealthy'?503:200;
       res.setHeader('Content-Type','application/json');
       res.end(JSON.stringify({failures:[]}));
+      if(mode==='flash' && req.url==='/api/plugins/diagnostics')setTimeout(()=>process.exit(3),350);
     }).listen(+process.env.PIER_PORT,'127.0.0.1',()=>{
-      process.send({type:'pier.ready'});
-      if(mode==='flash')setTimeout(()=>process.exit(3),350);
+      process.send({type:'pier.ready',shutdownKey:control?.shutdownKey});
     });
   `,
       );

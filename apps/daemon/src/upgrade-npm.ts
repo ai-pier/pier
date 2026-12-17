@@ -1,20 +1,10 @@
-import { execFile } from 'node:child_process';
+import { runNpm } from './npm-command.ts';
 import { realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
+import { join } from 'node:path';
 import { cliPackage } from './upgrade-snapshot.ts';
 
-const exec = promisify(execFile);
-async function npm(args: string[]) {
-  const options = { timeout: 180000, killSignal: 'SIGKILL' as const };
-  // Avoid a shell on every platform, including Windows npm.cmd installations.
-  return process.platform === 'win32'
-    ? exec(
-        process.execPath,
-        [join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...args],
-        options,
-      )
-    : exec('npm', args, options);
+function npm(args: string[]) {
+  return runNpm(args, { timeout: 180000, killSignal: 'SIGKILL' });
 }
 
 export async function globalInstall(script: string, target: string) {

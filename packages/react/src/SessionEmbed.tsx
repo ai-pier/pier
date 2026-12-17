@@ -309,7 +309,6 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
               onPreviewSession={onPreviewSession}
               onOpenFile={onOpenFile}
             />
-            <RunningBar activity={detail.session.activity} turns={projectedTurns} />
           </div>
         ) : null}
       </div>
@@ -318,12 +317,14 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
         <PlanDock
           sessionId={detail.session.id}
           messages={projectedMessages}
+          latestPlan={detail.latestPlan}
           turns={projectedTurns}
           active={Boolean(isRunning)}
           locale={locale}
         />
       )}
 
+      {detail && <RunningBar activity={detail.session.activity} turns={projectedTurns} />}
       {canReply && approvals.length > 0 && (
         <div
           className="dlg-embed-approvals"

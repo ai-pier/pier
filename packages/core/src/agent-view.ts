@@ -10,7 +10,7 @@ import {
   type SessionList,
   type StepStatus,
 } from './index.ts';
-import { exchangeStartAt, visibleAnswer } from './timeline.ts';
+import { exchangeStartAt, selectLatestPlan, visibleAnswer } from './timeline.ts';
 
 /** Text budgets count UTF-16 code units and never split a surrogate pair. */
 export const conversationLimits = {
@@ -192,6 +192,7 @@ export interface ConversationExchange {
   omittedMessages: number;
 }
 export interface Conversation {
+  latestPlan?: Detail['latestPlan'];
   session: Detail['session'];
   access: Detail['access'];
   exchanges: ConversationExchange[];
@@ -313,7 +314,9 @@ export function selectConversation(
     }
     end = start;
   }
+  const latestPlan = detail.latestPlan ?? selectLatestPlan(detail.messages);
   return {
+    ...(latestPlan && { latestPlan }),
     session: detail.session,
     access: detail.access,
     exchanges: exchanges.reverse(),

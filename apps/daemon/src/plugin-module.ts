@@ -10,7 +10,15 @@ import {
   type PierPlugin,
   type PierPluginSkillBundle,
 } from '@ai-pier/core/plugin';
+import {
+  isWindowsDevice,
+  skillPathKey,
+  skillText,
+  validateSkillReferencePath,
+} from './skill-disk.ts';
 import { conflictIds, capabilityNames, type PluginManifestEntry } from './plugin-manifest.ts';
+
+export { validateSkillReferencePath };
 
 export interface ResolvedPluginSkillBundle {
   name: string;
@@ -43,33 +51,6 @@ export function parseManagedSkillMarker(content: string): ManagedSkillMarker | u
   };
 }
 
-export function validateSkillReferencePath(relPath: string): string {
-  if (
-    typeof relPath !== 'string' ||
-    !relPath ||
-    relPath.startsWith('/') ||
-    relPath.endsWith('/') ||
-    relPath.includes('\\') ||
-    relPath.includes('\0') ||
-    isAbsolute(relPath)
-  ) {
-    throw new Error('Invalid plugin skill reference path: ' + String(relPath));
-  }
-  const segments = relPath.split('/');
-  for (const segment of segments) {
-    if (!segment || segment === '.' || segment === '..') {
-      throw new Error('Invalid plugin skill reference path: ' + relPath);
-    }
-  }
-  const syntheticRoot = resolve(sep, 'pier-skill-refs');
-  const resolved = resolve(syntheticRoot, relPath);
-  const rel = relative(syntheticRoot, resolved);
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-    throw new Error('Invalid plugin skill reference path: ' + relPath);
-  }
-  return relPath;
-}
-
 function validateSkillBundleShape(
   bundle: unknown,
   pluginId: string,
@@ -81,7 +62,8 @@ function validateSkillBundleShape(
   if (
     typeof candidate.name !== 'string' ||
     !pluginSkillNamePattern.test(candidate.name) ||
-    candidate.name === 'ai-pier'
+    candidate.name === 'ai-pier' ||
+    (process.platform === 'win32' && isWindowsDevice(candidate.name))
   ) {
     throw new Error(`Invalid plugin skill bundle name "${String(candidate.name)}" in ${pluginId}`);
   }
@@ -99,10 +81,13 @@ function validateSkillBundleShape(
     ) {
       throw new Error(`Invalid plugin skill references in ${pluginId}/${candidate.name}`);
     }
+    const seenPaths = new Set<string>();
     for (const [relPath, value] of Object.entries(
       candidate.references as Record<string, unknown>,
     )) {
-      validateSkillReferencePath(relPath);
+      const key = skillPathKey(validateSkillReferencePath(relPath));
+      if (seenPaths.has(key)) throw new Error('Duplicate plugin skill reference path: ' + relPath);
+      seenPaths.add(key);
       if (typeof value !== 'string' && typeof value !== 'function') {
         throw new Error(
           `Invalid plugin skill reference content for "${relPath}" in ${pluginId}/${candidate.name}`,
@@ -134,10 +119,9 @@ export async function resolvePluginSkillBundles(
         `Plugin skill bundle body must resolve to a string in ${plugin.id}/${bundle.name}`,
       );
     }
-    const references: Record<string, string> = {};
+    const references: Record<string, string> = Object.create(null);
     if (bundle.references) {
       for (const [relPath, contentOrFn] of Object.entries(bundle.references)) {
-        validateSkillReferencePath(relPath);
         const content = typeof contentOrFn === 'function' ? await contentOrFn() : contentOrFn;
         if (typeof content !== 'string') {
           throw new Error(
@@ -163,7 +147,9 @@ export function renderManagedSkillMarkdown(
   bundle: Pick<ResolvedPluginSkillBundle, 'name' | 'description' | 'body'>,
 ): string {
   const marker = formatManagedSkillMarker(pluginId, version);
-  const body = bundle.body.replace(/^\r?\n+/, '').replace(/\r?\n*$/, '');
+  const body = skillText(bundle.body)
+    .replace(/^\r?\n+/, '')
+    .replace(/\r?\n*$/, '');
   const parts = [
     '---',
     `name: ${bundle.name}`,
@@ -194,9 +180,9 @@ export function ensurePluginDataDir(stateDir: string, pluginId: string): string 
     throw new Error('Invalid plugin data directory path: ' + pluginId);
   }
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  chmodSync(root, 0o700);
+  if (process.platform !== 'win32') chmodSync(root, 0o700);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+  if (process.platform !== 'win32') chmodSync(dir, 0o700);
   return dir;
 }
 

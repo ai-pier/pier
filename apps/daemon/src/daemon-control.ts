@@ -15,6 +15,7 @@ import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
 
 export interface BackgroundDaemonPaths {
   pidFile: string;
@@ -46,7 +47,7 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function readLiveDaemonPid(stateDir: string): number | undefined {
+function daemonRecord(stateDir: string): { pid: number; shutdownKey?: string } | undefined {
   const { pidFile } = daemonPaths(stateDir);
   let raw: string;
   try {
@@ -55,10 +56,29 @@ export function readLiveDaemonPid(stateDir: string): number | undefined {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
-  const pid = Number(raw);
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid)
+  const record =
+    process.platform === 'win32' ? windowsDaemon.parse(JSON.parse(raw)) : { pid: Number(raw) };
+  const { pid } = record;
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid)
     throw new Error(`无效的 Pier 后台进程 PID 文件：${pidFile}`);
-  return isProcessAlive(pid) ? pid : undefined;
+  return record;
+}
+
+function liveDaemon(stateDir: string) {
+  const record = daemonRecord(stateDir);
+  return record && isProcessAlive(record.pid) ? record : undefined;
+}
+
+export function managedDaemon(stateDir: string) {
+  const record = liveDaemon(stateDir);
+  if (!record) return;
+  const owner = managedOwner(stateDir, record.pid, record.shutdownKey);
+  if (!owner) throw new Error('无法确认托管身份，拒绝替换进程 ' + record.pid);
+  return owner;
+}
+
+export function readLiveDaemonPid(stateDir: string): number | undefined {
+  return liveDaemon(stateDir)?.pid;
 }
 
 export async function isLocalDaemonReachable(port: number): Promise<boolean> {
@@ -76,7 +96,7 @@ export async function isLocalDaemonReachable(port: number): Promise<boolean> {
 
 export function prepareDaemonDirectory(stateDir: string) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  chmodSync(stateDir, 0o700);
+  if (process.platform !== 'win32') chmodSync(stateDir, 0o700);
 }
 
 // Like the journal's session locks, the kernel releases this SQLite transaction even
@@ -105,18 +125,36 @@ export async function stopManagedProcess(
   stateDir: string,
 ): Promise<{ stopped: boolean; pid?: number }> {
   const { pidFile } = daemonPaths(stateDir);
-  const pid = readLiveDaemonPid(stateDir);
-  if (!pid) {
+  const daemon = liveDaemon(stateDir);
+  if (!daemon) {
     rmSync(pidFile, { force: true });
     rmSync(join(stateDir, 'daemon-owner.json'), { force: true });
     return { stopped: false };
   }
-  const owner = managedOwner(stateDir, pid);
+  const { pid, shutdownKey } = daemon;
+  const owner = managedOwner(stateDir, pid, shutdownKey);
   if (!owner && isProcessAlive(pid)) throw new Error('无法确认托管身份，拒绝终止进程 ' + pid);
-  try {
-    if (owner) process.kill(pid, 'SIGTERM');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  if (owner && shutdownKey) {
+    try {
+      await requestWindowsShutdown(shutdownKey);
+    } catch (error) {
+      // A hung event loop cannot acknowledge the pipe. Only a matching
+      // persisted launch identity may proceed to the forced stop below.
+      if (isProcessAlive(pid)) {
+        if (!owner.shutdownHash) throw error;
+        console.warn(
+          'pier.shutdown.unacknowledged',
+          pid,
+          error instanceof Error ? error.name : 'unknown',
+        );
+      }
+    }
+  } else if (owner) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
   }
   const exited = async (ms: number) => {
     const deadline = Date.now() + ms;
@@ -127,8 +165,11 @@ export async function stopManagedProcess(
     return true;
   };
   if (!(await exited(9000))) {
-    const live = readLiveDaemonPid(stateDir);
-    const current = live === pid && owner ? managedOwner(stateDir, pid) : undefined;
+    const live = liveDaemon(stateDir);
+    const current =
+      live?.pid === pid && live.shutdownKey === shutdownKey && owner
+        ? managedOwner(stateDir, pid, shutdownKey)
+        : undefined;
     if (isProcessAlive(pid)) {
       if (!current || !owner || current.started !== owner.started || current.entry !== owner.entry)
         throw new Error(
@@ -144,7 +185,8 @@ export async function stopManagedProcess(
       if (!(await exited(3000))) throw new Error('强制终止 Pier 后台进程超时：' + pid);
     }
   }
-  if (readFileSync(pidFile, 'utf8').trim() !== String(pid))
+  const recorded = daemonRecord(stateDir);
+  if (recorded?.pid !== pid || recorded.shutdownKey !== shutdownKey)
     throw new Error('Pier 后台进程所有权发生变化');
   rmSync(pidFile, { force: true });
   rmSync(join(stateDir, 'daemon-owner.json'), { force: true });
@@ -175,6 +217,7 @@ async function waitForReady(child: ChildProcess, options: DaemonOptions, logFile
     if (!ready || typeof ready !== 'object' || !('type' in ready) || ready.type !== 'pier.ready')
       throw new Error('未收到 Pier 服务就绪确认。');
     return {
+      shutdownKey: 'shutdownKey' in ready ? ready.shutdownKey : undefined,
       version: 'version' in ready && typeof ready.version === 'string' ? ready.version : undefined,
       pluginIssues:
         'pluginIssues' in ready && typeof ready.pluginIssues === 'number' ? ready.pluginIssues : 0,
@@ -220,6 +263,7 @@ async function launchDaemon(entryScript: string, options: DaemonOptions) {
   try {
     child = spawn(process.execPath, [resolve(entryScript), 'serve'], {
       detached: true,
+      windowsHide: true,
       stdio: ['ignore', logFd, logFd, 'ipc'],
       env: {
         ...process.env,
@@ -235,12 +279,29 @@ async function launchDaemon(entryScript: string, options: DaemonOptions) {
   try {
     const ready = await waitForReady(child, options, logFile);
     if (!child.pid) throw new Error('未能启动 Pier 后台守护进程。');
-    recordDaemonOwner(stateDir, child.pid, entryScript, ready.version);
+    const record =
+      process.platform === 'win32'
+        ? windowsDaemon.parse({ pid: child.pid, shutdownKey: ready.shutdownKey })
+        : child.pid;
+    recordDaemonOwner(
+      stateDir,
+      child.pid,
+      entryScript,
+      ready.version,
+      typeof record === 'number' ? undefined : record.shutdownKey,
+    );
     child.disconnect();
-    writeFileSync(temporary, `${child.pid}\n`, { mode: 0o600 });
+    writeFileSync(temporary, JSON.stringify(record) + '\n', { mode: 0o600 });
     renameSync(temporary, pidFile);
     child.unref();
-    return { started: true, pid: child.pid, port, logFile, ...ready };
+    return {
+      started: true,
+      pid: child.pid,
+      port,
+      logFile,
+      version: ready.version,
+      pluginIssues: ready.pluginIssues,
+    };
   } catch (error) {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');

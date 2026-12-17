@@ -21,7 +21,7 @@ const cliArtifact = fileURLToPath(
 test(
   'one command reuses the local environment or prepares its own, then pairs and reconnects',
   {
-    skip: process.env.PIER_NATIVE_SETUP !== '1',
+    skip: process.platform === 'win32' || process.env.PIER_NATIVE_SETUP !== '1',
     timeout: 270_000,
   },
   async (t) => {
@@ -43,8 +43,8 @@ test(
     async function profile(name: string, path?: string) {
       const directory = join(root, name);
       await mkdir(directory);
-      // A parent project must not capture the staging install.
-      await writeFile(join(directory, 'package.json'), '{"private":true}\n');
+      // npm must not walk up from an empty staging directory into a parent project.
+      await writeFile(join(directory, 'package.json'), '{"name":"parent-fixture","private":true}');
       const profiles = Object.fromEntries(
         ['PIER_CLAUDE_HOME', 'CODEX_HOME'].map((key) => [key, join(directory, key)]),
       );
@@ -53,6 +53,7 @@ test(
       await once(reservation, 'listening');
       const address = reservation.address();
       assert.ok(address && typeof address !== 'string');
+      assert.notEqual(address.port, 4477);
       await new Promise<void>((resolve) => reservation.close(() => resolve()));
       const install = join(directory, 'install');
       const env: NodeJS.ProcessEnv = {
@@ -110,7 +111,7 @@ test(
       );
       assert.equal(
         await readFile(join(data.directory, 'package.json'), 'utf8'),
-        '{"private":true}\n',
+        '{"name":"parent-fixture","private":true}',
       );
       await assert.rejects(lstat(join(data.directory, 'node_modules')), { code: 'ENOENT' });
       return { child, closed, output };

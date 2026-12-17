@@ -15,3 +15,25 @@ jobs:
       - run: pnpm pack:distribution
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Check the installer with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Expected Windows PowerShell' }
+          .\packages\setup\install.ps1 --help
+      - run: pnpm exec playwright install chromium
+      - name: Core, CLI, setup, skills and daemon lifecycle
+        run: >-
+          node --test --test-concurrency=1
+          tests/conversation-window.test.ts tests/setup-cli.test.ts
+          tests/plugin-cli-skills.test.ts tests/daemon-restart-detached.test.ts
+          tests/windows-compat.test.ts tests/upgrade-maintenance.test.ts tests/setup.test.ts
