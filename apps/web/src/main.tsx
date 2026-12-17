@@ -45,6 +45,7 @@ import { NewSession, type CreatedSessionHandoff } from './NewSession.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { Sidebar } from './Sidebar.tsx';
 import { Devices } from './Devices.tsx';
+import { NodeRedirectView } from './NodeRedirectView.tsx';
 import { ProvidersDialog } from './ProvidersDialog.tsx';
 import { ProtocolDrawer } from './ProtocolDrawer.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
@@ -482,15 +483,19 @@ function PluginWorkspaceViewOutlet({
 function Workspace({
   api,
   onGranted,
+  theme,
+  onToggleTheme,
   demo,
 }: {
   api: PierClient;
   onGranted(token: string): void;
+  theme: ThemeMode;
+  onToggleTheme(): void;
   demo?: DemoSource;
 }) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
-  const { theme, toggle: toggleTheme } = useTheme();
+  const toggleTheme = onToggleTheme;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
   const lifecycle = useMemo(
@@ -1274,10 +1279,74 @@ function Workspace({
   );
 }
 
+function AuthenticatedWorkspace({
+  api,
+  onGranted,
+  theme,
+  onToggleTheme,
+}: {
+  api: PierClient;
+  onGranted(token: string): void;
+  theme: ThemeMode;
+  onToggleTheme(): void;
+}) {
+  const cache = useQueryClient();
+  const [roleSettled, setRoleSettled] = useState(false);
+  const devicesQuery = useQuery({
+    queryKey: ['devices'],
+    queryFn: ({ signal }) => api.devices({ signal }),
+    refetchInterval: (query) => (query.state.data?.role === 'node' ? 3000 : false),
+    retry: false,
+  });
+
+  if (!roleSettled && !devicesQuery.isPending) {
+    setRoleSettled(true);
+  }
+
+  useEffect(() => {
+    if (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) {
+      const token = readToken();
+      if (token) forgetPasswordSession(token);
+    }
+  }, [devicesQuery.error]);
+
+  if (devicesQuery.error instanceof PierClientError && devicesQuery.error.status === 401) {
+    return <AccessGate message="当前标签页的授权已失效。" onGranted={onGranted} />;
+  }
+
+  if (!roleSettled && devicesQuery.isPending) {
+    return <div className="node-redirect-shell" aria-busy="true" />;
+  }
+
+  if (devicesQuery.data?.role === 'node') {
+    return (
+      <NodeRedirectView
+        api={api}
+        workspace={devicesQuery.data}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onLeftWorkspace={() => {
+          void Promise.all([
+            cache.invalidateQueries({ queryKey: ['devices'] }),
+            cache.invalidateQueries({ queryKey: ['new-session-devices'] }),
+            cache.invalidateQueries({ queryKey: pierKeys.catalog }),
+          ]);
+        }}
+      />
+    );
+  }
+
+  return <Workspace api={api} onGranted={onGranted} theme={theme} onToggleTheme={onToggleTheme} />;
+}
+
 function App() {
+  const { theme, toggle: toggleTheme } = useTheme();
   const shareId = useSyncExternalStore(onNavigate, shareInUrl);
   const [access, setAccess] = useState<{ token?: string; opening?: boolean; message?: string }>(
-    () => ({ token: readToken() }),
+    () => ({
+      token: readToken(),
+      opening: new URLSearchParams(location.hash.slice(1)).has('invite'),
+    }),
   );
   const grantAccess = useCallback((token: string) => {
     storeToken(token);
@@ -1332,7 +1401,12 @@ function App() {
   if (shareId) return <SharedSessionPage key={shareId} shareId={shareId} />;
   return connection ? (
     <QueryClientProvider key={token} client={connection.queries}>
-      <Workspace api={connection.api} onGranted={grantAccess} />
+      <AuthenticatedWorkspace
+        api={connection.api}
+        onGranted={grantAccess}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+      />
     </QueryClientProvider>
   ) : (
     <AccessGate message={access.message} opening={access.opening} onGranted={grantAccess} />
@@ -1348,6 +1422,7 @@ if (
   const { createExampleSource } = await import('./examples-source.ts');
   function DemoWorkspaceInner() {
     const { locale } = useLocale();
+    const { theme, toggle: toggleTheme } = useTheme();
     const [scenario] = useState<DemoScenarioId>(() => {
       const params = new URLSearchParams(location.search);
       const id = params.get('scenario') ?? params.get('view');
@@ -1361,7 +1436,13 @@ if (
     useEffect(() => demo.close, [demo]);
     return (
       <QueryClientProvider key={`${scenario}:${locale}`} client={queries}>
-        <Workspace api={demo.client} onGranted={() => {}} demo={demo} />
+        <Workspace
+          api={demo.client}
+          onGranted={() => {}}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          demo={demo}
+        />
       </QueryClientProvider>
     );
   }
@@ -1373,4 +1454,10 @@ if (
     );
   }
   root.render(<DemoWorkspace />);
-} else root.render(<App />);
+} else {
+  root.render(
+    <LocaleProvider syncTitle={false}>
+      <App />
+    </LocaleProvider>,
+  );
+}

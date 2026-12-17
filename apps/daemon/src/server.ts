@@ -83,6 +83,7 @@ import type {
   PluginStreamTicketOptions,
   PluginWebSocketHandle,
   PluginWebSocketOptions,
+  PluginWorkspaceRole,
   SessionCreationHook,
   TrustedCallerSession,
 } from '@ai-pier/core/plugin';
@@ -1430,6 +1431,7 @@ export function buildServer({
     | 'issueStreamTicket'
     | 'consumeStreamTicket'
     | 'listDevices'
+    | 'getWorkspaceRole'
     | 'callDevicePlugin'
     | 'openDeviceStream'
     | 'getRequestPrincipal'
@@ -2265,6 +2267,16 @@ export function buildServer({
         }
       }
       return result;
+    },
+    async getWorkspaceRole(): Promise<PluginWorkspaceRole> {
+      const joined = await hub?.store.joined();
+      if (!joined) return { role: 'hub' };
+      return {
+        role: 'node',
+        hubId: joined.id,
+        hubOrigin: joined.origin,
+        connection: node?.status() ?? 'disconnected',
+      };
     },
     async callDevicePlugin(callerPluginId, deviceId, pluginId, method, params, options) {
       if (typeof deviceId !== 'string' || !deviceId.trim()) {

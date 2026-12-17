@@ -104,6 +104,19 @@ export function isStandaloneShowcase(): boolean {
 export function shareInUrl(): string {
   return new URLSearchParams(location.hash.slice(1)).get('share') || '';
 }
+/** Validate that a Hub origin uses strictly http: or https: before navigating. */
+export function parseSafeHubOrigin(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
 export interface StoredShareAccess {
   token: string;
   sessionId: string;

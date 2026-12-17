@@ -30,6 +30,7 @@ import {
   type PluginStreamTicketOptions,
   type PluginWebSocketHandle,
   type PluginWebSocketOptions,
+  type PluginWorkspaceRole,
   type SessionCreationHook,
   type TrustedCallerSession,
 } from '@ai-pier/core/plugin';
@@ -149,6 +150,7 @@ export interface PluginHostBindings {
   ): IssuedPluginStreamTicket;
   consumeStreamTicket(pluginId: string, ticket: string): ConsumedPluginStreamTicket | undefined;
   listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
+  getWorkspaceRole(): Promise<PluginWorkspaceRole>;
   callDevicePlugin<TResult = unknown>(
     callerPluginId: string,
     deviceId: string,
@@ -217,6 +219,7 @@ export function pluginServer(
         | 'issueStreamTicket'
         | 'consumeStreamTicket'
         | 'listDevices'
+        | 'getWorkspaceRole'
         | 'callDevicePlugin'
         | 'openDeviceStream'
         | 'getRequestPrincipal'
@@ -321,6 +324,9 @@ export function pluginServer(
             },
             listDevices(options) {
               return bindings.listDevices(options);
+            },
+            getWorkspaceRole() {
+              return bindings.getWorkspaceRole();
             },
             callDevicePlugin(deviceId, pluginId, method, params, options) {
               return bindings.callDevicePlugin(id, deviceId, pluginId, method, params, options);

@@ -175,6 +175,9 @@ function createStubHost(
     async listDevices() {
       return [];
     },
+    async getWorkspaceRole() {
+      return { role: 'hub' };
+    },
     async callDevicePlugin() {
       throw new Error('Not implemented');
     },

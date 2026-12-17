@@ -143,6 +143,12 @@ export interface PierPluginDeviceInfo {
   plugins: readonly PierDevicePluginDescriptor[];
   capabilities: PierDeviceCapabilities;
 }
+export interface PluginWorkspaceRole {
+  readonly role: 'hub' | 'node';
+  readonly hubId?: string;
+  readonly hubOrigin?: string;
+  readonly connection?: string;
+}
 export interface PierNodeMethodContext {
   readonly pluginId: string;
   readonly method: string;
@@ -542,6 +548,8 @@ export interface PierPluginServerHost {
   consumeStreamTicket(ticket: string): ConsumedPluginStreamTicket | undefined;
   /** List the local Hub and paired remote devices with online state, announced `plugins`, and capabilities. */
   listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]>;
+  /** Read-only workspace role of this daemon (`'hub'` standalone/center vs `'node'` joined to a Hub). */
+  getWorkspaceRole(): Promise<PluginWorkspaceRole>;
   /**
    * Invoke a `node()`-registered plugin RPC method on the local Hub or a paired remote DeviceNode.
    * Local and remote devices share the exact same contract.

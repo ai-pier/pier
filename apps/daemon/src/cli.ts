@@ -74,6 +74,7 @@ import { DeviceHub } from './device-hub.ts';
 import { DeviceNode } from './device-node.ts';
 import { FederatedService } from './federated-service.ts';
 import { certificatePin } from './device-tls.ts';
+import { hubOrigin } from './device-wire.ts';
 import { readFileSync } from 'node:fs';
 import { launchWorkspace } from './launcher.ts';
 import { platformBrowserApproval } from './local-browser-approval.ts';
@@ -584,42 +585,70 @@ program
   .description('用一次性授权链接打开 Web 工作区')
   .option('--origin <url>', '工作区的 HTTPS 访问地址，默认本机环回地址')
   .option('--tailscale', '使用本机已开启的 Tailscale HTTPS 入口生成一次性授权链接')
+  .option('--local', '打开本机节点运维页，即使已接入汇总中心')
   .option('--print', '输出 10 分钟内有效的一次性授权链接')
   .action(openWorkspace);
-async function openWorkspace(opts: { origin?: string; tailscale?: boolean; print?: boolean }) {
-  let targetOrigin = opts.origin;
-  if (!targetOrigin && opts.tailscale) {
-    targetOrigin = await detectTailscaleServeOrigin(config.port, { timeoutMs: 1500 });
-    if (!targetOrigin) {
-      throw new InvalidArgumentError(
-        '未检测到本机 Tailscale HTTPS 入口，请先运行 pier expose tailscale。',
-      );
-    }
-  }
-  const url = new URL(targetOrigin ?? base);
-  if (url.href !== url.origin + '/' || (url.protocol !== 'https:' && url.origin !== base)) {
-    throw new InvalidArgumentError('请使用工作区的 HTTPS 地址，或默认的本机环回地址。');
-  }
+async function openWorkspace(opts: {
+  origin?: string;
+  tailscale?: boolean;
+  local?: boolean;
+  print?: boolean;
+}) {
   const storage = createHubStorage({ stateDir: config.state, env: process.env });
   await storage.init();
+  let targetUrl: string;
+  let redirectedToHub = false;
+  let isLoopback = false;
   try {
-    // Force a page navigation even if the browser is showing the pre-authorization screen.
-    url.searchParams.set('open', '1');
-    url.hash = new URLSearchParams({ invite: await storage.journal.issueAccessLink() }).toString();
+    const joined = await storage.devices.joined();
+    if (joined && !opts.origin && !opts.tailscale && !opts.local) {
+      targetUrl = hubOrigin(joined.origin);
+      redirectedToHub = true;
+    } else {
+      let targetOrigin = opts.origin;
+      if (!targetOrigin && opts.tailscale) {
+        targetOrigin = await detectTailscaleServeOrigin(config.port, { timeoutMs: 1500 });
+        if (!targetOrigin) {
+          throw new InvalidArgumentError(
+            '未检测到本机 Tailscale HTTPS 入口，请先运行 pier expose tailscale。',
+          );
+        }
+      }
+      const url = new URL(targetOrigin ?? base);
+      if (url.href !== url.origin + '/' || (url.protocol !== 'https:' && url.origin !== base)) {
+        throw new InvalidArgumentError('请使用工作区的 HTTPS 地址，或默认的本机环回地址。');
+      }
+      // Force a page navigation even if the browser is showing the pre-authorization screen.
+      url.searchParams.set('open', '1');
+      if (opts.local && joined) {
+        url.searchParams.set('local', '1');
+      }
+      url.hash = new URLSearchParams({
+        invite: await storage.journal.issueAccessLink(),
+      }).toString();
+      targetUrl = url.href;
+      isLoopback = !targetOrigin && !opts.tailscale && url.origin === base;
+    }
   } finally {
     await storage.close();
   }
   if (opts.print) {
-    console.log(url.href);
-    const isLoopback = !targetOrigin && !opts.tailscale && url.origin === base;
-    const isSshSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
-    if (isLoopback && isSshSession) {
-      console.error(
-        `提示：检测到 SSH 远程会话，在本地浏览器打开前请先将 ${config.port} 端口转发到本地（ssh -N -L ${config.port}:127.0.0.1:${config.port} <user>@<host>）或开启 IDE 端口转发；也可改用 pier expose tailscale + pier open --tailscale --print。`,
-      );
+    console.log(targetUrl);
+    if (redirectedToHub) {
+      console.error('当前设备为采集节点，已直接指向主汇总中心（如需节点本机运维页请加 --local）');
+    } else {
+      const isSshSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
+      if (isLoopback && isSshSession) {
+        console.error(
+          `提示：检测到 SSH 远程会话，在本地浏览器打开前请先将 ${config.port} 端口转发到本地（ssh -N -L ${config.port}:127.0.0.1:${config.port} <user>@<host>）或开启 IDE 端口转发；也可改用 pier expose tailscale + pier open --tailscale --print。`,
+        );
+      }
     }
   } else {
-    await open(url.href);
+    if (redirectedToHub) {
+      console.error('当前设备为采集节点，已直接指向主汇总中心（如需节点本机运维页请加 --local）');
+    }
+    await open(targetUrl);
   }
 }
 function countOption(maximum: number) {
