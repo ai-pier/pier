@@ -63,6 +63,7 @@ export {
   FeishuChannel,
   assertLarkApiSuccess,
   createSanitizedLarkLogger,
+  resolveUnsupportedEnvProxy,
   type FeishuCardActionEvent,
   type FeishuCardCallbackResponse,
   type FeishuChannelOptions,

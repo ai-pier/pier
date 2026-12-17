@@ -618,15 +618,27 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             {isEn ? 'Feishu Long Connection' : '飞书长连接与交互卡片'}
           </h3>
           <div className="notify-status-row">
-            <span className={`notify-pill ${feishuApp?.connected ? 'is-ok' : 'is-warn'}`}>
+            <span
+              className={`notify-pill ${
+                feishuApp?.connected
+                  ? 'is-ok'
+                  : feishuApp?.configured && feishuApp?.lastError
+                    ? 'is-danger'
+                    : 'is-warn'
+              }`}
+            >
               {feishuApp?.connected
                 ? isEn
                   ? 'WS Connected'
                   : '长连接在线'
                 : feishuApp?.configured
-                  ? isEn
-                    ? 'Configured (Offline)'
-                    : '已配置（未连接）'
+                  ? feishuApp?.lastError
+                    ? isEn
+                      ? 'Connection Failed'
+                      : '连接异常'
+                    : isEn
+                      ? 'Configured (Offline)'
+                      : '已配置（未连接）'
                   : isEn
                     ? 'Not Configured'
                     : '未配置应用'}
@@ -642,6 +654,14 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             </label>
           </div>
         </div>
+
+        {feishuApp?.configured && !feishuApp.connected && feishuApp.lastError && (
+          <div className="notify-feedback is-err" role="alert">
+            {isEn
+              ? `Feishu connection error: ${feishuApp.lastError}`
+              : `飞书长连接异常：${feishuApp.lastError}`}
+          </div>
+        )}
 
         <form
           onSubmit={(e) => void handleSaveFeishuApp(e)}
@@ -730,16 +750,19 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               >
                 {isEn ? 'Generate Feishu Pair Code' : '生成飞书配对码'}
               </button>
-              <button
-                type="button"
-                className="notify-btn"
-                disabled={busy}
-                onClick={() => void loadAll()}
-              >
-                {isEn ? 'Refresh Binding' : '刷新绑定状态'}
-              </button>
             </>
           )}
+          <button
+            type="button"
+            className="notify-btn"
+            disabled={busy}
+            onClick={() => {
+              setFeedback(null);
+              void loadAll();
+            }}
+          >
+            {isEn ? 'Refresh Status' : '刷新连接与绑定状态'}
+          </button>
         </div>
 
         {pairCode && !feishuBinding?.bound && (

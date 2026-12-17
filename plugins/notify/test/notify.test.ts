@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { defaultHttpInstance } from '@larksuiteoapi/node-sdk';
 import {
   PierError,
   type Approval,
@@ -28,6 +29,7 @@ import {
   buildQuestionCard,
   notifyPrincipalKey,
   registerNotifyServer,
+  resolveUnsupportedEnvProxy,
   type FeishuCardActionEvent,
   type FeishuCardJson,
   type FeishuInboundMessageEvent,
@@ -37,6 +39,7 @@ import {
   type NotifyRuntimeHandle,
   type WebPushSendInput,
 } from '../src/index.ts';
+import { createFeishuHttpInstance } from '../src/channels/feishu.ts';
 
 interface MockRequestCall {
   subject: PluginSubject;
@@ -93,6 +96,8 @@ class MockFeishuTransport implements FeishuTransport {
 }
 
 interface HarnessOptions {
+  log?: PierPluginServerHost['log'];
+  feishu?: NotifyPluginOptions['feishu'];
   initialRole?: 'hub' | 'node';
   now?: () => number;
   presenceTtlMs?: number;
@@ -304,7 +309,7 @@ async function createHarness(opts: HarnessOptions = {}) {
     async createSession() {
       throw new Error('Not used');
     },
-    log() {},
+    log: opts.log ?? (() => {}),
   };
 
   const pluginOptions: NotifyPluginOptions = {
@@ -325,6 +330,7 @@ async function createHarness(opts: HarnessOptions = {}) {
         return transport;
       },
       env: {},
+      ...opts.feishu,
     },
   };
 
@@ -1029,6 +1035,199 @@ test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, 
   });
   assert.equal(messageCalls.length, 2);
   assert.equal(messageCalls[1]!.url, '/api/sessions/codex.src.dm-session-1/messages');
+});
+
+test('Feishu WS and token requests bypass only unsupported effective proxies', async () => {
+  const target = 'https://open.feishu.cn';
+  const socks = 'socks5://user:pass@127.0.0.1:1080';
+  for (const [env, baseURL, scheme] of [
+    [{ HTTPS_PROXY: socks }, target, 'socks5'],
+    [{ ALL_PROXY: 'SOCKS5H://127.0.0.1:1080' }, target, 'socks5h'],
+    [{ HTTP_PROXY: 'socks4://localhost' }, 'http://open.feishu.cn', 'socks4'],
+    [{ HTTPS_PROXY: 'http://proxy.corp:8080' }, target, undefined],
+    [{ HTTPS_PROXY: 'https://proxy.corp:8080' }, target, undefined],
+    [{ HTTPS_PROXY: socks, NO_PROXY: '.feishu.cn' }, target, undefined],
+  ] as const) {
+    const logs: unknown[] = [];
+    const http = createFeishuHttpInstance(undefined, {
+      env,
+      baseDomainUrl: baseURL,
+      log: (...args) => logs.push(args),
+    });
+    const adapter = async (config: { proxy?: unknown }) => ({
+      data: { proxy: config.proxy },
+      config,
+    });
+    const opts = Object.freeze({ url: '/callback/ws/endpoint', baseURL, adapter });
+    const proxy = { host: 'custom', port: 8080 };
+    const explicit = { ...opts, proxy };
+    assert.deepEqual(await http.request(explicit), { proxy });
+    assert.equal(logs.length, 0);
+    const expected = { proxy: scheme ? false : undefined };
+    assert.deepEqual(await http.request(opts), expected);
+    const postOpts = { timeout: 100, adapter };
+    assert.deepEqual(await http.post('/token', {}, postOpts), expected);
+    const warning = [
+      'warn',
+      'pier.notify.feishu.proxy_bypassed',
+      { scheme, reason: 'unsupported_axios_proxy_scheme' },
+    ];
+    assert.deepEqual(logs, scheme ? [warning] : []);
+  }
+  for (const no_proxy of ['*', 'open.feishu.cn', '*feishu.cn:443', 'localhost, .feishu.cn']) {
+    assert.equal(resolveUnsupportedEnvProxy(target, { no_proxy, ALL_PROXY: socks }), undefined);
+  }
+  assert.deepEqual(
+    resolveUnsupportedEnvProxy(target, {
+      https_proxy: socks,
+      HTTPS_PROXY: 'http://proxy',
+      NO_PROXY: 'open.feishu.cn:80',
+    }),
+    { scheme: 'socks5' },
+  );
+  assert.equal(resolveUnsupportedEnvProxy(target, { HTTPS_PROXY: 'proxy:8080' }), undefined);
+  assert.equal(resolveUnsupportedEnvProxy('wss://open.feishu.cn', { ALL_PROXY: socks }), undefined);
+});
+
+test('Feishu surfaces SDK errors logged without an onError callback', async (t) => {
+  const { createSanitizedLarkLogger } = await import('../src/index.ts');
+  const summaries: string[] = [];
+  const logger = createSanitizedLarkLogger(
+    () => {},
+    ['secret-value'],
+    (summary) => summaries.push(summary),
+  );
+  logger.error(['[ws]', 'timeout secret-value Bearer abcdefghijk']);
+  assert.deepEqual(summaries, ['[ws] | timeout [REDACTED] Bearer [REDACTED]']);
+
+  const harness = await createHarness({
+    feishu: { transportFactory: undefined },
+  });
+  t.after(() => harness.cleanup());
+  const channel = harness.handle.feishu;
+  const state = await channel.updateAppConfig({ appId: 'invalid', appSecret: 'secret-value' });
+  assert.equal(state.connected, false);
+  assert.match(state.lastError!, /invalid appId/);
+
+  t.mock.method(defaultHttpInstance, 'request', async () => {
+    throw new Error('ECONNRESET secret-value');
+  });
+  await channel.updateAppConfig({ appId: 'cli_0123456789abcdef' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(channel.getAppConfigPublic().lastError, '[ws] | ECONNRESET [REDACTED]');
+
+  // Guard: even when credentials come from an injected `options.env` without proxy vars,
+  // SDK requests still check live `process.env` so Axios never falls into a SOCKS5 hang.
+  const savedEnv = {
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    https_proxy: process.env.https_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
+  };
+  process.env.HTTPS_PROXY = 'socks5://127.0.0.1:1080';
+  delete process.env.https_proxy;
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const capturedConfigs: Array<{ proxy?: unknown }> = [];
+  t.mock.method(defaultHttpInstance, 'request', async (opts: { proxy?: unknown }) => {
+    capturedConfigs.push({ proxy: opts.proxy });
+    throw new Error('offline');
+  });
+  const envHarness = await createHarness({
+    feishu: {
+      transportFactory: undefined,
+      env: {
+        PIER_NOTIFY_FEISHU_APP_ID: 'cli_0123456789abcdef',
+        PIER_NOTIFY_FEISHU_APP_SECRET: 'secret-value',
+      },
+      initialConnectWaitMs: 50,
+    },
+  });
+  t.after(() => envHarness.cleanup());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(capturedConfigs.length > 0);
+  assert.equal(capturedConfigs[0]!.proxy, false);
+});
+
+test('Feishu waits only on save and reports redacted async connection outcomes', async (t) => {
+  const logs: unknown[][] = [];
+  const transports: MockFeishuTransport[] = [];
+  const harness = await createHarness({
+    log: (...args) => logs.push(args),
+    feishu: {
+      appId: 'cli_test',
+      appSecret: 'private-app-secret',
+      initialConnectWaitMs: 500,
+      transportFactory: () => {
+        const transport = new MockFeishuTransport();
+        transport.start = async (handlers) => {
+          transport.handlers = handlers;
+        };
+        transports.push(transport);
+        return transport;
+      },
+    },
+  });
+  t.after(() => harness.cleanup());
+  const channel = harness.handle.feishu;
+  const first = transports[0]!;
+  const logged = (event: string) => logs.some(([, name]) => name === `pier.notify.feishu.${event}`);
+  assert.equal(channel.getAppConfigPublic().connected, false);
+  assert.ok(logged('connecting'));
+  assert.ok(!logged('connected'));
+  first.handlers!.onError!('timeout private-app-secret Bearer abcdefghijk');
+  assert.ok(logged('connect_failed'));
+  assert.equal(channel.getAppConfigPublic().lastError, 'timeout [REDACTED] Bearer [REDACTED]');
+  assert.doesNotMatch(JSON.stringify(logs), /private-app-secret|abcdefghijk/);
+  first.connected = true;
+  first.handlers!.onReady!();
+  assert.ok(logged('connected'));
+  assert.equal(channel.getAppConfigPublic().connected, true);
+  assert.equal(channel.getAppConfigPublic().lastError, undefined);
+  first.connected = false;
+  first.handlers!.onReconnecting!();
+  first.handlers!.onError!('offline');
+  first.connected = true;
+  first.handlers!.onReconnected!();
+  assert.ok(logged('reconnected'));
+  assert.equal(channel.getAppConfigPublic().lastError, undefined);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  for (const outcome of ['error', 'timeout', 'ready', 'stop']) {
+    let settled = false;
+    const saving = channel.updateAppConfig({}).then((state) => {
+      settled = true;
+      return state;
+    });
+    await turn();
+    assert.equal(settled, false);
+    const current = transports.at(-1)!;
+    if (outcome === 'error') current.handlers!.onError!('bad credentials');
+    if (outcome === 'ready') {
+      current.connected = true;
+      current.handlers!.onReady!();
+    }
+    if (outcome === 'timeout') t.mock.timers.tick(500);
+    if (outcome === 'stop') await channel.stop();
+    await turn();
+    assert.equal(settled, true, outcome);
+    const state = await saving;
+    assert.equal(state.connected, outcome === 'ready');
+    assert.equal(state.lastError, outcome === 'error' ? 'bad credentials' : undefined);
+    const count = logs.length;
+    const stale = outcome === 'stop' ? current : first;
+    stale.handlers!.onError!('stale');
+    stale.handlers!.onReady!();
+    assert.equal(logs.length, count);
+    assert.deepEqual(channel.getAppConfigPublic(), state);
+  }
 });
 
 test('Hub <-> Node role guard starts/stops event watcher and Feishu WSClient cleanly', async (t) => {

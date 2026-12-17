@@ -101,6 +101,10 @@ export interface FeishuCardCallbackResponse {
 export interface FeishuTransportHandlers {
   onCardAction(event: FeishuCardActionEvent): Promise<FeishuCardCallbackResponse>;
   onInboundMessage(event: FeishuInboundMessageEvent): Promise<void>;
+  onReady?(): void;
+  onReconnecting?(): void;
+  onReconnected?(): void;
+  onError?(error: string): void;
 }
 
 export interface FeishuTransport {
@@ -114,6 +118,72 @@ export interface FeishuTransport {
 }
 
 export type FeishuTransportFactory = (credentials: FeishuCredentials) => FeishuTransport;
+
+export function resolveUnsupportedEnvProxy(
+  targetUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { scheme: string } | undefined {
+  const target = URL.parse(targetUrl);
+  if (!target || (target.protocol !== 'http:' && target.protocol !== 'https:')) return;
+  const read = (key: string) => env[key] || env[key.toUpperCase()] || '';
+  const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+  for (const entry of read('no_proxy')
+    .toLowerCase()
+    .split(/[,\s]+/)) {
+    const match = entry.match(/^(.+):(\d+)$/);
+    if (match && Number(match[2]) !== port) continue;
+    const host = match?.[1] ?? entry;
+    if (host.startsWith('*') || host.startsWith('.')) {
+      if (target.hostname.endsWith(host.replace(/^\*/, ''))) return;
+    } else if (target.hostname === host) return;
+  }
+  const proxy = read(target.protocol.slice(0, -1) + '_proxy') || read('all_proxy');
+  const scheme = proxy.match(/^\s*([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
+  if (scheme && scheme !== 'http' && scheme !== 'https') return { scheme };
+}
+
+const defaultHttpInstance = lark.defaultHttpInstance as lark.HttpInstance;
+
+export function createFeishuHttpInstance(
+  baseInstance: lark.HttpInstance = defaultHttpInstance,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    log?: PierPluginServerHost['log'];
+    baseDomainUrl?: string;
+  } = {},
+): lark.HttpInstance {
+  let warned = false;
+  function protect<Data>(
+    url: string | undefined,
+    opts?: lark.HttpRequestOptions<Data> & { baseURL?: string; proxy?: unknown },
+  ) {
+    if (!url || opts?.proxy !== undefined) return opts;
+    const target = /^https?:\/\//i.test(url)
+      ? url
+      : URL.parse(url, opts?.baseURL ?? options.baseDomainUrl)?.href;
+    if (!target) return opts;
+    const unsupported = resolveUnsupportedEnvProxy(target, options.env);
+    if (!unsupported) return opts;
+    if (!warned) {
+      warned = true;
+      options.log?.('warn', 'pier.notify.feishu.proxy_bypassed', {
+        scheme: unsupported.scheme,
+        reason: 'unsupported_axios_proxy_scheme',
+      });
+    }
+    return { ...opts, proxy: false };
+  }
+  return {
+    request: (opts) => baseInstance.request(protect(opts.url, opts)!),
+    get: (url, opts) => baseInstance.get(url, protect(url, opts)),
+    delete: (url, opts) => baseInstance.delete(url, protect(url, opts)),
+    head: (url, opts) => baseInstance.head(url, protect(url, opts)),
+    options: (url, opts) => baseInstance.options(url, protect(url, opts)),
+    post: (url, data, opts) => baseInstance.post(url, data, protect(url, opts)),
+    put: (url, data, opts) => baseInstance.put(url, data, protect(url, opts)),
+    patch: (url, data, opts) => baseInstance.patch(url, data, protect(url, opts)),
+  };
+}
 
 export interface LarkApiResponseLike {
   code?: unknown;
@@ -199,6 +269,7 @@ function extractSafeOperation(obj: {
 export function createSanitizedLarkLogger(
   log: PierPluginServerHost['log'],
   secrets: readonly string[] = [],
+  onErrorSummary?: (summary: string) => void,
 ): {
   error(...args: unknown[]): void;
   warn(...args: unknown[]): void;
@@ -264,6 +335,7 @@ export function createSanitizedLarkLogger(
       ...(httpStatus !== undefined && { httpStatus }),
       ...(errorCode !== undefined && { errorCode }),
     });
+    if (level === 'error') onErrorSummary?.(summary);
   };
   return {
     error: (...args) => emit('error', args),
@@ -278,53 +350,71 @@ function createLarkSdkTransport(
   credentials: FeishuCredentials,
   log: PierPluginServerHost['log'],
 ): FeishuTransport {
-  const domain = credentials.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
+  const baseDomainUrl =
+    credentials.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+  // Axios always resolves proxy settings from live `process.env`, so the bypass check must read
+  // `process.env` as well (even when credentials come from an injected `FeishuChannelOptions.env`).
+  const httpInstance = createFeishuHttpInstance(defaultHttpInstance, { log, baseDomainUrl });
+  const sdkOptions = {
+    appId: credentials.appId,
+    appSecret: credentials.appSecret,
+    domain: baseDomainUrl,
+    httpInstance,
+    loggerLevel: lark.LoggerLevel.warn,
+  };
   const logger = createSanitizedLarkLogger(log, [credentials.appSecret]);
-  const client = new lark.Client({
-    appId: credentials.appId,
-    appSecret: credentials.appSecret,
-    domain,
-    logger,
-    loggerLevel: lark.LoggerLevel.warn,
-  });
-  const wsClient = new lark.WSClient({
-    appId: credentials.appId,
-    appSecret: credentials.appSecret,
-    domain,
-    logger,
-    loggerLevel: lark.LoggerLevel.warn,
-  });
-  let started = false;
+  const client = new lark.Client({ ...sdkOptions, logger });
+  let closed = false;
+  let wsClient: lark.WSClient | undefined;
+  const isConnected = () => !closed && wsClient?.getConnectionStatus().state === 'connected';
 
   return {
     async start(handlers) {
+      const wsLogger = createSanitizedLarkLogger(
+        (...args) => {
+          if (!closed) log(...args);
+        },
+        [credentials.appSecret],
+        (summary) => {
+          if (closed || isConnected() || !summary.startsWith('[ws]')) return;
+          if (summary !== '[ws] | connect failed') handlers.onError?.(summary);
+        },
+      );
+      wsClient = new lark.WSClient({
+        ...sdkOptions,
+        logger: wsLogger,
+        handshakeTimeoutMs: 15_000,
+        onReady: () => {
+          if (!closed) handlers.onReady?.();
+        },
+        onReconnecting: () => {
+          if (!closed) handlers.onReconnecting?.();
+        },
+        onReconnected: () => {
+          if (!closed) handlers.onReconnected?.();
+        },
+        onError: (error) => {
+          if (!closed) handlers.onError?.(error.message);
+        },
+      });
       const dispatcher = new lark.EventDispatcher({
         logger,
         loggerLevel: lark.LoggerLevel.warn,
       }).register({
         'im.message.receive_v1': async (data: unknown) => {
-          await handlers.onInboundMessage(data as FeishuInboundMessageEvent);
+          if (!closed) await handlers.onInboundMessage(data as FeishuInboundMessageEvent);
         },
         'card.action.trigger': async (data: unknown) => {
-          return handlers.onCardAction(data as FeishuCardActionEvent);
+          if (!closed) return handlers.onCardAction(data as FeishuCardActionEvent);
         },
       });
       await wsClient.start({ eventDispatcher: dispatcher });
-      started = true;
     },
     async stop() {
-      started = false;
-      wsClient.close({ force: true });
+      closed = true;
+      wsClient?.close({ force: true });
     },
-    isConnected() {
-      if (!started) return false;
-      try {
-        const status = wsClient.getConnectionStatus();
-        return status.state === 'connected';
-      } catch {
-        return started;
-      }
-    },
+    isConnected,
     async sendCard(openId, card) {
       const res = await client.im.v1.message.create({
         params: { receive_id_type: 'open_id' },
@@ -487,6 +577,7 @@ export interface FeishuChannelOptions {
   domain?: FeishuDomain;
   transportFactory?: FeishuTransportFactory;
   env?: NodeJS.ProcessEnv;
+  initialConnectWaitMs?: number;
 }
 
 export class FeishuChannel implements NotifyChannel {
@@ -497,6 +588,7 @@ export class FeishuChannel implements NotifyChannel {
   private readonly transportFactory: FeishuTransportFactory;
   private readonly pendingBackground = new Set<Promise<void>>();
   private transport?: FeishuTransport;
+  private finishInitialConnect?: () => void;
   private activeCredentials?: FeishuCredentials;
   private hubActive = false;
   private lastError?: string;
@@ -582,31 +674,35 @@ export class FeishuChannel implements NotifyChannel {
     };
     this.store.writeSecretFile(FEISHU_SECRET_FILE, next);
     if (this.hubActive) {
-      await this.restartTransport();
+      await this.restartTransport(this.options.initialConnectWaitMs ?? 3_000);
     }
     return this.getAppConfigPublic();
   }
 
-  private async restartTransport(): Promise<void> {
+  private async restartTransport(waitMs = 0): Promise<void> {
     await this.stopTransport();
-    await this.startTransportIfConfigured();
+    if (this.hubActive && !this.transport) await this.startTransportIfConfigured(waitMs);
   }
 
   private async stopTransport(): Promise<void> {
     const prev = this.transport;
+    const creds = this.activeCredentials;
     this.transport = undefined;
     this.activeCredentials = undefined;
+    this.finishInitialConnect?.();
     if (!prev) return;
     try {
       await prev.stop();
     } catch (err) {
       this.host.log('warn', 'pier.notify.feishu.stop_failed', {
-        error: err instanceof Error ? err.message : String(err),
+        error: redactKnownSecrets(err instanceof Error ? err.message : String(err), [
+          creds?.appSecret ?? '',
+        ]),
       });
     }
   }
 
-  private async startTransportIfConfigured(): Promise<void> {
+  private async startTransportIfConfigured(waitMs: number): Promise<void> {
     const creds = this.resolveCredentials();
     if (!creds) {
       this.lastError = undefined;
@@ -615,24 +711,68 @@ export class FeishuChannel implements NotifyChannel {
     const transport = this.transportFactory(creds);
     this.transport = transport;
     this.activeCredentials = creds;
-    try {
-      await transport.start({
-        onCardAction: (event) => this.handleCardAction(event),
-        onInboundMessage: (event) => this.handleInboundMessage(event),
-      });
+    this.lastError = undefined;
+    const active = () => this.getActiveTransport() === transport;
+    const fields = { appId: creds.appId, domain: creds.domain };
+    let reported = false;
+    let settled = false;
+    let finishWait: (() => void) | undefined;
+    const notifySettled = () => {
+      settled = true;
+      finishWait?.();
+    };
+    const connected = (event: 'connected' | 'reconnected') => {
+      if (!active()) return;
+      reported = true;
       this.lastError = undefined;
-      this.host.log('info', 'pier.notify.feishu.connected', {
-        appId: creds.appId,
-        domain: creds.domain,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.lastError = msg;
+      this.host.log('info', `pier.notify.feishu.${event}`, fields);
+      notifySettled();
+    };
+    const onError = (error: string) => {
+      if (!active()) return;
+      reported = true;
+      this.lastError = redactKnownSecrets(error, [creds.appSecret]).slice(0, 240);
       this.host.log('warn', 'pier.notify.feishu.connect_failed', {
         appId: creds.appId,
-        error: msg,
+        error: this.lastError,
       });
+      notifySettled();
+    };
+    try {
+      await transport.start({
+        onCardAction: async (event) => (active() ? this.handleCardAction(event) : {}),
+        onInboundMessage: async (event) => {
+          if (active()) await this.handleInboundMessage(event);
+        },
+        onReady: () => connected('connected'),
+        onReconnecting: () => {
+          if (active()) this.host.log('info', 'pier.notify.feishu.reconnecting', fields);
+        },
+        onReconnected: () => connected('reconnected'),
+        onError,
+      });
+      if (active() && !reported) {
+        if (transport.isConnected()) connected('connected');
+        else this.host.log('info', 'pier.notify.feishu.connecting', fields);
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
     }
+    if (waitMs <= 0 || settled || !active()) return;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        if (this.finishInitialConnect === finish) {
+          this.finishInitialConnect = undefined;
+        }
+        finishWait = undefined;
+        resolve();
+      };
+      finishWait = finish;
+      this.finishInitialConnect = finish;
+      const timer = setTimeout(finish, waitMs);
+      timer.unref?.();
+    });
   }
 
   async start(): Promise<void> {
