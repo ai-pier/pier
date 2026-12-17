@@ -14,6 +14,7 @@ import { eventRoutes } from './event-stream.ts';
 import { agentReadRoutes, writeDiscovery } from './agent-routes.ts';
 import { agentToolInputs, createAgentToolExecutor, parseAgentToolCall } from './agent-tools.ts';
 import { createNativeSession } from './create-session.ts';
+import { BrokerDetachedError } from './runtime-broker-protocol.ts';
 import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
 import { listLocalDirectories } from './directories.ts';
 import serveStatic from '@fastify/static';
@@ -167,11 +168,22 @@ export interface ServerDependencies {
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
   isShuttingDown?: () => boolean;
+  onPreClose?: () => Promise<void> | void;
   /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
   publicBasePath?: string;
   /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */
   trustForwardedPrefix?: boolean;
 }
+
+function requestedIsolation(
+  visibility?: SessionVisibility,
+  ephemeral?: boolean,
+  delegatedOwnerId?: string,
+) {
+  if (visibility !== undefined || ephemeral !== undefined || delegatedOwnerId !== undefined)
+    return { visibility, ephemeral, delegatedOwnerId: delegatedOwnerId?.trim() };
+}
+
 const params = {
   type: 'object',
   required: ['id'],
@@ -664,6 +676,7 @@ export function buildServer({
   pluginManagement,
   version,
   isShuttingDown,
+  onPreClose,
   publicBasePath,
   trustForwardedPrefix,
 }: ServerDependencies) {
@@ -814,6 +827,15 @@ export function buildServer({
   });
   app.addHook('preClose', async () => {
     shutdown.abort();
+    // Give pending requests a chance to return before closing stalled HTTP and upgraded sockets.
+    if (app.server.listening) {
+      const drain = setTimeout(() => {
+        app.server.closeAllConnections();
+        for (const socket of app.websocketServer.clients) socket.terminate();
+      }, 500).unref();
+      app.server.once('close', () => clearTimeout(drain));
+    }
+    await onPreClose?.();
   });
   const expected = Buffer.from('Bearer ' + journal.token);
   const internalAgentSecret = randomBytes(32).toString('base64url');
@@ -4288,27 +4310,13 @@ export function buildServer({
               ...(effectiveSettings && { settings: effectiveSettings }),
               ...restricted,
               text: finalText,
+              maxPermissionMode: effectiveMaxMode,
+              isolation: requestedIsolation(visibility, ephemeral, delegatedOwnerId),
             },
             undefined,
             providerStore,
           );
           if (receipt.sessionId) {
-            if (effectiveMaxMode) {
-              await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
-            }
-            if (
-              visibility !== undefined ||
-              ephemeral !== undefined ||
-              delegatedOwnerId !== undefined
-            ) {
-              await journal.setSessionIsolation(receipt.sessionId, {
-                ...(visibility !== undefined && { visibility }),
-                ...(ephemeral !== undefined && { ephemeral }),
-                ...(delegatedOwnerId !== undefined && {
-                  delegatedOwnerId: delegatedOwnerId.trim(),
-                }),
-              });
-            }
             await notifySessionCreated({
               sessionId: receipt.sessionId,
               agent: rest.agent,
@@ -4592,7 +4600,7 @@ export function buildServer({
                 emitHumanSend({ ...target, phase: 'delivered', delivery: mode, receipt });
               return receipt;
             } catch (error) {
-              if (!started) throw error;
+              if (!started || error instanceof BrokerDetachedError) throw error;
               const code = error instanceof PierError ? error.code : 'delivery_unknown';
               emitHumanSend({
                 ...target,
@@ -4888,32 +4896,8 @@ export function buildServer({
             text = resolved.text;
           }
 
-          const persistForkSecurity = async (forkedSessionId: string | undefined) => {
-            if (!forkedSessionId) return;
-            if (effectiveMaxPermissionMode) {
-              await journal.lockSessionPermissionMode(forkedSessionId, effectiveMaxPermissionMode);
-            }
-            if (effectiveSettings?.permissionMode) {
-              await journal.rememberSessionPermissionMode(
-                forkedSessionId,
-                effectiveSettings.permissionMode,
-              );
-            }
-            if (
-              visibility !== undefined ||
-              ephemeral !== undefined ||
-              effectiveDelegatedOwnerId !== undefined
-            ) {
-              await journal.setSessionIsolation(forkedSessionId, {
-                ...(visibility !== undefined && { visibility }),
-                ...(ephemeral !== undefined && { ephemeral }),
-                ...(effectiveDelegatedOwnerId !== undefined && {
-                  delegatedOwnerId: effectiveDelegatedOwnerId,
-                }),
-              });
-            }
-          };
-
+          const isolation = requestedIsolation(visibility, ephemeral, effectiveDelegatedOwnerId);
+          const permissionMode = effectiveSettings?.permissionMode;
           if (service instanceof FederatedService && parseRemote(sourceId)) {
             const remoteReceipt = await service.remoteFork(sourceId, {
               text,
@@ -4922,7 +4906,14 @@ export function buildServer({
               pierMcp,
               requestId,
             });
-            await persistForkSecurity(remoteReceipt.sessionId);
+            const { sessionId } = remoteReceipt;
+            if (sessionId) {
+              if (effectiveMaxPermissionMode)
+                await journal.lockSessionPermissionMode(sessionId, effectiveMaxPermissionMode);
+              if (permissionMode)
+                await journal.rememberSessionPermissionMode(sessionId, permissionMode);
+              if (isolation) await journal.setSessionIsolation(sessionId, isolation);
+            }
             return remoteReceipt;
           }
           if (await hub?.store.operationRoute(requestId))
@@ -4939,7 +4930,13 @@ export function buildServer({
             prepared.session,
             text ?? '',
             requestId,
-            () => {
+            async () => {
+              if (permissionMode || effectiveMaxPermissionMode || isolation)
+                await journal.savePendingOperationSecurity(requestId, {
+                  permissionMode,
+                  maxPermissionMode: effectiveMaxPermissionMode,
+                  isolation,
+                });
               req.log.info(
                 {
                   sourceSession: sourceId,
@@ -4966,7 +4963,6 @@ export function buildServer({
               pierMcp,
             },
           );
-          await persistForkSecurity(receipt.sessionId);
           observer.wake();
           req.log.info(
             {

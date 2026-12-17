@@ -205,12 +205,55 @@ export abstract class PostgresEventLiveStorage {
     });
   }
 
+  async brokerCursor(epoch: string): Promise<number> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key = $1`,
+      ['broker_cursor:' + epoch],
+    );
+    return Number(res.rows[0]?.value ?? 0);
+  }
+
+  private async advanceCursor(tx: SqlExecutor, epoch: string, seq: number): Promise<boolean> {
+    if (seq <= 0) return false;
+    const res = await tx.query(
+      `INSERT INTO ${this.tables.settings} AS s (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+       WHERE s.value::bigint < EXCLUDED.value::bigint RETURNING value`,
+      ['broker_cursor:' + epoch, String(seq)],
+    );
+    return res.rows.length > 0;
+  }
+
+  advanceBrokerCursor(epoch: string, seq: number): Promise<boolean> {
+    return this.advanceCursor(this.runner, epoch, seq);
+  }
+
+  applyBrokerStream(
+    epoch: string,
+    seq: number,
+    session: EventSessionScope,
+    request: string,
+    update: NativeStreamUpdate,
+  ): Promise<boolean> {
+    return this.writeStream(session, request, update, { epoch, seq });
+  }
+
   async stream(
     session: EventSessionScope,
     request: string,
     update: NativeStreamUpdate,
   ): Promise<void> {
-    await this.txWithNotifications(async (tx, batch) => {
+    await this.writeStream(session, request, update);
+  }
+
+  private async writeStream(
+    session: EventSessionScope,
+    request: string,
+    update: NativeStreamUpdate,
+    cursor?: { epoch: string; seq: number },
+  ): Promise<boolean> {
+    return this.txWithNotifications(async (tx, batch) => {
+      if (cursor && !(await this.advanceCursor(tx, cursor.epoch, cursor.seq))) return false;
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
         await tx.query(
           `UPDATE ${this.tables.liveMessages} SET interrupted = TRUE WHERE session = $1 AND request = $2`,
@@ -227,7 +270,7 @@ export abstract class PostgresEventLiveStorage {
         } else {
           await this.emitInTx(tx, batch, session, { type: 'message.failed' });
         }
-        return;
+        return true;
       }
       if (update.type === 'start') {
         await tx.query(
@@ -270,6 +313,7 @@ export abstract class PostgresEventLiveStorage {
         },
         'native',
       );
+      return true;
     });
   }
 

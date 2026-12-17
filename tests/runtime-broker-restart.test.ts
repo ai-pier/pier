@@ -1,0 +1,438 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { isProcessAlive, readLiveDaemonPid } from '../apps/daemon/src/daemon-control.ts';
+import { createNativeSession } from '../apps/daemon/src/create-session.ts';
+import { EventStore } from '../apps/daemon/src/event-store.ts';
+import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
+import { connectRuntimeBroker } from '../apps/daemon/src/runtime-broker-client.ts';
+import { createSqliteHubStorage } from '../apps/daemon/src/storage/sqlite.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { pierMcpServers } from '../packages/sdk/src/mcp-config.ts';
+import {
+  BrokerPeer,
+  runtimeBrokerProtocolVersion,
+  type BrokerAttachment,
+} from '../apps/daemon/src/runtime-broker-protocol.ts';
+import { openLocalPier } from '../packages/sdk/src/local.ts';
+import { registerBrokerStorageTests } from './fixtures/runtime-broker-storage.ts';
+
+const run = promisify(execFile);
+const entry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
+const fixture = fileURLToPath(new URL('./fixtures/broker-runtime.ts', import.meta.url));
+const unix = { skip: process.platform === 'win32', timeout: 60_000 };
+
+async function until(probe: () => boolean | Promise<boolean>, label: string, timeout = 10_000) {
+  const limit = Date.now() + timeout;
+  while (!(await probe())) {
+    if (Date.now() >= limit) assert.fail('Timed out waiting for ' + label);
+    await delay(20);
+  }
+}
+
+async function setup(t: TestContext, idleMs = 300_000) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-rb-')));
+  const state = join(root, '运行时'.repeat(12));
+  await mkdir(state, { mode: 0o700 });
+  await writeFile(join(state, 'runtimes.json'), JSON.stringify([{ module: fixture }]));
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  server.close();
+  await once(server, 'close');
+  const env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    PIER_STATE_DIR: state,
+    PIER_PORT: String(address.port),
+    PIER_PROJECTS: JSON.stringify([root]),
+    PIER_LOG_LEVEL: 'info',
+    PIER_RUNTIME_BROKER_IDLE_MS: String(idleMs),
+  };
+  const cli = async (...args: string[]) =>
+    JSON.parse((await run(process.execPath, [entry, ...args], { env, timeout: 25_000 })).stdout);
+  const pidFile = join(state, 'runtime-broker.pid');
+  const metaFile = join(state, 'runtime-broker.json');
+  t.after(async () => {
+    try {
+      const pid = readLiveDaemonPid(state);
+      if (pid) {
+        process.kill(pid, 'SIGTERM');
+        await until(() => !isProcessAlive(pid), 'daemon cleanup');
+      }
+      if (existsSync(pidFile)) {
+        const broker = Number(readFileSync(pidFile));
+        if (isProcessAlive(broker)) {
+          process.kill(broker, 'SIGTERM');
+          await until(() => !isProcessAlive(broker), 'broker cleanup');
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  await cli('connect');
+  const client = openLocalPier(env);
+  const [{ id, title }] = (await client.list()).sessions;
+  const native = Number(title);
+  const { pid: broker, socketPath } = JSON.parse(readFileSync(metaFile, 'utf8'));
+  assert.ok(Number.isSafeInteger(native) && native > 1 && isProcessAlive(native));
+  assert.ok(Number.isSafeInteger(broker) && broker > 1 && isProcessAlive(broker));
+  assert.equal(Number(readFileSync(pidFile)), broker);
+  assert.ok(Buffer.byteLength(socketPath) <= 96);
+  assert.equal(statSync(socketPath).mode & 0o777, 0o600);
+  const cleaned = () => ![pidFile, metaFile, socketPath].some((path) => existsSync(path));
+  const writes = (): { pid: number; method: string; requestId: string }[] =>
+    existsSync(join(root, 'writes'))
+      ? readFileSync(join(root, 'writes'), 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+      : [];
+  async function restart(inGap?: () => void) {
+    const old = readLiveDaemonPid(state)!;
+    const log = join(state, 'daemon.log');
+    const offset = statSync(log).size;
+    const [replacement] = await Promise.all([
+      cli('connect', '--restart'),
+      (async () => {
+        // Exclude CLI/handoff startup from the daemon's shutdown deadline.
+        await until(
+          () => readFileSync(log).subarray(offset).includes('pier.shutdown.start'),
+          'SIGTERM',
+        );
+        const start = performance.now();
+        await until(() => !isProcessAlive(old), 'old daemon exit', 3000);
+        assert.ok(performance.now() - start < 3000);
+        inGap?.();
+      })(),
+    ]);
+    assert.notEqual(replacement.daemon.pid, old);
+  }
+  return {
+    client,
+    cli,
+    state,
+    root,
+    env,
+    id,
+    native,
+    broker,
+    socketPath,
+    cleaned,
+    writes,
+    restart,
+  };
+}
+
+// Act as a short-lived daemon. Commit one real delta, then lose the UDS before
+// acknowledging it. The next serve must resume after the committed sequence.
+async function dropAck(state: string, socketPath: string, native: number, requestId: string) {
+  const socket = createConnection(socketPath);
+  const events = new EventStore(state);
+  try {
+    const peer = new BrokerPeer(socket, async (message) => {
+      if (message.method !== 'broker.event' || message.event.type !== 'stream_update') return;
+      const { epoch, seq, session, request, update } = message.event;
+      if (update.type !== 'delta') return;
+      events.applyBrokerStream(epoch, seq, session, request, update);
+      socket.destroy();
+    });
+    const attachment = await peer.request<BrokerAttachment>({
+      method: 'broker.attach',
+      version: runtimeBrokerProtocolVersion,
+      host: {
+        mcpAccess: [],
+        sessionProviders: [],
+        providerProfiles: [],
+        compatibleProviders: {
+          'anthropic-messages': [],
+          'openai-responses': [],
+          'openai-chat': [],
+        },
+      },
+    });
+    assert.equal(attachment.activeOperations[0].requestId, requestId);
+    await assert.rejects(
+      peer.request({
+        method: 'broker.call',
+        call: {
+          agent: 'broker-test',
+          method: 'create',
+          operationId: requestId,
+          args: [],
+        },
+      }),
+      { code: 'delivery_unknown' },
+    );
+    const before = events.brokerCursor(attachment.epoch);
+    const closed = once(socket, 'close', { signal: AbortSignal.timeout(5000) });
+    process.kill(native, 'SIGUSR2');
+    await closed;
+    assert.ok(events.brokerCursor(attachment.epoch) > before);
+  } finally {
+    socket.destroy();
+    events.close();
+  }
+}
+
+test(
+  'stdio stream, approval and question stay with one native turn across serve restarts',
+  unix,
+  async (t) => {
+    const { client, cli, state, id, native, broker, cleaned, writes, restart } = await setup(t);
+    const requestId = crypto.randomUUID();
+    const live = async () => (await client.readLive(id)).messages.map((m) => m.text);
+    const sent = assert.rejects(client.send(id, 'Private prompt', requestId));
+    await until(async () => (await live())[0] === 'before|', 'first native delta');
+    await restart(() => process.kill(native, 'SIGUSR2'));
+    await sent;
+    const operation = await client.operation(requestId);
+    assert.equal(operation.state, 'completed');
+    assert.equal(operation.receipt?.turnId, requestId);
+    assert.deepEqual(await live(), ['before|offline|']);
+    const approvals = await client.approvals(id);
+    assert.equal(approvals[0].key, 'approve');
+    await writeFile(
+      join(state, 'runtimes.json'),
+      JSON.stringify([{ module: fixture, options: { revision: 2 } }]),
+    );
+    await restart();
+    assert.equal(Number((await client.read(id)).session.title), native);
+    assert.deepEqual(await client.approvals(id), approvals);
+    await cli('disconnect', '--stop');
+    const status = await cli('runtime', 'status');
+    assert.equal(status.running, true);
+    assert.equal(status.pid, broker);
+    assert.equal(status.pendingApprovals, 1);
+    assert.equal(status.pendingUpgrade, true);
+    await assert.rejects(cli('runtime', 'stop'), { code: 1 });
+    await cli('connect');
+    await client.decide(id, 'approve', 'accept');
+    await restart();
+    const question = (await client.read(id)).pendingQuestions![0];
+    assert.equal(question.turnId, requestId);
+    await client.answerQuestion(
+      id,
+      { key: question.key, action: 'submit', answers: { name: ['Pier'] } },
+      crypto.randomUUID(),
+    );
+    assert.equal((await client.read(id)).session.activity.state, 'idle');
+    assert.deepEqual(await live(), ['before|offline|approved|done']);
+    assert.deepEqual(
+      writes().map(({ pid, method }) => [pid, method]),
+      [
+        [native, 'send'],
+        [native, 'decideApproval'],
+        [native, 'answerQuestion'],
+      ],
+    );
+    assert.doesNotMatch(
+      readFileSync(join(state, 'runtime-broker.log'), 'utf8'),
+      /Private prompt|Private approval|offline\|/,
+    );
+    assert.equal((await cli('runtime', 'status')).reloadRecommended, true);
+    await restart();
+    assert.notEqual((await cli('runtime', 'status')).pid, broker);
+    await cli('disconnect', '--stop');
+    assert.ok((await cli('runtime', 'stop')).stopped);
+    await until(cleaned, 'safe stop cleanup');
+    assert.ok(!isProcessAlive(native));
+  },
+);
+
+test(
+  'new serve protects active operations and reconciles offline create and fork security',
+  unix,
+  async (t) => {
+    const { client, cli, state, root, id, native, writes, restart, cleaned, socketPath } =
+      await setup(t);
+    const provider = await client.upsertProvider({
+      id: 'broker-local',
+      label: 'Local fixture',
+      wireApi: 'openai-chat',
+      baseUrl: 'http://127.0.0.1:12345',
+      apiKey: 'local-fixture-secret',
+    });
+    const options = {
+      settings: { provider: provider.id },
+      maxPermissionMode: 'read-only',
+      pierMcp: 'read',
+      visibility: 'hidden',
+      ephemeral: true,
+      delegatedOwnerId: 'delegate',
+    } as const;
+    for (const method of ['create', 'fork'] as const) {
+      const requestId = crypto.randomUUID();
+      const interrupted = assert.rejects(
+        method === 'create'
+          ? client.create('broker-test', root, 'Create', requestId, options)
+          : client.fork(id, requestId, { ...options, text: 'Fork' }),
+      );
+      await until(() => writes().some((w) => w.requestId === requestId), 'native ' + method);
+      await restart();
+      await interrupted;
+      assert.equal((await client.operation(requestId)).state, 'submitted');
+      if (method === 'create') {
+        await cli('disconnect', '--stop');
+        await dropAck(state, socketPath, native, requestId);
+        await cli('connect');
+      } else {
+        process.kill(native, 'SIGUSR2');
+      }
+      await until(async () => (await client.operation(requestId)).state === 'completed', 'receipt');
+      const { receipt } = await client.operation(requestId);
+      assert.ok(receipt?.sessionId);
+      assert.equal(receipt.turnId, requestId);
+      assert.deepEqual(
+        (await client.readLive(receipt.sessionId)).messages.map((m) => m.text),
+        ['accepted'],
+      );
+      const { session, replySelection } = await client.read(receipt.sessionId);
+      assert.equal(session.maxPermissionMode, options.maxPermissionMode);
+      assert.equal(replySelection?.permissionMode, options.maxPermissionMode);
+      assert.equal(session.visibility, options.visibility);
+      assert.equal(session.ephemeral, true);
+      assert.equal(session.pierMcp, options.pierMcp);
+      assert.equal(session.provider, provider.id);
+      const db = new DatabaseSync(join(state, 'pier.sqlite'), { readOnly: true });
+      try {
+        assert.equal(
+          db
+            .prepare('SELECT delegated_owner_id FROM session_isolation WHERE session_id=?')
+            .get(session.id)?.delegated_owner_id,
+          'delegate',
+        );
+        assert.equal(
+          db
+            .prepare('SELECT access FROM session_mcp WHERE source=? AND native_id=?')
+            .get('broker-test:' + root, receipt.nativeId)?.access,
+          'read',
+        );
+        assert.equal(
+          db.prepare('SELECT value FROM settings WHERE key=?').get('op-meta:' + requestId),
+          undefined,
+        );
+        assert.equal(
+          db
+            .prepare('SELECT provider_id FROM session_providers WHERE source=? AND native_id=?')
+            .get('broker-test:' + root, receipt.nativeId)?.provider_id,
+          provider.id,
+        );
+      } finally {
+        db.close();
+      }
+      assert.deepEqual(
+        writes().filter((w) => w.requestId === requestId),
+        [{ pid: native, method, requestId }],
+      );
+    }
+    assert.doesNotMatch(
+      readFileSync(join(state, 'runtime-broker.log'), 'utf8'),
+      /local-fixture-secret/,
+    );
+    assert.ok((await cli('disconnect', '--stop', '--stop-runtimes')).runtimesStopped);
+    await until(cleaned, 'explicit disconnect cleanup');
+  },
+);
+
+test(
+  'restricted MCP cannot gain workspace access when the host detaches before remember',
+  unix,
+  async (t) => {
+    const { state, root, cli, env, native, writes, client } = await setup(t);
+    await cli('disconnect', '--stop');
+    const storage = createSqliteHubStorage({ stateDir: state });
+    await storage.init();
+    const { journal, events } = storage;
+    const providers = new ProviderStore(state, env);
+    const broker = await connectRuntimeBroker(entry, {
+      stateDir: state,
+      env,
+      journal,
+      events,
+      providers,
+      servers: (access) => pierMcpServers({ access }),
+    });
+    const requestId = crypto.randomUUID();
+    try {
+      const service = new PierService(broker.bindings, (session) => session.cwd === root);
+      const pending = assert.rejects(
+        createNativeSession(service, journal, events, {
+          agent: 'broker-test',
+          cwd: root,
+          text: 'Restricted',
+          requestId,
+          restrictedPluginId: 'test',
+          settings: { permissionMode: 'read-only' },
+          pierMcp: 'read-write',
+        }),
+        { code: 'broker_detached' },
+      );
+      await until(() => writes().length === 1, 'restricted native launch');
+      await broker.detachForShutdown();
+      await pending;
+    } finally {
+      await broker.detachForShutdown();
+      await providers.close();
+      await storage.close();
+    }
+    process.kill(native, 'SIGUSR2');
+    await cli('connect');
+    const receipt = (await client.operation(requestId)).receipt;
+    assert.ok(receipt?.sessionId);
+    assert.equal((await client.read(receipt.sessionId)).session.pierMcp, 'read');
+    const db = new DatabaseSync(join(state, 'pier.sqlite'), { readOnly: true });
+    try {
+      const row = db
+        .prepare('SELECT value FROM settings WHERE key=?')
+        .get('mcp-session:' + requestId);
+      assert.equal(JSON.parse(String(row?.value)).sessionId, receipt.sessionId);
+      assert.equal(
+        db.prepare('SELECT 1 FROM session_mcp WHERE native_id=?').get(receipt.nativeId),
+        undefined,
+      );
+    } finally {
+      db.close();
+    }
+  },
+);
+
+for (const target of ['native', 'broker'] as const) {
+  test('losing the ' + target + ' process records unknown without resending', unix, async (t) => {
+    const { client, cli, id, native, broker, writes, restart, cleaned } = await setup(t, 500);
+    const requestId = crypto.randomUUID();
+    const sent = assert.rejects(client.send(id, 'Crash', requestId));
+    await until(() => writes().length === 1, 'native write');
+    process.kill(target === 'broker' ? broker : native, 'SIGKILL');
+    await sent;
+    if (target === 'broker') await restart();
+    else assert.equal((await client.read(id)).session.activity.state, 'interrupted');
+    assert.equal((await client.operation(requestId)).state, 'unknown');
+    await assert.rejects(client.send(id, 'Crash', requestId), { code: 'delivery_unknown' });
+    assert.deepEqual(writes(), [{ pid: native, method: 'send', requestId }]);
+    if (target === 'native') {
+      await cli('disconnect', '--stop');
+      await until(cleaned, 'automatic idle exit');
+    } else {
+      const pending = assert.rejects(client.send(id, 'Active', crypto.randomUUID()));
+      await until(() => writes().length === 2, 'new prompt');
+      assert.ok((await cli('runtime', 'stop', '--force')).stopped);
+      await pending;
+      await until(cleaned, 'forced stop cleanup');
+    }
+  });
+}
+
+registerBrokerStorageTests();

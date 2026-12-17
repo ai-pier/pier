@@ -808,18 +808,24 @@ export class DeviceNode {
           requestId: p.requestId,
         });
         const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
-        const receipt = await this.journal.dispatch(
+        return this.journal.dispatch(
           prepared.session,
           p.text ?? '',
           p.requestId,
-          () =>
-            prepared.deliver((forkedId, update) => {
+          async () => {
+            if (parentLock || effectiveSettings?.permissionMode)
+              await this.journal.savePendingOperationSecurity(p.requestId, {
+                permissionMode: effectiveSettings?.permissionMode,
+                maxPermissionMode: parentLock?.maxPermissionMode,
+              });
+            return prepared.deliver((forkedId, update) => {
               void this.events?.stream(
                 { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },
                 p.requestId,
                 update,
               );
-            }),
+            });
+          },
           {
             cwd: prepared.cwd,
             kind: 'fork',
@@ -830,13 +836,6 @@ export class DeviceNode {
             pierMcp: p.pierMcp,
           },
         );
-        if (parentLock && receipt.sessionId) {
-          await this.journal.lockSessionPermissionMode(
-            receipt.sessionId,
-            parentLock.maxPermissionMode,
-          );
-        }
-        return receipt;
       },
     );
     serve('html', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({

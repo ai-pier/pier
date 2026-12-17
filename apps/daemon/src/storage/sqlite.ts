@@ -146,6 +146,21 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     sessionProviders(source) {
       return journal.sessionProviders(source);
     },
+    async runtimeBindings() {
+      return journal.runtimeBindings();
+    },
+    async applyRuntimeBinding(mutation) {
+      return journal.applyRuntimeBinding(mutation);
+    },
+    setActiveOperationProbe(probe) {
+      journal.setActiveOperationProbe(probe);
+    },
+    async savePendingOperationSecurity(requestId, meta) {
+      journal.savePendingOperationSecurity(requestId, meta);
+    },
+    async reconcileOperation(requestId, outcome) {
+      return journal.reconcileOperation(requestId, outcome);
+    },
     async rememberSessionPermissionMode(sessionId, mode) {
       journal.rememberSessionPermissionMode(sessionId, mode);
     },
@@ -292,6 +307,15 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     },
     async stream(session, request, update) {
       store.stream(session, request, update);
+    },
+    async brokerCursor(epoch) {
+      return store.brokerCursor(epoch);
+    },
+    async advanceBrokerCursor(epoch, seq) {
+      return store.advanceBrokerCursor(epoch, seq);
+    },
+    async applyBrokerStream(epoch, seq, session, request, update) {
+      return store.applyBrokerStream(epoch, seq, session, request, update);
     },
     async trackedScope(id) {
       return store.trackedScope(id);

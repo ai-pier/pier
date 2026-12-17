@@ -15,6 +15,7 @@ import type {
 } from '@ai-pier/core';
 
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
 
@@ -88,6 +89,21 @@ export interface SetSessionIsolationInput {
   visibility?: SessionVisibility;
   ephemeral?: boolean;
   delegatedOwnerId?: string;
+}
+
+export interface PendingOperationSecurity {
+  permissionMode?: string;
+  maxPermissionMode?: string;
+  isolation?: SetSessionIsolationInput;
+}
+
+export type OperationOutcome =
+  | { state: 'completed'; receipt: Receipt }
+  | { state: 'failed' | 'unknown'; error: NonNullable<Operation['error']> };
+
+export interface RuntimeBindings {
+  mcpAccess: [string, PierMcpAccess][];
+  sessionProviders: [string, string][];
 }
 
 export interface JournalDispatchScope {
@@ -166,6 +182,11 @@ export interface JournalStorage {
   readonly directory: string;
   generatedPassword(): Promise<string | undefined>;
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
+  runtimeBindings(): Promise<RuntimeBindings>;
+  applyRuntimeBinding(mutation: BrokerBindingMutation): Promise<void>;
+  setActiveOperationProbe?(probe: (requestId: string) => boolean): void;
+  savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity): Promise<void>;
+  reconcileOperation(requestId: string, outcome: OperationOutcome): Promise<boolean>;
   sessionProviders(source: string): SessionProvidersHandle;
   rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void>;
   sessionPermissionMode(sessionId: string): Promise<string | undefined>;
@@ -411,6 +432,14 @@ export type JournalStoreInput =
       readonly directory: string;
       generatedPassword(): MaybePromise<string | undefined>;
       sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
+      runtimeBindings(): MaybePromise<RuntimeBindings>;
+      applyRuntimeBinding(mutation: BrokerBindingMutation): MaybePromise<void>;
+      setActiveOperationProbe?(probe: (requestId: string) => boolean): void;
+      savePendingOperationSecurity(
+        requestId: string,
+        meta: PendingOperationSecurity,
+      ): MaybePromise<void>;
+      reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
       rememberSessionPermissionMode(sessionId: string, mode: string): MaybePromise<void>;
       sessionPermissionMode(sessionId: string): MaybePromise<string | undefined>;

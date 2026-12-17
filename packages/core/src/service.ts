@@ -88,6 +88,10 @@ function checkHistoryTurns(turns: number) {
     throw new PierError('invalid_request', '历史页的轮次数量无效。', 400);
 }
 
+export function runtimeSourcePrefix(identityNamespace: Agent, source: string) {
+  return identityNamespace + '.' + createHash('sha256').update(source).digest('hex').slice(0, 24);
+}
+
 // The ID encodes the configured data source, not a row position in a prior list.
 export class PierService {
   private readonly bindings = new Map<string, Adapter>();
@@ -110,8 +114,7 @@ export class PierService {
           throw new Error('conflicting runtime labels: ' + adapter.agent);
         this.labels.set(adapter.agent, label);
       }
-      const key =
-        identityNamespace + '.' + createHash('sha256').update(source).digest('hex').slice(0, 24);
+      const key = runtimeSourcePrefix(identityNamespace, source);
       const existing = this.bindings.get(key);
       if (existing) {
         throw new Error(

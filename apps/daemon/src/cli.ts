@@ -49,9 +49,19 @@ import {
   addRuntimeEntries,
   builtinRuntimeAliases,
   listRuntimeEntries,
-  loadRuntimes,
+  loadRuntimeBindings,
   removeRuntimeEntry,
+  resolveRuntimeEntries,
+  splitRuntimeEntries,
 } from './runtimes.ts';
+import {
+  connectRuntimeBroker,
+  inspectRuntimeBroker,
+  stopRuntimeBroker,
+  type RuntimeBrokerClient,
+} from './runtime-broker-client.ts';
+import { runtimeBrokerCommand } from './runtime-broker-protocol.ts';
+import { runRuntimeBrokerHandoff } from './runtime-broker-server.ts';
 import { PierService } from '@ai-pier/core/service';
 import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
@@ -136,11 +146,18 @@ program
     runRestartHandoff(process.argv[1], daemonOptions, !!opts.execute),
   );
 program
+  .command(runtimeBrokerCommand, { hidden: true })
+  .option('--execute')
+  .action((opts: { execute?: boolean }) =>
+    runRuntimeBrokerHandoff(process.argv[1], { stateDir: config.state }, !!opts.execute),
+  );
+program
   .command('serve')
   .description('启动本地 HTTP 与 Web 服务')
   .action(async () => {
     const storage = createHubStorage({ stateDir: config.state, env: process.env });
     await storage.init();
+    let brokerClient: RuntimeBrokerClient | undefined;
     try {
       const journal = storage.journal;
       const devices = storage.devices;
@@ -157,12 +174,32 @@ program
           args: [process.argv[1]],
           env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
         });
-      const runtimeBindings = await loadRuntimes(
+      const entries = await resolveRuntimeEntries(config.state, process.env);
+      const { broker, inProcess } = splitRuntimeEntries(entries);
+      if (broker.length) {
+        brokerClient = await connectRuntimeBroker(process.argv[1], {
+          stateDir: config.state,
+          env: process.env,
+          journal,
+          events: storage.events,
+          providers,
+          servers,
+        });
+      }
+      const runtimeBindings = await loadRuntimeBindings(
+        inProcess,
         config.state,
         process.env,
         (identity) => journal.sessionMcp(identity, servers),
         (identity) => providers.forSource(journal.sessionProviders(identity)),
       );
+      if (brokerClient) {
+        runtimeBindings.push(...brokerClient.bindings);
+        const order = entries.map(({ identity }) => identity.id);
+        runtimeBindings.sort(
+          (a, b) => order.indexOf(a.adapter.agent) - order.indexOf(b.adapter.agent),
+        );
+      }
       const service = new FederatedService(
         runtimeBindings,
         projectPolicy(config.roots),
@@ -208,6 +245,7 @@ program
         node,
         version: cliVersion,
         isShuttingDown: () => shuttingDown,
+        onPreClose: () => brokerClient?.detachForShutdown(),
         publicBasePath: config.publicBasePath,
         trustForwardedPrefix: config.trustForwardedPrefix,
         localBrowserApproval: platformBrowserApproval(),
@@ -251,6 +289,7 @@ program
         );
       }
     } catch (error) {
+      await brokerClient?.detachForShutdown();
       await storage.close().catch(() => {});
       throw error;
     }
@@ -397,7 +436,8 @@ program
   .command('disconnect')
   .description('解除本机与汇总中心的连接（可选同时停止后台守护进程）')
   .option('--stop', '同时停止本机后台 Pier 守护进程')
-  .action(async (opts: { stop?: boolean }) => {
+  .option('--stop-runtimes', '强制停止本机托管运行时，包括活跃会话', false)
+  .action(async (opts: { stop?: boolean; stopRuntimes?: boolean }) => {
     let left = false;
     const disconnect = async () => {
       if (await isLocalDaemonReachable(config.port)) {
@@ -410,10 +450,14 @@ program
     };
     const stopped = opts.stop ? await stopBackgroundDaemon(config.state, disconnect) : undefined;
     if (!opts.stop) await disconnect();
+    const runtimes = opts.stopRuntimes
+      ? await stopRuntimeBroker(config.state, { force: true })
+      : undefined;
     output({
       ok: true,
       disconnected: left,
       ...(stopped && { daemonStopped: stopped.stopped, pid: stopped.pid }),
+      ...(runtimes && { runtimesStopped: runtimes.stopped }),
     });
   });
 program
@@ -1227,6 +1271,17 @@ providerExtCommand
 const runtimeCommand = program
   .command('runtime')
   .description('安装与管理本机运行时扩展（runtimes.json），零手改 JSON 即可接入 Codex/Claude/Agy');
+runtimeCommand
+  .command('status')
+  .description('查看本机运行时托管进程和活跃会话统计')
+  .action(async () => output(await inspectRuntimeBroker(config.state)));
+runtimeCommand
+  .command('stop')
+  .description('停止空闲的本机运行时托管进程')
+  .option('--force', '强制停止，包括活跃会话', false)
+  .action(async (opts: { force: boolean }) =>
+    output(await stopRuntimeBroker(config.state, { force: opts.force })),
+  );
 runtimeCommand
   .command('list')
   .description('列出当前已注册的本机运行时扩展')
@@ -2145,6 +2200,7 @@ try {
   const firstArg = process.argv[2];
   const skipPluginInit =
     firstArg === restartCommand ||
+    firstArg === runtimeBrokerCommand ||
     (firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL !== undefined) ||
     firstArg === 'plugin' ||
     firstArg === 'extension' ||

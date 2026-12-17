@@ -55,6 +55,11 @@ export interface RuntimeConfigEntry {
   options?: Record<string, unknown>;
 }
 
+export interface ResolvedRuntimeEntry extends RuntimeConfigEntry {
+  extension: RuntimeExtension;
+  identity: { id: string; label: string };
+}
+
 export interface RuntimeEntrySummary extends RuntimeConfigEntry {
   id?: string;
   label?: string;
@@ -121,6 +126,9 @@ export async function importRuntimeExtension(modulePath: string): Promise<Runtim
   };
   if (
     extension?.protocolVersion !== runtimeProtocolVersion ||
+    (extension.hosting !== undefined &&
+      extension.hosting !== 'broker' &&
+      extension.hosting !== 'in-process') ||
     typeof extension.id !== 'string' ||
     !agentIdPattern.test(extension.id) ||
     typeof extension.label !== 'string' ||
@@ -607,32 +615,52 @@ export async function removeRuntimeEntry(
   return { file, removed: target, remaining: kept.length, restartRequired: true };
 }
 
-export async function loadRuntimes(
+export async function resolveRuntimeEntries(
   state: string,
   env: NodeJS.ProcessEnv,
-  sessionMcp: (identity: string) => SessionMcpProvider,
-  sessionProviders?: (identity: string) => SessionProviderResolver,
-): Promise<Binding[]> {
+): Promise<ResolvedRuntimeEntry[]> {
   const file = runtimesFile(state, env);
   const config = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (!env.PIER_RUNTIME_CONFIG && error.code === 'ENOENT') return '[]';
     throw error;
   });
   const entries = configSchema.parse(JSON.parse(config));
-  const bindings: Binding[] = [];
+  const resolved: ResolvedRuntimeEntry[] = [];
   const agentIds = new Set<string>();
+  for (const entry of entries) {
+    const extension = await importRuntimeExtension(entry.module);
+    const identity = resolveRuntimeIdentity(extension, entry.options);
+    if (agentIds.has(identity.id)) throw new Error('Duplicate runtime extension: ' + identity.id);
+    agentIds.add(identity.id);
+    resolved.push({ ...entry, extension, identity });
+  }
+  return resolved;
+}
+
+export function splitRuntimeEntries(entries: readonly ResolvedRuntimeEntry[]) {
+  return {
+    broker: entries.filter(({ extension }) => extension.hosting === 'broker'),
+    inProcess: entries.filter(({ extension }) => extension.hosting !== 'broker'),
+  };
+}
+
+export async function loadRuntimeBindings(
+  entries: readonly ResolvedRuntimeEntry[],
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+): Promise<Binding[]> {
+  const bindings: Binding[] = [];
   try {
-    for (const entry of entries) {
-      const extension = await importRuntimeExtension(entry.module);
-      const identity = resolveRuntimeIdentity(extension, entry.options);
-      if (agentIds.has(identity.id)) throw new Error('Duplicate runtime extension: ' + identity.id);
+    for (const { identity, extension, options } of entries) {
       const runtimeStateDir = join(state, 'runtimes', identity.id);
       await mkdir(runtimeStateDir, { recursive: true, mode: 0o700 });
       await chmod(runtimeStateDir, 0o700).catch(() => {});
       const binding = await extension.create({
         env: Object.freeze({ ...env }),
         stateDir: runtimeStateDir,
-        options: Object.freeze(entry.options ?? {}),
+        options: Object.freeze(options ?? {}),
         sessionMcp: (source) => sessionMcp(identity.id + ':' + source),
         ...(sessionProviders && {
           providers: (source) => sessionProviders(identity.id + ':' + source),
@@ -647,11 +675,20 @@ export async function loadRuntimes(
         )
       )
         throw new Error('Runtime adapter does not match its registration: ' + identity.id);
-      agentIds.add(identity.id);
     }
     return bindings;
   } catch (error) {
     await Promise.allSettled(bindings.map(async ({ adapter }) => adapter?.close?.()));
     throw error;
   }
+}
+
+export async function loadRuntimes(
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+): Promise<Binding[]> {
+  const { inProcess } = splitRuntimeEntries(await resolveRuntimeEntries(state, env));
+  return loadRuntimeBindings(inProcess, state, env, sessionMcp, sessionProviders);
 }

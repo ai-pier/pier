@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { PGlite } from '@electric-sql/pglite';
+import { BrokerDetachedError } from '../../apps/daemon/src/runtime-broker-protocol.ts';
+import { createPostgresHubStorage } from '../../apps/daemon/src/storage/postgres.ts';
+import { createSqliteHubStorage } from '../../apps/daemon/src/storage/sqlite.ts';
+
+export function registerBrokerStorageTests() {
+  for (const driver of ['sqlite', 'postgres']) {
+    test(`${driver} replays unacknowledged broker frames and reconciles detached operations`, async (t) => {
+      const stateDir = await mkdtemp(join(tmpdir(), 'pier-broker-db-'));
+      const executor = driver === 'postgres' ? new PGlite() : undefined;
+      const open = () =>
+        executor
+          ? createPostgresHubStorage({ stateDir, executor })
+          : createSqliteHubStorage({ stateDir });
+      let storage = open();
+      t.after(async () => {
+        await storage.close();
+        await executor?.close();
+        await rm(stateDir, { recursive: true, force: true });
+      });
+      await storage.init();
+      const session = { id: 'test.source.native', agent: 'test', cwd: '/workspace' };
+      const requestId = 'create';
+      const frames = [
+        { type: 'start', messageId: 'reply', text: 'A' },
+        { type: 'delta', messageId: 'reply', text: 'B' },
+        { type: 'complete', messageId: 'reply', sourceMessageId: 'source-reply' },
+      ] as const;
+      const replay = async (applied: boolean) => {
+        for (const [i, frame] of frames.entries()) {
+          assert.equal(
+            await storage.events.applyBrokerStream('epoch', i + 1, session, requestId, frame),
+            applied,
+          );
+        }
+      };
+      await replay(true);
+      const scope = {
+        cwd: session.cwd,
+        kind: 'message',
+        creation: true,
+        restrictedPluginId: 'plugin',
+        pierMcp: 'read',
+      } as const;
+      const mutation = {
+        type: 'mcp.remember',
+        seq: 1,
+        source: 'test:source',
+        nativeId: 'native',
+        access: 'read-write',
+        scope: { requestId },
+      } as const;
+      const provisional = 'test.source.' + requestId;
+      await assert.rejects(
+        storage.journal.dispatch(
+          provisional,
+          'input',
+          requestId,
+          async () => {
+            await storage.journal.savePendingOperationSecurity(requestId, {
+              permissionMode: 'read-only',
+              maxPermissionMode: 'read-only',
+              isolation: { visibility: 'hidden', ephemeral: true, delegatedOwnerId: 'owner' },
+            });
+            await storage.journal.applyRuntimeBinding(mutation);
+            throw new BrokerDetachedError();
+          },
+          scope,
+        ),
+        BrokerDetachedError,
+      );
+
+      // The daemon stopped after committing the frames and binding, before ACK or receipt.
+      await storage.close();
+      storage = open();
+      await storage.init();
+      const { journal, events } = storage;
+      await replay(false);
+      assert.deepEqual(
+        (await events.readLive(session.id)).messages.map((m) => m.text),
+        ['AB'],
+      );
+      assert.equal((await events.replay(0, session.id)).rows.length, 3);
+      await assert.rejects(
+        events.applyBrokerStream('epoch', 4, session, requestId, frames[1]),
+        /no open message/,
+      );
+      assert.equal(await events.brokerCursor('epoch'), 3);
+      assert.equal(await events.advanceBrokerCursor('epoch', 4), true);
+      assert.equal(await events.advanceBrokerCursor('epoch', 4), false);
+      assert.equal(await events.brokerCursor('new-epoch'), 0);
+
+      await journal.applyRuntimeBinding(mutation);
+      journal.setActiveOperationProbe?.((id) => id === requestId);
+      assert.equal((await journal.operation(requestId)).state, 'submitted');
+      journal.setActiveOperationProbe?.(() => false);
+      assert.equal((await journal.operation(requestId)).state, 'unknown');
+      const receipt = { nativeId: 'native', sessionId: session.id };
+      const outcome = { state: 'completed', receipt } as const;
+      assert.equal(await journal.reconcileOperation(requestId, outcome), true);
+      assert.equal(await journal.reconcileOperation(requestId, outcome), false);
+      assert.deepEqual(
+        await journal.dispatch(
+          provisional,
+          'input',
+          requestId,
+          async () => assert.fail('resent'),
+          scope,
+        ),
+        receipt,
+      );
+      await storage.close();
+      storage = open();
+      await storage.init();
+      const restored = storage.journal;
+      assert.deepEqual((await restored.operation(requestId)).receipt, receipt);
+      assert.equal(
+        (await restored.sessionPermissionLock(session.id))?.maxPermissionMode,
+        'read-only',
+      );
+      assert.equal(await restored.sessionPermissionMode(session.id), 'read-only');
+      const isolation = await restored.sessionIsolation(session.id);
+      assert.equal(isolation?.visibility, 'hidden');
+      assert.equal(isolation?.ephemeral, true);
+      assert.equal(isolation?.delegatedOwnerId, 'owner');
+      assert.equal(
+        restored.sessionCredentials.readCreatedSessionId('plugin', requestId),
+        session.id,
+      );
+      assert.deepEqual((await restored.runtimeBindings()).mcpAccess, [
+        ['test:source\0native', 'read'],
+      ]);
+    });
+  }
+}

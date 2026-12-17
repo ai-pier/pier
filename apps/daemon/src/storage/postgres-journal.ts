@@ -1,4 +1,9 @@
-import { SessionMcpCredentials } from '../journal.ts';
+import {
+  deliverClaimedOperation,
+  SessionMcpCredentials,
+  type SessionCredentialRecord,
+} from '../journal.ts';
+import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { Operation, PierMcpAccess, Receipt, SessionMcpProvider } from '@ai-pier/core';
 import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
 import { accessTokenKey } from '@ai-pier/core/local';
@@ -12,7 +17,6 @@ import {
   journalOperationChannel,
   mapSessionIsolationRow,
   mergeAttentionDismissals,
-  normalizeSendFailure,
   normalizeSessionIsolationInput,
   normalizeSessionTitleInput,
   parseAttentionDismissals,
@@ -29,6 +33,9 @@ import type {
   JournalDispatchScope,
   JournalStorage,
   MaybePromise,
+  OperationOutcome,
+  PendingOperationSecurity,
+  RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
   SessionProvidersHandle,
@@ -43,6 +50,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     return this.credentials;
   }
   private _token?: string;
+  private isActive?: (requestId: string) => boolean;
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
   private readonly providerCache = new Map<string, string>();
@@ -128,74 +136,90 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     await Promise.allSettled([...this.pendingWriteThrough]);
   }
 
+  async runtimeBindings(): Promise<RuntimeBindings> {
+    return this.sessionCredentials.runtimeBindings(this.mcpCache, this.providerCache);
+  }
+
+  async applyRuntimeBinding(mutation: BrokerBindingMutation): Promise<void> {
+    const { source, nativeId } = mutation;
+    if (mutation.type === 'provider.remember') {
+      await this.rememberProvider(source, nativeId, mutation.providerId);
+    } else if (!(await this.sessionCredentials.rememberBroker(mutation))) {
+      await this.rememberMcp(source, nativeId, mutation.access);
+    }
+  }
+
+  private rememberMcp(source: string, nativeId: string, access: PierMcpAccess) {
+    this.mcpCache.set(`${source}\0${nativeId}`, access);
+    return this.runner.query(
+      `INSERT INTO ${this.tables.sessionMcp} (source, native_id, access)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (source, native_id) DO UPDATE SET access = EXCLUDED.access`,
+      [source, nativeId, access],
+    );
+  }
+
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
     return this.sessionCredentials.wrap(source, {
       servers,
       access: (nativeId) => this.mcpCache.get(`${source}\0${nativeId}`),
       remember: (nativeId, access) => {
-        this.mcpCache.set(`${source}\0${nativeId}`, access);
-        this.trackWriteThrough(
-          this.runner.query(
-            `INSERT INTO ${this.tables.sessionMcp} (source, native_id, access)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (source, native_id) DO UPDATE SET access = EXCLUDED.access`,
-            [source, nativeId, access],
-          ),
-        );
+        this.trackWriteThrough(this.rememberMcp(source, nativeId, access));
       },
     });
+  }
+
+  private rememberProvider(source: string, nativeId: string, providerId: string) {
+    const key = `${source}\0${nativeId}`;
+    if (!providerId || providerId === 'native') {
+      this.providerCache.delete(key);
+      return this.runner.query(
+        `DELETE FROM ${this.tables.sessionProviders} WHERE source = $1 AND native_id = $2`,
+        [source, nativeId],
+      );
+    }
+    this.providerCache.set(key, providerId);
+    return this.runner.query(
+      `INSERT INTO ${this.tables.sessionProviders} (source, native_id, provider_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (source, native_id) DO UPDATE SET provider_id = EXCLUDED.provider_id`,
+      [source, nativeId, providerId],
+    );
   }
 
   sessionProviders(source: string): SessionProvidersHandle {
     return {
       assigned: (nativeId) => this.providerCache.get(`${source}\0${nativeId}`),
       remember: (nativeId, providerId) => {
-        const key = `${source}\0${nativeId}`;
-        if (!providerId || providerId === 'native') {
-          this.providerCache.delete(key);
-          this.trackWriteThrough(
-            this.runner.query(
-              `DELETE FROM ${this.tables.sessionProviders} WHERE source = $1 AND native_id = $2`,
-              [source, nativeId],
-            ),
-          );
-        } else {
-          this.providerCache.set(key, providerId);
-          this.trackWriteThrough(
-            this.runner.query(
-              `INSERT INTO ${this.tables.sessionProviders} (source, native_id, provider_id)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (source, native_id) DO UPDATE SET provider_id = EXCLUDED.provider_id`,
-              [source, nativeId, providerId],
-            ),
-          );
-        }
+        this.trackWriteThrough(this.rememberProvider(source, nativeId, providerId));
       },
     };
   }
 
   async rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
+    return this.runner.transaction((tx) => this.rememberPermission(tx, sessionId, mode));
+  }
+
+  private async rememberPermission(tx: SqlExecutor, sessionId: string, mode: string) {
     const id = sessionId.trim();
     const permissionMode = mode.trim();
     if (!id || !permissionMode) return;
-    await this.runner.transaction(async (tx) => {
-      const lockRes = await tx.query<{ max_permission_mode: string }>(
-        `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
-        [id],
-      );
-      const lock = lockRes.rows[0];
-      if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.max_permission_mode)) {
-        return;
-      }
-      await tx.query(
-        `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (session_id) DO UPDATE
-           SET permission_mode = EXCLUDED.permission_mode,
-               updated_at = EXCLUDED.updated_at`,
-        [id, permissionMode, new Date().toISOString()],
-      );
-    });
+    const lockRes = await tx.query<{ max_permission_mode: string }>(
+      `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
+      [id],
+    );
+    const lock = lockRes.rows[0];
+    if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.max_permission_mode)) {
+      return;
+    }
+    await tx.query(
+      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id) DO UPDATE
+         SET permission_mode = EXCLUDED.permission_mode,
+             updated_at = EXCLUDED.updated_at`,
+      [id, permissionMode, new Date().toISOString()],
+    );
   }
 
   async sessionPermissionMode(sessionId: string): Promise<string | undefined> {
@@ -212,46 +236,48 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     sessionId: string,
     maxPermissionMode: string,
   ): Promise<SessionPermissionLock> {
+    return this.runner.transaction((tx) => this.lockPermission(tx, sessionId, maxPermissionMode));
+  }
+
+  private async lockPermission(tx: SqlExecutor, sessionId: string, maxPermissionMode: string) {
     const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
-    return this.runner.transaction(async (tx) => {
-      const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
-        `SELECT max_permission_mode, locked_at
-           FROM ${this.tables.sessionPermissionLocks}
-          WHERE session_id = $1
-          FOR UPDATE`,
-        [id],
-      );
-      const existingRow = existingRes.rows[0];
-      const existing = existingRow
-        ? { maxPermissionMode: existingRow.max_permission_mode, lockedAt: existingRow.locked_at }
-        : undefined;
-      const now = new Date().toISOString();
-      const transition = evaluatePermissionLockTransition(id, existing, mode, now);
-      if (transition.action === 'unchanged') return transition.lock;
-      if (transition.action === 'insert') {
-        await tx.query(
-          `INSERT INTO ${this.tables.sessionPermissionLocks} (session_id, max_permission_mode, locked_at)
-           VALUES ($1, $2, $3)`,
-          [id, mode, now],
-        );
-        return transition.lock;
-      }
+    const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
+      `SELECT max_permission_mode, locked_at
+         FROM ${this.tables.sessionPermissionLocks}
+        WHERE session_id = $1
+        FOR UPDATE`,
+      [id],
+    );
+    const existingRow = existingRes.rows[0];
+    const existing = existingRow
+      ? { maxPermissionMode: existingRow.max_permission_mode, lockedAt: existingRow.locked_at }
+      : undefined;
+    const now = new Date().toISOString();
+    const transition = evaluatePermissionLockTransition(id, existing, mode, now);
+    if (transition.action === 'unchanged') return transition.lock;
+    if (transition.action === 'insert') {
       await tx.query(
-        `UPDATE ${this.tables.sessionPermissionLocks}
-            SET max_permission_mode = $1, locked_at = $2
-          WHERE session_id = $3`,
-        [mode, now, id],
-      );
-      await tx.query(
-        `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (session_id) DO UPDATE
-           SET permission_mode = EXCLUDED.permission_mode,
-               updated_at = EXCLUDED.updated_at`,
+        `INSERT INTO ${this.tables.sessionPermissionLocks} (session_id, max_permission_mode, locked_at)
+         VALUES ($1, $2, $3)`,
         [id, mode, now],
       );
       return transition.lock;
-    });
+    }
+    await tx.query(
+      `UPDATE ${this.tables.sessionPermissionLocks}
+          SET max_permission_mode = $1, locked_at = $2
+        WHERE session_id = $3`,
+      [mode, now, id],
+    );
+    await tx.query(
+      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id) DO UPDATE
+         SET permission_mode = EXCLUDED.permission_mode,
+             updated_at = EXCLUDED.updated_at`,
+      [id, mode, now],
+    );
+    return transition.lock;
   }
 
   async sessionPermissionLock(sessionId: string): Promise<SessionPermissionLock | undefined> {
@@ -299,9 +325,10 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
   async setSessionIsolation(
     sessionId: string,
     input: SetSessionIsolationInput,
+    executor: SqlExecutor = this.runner,
   ): Promise<SessionIsolationMetadata> {
     const meta = normalizeSessionIsolationInput(sessionId, input, new Date().toISOString());
-    await this.runner.query(
+    await executor.query(
       `INSERT INTO ${this.tables.sessionIsolation}
          (session_id, visibility, ephemeral, delegated_owner_id, updated_at)
        VALUES ($1, $2, $3, $4, $5)
@@ -410,15 +437,71 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
   }
 
-  private async settleUnowned(session: string, executor: SqlExecutor = this.runner): Promise<void> {
-    const res = await executor.query<{ id: string }>(
-      `UPDATE ${this.tables.sends}
-          SET state = 'unknown', result = $1
-        WHERE session = $2 AND state = 'submitted'
-       RETURNING id`,
-      [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), session],
+  setActiveOperationProbe(probe: (requestId: string) => boolean) {
+    this.isActive = probe;
+  }
+
+  async savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity) {
+    await this.runner.query(
+      `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO NOTHING`,
+      ['op-meta:' + requestId, JSON.stringify(meta)],
     );
-    for (const { id } of res.rows) {
+  }
+
+  async reconcileOperation(requestId: string, outcome: OperationOutcome): Promise<boolean> {
+    let credential: SessionCredentialRecord | undefined;
+    const changed = await this.runner.transaction(async (tx) => {
+      const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
+      const send = await tx.query<{ session: string }>(
+        `UPDATE ${this.tables.sends} SET state = $1, result = $2
+         WHERE id = $3 AND state IN ('submitted', 'unknown') AND state <> $1
+         RETURNING session`,
+        [outcome.state, JSON.stringify(result), requestId],
+      );
+      if (!send.rows.length) return false;
+      const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
+      credential = this.sessionCredentials.settlement(requestId, session);
+      if (credential) {
+        await tx.query(`UPDATE ${this.tables.journalSettings} SET value = $1 WHERE key = $2`, [
+          JSON.stringify(credential),
+          'mcp-session:' + requestId,
+        ]);
+      }
+      if (outcome.state !== 'unknown') {
+        const pending = await tx.query<{ value: string }>(
+          `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
+          ['op-meta:' + requestId],
+        );
+        if (outcome.state === 'completed' && pending.rows.length) {
+          const meta: PendingOperationSecurity = JSON.parse(pending.rows[0].value);
+          if (session && meta.maxPermissionMode)
+            await this.lockPermission(tx, session, meta.maxPermissionMode);
+          if (meta.permissionMode)
+            await this.rememberPermission(tx, session ?? send.rows[0].session, meta.permissionMode);
+          if (session && meta.isolation)
+            await this.setSessionIsolation(session, meta.isolation, tx);
+        }
+      }
+      return true;
+    });
+    if (credential) this.sessionCredentials.index(credential);
+    return changed;
+  }
+
+  private async settleUnowned(session: string, executor: SqlExecutor): Promise<void> {
+    const pending = await executor.query<{ id: string }>(
+      `SELECT id FROM ${this.tables.sends} WHERE session = $1 AND state = 'submitted'`,
+      [session],
+    );
+    for (const { id } of pending.rows) {
+      if (this.isActive?.(id)) continue;
+      const update = await executor.query(
+        `UPDATE ${this.tables.sends} SET state = 'unknown', result = $1
+         WHERE id = $2 AND state = 'submitted' RETURNING id`,
+        [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id],
+      );
+      if (!update.rows.length) continue;
       journalOperationChannel.publish({
         session,
         operationId: id,
@@ -460,7 +543,6 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     }
 
     this.activeSessionLocks.add(session);
-    let receipt: Receipt;
     try {
       const claimed = await this.runner.transaction(async (tx) => {
         await this.lockSendSessionInTx(session, tx);
@@ -480,35 +562,10 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
 
       // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
       // never starve the PostgreSQL connection pool.
-      try {
-        receipt = scope.creation
-          ? await this.sessionCredentials.create(id, scope, send)
-          : await send();
-      } catch (cause) {
-        const error = normalizeSendFailure(cause);
-        await this.runner.query(
-          `UPDATE ${this.tables.sends} SET state = $1, result = $2 WHERE id = $3`,
-          [
-            error.code === 'delivery_unknown' ? 'unknown' : 'failed',
-            JSON.stringify({ code: error.code, message: error.message, status: error.status }),
-            id,
-          ],
-        );
-        throw error;
-      }
-      await this.runner.query(
-        `UPDATE ${this.tables.sends} SET state = 'completed', result = $1 WHERE id = $2`,
-        [JSON.stringify(receipt), id],
-      );
+      return await deliverClaimedOperation(this, id, send, scope);
     } finally {
       this.activeSessionLocks.delete(session);
     }
-
-    const targetSessionId = scope.creation ? receipt.sessionId : (receipt.sessionId ?? session);
-    if (targetSessionId && scope.settings?.permissionMode) {
-      await this.rememberSessionPermissionMode(targetSessionId, scope.settings.permissionMode);
-    }
-    return receipt;
   }
 
   async hasOperation(requestId: string): Promise<boolean> {

@@ -2,6 +2,12 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  BrokerDetachedError,
+  brokerOperationScope,
+  type BrokerBindingMutation,
+  type BrokerDispatchContext,
+} from './runtime-broker-protocol.ts';
 import { currentSessionMcpScope } from '@ai-pier/core/service';
 import type { TrustedCallerSession } from '@ai-pier/core/plugin';
 import type {
@@ -11,6 +17,7 @@ import type {
   Receipt,
   SessionGrantSummary,
   SessionMcpProvider,
+  SessionMcpScope,
   SessionShare,
   ShareMode,
 } from '@ai-pier/core';
@@ -60,7 +67,11 @@ import {
 import type {
   IssuedShareSession,
   JournalDispatchScope,
+  JournalStoreInput,
   MaybePromise,
+  OperationOutcome,
+  PendingOperationSecurity,
+  RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
   SessionProvidersHandle,
@@ -81,7 +92,7 @@ export type {
   StoredSessionShare,
 };
 
-type SessionCredentialRecord = TrustedCallerSession & {
+export type SessionCredentialRecord = TrustedCallerSession & {
   source?: string;
   nativeId?: string;
   access?: PierMcpAccess;
@@ -113,7 +124,7 @@ export class SessionMcpCredentials {
       .digest('base64url');
   }
 
-  private index(entry: SessionCredentialRecord) {
+  index(entry: SessionCredentialRecord) {
     const { requestId, sessionId, source, nativeId } = entry;
     this.requests.set(requestId, entry);
     this.digests.set(hashSecret(this.credential(requestId)), entry);
@@ -154,16 +165,53 @@ export class SessionMcpCredentials {
     const entry: SessionCredentialRecord = { requestId, restrictedPluginId, access };
     await this.write(key, JSON.stringify(entry));
     this.index(entry);
-    try {
-      const receipt = await send();
-      if (receipt.sessionId && this.sessions.has(receipt.sessionId))
-        throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
-      entry.sessionId = receipt.sessionId;
-      return receipt;
-    } finally {
-      await this.write(key, JSON.stringify(entry));
-      this.index(entry);
-    }
+    const receipt = await send();
+    if (receipt.sessionId && this.sessions.has(receipt.sessionId))
+      throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
+    return receipt;
+  }
+
+  settlement(requestId: string, sessionId?: string) {
+    const entry = this.requests.get(requestId);
+    if (!entry) return;
+    if (sessionId && this.sessions.has(sessionId) && this.sessions.get(sessionId) !== entry)
+      throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
+    return { ...entry, sessionId };
+  }
+
+  runtimeBindings(
+    mcp: Map<string, PierMcpAccess>,
+    providers: Map<string, string>,
+  ): RuntimeBindings {
+    const access = new Map(mcp);
+    for (const [key, entry] of this.native) access.set(key, entry.access!);
+    return { mcpAccess: [...access], sessionProviders: [...providers] };
+  }
+
+  private remember(
+    source: string,
+    nativeId: string,
+    access: PierMcpAccess,
+    scope?: SessionMcpScope,
+  ) {
+    const entry = scope?.requestId ? this.requests.get(scope.requestId) : undefined;
+    const existing = this.native.get(source + '\0' + nativeId);
+    if ((existing && existing !== entry) || (entry?.source && existing !== entry))
+      throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
+    if (!entry) return;
+    // Never retain a generic workspace grant or widen a restricted session's read-only ceiling.
+    const effectiveAccess = entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
+    Object.assign(entry, { source, nativeId, access: effectiveAccess });
+    this.index(entry);
+    return entry;
+  }
+
+  async rememberBroker(mutation: Extract<BrokerBindingMutation, { type: 'mcp.remember' }>) {
+    const { source, nativeId, access, scope } = mutation;
+    const entry = this.remember(source, nativeId, access, scope);
+    if (!entry) return false;
+    await this.write('mcp-session:' + entry.requestId, JSON.stringify(entry));
+    return true;
   }
 
   wrap(source: string, provider: SessionMcpProvider): SessionMcpProvider {
@@ -203,25 +251,53 @@ export class SessionMcpCredentials {
       },
       remember: (nativeId, access, provided) => {
         const scope = currentSessionMcpScope() ?? provided;
-        const entry = scope?.requestId ? this.requests.get(scope.requestId) : undefined;
-        const existing = native(nativeId);
-        if ((existing && existing !== entry) || (entry?.source && existing !== entry))
-          throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
-        if (!entry) return provider.remember(nativeId, access, scope);
-        // Never retain a generic workspace grant or widen a read-only ceiling for a restricted session.
-        const effectiveAccess: PierMcpAccess =
-          entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
-        Object.assign(entry, { source, nativeId, access: effectiveAccess });
-        this.index(entry);
+        if (!this.remember(source, nativeId, access, scope))
+          provider.remember(nativeId, access, scope);
       },
     };
   }
+}
+
+/** Run only after a durable claim. Detaching releases this process, not the native operation. */
+export async function deliverClaimedOperation(
+  journal: Pick<JournalStoreInput, 'savePendingOperationSecurity' | 'reconcileOperation'> & {
+    sessionCredentials: SessionMcpCredentials;
+  },
+  id: string,
+  send: () => Promise<Receipt>,
+  scope: JournalDispatchScope,
+) {
+  const context: BrokerDispatchContext = { requestId: id, cwd: scope.cwd };
+  const deliver = () => brokerOperationScope.run(context, send);
+  let receipt: Receipt;
+  try {
+    if (!scope.creation && scope.settings?.permissionMode)
+      await journal.savePendingOperationSecurity(id, {
+        permissionMode: scope.settings.permissionMode,
+      });
+    receipt = scope.creation
+      ? await journal.sessionCredentials.create(id, scope, deliver)
+      : await deliver();
+  } catch (cause) {
+    if (cause instanceof BrokerDetachedError) throw cause;
+    const error = normalizeSendFailure(cause);
+    await journal.reconcileOperation(id, {
+      state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',
+      error: { code: error.code, message: error.message, status: error.status },
+    });
+    context.onSettled?.();
+    throw error;
+  }
+  await journal.reconcileOperation(id, { state: 'completed', receipt });
+  context.onSettled?.();
+  return receipt;
 }
 
 export class SendJournal {
   readonly sessionCredentials: SessionMcpCredentials;
   private readonly db: DatabaseSync;
   private readonly locks: string;
+  private isActive?: (requestId: string) => boolean;
   private closed = false;
   readonly token: string;
   readonly directory: string;
@@ -349,19 +425,40 @@ export class SendJournal {
     return row ? deriveGeneratedPassword(this.token) : undefined;
   }
 
+  runtimeBindings(): RuntimeBindings {
+    const mcp = this.db.prepare('SELECT source,native_id,access FROM session_mcp').all();
+    const providers = this.db
+      .prepare('SELECT source,native_id,provider_id FROM session_providers')
+      .all();
+    return this.sessionCredentials.runtimeBindings(
+      new Map(mcp.map((row) => [row.source + '\0' + row.native_id, row.access as PierMcpAccess])),
+      new Map(providers.map((row) => [row.source + '\0' + row.native_id, String(row.provider_id)])),
+    );
+  }
+
+  async applyRuntimeBinding(mutation: BrokerBindingMutation) {
+    const { source, nativeId } = mutation;
+    if (mutation.type === 'provider.remember') {
+      this.sessionProviders(source).remember(nativeId, mutation.providerId);
+    } else if (!(await this.sessionCredentials.rememberBroker(mutation))) {
+      this.rememberMcp(source, nativeId, mutation.access);
+    }
+  }
+
+  private rememberMcp(source: string, nativeId: string, access: PierMcpAccess) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO session_mcp(source,native_id,access) VALUES(?,?,?)')
+      .run(source, nativeId, access);
+  }
+
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
     const read = this.db.prepare('SELECT access FROM session_mcp WHERE source=? AND native_id=?');
-    const write = this.db.prepare(
-      'INSERT OR REPLACE INTO session_mcp(source,native_id,access) VALUES(?,?,?)',
-    );
     return this.sessionCredentials.wrap(source, {
       servers,
       access(nativeId) {
         return read.get(source, nativeId)?.access as PierMcpAccess | undefined;
       },
-      remember(nativeId, access) {
-        write.run(source, nativeId, access);
-      },
+      remember: (nativeId, access) => this.rememberMcp(source, nativeId, access),
     });
   }
 
@@ -405,53 +502,37 @@ export class SendJournal {
       .get(id)?.permission_mode as string | undefined;
   }
 
-  /**
-   * Persist an unbreakable per-session permission mode ceiling.
-   * Once locked, the ceiling can never be raised or cleared (only kept or tightened).
-   */
-  lockSessionPermissionMode(sessionId: string, maxPermissionMode: string): SessionPermissionLock {
-    const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
+  private transaction<T>(work: () => T) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const existingRow = this.db
-        .prepare(
-          'SELECT max_permission_mode, locked_at FROM session_permission_locks WHERE session_id=?',
-        )
-        .get(id) as { max_permission_mode: string; locked_at: string } | undefined;
-      const existing = existingRow
-        ? { maxPermissionMode: existingRow.max_permission_mode, lockedAt: existingRow.locked_at }
-        : undefined;
-      const now = new Date().toISOString();
-      const transition = evaluatePermissionLockTransition(id, existing, mode, now);
-      if (transition.action === 'unchanged') {
-        this.db.exec('COMMIT');
-        return transition.lock;
-      }
-      if (transition.action === 'insert') {
-        this.db
-          .prepare(
-            'INSERT INTO session_permission_locks(session_id,max_permission_mode,locked_at) VALUES(?,?,?)',
-          )
-          .run(id, mode, now);
-        this.db.exec('COMMIT');
-        return transition.lock;
-      }
-      this.db
-        .prepare(
-          'UPDATE session_permission_locks SET max_permission_mode=?, locked_at=? WHERE session_id=?',
-        )
-        .run(mode, now, id);
-      this.db
-        .prepare(
-          'INSERT OR REPLACE INTO session_permissions(session_id,permission_mode,updated_at) VALUES(?,?,?)',
-        )
-        .run(id, mode, now);
+      const result = work();
       this.db.exec('COMMIT');
-      return transition.lock;
+      return result;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /** A permission ceiling can only be kept or tightened. */
+  lockSessionPermissionMode(sessionId: string, maxPermissionMode: string): SessionPermissionLock {
+    return this.transaction(() => this.lockPermission(sessionId, maxPermissionMode));
+  }
+
+  private lockPermission(sessionId: string, maxPermissionMode: string): SessionPermissionLock {
+    const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
+    const existing = this.sessionPermissionLock(id);
+    const now = new Date().toISOString();
+    const transition = evaluatePermissionLockTransition(id, existing, mode, now);
+    if (transition.action !== 'unchanged') {
+      this.db
+        .prepare(
+          'INSERT OR REPLACE INTO session_permission_locks(session_id,max_permission_mode,locked_at) VALUES(?,?,?)',
+        )
+        .run(id, mode, now);
+      if (transition.action === 'tighten') this.rememberSessionPermissionMode(id, mode);
+    }
+    return transition.lock;
   }
 
   sessionPermissionLock(sessionId: string): SessionPermissionLock | undefined {
@@ -919,21 +1000,74 @@ export class SendJournal {
     }
   }
 
-  /** Only the holder of the session lock can prove that no prior dispatch is still running. */
+  setActiveOperationProbe(probe: (requestId: string) => boolean) {
+    this.isActive = probe;
+  }
+
+  savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity) {
+    this.db
+      .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)')
+      .run('op-meta:' + requestId, JSON.stringify(meta));
+  }
+
+  reconcileOperation(requestId: string, outcome: OperationOutcome): boolean {
+    let credential: SessionCredentialRecord | undefined;
+    const changed = this.transaction(() => {
+      const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
+      const send = this.db
+        .prepare(
+          `UPDATE sends SET state=?, result=? WHERE id=? AND state IN ('submitted','unknown')
+         AND state<>? RETURNING session`,
+        )
+        .get(outcome.state, JSON.stringify(result), requestId, outcome.state);
+      if (!send) return false;
+      const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
+      credential = this.sessionCredentials.settlement(requestId, session);
+      if (credential) {
+        this.db
+          .prepare('UPDATE settings SET value=? WHERE key=?')
+          .run(JSON.stringify(credential), 'mcp-session:' + requestId);
+      }
+      if (outcome.state !== 'unknown') {
+        const row = this.db
+          .prepare('DELETE FROM settings WHERE key=? RETURNING value')
+          .get('op-meta:' + requestId);
+        if (outcome.state === 'completed' && row) {
+          const meta: PendingOperationSecurity = JSON.parse(String(row.value));
+          if (session && meta.maxPermissionMode)
+            this.lockPermission(session, meta.maxPermissionMode);
+          if (meta.permissionMode)
+            this.rememberSessionPermissionMode(
+              session ?? String(send.session),
+              meta.permissionMode,
+            );
+          if (session && meta.isolation) this.setSessionIsolation(session, meta.isolation);
+        }
+      }
+      return true;
+    });
+    if (credential) this.sessionCredentials.index(credential);
+    return changed;
+  }
+
+  /** A released session lock does not end operations still owned by the broker. */
   private settleUnowned(session: string) {
-    const lost = this.db
-      .prepare(
-        `UPDATE sends SET state='unknown',result=?
-      WHERE session=? AND state='submitted' RETURNING id`,
-      )
-      .all(JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), session);
-    for (const { id } of lost)
+    const rows = this.db
+      .prepare("SELECT id FROM sends WHERE session=? AND state='submitted'")
+      .all(session) as { id: string }[];
+    for (const { id } of rows) {
+      if (this.isActive?.(id)) continue;
+      const update = this.db
+        .prepare("UPDATE sends SET state='unknown',result=? WHERE id=? AND state='submitted'")
+        .run(JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id);
+      if (!update.changes) continue;
       journalOperationChannel.publish({
         session,
         operationId: id,
         state: 'unknown',
         reason: 'released_without_receipt',
       });
+    }
   }
 
   private observed(id: string, row: JournalSendEntry) {
@@ -978,30 +1112,7 @@ export class SendJournal {
         )
         .run(id, session, scope.cwd, scope.kind, digest);
       if (!claim.changes) return this.recall(id, session, digest)!;
-      let receipt: Receipt;
-      try {
-        receipt = scope.creation
-          ? await this.sessionCredentials.create(id, scope, send)
-          : await send();
-      } catch (cause) {
-        const error = normalizeSendFailure(cause);
-        this.db
-          .prepare('UPDATE sends SET state=?, result=? WHERE id=?')
-          .run(
-            error.code === 'delivery_unknown' ? 'unknown' : 'failed',
-            JSON.stringify({ code: error.code, message: error.message, status: error.status }),
-            id,
-          );
-        throw error;
-      }
-      this.db
-        .prepare("UPDATE sends SET state='completed', result=? WHERE id=?")
-        .run(JSON.stringify(receipt), id);
-      const targetSessionId = scope.creation ? receipt.sessionId : (receipt.sessionId ?? session);
-      if (targetSessionId && scope.settings?.permissionMode) {
-        this.rememberSessionPermissionMode(targetSessionId, scope.settings.permissionMode);
-      }
-      return receipt;
+      return await deliverClaimedOperation(this, id, send, scope);
     } finally {
       lock.close();
     }
