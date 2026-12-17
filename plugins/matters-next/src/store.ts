@@ -58,7 +58,8 @@ export class MattersStore {
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS matter_project_roots (
         matter_id TEXT REFERENCES matters(id) ON DELETE CASCADE, root_key TEXT NOT NULL,
-        display_path TEXT NOT NULL, added_at TEXT NOT NULL, PRIMARY KEY(matter_id,root_key));
+        display_path TEXT NOT NULL, added_at TEXT NOT NULL, added_by_request_id TEXT,
+        PRIMARY KEY(matter_id,root_key));
       CREATE INDEX IF NOT EXISTS matter_root_lookup ON matter_project_roots(root_key);
       CREATE TABLE IF NOT EXISTS matter_intake_records (
         request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
@@ -90,6 +91,7 @@ export class MattersStore {
         auto_rounds INTEGER NOT NULL DEFAULT 0, max_auto_rounds INTEGER NOT NULL DEFAULT 3,
         input_rev INTEGER NOT NULL DEFAULT 1, result_rev INTEGER NOT NULL DEFAULT 0, result_turn_id TEXT,
         review_rev INTEGER NOT NULL DEFAULT 0, reviewed_result_rev INTEGER NOT NULL DEFAULT 0,
+        reviewed_result_turn_id TEXT,
         callback_request_id TEXT, callback_kind TEXT, pending_callback INTEGER NOT NULL DEFAULT 0,
         last_child_activity TEXT, last_summary TEXT, escalation_json TEXT,
         dispatch_mode TEXT NOT NULL DEFAULT 'work', cwd TEXT NOT NULL, device_id TEXT,
@@ -107,6 +109,24 @@ export class MattersStore {
         revision_message TEXT, options_json TEXT, created_at TEXT NOT NULL,
         PRIMARY KEY(delegation_id,round), UNIQUE(delegation_id, review_rev));
     `);
+    try {
+      this.db.exec('ALTER TABLE matter_project_roots ADD COLUMN added_by_request_id TEXT');
+    } catch {
+      // Column already exists on fresh or migrated databases.
+    }
+    try {
+      this.db.exec(`
+        ALTER TABLE matter_delegations ADD COLUMN reviewed_result_turn_id TEXT;
+        UPDATE matter_delegations
+        SET reviewed_result_turn_id = result_turn_id
+        WHERE reviewed_result_turn_id IS NULL
+          AND result_turn_id IS NOT NULL
+          AND reviewed_result_rev > 0
+          AND reviewed_result_rev = result_rev;
+      `);
+    } catch {
+      // Column already exists on fresh or migrated databases.
+    }
   }
 
   close() {
@@ -175,15 +195,26 @@ export class MattersStore {
   roots(matterId: string) {
     this.requireMatter(matterId);
     return this.rows<ProjectRoot>(
-      'SELECT * FROM matter_project_roots WHERE matter_id=? ORDER BY added_at',
+      'SELECT matter_id,root_key,display_path,added_at FROM matter_project_roots WHERE matter_id=? ORDER BY added_at',
       matterId,
     );
   }
-  addRoot(matterId: string, rootKey: string, path: string) {
+  addRoot(matterId: string, rootKey: string, path: string, addedByRequestId?: string) {
     this.requireMatter(matterId);
-    this.db
-      .prepare('INSERT OR IGNORE INTO matter_project_roots VALUES(?,?,?,?)')
-      .run(matterId, rootKey, path, now());
+    if (addedByRequestId) {
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO matter_project_roots(matter_id,root_key,display_path,added_at,added_by_request_id) VALUES(?,?,?,?,?)',
+        )
+        .run(matterId, rootKey, path, now(), addedByRequestId);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO matter_project_roots(matter_id,root_key,display_path,added_at,added_by_request_id) VALUES(?,?,?,?,NULL)
+           ON CONFLICT(matter_id,root_key) DO UPDATE SET display_path=excluded.display_path, added_by_request_id=NULL`,
+        )
+        .run(matterId, rootKey, path, now());
+    }
     return this.roots(matterId);
   }
   removeRoot(matterId: string, rootKey: string) {
@@ -308,6 +339,20 @@ export class MattersStore {
   }
 
   undoIntake(i: IntakeRecord) {
+    if (i.sessionId) {
+      const openSupervised = this.db
+        .prepare(
+          `SELECT 1 FROM matter_delegations WHERE supervisor_session_id=? AND ${open}` +
+            (i.createdDelegationId ? ' AND id<>?' : ''),
+        )
+        .get(...(i.createdDelegationId ? [i.sessionId, i.createdDelegationId] : [i.sessionId]));
+      if (openSupervised)
+        throw new PierError(
+          'delegation_open',
+          '当前主控仍有进行中的子任务，请先处理后再撤销归组。',
+          409,
+        );
+    }
     if (i.createdDelegationId) {
       this.clearInputs(i.createdDelegationId);
       this.db
@@ -326,6 +371,21 @@ export class MattersStore {
       this.db
         .prepare('DELETE FROM matter_sessions WHERE matter_id=? AND session_id=?')
         .run(i.targetMatterId, i.sessionId!);
+      this.db
+        .prepare(
+          `DELETE FROM matter_project_roots WHERE matter_id=? AND added_by_request_id=?
+           AND NOT EXISTS (
+             SELECT 1 FROM matter_intake_records other
+             WHERE other.target_matter_id=matter_project_roots.matter_id
+               AND other.root_key=matter_project_roots.root_key
+               AND other.request_id<>?
+               AND other.undone_at IS NULL
+               AND other.locked_standalone=0
+               AND other.manual_override=0
+               AND other.decision IN ('create_matter','join_as_coordinator','delegate_to_coordinator')
+           )`,
+        )
+        .run(i.targetMatterId, i.requestId, i.requestId);
     }
     if (i.createdMatterId && i.createdTitle) {
       this.db
@@ -335,6 +395,7 @@ export class MattersStore {
         AND NOT EXISTS (SELECT 1 FROM matter_sessions WHERE matter_id=matters.id)
         AND NOT EXISTS (SELECT 1 FROM matter_memory WHERE matter_id=matters.id)
         AND NOT EXISTS (SELECT 1 FROM matter_delegations WHERE matter_id=matters.id)
+        AND NOT EXISTS (SELECT 1 FROM matter_project_roots WHERE matter_id=matters.id)
         AND NOT EXISTS (SELECT 1 FROM matters child WHERE child.parent_id=matters.id)`,
         )
         .run(i.createdMatterId, i.createdTitle);
@@ -527,8 +588,18 @@ export class MattersStore {
       const { matterId, supervisorSessionId, childSessionId } = input;
       this.requireSupervisor(matterId, supervisorSessionId);
       const child = this.getBinding(childSessionId);
-      if ((child && child.matterId !== matterId) || this.forChild(childSessionId))
-        throw new PierError('invalid_child', '子会话须属于同一事项且不能重复托管。', 409);
+      if (
+        (child &&
+          (child.matterId !== matterId ||
+            child.contextMode !== 'collaborate' ||
+            child.workState !== 'active')) ||
+        this.forChild(childSessionId)
+      )
+        throw new PierError(
+          'invalid_child',
+          '子会话须属于同一事项、已启用协作且处于活跃状态，且不能重复托管。',
+          409,
+        );
       let cursor: string | undefined = supervisorSessionId;
       while (cursor) {
         if (cursor === childSessionId)
@@ -572,7 +643,7 @@ export class MattersStore {
     this.db
       .prepare(
         `UPDATE matter_delegations SET status=?,auto_rounds=?,input_rev=?,result_rev=?,result_turn_id=?,
-      review_rev=?,reviewed_result_rev=?,callback_request_id=?,callback_kind=?,pending_callback=?,last_child_activity=?,
+      review_rev=?,reviewed_result_rev=?,reviewed_result_turn_id=?,callback_request_id=?,callback_kind=?,pending_callback=?,last_child_activity=?,
       last_summary=?,escalation_json=?,worktree_managed=?,updated_at=? WHERE id=?`,
       )
       .run(
@@ -583,6 +654,7 @@ export class MattersStore {
         d.resultTurnId ?? null,
         d.reviewRev,
         d.reviewedResultRev,
+        d.reviewedResultTurnId ?? null,
         d.callbackRequestId ?? null,
         d.callbackKind ?? null,
         +d.pendingCallback,

@@ -159,7 +159,7 @@ export class Grouping {
     if (root && (root.git || this.store.rootKnown(root.rootKey))) i.rootKey = root.rootKey;
   }
 
-  candidates(requestId: string) {
+  async candidates(requestId: string) {
     const i = this.byRequest(requestId);
     if (!independent(i)) stale();
     if (!i.rootKey) {
@@ -167,6 +167,7 @@ export class Grouping {
       if (i.rootKey) this.store.saveIntake(i);
     }
     const open = this.store.listDelegations(true);
+    const live = new Map((await this.host.listSessions()).sessions.map((s) => [s.id, s]));
     const candidates = this.store
       .listMatters()
       .filter((m) => m.status === 'active')
@@ -181,7 +182,11 @@ export class Grouping {
           matched: roots.some((r) => r.rootKey === i.rootKey),
           roots: roots.map((r) => r.displayPath),
           coordinators: active
-            .filter((b) => b.role === 'coordinator')
+            .filter((b) => {
+              if (b.role !== 'coordinator') return false;
+              const session = live.get(b.sessionId);
+              return !session || (!session.device && session.pierMcp !== 'read');
+            })
             .map((b) => ({
               sessionId: b.sessionId,
               goal: b.summary ?? '',
@@ -256,7 +261,8 @@ export class Grouping {
         session.device?.online === false ||
         session.visibility === 'hidden' ||
         ['failed', 'interrupted', 'unknown'].includes(session.activity.state) ||
-        (decision === 'delegate_to_coordinator' && session.pierMcp === 'read')
+        (decision === 'delegate_to_coordinator' &&
+          (session.pierMcp === 'read' || Boolean(session.device)))
       )
         throw new PierError('invalid_target', '目标会话不可用。', 409);
     }
@@ -324,7 +330,7 @@ export class Grouping {
     }
     if (!matterId) stale();
     i.targetMatterId = matterId;
-    if (i.rootKey) this.store.addRoot(matterId, i.rootKey, i.cwd);
+    if (i.rootKey) this.store.addRoot(matterId, i.rootKey, i.cwd, i.requestId);
     const delegated = choice.decision === 'delegate_to_coordinator';
     this.store.assign(
       sessionId,

@@ -13,7 +13,7 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { agentName, navigate, problem, saveDraft } from './environment.ts';
+import { agentName, loadDraft, navigate, problem, saveDraft } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { useDictation } from './useDictation.tsx';
@@ -220,7 +220,10 @@ export function NewSession({
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const key = demo ? draftKey + '.demo' : draftKey;
+  const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
   const pending = useRef(pendingCreation(key));
+  const savedHomeDraft = useRef(initialText === undefined ? loadDraft(homeDraftId) : undefined);
+  const skipInitialDraftSync = useRef(initialText !== undefined);
   const [deviceId, setDeviceId] = useState(initialDeviceId ?? pending.current?.deviceId ?? '');
   const [selectedAgent, setAgent] = useState<Agent>(initialAgent ?? pending.current?.agent ?? '');
   const fallbackSessionCwd = useMemo(
@@ -243,7 +246,9 @@ export function NewSession({
       setCwd(fallbackSessionCwd);
     }
   }, [cwdTouched, cwd, fallbackSessionCwd]);
-  const [text, setText] = useState(initialText ?? pending.current?.text ?? '');
+  const [text, setText] = useState(
+    initialText ?? pending.current?.text ?? savedHomeDraft.current?.text ?? '',
+  );
   const [permissionMode, setPermissionMode] = useState(pending.current?.permissionMode);
   const [permissionTouched, setPermissionTouched] = useState(
     Boolean(pending.current?.permissionMode),
@@ -376,8 +381,12 @@ export function NewSession({
 
   const effectivePermissionMode = permissionTouched ? permissionMode : autoPermissionMode;
 
-  const [photos, setPhotos] = useState<DraftImage[]>(pending.current?.images ?? []);
-  const [mentions, setMentions] = useState<SessionMention[]>(pending.current?.mentions ?? []);
+  const [photos, setPhotos] = useState<DraftImage[]>(
+    pending.current?.images ?? savedHomeDraft.current?.images ?? [],
+  );
+  const [mentions, setMentions] = useState<SessionMention[]>(
+    pending.current?.mentions ?? savedHomeDraft.current?.mentions ?? [],
+  );
   const [mentionRange, setMentionRange] = useState<ActiveMentionRange | null>(null);
   const [mentionButtonOpen, setMentionButtonOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -453,7 +462,21 @@ export function NewSession({
 
   const changed = useCallback(() => {
     request.current = crypto.randomUUID();
-  }, []);
+    pending.current = undefined;
+    sessionStorage.removeItem(key);
+  }, [key]);
+
+  useEffect(() => {
+    if (skipInitialDraftSync.current) {
+      skipInitialDraftSync.current = false;
+      return;
+    }
+    saveDraft(homeDraftId, {
+      text,
+      ...(photos.length ? { images: photos } : {}),
+      ...(mentions.length ? { mentions } : {}),
+    });
+  }, [homeDraftId, text, photos, mentions]);
 
   const setScopedPluginData = useCallback(
     (id: string, value: unknown) => {
@@ -649,7 +672,11 @@ export function NewSession({
         else if (permissionTouched) saveLastUsedPermission(agent, undefined);
       }
       sessionStorage.removeItem(key);
+      saveDraft(homeDraftId, { text: '' });
       await discardImages(photos);
+      setText('');
+      setPhotos([]);
+      setMentions([]);
       setPierMcp(false);
       if (effectiveSettings && !usingProxy) {
         const { provider: _omitProvider, ...replyDraftSettings } = effectiveSettings;

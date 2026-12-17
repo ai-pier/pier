@@ -477,6 +477,7 @@ export interface TrustedCallerSession {
   requestId: string;
   sessionId?: string;
   restrictedPluginId: string;
+  access?: PierMcpAccess;
 }
 export type SessionCreationHook = (input: {
   requestId: string;
@@ -528,6 +529,8 @@ export interface PierPluginServerHost {
   getTrustedCallerSession?(request: unknown): TrustedCallerSession | undefined;
   /** Recover the public ID only for a creation scoped to this plugin. */
   readCreatedSessionId?(requestId: string): string | undefined;
+  /** Enforce the daemon's project visibility policy on a local directory before accessing it. */
+  authorizeDirectory?(cwd: string): void;
   /**
    * Authorize a route request against a plugin-owned resource. The host automatically attaches `pluginId`.
    * Standalone/admin callers return `true`; `role: 'user'` callers pass when `resource.ownerId === principal.id`,

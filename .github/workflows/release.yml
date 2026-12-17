@@ -100,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           REGISTRY="https://registry.npmjs.org/"
-          PACKAGES=(core sdk hub react vue cli setup plugin-matters plugin-terminal plugin-preview plugin-usage plugin-files plugin-git plugin-screen plugin-cron)
+          PACKAGES=(core sdk hub react vue cli setup plugin-matters plugin-matters-next plugin-terminal plugin-preview plugin-usage plugin-files plugin-git plugin-screen plugin-cron)
 
           # Use explicit NPM_TOKEN only when provided (e.g. bootstrapping a brand-new package);
           # otherwise let npm >= 11.5.1 authenticate natively via GitHub OIDC Trusted Publishing.

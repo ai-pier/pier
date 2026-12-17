@@ -369,3 +369,234 @@ test(
   { timeout: 60_000 },
   groupingWeb,
 );
+
+test('read-only restricted sessions preserve access ceiling, cannot hijack organize sessions, and respect project policy for worktrees', async (t) => {
+  const f = await groupingFixture(t, {
+    allowedDirs: (state, repo) => [repo, join(state, 'worktrees')],
+  });
+  const leadId = await f.create();
+  const { matterId } = await f.tool(leadId, 'matter_route', project);
+
+  // 1. Read-only review dispatch with childRole=coordinator keeps read ceiling across tools and direct routes.
+  const dispatched = await f.tool(leadId, 'matter_dispatch', {
+    matterId,
+    goal: 'independent read-only audit',
+    mode: 'review',
+    childRole: 'coordinator',
+  });
+  const reviewerId = (dispatched.delegation as WorkspaceSnapshot['delegations'][number])
+    .childSessionId;
+  const reviewerCred = f.credential(reviewerId);
+  const listedTools = (await f.call(
+    'GET',
+    '/api/agent/tools?access=read-write',
+    undefined,
+    reviewerCred,
+  )) as Array<{ name: string; access: string }>;
+  assert.ok(listedTools.length > 0 && listedTools.every((item) => item.access === 'read'));
+  await f.call(
+    'POST',
+    '/api/agent/tools/matter_memory_upsert?access=read-write',
+    memory(matterId),
+    reviewerCred,
+    403,
+  );
+  await f.call(
+    'PUT',
+    `/matters/${matterId}/memory/audit`,
+    { title: 't', content: 'c' },
+    reviewerCred,
+    403,
+  );
+  await f.call('GET', `/matters/${matterId}/context`, undefined, reviewerCred, 200);
+
+  // Explicit read-only auto-group session also keeps read ceiling on its credential.
+  const roId = await f.create(f.repo, 'readonly question', 'auto', randomUUID(), {
+    settings: { permissionMode: 'read-only' },
+  });
+  await f.call(
+    'POST',
+    '/api/agent/tools/matter_route?access=read-write',
+    project,
+    f.credential(roId),
+    403,
+  );
+
+  // maxPermissionMode read-only ceiling also caps auto-group MCP credential even without settings.permissionMode.
+  const ceilingReceipt = await f.call('POST', '/api/sessions', {
+    requestId: randomUUID(),
+    agent: 'codex',
+    text: 'ceiling readonly question',
+    cwd: f.repo,
+    maxPermissionMode: 'read-only',
+    pluginData: { 'matters-next': { mode: 'auto' } },
+  });
+  const ceilingId = String(ceilingReceipt.sessionId);
+  await f.call(
+    'POST',
+    '/api/agent/tools/matter_route?access=read-write',
+    project,
+    f.credential(ceilingId),
+    403,
+  );
+  const ceilingTools = (await f.call(
+    'GET',
+    '/api/agent/tools?access=read-write',
+    undefined,
+    f.credential(ceilingId),
+  )) as Array<{ name: string; access: string }>;
+  assert.ok(ceilingTools.every((item) => item.access === 'read'));
+
+  // 1b. Read-only Fork from a restricted read-write lead caps the forked credential at read (and survives restart).
+  const roForkReceipt = await f.call('POST', `/api/sessions/${leadId}/fork`, {
+    requestId: randomUUID(),
+    text: 'readonly audit fork',
+    maxPermissionMode: 'read-only',
+  });
+  const roForkId = String(roForkReceipt.sessionId);
+  await f.call('POST', `/sessions/${roForkId}/assign`, {
+    matterId,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  const checkForkReadOnly = async () => {
+    const forkCred = f.credential(roForkId);
+    const forkTools = (await f.call(
+      'GET',
+      '/api/agent/tools?access=read-write',
+      undefined,
+      forkCred,
+    )) as Array<{ name: string; access: string }>;
+    assert.ok(forkTools.length > 0 && forkTools.every((item) => item.access === 'read'));
+    await f.call(
+      'PUT',
+      `/matters/${matterId}/memory/fork-write`,
+      { title: 't', content: 'c' },
+      forkCred,
+      403,
+    );
+    await f.call('GET', `/matters/${matterId}/context`, undefined, forkCred, 200);
+  };
+  await checkForkReadOnly();
+  await f.restart();
+  await checkForkReadOnly();
+
+  // 1c. Restricted MCP sessions have no session_read, so cross-device @mentions attach inline summaries on send & fork.
+  const crossMention = {
+    sessionId: `device.${randomUUID()}.${leadId}`,
+    title: '远端诊断会话',
+    deviceName: 'Remote Dev',
+  };
+  await f.call('POST', `/api/sessions/${leadId}/messages`, {
+    requestId: randomUUID(),
+    text: '参考 @远端诊断会话 继续分析',
+    mentions: [crossMention],
+  });
+  const lastSendText = f.detail(leadId).messages.findLast((m) => m.role === 'user')?.text ?? '';
+  assert.match(lastSendText, /<pier-mentions>/);
+  assert.match(lastSendText, /\| summary="/);
+  assert.doesNotMatch(lastSendText, /session_read/);
+
+  const mentionForkReceipt = await f.call('POST', `/api/sessions/${leadId}/fork`, {
+    requestId: randomUUID(),
+    text: '分支引用 @远端诊断会话',
+    mentions: [crossMention],
+  });
+  const forkUserText =
+    f.detail(String(mentionForkReceipt.sessionId)).messages.find((m) => m.role === 'user')?.text ??
+    '';
+  assert.match(forkUserText, /<pier-mentions>/);
+  assert.match(forkUserText, /\| summary="/);
+  assert.doesNotMatch(forkUserText, /session_read/);
+
+  // 2. Organize-only session cannot be hijacked into delegation by restricted lead or admin.
+  const organizedId = await f.create(f.repo, 'private note', 'standalone');
+  await f.call('POST', `/sessions/${organizedId}/assign`, {
+    matterId,
+    role: 'member',
+    contextMode: 'organize',
+  });
+  await f.tool(
+    leadId,
+    'matter_delegate',
+    { matterId, supervisorSessionId: leadId, childSessionId: organizedId, goal: 'hijack' },
+    403,
+  );
+  await f.call(
+    'POST',
+    '/delegations',
+    { matterId, supervisorSessionId: leadId, childSessionId: organizedId, goal: 'hijack' },
+    undefined,
+    409,
+  );
+
+  // 3. Worktree dispatch targeting a Git repo outside PIER_PROJECTS is rejected before creating branch/worktree.
+  await f.tool(
+    leadId,
+    'matter_dispatch',
+    { matterId, goal: 'escape repo', cwd: f.otherRepo, worktree: 'auto' },
+    404,
+  );
+  const { execFileSync } = await import('node:child_process');
+  const branches = execFileSync('git', ['branch', '--list', 'pier/*'], {
+    cwd: f.otherRepo,
+    encoding: 'utf8',
+  }).trim();
+  assert.equal(branches, '', 'unauthorized repo must not have pier/* branch created');
+});
+
+test('undo preserves manual roots, removes auto-added join roots, and refuses while supervising open work', async (t) => {
+  const f = await groupingFixture(t);
+
+  // 1. Auto-create in repo -> manually add otherRepo -> undo keeps matter & manual root, removes auto root.
+  const creator = await f.create(f.repo);
+  const { matterId: m1 } = await f.tool(creator, 'matter_route', project);
+  await f.call('POST', `/matters/${m1}/roots`, { path: f.otherRepo });
+  await f.call('POST', intake(creator) + 'undo');
+  const m1Roots = (await f.call('GET', `/matters/${m1}/roots`)) as {
+    roots: Array<{ displayPath: string }>;
+  };
+  assert.deepEqual(
+    m1Roots.roots.map((r) => r.displayPath),
+    [f.otherRepo],
+  );
+
+  // 2. Auto-join existing matter from otherRepo -> undo removes only the auto-added otherRepo root.
+  const baseLead = await f.create(f.repo);
+  const { matterId: m2 } = await f.tool(baseLead, 'matter_route', {
+    decision: 'create_matter',
+    title: 'Second Project',
+  });
+  const joiner = await f.create(f.otherRepo);
+  await f.tool(joiner, 'matter_route', lead(m2));
+  const beforeUndo = (await f.call('GET', `/matters/${m2}/roots`)) as {
+    roots: Array<{ displayPath: string }>;
+  };
+  assert.equal(beforeUndo.roots.length, 2);
+  await f.call('POST', intake(joiner) + 'undo');
+  const afterUndo = (await f.call('GET', `/matters/${m2}/roots`)) as {
+    roots: Array<{ displayPath: string }>;
+  };
+  assert.deepEqual(
+    afterUndo.roots.map((r) => r.displayPath),
+    [f.repo],
+  );
+
+  // 3. Coordinator supervising an open delegation cannot undo until child task is settled.
+  const dispatched = await f.tool(baseLead, 'matter_dispatch', {
+    matterId: m2,
+    goal: 'open child work',
+    worktree: 'none',
+  });
+  const del = dispatched.delegation as WorkspaceSnapshot['delegations'][number];
+  await f.call('POST', intake(baseLead) + 'undo', undefined, undefined, 409);
+  // Lead binding & review ability remain intact.
+  const accepted = await f.tool(baseLead, 'matter_delegate', {
+    delegationId: del.id,
+    decision: 'accept',
+    summary: 'done',
+    reviewRev: del.reviewRev,
+  });
+  assert.equal((accepted.delegation as typeof del).status, 'completed');
+  await f.call('POST', intake(baseLead) + 'undo', undefined, undefined, 200);
+});

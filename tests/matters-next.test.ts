@@ -3,6 +3,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -229,6 +230,14 @@ async function fixture(t: TestContext, { cwd }: { cwd?: string } = {}) {
     dispatch,
     get,
     finish,
+    emit(e: Omit<PierEvent, 'cursor' | 'source' | 'observedAt'>) {
+      event({
+        ...e,
+        cursor: ++cursor,
+        source: 'native',
+        observedAt: new Date().toISOString(),
+      } as PierEvent);
+    },
     details,
     sent,
     created,
@@ -571,6 +580,23 @@ test('review with no new output does not wake a supervisor again on resume', asy
   assert.equal(f.sent.length, 1);
 });
 
+test('escalated delegation resumed after a direct native-client turn submits the new turn for review', async (t) => {
+  const f = await fixture(t);
+  const { delegation: d } = await f.dispatch();
+  await f.finish(d.childSessionId, 'first');
+  const path = '/delegations/' + d.id;
+  const { reviewRev } = await f.get(d.id);
+  await f.api('POST', path + '/review', { ...revise, decision: 'escalate', reviewRev });
+  assert.equal((await f.get(d.id)).status, 'needs-human');
+  // User continues directly in the native client (no Pier human send hook -> inputRev unchanged).
+  await f.finish(d.childSessionId, 'native-second');
+  const { delegation } = await f.api('POST', path + '/resume', {});
+  assert.equal(delegation.status, 'reviewing');
+  assert.equal(delegation.resultTurnId, 'native-second');
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1].text, /output native-second/);
+});
+
 test('Agy steer must match a completed turn on restart and ambiguous callback failures never retry', async (t) => {
   const f = await fixture(t);
   const { delegation: d } = await f.dispatch({ agent: 'agy' });
@@ -754,6 +780,104 @@ test('worktree none flags concurrent writes, auto skips non-Git and remote direc
   assert.equal(created.length, count);
 });
 
+test('auto-created worktree preserves repository subdirectory for child cwd while keeping worktree root for cleanup', async (t) => {
+  const repo = checkoutFixture(t);
+  const sub = join(repo, 'apps', 'web');
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, 'index.ts'), 'export const ok = true;\n');
+  checkoutGit(repo, 'add', 'apps/web/index.ts');
+  checkoutGit(repo, 'commit', '-m', 'add web subdir');
+
+  const { api, dispatch, created } = await fixture(t, { cwd: sub });
+  const { delegation, worktree } = await dispatch({ cwd: sub, worktree: 'auto' });
+  assert.equal(worktree.managed, true);
+  assert.equal(created.at(-1)!.cwd, join(worktree.path, 'apps', 'web'));
+  assert.equal(delegation.cwd, join(worktree.path, 'apps', 'web'));
+  assert.equal(delegation.worktreePath, worktree.path);
+
+  const cancelled = await api('POST', `/delegations/${delegation.id}/cancel`, {});
+  assert.equal(cancelled.worktreePreserved, false);
+  assert.ok(!existsSync(worktree.path));
+});
+
+test('remote device sessions cannot serve as Hub coordinators while remote filing and execution workers remain allowed', async (t) => {
+  const f = await fixture(t);
+  const remoteId = 'remote.dev-2.codex.src.lead-1';
+  f.details.set(remoteId, {
+    session: {
+      id: remoteId,
+      nativeId: 'lead-1',
+      agent: 'codex',
+      title: 'Remote Session',
+      cwd: '/remote/repo',
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'idle' },
+      pierMcp: 'read-write',
+      device: { id: 'dev-2', name: 'Remote Mac', online: true },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    messages: [],
+    turns: [],
+    replySelection: { permissionMode: 'full-access' },
+  });
+
+  // Remote sessions cannot be assigned, bootstrapped, or dispatched as coordinators.
+  assert.equal(
+    (
+      await f.api(
+        'POST',
+        `/sessions/${encodeURIComponent(remoteId)}/assign`,
+        { matterId: f.matterId, role: 'coordinator', contextMode: 'collaborate' },
+        409,
+      )
+    ).code,
+    'invalid_supervisor',
+  );
+  assert.equal(
+    (
+      await f.api(
+        'POST',
+        '/bootstrap',
+        { title: 'Remote Lead Matter', coordinatorSessionId: remoteId },
+        409,
+      )
+    ).code,
+    'invalid_supervisor',
+  );
+  assert.equal(
+    (
+      await f.api(
+        'POST',
+        '/bootstrap',
+        {
+          title: 'Remote Launch Matter',
+          deviceId: 'dev-2',
+          agent: 'codex',
+          cwd: '/remote/repo',
+          prompt: 'start remote lead',
+        },
+        409,
+      )
+    ).code,
+    'invalid_supervisor',
+  );
+  assert.equal(
+    (await f.dispatch({ deviceId: 'dev-2', cwd: '/remote/repo', childRole: 'coordinator' }, 409))
+      .code,
+    'invalid_supervisor',
+  );
+
+  // Remote sessions remain allowed for filing (organize) and delegated worker execution.
+  await f.api('POST', `/sessions/${encodeURIComponent(remoteId)}/assign`, {
+    matterId: f.matterId,
+    role: 'member',
+    contextMode: 'organize',
+  });
+  const remoteWorker = await f.dispatch({ deviceId: 'dev-2', cwd: '/remote/repo' });
+  assert.equal(remoteWorker.delegation.deviceId, 'dev-2');
+});
+
 test(
   'CLI and stdio MCP share the same tree, seed memory and inherited updates',
   { timeout: 45_000 },
@@ -834,3 +958,52 @@ test(
     assert.deepEqual(await inherited(), []);
   },
 );
+
+test('resume submits a newer completed turn after an earlier delivered input was interrupted', async (t) => {
+  const f = await fixture(t);
+  const { delegation: d } = await f.dispatch({ worktree: 'none' });
+  const child = d.childSessionId as string;
+  const reqId = randomUUID();
+  f.human({
+    phase: 'dispatching',
+    sessionId: child,
+    requestId: reqId,
+    textPreview: 'follow-up before interrupt',
+    delivery: 'start',
+  });
+  f.human({
+    phase: 'delivered',
+    sessionId: child,
+    requestId: reqId,
+    receipt: { nativeId: child, turnId: 'turn-interrupted' },
+    delivery: 'start',
+  });
+  // Native turn is interrupted -> delegation escalates to needs-human.
+  const detail = f.details.get(child)!;
+  detail.turns = [{ id: 'turn-interrupted', status: 'interrupted' }];
+  detail.session.activity.state = 'interrupted';
+  f.emit({
+    type: 'turn.interrupted',
+    sessionId: child,
+    agent: 'codex',
+    turnId: 'turn-interrupted',
+  });
+  assert.equal((await f.get(d.id)).status, 'needs-human');
+
+  // Resuming while interrupted turn is still the last turn does NOT falsely submit old output.
+  detail.session.activity.state = 'idle';
+  await f.api('POST', '/delegations/' + d.id + '/resume');
+  assert.equal((await f.get(d.id)).status, 'active');
+
+  // After user resolves issue and child completes a newer turn, reconcile submits the new result.
+  await f.finish(child, 'turn-fixed');
+  await delay(30);
+  const updated = await f.get(d.id);
+  assert.equal(updated.status, 'reviewing');
+  assert.equal(updated.resultTurnId, 'turn-fixed');
+});
+
+test('release workflow PACKAGES includes plugin-matters-next', () => {
+  const workflow = readFileSync(resolve('.github/workflows/release.yml'), 'utf8');
+  assert.match(workflow, /PACKAGES=\([^)]*\bplugin-matters-next\b[^)]*\)/);
+});

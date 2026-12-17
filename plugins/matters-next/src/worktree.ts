@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { PierError } from '@ai-pier/core';
 import type { DispatchMode } from './model.ts';
 
@@ -65,6 +65,16 @@ function resolveBranch(root: string, name: string) {
   return ref;
 }
 
+function existingAncestor(target: string) {
+  let current = resolve(target);
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return current;
+}
+
 export function prepareWorktree(input: {
   cwd: string;
   mode: DispatchMode;
@@ -73,13 +83,15 @@ export function prepareWorktree(input: {
   worktreeBase?: string;
   readOnly: boolean;
   remote: boolean;
+  authorizeDirectory?: (dir: string) => void;
 }): { cwd: string; worktree: WorktreeInfo } {
-  const { cwd, mode, worktree, readOnly, remote } = input;
+  const { cwd, mode, worktree, readOnly, remote, authorizeDirectory } = input;
   const unchanged = { cwd, worktree: { managed: false } };
   if (worktree === 'none' || (worktree === 'auto' && (mode !== 'work' || readOnly || remote))) {
     return unchanged;
   }
   if (remote) throw new PierError('worktree_remote', '暂不支持在远程设备新建工作副本。');
+  authorizeDirectory?.(cwd);
   let root: string;
   try {
     root = git(cwd, 'rev-parse', '--show-toplevel');
@@ -88,12 +100,14 @@ export function prepareWorktree(input: {
       return unchanged;
     throw error;
   }
+  authorizeDirectory?.(root);
   const registered = worktrees(root);
   const current = registered.find((entry) => entry.path === root);
   if (!current) {
     throw new PierError('worktree_unregistered', '当前目录未在 Git 工作树中登记。', 409);
   }
   const repoRoot = registered[0].path;
+  authorizeDirectory?.(repoRoot);
   if (worktree === 'auto' && root !== repoRoot) return unchanged;
 
   const source = input.baseBranch ?? 'HEAD';
@@ -104,14 +118,23 @@ export function prepareWorktree(input: {
     input.worktreeBase ?? join(homedir(), '.pier-worktrees'),
     basename(repoRoot),
   );
+  authorizeDirectory?.(existingAncestor(parent));
   mkdirSync(parent, { recursive: true });
+  const realParent = realpathSync(parent);
+  authorizeDirectory?.(realParent);
+  const realCwd = realpathSync(cwd);
+  const relCwd = relative(realpathSync(root), realCwd);
   // Don't leak the user's prompt into Git refs or directory names.
   const slug = randomUUID().slice(0, 12);
   const branch = `pier/${slug}`;
-  const path = join(realpathSync(parent), slug);
+  const path = join(realParent, slug);
   git(root, 'worktree', 'add', '-b', branch, path, baseCommit);
+  const targetCwd =
+    relCwd && !relCwd.startsWith('..') && existsSync(join(path, relCwd))
+      ? join(path, relCwd)
+      : path;
   return {
-    cwd: path,
+    cwd: targetCwd,
     worktree: {
       managed: true,
       path,

@@ -148,11 +148,17 @@ export function PluginManager({ api }: { api: PierClient }) {
     const action = p.installed ? pick('卸载', 'Uninstall') : pick('安装', 'Install');
     const cliReady = Boolean(p.cliOnly && isInstalled(p) && !p.issue);
     const conflictIds = !p.installed ? (p.conflictingInstalledIds ?? []) : [];
-    const conflictNames = conflictIds.map((id) => {
-      const target = plugins.find((item) => item.id === id);
+    const conflictEntries = conflictIds.map((id) => plugins.find((item) => item.id === id));
+    const conflictNames = conflictIds.map((id, idx) => {
+      const target = conflictEntries[idx];
       return target?.display?.name ?? target?.name ?? id;
     });
+    const unmanagedConflictNames = conflictIds.flatMap((id, idx) => {
+      const target = conflictEntries[idx];
+      return target && !target.managed ? [conflictNames[idx]] : [];
+    });
     const hasConflict = conflictNames.length > 0;
+    const hasUnmanagedConflict = unmanagedConflictNames.length > 0;
     return (
       <li key={p.id} data-testid={'plugin-' + p.id} className="plugin-item">
         <div className="plugin-summary">
@@ -234,31 +240,37 @@ export function PluginManager({ api }: { api: PierClient }) {
             ) : (
               <>
                 <span>
-                  {hasConflict
+                  {hasUnmanagedConflict
                     ? isEn
-                      ? `Installing ${name} will disable conflicting plugin (${conflictNames.join(', ')}). Existing data stays intact so you can switch back anytime without loss. Takes effect after restart.`
-                      : `安装 ${name} 将停用互斥的旧插件（${conflictNames.join('、')}）。原有数据完整保留、不受影响，随时可无损切回。重启服务后生效。`
-                    : isEn
-                      ? action + ' ' + name + ' for this workspace? Requires a restart.'
-                      : '确定为当前工作区' + action + ' ' + name + '？重启服务后生效。'}
+                      ? `Cannot switch automatically: ${unmanagedConflictNames.join(', ')} is managed externally. Remove it from its external configuration first, then install ${name}.`
+                      : `无法自动切换：冲突插件（${unmanagedConflictNames.join('、')}）由外部配置管理，请先通过原配置移除后再安装 ${name}。`
+                    : hasConflict
+                      ? isEn
+                        ? `Installing ${name} will disable conflicting plugin (${conflictNames.join(', ')}). Existing data stays intact so you can switch back anytime without loss. Takes effect after restart.`
+                        : `安装 ${name} 将停用互斥的旧插件（${conflictNames.join('、')}）。原有数据完整保留、不受影响，随时可无损切回。重启服务后生效。`
+                      : isEn
+                        ? action + ' ' + name + ' for this workspace? Requires a restart.'
+                        : '确定为当前工作区' + action + ' ' + name + '？重启服务后生效。'}
                 </span>
                 <div className="plugin-actions">
                   <button className="btn" type="button" onClick={() => setConfirming(undefined)}>
                     {isEn ? 'Cancel' : '取消'}
                   </button>
-                  <button
-                    className="btn btn-primary"
-                    type="button"
-                    onClick={() => change.mutate({ plugin: p, replaceConflicts: hasConflict })}
-                  >
-                    {hasConflict
-                      ? isEn
-                        ? 'Confirm switch & install'
-                        : '确认切换并安装'
-                      : isEn
-                        ? 'Confirm ' + action.toLowerCase()
-                        : '确认' + action}
-                  </button>
+                  {!hasUnmanagedConflict && (
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      onClick={() => change.mutate({ plugin: p, replaceConflicts: hasConflict })}
+                    >
+                      {hasConflict
+                        ? isEn
+                          ? 'Confirm switch & install'
+                          : '确认切换并安装'
+                        : isEn
+                          ? 'Confirm ' + action.toLowerCase()
+                          : '确认' + action}
+                    </button>
+                  )}
                 </div>
               </>
             )}

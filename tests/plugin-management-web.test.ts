@@ -340,5 +340,39 @@ test(
         await server.close();
       }
     }
+
+    // Step 3: When a conflicting plugin is loaded externally via PIER_PLUGINS, UI blocks auto-switch.
+    {
+      const envState = await mkdtemp(join(tmpdir(), 'pier-plugin-web-unmanaged-'));
+      t.after(() => rm(envState, { recursive: true, force: true }));
+      const journal = new SendJournal(envState);
+      const server = buildServer({
+        journal,
+        service: new PierService([], () => true),
+        webRoot: resolve('apps/web/dist'),
+        ...(await loadPluginHost(envState, { PIER_PLUGINS: resolve('plugins/matters') })),
+      });
+      const page = await browser.newPage({ locale: 'zh-CN' });
+      page.setDefaultTimeout(8000);
+      try {
+        const base = await server.listen({ host: '127.0.0.1', port: 0 });
+        await page.goto(base + '/?view=plugins#token=' + encodeURIComponent(journal.token));
+        const manager = page.getByRole('main', { name: '插件管理' });
+        await manager.waitFor();
+        const nextRow = manager.getByTestId('plugin-matters-next');
+        await nextRow.getByText('与 Matters 互斥', { exact: true }).waitFor();
+        await nextRow.getByRole('button', { name: '安装', exact: true }).click();
+        const confirmBox = nextRow.getByTestId('plugin-conflict-confirm');
+        await confirmBox.waitFor();
+        assert.match((await confirmBox.textContent()) ?? '', /由外部配置管理/);
+        assert.equal(
+          await confirmBox.getByRole('button', { name: '确认切换并安装', exact: true }).count(),
+          0,
+        );
+      } finally {
+        await page.close();
+        await server.close();
+      }
+    }
   },
 );

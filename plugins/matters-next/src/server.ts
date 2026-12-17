@@ -64,15 +64,31 @@ export async function registerMattersServer(
   await grouping.recover();
   await engine.recover();
   const change = () => host.notifyWorkspaceChange();
+  function assertLocalCoordinator(session: { device?: { id: string; online?: boolean } }) {
+    if (session.device) {
+      throw new PierError(
+        'invalid_supervisor',
+        '暂不支持将远端设备会话设为事项主控，请使用本机会话担任主控（远端会话仍可作为执行子会话）。',
+        409,
+      );
+    }
+  }
+  async function assertLocalDeviceId(deviceId?: string) {
+    if (!deviceId) return;
+    const local = (await host.listDevices()).find((device) => device.local)?.id;
+    if (deviceId !== local) {
+      throw new PierError(
+        'invalid_supervisor',
+        '暂不支持在远端设备上创建事项主控，请使用本机会话担任主控（远端会话仍可作为执行子会话）。',
+        409,
+      );
+    }
+  }
   async function supervisor(matterId: string, id: string) {
     store.requireSupervisor(matterId, id);
     const lead = await host.readSessionConfiguration(id);
-    if (
-      lead.session.id !== id ||
-      lead.session.pierMcp === 'read' ||
-      lead.session.device?.online === false
-    )
-      throw new PierError('invalid_supervisor', '主控不可用或仅有只读权限。', 409);
+    if (lead.session.id !== id || lead.session.pierMcp === 'read' || lead.session.device)
+      throw new PierError('invalid_supervisor', '主控须为本机可写会话。', 409);
     return lead;
   }
   function attach(
@@ -129,6 +145,11 @@ export async function registerMattersServer(
     if (host.getRequestPrincipal(request)?.role === 'user')
       throw new PierError('forbidden', '仅管理员可创建事项会话。', 403);
     store.requireMatter(context.matterId);
+    if (context.role === 'coordinator') {
+      const reqDeviceId = (request as { body?: { deviceId?: unknown } } | undefined)?.body
+        ?.deviceId;
+      if (typeof reqDeviceId === 'string') await assertLocalDeviceId(reqDeviceId);
+    }
     if (context.supervisorSessionId)
       await supervisor(context.matterId, context.supervisorSessionId);
     return collaborationPrompt(text, context);
@@ -268,9 +289,13 @@ export async function registerMattersServer(
   async function bootstrap(input: z.infer<typeof bootstrapSchema>, request: unknown) {
     let coordinatorSessionId = input.coordinatorSessionId;
     if (coordinatorSessionId) {
-      await host.readSessionConfiguration(coordinatorSessionId);
+      const { session } = await host.readSessionConfiguration(coordinatorSessionId);
+      assertLocalCoordinator(session);
       if (store.getBinding(coordinatorSessionId))
         throw new PierError('session_assigned', '该会话已归属其他事项。', 409);
+    }
+    if (input.prompt && input.deviceId) {
+      await assertLocalDeviceId(input.deviceId);
     }
     const { matter, memory, binding } = store.transaction(() => {
       const matter = store.createMatter(input);
@@ -323,6 +348,9 @@ export async function registerMattersServer(
   async function dispatch(input: z.infer<typeof dispatchSchema>, request: unknown) {
     const { matterId, supervisorSessionId, mode = 'work' } = input;
     const lead = await supervisor(matterId, supervisorSessionId);
+    if (input.childRole === 'coordinator' && input.deviceId) {
+      await assertLocalDeviceId(input.deviceId);
+    }
     const settings = store.settings();
     const restrictedMcp = !!host.getTrustedCallerSession?.(request);
     const agent = input.agent ?? settings.dispatchProfiles[mode]?.agent ?? lead.session.agent;
@@ -436,6 +464,7 @@ export async function registerMattersServer(
       forbidden();
     if (intake?.undoneAt || intake?.lockedStandalone)
       throw new PierError('collaboration_revoked', '该对话已退出自动协作。', 403);
+    if (caller.access === 'read' && req.method !== 'GET') forbidden();
     const path = req.method + ' ' + req.routeOptions.url?.slice(('/api' + root).length);
     const { id } = req.params as Route['Params'];
     const query = req.query as Route['Querystring'];
@@ -487,12 +516,19 @@ export async function registerMattersServer(
       case 'POST /dispatch':
       case 'POST /delegations':
         if (!lead || body.matterId !== matterId || body.deviceId) forbidden();
-        if (
-          path === 'POST /delegations' &&
-          (typeof body.childSessionId !== 'string' ||
-            store.getBinding(body.childSessionId)?.matterId !== matterId)
-        )
-          forbidden();
+        if (path === 'POST /delegations') {
+          const target =
+            typeof body.childSessionId === 'string'
+              ? store.getBinding(body.childSessionId)
+              : undefined;
+          if (
+            !target ||
+            target.matterId !== matterId ||
+            target.contextMode !== 'collaborate' ||
+            target.workState !== 'active'
+          )
+            forbidden();
+        }
         body.supervisorSessionId = self;
         return;
       case 'POST /delegations/:id/review': {
@@ -611,7 +647,8 @@ export async function registerMattersServer(
     );
     api.post<Route>(root + '/sessions/:id/assign', async ({ params, body }) => {
       const input = parse(assignSchema, body);
-      await host.readSessionConfiguration(params.id);
+      const { session } = await host.readSessionConfiguration(params.id);
+      if (input.role === 'coordinator') assertLocalCoordinator(session);
       return { binding: store.assign(params.id, input) };
     });
     api.delete<Route>(root + '/sessions/:id/assign', async ({ params }) => {

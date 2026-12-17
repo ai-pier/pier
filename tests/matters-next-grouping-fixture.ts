@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { TestContext } from 'node:test';
+import { projectPolicy } from '../apps/daemon/src/config.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -29,7 +30,10 @@ function git(cwd: string, ...args: string[]) {
 type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 // Only the native source is simulated. Requests pass through the real daemon and plugin registry.
-export async function groupingFixture(t: TestContext) {
+export async function groupingFixture(
+  t: TestContext,
+  options: { allowedDirs?: (state: string, repo: string, otherRepo: string) => string[] } = {},
+) {
   const state = realpathSync(mkdtempSync(join(tmpdir(), 'pier-grouping-')));
   const repo = join(state, 'a', 'demo');
   const otherRepo = join(state, 'b', 'demo');
@@ -173,7 +177,10 @@ export async function groupingFixture(t: TestContext) {
         },
       }),
     );
-    service = new PierService([{ adapter, source: state }], () => true);
+    const allow = options.allowedDirs
+      ? projectPolicy(options.allowedDirs(state, repo, otherRepo))
+      : () => true;
+    service = new PierService([{ adapter, source: state }], allow);
     server = buildServer({
       journal,
       service,
@@ -225,12 +232,19 @@ export async function groupingFixture(t: TestContext) {
     assert.equal(response.statusCode, status, method + ' ' + path + ' ' + response.body);
     return status >= 400 ? response.json().error : response.json();
   }
-  async function create(cwd = repo, text = 'question', mode = 'auto', requestId = randomUUID()) {
+  async function create(
+    cwd = repo,
+    text = 'question',
+    mode = 'auto',
+    requestId = randomUUID(),
+    extra?: { pierMcp?: 'read' | 'read-write'; settings?: { permissionMode?: string } },
+  ) {
     const receipt = await call('POST', '/api/sessions', {
       requestId,
       agent: 'codex',
       text,
       cwd,
+      ...extra,
       pluginData: { 'matters-next': { mode } },
     });
     return String(receipt.sessionId);

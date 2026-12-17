@@ -50,6 +50,7 @@ function createFakeWorkspace(defaultCwd: string) {
   let publish: ((change: NativeChange) => void) | undefined;
   let failNextDetailFor: string | null = null;
   let failNextCreatedDetail = false;
+  let failNextCreate = false;
   let seq = 1;
 
   function addSession(opts: {
@@ -82,6 +83,7 @@ function createFakeWorkspace(defaultCwd: string) {
   const adapter: Adapter = {
     agent: 'codex',
     supportsPierMcp: true,
+    supportsImageInput: true,
     async permissionModes() {
       return [
         { id: 'full-access', label: '完全访问', description: '可直接读写' },
@@ -112,6 +114,10 @@ function createFakeWorkspace(defaultCwd: string) {
       };
     },
     async create(cwd, text, _images, _settings, context) {
+      if (failNextCreate) {
+        failNextCreate = false;
+        throw new PierError('fixture_create_failed', '创建失败模拟', 502);
+      }
       const nativeId = randomUUID();
       createdCalls.push({ cwd, text, requestId: context?.requestId });
       const now = new Date(Date.now() + seq++ * 1000).toISOString();
@@ -194,6 +200,9 @@ function createFakeWorkspace(defaultCwd: string) {
     addSession,
     setFailNextCreatedDetail(flag: boolean) {
       failNextCreatedDetail = flag;
+    },
+    setFailNextCreate(flag: boolean) {
+      failNextCreate = flag;
     },
     emitIdle(nativeId: string) {
       publish?.({ nativeId, scope: 'messages' });
@@ -1143,6 +1152,57 @@ test(
     assert.match((await banner.textContent()) ?? '', /Isolated Matter B/);
     assert.match((await banner.textContent()) ?? '', /仅归类/);
     assert.doesNotMatch((await banner.textContent()) ?? '', /已验收/);
+
+    // 9. Unsent Home Composer draft (text + @mention + image) survives navigating to another session and returning,
+    //    editing after a failed submit invalidates the stale snapshot, and submitting clears the draft cleanly
+    await page.getByTestId('sidebar-new-chat').click();
+    await home.waitFor();
+    await home.getByTestId('new-session-cwd-input').fill(projectDir);
+    await promptInput.click();
+    await promptInput.fill('首次提交会失败的旧草稿');
+    fake.setFailNextCreate(true);
+    await home.getByTestId('home-send').click();
+    await home.getByRole('alert').filter({ hasText: '创建失败模拟' }).waitFor();
+    // Edit draft after failure -> stale pendingCreation must be invalidated so returning keeps the new text
+    await promptInput.click();
+    await promptInput.fill('跨会话切换后仍应保留的首页草稿');
+    await home.getByTestId('new-session-mention-btn').click();
+    await page.getByTestId('mention-popover').getByText('主控 A').click();
+    await home.locator('input[type="file"]').setInputFiles({
+      name: 'draft-shot.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    });
+    await home.locator('.new-session-photos').getByText('draft-shot.png').waitFor();
+    // Navigate away to an existing session (unmounting Home Composer)
+    await page.locator(`[data-testid="session-row"][data-session-id="${leadBId}"]`).click();
+    await page.getByTestId('thread-title').filter({ hasText: '主控 B' }).waitFor();
+    assert.equal(await page.getByTestId('home-composer').count(), 0);
+    // Return via ＋ 新对话 -> edited text (not stale failed text), @mention chip, and image are all preserved
+    await page.getByTestId('sidebar-new-chat').click();
+    await home.waitFor();
+    assert.match(await editorValue(promptInput), /跨会话切换后仍应保留的首页草稿/);
+    assert.doesNotMatch(await editorValue(promptInput), /首次提交会失败的旧草稿/);
+    await home.locator('.mention-chip').filter({ hasText: '主控 A' }).waitFor();
+    await home.locator('.new-session-photos').getByText('draft-shot.png').waitFor();
+    // Submitting sends preserved text, @mention, and image, then clears the draft cleanly
+    const draftCreateReq = page.waitForRequest(
+      (req) => req.method() === 'POST' && req.url().endsWith('/api/sessions'),
+    );
+    await home.getByTestId('home-send').click();
+    const draftBody = (await draftCreateReq).postDataJSON();
+    assert.match(draftBody.text, /跨会话切换后仍应保留的首页草稿/);
+    assert.equal(draftBody.mentions?.length, 1);
+    assert.equal(draftBody.images?.length, 1);
+    await page.getByTestId('transcript').waitFor();
+    await page.getByTestId('sidebar-new-chat').click();
+    await home.waitFor();
+    assert.equal(await editorValue(promptInput), '');
+    assert.equal(await home.locator('.mention-chip').count(), 0);
+    assert.equal(await home.locator('.new-session-photos').count(), 0);
 
     assert.deepEqual(pageErrors, [], 'zero uncaught page errors');
   },

@@ -111,6 +111,7 @@ export interface Delegation extends CreateDelegation {
   resultRev: number;
   resultTurnId?: string;
   reviewedResultRev: number;
+  reviewedResultTurnId?: string;
   reviewRev: number;
   pendingCallback: boolean;
   callbackRequestId?: string;

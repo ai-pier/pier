@@ -243,12 +243,17 @@ export class MattersWebStore {
   }
 
   getActiveCoordinators(matterId: string): Binding[] {
-    return this.state.bindings.filter(
-      (b) =>
-        b.matterId === matterId &&
-        b.role === 'coordinator' &&
-        b.contextMode === 'collaborate' &&
-        b.workState === 'active',
-    );
+    const live = new Map(this.host.getState().sessions.map((s) => [s.id, s]));
+    return this.state.bindings.filter((b) => {
+      if (
+        b.matterId !== matterId ||
+        b.role !== 'coordinator' ||
+        b.contextMode !== 'collaborate' ||
+        b.workState !== 'active'
+      )
+        return false;
+      const session = live.get(b.sessionId);
+      return !session?.device && session?.pierMcp !== 'read';
+    });
   }
 }

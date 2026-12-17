@@ -35,6 +35,7 @@ export async function resolveDispatch(
     } catch {
       throw new PierError('invalid_directory', '工作目录不存在或不可访问。');
     }
+    host.authorizeDirectory?.(cwd);
   }
 
   // Providers belong to a runtime on one device, and effort belongs to a model.
@@ -98,6 +99,7 @@ export async function resolveDispatch(
     worktreeBase,
     readOnly,
     remote: Boolean(deviceId),
+    authorizeDirectory: host.authorizeDirectory,
   });
   return { agent, deviceId, settings: reply, pierMcp, ...checkout };
 }

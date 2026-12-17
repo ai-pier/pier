@@ -330,12 +330,14 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
       });
     }
 
-    // Compare the proposed manifest, including installs pending restart. Only persist it once.
-    const installedConflicts = (target: PluginManagementEntry) =>
-      plugins.filter((p) => p.installed && pluginsConflict(target, p));
+    // Compare the proposed manifest, including installs pending restart and externally loaded active plugins.
+    const conflictingEntries = (target: PluginManagementEntry) =>
+      plugins.filter(
+        (p) => (p.installed || (p.active && !p.managed)) && pluginsConflict(target, p),
+      );
     if (change?.action === 'install') {
       const target = plugins.find((p) => p.id === change.id)!;
-      const conflicts = installedConflicts(target);
+      const conflicts = conflictingEntries(target);
       if (conflicts.length && change.replaceConflicts !== true) {
         throw new PierError(
           'plugin_conflict',
@@ -343,15 +345,23 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
           409,
         );
       }
+      const unmanaged = conflicts.filter((p) => !p.managed);
+      if (unmanaged.length) {
+        throw new PierError(
+          'plugin_unavailable',
+          `冲突插件 ${unmanaged.map((p) => p.id).join(', ')} 由外部配置管理，请先通过原配置移除后再安装 ${target.id}。`,
+          409,
+        );
+      }
       for (const conflict of conflicts) {
-        const entry = registered.get(conflict.id)!;
-        entries.splice(entries.indexOf(entry), 1);
+        const entry = registered.get(conflict.id);
+        if (entry) entries.splice(entries.indexOf(entry), 1);
         conflict.installed = false;
         if (conflict.cliOnly) conflict.active = false;
       }
     }
     for (const plugin of plugins) {
-      const conflicts = installedConflicts(plugin);
+      const conflicts = conflictingEntries(plugin);
       if (conflicts.length) plugin.conflictingInstalledIds = conflicts.map((p) => p.id);
     }
 

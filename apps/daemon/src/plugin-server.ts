@@ -468,7 +468,8 @@ export function pluginServer(
           (!principal || (principal.role !== 'admin' && userEnabledPlugins.size === 0))
         )
           requireAdmin(req);
-        const access = mode(req.query.access);
+        const requestedAccess = mode(req.query.access);
+        const access: PierMcpAccess = caller?.access === 'read' ? 'read' : requestedAccess;
         return [...tools.values()]
           .filter((t) =>
             caller
@@ -483,10 +484,11 @@ export function pluginServer(
         { bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000 },
         async (req) => {
           const name = req.params.toolName;
-          const access = mode(req.query.access);
+          const requestedAccess = mode(req.query.access);
           const builtin = Object.hasOwn(agentToolInputs, name);
           const plugin = tools.get(name);
           const caller = bindings.getTrustedCallerSession(req);
+          const access: PierMcpAccess = caller?.access === 'read' ? 'read' : requestedAccess;
           if (caller && plugin?.pluginId !== caller.restrictedPluginId)
             throw new PierError('forbidden', '该工具不属于当前会话。', 403);
           if (!builtin && !plugin) throw new PierError('not_found', 'Tool not registered', 404);

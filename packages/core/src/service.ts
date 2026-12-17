@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type {
@@ -272,6 +273,19 @@ export class PierService {
     if (!this.visible({ cwd })) return notFound();
   }
 
+  authorizeDirectory(cwd: string) {
+    if (!isAbsolute(cwd))
+      throw new PierError('invalid_directory', '请输入工作目录的绝对路径。', 400);
+    let directory: string;
+    try {
+      directory = realpathSync(cwd);
+      if (!statSync(directory).isDirectory()) throw new Error('not a directory');
+    } catch {
+      throw new PierError('invalid_directory', '工作目录不存在或不可访问。', 400);
+    }
+    if (!this.visible({ cwd: directory })) return notFound();
+  }
+
   async read(id: string, options?: DetailReadOptions): Promise<Detail> {
     if (options?.recentTurns !== undefined) checkHistoryTurns(options.recentTurns);
     const { adapter, nativeId } = await this.authorize(id);
@@ -283,10 +297,12 @@ export class PierService {
 
   async readObserved(id: string, request: HistoryObservationRequest) {
     const { adapter, nativeId } = await this.authorize(id);
-    const observation: NativeObservation = await mcpScope.run({ nativeId, sessionId: id }, async () =>
-      adapter.readObserved
-        ? adapter.readObserved(nativeId, request)
-        : { detail: await adapter.read(nativeId) },
+    const observation: NativeObservation = await mcpScope.run(
+      { nativeId, sessionId: id },
+      async () =>
+        adapter.readObserved
+          ? adapter.readObserved(nativeId, request)
+          : { detail: await adapter.read(nativeId) },
     );
     return { ...observation, detail: this.scopedDetail(id, adapter, nativeId, observation.detail) };
   }

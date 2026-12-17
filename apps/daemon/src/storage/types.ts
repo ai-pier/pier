@@ -155,7 +155,7 @@ export interface DevicesStorage {
 export interface JournalStorage {
   readonly sessionCredentials: Pick<
     import('../journal.ts').SessionMcpCredentials,
-    'resolve' | 'readCreatedSessionId'
+    'resolve' | 'readCreatedSessionId' | 'isRestrictedSession'
   >;
   readonly token: string;
   readonly directory: string;

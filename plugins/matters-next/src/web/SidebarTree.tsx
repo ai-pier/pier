@@ -185,26 +185,30 @@ export function buildSessionMenuItems({
     }
   }
 
+  const isRemote = Boolean(session.device);
+
   if (!binding) {
     const items: SidebarSessionMenuItem[] = [];
     if (activeMatters.length > 0) {
-      items.push({
-        id: 'mn-assign-lead',
-        label: isEn ? 'Join matter as lead' : '加入事项并设为「主控」',
-        icon: 'star',
-        children: activeMatters.map((m) => ({
-          id: `mn-assign-lead-${m.id}`,
-          label: m.title,
-          onSelect: () =>
-            void run(() =>
-              store.api.assignSession(session.id, {
-                matterId: m.id,
-                role: 'coordinator',
-                contextMode: 'collaborate',
-              }),
-            ),
-        })),
-      });
+      if (!isRemote) {
+        items.push({
+          id: 'mn-assign-lead',
+          label: isEn ? 'Join matter as lead' : '加入事项并设为「主控」',
+          icon: 'star',
+          children: activeMatters.map((m) => ({
+            id: `mn-assign-lead-${m.id}`,
+            label: m.title,
+            onSelect: () =>
+              void run(() =>
+                store.api.assignSession(session.id, {
+                  matterId: m.id,
+                  role: 'coordinator',
+                  contextMode: 'collaborate',
+                }),
+              ),
+          })),
+        });
+      }
       items.push({
         id: 'mn-assign-file',
         label: isEn ? 'File into matter' : '加入事项（仅归类）',
@@ -223,13 +227,15 @@ export function buildSessionMenuItems({
         })),
       });
     }
-    items.push({
-      id: 'mn-create-from-session',
-      label: isEn ? 'New matter with this as lead' : '以此对话新建事项（主控）',
-      icon: 'folder',
-      dividerBefore: items.length > 0,
-      onSelect: () => store.openCreateMatter({ coordinatorSessionId: session.id }),
-    });
+    if (!isRemote) {
+      items.push({
+        id: 'mn-create-from-session',
+        label: isEn ? 'New matter with this as lead' : '以此对话新建事项（主控）',
+        icon: 'folder',
+        dividerBefore: items.length > 0,
+        onSelect: () => store.openCreateMatter({ coordinatorSessionId: session.id }),
+      });
+    }
     return items;
   }
 
@@ -251,19 +257,21 @@ export function buildSessionMenuItems({
 
   if (!openDel) {
     if (binding.role !== 'coordinator') {
-      items.push({
-        id: 'mn-promote-lead',
-        label: isEn ? 'Promote to lead' : '设为「主控」',
-        icon: 'star',
-        onSelect: () =>
-          void run(() =>
-            store.api.assignSession(session.id, {
-              matterId: binding.matterId,
-              role: 'coordinator',
-              contextMode: 'collaborate',
-            }),
-          ),
-      });
+      if (!isRemote) {
+        items.push({
+          id: 'mn-promote-lead',
+          label: isEn ? 'Promote to lead' : '设为「主控」',
+          icon: 'star',
+          onSelect: () =>
+            void run(() =>
+              store.api.assignSession(session.id, {
+                matterId: binding.matterId,
+                role: 'coordinator',
+                contextMode: 'collaborate',
+              }),
+            ),
+        });
+      }
     } else {
       items.push({
         id: 'mn-set-filed',

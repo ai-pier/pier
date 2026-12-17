@@ -14,7 +14,12 @@ import type {
   SessionShare,
   ShareMode,
 } from '@ai-pier/core';
-import { isPermissionModeWithinCeiling, PierError, shareIdPattern } from '@ai-pier/core';
+import {
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
+  PierError,
+  shareIdPattern,
+} from '@ai-pier/core';
 import { accessTokenKey, pierDatabase, requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
   ACCESS_LINK_LIFETIME_MS,
@@ -119,8 +124,8 @@ export class SessionMcpCredentials {
     if (!TOKEN_43_REGEX.test(credential)) return;
     const entry = this.digests.get(hashSecret(credential));
     if (!entry) return;
-    const { requestId, sessionId, restrictedPluginId } = entry;
-    return { requestId, sessionId, restrictedPluginId };
+    const { requestId, sessionId, restrictedPluginId, access } = entry;
+    return { requestId, sessionId, restrictedPluginId, access: access ?? 'read-write' };
   }
 
   readCreatedSessionId(pluginId: string, requestId: string) {
@@ -128,15 +133,24 @@ export class SessionMcpCredentials {
     return entry?.restrictedPluginId === pluginId ? entry.sessionId : undefined;
   }
 
+  isRestrictedSession(sessionId: string) {
+    return this.sessions.has(sessionId);
+  }
+
   // Called only after claiming the operation. Forks inherit the restriction, never
   // the original credential. A native ID may arrive before the first turn settles.
   async create(requestId: string, scope: JournalDispatchScope, send: () => Promise<Receipt>) {
-    const restrictedPluginId =
-      scope.restrictedPluginId ??
-      (scope.sourceSession && this.sessions.get(scope.sourceSession)?.restrictedPluginId);
+    const parent = scope.sourceSession ? this.sessions.get(scope.sourceSession) : undefined;
+    const restrictedPluginId = scope.restrictedPluginId ?? parent?.restrictedPluginId;
     if (!restrictedPluginId) return send();
+    const access: PierMcpAccess =
+      scope.pierMcp === 'read' ||
+      parent?.access === 'read' ||
+      isReadOnlyPermissionMode(scope.settings?.permissionMode)
+        ? 'read'
+        : 'read-write';
     const key = 'mcp-session:' + requestId;
-    const entry: SessionCredentialRecord = { requestId, restrictedPluginId };
+    const entry: SessionCredentialRecord = { requestId, restrictedPluginId, access };
     await this.write(key, JSON.stringify(entry));
     this.index(entry);
     try {
@@ -169,7 +183,9 @@ export class SessionMcpCredentials {
         )
           throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
         const credential = this.credential(entry.requestId);
-        const servers = provider.servers(access, {
+        const effectiveAccess: PierMcpAccess =
+          entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
+        const servers = provider.servers(effectiveAccess, {
           ...scope,
           restrictedPluginId: entry.restrictedPluginId,
         });
@@ -191,8 +207,10 @@ export class SessionMcpCredentials {
         if ((existing && existing !== entry) || (entry?.source && existing !== entry))
           throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
         if (!entry) return provider.remember(nativeId, access, scope);
-        // Never retain a generic workspace grant for a restricted session.
-        Object.assign(entry, { source, nativeId, access });
+        // Never retain a generic workspace grant or widen a read-only ceiling for a restricted session.
+        const effectiveAccess: PierMcpAccess =
+          entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
+        Object.assign(entry, { source, nativeId, access: effectiveAccess });
         this.index(entry);
       },
     };

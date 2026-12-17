@@ -73,8 +73,9 @@ export function HomeContextPillSlot({
 
   const current = useMemo(() => extractCreationPayload(pluginData), [pluginData]);
   const mode = (pluginData['matters-next'] as { mode?: string } | undefined)?.mode;
+  const isRemoteTarget = Boolean(context.deviceId);
   const canAutoGroup =
-    !context.deviceId &&
+    !isRemoteTarget &&
     supportsIntake(context.agent) &&
     context.supportsPierMcp &&
     snap.settings?.autoGroupEnabled;
@@ -123,6 +124,30 @@ export function HomeContextPillSlot({
   const lastWrittenGoalRef = useRef<string | undefined>(current?.goal);
   const derivedGoal = useMemo(() => deriveGoalFromText(text), [text]);
   const isDelegated = Boolean(current?.matterId && current.supervisorSessionId);
+
+  // Leads must run on this host; switching target device to remote downgrades coordinator to worker/filed.
+  useEffect(() => {
+    if (busy || !isRemoteTarget || !current?.matterId || current.role !== 'coordinator') return;
+    const coords = store.getActiveCoordinators(current.matterId);
+    if (coords.length > 0) {
+      const derived = derivedGoal || undefined;
+      setPluginData({
+        matterId: current.matterId,
+        role: 'member',
+        contextMode: 'collaborate',
+        supervisorSessionId: coords[0].sessionId,
+        ...(derived && { goal: derived }),
+      } satisfies Creation);
+      enableMcp();
+    } else {
+      setPluginData({
+        matterId: current.matterId,
+        role: 'member',
+        contextMode: 'organize',
+      } satisfies Creation);
+      disableMcp?.();
+    }
+  }, [busy, isRemoteTarget, current, store, derivedGoal, setPluginData, enableMcp, disableMcp]);
   useEffect(() => {
     const incomingGoal = current?.goal ?? '';
     const externalGoalSeeded = Boolean(incomingGoal && incomingGoal !== lastWrittenGoalRef.current);
@@ -246,6 +271,15 @@ export function HomeContextPillSlot({
       setGoalDraft('');
       prevTargetKeyRef.current = `${matterId}:`;
       lastWrittenGoalRef.current = undefined;
+      if (isRemoteTarget) {
+        setPluginData({
+          matterId,
+          role: 'member',
+          contextMode: 'organize',
+        } satisfies Creation);
+        disableMcp?.();
+        return;
+      }
       setPluginData({
         matterId,
         role: 'coordinator',
@@ -393,7 +427,12 @@ export function HomeContextPillSlot({
                     aria-checked={active}
                     className={'mn-pop-opt' + (active ? ' is-active' : '')}
                     data-testid={`mn-scope-matter-${matter.id}`}
-                    onClick={() => pickMatter(matter.id, coords.length ? 'worker' : 'coordinator')}
+                    onClick={() =>
+                      pickMatter(
+                        matter.id,
+                        coords.length ? 'worker' : isRemoteTarget ? 'organize' : 'coordinator',
+                      )
+                    }
                   >
                     <strong>{matter.title}</strong>
                     {matter.summary && <small>{matter.summary}</small>}
@@ -411,6 +450,14 @@ export function HomeContextPillSlot({
                 <div className="mn-seg-row">
                   <button
                     type="button"
+                    disabled={isRemoteTarget}
+                    title={
+                      isRemoteTarget
+                        ? isEn
+                          ? 'Leads must run on this host; remote devices can run execution or filed chats'
+                          : '主控仅支持本机会话，远端设备可作为干活对话或仅归类'
+                        : undefined
+                    }
                     className={current.role === 'coordinator' ? 'is-active' : ''}
                     onClick={() => pickMatter(current.matterId!, 'coordinator')}
                   >

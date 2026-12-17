@@ -1055,7 +1055,14 @@ export function buildServer({
   const creationHooks: Array<{ pluginId: string; hook: SessionCreationHook }> = [];
   function localCreation(
     req: FastifyRequest,
-    input: { agent: Agent; cwd: string; text: string; requestId: string },
+    input: {
+      agent: Agent;
+      cwd: string;
+      text: string;
+      requestId: string;
+      pierMcp?: PierMcpAccess;
+      settings?: ReplySettings;
+    },
     pluginData?: Record<string, unknown>,
   ) {
     if (
@@ -1066,11 +1073,23 @@ export function buildServer({
     )
       return;
     let result: { text: string; restrictedPluginId: string; pierMcp: PierMcpAccess } | undefined;
+    const readOnly =
+      input.pierMcp === 'read' || isReadOnlyPermissionMode(input.settings?.permissionMode);
     for (const { pluginId, hook } of creationHooks) {
-      const contribution = hook({ ...input, pluginData });
+      const contribution = hook({
+        requestId: input.requestId,
+        agent: input.agent,
+        cwd: input.cwd,
+        text: input.text,
+        pluginData,
+      });
       if (!contribution?.restrictedMcp) continue;
       if (result) throw new PierError('plugin_conflict', '会话只能启用一个受限插件。', 409);
-      result = { text: contribution.text, restrictedPluginId: pluginId, pierMcp: 'read-write' };
+      result = {
+        text: contribution.text,
+        restrictedPluginId: pluginId,
+        pierMcp: readOnly ? 'read' : 'read-write',
+      };
     }
     return result;
   }
@@ -1354,6 +1373,9 @@ export function buildServer({
     },
     listRuntimeRoots() {
       return service.runtimeRoots();
+    },
+    authorizeDirectory(cwd) {
+      service.authorizeDirectory(cwd);
     },
     onEvent(listener) {
       return events.subscribe(({ cwd, event }) => {
@@ -1990,13 +2012,18 @@ export function buildServer({
         input.pluginData,
         input.request,
       );
+      const restrictedAccess: PierMcpAccess | undefined = restricted
+        ? input.pierMcp === 'read' || isReadOnlyPermissionMode(input.settings?.permissionMode)
+          ? 'read'
+          : 'read-write'
+        : input.pierMcp;
       const creationPayload = {
         agent: input.agent,
         cwd: input.cwd,
         text,
         requestId: input.requestId,
-        ...(input.pierMcp && { pierMcp: input.pierMcp }),
-        ...(restricted && { pierMcp: 'read-write' as const, restrictedPluginId: pluginId }),
+        ...(restrictedAccess && { pierMcp: restrictedAccess }),
+        ...(restricted && { restrictedPluginId: pluginId }),
         ...(input.settings && { settings: input.settings }),
       };
       const receipt = isTargetRemote
@@ -3365,20 +3392,22 @@ export function buildServer({
         }
         const localDeviceId = hub?.store.id ?? hostname();
         const isTargetRemote = deviceId !== localDeviceId;
-        const resolvedMentions = mentions?.length
-          ? await resolveAndFormatMentions({
-              text: creation.text,
-              mentions,
-              receiverDeviceId: isTargetRemote ? deviceId : undefined,
-              receiverHasMcp: !!creation.pierMcp,
-              service,
-              directory,
-              authorizeMention:
-                principal?.role === 'user'
-                  ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
-                  : undefined,
-            })
-          : undefined;
+        const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
+          mentions?.length
+            ? await resolveAndFormatMentions({
+                text: creation.text,
+                mentions,
+                receiverDeviceId: isTargetRemote ? deviceId : undefined,
+                receiverHasMcp,
+                service,
+                directory,
+                authorizeMention:
+                  principal?.role === 'user'
+                    ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
+                    : undefined,
+              })
+            : undefined;
+        const resolvedMentions = await resolveWorkspaceMentions(!!creation.pierMcp);
         const withMentions = resolvedMentions ? resolvedMentions.text : creation.text;
         const contributedText = await applyCreatePromptContributors(
           withMentions,
@@ -3386,11 +3415,25 @@ export function buildServer({
           pluginData,
           req,
         );
+        const restricted = !isTargetRemote
+          ? localCreation(req, { ...creation, text: contributedText }, pluginData)
+          : undefined;
+        let finalText = restricted?.text ?? contributedText;
+        if (restricted?.restrictedPluginId && mentions?.length && creation.pierMcp) {
+          const suffix = restricted.text.slice(contributedText.length);
+          const resolvedRestricted = await resolveWorkspaceMentions(false);
+          const restrictedContributed = await applyCreatePromptContributors(
+            resolvedRestricted ? resolvedRestricted.text : creation.text,
+            creation.pierMcp,
+            pluginData,
+            req,
+          );
+          finalText = restrictedContributed + suffix;
+        }
         const effectiveCreation = {
           ...creation,
-          text: contributedText,
-          ...(!isTargetRemote &&
-            localCreation(req, { ...creation, text: contributedText }, pluginData)),
+          ...(restricted ?? {}),
+          text: finalText,
         };
         const receipt = isTargetRemote
           ? await (async () => {
@@ -3720,16 +3763,18 @@ export function buildServer({
               effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
             }
           }
-          const resolved = mentions?.length
-            ? await resolveAndFormatMentions({
-                text: rest.text,
-                mentions,
-                receiverDeviceId: undefined,
-                receiverHasMcp: !!rest.pierMcp,
-                service,
-                directory,
-              })
-            : undefined;
+          const resolveLocalMentions = async (receiverHasMcp: boolean) =>
+            mentions?.length
+              ? await resolveAndFormatMentions({
+                  text: rest.text,
+                  mentions,
+                  receiverDeviceId: undefined,
+                  receiverHasMcp,
+                  service,
+                  directory,
+                })
+              : undefined;
+          const resolved = await resolveLocalMentions(!!rest.pierMcp);
           const withMentions = resolved ? resolved.text : rest.text;
           const contributedText = await applyCreatePromptContributors(
             withMentions,
@@ -3737,7 +3782,27 @@ export function buildServer({
             pluginData,
             req,
           );
-          const restricted = localCreation(req, { ...rest, text: contributedText }, pluginData);
+          const restricted = localCreation(
+            req,
+            {
+              ...rest,
+              ...(effectiveSettings && { settings: effectiveSettings }),
+              text: contributedText,
+            },
+            pluginData,
+          );
+          let finalText = restricted?.text ?? contributedText;
+          if (restricted?.restrictedPluginId && mentions?.length && rest.pierMcp) {
+            const suffix = restricted.text.slice(contributedText.length);
+            const resolvedRestricted = await resolveLocalMentions(false);
+            const restrictedContributed = await applyCreatePromptContributors(
+              resolvedRestricted ? resolvedRestricted.text : rest.text,
+              rest.pierMcp,
+              pluginData,
+              req,
+            );
+            finalText = restrictedContributed + suffix;
+          }
           const receipt = await createNativeSession(
             service,
             journal,
@@ -3745,8 +3810,8 @@ export function buildServer({
             {
               ...rest,
               ...(effectiveSettings && { settings: effectiveSettings }),
-              text: contributedText,
               ...restricted,
+              text: finalText,
             },
             undefined,
             providerStore,
@@ -3949,7 +4014,9 @@ export function buildServer({
               mentions,
               receiverSessionId: req.params.id,
               receiverDeviceId: parseRemote(req.params.id)?.device ?? receiver?.device?.id,
-              receiverHasMcp: !!receiver?.pierMcp,
+              receiverHasMcp:
+                !!receiver?.pierMcp &&
+                !journal.sessionCredentials.isRestrictedSession(req.params.id),
               service,
               directory,
               authorizeMention:
@@ -4305,7 +4372,9 @@ export function buildServer({
               mentions,
               receiverSessionId: sourceId,
               receiverDeviceId: parseRemote(sourceId)?.device ?? receiver?.device?.id,
-              receiverHasMcp: !!(pierMcp ?? receiver?.pierMcp),
+              receiverHasMcp:
+                !journal.sessionCredentials.isRestrictedSession(sourceId) &&
+                !!(pierMcp ?? receiver?.pierMcp),
               service,
               directory,
               authorizeMention:

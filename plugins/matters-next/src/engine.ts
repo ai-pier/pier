@@ -53,6 +53,21 @@ function lastResult(detail: Detail) {
   if (!message && !turn) return;
   return { id: turn?.id ?? message?.turnId ?? message!.id, summary: message?.text.slice(0, 500) };
 }
+function terminalFailedTurnIndex(input: DelegationInput, detail: Detail): number | undefined {
+  const queued = input.delivery === 'queue' || !!input.queuedId;
+  const source =
+    input.clientMessageId &&
+    detail.messages.find(
+      (m) => m.role === 'user' && m.sourceMessageId === input.clientMessageId && !m.provisional,
+    );
+  if (queued && !source) return undefined;
+  const turnId = queued ? source && source.turnId : input.turnId || (source && source.turnId);
+  if (!turnId || !detail.turns?.length) return undefined;
+  const idx = detail.turns.findIndex((t) => t.id === turnId);
+  if (idx === -1) return undefined;
+  const status = detail.turns[idx].status;
+  return status === 'failed' || status === 'interrupted' ? idx : undefined;
+}
 function consumed(input: DelegationInput, detail: Detail) {
   const queued = input.delivery === 'queue' || !!input.queuedId;
   const source =
@@ -290,6 +305,18 @@ export class DelegationEngine {
       const result = lastResult(detail);
       if (completedTurnId && result && detail.turns?.length && completedTurnId !== result.id)
         return;
+      const resultIdx =
+        result && detail.turns?.length ? detail.turns.findIndex((t) => t.id === result.id) : -1;
+      if (result && resultIdx >= 0) {
+        for (const input of inputs) {
+          if (input.state !== 'delivered') continue;
+          const failedIdx = terminalFailedTurnIndex(input, detail);
+          if (failedIdx !== undefined && resultIdx > failedIdx) {
+            input.state = 'acknowledged';
+            this.store.putInput(id, input);
+          }
+        }
+      }
       const outstanding = inputs.filter((i) => i.state === 'delivered');
       if (outstanding.length) {
         if (
@@ -311,10 +338,13 @@ export class DelegationEngine {
         d.resultTurnId = result.id;
         d.lastSummary = result.summary;
       }
+      const hasUnreviewedOutput =
+        d.resultRev > d.reviewedResultRev ||
+        Boolean(d.resultTurnId && d.resultTurnId !== d.reviewedResultTurnId);
       if (
         !paused &&
         d.status === 'active' &&
-        d.resultRev > d.reviewedResultRev &&
+        hasUnreviewedOutput &&
         !this.store.hasChildren(d.childSessionId)
       ) {
         d.status = 'reviewing';
@@ -360,6 +390,7 @@ export class DelegationEngine {
         );
       this.store.addReview(id, r);
       d.reviewedResultRev = d.resultRev;
+      d.reviewedResultTurnId = d.resultTurnId;
       d.lastSummary = r.summary;
       if (r.decision === 'accept') {
         invalidate(d);
