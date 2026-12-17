@@ -1,5 +1,6 @@
 import { useReplyRuntimes } from './useReplyRuntimes.ts';
-import { useMentionPlugins } from './plugin-host.ts';
+import { useMentionPicker } from './useMentionPicker.ts';
+import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -30,12 +31,7 @@ import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
 
 import { discardImages, encodeImages, storeImages, validateImages } from './draft-images.ts';
-import {
-  insertMentionIntoText,
-  rankMentionCandidates,
-  sessionToMention,
-  type ActiveMentionRange,
-} from './SessionMentionPicker.tsx';
+import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { pierKeys } from './pier-cache.ts';
 
 const subscribe = subscribeComposerDraft;
@@ -111,17 +107,19 @@ export function useReplyComposer({
     model?: string;
   } | null>(null);
   const [forkError, setForkError] = useState('');
-  const [mentionRange, setMentionRange] = useState<ActiveMentionRange | null>(null);
-  const [mentionButtonOpen, setMentionButtonOpen] = useState(false);
-  const [mentionIndex, setMentionIndex] = useState(0);
-
+  const picker = useMentionPicker({
+    sessions,
+    onPick: pickMention,
+    mentions: draft.mentions,
+    excludeSessionId: id,
+    currentTitle: detail.session.title,
+    currentCwd: detail.session.cwd,
+    currentDeviceId: detail.session.device?.id,
+  });
   useEffect(() => {
     setForkTarget(null);
     setPendingFork(null);
     setForkError('');
-    setMentionRange(null);
-    setMentionButtonOpen(false);
-    setMentionIndex(0);
   }, [id]);
 
   useEffect(() => {
@@ -148,46 +146,6 @@ export function useReplyComposer({
     window.addEventListener(composerFocusEvent, onFocusRequest);
     return () => window.removeEventListener(composerFocusEvent, onFocusRequest);
   }, [id]);
-
-  const sessionsById = useMemo(() => new Map((sessions ?? []).map((s) => [s.id, s])), [sessions]);
-  const selectedMentionIds = useMemo(
-    () => new Set((draft.mentions ?? []).map((m) => m.sessionId)),
-    [draft.mentions],
-  );
-  const mentionTitles = useMemo(
-    () =>
-      (draft.mentions ?? [])
-        .map((m) => m.title || sessionsById.get(m.sessionId)?.title || '')
-        .filter(Boolean),
-    [draft.mentions, sessionsById],
-  );
-  const hasMentionSupport = !!sessions && sessions.some((s) => s.id !== id);
-  const plugins = useMentionPlugins();
-  const inlineCandidates = useMemo(
-    () =>
-      mentionRange && sessions
-        ? rankMentionCandidates(sessions, {
-            query: mentionRange.query,
-            excludeSessionId: id,
-            currentTitle: detail.session.title,
-            currentCwd: detail.session.cwd,
-            currentDeviceId: detail.session.device?.id,
-            selectedIds: selectedMentionIds,
-            ranks: plugins?.ranks({ excludeSessionId: id, isEn }),
-          })
-        : [],
-    [
-      mentionRange,
-      sessions,
-      id,
-      detail.session.title,
-      detail.session.cwd,
-      detail.session.device?.id,
-      selectedMentionIds,
-      plugins,
-      isEn,
-    ],
-  );
 
   const runtimes = useReplyRuntimes(client, detail, offline);
   const forkSendMutation = useMutation({
@@ -316,7 +274,7 @@ export function useReplyComposer({
       setChoosing(false);
     }
   }
-  function pickMention(target: Session) {
+  function pickMention(target: Session, mentionRange: ActiveMentionRange | null) {
     const current = loadDraft(id);
     const caret = editorRef.current?.getCaret() ?? current.text.length;
     const { nextText, nextCaret } = insertMentionIntoText(
@@ -337,9 +295,6 @@ export function useReplyComposer({
       requestId: undefined,
       requestSettings: undefined,
     });
-    setMentionRange(null);
-    setMentionButtonOpen(false);
-    setMentionIndex(0);
     editorRef.current?.focus();
   }
 
@@ -365,12 +320,14 @@ export function useReplyComposer({
       setFileError(problem(err));
       throw err;
     }
-    setMentionRange(null);
   }
   const voice = useDictation(
     editorRef,
     awaitingDelivery || delivered ? '' : draft.text,
-    updateText,
+    (text) => {
+      updateText(text);
+      picker.close();
+    },
     readOnly || locked || busy || choosing || hasPayload || questions.expanded,
   );
   const queue = canQueue && (!canSteer || sendMode === 'queue');
@@ -391,8 +348,7 @@ export function useReplyComposer({
       cache.isMutating({ mutationKey: key, exact: true })
     )
       return;
-    setMentionRange(null);
-    setMentionButtonOpen(false);
+    picker.close();
     if (draft.mentions?.length) onMentionSent?.(id, draft.mentions);
     if (pendingFork) {
       setForkError('');
@@ -487,17 +443,7 @@ export function useReplyComposer({
     setPendingFork,
     forkError,
     setForkError,
-    mentionRange,
-    setMentionRange,
-    mentionButtonOpen,
-    setMentionButtonOpen,
-    mentionIndex,
-    setMentionIndex,
-    sessionsById,
-    selectedMentionIds,
-    mentionTitles,
-    hasMentionSupport,
-    inlineCandidates,
+    picker,
     busy,
     awaitingReply,
     delivered,
@@ -516,7 +462,6 @@ export function useReplyComposer({
     settingsPending,
     draftPhotos,
     attach,
-    pickMention,
     removeMention,
     canSteer,
     readOnly,

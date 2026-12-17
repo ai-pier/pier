@@ -1,5 +1,6 @@
 import { useNewSessionRuntime } from './useNewSessionRuntime.ts';
-import { usePlugins } from './plugin-host.ts';
+import { useMentionPicker } from './useMentionPicker.ts';
+import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -16,12 +17,7 @@ import { loadDraft, navigate, problem, saveDraft } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
-import {
-  insertMentionIntoText,
-  rankMentionCandidates,
-  sessionToMention,
-  type ActiveMentionRange,
-} from './SessionMentionPicker.tsx';
+import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import {
   discardImages,
   encodeImages,
@@ -126,7 +122,6 @@ export function useNewSession({
   const [pluginData, setData] = useState<Record<string, unknown>>(
     initialPluginData ?? pending.current?.pluginData ?? {},
   );
-  const plugins = usePlugins();
   const [pierMcp, setPierMcp] = useState(
     pending.current?.pierMcp === true || initialPreset !== 'standard',
   );
@@ -162,9 +157,14 @@ export function useNewSession({
   const [mentions, setMentions] = useState<SessionMention[]>(
     pending.current?.mentions ?? savedHomeDraft.current?.mentions ?? [],
   );
-  const [mentionRange, setMentionRange] = useState<ActiveMentionRange | null>(null);
-  const [mentionButtonOpen, setMentionButtonOpen] = useState(false);
-  const [mentionIndex, setMentionIndex] = useState(0);
+  const picker = useMentionPicker({
+    sessions,
+    onPick: pickMention,
+    mentions,
+    currentCwd: cwd.trim(),
+    currentDeviceId: deviceId || undefined,
+    pluginData,
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef(pending.current?.requestId ?? crypto.randomUUID());
@@ -176,35 +176,13 @@ export function useNewSession({
     text,
     (value) => {
       setText(value);
-      setMentionRange(null);
+      picker.close();
       changed();
     },
     busy || !!text.trim() || photos.length > 0 || mentions.length > 0,
   );
 
-  const sessionsById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
-  const selectedMentionIds = useMemo(() => new Set(mentions.map((m) => m.sessionId)), [mentions]);
-  const mentionTitles = useMemo(
-    () =>
-      mentions.map((m) => m.title || sessionsById.get(m.sessionId)?.title || '').filter(Boolean),
-    [mentions, sessionsById],
-  );
-  const hasMentionSupport = sessions.length > 0;
-  const inlineCandidates = useMemo(
-    () =>
-      mentionRange
-        ? rankMentionCandidates(sessions, {
-            query: mentionRange.query,
-            currentCwd: cwd.trim(),
-            currentDeviceId: deviceId || undefined,
-            selectedIds: selectedMentionIds,
-            ranks: plugins.ranks({ pluginData, isEn }),
-          })
-        : [],
-    [mentionRange, sessions, cwd, deviceId, selectedMentionIds, plugins, pluginData, isEn],
-  );
-
-  function pickMention(target: Session) {
+  function pickMention(target: Session, mentionRange: ActiveMentionRange | null) {
     const caret = promptRef.current?.getCaret() ?? text.length;
     const { nextText, nextCaret } = insertMentionIntoText(
       text,
@@ -219,9 +197,6 @@ export function useNewSession({
         ? prev
         : [...prev, sessionToMention(target)].slice(0, sessionMentionLimits.count),
     );
-    setMentionRange(null);
-    setMentionButtonOpen(false);
-    setMentionIndex(0);
     changed();
     promptRef.current?.focus();
   }
@@ -452,6 +427,7 @@ export function useNewSession({
       setText('');
       setPhotos([]);
       setMentions([]);
+      picker.close();
       setPierMcp(false);
       if (effectiveSettings && !usingProxy) {
         const { provider: _omitProvider, ...replyDraftSettings } = effectiveSettings;
@@ -511,23 +487,12 @@ export function useNewSession({
     photos,
     setPhotos,
     mentions,
-    mentionRange,
-    setMentionRange,
-    mentionButtonOpen,
-    setMentionButtonOpen,
-    mentionIndex,
-    setMentionIndex,
+    picker,
     busy,
     error,
     promptRef,
     composerBoxRef,
     voice,
-    sessionsById,
-    selectedMentionIds,
-    mentionTitles,
-    hasMentionSupport,
-    inlineCandidates,
-    pickMention,
     removeMention,
     changed,
     setScopedPluginData,

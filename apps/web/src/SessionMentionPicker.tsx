@@ -1,5 +1,7 @@
-import { useMentionPlugins } from './plugin-host.ts';
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
+import type { MentionRank } from '@ai-pier/core/plugin';
+import type { ActiveMentionRange } from './mention-candidates.ts';
+import type { useMentionPicker } from './useMentionPicker.ts';
 import {
   autoUpdate,
   flip,
@@ -16,32 +18,7 @@ import { AgentLogo } from './AgentLogo.tsx';
 import { centerDeviceLabel, centerDeviceName } from './DeviceBadge.tsx';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
-import { agentName } from './environment.ts';
-import { isRunningSession, projectBasename } from './orchestration.ts';
-
-export interface ActiveMentionRange {
-  start: number;
-  end: number;
-  query: string;
-}
-
-const PRE_AT_ALLOWED = /^[\s，。！？、；：（）()【】[\]「」《》“”"'.,!?;:\-/]$/;
-
-export function findActiveMentionQuery(text: string, caret: number): ActiveMentionRange | null {
-  if (caret <= 0 || caret > text.length) return null;
-  const maxLookback = 48;
-  const floor = Math.max(0, caret - maxLookback);
-  for (let i = caret - 1; i >= floor; i--) {
-    const ch = text[i];
-    if (ch === '\n' || ch === '\r' || /\s/.test(ch)) return null;
-    if (ch === '@') {
-      if (i > 0 && !PRE_AT_ALLOWED.test(text[i - 1])) return null;
-      const query = text.slice(i + 1, caret);
-      return { start: i, end: caret, query };
-    }
-  }
-  return null;
-}
+import { projectBasename } from './orchestration.ts';
 
 export function cleanMentionTitle(raw: string): string {
   return (raw || '未命名会话')
@@ -75,74 +52,6 @@ export function insertMentionIntoText(
     nextText: before + spacer + token + after,
     nextCaret: before.length + spacer.length + token.length,
   };
-}
-
-function sharedPrefixLength(a: string, b: string): number {
-  const la = a.trim().toLowerCase();
-  const lb = b.trim().toLowerCase();
-  const limit = Math.min(la.length, lb.length);
-  let n = 0;
-  while (n < limit && la[n] === lb[n]) n++;
-  return n;
-}
-
-export function rankMentionCandidates(
-  sessions: readonly Session[],
-  context: {
-    query: string;
-    excludeSessionId?: string;
-    currentTitle?: string;
-    currentCwd?: string;
-    currentDeviceId?: string;
-    selectedIds?: ReadonlySet<string>;
-    ranks?: import('@ai-pier/core/plugin').MentionRanks;
-  },
-): Session[] {
-  const needle = context.query.trim().toLowerCase();
-  const scored: Array<{ session: Session; score: number }> = [];
-
-  for (const s of sessions) {
-    if (s.id === context.excludeSessionId) continue;
-    const title = s.title || '未命名会话';
-    const deviceLabel = s.device?.name ?? centerDeviceName;
-    const runtimeLabel = agentName(s.agent, s.agentLabel);
-    const label = context.ranks?.get(s.id)?.search ?? '';
-
-    if (needle) {
-      const hit = [title, s.cwd, s.id, deviceLabel, runtimeLabel, label].some((f) =>
-        f.toLowerCase().includes(needle),
-      );
-      if (!hit) continue;
-    }
-
-    let score = 0;
-    if (needle) {
-      const lowerTitle = title.toLowerCase();
-      if (lowerTitle.startsWith(needle)) score += 90;
-      else if (lowerTitle.includes(needle)) score += 60;
-      else score += 20;
-    }
-    score += context.ranks?.get(s.id)?.score ?? 0;
-    if (context.currentTitle && sharedPrefixLength(context.currentTitle, title) >= 3) {
-      score += 65;
-    }
-    if (context.currentCwd && s.cwd && s.cwd === context.currentCwd) {
-      score += 35;
-    }
-    if (isRunningSession(s)) score += 22;
-    if ((s.device?.id ?? '') === (context.currentDeviceId ?? '')) score += 12;
-    if (s.pierMcp) score += 8;
-    if (context.selectedIds?.has(s.id)) score -= 40;
-
-    scored.push({ session: s, score });
-  }
-
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return b.session.updatedAt.localeCompare(a.session.updatedAt);
-  });
-
-  return scored.slice(0, 12).map((item) => item.session);
 }
 
 export function sessionToMention(session: Session): SessionMention {
@@ -231,99 +140,50 @@ export function SessionMentionChips({
 }
 
 export function SessionMentionPopover({
-  open,
   anchorRef,
-  sessions,
-  query,
-  searchable = false,
-  onQueryChange,
-  excludeSessionId,
-  currentTitle,
-  currentCwd,
-  receiverDeviceId,
-  pluginData,
-  selectedIds,
-  highlightedIndex,
-  onHighlightChange,
-  onPick,
-  onClose,
+  picker,
 }: {
-  open: boolean;
   anchorRef: RefObject<HTMLElement | null>;
-  sessions: readonly Session[];
-  query: string;
-  searchable?: boolean;
-  onQueryChange?(next: string): void;
-  excludeSessionId?: string;
-  currentTitle?: string;
-  currentCwd?: string;
-  receiverDeviceId?: string;
-  pluginData?: Record<string, unknown>;
-  selectedIds: ReadonlySet<string>;
-  highlightedIndex: number;
-  onHighlightChange(next: number): void;
-  onPick(session: Session): void;
-  onClose(): void;
+  picker: ReturnType<typeof useMentionPicker>['popover'];
 }) {
-  const { locale, isEn } = useLocale();
-  const centerLabel = centerDeviceLabel(locale);
+  const {
+    open,
+    query,
+    searching,
+    searchable,
+    search,
+    groups,
+    selectedIds,
+    ranks,
+    toggleGroup,
+    activeId,
+    index,
+    setHighlight,
+    pick,
+    close,
+    handleKey,
+  } = picker;
+  const { isEn } = useLocale();
   const searchRef = useRef<HTMLInputElement>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [localSearch, setLocalSearch] = useState('');
-  const effectiveQuery = searchable ? localSearch : query;
+  const activeRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!open) {
-      setLocalSearch('');
-      return;
-    }
-    if (searchable && matchMedia('(pointer:fine)').matches) {
-      setTimeout(() => searchRef.current?.focus(), 0);
-    }
+    if (!open || !searchable || !matchMedia('(pointer:fine)').matches) return;
+    const timer = setTimeout(() => searchRef.current?.focus(), 0);
+    return () => clearTimeout(timer);
   }, [open, searchable]);
 
-  const plugins = useMentionPlugins();
-  const ranks = useMemo(
-    () => plugins?.ranks({ pluginData, excludeSessionId, isEn }),
-    [plugins, pluginData, excludeSessionId, isEn],
-  );
-
-  const candidates = useMemo(
-    () =>
-      rankMentionCandidates(sessions, {
-        query: effectiveQuery,
-        excludeSessionId,
-        currentTitle,
-        currentCwd,
-        currentDeviceId: receiverDeviceId,
-        selectedIds,
-        ranks,
-      }),
-    [
-      sessions,
-      effectiveQuery,
-      excludeSessionId,
-      currentTitle,
-      currentCwd,
-      receiverDeviceId,
-      selectedIds,
-      ranks,
-    ],
-  );
-
-  const clampedIndex = candidates.length
-    ? Math.max(0, Math.min(highlightedIndex, candidates.length - 1))
-    : 0;
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    itemRefs.current[clampedIndex]?.scrollIntoView({ block: 'nearest' });
-  }, [open, clampedIndex]);
+    if (index === 0 && listRef.current) listRef.current.scrollTop = 0;
+    activeRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeId, index, query]);
 
   const { refs, floatingStyles, context } = useFloating({
     open,
     onOpenChange(next) {
-      if (!next) onClose();
+      if (!next) close();
     },
     elements: { reference: anchorRef.current },
     strategy: 'fixed',
@@ -371,7 +231,7 @@ export function SessionMentionPopover({
             type="button"
             className="dir-close-btn"
             aria-label={isEn ? 'Close mention list' : '关闭提及列表'}
-            onClick={onClose}
+            onClick={close}
           >
             <Icon name="close" size={12} />
           </button>
@@ -383,103 +243,119 @@ export function SessionMentionPopover({
             <input
               ref={searchRef}
               type="search"
-              value={localSearch}
+              value={query}
               placeholder={
                 isEn ? 'Search session title, project, or device…' : '搜索会话标题、项目或设备…'
               }
               aria-label={isEn ? 'Search sessions to mention' : '搜索要提及的会话'}
-              onChange={(event) => {
-                setLocalSearch(event.target.value);
-                onQueryChange?.(event.target.value);
-                onHighlightChange(0);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'ArrowDown' && candidates.length) {
-                  event.preventDefault();
-                  onHighlightChange((clampedIndex + 1) % candidates.length);
-                } else if (event.key === 'ArrowUp' && candidates.length) {
-                  event.preventDefault();
-                  onHighlightChange((clampedIndex - 1 + candidates.length) % candidates.length);
-                } else if (event.key === 'Enter' && candidates[clampedIndex]) {
-                  event.preventDefault();
-                  onPick(candidates[clampedIndex]);
-                } else if (event.key === 'Escape') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onClose();
-                }
-              }}
+              onChange={(event) => search(event.target.value)}
+              onKeyDown={(event) => handleKey(event.nativeEvent)}
             />
           </div>
         )}
 
-        <div className="mention-popover-list">
-          {!candidates.length ? (
+        <div className="mention-popover-list" ref={listRef}>
+          {!groups.length ? (
             <p className="mention-popover-empty">
-              {effectiveQuery
+              {query
                 ? isEn
-                  ? `No sessions matching "${effectiveQuery}"`
-                  : `未找到匹配「${effectiveQuery}」的会话`
+                  ? `No sessions matching "${query}"`
+                  : `未找到匹配「${query}」的会话`
                 : isEn
                   ? 'No other sessions available to mention'
                   : '暂无可提及的其他会话'}
             </p>
           ) : (
-            candidates.map((session, index) => {
-              const isSelected = selectedIds.has(session.id);
-              const isHighlighted = index === clampedIndex;
-              const rank = ranks?.get(session.id);
-              return (
-                <button
-                  key={session.id}
-                  ref={(el) => {
-                    itemRefs.current[index] = el;
-                  }}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  data-testid="mention-option"
-                  data-session-id={session.id}
-                  className={
-                    'mention-option' +
-                    (isHighlighted ? ' is-highlighted' : '') +
-                    (isSelected ? ' is-selected' : '')
-                  }
-                  onMouseEnter={() => onHighlightChange(index)}
-                  onClick={() => onPick(session)}
-                >
-                  <AgentLogo
-                    agent={session.agent}
-                    label={session.agentLabel}
-                    size="sm"
-                    decorative
-                  />
-                  <span className="mention-option-copy">
-                    <span className="mention-option-top">
-                      <strong>{session.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
-                      {rank?.label && (
-                        <span className="mention-plugin-badge" data-highlight={rank.highlight}>
-                          {rank.label}
+            groups.map(({ group, expanded, count, sessions }) => (
+              <Fragment key={group?.id ?? ''}>
+                {group && (
+                  <button
+                    type="button"
+                    className="mention-group-heading"
+                    data-testid="mention-group"
+                    title={group.label}
+                    aria-expanded={expanded}
+                    disabled={searching}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => toggleGroup(group.id)}
+                  >
+                    {!searching && (
+                      <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={13} />
+                    )}
+                    <span className="mention-group-label">{group.label}</span>
+                    {group.badge && <span className="mention-group-badge">{group.badge}</span>}
+                    <span className="mention-group-count">{count}</span>
+                  </button>
+                )}
+                {sessions.map((session) => {
+                  const isSelected = selectedIds.has(session.id);
+                  const isHighlighted = session.id === activeId;
+                  const rank = ranks?.get(session.id);
+                  return (
+                    <button
+                      key={session.id}
+                      ref={isHighlighted ? activeRef : undefined}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      data-testid="mention-option"
+                      data-session-id={session.id}
+                      className={
+                        'mention-option' +
+                        (isHighlighted ? ' is-highlighted' : '') +
+                        (isSelected ? ' is-selected' : '')
+                      }
+                      onMouseMove={() => {
+                        if (!isHighlighted) setHighlight(session.id);
+                      }}
+                      onClick={() => pick(session)}
+                    >
+                      <MentionOptionContent session={session} rank={rank} />
+                      {isSelected && (
+                        <span className="mention-option-check">
+                          <Icon name="check" size={13} />
                         </span>
                       )}
-                    </span>
-                    <small>
-                      {session.device?.name ?? centerLabel}
-                      {session.cwd ? ` · ${projectBasename(session.cwd)}` : ''}
-                      {session.pierMcp ? (isEn ? ' · Collab' : ' · 可协作') : ''}
-                    </small>
-                  </span>
-                  {isSelected && (
-                    <span className="mention-option-check">
-                      <Icon name="check" size={13} />
-                    </span>
-                  )}
-                </button>
-              );
-            })
+                    </button>
+                  );
+                })}
+              </Fragment>
+            ))
           )}
         </div>
       </div>
     </FloatingPortal>
   );
 }
+
+// Moving the highlight does not change a session's logo, title or metadata.
+const MentionOptionContent = memo(function MentionOptionContent({
+  session,
+  rank,
+}: {
+  session: Session;
+  rank?: MentionRank;
+}) {
+  const { locale, isEn } = useLocale();
+  const centerLabel = centerDeviceLabel(locale);
+  return (
+    <>
+      <AgentLogo agent={session.agent} label={session.agentLabel} size="sm" decorative />
+      <span className="mention-option-copy">
+        <span className="mention-option-top">
+          <strong>{session.title || (isEn ? 'Untitled Session' : '未命名会话')}</strong>
+          {rank?.label && (
+            <span className="mention-plugin-badge" data-highlight={rank.highlight}>
+              {rank.label}
+            </span>
+          )}
+        </span>
+        <small>
+          {session.device?.name ?? centerLabel}
+          {session.cwd ? ` · ${projectBasename(session.cwd)}` : ''}
+          {session.pierMcp ? (isEn ? ' · Collab' : ' · 可协作') : ''}
+        </small>
+      </span>
+    </>
+  );
+});

@@ -67,7 +67,7 @@ export function isLiveAttention(
   return needsHumanIds.has(s.id) || isAttentionSession(s, dismissals);
 }
 
-function isLiveDelegation(del: MatterDelegation | undefined): boolean {
+export function isLiveDelegation(del: MatterDelegation | undefined): boolean {
   return !!del && del.status !== 'completed' && del.status !== 'cancelled';
 }
 

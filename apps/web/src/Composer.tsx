@@ -9,11 +9,7 @@ import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
-import {
-  findActiveMentionQuery,
-  SessionMentionChips,
-  SessionMentionPopover,
-} from './SessionMentionPicker.tsx';
+import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
 const write = writeComposerDraft;
@@ -22,7 +18,6 @@ export function Composer(props: ComposerProps) {
     id,
     editorMarkdown = true,
     detail,
-    sessions,
     client,
     stale,
     offline,
@@ -48,17 +43,7 @@ export function Composer(props: ComposerProps) {
     setPendingFork,
     forkError,
     setForkError,
-    mentionRange,
-    setMentionRange,
-    mentionButtonOpen,
-    setMentionButtonOpen,
-    mentionIndex,
-    setMentionIndex,
-    sessionsById,
-    selectedMentionIds,
-    mentionTitles,
-    hasMentionSupport,
-    inlineCandidates,
+    picker,
     busy,
     awaitingReply,
     delivered,
@@ -77,7 +62,6 @@ export function Composer(props: ComposerProps) {
     settingsPending,
     draftPhotos,
     attach,
-    pickMention,
     removeMention,
     canSteer,
     readOnly,
@@ -266,7 +250,7 @@ export function Composer(props: ComposerProps) {
               {!delivered && !!draft.mentions?.length && (
                 <SessionMentionChips
                   mentions={draft.mentions}
-                  sessionsById={sessionsById}
+                  sessionsById={picker.sessionsById}
                   disabled={locked || busy}
                   onRemove={removeMention}
                   onPreview={onPreviewSession}
@@ -303,7 +287,7 @@ export function Composer(props: ComposerProps) {
                             ? isEn
                               ? 'Add steering instructions to the active turn…'
                               : '给当前轮补充说明…'
-                            : hasMentionSupport
+                            : picker.supported
                               ? isEn
                                 ? 'What shall we work on? Type @ to mention any peer session across devices'
                                 : '今天我们来做些什么？输入 @ 可提及关联会话'
@@ -316,77 +300,17 @@ export function Composer(props: ComposerProps) {
                 disabled={locked}
                 acceptsFiles={detail.acceptsImages}
                 submitOnEnter
-                mentionTitles={mentionTitles}
+                mentionTitles={picker.mentionTitles}
                 onChange={(nextText, caret) => {
                   updateText(nextText);
-                  if (hasMentionSupport) {
-                    const active = findActiveMentionQuery(nextText, caret);
-                    setMentionRange(active);
-                    if (active) {
-                      setMentionButtonOpen(false);
-                      setMentionIndex(0);
-                    }
-                  }
+                  picker.trackQuery(nextText, caret);
                 }}
-                onSelectionChange={(currentText, caret) => {
-                  if (!hasMentionSupport) return;
-                  setMentionRange(findActiveMentionQuery(currentText, caret));
-                }}
+                onSelectionChange={picker.trackQuery}
                 onSubmit={submit}
-                onMentionKeyDown={(e) => {
-                  if (!mentionRange || !hasMentionSupport) return false;
-                  if (e.key === 'ArrowDown' && inlineCandidates.length) {
-                    e.preventDefault();
-                    setMentionIndex((prev) => (prev + 1) % inlineCandidates.length);
-                    return true;
-                  }
-                  if (e.key === 'ArrowUp' && inlineCandidates.length) {
-                    e.preventDefault();
-                    setMentionIndex(
-                      (prev) => (prev - 1 + inlineCandidates.length) % inlineCandidates.length,
-                    );
-                    return true;
-                  }
-                  if (
-                    (e.key === 'Enter' || e.key === 'Tab') &&
-                    !e.isComposing &&
-                    inlineCandidates.length > 0
-                  ) {
-                    e.preventDefault();
-                    const picked =
-                      inlineCandidates[Math.min(mentionIndex, inlineCandidates.length - 1)];
-                    if (picked) pickMention(picked);
-                    return true;
-                  }
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setMentionRange(null);
-                    return true;
-                  }
-                  return false;
-                }}
+                onMentionKeyDown={picker.onMentionKeyDown}
               />
-              {hasMentionSupport && sessions && (
-                <SessionMentionPopover
-                  open={!!mentionRange || mentionButtonOpen}
-                  anchorRef={formRef}
-                  sessions={sessions}
-                  query={mentionRange?.query ?? ''}
-                  searchable={mentionButtonOpen && !mentionRange}
-                  excludeSessionId={id}
-                  currentTitle={detail.session.title}
-                  currentCwd={detail.session.cwd}
-                  receiverDeviceId={remoteDeviceId}
-                  selectedIds={selectedMentionIds}
-                  highlightedIndex={mentionIndex}
-                  onHighlightChange={setMentionIndex}
-                  onPick={pickMention}
-                  onClose={() => {
-                    setMentionRange(null);
-                    setMentionButtonOpen(false);
-                  }}
-                />
+              {picker.supported && (
+                <SessionMentionPopover picker={picker.popover} anchorRef={formRef} />
               )}
               {voice.notice}
               <div className="compose-actions">
@@ -417,26 +341,20 @@ export function Composer(props: ComposerProps) {
                       </button>
                     </>
                   )}
-                  {hasMentionSupport && (
+                  {picker.supported && (
                     <button
-                      className={
-                        'compose-attach' + (mentionButtonOpen || mentionRange ? ' is-active' : '')
-                      }
+                      className={'compose-attach' + (picker.open ? ' is-active' : '')}
                       type="button"
                       aria-label={isEn ? 'Mention session' : '提及会话'}
                       title={isEn ? 'Mention peer session (@)' : '提及关联会话 (@)'}
                       data-testid="compose-mention-btn"
                       disabled={busy || locked}
-                      onClick={() => {
-                        setMentionRange(null);
-                        setMentionIndex(0);
-                        setMentionButtonOpen((prev) => !prev);
-                      }}
+                      onClick={picker.toggle}
                     >
                       <Icon name="atSign" size={14} />
                     </button>
                   )}
-                  {(detail.acceptsImages || hasMentionSupport) && (
+                  {(detail.acceptsImages || picker.supported) && (
                     <span className="compose-sep" aria-hidden="true" />
                   )}
 

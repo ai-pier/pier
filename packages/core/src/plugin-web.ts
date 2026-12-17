@@ -217,7 +217,18 @@ export interface BubblePresentation {
   text: string;
   pills?: Array<{ label: string; title?: string; tone?: string; sessionId?: string }>;
 }
+export interface MentionGroup {
+  /** Stable across searches and locale changes. Use the same metadata for every member. */
+  id: string;
+  /** Displayed once per group and matched by the picker. */
+  label: string;
+  /** Lower comes first. Ties use the most recently updated matching session. */
+  order?: number;
+  badge?: string;
+}
 export interface MentionRank {
+  group?: MentionGroup;
+  /** Inside a group, higher scores come first, then most recently updated. */
   score: number;
   label?: string;
   search?: string;

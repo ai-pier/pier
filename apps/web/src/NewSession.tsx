@@ -5,11 +5,7 @@ import { MarkdownEditor } from './MarkdownEditor.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { DirectoryPicker } from './DirectoryPicker.tsx';
 import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx';
-import {
-  findActiveMentionQuery,
-  SessionMentionChips,
-  SessionMentionPopover,
-} from './SessionMentionPicker.tsx';
+import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import {
   readLastUsedCwd,
@@ -56,23 +52,12 @@ export function NewSession(props: NewSessionProps) {
     photos,
     setPhotos,
     mentions,
-    mentionRange,
-    setMentionRange,
-    mentionButtonOpen,
-    setMentionButtonOpen,
-    mentionIndex,
-    setMentionIndex,
+    picker,
     busy,
     error,
     promptRef,
     composerBoxRef,
     voice,
-    sessionsById,
-    selectedMentionIds,
-    mentionTitles,
-    hasMentionSupport,
-    inlineCandidates,
-    pickMention,
     removeMention,
     changed,
     setScopedPluginData,
@@ -156,7 +141,7 @@ export function NewSession(props: NewSessionProps) {
             {mentions.length > 0 && (
               <SessionMentionChips
                 mentions={mentions}
-                sessionsById={sessionsById}
+                sessionsById={picker.sessionsById}
                 disabled={busy}
                 onRemove={removeMention}
               />
@@ -177,7 +162,7 @@ export function NewSession(props: NewSessionProps) {
               disabled={busy}
               acceptsFiles={!deviceId}
               submitOnEnter
-              mentionTitles={mentionTitles}
+              mentionTitles={picker.mentionTitles}
               placeholder={
                 voice.active
                   ? ''
@@ -188,75 +173,15 @@ export function NewSession(props: NewSessionProps) {
               onChange={(nextText, caret) => {
                 setText(nextText);
                 changed();
-                if (hasMentionSupport) {
-                  const active = findActiveMentionQuery(nextText, caret);
-                  setMentionRange(active);
-                  if (active) {
-                    setMentionButtonOpen(false);
-                    setMentionIndex(0);
-                  }
-                }
+                picker.trackQuery(nextText, caret);
               }}
-              onSelectionChange={(currentText, caret) => {
-                if (!hasMentionSupport) return;
-                setMentionRange(findActiveMentionQuery(currentText, caret));
-              }}
+              onSelectionChange={picker.trackQuery}
               onSubmit={() => void submit()}
-              onMentionKeyDown={(event) => {
-                if (!mentionRange || !hasMentionSupport) return false;
-                if (event.key === 'ArrowDown' && inlineCandidates.length) {
-                  event.preventDefault();
-                  setMentionIndex((prev) => (prev + 1) % inlineCandidates.length);
-                  return true;
-                }
-                if (event.key === 'ArrowUp' && inlineCandidates.length) {
-                  event.preventDefault();
-                  setMentionIndex(
-                    (prev) => (prev - 1 + inlineCandidates.length) % inlineCandidates.length,
-                  );
-                  return true;
-                }
-                if (
-                  (event.key === 'Enter' || event.key === 'Tab') &&
-                  !event.isComposing &&
-                  inlineCandidates.length > 0
-                ) {
-                  event.preventDefault();
-                  const picked =
-                    inlineCandidates[Math.min(mentionIndex, inlineCandidates.length - 1)];
-                  if (picked) pickMention(picked);
-                  return true;
-                }
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setMentionRange(null);
-                  return true;
-                }
-                return false;
-              }}
+              onMentionKeyDown={picker.onMentionKeyDown}
             />
-            {hasMentionSupport && (
-              <SessionMentionPopover
-                open={!!mentionRange || mentionButtonOpen}
-                anchorRef={composerBoxRef}
-                sessions={sessions}
-                query={mentionRange?.query ?? ''}
-                searchable={mentionButtonOpen && !mentionRange}
-                currentCwd={cwd.trim()}
-                receiverDeviceId={deviceId || undefined}
-                pluginData={pluginData}
-                selectedIds={selectedMentionIds}
-                highlightedIndex={mentionIndex}
-                onHighlightChange={setMentionIndex}
-                onPick={pickMention}
-                onClose={() => {
-                  setMentionRange(null);
-                  setMentionButtonOpen(false);
-                }}
-              />
+            {picker.supported && (
+              <SessionMentionPopover picker={picker.popover} anchorRef={composerBoxRef} />
             )}
-
             {!!photos.length && (
               <ul className="new-session-photos">
                 {photos.map((photo) => (
@@ -301,26 +226,20 @@ export function NewSession(props: NewSessionProps) {
                     />
                   </label>
                 )}
-                {hasMentionSupport && (
+                {picker.supported && (
                   <button
-                    className={
-                      'compose-attach' + (mentionButtonOpen || mentionRange ? ' is-active' : '')
-                    }
+                    className={'compose-attach' + (picker.open ? ' is-active' : '')}
                     type="button"
                     aria-label={isEn ? 'Mention session' : '提及会话'}
                     title={isEn ? 'Mention session (@)' : '提及关联会话 (@)'}
                     data-testid="new-session-mention-btn"
                     disabled={busy}
-                    onClick={() => {
-                      setMentionRange(null);
-                      setMentionIndex(0);
-                      setMentionButtonOpen((prev) => !prev);
-                    }}
+                    onClick={picker.toggle}
                   >
                     <Icon name="atSign" size={14} />
                   </button>
                 )}
-                {(!deviceId || hasMentionSupport) && (
+                {(!deviceId || picker.supported) && (
                   <span className="compose-sep" aria-hidden="true" />
                 )}
 
