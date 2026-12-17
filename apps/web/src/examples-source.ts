@@ -583,7 +583,11 @@ export function createExampleSource(
   const subscriptions = new Set<Subscription>();
   let cursor = 0;
   let online = true;
-  let demoPluginsInventory = createShowcasePluginsInventory(locale);
+  let demoPluginsInventory = createShowcasePluginsInventory(locale).map((entry) => ({
+    ...entry,
+    enabled: entry.installed,
+    originKind: entry.official ? 'official' : 'local',
+  }));
   let demoPluginRestartRequired = false;
 
   function record(id: string) {
@@ -1070,17 +1074,22 @@ export function createExampleSource(
           restartRequired: demoPluginRestartRequired,
         });
       }
-      const pluginMgmtMatch = /^\/api\/plugin-management\/([^/]+)\/(install|remove)$/.exec(path);
+      const pluginMgmtMatch =
+        /^\/api\/plugin-management\/([^/]+)\/(install|remove|enable|disable)$/.exec(path);
       if (pluginMgmtMatch && method === 'POST') {
         const pluginId = decodeURIComponent(pluginMgmtMatch[1]);
         const action = pluginMgmtMatch[2];
         demoPluginsInventory = demoPluginsInventory.map((entry) =>
           entry.id === pluginId && entry.managed
-            ? { ...entry, installed: action === 'install' }
+            ? {
+                ...entry,
+                installed: action === 'install' || (entry.installed && action !== 'remove'),
+                enabled: action === 'install' || action === 'enable',
+              }
             : entry,
         );
         demoPluginRestartRequired = demoPluginsInventory.some(
-          (entry) => entry.managed && entry.installed !== entry.active,
+          (entry) => entry.managed && entry.enabled !== entry.active,
         );
         return json({
           plugins: demoPluginsInventory,

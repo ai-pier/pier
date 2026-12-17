@@ -148,12 +148,14 @@ test('strict management requests atomically switch plugins at restart without sh
     assert.equal(switched.restartRequired, true);
     const old = switched.plugins.find((p: PluginManagementEntry) => p.id === 'matters');
     const next = switched.plugins.find((p: PluginManagementEntry) => p.id === 'matters-next');
-    assert.ok(old.active && !old.installed && !next.active && next.installed);
+    assert.ok(
+      old.active && old.installed && !old.enabled && !next.active && next.installed && next.enabled,
+    );
     assert.deepEqual(old.conflictingInstalledIds, ['matters-next']);
     assert.equal(next.conflictingInstalledIds, undefined);
     assert.deepEqual(
       JSON.parse(await readFile(manifest, 'utf8')).map((p: { id: string }) => p.id),
-      ['matters-next'],
+      ['matters', 'matters-next'],
     );
     await legacy.request('matters-next/matters', undefined, 404);
   } finally {
@@ -186,7 +188,7 @@ test('strict management requests atomically switch plugins at restart without sh
 });
 
 test('replaceConflicts refuses to overwrite unmanaged conflicting plugins and allows installing after managed removal', async (t) => {
-  // 1. Custom third-party plugin in plugins.json with options cannot be replaced automatically.
+  // 1. Switching away from a registered third-party plugin preserves its options.
   const state = await temporaryState(t);
   const manifest = join(state, 'plugins.json');
   const customModule = join(state, 'custom-grouping.mjs');
@@ -204,14 +206,16 @@ test('replaceConflicts refuses to overwrite unmanaged conflicting plugins and al
   const rawEntries = JSON.parse(await readFile(manifest, 'utf8'));
   rawEntries[0].options = { customFlag: 'keep-me' };
   await writeFile(manifest, JSON.stringify(rawEntries, null, 2));
-  const beforeManifest = await readFile(manifest, 'utf8');
-
   const { pluginManagement } = await loadPluginHost(state, {});
-  await assert.rejects(
-    pluginManagement({ id: 'matters-next', action: 'install', replaceConflicts: true }),
-    { code: 'plugin_unavailable', status: 409 },
-  );
-  assert.equal(await readFile(manifest, 'utf8'), beforeManifest);
+  await pluginManagement({ id: 'matters-next', action: 'install', replaceConflicts: true });
+  const saved = JSON.parse(await readFile(manifest, 'utf8'));
+  assert.deepEqual(saved[0], { ...rawEntries[0], enabled: false });
+  const restored = await pluginManagement({
+    id: 'custom-grouping',
+    action: 'enable',
+    replaceConflicts: true,
+  });
+  assert.equal(restored.plugins.find((p) => p.id === 'matters-next')?.enabled, false);
 
   // 2. Plugin loaded externally via PIER_PLUGINS is reported as conflicting and cannot be replaced.
   const envState = await temporaryState(t);

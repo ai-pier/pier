@@ -1,0 +1,154 @@
+import { useState } from 'react';
+import type { PluginSource } from '../../daemon/src/plugin-catalog.ts';
+import { Icon } from './Icon.tsx';
+import { useLocale } from './i18n.tsx';
+import type { Controls } from './PluginManager.tsx';
+
+export function OriginBadge({ kind }: { kind: PluginSource['kind'] | 'local' }) {
+  const { pick } = useLocale();
+  const names = {
+    community: pick('社区', 'Community'),
+    official: pick('官方', 'Official'),
+    internal: pick('内网', 'Internal'),
+    local: pick('本地', 'Local'),
+  };
+  return <span className="plugin-badge plugin-origin">{names[kind]}</span>;
+}
+
+export function PluginSourcesPanel({
+  sources,
+  busy,
+  submit,
+}: Controls & { sources: PluginSource[] }) {
+  const { pick, locale } = useLocale();
+  const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState('');
+  return (
+    <section className="plugin-sources">
+      <div className="plugin-source-bar">
+        <h2>
+          {pick('插件目录源', 'Plugin sources')} <small>{sources.length}</small>
+        </h2>
+        <div className="plugin-actions">
+          <button
+            className="btn btn-ghost"
+            type="button"
+            disabled={busy || !sources.some((s) => s.enabled)}
+            onClick={() => submit({ path: 'sources/refresh' })}
+          >
+            <Icon name="refresh" size={14} />
+            {pick('刷新目录', 'Refresh catalogs')}
+          </button>
+          <button
+            className="btn"
+            type="button"
+            disabled={busy}
+            aria-expanded={adding}
+            onClick={() => setAdding(!adding)}
+          >
+            <Icon name="plus" size={14} />
+            {pick('添加插件源', 'Add source')}
+          </button>
+        </div>
+      </div>
+      {adding && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            const name = String(data.get('name')).trim();
+            submit({
+              path: 'sources',
+              body: { url: data.get('url'), kind: data.get('kind'), ...(name && { name }) },
+              onSuccess: () => setAdding(false),
+            });
+          }}
+        >
+          <input
+            name="url"
+            required
+            aria-label={pick('目录地址', 'Catalog URL')}
+            placeholder="github:owner/repo · https://…/catalog.json"
+            autoFocus
+          />
+          <input
+            name="name"
+            aria-label={pick('源名称', 'Source name')}
+            placeholder={pick('名称（可选）', 'Optional label')}
+          />
+          <select name="kind" aria-label={pick('来源类型', 'Source type')}>
+            <option value="community">{pick('社区', 'Community')}</option>
+            <option value="internal">{pick('内网', 'Internal')}</option>
+            <option value="official">{pick('官方', 'Official')}</option>
+          </select>
+          <button className="btn btn-primary" type="submit" disabled={busy}>
+            {pick('订阅', 'Subscribe')}
+          </button>
+          <p>
+            {pick(
+              '仅拉取目录信息。请勿在地址中填写凭据。',
+              'Only catalog metadata is fetched. Keep credentials out of URLs.',
+            )}
+          </p>
+        </form>
+      )}
+      {sources.map((source) => (
+        <div className="plugin-source-bar" key={source.id}>
+          <div className="plugin-source-details">
+            <div className="plugin-title-row">
+              <strong>{source.name}</strong>
+              <OriginBadge kind={source.kind} />
+              <small>
+                {!source.enabled
+                  ? pick('已停用', 'Disabled')
+                  : source.lastRefreshedAt
+                    ? pick('最近刷新 ', 'Last refreshed ') +
+                      new Date(source.lastRefreshedAt).toLocaleString(locale)
+                    : pick('尚未刷新', 'Never refreshed')}
+              </small>
+            </div>
+            <p>{source.url}</p>
+            {source.lastError && (
+              <div role="alert" className="plugin-issue">
+                {pick('刷新失败', 'Refresh failed')} · {source.lastError}
+                {source.lastRefreshedAt && pick('（仅展示缓存）', ' (cached results only)')}
+              </div>
+            )}
+          </div>
+          <div className="plugin-actions">
+            {removing === source.id ? (
+              <>
+                <button className="btn btn-ghost" type="button" onClick={() => setRemoving('')}>
+                  {pick('取消', 'Cancel')}
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    submit({
+                      path: 'sources/' + encodeURIComponent(source.id),
+                      method: 'DELETE',
+                      onSuccess: () => setRemoving(''),
+                    })
+                  }
+                >
+                  {pick('确认移除', 'Confirm removal')}
+                </button>
+              </>
+            ) : (
+              <button
+                className="btn btn-ghost"
+                type="button"
+                disabled={busy}
+                onClick={() => setRemoving(source.id)}
+              >
+                {pick('移除', 'Remove')}
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}

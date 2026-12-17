@@ -716,6 +716,7 @@ test(
       service,
       plugins: [plugin],
       pluginManagement: async () => ({
+        sources: [],
         restartRequired: false,
         plugins: [
           {
@@ -723,6 +724,8 @@ test(
             name: 'Matters Next',
             version: '0.1.0',
             installed: true,
+            enabled: true,
+            originKind: 'official',
             active: true,
             managed: true,
             official: true,

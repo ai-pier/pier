@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
+import { pluginManagementRoutes } from './plugin-management-routes.ts';
 import { sessionImageRoutes } from './session-images.ts';
 import { eventRoutes } from './event-stream.ts';
 import { agentReadRoutes, writeDiscovery } from './agent-routes.ts';
@@ -2717,31 +2718,8 @@ export function buildServer({
           }
         }
       });
-      if (pluginManagement) {
-        const installOptions = z
-          .strictObject({ replaceConflicts: z.boolean().optional() })
-          .optional();
-        api.get('/plugin-management', async (req) => {
-          requireAdmin(req);
-          return pluginManagement(undefined, await collectPluginFailures());
-        });
-        for (const action of ['install', 'remove'] as const) {
-          api.post<{ Params: { id: string } }>('/plugin-management/:id/' + action, async (req) => {
-            requireAdmin(req);
-            const options = installOptions.safeParse(req.body);
-            if (
-              Object.keys(req.query as object).length ||
-              !options.success ||
-              (action === 'remove' && req.body !== undefined)
-            )
-              throw new PierError('invalid_request', '插件管理不接受额外参数。', 400);
-            return pluginManagement(
-              { action, id: req.params.id, ...options.data },
-              await collectPluginFailures(),
-            );
-          });
-        }
-      }
+      if (pluginManagement)
+        pluginManagementRoutes(api, requireAdmin, pluginManagement, collectPluginFailures);
       const isRemoteDevice = (deviceId?: string) =>
         !!deviceId && deviceId !== (hub?.store.id ?? hostname());
       const assertDeviceOwner = async (req: object, deviceId: string) => {
