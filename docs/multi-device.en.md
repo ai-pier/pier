@@ -80,6 +80,12 @@ pier read --workspace "$SESSION_ID"
 - **Recovery & Replay**: Reconnecting nodes resume from their acknowledged event cursor or publish a fresh baseline if past the retention window. Operations in flight across a disconnect resolve idempotently via `requestId`.
 - **Disconnect / Revocation**: Stop and unpair cleanly on a node via `pier disconnect --stop`, or revoke any node from the hub's **Devices** panel (`pier revoke-device <deviceId>`). Each node holds an independent credential whose hash is stored on the hub.
 
+## Reading large remote sessions
+
+The node and hub negotiate `chunkedRpc` on each connection. When both support it, they split JSON-RPC responses larger than 1 MiB into ordered chunks. Each complete response can contain up to 64 MiB of UTF-8 JSON. Each connection has a 128 MiB chunk buffer budget per direction. If the response is incomplete 60 seconds after the first chunk arrives, the receiver releases its buffer and returns `504 rpc_chunk_timeout`.
+
+Upgrade the sending node to enable size checks even with older hubs. Without negotiation, the upgraded node limits responses to 8 MiB. A response over the applicable limit returns `413 payload_too_large`. Use `GET /api/sessions/:id?toolBodies=on-demand` to load tool bodies separately or `?turns=2` (`recentTurns` in the SDK) to read the latest two turns.
+
 ## Production Hosting, Subpath Reverse Proxy & SQLite WAL Operations
 
 When deploying a managed Hub via `Dockerfile.hub` or embedded `@ai-pier/hub` (see [`packages/hub/README.md`](../packages/hub/README.md) for full options):

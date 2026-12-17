@@ -1,11 +1,3 @@
-import { createWebSocketStream, type WebSocket } from 'ws';
-import {
-  createMessageConnection,
-  StreamMessageReader,
-  StreamMessageWriter,
-  ResponseError,
-  type MessageConnection,
-} from 'vscode-jsonrpc/node';
 import {
   agentIdPattern,
   localSessionIdPattern,
@@ -22,7 +14,8 @@ import {
 } from '@ai-pier/core/plugin';
 import { z } from 'zod';
 
-export const maxDeviceFrame = 24 * 1024 * 1024;
+export { maxDeviceFrame } from './device-chunking.ts';
+export { connection, fromRpc, rpcError, rpcFailure } from './device-rpc.ts';
 export const uuid = z.string().uuid();
 export const localSessionId = z.string().regex(localSessionIdPattern).max(146);
 export const requestId = uuid;
@@ -41,6 +34,7 @@ export const devicePluginDescriptorSchema = z
   .strict();
 export const deviceCapabilitiesSchema = z
   .object({
+    chunkedRpc: z.boolean().optional(),
     pluginCall: z.boolean().optional(),
     deviceStream: z.boolean().optional(),
   })
@@ -320,45 +314,4 @@ export function hubWsUrl(origin: string, path: string): URL {
   const url = hubUrl(origin, path);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return url;
-}
-export function connection(socket: WebSocket): MessageConnection {
-  const stream = createWebSocketStream(socket);
-  const rpc = createMessageConnection(
-    new StreamMessageReader(stream),
-    new StreamMessageWriter(stream),
-    {
-      error() {},
-      warn() {},
-      info() {},
-      log() {},
-    },
-  );
-  // A handler can finish after the peer closes. Keep the transport responsible for
-  // late write errors even after JSON-RPC has released its readers and requests.
-  stream.on('error', () => rpc.dispose());
-  socket.once('close', () => stream.destroy());
-  return rpc;
-}
-export function rpcError(error: unknown): ResponseError<{ code: string; status: number }> {
-  const e =
-    error instanceof PierError ? error : new PierError('device_error', '设备处理请求失败。', 502);
-  return new ResponseError(-32000, e.message, { code: e.code, status: e.status });
-}
-export function fromRpc(error: unknown, operationDispatched = false): never {
-  if (error instanceof ResponseError && error.data && typeof error.data === 'object') {
-    const d = error.data as { code?: unknown; status?: unknown };
-    if (
-      typeof d.code === 'string' &&
-      typeof d.status === 'number' &&
-      d.status >= 400 &&
-      d.status <= 599
-    )
-      throw new PierError(d.code, error.message, d.status);
-  }
-  if (error instanceof ResponseError && error.code === -32601) {
-    throw new PierError('method_not_supported', '目标设备版本不支持此操作。', 501);
-  }
-  if (operationDispatched)
-    throw new PierError('delivery_unknown', '与原设备的连接已断开，等待确认送达状态。', 502);
-  throw new PierError('device_offline', '设备连接已中断。', 503);
 }

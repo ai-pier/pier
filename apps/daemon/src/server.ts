@@ -710,6 +710,7 @@ export function buildServer({
     );
   }
   const nativeDiagnostics = [
+    'ai-pier.device.sync',
     'ai-pier.codex.transport',
     'ai-pier.codex.observation',
     'ai-pier.claude.native',
@@ -2240,6 +2241,7 @@ export function buildServer({
           nodeVersion: process.version,
           plugins: localNodeRuntime.descriptors(),
           capabilities: {
+            chunkedRpc: true,
             pluginCall: true,
             deviceStream: true,
             historyWindows: true,

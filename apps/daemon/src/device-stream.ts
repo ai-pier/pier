@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type WebSocket from 'ws';
 import { PierError } from '@ai-pier/core';
+import { maxDeviceFrame } from './device-chunking.ts';
 import type {
   PierDeviceStream,
   PierDeviceStreamCloseInfo,
@@ -103,20 +104,16 @@ function validateControlMessage(message: PierStreamControlMessage): Buffer {
 }
 
 function encodeDataFrame(data: PierStreamData): Buffer {
-  if (typeof data === 'string') {
-    const payload = Buffer.from(data, 'utf8');
-    const frame = Buffer.allocUnsafe(1 + payload.byteLength);
-    frame[0] = FRAME_TEXT;
-    payload.copy(frame, 1);
-    return frame;
-  }
-  if (data instanceof Uint8Array) {
-    const frame = Buffer.allocUnsafe(1 + data.byteLength);
-    frame[0] = FRAME_BINARY;
-    Buffer.from(data.buffer, data.byteOffset, data.byteLength).copy(frame, 1);
-    return frame;
-  }
-  throw new PierError('invalid_request', '数据帧须为字符串或 Uint8Array。', 400);
+  if (typeof data !== 'string' && !(data instanceof Uint8Array))
+    throw new PierError('invalid_request', '数据帧须为字符串或 Uint8Array。', 400);
+  const size = 1 + Buffer.byteLength(data);
+  if (size > maxDeviceFrame)
+    throw new PierError('payload_too_large', '数据帧超过设备链路上限，请拆分后发送。', 413);
+  const frame = Buffer.allocUnsafe(size);
+  frame[0] = typeof data === 'string' ? FRAME_TEXT : FRAME_BINARY;
+  if (typeof data === 'string') frame.write(data, 1);
+  else frame.set(data, 1);
+  return frame;
 }
 
 function encodeControlFrame(message: PierStreamControlMessage): Buffer {
