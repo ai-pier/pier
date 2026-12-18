@@ -305,13 +305,9 @@ export class RuntimeBrokerClient {
     for (const message of this.attaching!) this.enqueue(message);
     this.attaching = undefined;
     await this.inbox;
-    const shouldReload =
-      snapshot.reloadRecommended ||
-      (snapshot.pendingUpgrade &&
-        (await this.peer.request<BrokerStatus>({ method: 'broker.status' })).reloadRecommended);
-    if (shouldReload) {
+    if ((snapshot.reloadRecommended || snapshot.pendingUpgrade) && this.active.size === 0) {
       try {
-        await this.peer.request({ method: 'broker.shutdown' });
+        await this.peer.request({ method: 'broker.shutdown', timeoutMs: 3_000 });
         return false;
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'runtime_busy')) throw error;

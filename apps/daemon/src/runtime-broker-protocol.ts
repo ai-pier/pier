@@ -296,7 +296,7 @@ export type BrokerRequest =
     }
   | { method: 'broker.status' }
   | { method: 'broker.detach' }
-  | { method: 'broker.shutdown'; force?: boolean };
+  | { method: 'broker.shutdown'; force?: boolean; timeoutMs?: number };
 export type BrokerNotification =
   | { method: 'broker.event'; event: BrokerEventEnvelope }
   | { method: 'broker.binding'; mutation: BrokerBindingMutation }

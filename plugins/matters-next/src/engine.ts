@@ -84,6 +84,7 @@ export class DelegationEngine {
         });
         if (d.status === 'reviewing') invalidate(d);
       } else if (event.phase === 'delivered') {
+        if (!prev && event.delivery === undefined) return;
         this.delivered(
           d,
           requestId,
@@ -474,6 +475,7 @@ export class DelegationEngine {
           },
           true,
         );
+      else if (op?.sessionId === d.childSessionId && op.state === 'submitted') continue;
       else
         this.handleHumanSend(
           {

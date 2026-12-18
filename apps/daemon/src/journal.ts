@@ -72,6 +72,7 @@ import type {
   OperationOutcome,
   PendingOperationSecurity,
   PendingSessionCreated,
+  ReconciledOperationEvent,
   RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
@@ -309,6 +310,9 @@ export class SendJournal {
   private readonly locks: string;
   private isActive?: (requestId: string) => boolean;
   private readonly pendingCreatedListeners = new Set<() => void>();
+  private readonly operationReconciledListeners = new Set<
+    (event: ReconciledOperationEvent) => void
+  >();
   private closed = false;
   readonly token: string;
   readonly directory: string;
@@ -1028,6 +1032,13 @@ export class SendJournal {
     };
   }
 
+  onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
+    this.operationReconciledListeners.add(listener);
+    return () => {
+      this.operationReconciledListeners.delete(listener);
+    };
+  }
+
   listPendingSessionCreated(): PendingSessionCreated[] {
     const rows = this.db
       .prepare("SELECT value FROM settings WHERE key LIKE 'op-created:%'")
@@ -1054,15 +1065,17 @@ export class SendJournal {
   ): boolean {
     let credential: SessionCredentialRecord | undefined;
     let queuedCreated = false;
+    let reconciled: { sessionId: string; kind: Operation['kind'] } | undefined;
     const changed = this.transaction(() => {
       const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
       const send = this.db
         .prepare(
           `UPDATE sends SET state=?, result=? WHERE id=? AND state IN ('submitted','unknown')
-         AND state<>? RETURNING session`,
+         AND state<>? RETURNING session, kind`,
         )
         .get(outcome.state, JSON.stringify(result), requestId, outcome.state);
       if (!send) return false;
+      reconciled = { sessionId: String(send.session), kind: send.kind as Operation['kind'] };
       const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
       credential = this.sessionCredentials.settlement(requestId, session);
       if (credential) {
@@ -1100,6 +1113,15 @@ export class SendJournal {
     if (credential) this.sessionCredentials.index(credential);
     if (queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
+    }
+    if (changed && reconciled && options?.notifyPendingCreated) {
+      const event: ReconciledOperationEvent = {
+        requestId,
+        sessionId: reconciled.sessionId,
+        kind: reconciled.kind,
+        outcome,
+      };
+      for (const listener of [...this.operationReconciledListeners]) listener(event);
     }
     return changed;
   }

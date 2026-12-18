@@ -111,7 +111,11 @@ import {
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
-import type { JournalStoreInput, PierHubStorage } from './storage/types.ts';
+import type {
+  JournalStoreInput,
+  PierHubStorage,
+  ReconciledOperationEvent,
+} from './storage/types.ts';
 import { ProviderStore } from './provider-store.ts';
 import { assertMentionsAllowed, resolveAndFormatMentions } from './mentions.ts';
 import websocket from '@fastify/websocket';
@@ -858,12 +862,40 @@ export function buildServer({
   const unsubscribePendingCreated = journal.onPendingSessionCreated?.(() =>
     drainPendingSessionCreated(),
   );
+  const pendingReconciledOps: ReconciledOperationEvent[] = [];
+  const emitReconciledOperation = (event: ReconciledOperationEvent) => {
+    if (event.kind !== 'message') return;
+    if (!pluginsReady) {
+      pendingReconciledOps.push(event);
+      return;
+    }
+    if (shutdown.signal.aborted) return;
+    if (event.outcome.state === 'completed') {
+      emitHumanSend({
+        sessionId: event.sessionId,
+        requestId: event.requestId,
+        phase: 'delivered',
+        receipt: event.outcome.receipt,
+      });
+    } else {
+      emitHumanSend({
+        sessionId: event.sessionId,
+        requestId: event.requestId,
+        phase: 'failed',
+        code: event.outcome.error.code,
+        deliveryUnknown:
+          event.outcome.state === 'unknown' || event.outcome.error.code === 'delivery_unknown',
+      });
+    }
+  };
+  const unsubscribeReconciledOp = journal.onOperationReconciled?.(emitReconciledOperation);
   app.addHook('onReady', async () => {
     if (ownsEventBus) await eventBus.init();
     const reclassified = await events.alignSourceAgents(service.sourceAgents);
     if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
     observer.start();
     pluginsReady = true;
+    for (const event of pendingReconciledOps.splice(0)) emitReconciledOperation(event);
     drainPendingSessionCreated();
     await drainingSessionCreated;
   });
@@ -5678,6 +5710,7 @@ export function buildServer({
     } finally {
       unsubscribeOnEvent?.();
       unsubscribePendingCreated?.();
+      unsubscribeReconciledOp?.();
       unsubscribeBusEvents();
       unsubscribeBusDirectory?.();
       unsubscribeBusDeviceStatus?.();

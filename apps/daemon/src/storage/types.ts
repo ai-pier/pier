@@ -113,6 +113,13 @@ export type OperationOutcome =
   | { state: 'completed'; receipt: Receipt }
   | { state: 'failed' | 'unknown'; error: NonNullable<Operation['error']> };
 
+export interface ReconciledOperationEvent {
+  requestId: string;
+  sessionId: string;
+  kind: Operation['kind'];
+  outcome: OperationOutcome;
+}
+
 export interface RuntimeBindings {
   mcpAccess: [string, PierMcpAccess][];
   sessionProviders: [string, string][];
@@ -206,6 +213,7 @@ export interface JournalStorage {
   listPendingSessionCreated?(): Promise<PendingSessionCreated[]>;
   clearPendingSessionCreated?(requestId: string): Promise<void>;
   onPendingSessionCreated?(listener: () => void): () => void;
+  onOperationReconciled?(listener: (event: ReconciledOperationEvent) => void): () => void;
   sessionProviders(source: string): SessionProvidersHandle;
   rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void>;
   sessionPermissionMode(sessionId: string): Promise<string | undefined>;

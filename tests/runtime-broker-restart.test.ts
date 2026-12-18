@@ -983,3 +983,215 @@ export default {
     await concApp.close();
   },
 );
+
+test(
+  'bounded single-scan reload, fork reload guard, class-based observe binding, and detached operation reconciliation',
+  unix,
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-broker-guard-')));
+    const state = join(root, 'state');
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    const observedFile = join(root, 'observed.txt');
+    const listLogFile = join(root, 'list-pids.log');
+    const busyFlag = join(root, 'busy.flag');
+    const delayFlag = join(root, 'delay.flag');
+    const guardMod = join(root, 'guard-runtime.mjs');
+    await writeFile(
+      guardMod,
+      `import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+const root = ${JSON.stringify(root)};
+const observedFile = ${JSON.stringify(observedFile)};
+const listLogFile = ${JSON.stringify(listLogFile)};
+const busyFlag = ${JSON.stringify(busyFlag)};
+const delayFlag = ${JSON.stringify(delayFlag)};
+class GuardAdapter {
+  agent = 'guard-rt';
+  constructor() {
+    this.marker = 'class-bound-ok';
+  }
+  async observe() {
+    if (this?.marker !== 'class-bound-ok') throw new Error('lost this binding');
+    writeFileSync(observedFile, this.marker + ':' + process.pid);
+    return () => {};
+  }
+  session(id = 's1') {
+    return {
+      nativeId: id,
+      cwd: root,
+      title: 'Guard',
+      updatedAt: new Date().toISOString(),
+      activity: { state: existsSync(busyFlag) ? 'running' : 'idle' },
+    };
+  }
+  async list() {
+    appendFileSync(listLogFile, process.pid + '\\n');
+    if (existsSync(delayFlag)) await delay(4500);
+    return [this.session()];
+  }
+  async lookup(id) { return this.session(id); }
+  async read(id) { return { session: this.session(id), access: { mode: 'reply' }, messages: [] }; }
+  async send(id) { return { nativeId: id }; }
+  async create() { return { nativeId: 'created-1' }; }
+  async fork(id) { return { nativeId: id + '-fork' }; }
+}
+export default {
+  protocolVersion: 1,
+  id: 'guard-rt',
+  label: 'Guard Runtime',
+  hosting: 'broker',
+  create() {
+    return {
+      source: root,
+      adapter: new GuardAdapter(),
+    };
+  },
+};`,
+    );
+    await writeFile(join(state, 'runtimes.json'), JSON.stringify([{ module: guardMod }]));
+    const srv = createServer().listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    const port = (srv.address() as { port: number }).port;
+    srv.close();
+    await once(srv, 'close');
+    const baseEnv = {
+      PATH: process.env.PATH,
+      HOME: root,
+      PIER_STATE_DIR: state,
+      PIER_PORT: String(port),
+      PIER_PROJECTS: JSON.stringify([root]),
+    };
+    const pidFile = join(state, 'runtime-broker.pid');
+    t.after(async () => {
+      try {
+        const pid = readLiveDaemonPid(state);
+        if (pid) process.kill(pid, 'SIGTERM');
+        if (existsSync(pidFile)) {
+          const b = Number(readFileSync(pidFile));
+          if (isProcessAlive(b)) process.kill(b, 'SIGTERM');
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+    const cli = async (extraEnv: Record<string, string>, ...args: string[]) =>
+      JSON.parse(
+        (
+          await run(process.execPath, [entry, ...args], {
+            env: { ...baseEnv, ...extraEnv },
+            timeout: 25_000,
+          })
+        ).stdout,
+      );
+
+    // 1. Class-based observe() preserves `this` binding inside broker.
+    await cli({}, 'connect');
+    await until(() => existsSync(observedFile), 'class-based observe() marker');
+    const pid1 = Number(readFileSync(pidFile, 'utf8'));
+    assert.equal(readFileSync(observedFile, 'utf8'), 'class-bound-ok:' + pid1);
+
+    // 2. Idle config/env reload scans list() on the old broker EXACTLY ONCE (not twice).
+    await writeFile(listLogFile, '');
+    await cli({ ANTHROPIC_BASE_URL: 'https://gw-1.example' }, 'connect', '--restart');
+    const pid2 = Number(readFileSync(pidFile, 'utf8'));
+    assert.notEqual(pid2, pid1, 'idle broker should reload on env drift');
+    const oldPidScans = readFileSync(listLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => Number(line) === pid1).length;
+    assert.equal(oldPidScans, 1, 'idle startup reload must scan old broker list() only once');
+
+    // 3. Busy broker stays alive on env drift and blocks BOTH create and fork.
+    await writeFile(busyFlag, '1');
+    await cli({ ANTHROPIC_BASE_URL: 'https://gw-2.example' }, 'connect', '--restart');
+    assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
+    const client = openLocalPier(baseEnv);
+    const guardSession = (await client.list()).sessions.find((s) => s.agent === 'guard-rt');
+    assert.ok(guardSession);
+    await assert.rejects(
+      client.fork(guardSession.id, crypto.randomUUID(), { text: 'Fork while drifted' }),
+      { code: 'runtime_reload_required' },
+    );
+
+    // 4. Slow list() (>3s) does NOT block startup reload indefinitely; bounded by 3s probe.
+    await rm(busyFlag, { force: true });
+    await writeFile(delayFlag, '1');
+    const started = Date.now();
+    await cli({ ANTHROPIC_BASE_URL: 'https://gw-3.example' }, 'connect', '--restart');
+    const elapsed = Date.now() - started;
+    assert.equal(Number(readFileSync(pidFile, 'utf8')), pid2);
+    assert.ok(elapsed < 10_000, `slow list() restart should stay bounded, took ${elapsed}ms`);
+    await rm(delayFlag, { force: true });
+    await cli({}, 'disconnect', '--stop', '--stop-runtimes');
+
+    // 5. Detached message reconciliation emits onHumanSendLifecycle (including pre-ready buffer)
+    //    while non-message operations (e.g. approval) do not.
+    const recDir = await mkdtemp(join(tmpdir(), 'pier-reconcile-human-'));
+    t.after(() => rm(recDir, { recursive: true, force: true }));
+    const recJournal = new SendJournal(recDir);
+    const msgReq = crypto.randomUUID();
+    const approvalReq = crypto.randomUUID();
+    await assert.rejects(
+      recJournal.dispatch(
+        'guard-rt.guard-src.s1',
+        'detached hello',
+        msgReq,
+        async () => {
+          throw new BrokerDetachedError();
+        },
+        { cwd: recDir, kind: 'message' },
+      ),
+      { code: 'delivery_unknown' },
+    );
+    await assert.rejects(
+      recJournal.dispatch(
+        'guard-rt.guard-src.s1',
+        '["k","accept"]',
+        approvalReq,
+        async () => {
+          throw new BrokerDetachedError();
+        },
+        { cwd: recDir, kind: 'approval' },
+      ),
+      { code: 'delivery_unknown' },
+    );
+    const lifecycleEvents: unknown[] = [];
+    const recApp = buildServer({
+      service: new PierService([], () => true),
+      journal: recJournal,
+      plugins: [
+        {
+          protocolVersion: 1,
+          id: 'human-rec-plugin',
+          name: 'Human Reconcile Plugin',
+          server(host) {
+            host.onHumanSendLifecycle((event) => {
+              lifecycleEvents.push(event);
+            });
+          },
+        },
+      ],
+    });
+    // Settle BEFORE app.ready() to verify pre-ready buffering + flush on onReady.
+    recJournal.reconcileOperation(
+      msgReq,
+      { state: 'completed', receipt: { nativeId: 's1', turnId: 't-detached' } },
+      { notifyPendingCreated: true },
+    );
+    recJournal.reconcileOperation(
+      approvalReq,
+      { state: 'completed', receipt: { nativeId: 's1' } },
+      { notifyPendingCreated: true },
+    );
+    await recApp.ready();
+    await recApp.close();
+    assert.deepEqual(lifecycleEvents, [
+      {
+        sessionId: 'guard-rt.guard-src.s1',
+        requestId: msgReq,
+        phase: 'delivered',
+        receipt: { nativeId: 's1', turnId: 't-detached' },
+      },
+    ]);
+  },
+);

@@ -36,6 +36,7 @@ import type {
   OperationOutcome,
   PendingOperationSecurity,
   PendingSessionCreated,
+  ReconciledOperationEvent,
   RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
@@ -53,6 +54,9 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
   private _token?: string;
   private isActive?: (requestId: string) => boolean;
   private readonly pendingCreatedListeners = new Set<() => void>();
+  private readonly operationReconciledListeners = new Set<
+    (event: ReconciledOperationEvent) => void
+  >();
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
   private readonly providerCache = new Map<string, string>();
@@ -458,6 +462,13 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     };
   }
 
+  onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
+    this.operationReconciledListeners.add(listener);
+    return () => {
+      this.operationReconciledListeners.delete(listener);
+    };
+  }
+
   async listPendingSessionCreated(): Promise<PendingSessionCreated[]> {
     const res = await this.runner.query<{ value: string }>(
       `SELECT value FROM ${this.tables.journalSettings} WHERE key LIKE 'op-created:%'`,
@@ -486,15 +497,17 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
   ): Promise<boolean> {
     let credential: SessionCredentialRecord | undefined;
     let queuedCreated = false;
+    let reconciled: { sessionId: string; kind: Operation['kind'] } | undefined;
     const changed = await this.runner.transaction(async (tx) => {
       const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
-      const send = await tx.query<{ session: string }>(
+      const send = await tx.query<{ session: string; kind: Operation['kind'] }>(
         `UPDATE ${this.tables.sends} SET state = $1, result = $2
          WHERE id = $3 AND state IN ('submitted', 'unknown') AND state <> $1
-         RETURNING session`,
+         RETURNING session, kind`,
         [outcome.state, JSON.stringify(result), requestId],
       );
       if (!send.rows.length) return false;
+      reconciled = { sessionId: send.rows[0].session, kind: send.rows[0].kind };
       const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
       credential = this.sessionCredentials.settlement(requestId, session);
       if (credential) {
@@ -534,6 +547,15 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     if (credential) this.sessionCredentials.index(credential);
     if (queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
+    }
+    if (changed && reconciled && options?.notifyPendingCreated) {
+      const event: ReconciledOperationEvent = {
+        requestId,
+        sessionId: reconciled.sessionId,
+        kind: reconciled.kind,
+        outcome,
+      };
+      for (const listener of [...this.operationReconciledListeners]) listener(event);
     }
     return changed;
   }

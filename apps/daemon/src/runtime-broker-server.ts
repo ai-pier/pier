@@ -328,7 +328,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     if (!observe || runtime.unobserve || runtime.observing || closing) return;
     runtime.observing = Promise.resolve()
       .then(() =>
-        observe((change) => {
+        observe.call(runtime.binding.adapter, (change) => {
           runtime.touched = true;
           if (nativeIdPattern.test(change.nativeId))
             emit({
@@ -509,10 +509,10 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     if (!runtime || typeof runtime.binding.adapter[call.method] !== 'function')
       throw new PierError('runtime_unavailable', '此运行时不支持该操作。', 409);
     const { method, operationId } = call;
-    if (method === 'create' && runtime.createBlocked)
+    if ((method === 'create' || method === 'fork') && runtime.createBlocked)
       throw new PierError(
         'runtime_reload_required',
-        '该运行时的环境或配置已变更，需等待活跃会话结束并重载后再新建会话。',
+        '该运行时的环境或配置已变更，需等待活跃会话结束并重载后再新建或派生会话。',
         409,
       );
     if (writeMethods.has(method)) runtime.touched = true;
@@ -613,6 +613,21 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     };
   }
 
+  async function probeStatus(timeoutMs: number): Promise<BrokerStatus | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        status().catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   let checkingActivity = false;
   async function scheduleIdle(expired = false) {
     clearTimeout(idleTimer);
@@ -650,11 +665,14 @@ async function startBroker({ stateDir, env = process.env }: Options) {
                 409,
               );
             }
-            const current = await status();
-            if (current.activeSessions || current.unknownRuntimes || pending()) {
+            const current =
+              request.timeoutMs && request.timeoutMs > 0
+                ? await probeStatus(request.timeoutMs)
+                : await status();
+            if (!current || current.activeSessions || current.unknownRuntimes || pending()) {
               throw new PierError(
                 'runtime_busy',
-                current.unknownRuntimes
+                !current || current.unknownRuntimes
                   ? '部分运行时状态暂不可确认，无法安全停止，请稍后重试或使用 --force。'
                   : '运行时仍有活跃会话或未确认操作，请先完成或使用 --force。',
                 409,
@@ -677,7 +695,6 @@ async function startBroker({ stateDir, env = process.env }: Options) {
               request.host.expectedRuntimes,
               request.host.runtimeEnvDigest,
             );
-            const upgrade = changed && !pending() ? await status() : undefined;
             if (socket.destroyed || closing) return;
             client = peer;
             for (const waiter of [...hostWaiters]) waiter.resolve(peer);
@@ -688,8 +705,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
               settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
               replayEvents: events.replay(),
-              pendingUpgrade: changed && !upgrade?.reloadRecommended,
-              reloadRecommended: !!upgrade?.reloadRecommended,
+              pendingUpgrade: changed,
+              reloadRecommended: false,
             } satisfies BrokerAttachment;
           } finally {
             attaching = undefined;

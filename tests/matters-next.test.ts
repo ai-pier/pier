@@ -1022,6 +1022,46 @@ test('resume submits a newer completed turn after an earlier delivered input was
   assert.equal(updated.resultTurnId, 'turn-fixed');
 });
 
+test('recover preserves submitted broker-owned human send and settles on reconciled delivery', async (t) => {
+  const f = await fixture(t);
+  const { delegation: d } = await f.dispatch({ worktree: 'none' });
+  const child = d.childSessionId as string;
+  const reqId = randomUUID();
+  f.human({
+    phase: 'dispatching',
+    sessionId: child,
+    requestId: reqId,
+    textPreview: 'in-flight across restart',
+    delivery: 'start',
+  });
+  // Operation is still in flight inside the detached broker when the new daemon boots.
+  f.operations.set(reqId, { requestId: reqId, sessionId: child, state: 'submitted' });
+  await f.restart();
+  assert.equal((await f.get(d.id)).status, 'active');
+
+  // Unrelated reconciled message (without prior dispatching record or delivery mode) is ignored.
+  f.human({
+    phase: 'delivered',
+    sessionId: child,
+    requestId: randomUUID(),
+    receipt: { nativeId: child, turnId: 'unrelated-agent-turn' },
+  });
+  assert.equal((await f.get(d.id)).status, 'active');
+
+  // Reconciled delivery for the tracked human send settles cleanly without needs-human.
+  f.human({
+    phase: 'delivered',
+    sessionId: child,
+    requestId: reqId,
+    receipt: { nativeId: child, turnId: 'turn-after-restart' },
+  });
+  await f.finish(child, 'turn-after-restart');
+  await delay(30);
+  const updated = await f.get(d.id);
+  assert.equal(updated.status, 'reviewing');
+  assert.equal(updated.resultTurnId, 'turn-after-restart');
+});
+
 test('release workflow PACKAGES includes plugin-matters-next', () => {
   const workflow = readFileSync(resolve('.github/workflows/release.yml'), 'utf8');
   assert.match(workflow, /PACKAGES=\([^)]*\bplugin-matters-next\b[^)]*\)/);
