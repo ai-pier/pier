@@ -84,7 +84,7 @@ export function RuntimeRow({
           <div className="plugin-title-row">
             <strong>{name}</strong>
             {r.version && <small>{r.version}</small>}
-            {r.active && (
+            {r.active && !cliMissing && (
               <span className="plugin-badge is-active">
                 {locale === 'zh' ? '运行中' : 'Running'}
               </span>

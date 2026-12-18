@@ -8,11 +8,14 @@ import {
   CLI_NOT_INSTALLED_CODE,
   normalizeSourceIssueSeverity,
   isWarningSourceIssue,
+  type Agent,
+  type Session,
   type SourceIssue,
 } from '../packages/core/src/index.ts';
 import { listSchema, catalogUpdateSchema } from '../apps/daemon/src/device-wire.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { mergeDeviceSnapshot } from '../apps/daemon/src/storage/devices-logic.ts';
 
 const warningIssue: SourceIssue = {
   agent: 'agy',
@@ -129,4 +132,69 @@ test('hub devices store keeps warning severity on the cross-device snapshot path
   t.after(() => reopened.close());
   const durable = reopened.get(deviceId);
   assert.equal(durable?.issues[0]?.severity, 'warning');
+});
+
+function makeSession(agent: Agent, id: string): Session {
+  return {
+    id,
+    nativeId: id,
+    agent,
+    title: id,
+    cwd: '/tmp/pier-severity',
+    updatedAt: '2026-12-18T00:00:00.000Z',
+    activity: { state: 'idle' },
+  };
+}
+
+test('mergeDeviceSnapshot keeps warning-only incoming sessions and preserves error agents', () => {
+  const previous = [makeSession('agy', 'old-agy'), makeSession('codex', 'old-codex')];
+  const incoming = [makeSession('agy', 'new-agy'), makeSession('codex', 'new-codex')];
+
+  const warningMerged = mergeDeviceSnapshot(previous, incoming, [warningIssue]);
+  assert.deepEqual(
+    warningMerged.map((session) => session.id),
+    ['new-agy', 'new-codex'],
+  );
+
+  const errorMerged = mergeDeviceSnapshot(previous, incoming, [errorIssue]);
+  assert.deepEqual(
+    errorMerged.map((session) => session.id),
+    ['new-agy', 'old-codex'],
+  );
+
+  const mixedMerged = mergeDeviceSnapshot(previous, incoming, [warningIssue, errorIssue]);
+  assert.deepEqual(
+    mixedMerged.map((session) => session.id),
+    ['new-agy', 'old-codex'],
+  );
+});
+
+test('event store reconciles removed sessions for warning-only agents but blocks error agents', async (t) => {
+  const warningDir = await mkdtemp(join(tmpdir(), 'pier-severity-warning-cleanup-'));
+  const warningStore = new EventStore(warningDir);
+  t.after(async () => {
+    warningStore.close();
+    await rm(warningDir, { recursive: true, force: true });
+  });
+  const warningSession = makeSession('agy', 'warning-session');
+  warningStore.catalog({ sessions: [warningSession], issues: [] }, () => true, ['agy']);
+  assert.equal(warningStore.catalogAfter(0)?.list.sessions.length, 1);
+
+  warningStore.catalog({ sessions: [], issues: [warningIssue] }, () => true, ['agy']);
+  assert.equal(warningStore.catalogAfter(0)?.list.sessions.length, 0);
+
+  const errorDir = await mkdtemp(join(tmpdir(), 'pier-severity-error-keep-'));
+  const errorStore = new EventStore(errorDir);
+  t.after(async () => {
+    errorStore.close();
+    await rm(errorDir, { recursive: true, force: true });
+  });
+  const errorSession = makeSession('codex', 'error-session');
+  errorStore.catalog({ sessions: [errorSession], issues: [] }, () => true, ['codex']);
+  assert.equal(errorStore.catalogAfter(0)?.list.sessions.length, 1);
+
+  errorStore.catalog({ sessions: [], issues: [errorIssue] }, () => true, ['codex']);
+  const kept = errorStore.catalogAfter(0);
+  assert.equal(kept?.list.sessions.length, 1);
+  assert.equal(kept?.list.sessions[0]?.id, 'error-session');
 });

@@ -53,6 +53,7 @@ export const PierSessionSidebar = defineComponent({
     refreshing: optionalFlag,
     failure: String,
     onRefresh: Function as PropType<ReactProps['onRefresh']>,
+    onOpenSourceGuidance: Function as PropType<ReactProps['onOpenSourceGuidance']>,
     dismissals: Object as PropType<ReactProps['dismissals']>,
     attentionError: String,
     onDismissAttention: Function as PropType<ReactProps['onDismissAttention']>,

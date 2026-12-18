@@ -14,6 +14,7 @@ import {
   type ProviderProfile,
   type ProviderWireApi,
   type SessionMcpScope,
+  type SourceIssueSeverity,
   type StdioMcpServer,
 } from '@ai-pier/core';
 import type { Binding } from '@ai-pier/core/service';
@@ -144,12 +145,19 @@ export class BrokerDetachedError extends PierError {
 
 export function serializePierError(error: unknown) {
   return error instanceof PierError
-    ? { code: error.code, message: error.message, status: error.status }
+    ? {
+        code: error.code,
+        message: error.message,
+        status: error.status,
+        ...(error.severity ? { severity: error.severity } : {}),
+      }
     : { code: 'runtime_unavailable', message: '运行时调用失败。', status: 502 };
 }
 type WireError = ReturnType<typeof serializePierError>;
 export function deserializePierError(error: WireError) {
-  return new PierError(error.code, error.message, error.status);
+  const severity: SourceIssueSeverity | undefined =
+    error.severity === 'warning' || error.severity === 'error' ? error.severity : undefined;
+  return new PierError(error.code, error.message, error.status, severity);
 }
 
 export const encodeBrokerImage = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');

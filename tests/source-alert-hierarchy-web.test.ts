@@ -72,6 +72,12 @@ async function bootMatrix() {
     { source: 'pi-profile', adapter: matrixAdapter('pi', { issue: missingCli('Pi') }) },
     { source: 'zcode-profile', adapter: matrixAdapter('zcode', { issue: missingCli('ZCode') }) },
     {
+      // An actively loaded source that still reports the optional CLI missing:
+      // the green Running badge must yield to the gentle missing-CLI badge.
+      source: 'active-cli-profile',
+      adapter: matrixAdapter('active-cli', { issue: missingCli('ActiveCli') }),
+    },
+    {
       source: 'gemini-profile',
       adapter: matrixAdapter('acp-gemini', { issue: missingCli('Gemini CLI') }),
     },
@@ -89,6 +95,7 @@ async function bootMatrix() {
   const runtimeManagement = await createRuntimeManagement({
     state,
     env,
+    active: () => [{ id: 'active-cli', label: 'Active CLI' }],
     liveIssues: () => service.lastCatalogIssues(),
   });
   const devices = new DevicesStore(state, 'Hub');
@@ -197,6 +204,33 @@ test(
           assert.equal(
             await page.getByTestId('runtime-codex').getByTestId('runtime-issue-badge').count(),
             0,
+          );
+
+          // An active runtime with a missing optional CLI must never show the
+          // green Running badge alongside the amber missing-CLI badge.
+          const activeCliRow = page.getByTestId('runtime-active-cli');
+          await activeCliRow.waitFor();
+          assert.equal(
+            await activeCliRow.locator('.plugin-badge.is-active').count(),
+            0,
+            'active+cliMissing must not render the Running badge',
+          );
+          assert.equal(
+            await activeCliRow.getByText('运行中', { exact: true }).count(),
+            0,
+            'active+cliMissing must not render Running text',
+          );
+          const activeCliBadge = activeCliRow.getByTestId('runtime-issue-badge');
+          await activeCliBadge.waitFor();
+          assert.ok(
+            (await activeCliBadge.getAttribute('class'))?.includes('is-warning'),
+            'missing CLI stays gentle amber',
+          );
+          await assert.match(await activeCliBadge.innerText(), /未检测到本机 CLI/);
+          assert.equal(
+            await activeCliRow.locator('.plugin-title-row .plugin-badge').count(),
+            1,
+            'exactly one status badge in the title row',
           );
 
           assert.deepEqual(badResponses, [], 'bad responses: ' + badResponses.join(' | '));
