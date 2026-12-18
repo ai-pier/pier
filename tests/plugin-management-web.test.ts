@@ -89,6 +89,7 @@ test(
           assert.deepEqual(await categories.getByRole('button').allTextContents(), [
             '返回应用',
             '常规',
+            '工作区',
             '外观',
             '插件',
           ]);

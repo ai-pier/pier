@@ -26,7 +26,7 @@ function sharedPrefixLength(a: string, b: string): number {
 /**
  * Partition and rank candidate sessions for inline `@` autocomplete.
  * When plugin-provided `MentionRanks` assign `group` metadata (for example,
- * active Matters), grouped sections mirror the native Hub Web picker and
+ * active plugin groups), grouped sections mirror the native Hub Web picker and
  * ungrouped sessions collect under `standaloneLabel`.
  */
 export function groupMentionCandidates(

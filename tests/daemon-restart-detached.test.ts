@@ -268,7 +268,7 @@ test(
     await assert.rejects(cli('connect', '--restart'), {
       code: 1,
       stdout: '',
-      stderr: /intentional runtime startup failure/,
+      stderr: /intentional daemon startup failure/,
     });
     const { pid, parent } = JSON.parse(readFileSync(join(state, 'instances'), 'utf8'));
     assert.equal(isProcessAlive(pid), false);

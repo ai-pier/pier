@@ -28,7 +28,12 @@ export default {
       join(state, 'instances'),
       JSON.stringify({ pid: process.pid, parent: process.ppid }) + '\n',
     );
-    if (options.failStartup) throw new Error('intentional runtime startup failure');
+    if (options.failStartup) {
+      // Single-runtime throws are isolated at startup; simulate a fatal child
+      // process crash to verify detached startup reaping and lock cleanup.
+      process.stderr.write('intentional daemon startup failure\n');
+      process.exit(1);
+    }
     let caller: ChildProcess | undefined;
     process.once('SIGUSR2', () => {
       caller = spawn(process.execPath, [process.argv[1], 'connect', '--restart'], {
