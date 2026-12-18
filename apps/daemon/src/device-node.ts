@@ -1,3 +1,5 @@
+import { registerDeviceQuotaHandler } from './device-node-quota.ts';
+import type { LocalQuotaService } from '@ai-pier/core';
 import { localNotice } from './upgrade-state.ts';
 import { canonicalEventRows } from './event-session-ownership.ts';
 import { type DeviceMaintenance } from '@ai-pier/core';
@@ -35,6 +37,7 @@ import { registerDevicePluginHandlers } from './device-node-plugins.ts';
 
 import WebSocket from 'ws';
 export interface DeviceNodeOptions {
+  quota?: LocalQuotaService;
   plugins?: readonly PierPlugin[];
   pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   maxStreams?: number;
@@ -47,6 +50,7 @@ export interface DeviceNodeOptions {
 
 /** A node connects outward; all source operations still run in its own local service and journal. */
 export class DeviceNode {
+  private quota?: LocalQuotaService;
   private readonly store: DevicesStorage;
   private readonly service: PierService;
   private readonly journal: JournalStorage;
@@ -103,6 +107,7 @@ export class DeviceNode {
     providers?: ProviderStore,
     options?: DeviceNodeOptions,
   ) {
+    this.quota = options?.quota;
     this.store = asDevicesStorage(store);
     this.service = service;
     this.journal = asJournalStorage(journal);
@@ -111,6 +116,7 @@ export class DeviceNode {
     this.logFn = options?.log;
     if (options?.plugins?.length) {
       this.nodePlugins = new NodePluginRuntime({
+        quota: this.quota,
         deviceId: store.id,
         deviceName: store.name,
         stateDir: journal.directory,
@@ -122,6 +128,12 @@ export class DeviceNode {
       });
       this.ownsNodePlugins = true;
     }
+  }
+  bindQuota(quota: LocalQuotaService): void {
+    if (this.started) throw new Error('Quota dependency must be bound before the device starts');
+    if (this.quota && this.quota !== quota)
+      throw new Error('Device already has a different quota owner');
+    this.quota = quota;
   }
   bindNodePlugins(runtime: NodePluginRuntime) {
     this.nodePlugins = runtime;
@@ -484,6 +496,7 @@ export class DeviceNode {
       },
     });
     const node = this;
+    if (this.quota) registerDeviceQuotaHandler(serve, this.quota);
     registerDeviceSessionHandlers(serve, {
       service: this.service,
       journal: this.journal,

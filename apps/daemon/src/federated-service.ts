@@ -1,3 +1,5 @@
+import { readFederatedQuotaAttribution } from './federated-quota.ts';
+import type { LocalQuotaService } from '@ai-pier/core';
 import {
   agentName,
   PierError,
@@ -96,6 +98,9 @@ export class FederatedService extends PierService {
     super(bindings, visible, options);
     this.hub = hub;
     this.journal = asJournalStorage(journal);
+  }
+  quotaAttribution(id: string, quota: LocalQuotaService) {
+    return readFederatedQuotaAttribution(this.hub, quota, id);
   }
   private async device(id: string) {
     const ref = parseRemote(id);

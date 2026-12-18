@@ -29,6 +29,7 @@ import { UsageStore } from './store.ts';
 import { PostgresUsageStore } from './store-postgres.ts';
 import type { UsageStoreLike } from './store-types.ts';
 import { usageTools } from './tools.ts';
+import { registerQuotaRoutes } from './quota-routes.ts';
 
 type RawFilterQuery = {
   range?: string;
@@ -243,6 +244,7 @@ export async function registerUsageServer(
   close(): Promise<void>;
 }> {
   const options = resolvePluginOptions(host, directOptions);
+  const quota = await registerQuotaRoutes(host);
   let store: UsageStoreLike;
   if (host.database) {
     const pgStore = new PostgresUsageStore(host.database);
@@ -638,6 +640,7 @@ export async function registerUsageServer(
     collector,
     federation,
     async close() {
+      await quota.close();
       await federation.close();
       await collector.close();
       await store.close();

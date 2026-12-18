@@ -1,3 +1,11 @@
+export { PierQuotaOverview, type PierQuotaOverviewProps } from './PierQuotaOverview.tsx';
+export { PierQuotaCard } from './PierQuotaCard.tsx';
+export {
+  PierSessionQuotaBadge,
+  type PierSessionQuotaBadgeProps,
+} from './PierSessionQuotaBadge.tsx';
+export { QuotaWindowDetails } from './QuotaWindowDetails.tsx';
+export { QuotaClient } from '../quota-client.ts';
 export { PierUsageDashboard, type PierUsageDashboardProps } from './PierUsageDashboard.tsx';
 export { PierUsageBadge, type PierUsageBadgeProps } from './PierUsageBadge.tsx';
 export { PierUsageSessionPane, type PierUsageSessionPaneProps } from './PierUsageSessionPane.tsx';

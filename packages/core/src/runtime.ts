@@ -1,4 +1,10 @@
 import type {
+  LocalQuotaReadResult,
+  LocalQuotaScope,
+  QuotaCapabilities,
+  QuotaReadOptions,
+} from './quota.ts';
+import type {
   Agent,
   ProviderProbeResult,
   ProviderTranslator,
@@ -18,6 +24,8 @@ export interface RuntimeContext {
   readonly stateDir?: string;
   options: Readonly<Record<string, unknown>>;
   sessionMcp(source: string): SessionMcpProvider;
+  /** Persistent opaque profile identity. It does not itself verify an authenticated account. */
+  quotaScope?(source: string, accountIdentity?: string): LocalQuotaScope;
   /** Optional host provider registry & per-session provider binding store (additive in v1). */
   providers?(source: string): SessionProviderResolver;
 }
@@ -39,6 +47,11 @@ export interface ProviderExtensionContext {
 }
 
 export interface ExtensionProviderDefinition {
+  readonly quotaCapabilities?: QuotaCapabilities;
+  quotaScope?(sourceBindingId: string): Promise<LocalQuotaScope | undefined>;
+  readQuota?(
+    options: QuotaReadOptions & { sourceBindingId: string },
+  ): Promise<LocalQuotaReadResult>;
   id: string;
   label: string;
   wireApi: ProviderWireApi;

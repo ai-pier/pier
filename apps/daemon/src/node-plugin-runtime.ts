@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { PierError } from '@ai-pier/core';
+import { PierError, type LocalQuotaService } from '@ai-pier/core';
 import {
   pluginIdPattern,
   pluginMethodNamePattern,
@@ -33,6 +33,7 @@ interface RegisteredNodePlugin {
 }
 
 export interface NodePluginRuntimeOptions {
+  quota?: LocalQuotaService;
   deviceId: string;
   deviceName: string;
   stateDir: string;
@@ -130,6 +131,7 @@ export class NodePluginRuntime {
   readonly deviceId: string;
   readonly deviceName: string;
   readonly stateDir: string;
+  private readonly quota?: LocalQuotaService;
   private readonly plugins: readonly PierPlugin[];
   private readonly pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   private readonly listRuntimeRootsFn?: () => PluginRuntimeRoot[];
@@ -142,6 +144,7 @@ export class NodePluginRuntime {
   private closed = false;
 
   constructor(options: NodePluginRuntimeOptions) {
+    this.quota = options.quota;
     this.deviceId = options.deviceId;
     this.deviceName = options.deviceName;
     this.stateDir = options.stateDir;
@@ -202,7 +205,13 @@ export class NodePluginRuntime {
           ...(manifestOptions.get(plugin.id) ?? {}),
           ...(this.pluginConfigs?.[plugin.id] ?? {}),
         });
+        const quota = this.quota;
         const host: PierNodePluginHost = {
+          get quota() {
+            if (!quota)
+              throw new Error('Node plugin requires an explicit LocalQuotaService dependency');
+            return quota;
+          },
           deviceId: this.deviceId,
           deviceName: this.deviceName,
           stateDir: this.stateDir,

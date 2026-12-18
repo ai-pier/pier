@@ -39,6 +39,11 @@ import type {
   StoredSessionShare,
 } from './storage/types.ts';
 import { SessionMcpCredentials } from './storage/session-mcp-credentials.ts';
+import {
+  explicitSessionProvider,
+  encodeSessionQuotaScope,
+  decodeSessionQuotaScope,
+} from './storage/session-provider-provenance.ts';
 import { SqliteJournalAccess } from './storage/sqlite-journal-access.ts';
 
 export const accessLinkPattern = ACCESS_LINK_PATTERN;
@@ -94,19 +99,25 @@ export class SendJournal extends SqliteJournalAccess {
 
   sessionProviders(source: string): SessionProvidersHandle {
     const read = this.db.prepare(
-      'SELECT provider_id FROM session_providers WHERE source=? AND native_id=?',
+      'SELECT provider_id,quota_scope FROM session_providers WHERE source=? AND native_id=?',
     );
     const write = this.db.prepare(
-      'INSERT OR REPLACE INTO session_providers(source,native_id,provider_id) VALUES(?,?,?)',
+      'INSERT OR REPLACE INTO session_providers(source,native_id,provider_id,quota_scope) VALUES(?,?,?,?)',
     );
-    const remove = this.db.prepare('DELETE FROM session_providers WHERE source=? AND native_id=?');
     return {
       assigned(nativeId: string) {
         return read.get(source, nativeId)?.provider_id as string | undefined;
       },
-      remember(nativeId: string, providerId: string) {
-        if (!providerId || providerId === 'native') remove.run(source, nativeId);
-        else write.run(source, nativeId, providerId);
+      scope(nativeId) {
+        return decodeSessionQuotaScope(read.get(source, nativeId)?.quota_scope);
+      },
+      remember(nativeId, providerId, scope) {
+        write.run(
+          source,
+          nativeId,
+          explicitSessionProvider(providerId),
+          encodeSessionQuotaScope(scope),
+        );
       },
     };
   }

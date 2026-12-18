@@ -190,6 +190,24 @@
       flex-basis: 100%;
     }
   }
+  /* Keep the shared quota/channel capsule in one bounded action row. Auxiliary
+     tool text yields first; every control remains present and the channel wraps
+     inside its own flexible capsule instead of being clipped or duplicated. */
+  .thread-head-actions:has(.pier-session-quota) {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+  .thread-head-actions:has(.pier-session-quota) .pier-sp-tools-label {
+    display: none;
+  }
+  .thread-head-actions .pier-session-quota {
+    flex: 0 1 auto;
+    min-width: 44px;
+  }
+  .thread-head-actions .pier-quota-badge {
+    min-width: 0;
+    padding-inline: 8px;
+  }
   .thread-head-actions > .icon-button {
     margin-left: auto;
   }

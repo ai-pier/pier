@@ -149,3 +149,6 @@ export type {
   PierSubscriptionOptions,
   ConversationRead,
 } from './workspace-client.ts';
+
+export * from './quota-attribution.ts';
+export type { SessionQuotaAttribution, SessionModelAttribution } from '@ai-pier/core';

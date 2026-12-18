@@ -1,0 +1,418 @@
+import { PierError, type QuotaTarget, type QuotaView } from '@ai-pier/core';
+import type {
+  PierPluginDeviceInfo,
+  PierPluginServerHost,
+  PluginResourceAction,
+} from '@ai-pier/core/plugin';
+import {
+  quotaLimits,
+  quotaNodeResponseSchema,
+  quotaOwnerKey,
+  quotaPayloadSize,
+  quotaTargetKey,
+  type QuotaDeviceView,
+  type QuotaNodeResponse,
+  type QuotaOverviewResponse,
+  type QuotaRefreshParams,
+} from './quota-model.ts';
+import type { QuotaMirrorStore } from './quota-store.ts';
+
+const TTL_MS = 60_000;
+const TIMEOUT_MS = 8_000;
+function isInitialScope(view: QuotaView): boolean {
+  return (
+    view.current.kind === 'unavailable' &&
+    view.current.reason === 'scope-unverified' &&
+    !view.lastSnapshot &&
+    view.capabilities?.active === 'supported'
+  );
+}
+export function deviceHasQuotaMethod(device: PierPluginDeviceInfo, method: string): boolean {
+  return (
+    device.capabilities.pluginCall === true &&
+    device.plugins.some((plugin) => plugin.id === 'usage' && plugin.methods?.includes(method))
+  );
+}
+function failureCode(error: unknown): 'timeout' | 'protocol-error' | 'upstream-error' {
+  if (error instanceof PierError) {
+    if (/timeout|aborted/.test(error.code)) return 'timeout';
+    if (error.code === 'quota_protocol_error') return 'protocol-error';
+  }
+  if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name))
+    return 'timeout';
+  return 'upstream-error';
+}
+export function staleQuotaView(
+  view: QuotaView,
+  connectivity: 'online' | 'offline',
+  code?: 'timeout' | 'protocol-error' | 'upstream-error',
+): QuotaView {
+  const lastSnapshot =
+    view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
+  return {
+    ...view,
+    ...(code && { current: { kind: 'failed', code } }),
+    ...(lastSnapshot && { lastSnapshot }),
+    freshness: 'stale',
+    connectivity,
+  };
+}
+
+/** Request-triggered, authorized mirrors. No vendor query owner lives on the Hub. */
+export class QuotaFederation {
+  private readonly inFlight = new Map<string, Promise<QuotaDeviceView>>();
+  private readonly host: PierPluginServerHost;
+  private readonly store: QuotaMirrorStore;
+  private readonly now: () => number;
+  constructor(host: PierPluginServerHost, store: QuotaMirrorStore, now: () => number = Date.now) {
+    this.host = host;
+    this.store = store;
+    this.now = now;
+  }
+  private async allowed(
+    request: unknown,
+    device: PierPluginDeviceInfo,
+    action: PluginResourceAction,
+    target?: QuotaTarget,
+  ): Promise<boolean> {
+    return this.host.authorizeResource(request, action, {
+      type: 'provider-quota',
+      id: target ? quotaTargetKey(target) : 'device:' + device.id,
+      scopeKey: target ? target.sourceBindingId : device.id,
+      ...(device.ownerId && { ownerId: device.ownerId }),
+    });
+  }
+  private principalId(request: unknown): string {
+    const subject = this.host.captureSubject(request);
+    if (!subject || !this.host.getRequestPrincipal(request))
+      throw new PierError('quota_hidden', 'Account quota requires an authenticated subject', 403);
+    return subject.role + ':' + subject.id;
+  }
+  private async visible(
+    request: unknown,
+    device: PierPluginDeviceInfo,
+    views: readonly QuotaView[],
+  ): Promise<QuotaView[]> {
+    const result: QuotaView[] = [];
+    for (const view of views) {
+      if (view.target.deviceId !== device.id)
+        throw new PierError('quota_protocol_error', 'Quota mirror identity mismatch', 502);
+      if (
+        (await this.allowed(request, device, 'read', view.target)) ||
+        (isInitialScope(view) &&
+          (await this.canReadSource(request, device.id, view.target.sourceBindingId)))
+      )
+        result.push(view);
+    }
+    return result;
+  }
+  private parseEnvelope(
+    raw: unknown,
+    device: PierPluginDeviceInfo,
+    target?: Pick<QuotaTarget, 'sourceBindingId' | 'owner'>,
+  ): QuotaNodeResponse {
+    if (quotaPayloadSize(raw) > quotaLimits.payloadBytes)
+      throw new PierError('quota_protocol_error', 'Quota payload exceeds the limit', 502);
+    const parsed = quotaNodeResponseSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.deviceId !== device.id)
+      throw new PierError('quota_protocol_error', 'Quota envelope identity mismatch', 502);
+    for (const view of parsed.data.views) {
+      if (
+        view.target.deviceId !== device.id ||
+        !parsed.data.sources.includes(view.target.sourceBindingId) ||
+        (target &&
+          (view.target.sourceBindingId !== target.sourceBindingId ||
+            quotaOwnerKey(view.target.owner) !== quotaOwnerKey(target.owner))) ||
+        (view.current.kind === 'available' &&
+          quotaTargetKey(view.current.snapshot.target) !== quotaTargetKey(view.target)) ||
+        (view.lastSnapshot &&
+          quotaTargetKey(view.lastSnapshot.target) !== quotaTargetKey(view.target))
+      )
+        throw new PierError('quota_protocol_error', 'Quota target identity mismatch', 502);
+    }
+    return parsed.data;
+  }
+  private async rpc(
+    request: unknown,
+    device: PierPluginDeviceInfo,
+    method: string,
+    params: unknown,
+    target?: Pick<QuotaTarget, 'sourceBindingId' | 'owner'>,
+  ): Promise<QuotaNodeResponse> {
+    const raw = await this.host.callDevicePlugin(device.id, 'usage', method, params, {
+      request,
+      timeoutMs: TIMEOUT_MS,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    return this.parseEnvelope(raw, device, target);
+  }
+  async list(request: unknown, deviceId?: string): Promise<QuotaOverviewResponse> {
+    const principal = this.principalId(request);
+    const allDevices = await this.host.listDevices({ request });
+    if (this.host.getRequestPrincipal(request)?.role === 'admin')
+      await this.store.pruneDevices(allDevices.map((device) => device.id));
+    const devices = allDevices.filter((device) => !deviceId || device.id === deviceId);
+    const results: QuotaDeviceView[] = [];
+    // Bounded two-device fanout; each outcome is isolated.
+    for (let start = 0; start < devices.length; start += 2) {
+      results.push(
+        ...(await Promise.all(
+          devices.slice(start, start + 2).map(async (device) => {
+            if (!(await this.allowed(request, device, 'read')))
+              return this.deviceView(device, [], 'hidden');
+            const key = principal + ':' + device.id;
+            let work = this.inFlight.get(key);
+            if (!work) {
+              work = this.syncDevice(request, device);
+              this.inFlight.set(key, work);
+            }
+            try {
+              const result = await work;
+              // Never treat an in-flight/mirror cache as an authorization decision.
+              const views = await this.visible(request, device, result.views);
+              const refreshableTargets: string[] = [];
+              if (device.online && deviceHasQuotaMethod(device, 'usage.quota.refresh')) {
+                for (const view of views)
+                  if (
+                    (!view.capabilities || view.capabilities.active === 'supported') &&
+                    (isInitialScope(view)
+                      ? await this.canEstablishScope(request, device, view.target.sourceBindingId)
+                      : await this.allowed(request, device, 'write', view.target))
+                  )
+                    refreshableTargets.push(quotaTargetKey(view.target));
+              }
+              return {
+                ...result,
+                views,
+                refreshableTargets,
+              };
+            } finally {
+              if (this.inFlight.get(key) === work) this.inFlight.delete(key);
+            }
+          }),
+        )),
+      );
+    }
+    return { version: 1, devices: results };
+  }
+  private deviceView(
+    device: PierPluginDeviceInfo,
+    views: QuotaView[],
+    status: QuotaDeviceView['status'],
+    code?: QuotaDeviceView['code'],
+  ): QuotaDeviceView {
+    return {
+      deviceId: device.id,
+      deviceName: device.name,
+      online: device.online,
+      status,
+      views,
+      ...(device.lastSeen && { lastSeen: device.lastSeen }),
+      ...(code && { code }),
+    };
+  }
+  private async syncDevice(
+    request: unknown,
+    device: PierPluginDeviceInfo,
+  ): Promise<QuotaDeviceView> {
+    const cached = await this.store.readDevice(device.id);
+    if (!device.online)
+      return this.deviceView(
+        device,
+        cached.map((view) => staleQuotaView(view, 'offline')),
+        'offline',
+      );
+    if (!deviceHasQuotaMethod(device, 'usage.quota.list'))
+      return this.deviceView(device, [], 'unsupported');
+    const fresh =
+      cached.length > 0 &&
+      cached.every((view) => view.fetchedAt && this.now() - Date.parse(view.fetchedAt) < TTL_MS);
+    if (fresh)
+      return this.deviceView(
+        device,
+        cached.map((view) => {
+          const snapshot =
+            view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
+          const freshObservation =
+            snapshot &&
+            this.now() - Date.parse(snapshot.observedAt) < TTL_MS &&
+            snapshot.windows.every((window) => this.now() - Date.parse(window.observedAt) < TTL_MS);
+          return view.current.kind === 'available' && freshObservation
+            ? view
+            : staleQuotaView(view, 'online');
+        }),
+        'ready',
+      );
+    try {
+      const result = await this.rpc(request, device, 'usage.quota.list', { version: 1 });
+      const fetchedAt = new Date(this.now()).toISOString();
+      const views = result.views.map((view) => ({ ...view, fetchedAt }));
+      await this.store.replaceDevice(device.id, views);
+      return this.deviceView(device, views, 'ready');
+    } catch (error) {
+      const code = failureCode(error);
+      this.host.log('warn', 'pier.quota.device_sync_failed', { deviceId: device.id, code });
+      return this.deviceView(
+        device,
+        cached.map((view) => staleQuotaView(view, 'online', code)),
+        'failed',
+        code,
+      );
+    }
+  }
+  private async device(request: unknown, deviceId: string): Promise<PierPluginDeviceInfo> {
+    this.principalId(request);
+    const device = (await this.host.listDevices({ request })).find((item) => item.id === deviceId);
+    if (!device || !(await this.allowed(request, device, 'read')))
+      throw new PierError('quota_hidden', 'Account quota is hidden', 403);
+    return device;
+  }
+  async read(request: unknown, params: QuotaRefreshParams): Promise<QuotaView> {
+    const device = await this.device(request, params.deviceId);
+    const cached = await this.store.readDevice(device.id);
+    let view = cached.find(
+      (item) =>
+        item.target.sourceBindingId === params.sourceBindingId &&
+        quotaOwnerKey(item.target.owner) === quotaOwnerKey(params.owner),
+    );
+    if (
+      view &&
+      !(await this.allowed(request, device, 'read', view.target)) &&
+      !(
+        isInitialScope(view) &&
+        (await this.canReadSource(request, device.id, view.target.sourceBindingId))
+      )
+    )
+      throw new PierError('quota_hidden', 'Account quota is hidden', 403);
+    if (!device.online) {
+      if (!view) throw new PierError('source_unavailable', 'Quota device is offline', 503);
+      view = staleQuotaView(view, 'offline');
+    } else if (deviceHasQuotaMethod(device, 'usage.quota.read')) {
+      try {
+        const { deviceId: _, ...rpcParams } = params;
+        const { views } = await this.rpc(request, device, 'usage.quota.read', rpcParams, params);
+        if (views.length !== 1)
+          throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
+        view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
+        await this.store.write(view);
+      } catch (error) {
+        const code = failureCode(error);
+        this.host.log('warn', 'pier.quota.device_read_failed', {
+          deviceId: device.id,
+          sourceBindingId: params.sourceBindingId,
+          code,
+        });
+        if (!view) throw new PierError('source_unavailable', 'Quota source unavailable', 503);
+        view = staleQuotaView(view, 'online', code);
+      }
+    }
+    if (!view) throw new PierError('quota_unsupported', 'Node quota is unsupported', 409);
+    if (
+      !(await this.allowed(request, device, 'read', view.target)) &&
+      !(
+        isInitialScope(view) &&
+        (await this.canReadSource(request, device.id, view.target.sourceBindingId))
+      )
+    )
+      throw new PierError('quota_hidden', 'Account quota is hidden', 403);
+    return view;
+  }
+  async canRefresh(request: unknown, target: QuotaTarget): Promise<boolean> {
+    const device = await this.device(request, target.deviceId);
+    const view = (await this.store.readDevice(target.deviceId)).find(
+      (item) => quotaTargetKey(item.target) === quotaTargetKey(target),
+    );
+    return (
+      device.online &&
+      deviceHasQuotaMethod(device, 'usage.quota.refresh') &&
+      (!view?.capabilities || view.capabilities.active === 'supported') &&
+      (view && isInitialScope(view)
+        ? await this.canEstablishScope(request, device, target.sourceBindingId)
+        : (await this.allowed(request, device, 'read', target)) &&
+          (await this.allowed(request, device, 'write', target)))
+    );
+  }
+  /** No account identifier is needed to classify a target-free session's privacy boundary. */
+  async canReadSource(
+    request: unknown,
+    deviceId: string,
+    sourceBindingId: string,
+  ): Promise<boolean> {
+    this.principalId(request);
+    const device = (await this.host.listDevices({ request })).find((item) => item.id === deviceId);
+    if (!device || !(await this.allowed(request, device, 'read'))) return false;
+    return this.host.authorizeResource(request, 'read', {
+      type: 'provider-quota',
+      id: 'source:' + device.id + ':' + sourceBindingId,
+      scopeKey: sourceBindingId,
+      ...(device.ownerId && { ownerId: device.ownerId }),
+    });
+  }
+  private async canEstablishScope(
+    request: unknown,
+    device: PierPluginDeviceInfo,
+    sourceBindingId: string,
+  ): Promise<boolean> {
+    return (
+      (await this.canReadSource(request, device.id, sourceBindingId)) &&
+      (await this.allowed(request, device, 'write')) &&
+      (await this.host.authorizeResource(request, 'write', {
+        type: 'provider-quota',
+        id: 'source:' + device.id + ':' + sourceBindingId,
+        scopeKey: sourceBindingId,
+        ...(device.ownerId && { ownerId: device.ownerId }),
+      }))
+    );
+  }
+  async refresh(request: unknown, params: QuotaRefreshParams): Promise<QuotaView> {
+    const baseline = await this.read(request, params);
+    if (!(await this.canRefresh(request, baseline.target)))
+      throw new PierError('forbidden', 'Quota refresh requires independent permission', 403);
+    const device = await this.device(request, params.deviceId);
+    try {
+      const { deviceId: _, ...rpcParams } = params;
+      const fence = isInitialScope(baseline)
+        ? { establishScope: true as const }
+        : {
+            expectedScope: {
+              quotaScopeId: baseline.target.quotaScopeId,
+              accountGeneration: baseline.target.accountGeneration,
+            },
+          };
+      const { views } = await this.rpc(
+        request,
+        device,
+        'usage.quota.refresh',
+        {
+          ...rpcParams,
+          ...fence,
+        },
+        params,
+      );
+      if (views.length !== 1)
+        throw new PierError('quota_protocol_error', 'Expected exactly one quota scope', 502);
+      const view = { ...views[0]!, fetchedAt: new Date(this.now()).toISOString() };
+      if (!(await this.allowed(request, device, 'read', view.target)))
+        throw new PierError('quota_hidden', 'Account quota is hidden', 403);
+      if (!(await this.allowed(request, device, 'write', view.target)))
+        throw new PierError('forbidden', 'Quota refresh permission changed for this account', 403);
+      await this.store.write(view);
+      return view;
+    } catch (error) {
+      if (
+        error instanceof PierError &&
+        (error.code === 'quota_hidden' || error.code === 'forbidden')
+      )
+        throw error;
+      const code = failureCode(error);
+      this.host.log('warn', 'pier.quota.device_refresh_failed', {
+        deviceId: device.id,
+        sourceBindingId: params.sourceBindingId,
+        code,
+      });
+      const view = staleQuotaView(baseline, 'online', code);
+      await this.store.write(view);
+      return view;
+    }
+  }
+}

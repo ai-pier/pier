@@ -1112,7 +1112,7 @@ test('optional private Git one-way backup exports only canonical assets and isol
   const runBody = runRes.json() as {
     result: { status: string; commit?: string; exportedAssets: number };
   };
-  assert.equal(runBody.result.status, 'ok');
+  assert.equal(runBody.result.status, 'ok', runRes.body);
   assert.equal(runBody.result.exportedAssets, 2);
   assert.ok(runBody.result.commit);
 

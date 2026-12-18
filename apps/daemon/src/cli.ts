@@ -1,3 +1,5 @@
+import { QuotaStore } from './quota-store.ts';
+import { DeviceQuotaService } from './quota-service.ts';
 import { readUpgrade } from './upgrade-state.ts';
 import {
   ensurePluginDataDir,
@@ -119,11 +121,13 @@ program
           args: [process.argv[1]],
           env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
         });
+      const quotaStore = new QuotaStore(config.state);
       const runtimeBindings = await loadRuntimes(
         config.state,
         process.env,
         (identity) => journal.sessionMcp(identity, servers),
         (identity) => providers.forSource(journal.sessionProviders(identity)),
+        (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
       );
       if (
         storage.driver !== 'sqlite' &&
@@ -139,7 +143,13 @@ program
         journal,
         { ownership },
       );
-      const node = new DeviceNode(devices, service, journal, providers);
+      const quota = new DeviceQuotaService({
+        deviceId: devices.id,
+        service,
+        store: quotaStore,
+        providers: providers.quotaReader(),
+      });
+      const node = new DeviceNode(devices, service, journal, providers, { quota });
       const hasPolicyConfig = Boolean(
         config.allowedOrigins.length ||
         config.serviceTokens.length ||
@@ -166,6 +176,7 @@ program
       });
       let shuttingDown = false;
       const app = buildServer({
+        quota,
         plugins,
         pluginFailures: pluginLoadFailures,
         pluginManagement,
@@ -188,6 +199,7 @@ program
       });
       app.addHook('onClose', async () => {
         await ownership?.close();
+        quotaStore.close();
       });
       let control: Awaited<ReturnType<typeof listenForWindowsShutdown>> | undefined;
       const gracefulShutdown = (signal: NodeJS.Signals | 'shutdown') => {

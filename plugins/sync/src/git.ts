@@ -202,7 +202,8 @@ export async function runGitOneWayBackup(input: {
 
     const entries = await readdir(repoDir).catch((): string[] => []);
     if (!entries.includes('.git')) {
-      await runGit(repoDir, ['init', '-b', branch], env);
+      await runGit(repoDir, ['init'], env);
+      await runGit(repoDir, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`], env);
       await runGit(repoDir, ['config', 'user.name', 'AI Pier Sync'], env);
       await runGit(repoDir, ['config', 'user.email', 'pier-sync@local.invalid'], env);
       await runGit(repoDir, ['remote', 'add', 'origin', config.remoteUrl], env);

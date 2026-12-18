@@ -1,5 +1,6 @@
 import type {
   IssuedSessionGrant,
+  LocalQuotaScope,
   Operation,
   PierMcpAccess,
   Receipt,
@@ -105,7 +106,9 @@ export interface JournalDispatchScope {
 
 export interface SessionProvidersHandle {
   assigned(nativeId: string): string | undefined;
-  remember(nativeId: string, providerId: string): void;
+  /** Await before returning a successful launch receipt; durable backends may be asynchronous. */
+  remember(nativeId: string, providerId: string, scope?: LocalQuotaScope): void | Promise<void>;
+  scope?(nativeId: string): LocalQuotaScope | undefined;
 }
 
 /**

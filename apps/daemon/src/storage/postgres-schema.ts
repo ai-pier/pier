@@ -253,6 +253,15 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 5,
+    name: '005_session_provider_quota_scope',
+    statements(schema) {
+      return [
+        `ALTER TABLE ${postgresTables(schema).sessionProviders} ADD COLUMN IF NOT EXISTS quota_scope TEXT`,
+      ];
+    },
+  },
 ];
 
 /**

@@ -1,4 +1,11 @@
 import type {
+  LocalQuotaReadResult,
+  LocalQuotaScope,
+  QuotaCapabilities,
+  QuotaReadOptions,
+} from './quota.ts';
+import type { LocalSessionQuotaAttribution } from './quota-attribution.ts';
+import type {
   TurnSummary,
   Agent,
   Message,
@@ -181,6 +188,10 @@ export interface Adapter {
   externalSessionOwnership?(input: {
     candidates: readonly NativeOwnershipCandidate[];
   }): Promise<ExternalSessionOwnershipSnapshot>;
+  readonly quotaCapabilities?: QuotaCapabilities;
+  quotaScope?(): Promise<LocalQuotaScope | undefined>;
+  readQuota?(options: QuotaReadOptions): Promise<LocalQuotaReadResult>;
+  readQuotaAttribution?(nativeId: string): Promise<LocalSessionQuotaAttribution>;
   readonly supportsTurnDelivery?: boolean;
   readonly supportsPierMcp?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];

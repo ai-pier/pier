@@ -2069,6 +2069,9 @@ test(
     assert.ok(usagePluginDesc, 'Remote DeviceNode must announce usage plugin');
     assert.deepEqual(usagePluginDesc.methods, [
       'usage.delta',
+      'usage.quota.list',
+      'usage.quota.read',
+      'usage.quota.refresh',
       'usage.rescan',
       'usage.status',
       'usage.summary',
