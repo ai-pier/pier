@@ -25,6 +25,7 @@ import {
   BrokerPeer,
   brokerOperationScope,
   brokerRuntimeEnv,
+  brokerRuntimeEnvDigest,
   decodeBrokerImage,
   deserializePierError,
   runtimeBrokerCommand,
@@ -190,11 +191,13 @@ export class RuntimeBrokerClient {
     const compatibleProviders = Object.fromEntries(
       providerWireApis.map((api) => [api, providers.list({ wireApis: [api] }).map((p) => p.id)]),
     ) as Record<ProviderWireApi, string[]>;
+    const hostEnv = this.options.env ?? process.env;
     return {
       ...(await journal.runtimeBindings()),
       providerProfiles,
       compatibleProviders,
-      runtimeEnv: brokerRuntimeEnv(this.options.env ?? process.env),
+      runtimeEnv: brokerRuntimeEnv(hostEnv),
+      runtimeEnvDigest: brokerRuntimeEnvDigest(hostEnv),
       ...(this.options.expectedRuntimes && { expectedRuntimes: this.options.expectedRuntimes }),
     };
   }
@@ -212,7 +215,9 @@ export class RuntimeBrokerClient {
       this.active.add(operation.requestId);
       return;
     }
-    await this.options.journal.reconcileOperation(operation.requestId, operation);
+    await this.options.journal.reconcileOperation(operation.requestId, operation, {
+      notifyPendingCreated: true,
+    });
     this.active.delete(operation.requestId);
   }
 

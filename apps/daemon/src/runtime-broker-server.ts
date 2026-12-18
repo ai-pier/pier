@@ -39,6 +39,7 @@ import {
   adapterMethods,
   BrokerPeer,
   brokerRuntimeEnv,
+  brokerRuntimeEnvDigest,
   brokerRuntimeEnvKeys,
   encodeBrokerImage,
   runtimeBrokerCommand,
@@ -72,7 +73,11 @@ type Hosted = {
   observing?: Promise<void>;
 };
 
-function fingerprint(entry: ResolvedRuntimeEntry, runtimeEnv: Record<string, string>) {
+function fingerprint(
+  entry: ResolvedRuntimeEntry,
+  runtimeEnv: Record<string, string>,
+  runtimeEnvDigest: string,
+) {
   const { mtimeMs, size } = statSync(entry.module);
   return {
     module: entry.module,
@@ -80,6 +85,7 @@ function fingerprint(entry: ResolvedRuntimeEntry, runtimeEnv: Record<string, str
     size,
     optionsJson: JSON.stringify(entry.options ?? {}),
     runtimeEnvJson: JSON.stringify(runtimeEnv),
+    runtimeEnvDigest,
   };
 }
 
@@ -188,6 +194,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   const acknowledged = new Set<string>();
   const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
   let currentRuntimeEnv = brokerRuntimeEnv(env);
+  let currentRuntimeEnvDigest = brokerRuntimeEnvDigest(env);
   function effectiveEnv(override: Record<string, string>): NodeJS.ProcessEnv {
     const merged: NodeJS.ProcessEnv = { ...env };
     for (const key of brokerRuntimeEnvKeys) {
@@ -351,8 +358,10 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   async function load(
     attachRuntimeEnv?: Record<string, string>,
     expectedRuntimes?: BrokerExpectedRuntime[],
+    attachRuntimeEnvDigest?: string,
   ) {
     if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
+    if (attachRuntimeEnvDigest !== undefined) currentRuntimeEnvDigest = attachRuntimeEnvDigest;
     const loadEnv = effectiveEnv(currentRuntimeEnv);
     const { broker } = splitRuntimeEntries(
       await resolveRuntimeEntries(stateDir, loadEnv, { bypassModuleCache: true }),
@@ -363,14 +372,11 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       if (!broker.some((entry) => entry.identity.id === id)) {
         changed = true;
         loaded.createBlocked = true;
-        loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
-        loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
-        descriptors.push(loaded.descriptor);
       }
     }
     for (const entry of broker) {
       const agent = entry.identity.id;
-      const current = fingerprint(entry, currentRuntimeEnv);
+      const current = fingerprint(entry, currentRuntimeEnv, currentRuntimeEnvDigest);
       const loaded = hosted.get(agent);
       if (loaded) {
         const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
@@ -378,7 +384,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
         loaded.createBlocked =
           loaded.fingerprint.module !== current.module ||
           loaded.fingerprint.optionsJson !== current.optionsJson ||
-          loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson;
+          loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson ||
+          loaded.fingerprint.runtimeEnvDigest !== current.runtimeEnvDigest;
         loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
         loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         startObserving(agent, loaded);
@@ -665,7 +672,11 @@ async function startBroker({ stateDir, env = process.env }: Options) {
           attaching = peer;
           try {
             syncHost(request.host);
-            const bindings = await load(request.host.runtimeEnv, request.host.expectedRuntimes);
+            const bindings = await load(
+              request.host.runtimeEnv,
+              request.host.expectedRuntimes,
+              request.host.runtimeEnvDigest,
+            );
             const upgrade = changed && !pending() ? await status() : undefined;
             if (socket.destroyed || closing) return;
             client = peer;

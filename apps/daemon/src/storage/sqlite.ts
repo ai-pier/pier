@@ -158,8 +158,8 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async savePendingOperationSecurity(requestId, meta) {
       journal.savePendingOperationSecurity(requestId, meta);
     },
-    async reconcileOperation(requestId, outcome) {
-      return journal.reconcileOperation(requestId, outcome);
+    async reconcileOperation(requestId, outcome, options) {
+      return journal.reconcileOperation(requestId, outcome, options);
     },
     async listPendingSessionCreated() {
       return journal.listPendingSessionCreated();

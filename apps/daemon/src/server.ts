@@ -821,28 +821,35 @@ export function buildServer({
   const observer = new NativeObserver(events, service, app.log);
   let pluginsReady = false;
   let drainingSessionCreated: Promise<void> | undefined;
+  let drainPendingAgain = false;
   const inFlightSessionCreated = new Map<string, Promise<void>>();
   const drainPendingSessionCreated = () => {
     if (!pluginsReady || shutdown.signal.aborted) return;
-    if (drainingSessionCreated) return;
+    if (drainingSessionCreated) {
+      drainPendingAgain = true;
+      return;
+    }
     drainingSessionCreated = (async () => {
       try {
-        const pending = await journal.listPendingSessionCreated();
-        for (const info of pending) {
-          if (shutdown.signal.aborted) break;
-          try {
-            await notifySessionCreated(info);
-          } catch (error) {
-            app.log.warn(
-              {
-                requestId: info.requestId,
-                sessionId: info.sessionId,
-                code: error instanceof PierError ? error.code : 'session_created_failed',
-              },
-              'pier.plugin.pending_session_created_failed',
-            );
+        do {
+          drainPendingAgain = false;
+          const pending = (await journal.listPendingSessionCreated?.()) ?? [];
+          for (const info of pending) {
+            if (shutdown.signal.aborted) break;
+            try {
+              await notifySessionCreated(info);
+            } catch (error) {
+              app.log.warn(
+                {
+                  requestId: info.requestId,
+                  sessionId: info.sessionId,
+                  code: error instanceof PierError ? error.code : 'session_created_failed',
+                },
+                'pier.plugin.pending_session_created_failed',
+              );
+            }
           }
-        }
+        } while (drainPendingAgain && !shutdown.signal.aborted);
       } finally {
         drainingSessionCreated = undefined;
       }
@@ -1360,7 +1367,7 @@ export function buildServer({
           );
         }
       }
-      await journal.clearPendingSessionCreated(info.requestId);
+      await journal.clearPendingSessionCreated?.(info.requestId);
     })();
     inFlightSessionCreated.set(info.requestId, run);
     try {

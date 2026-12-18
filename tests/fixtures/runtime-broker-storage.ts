@@ -208,7 +208,7 @@ export function registerBrokerStorageTests() {
       assert.deepEqual((await restored.runtimeBindings()).mcpAccess, [
         ['test:source\0native', 'read'],
       ]);
-      const pendingCreated = await restored.listPendingSessionCreated();
+      const pendingCreated = await restored.listPendingSessionCreated!();
       assert.deepEqual(pendingCreated, [
         {
           sessionId: session.id,
@@ -219,8 +219,8 @@ export function registerBrokerStorageTests() {
           pluginData: { matterId: 'matter-1', role: 'member' },
         },
       ]);
-      await restored.clearPendingSessionCreated(requestId);
-      assert.deepEqual(await restored.listPendingSessionCreated(), []);
+      await restored.clearPendingSessionCreated!(requestId);
+      assert.deepEqual(await restored.listPendingSessionCreated!(), []);
     });
   }
 }

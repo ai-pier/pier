@@ -479,7 +479,11 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     ]);
   }
 
-  async reconcileOperation(requestId: string, outcome: OperationOutcome): Promise<boolean> {
+  async reconcileOperation(
+    requestId: string,
+    outcome: OperationOutcome,
+    options?: { notifyPendingCreated?: boolean },
+  ): Promise<boolean> {
     let credential: SessionCredentialRecord | undefined;
     let queuedCreated = false;
     const changed = await this.runner.transaction(async (tx) => {
@@ -528,7 +532,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
       return true;
     });
     if (credential) this.sessionCredentials.index(credential);
-    if (queuedCreated) {
+    if (queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
     }
     return changed;

@@ -198,9 +198,13 @@ export interface JournalStorage {
   applyRuntimeBinding(mutation: BrokerBindingMutation): Promise<void>;
   setActiveOperationProbe?(probe: (requestId: string) => boolean): void;
   savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity): Promise<void>;
-  reconcileOperation(requestId: string, outcome: OperationOutcome): Promise<boolean>;
-  listPendingSessionCreated(): Promise<PendingSessionCreated[]>;
-  clearPendingSessionCreated(requestId: string): Promise<void>;
+  reconcileOperation(
+    requestId: string,
+    outcome: OperationOutcome,
+    options?: { notifyPendingCreated?: boolean },
+  ): Promise<boolean>;
+  listPendingSessionCreated?(): Promise<PendingSessionCreated[]>;
+  clearPendingSessionCreated?(requestId: string): Promise<void>;
   onPendingSessionCreated?(listener: () => void): () => void;
   sessionProviders(source: string): SessionProvidersHandle;
   rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void>;

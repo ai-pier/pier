@@ -25,6 +25,7 @@ import { pierMcpServers } from '../packages/sdk/src/mcp-config.ts';
 import {
   BrokerDetachedError,
   BrokerPeer,
+  brokerRuntimeEnvDigest,
   runtimeBrokerProtocolVersion,
   type BrokerAttachment,
 } from '../apps/daemon/src/runtime-broker-protocol.ts';
@@ -873,5 +874,112 @@ export default {
     } finally {
       journal3.close();
     }
+
+    // 5. Gateway env digest detects ANTHROPIC_BASE_URL drift while ignoring daemon-only PIER_PORT.
+    assert.notEqual(
+      brokerRuntimeEnvDigest({ ANTHROPIC_BASE_URL: 'https://gw-a.example', PIER_PORT: '1' }),
+      brokerRuntimeEnvDigest({ ANTHROPIC_BASE_URL: 'https://gw-b.example', PIER_PORT: '1' }),
+    );
+    assert.equal(
+      brokerRuntimeEnvDigest({ ANTHROPIC_BASE_URL: 'https://gw-a.example', PIER_PORT: '1' }),
+      brokerRuntimeEnvDigest({ ANTHROPIC_BASE_URL: 'https://gw-a.example', PIER_PORT: '2' }),
+    );
+
+    // 6. Custom JournalStorage without optional pending-created hooks starts cleanly,
+    //    and concurrent detached completions both trigger plugin onSessionCreated without loss.
+    const customDir = await mkdtemp(join(tmpdir(), 'pier-custom-journal-'));
+    t.after(() => rm(customDir, { recursive: true, force: true }));
+    const rawJournal = new SendJournal(customDir);
+    const wrappedStorage = createSqliteHubStorage({ stateDir: customDir });
+    await wrappedStorage.init();
+    const minimalJournal = Object.assign(Object.create(wrappedStorage.journal), {
+      listPendingSessionCreated: undefined,
+      clearPendingSessionCreated: undefined,
+    });
+    const minimalApp = buildServer({
+      service: new PierService([], () => true),
+      journal: minimalJournal,
+    });
+    await minimalApp.ready();
+    await minimalApp.close();
+    rawJournal.close();
+
+    const concDir = await mkdtemp(join(tmpdir(), 'pier-conc-created-'));
+    t.after(() => rm(concDir, { recursive: true, force: true }));
+    const concJournal = new SendJournal(concDir);
+    const r1 = crypto.randomUUID();
+    const r2 = crypto.randomUUID();
+    for (const [req, label] of [
+      [r1, 'one'],
+      [r2, 'two'],
+    ] as const) {
+      await assert.rejects(
+        concJournal.dispatch(
+          'dyn-acp.src.' + req,
+          label,
+          req,
+          async () => {
+            concJournal.savePendingOperationSecurity(req, {
+              sessionCreated: {
+                agent: 'dyn-acp',
+                cwd: concDir,
+                requestId: req,
+                pluginData: { tag: label },
+              },
+            });
+            throw new BrokerDetachedError();
+          },
+          { cwd: concDir, kind: 'message', creation: true },
+        ),
+        { code: 'delivery_unknown' },
+      );
+    }
+    const seenTags: string[] = [];
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((res) => {
+      releaseFirst = res;
+    });
+    let unblockFirst!: () => void;
+    const holdFirst = new Promise<void>((res) => {
+      unblockFirst = res;
+    });
+    const concApp = buildServer({
+      service: new PierService([], () => true),
+      journal: concJournal,
+      plugins: [
+        {
+          protocolVersion: 1,
+          id: 'conc-plugin',
+          name: 'Conc Plugin',
+          server(host) {
+            host.onSessionCreated(async (info) => {
+              const tag = String(info.pluginData?.tag ?? '');
+              seenTags.push(tag);
+              if (tag === 'one') {
+                releaseFirst();
+                await holdFirst;
+              }
+            });
+          },
+        },
+      ],
+    });
+    await concApp.ready();
+    // Settle first, wait until listener is mid-flight, then settle second before first finishes.
+    concJournal.reconcileOperation(
+      r1,
+      { state: 'completed', receipt: { nativeId: 'n1', sessionId: 'dyn-acp.src.n1' } },
+      { notifyPendingCreated: true },
+    );
+    await firstEntered;
+    concJournal.reconcileOperation(
+      r2,
+      { state: 'completed', receipt: { nativeId: 'n2', sessionId: 'dyn-acp.src.n2' } },
+      { notifyPendingCreated: true },
+    );
+    unblockFirst();
+    await until(() => seenTags.length === 2, 'both concurrent sessionCreated callbacks');
+    assert.deepEqual(seenTags, ['one', 'two']);
+    await concApp.close();
   },
 );

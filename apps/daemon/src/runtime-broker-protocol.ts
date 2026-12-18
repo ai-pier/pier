@@ -39,12 +39,66 @@ export const brokerRuntimeEnvKeys = [
   'XDG_CACHE_HOME',
 ] as const;
 
+const daemonOnlyPierEnv = new Set([
+  'PIER_PORT',
+  'PIER_HOST',
+  'PIER_LOG_LEVEL',
+  'PIER_STATE_DIR',
+  'PIER_RUNTIME_BROKER_IDLE_MS',
+  'PIER_PUBLIC_ORIGIN',
+  'PIER_PUBLIC_CERT',
+  'PIER_PROJECTS',
+]);
+
+const runtimeEnvExactKeys = new Set<string>([
+  ...brokerRuntimeEnvKeys,
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+]);
+
+const runtimeEnvPrefixes = [
+  'ANTHROPIC_',
+  'CLAUDE_',
+  'OPENAI_',
+  'CODEX_',
+  'GEMINI_',
+  'GOOGLE_',
+  'OPENCODE_',
+  'AGY_',
+  'PIER_',
+] as const;
+
 export function brokerRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const selected: Record<string, string> = {};
   for (const key of brokerRuntimeEnvKeys) {
     if (env[key] !== undefined) selected[key] = env[key]!;
   }
   return selected;
+}
+
+/** One-way digest of env vars that can affect native runtime endpoints, auth, proxies, or profiles. */
+export function brokerRuntimeEnvDigest(env: NodeJS.ProcessEnv = process.env): string {
+  const pairs: [string, string][] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || daemonOnlyPierEnv.has(key)) continue;
+    if (
+      runtimeEnvExactKeys.has(key) ||
+      runtimeEnvPrefixes.some((prefix) => key.startsWith(prefix))
+    ) {
+      pairs.push([key, value]);
+    }
+  }
+  pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash('sha256').update(JSON.stringify(pairs)).digest('hex');
 }
 
 export function runtimeBrokerPaths(stateDir: string) {
@@ -132,6 +186,7 @@ export interface BrokerHost {
   providerProfiles: ProviderProfile[];
   compatibleProviders: Record<ProviderWireApi, string[]>;
   runtimeEnv?: Record<string, string>;
+  runtimeEnvDigest?: string;
   expectedRuntimes?: BrokerExpectedRuntime[];
 }
 

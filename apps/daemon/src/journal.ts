@@ -1047,7 +1047,11 @@ export class SendJournal {
     this.db.prepare('DELETE FROM settings WHERE key=?').run('op-created:' + requestId);
   }
 
-  reconcileOperation(requestId: string, outcome: OperationOutcome): boolean {
+  reconcileOperation(
+    requestId: string,
+    outcome: OperationOutcome,
+    options?: { notifyPendingCreated?: boolean },
+  ): boolean {
     let credential: SessionCredentialRecord | undefined;
     let queuedCreated = false;
     const changed = this.transaction(() => {
@@ -1094,7 +1098,7 @@ export class SendJournal {
       return true;
     });
     if (credential) this.sessionCredentials.index(credential);
-    if (queuedCreated) {
+    if (queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
     }
     return changed;
