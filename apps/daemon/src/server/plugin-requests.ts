@@ -117,8 +117,8 @@ export function createPluginRequests({
   // implementations passing mixed-case or unvalidated header names share one exact boundary.
   const forwardAllowlist = new Set(normalizeWebhookForwardHeaders(policy?.webhookForwardHeaders));
   // Non-enumerable carrier keyed by the captured subject reference. It is never serialized or
-  // logged and dies with the subject; plugins that preserve the captureSubject reference (usage,
-  // matters) keep the routing context across requestAs.
+  // logged and dies with the subject; plugins that preserve the captureSubject reference keep
+  // the routing context across requestAs.
   const subjectForwardHeaders = new WeakMap<PluginSubject, Record<string, string>>();
   const methods: Pick<PluginServerHost, 'captureSubject' | 'requestAs'> = {
     captureSubject(request) {

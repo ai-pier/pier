@@ -4,7 +4,6 @@
 .matter-entry-trigger.icon-button {
   width: auto;
   min-width: 28px;
-  padding: 4px 8px;
   gap: 5px;
   white-space: nowrap;
 }
