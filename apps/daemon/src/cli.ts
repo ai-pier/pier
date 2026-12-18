@@ -40,7 +40,6 @@ import { readFileSync, statSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
-import { daemonPaths } from './daemon-control.ts';
 import { detectSelfRestart } from './workspace-restart.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
@@ -119,6 +118,8 @@ program
   .command('serve')
   .description('启动本地 HTTP 与 Web 服务')
   .action(async () => {
+    const managedLogFile = process.env.PIER_LOG_FILE?.trim() || undefined;
+    delete process.env.PIER_LOG_FILE;
     const storage = createHubStorage({ stateDir: config.state, env: process.env });
     await storage.init();
     let ownership: SqliteSessionOwnershipStore | undefined;
@@ -263,7 +264,7 @@ program
         storage,
         providers,
         logLevel: config.logLevel,
-        logFile: daemonPaths(config.state).logFile,
+        logFile: managedLogFile,
         hub,
         node,
         version: cliVersion,

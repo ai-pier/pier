@@ -7,6 +7,29 @@ import Fastify, { type FastifyBaseLogger } from 'fastify';
 import pino from 'pino';
 import { installAccessLogging } from '../src/access-log.ts';
 import { RotatingLogStream } from '../src/rotating-log.ts';
+import { createServerLogger } from '../src/server-logger.ts';
+import { sanitizeDaemonEnv } from '../src/daemon-env.ts';
+
+test('createServerLogger keeps stdout when logFile is omitted and uses RotatingLogStream only when provided', () => {
+  const stdoutConfig = createServerLogger('info', undefined);
+  assert.ok(stdoutConfig.logger && typeof stdoutConfig.logger === 'object');
+  assert.equal(stdoutConfig.loggerInstance, undefined);
+
+  const disabled = createServerLogger(undefined, '/tmp/unused.log');
+  assert.equal(disabled.logger, false);
+  assert.equal(disabled.loggerInstance, undefined);
+
+  const dir = mkdtempSync(join(tmpdir(), 'pier-srv-logger-'));
+  const file = join(dir, 'daemon.log');
+  const fileConfig = createServerLogger('info', file);
+  assert.equal(fileConfig.logger, undefined);
+  assert.ok(fileConfig.loggerInstance);
+  fileConfig.loggerInstance.info('pier.logger.probe');
+  assert.match(readFileSync(file, 'utf8'), /"msg":"pier\.logger\.probe"/);
+
+  const sanitized = sanitizeDaemonEnv({ PIER_LOG_FILE: '/tmp/stale.log', PATH: '/usr/bin' });
+  assert.equal(sanitized.PIER_LOG_FILE, undefined);
+});
 
 test('access logging emits one compact line per request and strips the query string', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pier-access-'));

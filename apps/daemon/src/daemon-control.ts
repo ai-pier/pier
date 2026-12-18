@@ -288,6 +288,7 @@ async function launchDaemon(entryScript: string, options: DaemonOptions) {
         ...buildDaemonLaunchEnv(process.env, stateDir),
         PIER_PORT: String(port),
         PIER_STATE_DIR: stateDir,
+        PIER_LOG_FILE: logFile,
       },
     });
   } finally {

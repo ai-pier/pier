@@ -126,6 +126,7 @@ export function sanitizeDaemonEnv(
   });
 
   for (const key of parentSessionEnvKeys) delete env[key];
+  delete env.PIER_LOG_FILE;
 
   const claudeDir = env.CLAUDE_CONFIG_DIR;
   if (claudeDir) {

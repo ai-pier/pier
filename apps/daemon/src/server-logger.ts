@@ -10,12 +10,13 @@ export interface ServerLoggerConfig {
 }
 
 /**
- * Build the Fastify/pino logger wiring. Background daemons (stdout is not a TTY
- * and a logFile is provided) write through a size-rotating sink and route
- * `console` through it as well; the pre-built pino instance must be supplied via
+ * Build the Fastify/pino logger wiring. Managed background daemons pass an
+ * explicit `logFile` so structured logs and `console` output write through a
+ * size-rotating sink; the pre-built pino instance must be supplied via
  * Fastify's `loggerInstance` (the `logger` option only accepts a config object).
- * Foreground TTY runs keep pino on stdout via a plain config. Without a level
- * logging stays disabled exactly as before.
+ * Direct foreground `pier serve` runs (TTY, containers, systemd, or tests with
+ * piped stdout) omit `logFile` and keep pino on stdout via a plain config.
+ * Without a level logging stays disabled exactly as before.
  */
 export function createServerLogger(
   logLevel: string | undefined,
@@ -36,10 +37,7 @@ export function createServerLogger(
       res: (res: { statusCode?: number }) => ({ statusCode: res?.statusCode }),
     },
   };
-  const rotatingLog =
-    logFile && process.stdout.isTTY !== true
-      ? new RotatingLogStream({ filePath: logFile })
-      : undefined;
+  const rotatingLog = logFile ? new RotatingLogStream({ filePath: logFile }) : undefined;
   if (rotatingLog) {
     bridgeConsoleToStream(rotatingLog);
     return { loggerInstance: pino(options, rotatingLog) };
