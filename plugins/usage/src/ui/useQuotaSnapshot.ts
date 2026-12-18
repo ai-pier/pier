@@ -110,9 +110,11 @@ export function useQuotaSnapshot<T>(
     [revision, owner],
   );
   // Never render the previous session even in the render before the cleanup effect runs.
+  const sameRevision = state.revision === revision && state.owner === owner;
   return {
     ...state,
-    data: state.revision === revision && state.owner === owner ? state.data : undefined,
+    data: sameRevision ? state.data : undefined,
+    error: sameRevision ? state.error : undefined,
     reload,
     replace,
   };

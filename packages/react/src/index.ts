@@ -6,6 +6,13 @@ export {
   type PierSessionPickerProps,
 } from './SessionPicker.tsx';
 export {
+  ReadOnlyRecoveryActions,
+  ReadOnlyLastModelChip,
+  type ReadOnlyRecoveryActionsProps,
+  type ReadOnlyRecoveryRuntimeOption,
+  type ReadOnlyRecoveryRuntimeRequest,
+} from './ReadOnlyRecoveryActions.tsx';
+export {
   PierSessionEmbed,
   type PierSessionEmbedClient,
   type PierSessionEmbedProps,

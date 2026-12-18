@@ -22,9 +22,16 @@ const snapshot={version:1,target,label:'Profile A',observedAt,completeness:'comp
 const view={target,current:{kind:'available',snapshot},freshness:'fresh',connectivity:'online',nextRefreshAt:new Date(now+60000).toISOString()};
 const native={version:1,attribution:{sessionId:'native',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'native',nativeMode:'subscription',quotaTarget:target,observedAt,model:{id:'model-a',basis:'selected',observedAt}},quotaVisibility:'visible',view,canRefresh:true};
 const proxy={version:1,attribution:{sessionId:'proxy',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'provider',providerId:'custom-gateway',providerLabel:'Custom gateway',observedAt},quotaVisibility:'unavailable',canRefresh:false};
+const missingProvenance={version:1,attribution:{sessionId:'missing-provenance',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'unknown',reason:'missing-provenance',observedAt},quotaVisibility:'unavailable',canRefresh:false};
+const conflict={version:1,attribution:{sessionId:'conflict',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'unknown',reason:'conflict',observedAt},quotaVisibility:'unavailable',canRefresh:false};
+const sourceUnavailable={version:1,attribution:{sessionId:'source-unavailable',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'unknown',reason:'source-unavailable',observedAt},quotaVisibility:'unavailable',canRefresh:false};
 const client={requestJson:async(path,init)=>{
 window.calls.push(path);
 if(path.includes('/sessions/proxy/quota'))return proxy;
+if(path.includes('/sessions/missing-provenance/quota'))return missingProvenance;
+if(path.includes('/sessions/conflict/quota'))return conflict;
+if(path.includes('/sessions/source-unavailable/quota'))return sourceUnavailable;
+if(path.includes('/sessions/failing/quota'))throw new Error('Quota endpoint failed');
 if(path.includes('/sessions/')&&path.endsWith('/quota'))return native;
 if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'device-a',deviceName:'Device A',online:true,status:'ready',views:[view]},{deviceId:'device-b',deviceName:'Device B',online:false,status:'offline',views:[]}]};
 if(path.includes('/sessions/'))return {totals:{totalTokens:0,cacheHitRate:0,callCount:0}};
@@ -36,6 +43,21 @@ const revisionClient={requestJson:async(path)=>{window.revisionCalls.push(path);
 const r=createRoot(document.getElementById('badge'));
 const render=id=>r.render(React.createElement(React.Fragment,null,React.createElement(PierSessionQuotaBadge,{client:revisionClient,sessionId:id}),React.createElement(PierSessionQuotaBadge,{client:revisionClient,sessionId:id})));
 render('old');window.changeRevision=()=>render('new');window.resolveOld=()=>resolveOld(native);window.dispose=()=>r.unmount();
+};
+window.mountVisibility=()=>{
+let resolvePending;
+window.visibilityCalls=[];
+const visibilityClient={requestJson:async(path)=>{
+window.visibilityCalls.push(path);
+if(path.includes('/sessions/pending/quota'))return new Promise(resolve=>{resolvePending=resolve;});
+return client.requestJson(path);
+}};
+const r=createRoot(document.getElementById('badge'));
+const render=id=>r.render(React.createElement(PierSessionQuotaBadge,{client:visibilityClient,sessionId:id}));
+render('pending');
+window.changeVisibility=render;
+window.resolvePendingMissing=()=>resolvePending(missingProvenance);
+window.disposeVisibility=()=>r.unmount();
 };
 window.mount=(mode,theme)=>{
 window.theme=theme;
@@ -183,12 +205,18 @@ test(
       await page.waitForFunction(
         () => (window as unknown as { revisionCalls: string[] }).revisionCalls.length === 1,
       );
-      await page.evaluate(() => (window as unknown as { changeRevision(): void }).changeRevision());
-      await page.waitForFunction(() =>
-        [...document.querySelectorAll('[data-testid="pier-session-quota-badge"]')].every(
-          (element) => element.textContent === 'Custom gateway',
-        ),
+      assert.equal(
+        await page.getByTestId('pier-session-quota-badge').count(),
+        0,
+        'initial loading must not flash unverified channel badge',
       );
+      await page.evaluate(() => (window as unknown as { changeRevision(): void }).changeRevision());
+      await page.waitForFunction(() => {
+        const badges = [...document.querySelectorAll('[data-testid="pier-session-quota-badge"]')];
+        return (
+          badges.length === 2 && badges.every((element) => element.textContent === 'Custom gateway')
+        );
+      });
       assert.equal(await page.getByTestId('pier-session-quota-badge').count(), 2);
       assert.equal(
         await page.evaluate(
@@ -205,6 +233,98 @@ test(
         'Custom gateway',
       ]);
       await page.evaluate(() => (window as unknown as { dispose(): void }).dispose());
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'quota badge hides loading and missing-provenance noise while keeping conflict, source-unavailable, and error states visible',
+  { timeout: 30_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 900 }, hasTouch: true });
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      await page.setContent(
+        `<html><head><style>${css}</style></head><body style="margin:12px"><div id="badge"></div></body></html>`,
+      );
+      await page.addScriptTag({ content: bundle.outputFiles[0].text });
+      await page.evaluate(() =>
+        (window as unknown as { mountVisibility(): void }).mountVisibility(),
+      );
+      await page.waitForFunction(
+        () => (window as unknown as { visibilityCalls: string[] }).visibilityCalls.length === 1,
+      );
+      // 1) Pending initial load renders nothing.
+      assert.equal(await page.getByTestId('pier-session-quota-badge').count(), 0);
+
+      // 2) missing-provenance + unavailable stays silently hidden.
+      await page.evaluate(async () => {
+        (window as unknown as { resolvePendingMissing(): void }).resolvePendingMissing();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      });
+      assert.equal(await page.getByTestId('pier-session-quota-badge').count(), 0);
+
+      // 3) conflict still renders with the standalone >= 44px touch target.
+      await page.evaluate(() =>
+        (window as unknown as { changeVisibility(id: string): void }).changeVisibility('conflict'),
+      );
+      const badge = page.getByTestId('pier-session-quota-badge');
+      await badge.waitFor();
+      assert.equal(await badge.innerText(), '通道待确认');
+      const conflictBounds = await badge.boundingBox();
+      assert.ok(
+        conflictBounds && conflictBounds.height >= 44,
+        'standalone conflict badge keeps >= 44px touch target',
+      );
+
+      // 4) source-unavailable still renders.
+      await page.evaluate(() =>
+        (window as unknown as { changeVisibility(id: string): void }).changeVisibility(
+          'source-unavailable',
+        ),
+      );
+      await page.waitForFunction(
+        () => (window as unknown as { visibilityCalls: string[] }).visibilityCalls.length === 3,
+      );
+      await badge.waitFor();
+      assert.equal(await badge.innerText(), '通道待确认');
+
+      // 5) Switching to missing-provenance hides the badge again.
+      await page.evaluate(() =>
+        (window as unknown as { changeVisibility(id: string): void }).changeVisibility(
+          'missing-provenance',
+        ),
+      );
+      await page.waitForFunction(
+        () => !document.querySelector('[data-testid="pier-session-quota-badge"]'),
+      );
+      assert.equal(await page.getByTestId('pier-session-quota-badge').count(), 0);
+
+      // 6) Fetch error state remains visible.
+      await page.evaluate(() =>
+        (window as unknown as { changeVisibility(id: string): void }).changeVisibility('failing'),
+      );
+      await badge.waitFor();
+      assert.match(await badge.innerText(), /通道待确认 · 陈旧/);
+
+      await page.evaluate(() =>
+        (window as unknown as { disposeVisibility(): void }).disposeVisibility(),
+      );
+      assert.deepEqual(errors, []);
     } finally {
       await browser.close();
     }

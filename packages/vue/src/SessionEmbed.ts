@@ -12,14 +12,14 @@ import {
 import type { Receipt, Session } from '@ai-pier/core';
 import { defineComponent, getCurrentInstance, h, toRaw, type PropType } from 'vue';
 import { useProvidedPluginHost } from './PluginHost.ts';
-import { wrapReactComponent } from './bridge.ts';
+import { wrapReactEmbedComponent, wrapReactComponent } from './bridge.ts';
 
 export type { PierSessionPickerClient, PierSessionEmbedClient };
 export type PierSessionPickerProps = ReactPierSessionPickerProps;
 export type PierSessionEmbedProps = Omit<ReactPierSessionEmbedProps, 'renderers'>;
 
 const PickerView = wrapReactComponent(ReactPierSessionPicker);
-const EmbedView = wrapReactComponent(ReactPierSessionEmbed);
+const EmbedView = wrapReactEmbedComponent(ReactPierSessionEmbed);
 
 export const PierSessionPicker = defineComponent({
   name: 'PierSessionPicker',
@@ -95,6 +95,12 @@ export const PierSessionEmbed = defineComponent({
     onOpenMention: Function as PropType<PierSessionEmbedProps['onOpenMention']>,
     /** Invoked when the user clicks a `file://` inline artifact chip. */
     onOpenFile: [Function, Array] as PropType<PierSessionEmbedProps['onOpenFile']>,
+    /** Host override for the read-only Switch channel (Fork) action. */
+    onForkSession: Function as PropType<PierSessionEmbedProps['onForkSession']>,
+    /** Host override for the read-only Switch Runtime action. */
+    onSwitchRuntime: Function as PropType<PierSessionEmbedProps['onSwitchRuntime']>,
+    /** Fired when built-in recovery navigates the embed to another session. */
+    onSessionChange: Function as PropType<PierSessionEmbedProps['onSessionChange']>,
     className: String,
   },
   emits: {
@@ -158,6 +164,9 @@ export const PierSessionEmbed = defineComponent({
         onOpenMention: props.onOpenMention,
         onOpenFile: hasOpenFile ? dispatchOpenFile : undefined,
         onError: (error: Error) => emit('error', error),
+        onForkSession: props.onForkSession,
+        onSwitchRuntime: props.onSwitchRuntime,
+        onSessionChange: props.onSessionChange,
         onTokenExpired: props.onTokenExpired
           ? () => props.onTokenExpired?.()
           : () => {

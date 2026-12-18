@@ -1,1 +1,21 @@
 @import '@ai-pier/react/styles.css';
+
+/* Real flex bridge for the React session embed. Unlike the global
+   display:contents bridge used by other components, this wrapper participates
+   in the host's column layout so a finite-height host (e.g. 390x844) can
+   constrain the embed and keep the composer visible. In an auto-height host
+   the percentage basis resolves to content, preserving the default sizing. */
+.pier-vue-embed-bridge {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
+}
+
+.pier-vue-embed-bridge > [data-pier-embed='session'] {
+  flex: 1 1 0%;
+  min-height: 0;
+}

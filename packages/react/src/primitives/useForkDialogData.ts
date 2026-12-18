@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   nativeProviderId,
-  providerAllowsAgent,
   type Detail,
   type PermissionMode,
   type ProviderProfile,
@@ -10,6 +9,7 @@ import {
 } from '@ai-pier/core';
 import type { PierForkDialogClient } from './ForkDialog.tsx';
 import { formatError, isExpectedCapabilityStatus, type PierLocale } from './shared.ts';
+import { selectCompatibleProviders, synthesizeCurrentProvider } from './provider-compat.ts';
 
 export function useForkDialogData(input: {
   client: PierForkDialogClient;
@@ -110,36 +110,27 @@ export function useForkDialogData(input: {
     return () => controller.abort();
   }, [open, client, sessionId, agent, deviceId, isEn, onError]);
 
-  const supportedWireApis = runtimes.find((rt) => rt.id === agent)?.supportedWireApis;
-  const compatibleProviders = useMemo(() => {
-    const list = providers.filter(
-      (profile) =>
-        (profile.mode === 'native' ||
-          !supportedWireApis?.length ||
-          (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi))) &&
-        providerAllowsAgent(profile, agent),
-    );
-    if (!list.some((p) => p.id === nativeProviderId)) {
-      list.unshift({
-        id: nativeProviderId,
-        label: isEn ? 'Native (Default)' : '原生（默认）',
-        mode: 'native',
-        hasCredentials: true,
-      });
-    }
-    return list;
-  }, [providers, supportedWireApis, isEn, agent]);
+  const compatibleProviders = useMemo(
+    () =>
+      agent
+        ? selectCompatibleProviders({
+            providers,
+            runtimes,
+            agent,
+            currentProviderId,
+            locale,
+          })
+        : [],
+    [providers, runtimes, agent, currentProviderId, locale],
+  );
 
   const effectiveProviderId =
     providerId && compatibleProviders.some((p) => p.id === providerId)
       ? providerId
       : (compatibleProviders.find((p) => p.id !== currentProviderId)?.id ?? currentProviderId);
-  const currentProvider = compatibleProviders.find((p) => p.id === currentProviderId) ?? {
-    id: currentProviderId,
-    label: currentProviderId === nativeProviderId ? (isEn ? 'Native' : '原生') : currentProviderId,
-    mode: currentProviderId === nativeProviderId ? ('native' as const) : ('proxy' as const),
-    hasCredentials: true,
-  };
+  const currentProvider =
+    compatibleProviders.find((p) => p.id === currentProviderId) ??
+    synthesizeCurrentProvider(currentProviderId, locale);
   const targetProvider =
     compatibleProviders.find((p) => p.id === effectiveProviderId) ?? currentProvider;
   const isTargetProxy = targetProvider.mode === 'proxy';
