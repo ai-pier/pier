@@ -16,6 +16,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
+import { buildDaemonLaunchEnv } from './daemon-env.ts';
 
 export interface BackgroundDaemonPaths {
   pidFile: string;
@@ -266,7 +267,7 @@ async function launchDaemon(entryScript: string, options: DaemonOptions) {
       windowsHide: true,
       stdio: ['ignore', logFd, logFd, 'ipc'],
       env: {
-        ...process.env,
+        ...buildDaemonLaunchEnv(process.env, stateDir),
         PIER_PORT: String(port),
         PIER_STATE_DIR: stateDir,
       },

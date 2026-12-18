@@ -1,28 +1,95 @@
 name: Verify
-on: [push, pull_request]
+on:
+  push:
+    # Tag releases are gated by release.yml's own full suite; avoid running the
+    # same 18+ minute matrix twice for a tag push. Branch pushes still verify.
+    tags-ignore:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
-  verify:
+  build-pack:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # pnpm must exist before setup-node so its pnpm store cache can be wired.
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: pnpm/action-setup@v4
+          cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Assert shard matrix covers every test file exactly once
+        run: node scripts/check-shard-coverage.mjs 3
       - run: pnpm format:check
       - run: pnpm build
-      - run: pnpm pack:distribution
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test
-  verify-windows:
-    runs-on: windows-latest
+      # `pnpm build` already ran the same tsc gate and every plugin build, so
+      # pack directly with the duplicate typecheck skipped (bare pack:distribution
+      # still runs the full gate for standalone/local use).
+      - name: Pack distribution tarballs
+        run: node scripts/build-distributions.mjs --skip-typecheck
+      - name: Upload distribution tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: distribution-tarballs
+          path: dist/packages/*.tgz
+          if-no-files-found: error
+
+  test-linux:
+    needs: build-pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Download distribution tarballs
+        uses: actions/download-artifact@v4
+        with:
+          name: distribution-tarballs
+          path: tarballs-download
+      - name: Place tarballs at dist/packages
+        run: |
+          set -euo pipefail
+          mkdir -p dist/packages
+          find tarballs-download -type f -name '*.tgz' -exec cp -f {} dist/packages/ \;
+          count="$(find dist/packages -maxdepth 1 -type f -name '*.tgz' | wc -l)"
+          echo "Collected ${count} distribution tarballs"
+          test "${count}" -eq 18
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Test shard ${{ matrix.shard }}/3 (serial within shard)
+        timeout-minutes: 20
+        env:
+          PIER_PACKAGE_VERSION: 0.1.0
+        run: node scripts/test.mjs --shard=${{ matrix.shard }}/3
+
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - name: Check the installer with Windows PowerShell 5.1
@@ -30,8 +97,14 @@ jobs:
         run: |
           if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Expected Windows PowerShell' }
           .\packages\setup\install.ps1 --help
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm exec playwright install chromium
       - name: Core, CLI, setup, skills and daemon lifecycle
+        timeout-minutes: 20
         run: >-
           node --test --test-concurrency=1
           tests/conversation-window.test.ts tests/setup-cli.test.ts

@@ -6,6 +6,7 @@ import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
 import { daemonPaths, prepareDaemonDirectory, type DaemonOptions } from './daemon-control.ts';
+import { buildDaemonLaunchEnv } from './daemon-env.ts';
 
 const resultSchema = z.union([z.object({ result: z.unknown() }), z.object({ error: z.string() })]);
 function unpack(reply: unknown, code: number | null, logFile: string) {
@@ -30,7 +31,11 @@ export async function detachWithIpc(
     windowsHide: true,
     detached: true,
     stdio: ['pipe', log, log, 'ipc'],
-    env: { ...env, PIER_STATE_DIR: options.stateDir, PIER_PORT: String(options.port) },
+    env: {
+      ...buildDaemonLaunchEnv(env, options.stateDir),
+      PIER_STATE_DIR: options.stateDir,
+      PIER_PORT: String(options.port),
+    },
   });
   let reply: unknown;
   child.once('message', (message) => {
@@ -62,7 +67,11 @@ export async function detach(
       detached: true,
       windowsHide: true,
       stdio: ['ignore', log, log, 'pipe', 'pipe'],
-      env: { ...env, PIER_STATE_DIR: options.stateDir, PIER_PORT: String(options.port) },
+      env: {
+        ...buildDaemonLaunchEnv(env, options.stateDir),
+        PIER_STATE_DIR: options.stateDir,
+        PIER_PORT: String(options.port),
+      },
     });
     const result = bridge.stdio[3];
     const start = bridge.stdio[4];
