@@ -101,9 +101,6 @@ export interface SessionOwnershipStore {
   commit(input: SessionOwnershipCommit): Promise<void>;
   close(): Promise<void>;
 }
-export interface PierServiceOptions {
-  ownership?: SessionOwnershipStore;
-}
 
 function boundedText(value: unknown, limit: number): value is string {
   return (

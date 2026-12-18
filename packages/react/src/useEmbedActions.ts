@@ -12,18 +12,21 @@ import {
   addMentionItem,
   compactReplySettings,
   insertMentionIntoText,
-  rankMentionCandidates,
   readComposerImages,
   resolveTurnDelivery,
   toReplyImages,
   type ActiveMentionRange,
   type ComposerImageItem,
 } from './composer/headless.ts';
+import { groupMentionCandidates, visibleMentionGroups } from './composer/mention-groups.ts';
+import { usePluginRuntime } from './PierPluginHost.tsx';
 import { makeUuid } from './primitives/shared.ts';
 import type { PierSessionEmbedProps } from './SessionEmbed.tsx';
 import type { useEmbedSession } from './useEmbedSession.ts';
 export function useEmbedActions(
   {
+    host,
+    mentionRanks: explicitMentionRanks,
     sessionId,
     mode = 'auto',
     enableMentions = false,
@@ -52,10 +55,14 @@ export function useEmbedActions(
   // Progressive composer state (only active when the corresponding flag is true).
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pluginHost = usePluginRuntime(host);
   const [mentions, setMentions] = useState<SessionMention[]>([]);
   const [mentionRange, setMentionRange] = useState<ActiveMentionRange | null>(null);
   const [mentionManualOpen, setMentionManualOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [collapsedMentionGroups, setCollapsedMentionGroups] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   const [images, setImages] = useState<ComposerImageItem[]>([]);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -152,16 +159,28 @@ export function useEmbedActions(
   const selectedMentionIds = useMemo(() => new Set(mentions.map((m) => m.sessionId)), [mentions]);
   const mentionPopoverOpen = enableMentions && (!!mentionRange || mentionManualOpen);
   const mentionQuery = mentionRange?.query ?? '';
-  const mentionCandidates = useMemo(
+  const mentionSearching = !!mentionQuery.trim();
+  const pluginSnapshot = pluginHost?.getSnapshot();
+  const mentionRanks = useMemo(
     () =>
       mentionPopoverOpen
-        ? rankMentionCandidates(workspaceSessions, {
+        ? (explicitMentionRanks ?? pluginHost?.ranks({ excludeSessionId: sessionId, isEn }))
+        : undefined,
+    [mentionPopoverOpen, explicitMentionRanks, pluginHost, pluginSnapshot, sessionId, isEn],
+  );
+  const mentionSections = useMemo(
+    () =>
+      mentionPopoverOpen
+        ? groupMentionCandidates(workspaceSessions, {
             query: mentionQuery,
             excludeSessionId: sessionId,
             currentTitle: detail?.session.title,
             currentCwd: detail?.session.cwd,
             currentDeviceId: detail?.session.device?.id,
             selectedIds: selectedMentionIds,
+            ranks: mentionRanks,
+            centerDeviceName: isEn ? 'Local' : '本机',
+            standaloneLabel: isEn ? 'Standalone' : '独立会话',
           })
         : [],
     [
@@ -173,8 +192,27 @@ export function useEmbedActions(
       detail?.session.cwd,
       detail?.session.device?.id,
       selectedMentionIds,
+      mentionRanks,
+      isEn,
     ],
   );
+  const { groups: mentionGroups, candidates: mentionCandidates } = useMemo(
+    () => visibleMentionGroups(mentionSections, collapsedMentionGroups, mentionSearching),
+    [mentionSections, collapsedMentionGroups, mentionSearching],
+  );
+  useEffect(() => {
+    if (!mentionPopoverOpen) {
+      setCollapsedMentionGroups((prev) => (prev.size ? new Set() : prev));
+    }
+  }, [mentionPopoverOpen]);
+  const toggleMentionGroup = useCallback((groupId: string) => {
+    setCollapsedMentionGroups((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(groupId)) next.add(groupId);
+      return next;
+    });
+    setMentionIndex(0);
+  }, []);
 
   const pickMention = useCallback(
     (target: Session) => {
@@ -377,7 +415,11 @@ export function useEmbedActions(
     selectedMentionIds,
     mentionPopoverOpen,
     mentionQuery,
+    mentionSearching,
+    mentionRanks,
+    mentionGroups,
     mentionCandidates,
+    toggleMentionGroup,
     pickMention,
     attachFiles,
     canSendPayload,

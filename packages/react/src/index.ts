@@ -97,6 +97,12 @@ export {
   type MentionRankContext,
   type QuestionDraft,
 } from './composer/headless.ts';
+export {
+  groupMentionCandidates,
+  visibleMentionGroups,
+  type MentionCandidateGroup,
+  type VisibleMentionGroup,
+} from './composer/mention-groups.ts';
 export { PermissionGuardBanner } from './composer/ComposerControls.tsx';
 export {
   PierAttentionList,

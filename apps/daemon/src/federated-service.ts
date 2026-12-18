@@ -16,7 +16,6 @@ import {
   type Operation,
   type PermissionMode,
   type ProviderDefaults,
-  type PierServiceOptions,
   type ProviderProfile,
   type ProviderWireApi,
   type Receipt,
@@ -29,7 +28,7 @@ import {
   type SessionList,
   type ToolBodyRef,
 } from '@ai-pier/core';
-import { PierService, type Binding } from '@ai-pier/core/service';
+import { PierService, type Binding, type PierServiceOptions } from '@ai-pier/core/service';
 import type {
   PierDeviceCapabilities,
   PierDevicePluginDescriptor,

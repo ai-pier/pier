@@ -105,6 +105,10 @@ On CLI workspaces, administrators can also manage bundled plugins in **Plugins**
 
 ## 5. Runtime, Multi-Device, Tailscale & Sharing Reference
 
+> **Native Profile Guardrail**: Never isolate a user's existing native agent home directory (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or `options.profile`) during installation. AI Pier injects proxy overrides per child process and never edits native `config.toml` or `settings.json`; pointing a runtime at an empty isolated profile hides all of the user's existing historical sessions.
+>
+> **Post-Install Cold Start**: After confirming existing sessions appear in `pier list`, proactively help the user organize 1 active project into their first Matter (`matters` plugin: create matter, attach recent related sessions, write initial shared memory, and bind a coordinator) rather than leaving them with a flat list of historical sessions.
+
 ```sh
 # Runtimes & background daemon
 pier runtime add codex claude agy-app                 # Register runtimes

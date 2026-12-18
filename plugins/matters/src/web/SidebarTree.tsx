@@ -202,24 +202,37 @@ export function SidebarTree(props: SidebarProps) {
     buildMatterSessionLists,
   );
   if (grouped) return null;
-  // Zero active matters: render minimal quiet header bar without any switcher bloat.
+  // Zero active matters: render compact header + 1-line hint and separate flat standalone sessions below.
   if (rootMatters.length === 0) {
     return (
-      <div className="matter-section-bar">
-        <span className="matter-section-label">
-          <span>{isEn ? 'Matters' : '事项'}</span>
-        </span>
-        <button
-          type="button"
-          className="matter-create-btn"
-          data-testid="create-matter-btn"
-          onClick={() => create()}
-          aria-label={isEn ? 'New Matter' : '新建事项'}
-          title={isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'}
-        >
-          <Icon name="plus" size={12} />
-          <span>{isEn ? 'New Matter' : '新建事项'}</span>
-        </button>
+      <div className="matter-empty-onboarding" data-testid="matter-empty-onboarding">
+        <div className="matter-section-bar">
+          <span className="matter-section-label">
+            <span>{isEn ? 'Matters' : '事项'}</span>
+          </span>
+          <button
+            type="button"
+            className="matter-create-btn"
+            data-testid="create-matter-btn"
+            onClick={() => create()}
+            aria-label={isEn ? 'New Matter' : '新建事项'}
+            title={isEn ? 'New Matter (recursive group)' : '新建事项分组（支持多级嵌套与主控托管）'}
+          >
+            <Icon name="plus" size={12} />
+            <span>{isEn ? 'New Matter' : '新建事项'}</span>
+          </button>
+        </div>
+        <p className="matter-empty-hint">
+          {isEn
+            ? 'Group sessions by project with shared memory & a coordinator.'
+            : '按项目归组会话，配独立共享记忆与专属主控。'}
+        </p>
+        {!hasActiveFilter && standaloneAllCount > 0 && (
+          <div className="session-section-divider">
+            <span>{isEn ? 'Standalone' : '独立会话'}</span>
+            <small>{standaloneAllCount}</small>
+          </div>
+        )}
       </div>
     );
   }

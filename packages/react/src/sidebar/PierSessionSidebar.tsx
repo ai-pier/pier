@@ -212,11 +212,29 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
             {failure}
           </p>
         )}
-        {issues.map((issue) => (
-          <p className="problem" key={issue.agent + ':' + issue.code}>
-            {agentName(issue.agent)} · {issue.message}
+        {issues.length === 1 && (
+          <p className="problem" key={`${issues[0].agent}:${issues[0].code}`}>
+            {agentName(issues[0].agent)} · {issues[0].message}
           </p>
-        ))}
+        )}
+        {issues.length > 1 && (
+          <details className="problem problem-group" data-testid="sidebar-issues-group">
+            <summary className="problem-group-summary">
+              <span>
+                {isEn
+                  ? `${issues.length} source issues (${[...new Set(issues.map((item) => agentName(item.agent)))].join(' · ')})`
+                  : `${issues.length} 个来源异常（${[...new Set(issues.map((item) => agentName(item.agent)))].join(' · ')}）`}
+              </span>
+            </summary>
+            <ul className="problem-group-list">
+              {issues.map((issue, idx) => (
+                <li key={`${issue.agent}:${issue.code}:${idx}`}>
+                  <strong>{agentName(issue.agent)}</strong> · {issue.message}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
 
         {attentionError && (
           <p role="alert" className="problem" data-testid="attention-error">

@@ -1,5 +1,6 @@
 import type { ParsedSessionMention, Receipt, Session, SessionList } from '@ai-pier/core';
-import { PierClient, type SharedEventStream } from '@ai-pier/sdk';
+import type { MentionRanks } from '@ai-pier/core/plugin';
+import { PierClient, type PierWebPluginRuntime, type SharedEventStream } from '@ai-pier/sdk';
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
 import { RunningBar } from './RunningBar.tsx';
@@ -41,6 +42,10 @@ export type PierSessionEmbedClient = Pick<
 export interface PierSessionEmbedProps {
   /** Pre-configured PierClient (or compatible structural client; takes precedence over `hubOrigin` / `token`). */
   client?: PierSessionEmbedClient;
+  /** Optional Pier Web Plugin runtime (auto-inherited when rendered inside `<PierPluginHost>`). */
+  host?: PierWebPluginRuntime;
+  /** Optional explicit plugin mention ranks (overrides `host.ranks()` when supplied). */
+  mentionRanks?: MentionRanks;
   /** Optional shared SSE stream from `createSharedEventStream(client)` to avoid extra connections. */
   eventStream?: SharedEventStream;
   /** Hub base URL (e.g. `https://hub.example.com`). */

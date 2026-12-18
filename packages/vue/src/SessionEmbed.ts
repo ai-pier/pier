@@ -11,6 +11,7 @@ import {
 } from '@ai-pier/react';
 import type { Receipt, Session } from '@ai-pier/core';
 import { defineComponent, getCurrentInstance, h, toRaw, type PropType } from 'vue';
+import { useProvidedPluginHost } from './PluginHost.ts';
 import { wrapReactComponent } from './bridge.ts';
 
 export type { PierSessionPickerClient, PierSessionEmbedClient };
@@ -63,6 +64,8 @@ export const PierSessionEmbed = defineComponent({
   name: 'PierSessionEmbed',
   props: {
     client: Object as PropType<PierSessionEmbedProps['client']>,
+    host: Object as PropType<PierSessionEmbedProps['host']>,
+    mentionRanks: Object as PropType<PierSessionEmbedProps['mentionRanks']>,
     eventStream: Object as PropType<PierSessionEmbedProps['eventStream']>,
     hubOrigin: String,
     token: String,
@@ -101,6 +104,7 @@ export const PierSessionEmbed = defineComponent({
     'open-file': (_ref: FileLinkRef) => true,
   },
   setup(props, { emit }) {
+    const providedHost = useProvidedPluginHost();
     const instance = getCurrentInstance();
     const hasOpenFileEventListener = () => {
       const vnodeProps = instance?.vnode.props;
@@ -130,6 +134,8 @@ export const PierSessionEmbed = defineComponent({
       );
       return h(EmbedView, {
         client: props.client ? toRaw(props.client) : undefined,
+        host: props.host ? toRaw(props.host) : providedHost?.value,
+        mentionRanks: props.mentionRanks ? toRaw(props.mentionRanks) : undefined,
         eventStream: props.eventStream ? toRaw(props.eventStream) : undefined,
         hubOrigin: props.hubOrigin,
         token: props.token,

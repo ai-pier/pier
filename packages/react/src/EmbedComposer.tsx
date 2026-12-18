@@ -60,7 +60,11 @@ export function EmbedComposer({
     selectedMentionIds,
     mentionPopoverOpen,
     mentionQuery,
+    mentionSearching,
+    mentionRanks,
+    mentionGroups,
     mentionCandidates,
+    toggleMentionGroup,
     pickMention,
     attachFiles,
     canSendPayload,
@@ -108,11 +112,15 @@ export function EmbedComposer({
               <ComposerMentionPopover
                 open={mentionPopoverOpen}
                 candidates={mentionCandidates}
+                groups={mentionGroups}
+                ranks={mentionRanks}
+                searching={mentionSearching}
                 selectedIds={selectedMentionIds}
                 highlightedIndex={mentionIndex}
                 loading={mentionsLoading}
                 query={mentionQuery}
                 locale={locale}
+                onToggleGroup={toggleMentionGroup}
                 onHighlight={setMentionIndex}
                 onPick={pickMention}
                 onClose={() => {

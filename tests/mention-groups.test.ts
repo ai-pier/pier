@@ -7,6 +7,10 @@ import {
   visibleMentions,
 } from '../apps/web/src/mention-candidates.ts';
 import { matterMentionRanks } from '../plugins/matter-mentions.ts';
+import {
+  groupMentionCandidates,
+  visibleMentionGroups,
+} from '../packages/react/src/composer/mention-groups.ts';
 
 const sessions = Array.from(
   { length: 20 },
@@ -101,4 +105,58 @@ test('inline phrases require a real match and keep the original token boundaries
     assert.equal(findActiveMentionQuery(text, text.length, phrase), null);
   }
   assert.equal(findActiveMentionQuery('@AI ', 4), null);
+});
+
+test('embed groupMentionCandidates consumes MentionRank.group, badges, search, and standalone fallback', () => {
+  const ranks = matterMentionRanks({
+    matters: new Map([
+      ['m1', { title: 'Core Release' }],
+      ['m2', { title: 'Ops Audit' }],
+    ]),
+    bindings: [
+      { sessionId: '0', matterId: 'm1', role: 'coordinator', contextMode: 'organize' },
+      { sessionId: '1', matterId: 'm1', role: 'member', contextMode: 'organize' },
+      { sessionId: '2', matterId: 'm2', role: 'member', contextMode: 'organize' },
+    ],
+    currentId: 'm1',
+    delegated: new Map([['1', 'm1']]),
+    excludeSessionId: '19',
+    isEn: false,
+  });
+  const sections = groupMentionCandidates(sessions.slice(0, 5), {
+    query: '',
+    excludeSessionId: '19',
+    ranks,
+    standaloneLabel: '独立会话',
+  });
+  assert.deepEqual(
+    sections.map((s) => [s.group?.id, s.group?.label, s.sessions.map((item) => item.id)]),
+    [
+      ['m1', 'Core Release', ['0', '1']],
+      ['m2', 'Ops Audit', ['2']],
+      ['', '独立会话', ['4', '3']],
+    ],
+  );
+  const { groups, candidates } = visibleMentionGroups(sections, new Set(['m1']), false);
+  assert.deepEqual(
+    groups.map((g) => [g.group?.id, g.expanded, g.count]),
+    [
+      ['m1', false, 2],
+      ['m2', true, 1],
+      ['', true, 2],
+    ],
+  );
+  assert.deepEqual(
+    candidates.map((s) => s.id),
+    ['2', '4', '3'],
+  );
+  const searched = groupMentionCandidates(sessions.slice(0, 5), {
+    query: 'Ops Audit',
+    excludeSessionId: '19',
+    ranks,
+  });
+  assert.deepEqual(
+    searched.map((s) => [s.group?.id, s.sessions.map((item) => item.id)]),
+    [['m2', ['2']]],
+  );
 });
