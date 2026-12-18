@@ -215,6 +215,7 @@ export function SessionRow({
   const isMenuOpenHere = openRowMenu?.sessionId === s.id;
   const hasActiveStatus =
     !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
+  const hasWaiting = !!s.activity.waiting && s.activity.waiting.length > 0;
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
   const indent = Math.min(rowOptions.indent ?? 0, 4);
@@ -267,7 +268,9 @@ export function SessionRow({
               {pill.label}
             </span>
           ))}
-          {hasActiveStatus && <ActivityBadge locale={locale} activity={s.activity} compact />}
+          {(hasActiveStatus || hasWaiting) && (
+            <ActivityBadge locale={locale} activity={s.activity} compact />
+          )}
           {s.pierMcp && <CollaborationBadge locale={locale} access={s.pierMcp} />}
           {s.provider && s.provider !== 'native' && (
             <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>

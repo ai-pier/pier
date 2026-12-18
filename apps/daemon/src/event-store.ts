@@ -21,6 +21,7 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
+import { waitingSignature } from '@ai-pier/core';
 import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
 import {
   buildPluginEventBody,
@@ -39,6 +40,7 @@ type StoredSession = {
   agent: Agent;
   summary: string;
   state: string;
+  wait_signature?: string;
   seen: number;
   pending: number;
   fresh: number;
@@ -98,7 +100,7 @@ export class EventStore {
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS sources (agent TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, cwd TEXT, agent TEXT, summary TEXT,
-        state TEXT, seen INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
+        state TEXT, wait_signature TEXT, seen INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS capabilities (session TEXT PRIMARY KEY, digest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS marks (session TEXT, id TEXT, digest TEXT, status TEXT, turn_id TEXT, PRIMARY KEY(session,id));
       CREATE TABLE IF NOT EXISTS history_checkpoints (session TEXT PRIMARY KEY, turns TEXT NOT NULL);
@@ -120,6 +122,12 @@ export class EventStore {
     this.transaction(() => {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('marks') WHERE name='turn_id'").get())
         this.db.exec('ALTER TABLE marks ADD COLUMN turn_id TEXT');
+      if (
+        !this.db
+          .prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='wait_signature'")
+          .get()
+      )
+        this.db.exec('ALTER TABLE observed ADD COLUMN wait_signature TEXT');
     });
     this.db.prepare('INSERT OR IGNORE INTO event_settings VALUES(?,?)').run('epoch', randomUUID());
     this.epoch = String(
@@ -803,20 +811,25 @@ export class EventStore {
         previous.delete(s.id);
         const signature = summaryHash(s);
         const activity = s.activity;
+        const waitSig = waitingSignature(activity.waiting);
         const fresh = !old && known.has(s.agent);
-        this.announceSummary(s, old, signature);
+        this.announceSummary(s, old, signature, waitSig);
         const pending = !!(
           fresh ||
           working(activity.state) ||
-          (old && (old.summary !== signature || old.state !== activity.state))
+          (old &&
+            (old.summary !== signature ||
+              old.state !== activity.state ||
+              (old.wait_signature ?? '') !== waitSig))
         );
         this.db
           .prepare(
-            `INSERT INTO observed(id,cwd,agent,summary,state,pending,fresh) VALUES(?,?,?,?,?,?,?)
+            `INSERT INTO observed(id,cwd,agent,summary,state,wait_signature,pending,fresh) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,state=excluded.state,
+          wait_signature=excluded.wait_signature,
           pending=max(observed.pending,excluded.pending)`,
           )
-          .run(s.id, s.cwd, s.agent, signature, activity.state, +pending, +fresh);
+          .run(s.id, s.cwd, s.agent, signature, activity.state, waitSig, +pending, +fresh);
       }
       for (const s of previous.values()) {
         if (!visible(s.id, s.cwd)) {
@@ -864,13 +877,19 @@ export class EventStore {
       this.db.prepare('DELETE FROM events WHERE id <= (SELECT max(id)-20000 FROM events)').run();
     });
   }
-  private announceSummary(s: Session, old: StoredSession | undefined, signature: string) {
+  private announceSummary(
+    s: Session,
+    old: StoredSession | undefined,
+    signature: string,
+    waitSig: string,
+  ) {
     const activity = s.activity;
     if (!old) {
       this.emit(s, { type: 'session.discovered', activity });
       return;
     }
-    if (old.state !== activity.state)
+    const waitChanged = (old.wait_signature ?? '') !== waitSig;
+    if (old.state !== activity.state || waitChanged)
       this.emit(s, {
         type: 'session.activity',
         activity,
@@ -919,7 +938,8 @@ export class EventStore {
       const activity = session.activity;
       if (!session.device && this.saveSummary(session)) this.bumpCatalog();
       const signature = summaryHash(session);
-      this.announceSummary(session, observed, signature);
+      const waitSig = waitingSignature(activity.waiting);
+      this.announceSummary(session, observed, signature, waitSig);
       const caps = detailCapabilitiesHash({
         session,
         messages,
@@ -1019,8 +1039,10 @@ export class EventStore {
       for (const { turnId, revision } of work?.pending ?? [])
         consumed.run(session.id, turnId, revision);
       this.db
-        .prepare('UPDATE observed SET seen=1,pending=0,fresh=0,state=?,cwd=?,summary=? WHERE id=?')
-        .run(activity.state, session.cwd, signature, session.id);
+        .prepare(
+          'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=? WHERE id=?',
+        )
+        .run(activity.state, waitSig, session.cwd, signature, session.id);
     });
   }
   bounds() {

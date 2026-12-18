@@ -5,6 +5,7 @@ import { RunningBar as StatusBar, type RunningBarProps } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import { pierKeys } from './pier-cache.ts';
 import { problem } from './environment.ts';
+import { useLocale } from './i18n.tsx';
 
 /** Scope a manual request to the exact observed turn, including its receipt after reconnecting. */
 function Interrupt({
@@ -105,11 +106,13 @@ export function RunningBar({
   questionOpen: boolean;
 }) {
   const { session, turns, interruptibleTurnId } = detail;
+  const { locale } = useLocale();
   return (
     <StatusBar
       activity={session.activity}
       turns={turns}
       awaitingReply={awaitingReply}
+      locale={locale}
       trailing={
         interruptibleTurnId && (
           <Interrupt

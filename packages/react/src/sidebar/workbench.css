@@ -73,6 +73,15 @@
     animation: pier-sidebar-pulse 1.8s ease-in-out infinite;
   }
 
+  .activity-waiting {
+    color: var(--tone-running);
+  }
+
+  .activity-waiting i {
+    background: var(--dot-running);
+    animation: pier-sidebar-pulse 2.4s ease-in-out infinite;
+  }
+
   .activity-waiting-approval,
   .activity-waiting-input {
     color: var(--tone-attention);
@@ -94,7 +103,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .activity-running i {
+    .activity-running i,
+    .activity-waiting i {
       animation: none;
     }
   }

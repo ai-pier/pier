@@ -271,7 +271,9 @@ function SharedSessionReader({
   const prompts = useMemo(() => (page ? userPrompts(page.messages) : []), [page?.messages]);
   const session = head?.session;
   const hasStatus =
-    session && session.activity.state !== 'idle' && session.activity.state !== 'unknown';
+    !!session &&
+    (!!session.activity.waiting?.length ||
+      (session.activity.state !== 'idle' && session.activity.state !== 'unknown'));
   const jumpTo = (messageId: string) => setJump({ sessionId: grant.sessionId, messageId });
 
   return (

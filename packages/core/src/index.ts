@@ -1,9 +1,11 @@
 import type { Detail, NativeTransition, PierMcpAccess, Receipt } from './adapter.ts';
 import type { ProviderWireApi } from './providers.ts';
+import type { ActivityWaitItem } from './waiting.ts';
 export * from './error.ts';
 export * from './maintenance.ts';
 export * from './peer-message.ts';
 export * from './replies.ts';
+export * from './waiting.ts';
 export * from './adapter.ts';
 export * from './providers.ts';
 export type * from './session-ownership.ts';
@@ -67,6 +69,12 @@ export interface Activity {
   since?: string;
   /** Current native phase. Its clock may start later than the running turn. */
   focus?: { text: string; since?: string };
+  /**
+   * Outstanding subagents/background tasks/timers/threads. Unlike `state`, this
+   * survives an idle main turn: the reply can be finished while a spawned actor
+   * is still running. Empty/absent means nothing is being waited on.
+   */
+  waiting?: readonly ActivityWaitItem[];
 }
 export type StepStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface FileChange {

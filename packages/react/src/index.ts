@@ -32,6 +32,7 @@ export { WorkSteps } from './WorkSteps.tsx';
 export type { PierToolBodyLoader } from './tool-body-loader.ts';
 export { WorkDisclosure, type WorkDisclosureProps } from './WorkDisclosure.tsx';
 export { RunningBar, type RunningBarProps } from './RunningBar.tsx';
+export { WaitingLine, type WaitingLineProps } from './WaitingLine.tsx';
 export { PlanDock, type PlanDockProps } from './PlanDock.tsx';
 
 export { RichText } from './flow/RichText.tsx';
@@ -59,6 +60,14 @@ export {
   runningSparklePaths,
   workDisclosureLabel,
 } from './flow/run-presentation.ts';
+export {
+  waitingPresentation,
+  waitKindLabel,
+  resolveWaitLocale,
+  type WaitingPresentation,
+  type WaitGroupView,
+  type WaitLocale,
+} from './flow/waiting-presentation.ts';
 
 export { BubbleTransformer, UserBubbleMarkdown } from './flow/UserBubble.tsx';
 

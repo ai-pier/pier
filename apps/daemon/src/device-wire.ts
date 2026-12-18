@@ -100,6 +100,27 @@ export const latestPlanSchema = z.object({
   steps: z.array(z.object({ text: z.string(), status: z.string() })).min(1),
 });
 const focusSchema = z.object({ text: z.string().min(1), since: z.string().optional() });
+const waitItemSchema = z.object({
+  kind: z.enum(['subagent', 'task', 'timer', 'thread']),
+  label: z.string().max(200).optional(),
+  count: z.number().int().positive().max(10000).optional(),
+  since: z.string().max(100).optional(),
+  id: z.string().max(256).optional(),
+});
+const activitySchema = z.object({
+  state: z.enum([
+    'running',
+    'waiting-approval',
+    'waiting-input',
+    'idle',
+    'failed',
+    'interrupted',
+    'unknown',
+  ]),
+  since: z.string().optional(),
+  focus: focusSchema.optional(),
+  waiting: z.array(waitItemSchema).max(200).optional(),
+});
 export const historyPageSchema = z.object({
   latestPlan: latestPlanSchema.optional(),
   sessionId: localSessionId,
@@ -138,21 +159,7 @@ export const sessionSchema = z
     updatedAt: z.string().max(100),
     visibility: z.enum(sessionVisibilities).optional(),
     ephemeral: z.boolean().optional(),
-    activity: z
-      .object({
-        state: z.enum([
-          'running',
-          'waiting-approval',
-          'waiting-input',
-          'idle',
-          'failed',
-          'interrupted',
-          'unknown',
-        ]),
-        since: z.string().optional(),
-        focus: focusSchema.optional(),
-      })
-      .passthrough(),
+    activity: activitySchema.passthrough(),
   })
   .passthrough();
 export const listSchema = z
@@ -257,13 +264,7 @@ export const eventBatchSchema = z
             messageId: z.string().max(256).optional(),
             sourceMessageId: z.string().max(256).optional(),
             nativeType: z.string().max(128).optional(),
-            activity: z
-              .object({
-                state: activityState,
-                since: z.string().max(100).optional(),
-                focus: focusSchema.optional(),
-              })
-              .optional(),
+            activity: activitySchema.optional(),
             previousState: activityState.optional(),
             tool: z
               .object({

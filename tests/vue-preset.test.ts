@@ -162,6 +162,33 @@ test(
       'false',
     );
     assert.equal(await nextWork.getByTestId('tool-step').count(), 0);
+
+    const waitZh = page.getByTestId('vue-waiting-zh');
+    await waitZh
+      .locator('.flow-waiting-label')
+      .filter({ hasText: '等待子代理 · Code Reviewer' })
+      .waitFor();
+    assert.equal(await waitZh.getAttribute('data-waiting-count'), '2');
+    const waitEn = page.getByTestId('vue-waiting-en');
+    await waitEn
+      .locator('.flow-waiting-label')
+      .filter({ hasText: 'Waiting for subagent · Code Reviewer' })
+      .waitFor();
+    await waitZh.getByRole('button', { name: /等待子代理/ }).click();
+    const detail = waitZh.locator('.flow-waiting-detail');
+    await detail
+      .locator('[data-waiting-kind="subagent"]')
+      .filter({ hasText: 'Code Reviewer' })
+      .waitFor();
+    await detail
+      .locator('[data-waiting-kind="task"]')
+      .filter({ hasText: 'Run targeted tests' })
+      .waitFor();
+    await detail.locator('.flow-waiting-clock').first().waitFor();
+    await page.getByRole('button', { name: '清空等待' }).click();
+    await waitZh.waitFor({ state: 'detached' });
+    await waitEn.waitFor({ state: 'detached' });
+
     assert.deepEqual(errors, []);
   },
 );
