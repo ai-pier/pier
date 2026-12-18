@@ -161,7 +161,48 @@ export function onNavigate(callback: () => void): () => void {
 }
 
 export { agentName } from '@ai-pier/core';
-export function problem(error: unknown) {
+
+const NETWORK_ERROR_PATTERN =
+  /failed to fetch|load failed|networkerror|err_network|network connection (was lost|interrupted)|the network connection was lost/i;
+
+/**
+ * True only for transport-level connectivity failures (browser offline, DNS/TCP
+ * failure, blocked request). HTTP error responses are PierClientError and must
+ * keep their server-provided message, so they are never classified here.
+ */
+export function isNetworkError(error: unknown): boolean {
+  if (error instanceof PierClientError) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown; code?: unknown; message?: unknown };
+  if (typeof candidate.code === 'string' && candidate.code === 'ERR_NETWORK') return true;
+  const name = typeof candidate.name === 'string' ? candidate.name : '';
+  if (name === 'NetworkError') return true;
+  const message = error instanceof Error ? error.message : candidate.message;
+  return typeof message === 'string' && NETWORK_ERROR_PATTERN.test(message);
+}
+
+export function networkUnavailableMessage(locale: 'zh' | 'en' = 'zh') {
+  return locale === 'en'
+    ? 'Network unavailable. Check your connection and retry.'
+    : '网络连接中断，请检查网络后重试';
+}
+
+/**
+ * The global connection banner owns connectivity communication. A transport
+ * error box is redundant when the global link is down and a cached view is on
+ * screen; first-open failures without cache still need the friendly card.
+ */
+export function isStaleNetworkFailure(
+  disconnected: boolean,
+  hasCachedContent: boolean,
+  error: unknown,
+): boolean {
+  return disconnected && hasCachedContent && isNetworkError(error);
+}
+
+export function problem(error: unknown, locale: 'zh' | 'en' = 'zh') {
+  if (isNetworkError(error)) return networkUnavailableMessage(locale);
   if (error instanceof PierClientError) {
     if (error.status === 401)
       return '访问凭证已失效。请在运行服务的机器上执行 pnpm open，用新链接重新打开。';

@@ -1,5 +1,23 @@
 const ERROR_REASON_MAX_CHARS = 120;
 
+const NETWORK_ERROR_PATTERN =
+  /failed to fetch|load failed|networkerror|err_network|network connection (was lost|interrupted)|the network connection was lost/i;
+
+/**
+ * Transport-level connectivity failures only. Errors carrying an HTTP status
+ * are server responses and must keep their own message/toast.
+ */
+export function isNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { status?: unknown; code?: unknown; name?: unknown; message?: unknown };
+  if (typeof candidate.status === 'number') return false;
+  if (candidate.code === 'ERR_NETWORK') return true;
+  if (candidate.name === 'NetworkError') return true;
+  const message = err instanceof Error ? err.message : candidate.message;
+  return typeof message === 'string' && NETWORK_ERROR_PATTERN.test(message);
+}
+
 type MatterErrorSource = 'query' | 'action';
 
 export interface MatterErrorTitle {

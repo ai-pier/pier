@@ -1,0 +1,111 @@
+/* ==========================================================================
+   Global connection banner (single source of truth for connectivity)
+   ========================================================================== */
+.connection-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 16px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.connection-banner > svg,
+.connection-banner-dot {
+  flex-shrink: 0;
+}
+
+.connection-banner-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.connection-banner-offline {
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  border-bottom-color: var(--tone-danger-border);
+}
+
+.connection-banner-reconnecting,
+.connection-banner-maintenance {
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  border-bottom-color: var(--tone-attention-border);
+}
+
+.connection-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: connection-banner-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes connection-banner-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.connection-banner-retry {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 3px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.connection-banner-retry:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+@media (max-width: 760px) {
+  .connection-banner {
+    padding: 6px 12px;
+    font-size: 12px;
+  }
+
+  .connection-banner-text {
+    flex-basis: 150px;
+  }
+
+  .connection-banner-retry {
+    padding: 3px 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .connection-banner-dot {
+    animation: none;
+  }
+}
+
+/* Muted header status while the Hub link is down (never a bright running dot). */
+.activity-disconnected {
+  color: var(--ink-muted);
+}
+
+.activity-disconnected i {
+  background: var(--ink-muted);
+  animation: none;
+}

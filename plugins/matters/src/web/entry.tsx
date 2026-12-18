@@ -24,6 +24,7 @@ import {
   type MatterErrorState,
   sanitizeErrorReason,
   isAbortError,
+  isNetworkError,
 } from './web-errors.ts';
 
 import { createSidebarScope } from './sidebar-scope.ts';
@@ -137,8 +138,27 @@ export function register(host: PierWebPluginHost) {
     }, ACTION_ERROR_AUTO_DISMISS_MS);
   }
 
+  function isConnectionOffline(): boolean {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    return host.getState().disconnected === true;
+  }
+
+  function clearQueryErrorToast() {
+    if (error?.source !== 'query') return;
+    clearErrorTimers();
+    error = null;
+    errorClosing = false;
+    host.invalidate();
+  }
+
   function showQueryError(err: unknown) {
     if (disposed || queryErrorDismissed || error?.source === 'action') return;
+    // Connectivity loss is surfaced by the global banner; background queries
+    // retry silently with backoff and must not pop a second red toast.
+    if (isNetworkError(err) || isConnectionOffline()) {
+      clearQueryErrorToast();
+      return;
+    }
     clearErrorTimers();
     const nextId = error?.source === 'query' ? error.id : ++errorSeq;
     error = {
@@ -347,6 +367,7 @@ export function register(host: PierWebPluginHost) {
   );
   mount('overlay', () => {
     const isEn = resolveIsEn();
+    const queryToastHidden = error?.source === 'query' && isConnectionOffline();
     const errorTitle = error ? (isEn ? error.title.en : error.title.zh) : '';
     const resolvedDetail = error
       ? error.rawError !== undefined
@@ -363,7 +384,7 @@ export function register(host: PierWebPluginHost) {
           : '';
     return (
       <>
-        {error && (
+        {error && !queryToastHidden && (
           <div
             key={error.id}
             className={
@@ -458,11 +479,30 @@ export function register(host: PierWebPluginHost) {
       void cache.refetchQueries({ queryKey: ['matters-workspace'] });
     }
   };
+  const onOffline = () => {
+    if (disposed) return;
+    clearQueryErrorToast();
+  };
+  let lastHostDisconnected = host.getState().disconnected === true;
+  const unsubscribeHostState = host.subscribe(() => {
+    const next = host.getState().disconnected === true;
+    if (next === lastHostDisconnected) return;
+    lastHostDisconnected = next;
+    if (next) {
+      clearQueryErrorToast();
+      return;
+    }
+    if (consecutiveQueryFailures > 0 || error?.source === 'query') {
+      clearQueryRetryTimer();
+      void cache.refetchQueries({ queryKey: ['matters-workspace'] });
+    }
+  });
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
   if (typeof window !== 'undefined') {
     window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
   }
 
   const unsubscribe = workspaceQuery.subscribe((result) => {
@@ -518,7 +558,9 @@ export function register(host: PierWebPluginHost) {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     }
+    unsubscribeHostState();
     unsubscribe();
     cache.clear();
   };

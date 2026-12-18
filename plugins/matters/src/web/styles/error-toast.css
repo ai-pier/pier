@@ -39,8 +39,10 @@
     transform 200ms ease;
 }
 
+/* Lift above the whole composer stack, including the RunningBar row that sits
+   above the editor; 174px clipped the top of that bar for running sessions. */
 .app-frame:has(.shell.has-selection .composer) .matter-error-toast {
-  bottom: calc(174px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(196px + env(safe-area-inset-bottom, 0px));
   right: 24px;
 }
 
@@ -132,25 +134,37 @@
 
 @media (max-width: 760px) {
   .matter-error-toast {
-    left: 16px;
-    right: 16px;
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+    left: 12px;
+    right: 12px;
     width: auto;
     min-width: 0;
-    max-width: 420px;
-    margin: 0 auto;
+    max-width: none;
+    margin: 0;
     padding: 12px 10px 12px 12px;
   }
 
   .app-frame:has(.shell.has-selection .composer) .matter-error-toast {
-    right: 16px;
-    bottom: calc(174px + env(safe-area-inset-bottom, 0px));
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+    right: 12px;
   }
 
   .matter-error-toast-close {
     width: 32px;
     height: 32px;
   }
+}
+
+/* The mobile sidebar open at any width must never lift the toast into the
+   middle of the list or over the composer/RunningBar. */
+.app-frame:has(.shell.is-mobile-sidebar-open) .matter-error-toast,
+.app-frame:has(.shell.is-mobile-sidebar-open.has-selection .composer) .matter-error-toast {
+  top: calc(56px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+  left: 12px;
+  right: 12px;
 }
 
 @media (prefers-reduced-motion: reduce) {

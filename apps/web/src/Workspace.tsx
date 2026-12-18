@@ -3,7 +3,7 @@ import { Activity, useEffect, useMemo, useRef, useState, type ReactNode } from '
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown } from '@ai-pier/react';
-import { duringMaintenance, maintenanceLabel, type Session, type ToolBodyRef } from '@ai-pier/core';
+import { duringMaintenance, type Session, type ToolBodyRef } from '@ai-pier/core';
 import { createPierLifecycle, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
@@ -27,7 +27,14 @@ import {
   useSendMode,
   type ThemeMode,
 } from './orchestration.ts';
-import { navigate, problem, readToken, forgetPasswordSession } from './environment.ts';
+import {
+  navigate,
+  problem,
+  isStaleNetworkFailure,
+  readToken,
+  forgetPasswordSession,
+} from './environment.ts';
+import { ConnectionBanner, type ConnectionBannerKind } from './ConnectionBanner.tsx';
 import { SessionThreadPane, type DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
@@ -105,7 +112,7 @@ export function Workspace({
     }),
     [cache, lifecycle],
   );
-  const { disconnected, maintenance } = usePierEvents(lifecycle);
+  const { status, disconnected, retry: retryConnection, maintenance } = usePierEvents(lifecycle);
   const catalog = useQuery(lifecycle.catalogOptions());
   const refreshCatalog = useMutation({
     mutationFn: () => api.refreshCatalog(),
@@ -192,6 +199,24 @@ export function Workspace({
       void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
     }
   };
+
+  const handleConnectionRetry = () => {
+    retryConnection();
+    refresh();
+  };
+
+  const bannerKind: ConnectionBannerKind | undefined =
+    maintenance && (duringMaintenance(maintenance) || status === 'online')
+      ? 'maintenance'
+      : status === 'online'
+        ? undefined
+        : status;
+
+  const catalogFailure = catalog.error ?? refreshCatalog.error;
+  const sidebarFailure =
+    catalogFailure && !isStaleNetworkFailure(disconnected, sessions.length > 0, catalogFailure)
+      ? problem(catalogFailure, isEn ? 'en' : 'zh')
+      : '';
 
   function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
     if (step.targetView === 'console') {
@@ -322,6 +347,7 @@ export function Workspace({
           selectedSessionId: selected,
           catalogRevision: catalogData?.catalog?.revision,
           dismissals,
+          disconnected,
         }}
         actions={{
           selectSession: openInConsole,
@@ -342,15 +368,6 @@ export function Workspace({
         }}
       >
         <div className="app-frame">
-          {maintenance && (!disconnected || duringMaintenance(maintenance)) && (
-            <p role="status" className="connection-note maintenance-note">
-              {disconnected
-                ? isEn
-                  ? 'Upgrading and restarting, reconnecting automatically…'
-                  : '正在升级重启，自动重连中…'
-                : maintenanceLabel(maintenance, isEn)}
-            </p>
-          )}
           {view !== 'settings' && (
             <CommandBar
               view={view}
@@ -367,6 +384,13 @@ export function Workspace({
           )}
 
           <div className="app-main">
+            {bannerKind && (
+              <ConnectionBanner
+                kind={bannerKind}
+                maintenance={maintenance}
+                onRetry={bannerKind === 'maintenance' ? undefined : handleConnectionRetry}
+              />
+            )}
             {demo && view !== 'settings' && (
               <ShowcaseGuide
                 view={view}
@@ -417,11 +441,7 @@ export function Workspace({
                   }}
                   issues={catalogData?.issues ?? []}
                   loading={catalog.isPending}
-                  failure={
-                    catalog.error || refreshCatalog.error
-                      ? problem(catalog.error ?? refreshCatalog.error)
-                      : ''
-                  }
+                  failure={sidebarFailure}
                   onRefresh={refresh}
                   refreshing={refreshCatalog.isPending}
                   onNewSession={() => openNewSessionHome(sessionCreationContext())}

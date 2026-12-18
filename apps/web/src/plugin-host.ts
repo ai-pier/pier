@@ -103,7 +103,10 @@ export function PluginProvider({
 }: {
   api: PierClient;
   builtinPlugins?: readonly BuiltinWebPlugin[];
-  state: Pick<PierWebState, 'sessions' | 'selectedSessionId' | 'catalogRevision' | 'dismissals'>;
+  state: Pick<
+    PierWebState,
+    'sessions' | 'selectedSessionId' | 'catalogRevision' | 'dismissals' | 'disconnected'
+  >;
   actions: Actions;
   children: React.ReactNode;
 }) {
@@ -132,6 +135,7 @@ export function PluginProvider({
       state.selectedSessionId,
       state.catalogRevision,
       state.dismissals,
+      state.disconnected,
       devices.data,
       runtimes.data,
     ],
