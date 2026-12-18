@@ -40,6 +40,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
+import { daemonPaths } from './daemon-control.ts';
 import { detectSelfRestart } from './workspace-restart.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
@@ -262,6 +263,7 @@ program
         storage,
         providers,
         logLevel: config.logLevel,
+        logFile: daemonPaths(config.state).logFile,
         hub,
         node,
         version: cliVersion,

@@ -63,6 +63,7 @@ import type {
   StoredDeviceSyncState,
   UsageStoreLike,
 } from './store-types.ts';
+import { querySessionSkeleton, sessionCacheKey, SessionQueryCache } from './session-query.ts';
 
 export { resolveTimeRange, startOfLocalDayMs } from './store-helpers.ts';
 export type { QueryScopeOptions, ScanWatermark, StoredDeviceSyncState } from './store-types.ts';
@@ -96,6 +97,7 @@ export class UsageStore implements UsageStoreLike {
   readonly file: string;
   private readonly db: DatabaseSync;
   private readonly upsertRollupStmt: ReturnType<DatabaseSync['prepare']>;
+  private readonly sessionQueryCache = new SessionQueryCache();
   private closed = false;
 
   constructor(stateDir: string) {
@@ -150,6 +152,8 @@ export class UsageStore implements UsageStoreLike {
       CREATE INDEX IF NOT EXISTS idx_usage_calls_ts ON usage_calls(ts_ms);
       CREATE INDEX IF NOT EXISTS idx_usage_calls_ts_session ON usage_calls(ts_ms, session_id);
       CREATE INDEX IF NOT EXISTS idx_usage_calls_session ON usage_calls(session_id, ts_ms);
+      CREATE INDEX IF NOT EXISTS idx_usage_calls_session_order
+        ON usage_calls(session_id, ts_ms DESC, call_key ASC);
       CREATE INDEX IF NOT EXISTS idx_usage_calls_parent ON usage_calls(parent_session_id, ts_ms)
         WHERE parent_session_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_usage_calls_dims
@@ -157,6 +161,10 @@ export class UsageStore implements UsageStoreLike {
       CREATE INDEX IF NOT EXISTS idx_usage_calls_device ON usage_calls(device_id, ts_ms);
       CREATE INDEX IF NOT EXISTS idx_usage_calls_file ON usage_calls(source_file)
         WHERE source_file IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_usage_calls_model_time
+        ON usage_calls(canonical_model, ts_ms);
+      CREATE INDEX IF NOT EXISTS idx_usage_calls_project_time
+        ON usage_calls(project_key, ts_ms);
 
       CREATE TABLE IF NOT EXISTS usage_rollups (
         granularity TEXT NOT NULL CHECK (granularity IN ('hour', 'day')),
@@ -811,6 +819,7 @@ export class UsageStore implements UsageStoreLike {
           .run('node_epoch', randomUUID());
       }
       this.db.exec('COMMIT');
+      this.sessionQueryCache.clear();
       return rows.length;
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -890,6 +899,7 @@ export class UsageStore implements UsageStoreLike {
         this.db.exec('DELETE FROM usage_rollups WHERE call_count <= 0 AND total_tokens <= 0');
       }
       this.db.exec('COMMIT');
+      this.sessionQueryCache.clear();
       return removed;
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1166,6 +1176,7 @@ export class UsageStore implements UsageStoreLike {
           .run('next_sync_seq', String(nextSeq));
       }
       this.db.exec('COMMIT');
+      this.sessionQueryCache.clear();
       return changed;
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1196,11 +1207,35 @@ export class UsageStore implements UsageStoreLike {
     const r3 = this.db
       .prepare("DELETE FROM usage_rollups WHERE granularity = 'day' AND bucket_ms < ?")
       .run(dayCutoff);
+    this.sessionQueryCache.clear();
     return {
       prunedCalls: Number(r1.changes),
       prunedHourRollups: Number(r2.changes),
       prunedDayRollups: Number(r3.changes),
     };
+  }
+
+  /**
+   * Periodic SQLite maintenance: apply the retention policy, run a non-blocking
+   * WAL checkpoint (PASSIVE never waits on readers/writers) and refresh planner
+   * statistics. Runs off the request path via the plugin scheduler.
+   */
+  runMaintenance(
+    nowMs = Date.now(),
+    retentionOpts: {
+      hotRetentionDays?: number;
+      hourRollupRetentionDays?: number;
+      dayRollupRetentionDays?: number;
+    } = {},
+  ): {
+    prunedCalls: number;
+    prunedHourRollups: number;
+    prunedDayRollups: number;
+  } {
+    const pruned = this.pruneRetention(nowMs, retentionOpts);
+    this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    this.db.exec('ANALYZE');
+    return pruned;
   }
 
   /** Build WHERE clause for `usage_calls` with optional strict multi-tenant session whitelist. */
@@ -2161,6 +2196,7 @@ export class UsageStore implements UsageStoreLike {
       includeSubagents?: boolean;
       limit?: number;
       device?: string;
+      skipCache?: boolean;
       providersById?: ReadonlyMap<string, ProviderProfile>;
       devicesById?: ReadonlyMap<string, UsageDeviceStatus>;
       devices?: UsageDeviceStatus[];
@@ -2168,124 +2204,38 @@ export class UsageStore implements UsageStoreLike {
   ): UsageSessionResponse {
     const includeSubagents = opts.includeSubagents !== false;
     const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
-    const clauses: string[] = [
-      includeSubagents ? '(session_id = ? OR parent_session_id = ?)' : 'session_id = ?',
-    ];
-    const params: SQLInputValue[] = includeSubagents ? [sessionId, sessionId] : [sessionId];
-    if (opts.device) {
-      clauses.push('device_id = ?');
-      params.push(opts.device);
-    }
-    const whereSql = clauses.join(' AND ');
-
-    const rows = this.db
-      .prepare(`SELECT * FROM usage_calls WHERE ${whereSql} ORDER BY ts_ms DESC, call_key ASC`)
-      .all(...params) as unknown as Array<ExistingCallRow & { call_key: string }>;
-
-    const sumRows = (list: typeof rows): UsageTokenMetrics => {
-      let input = 0;
-      let output = 0;
-      let cacheRead = 0;
-      let cacheWrite = 0;
-      let cw1h = 0;
-      let cw1hKnown = 0;
-      let reasoning = 0;
-      let reasoningKnown = 0;
-      let exactTokens = 0;
-      const sessions = new Set<string>();
-      for (const r of list) {
-        input += r.input_tokens;
-        output += r.output_tokens;
-        cacheRead += r.cache_read_tokens;
-        cacheWrite += r.cache_write_tokens;
-        if (r.cache_write_1h_tokens !== null) {
-          cw1h += r.cache_write_1h_tokens;
-          cw1hKnown++;
-        }
-        if (r.reasoning_tokens !== null) {
-          reasoning += r.reasoning_tokens;
-          reasoningKnown++;
-        }
-        if (r.accuracy === 'exact') exactTokens += r.total_tokens;
-        sessions.add(r.session_id);
-      }
-      return buildMetrics({
-        inputTokens: input,
-        outputTokens: output,
-        cacheReadTokens: cacheRead,
-        cacheWriteTokens: cacheWrite,
-        cacheWrite1hTokens: cw1hKnown > 0 ? cw1h : null,
-        reasoningTokens: reasoningKnown > 0 ? reasoning : null,
-        callCount: list.length,
-        sessionCount: sessions.size,
-        exactTokens,
+    const cacheKey = sessionCacheKey(sessionId, includeSubagents, limit, opts.device);
+    let skeleton = opts.skipCache ? undefined : this.sessionQueryCache.get(cacheKey);
+    if (!skeleton) {
+      skeleton = querySessionSkeleton(this.db, sessionId, {
+        includeSubagents,
+        limit,
+        device: opts.device,
       });
-    };
-
-    const subRows = rows.filter(
-      (r) => r.parent_session_id === sessionId && r.session_id !== sessionId,
-    );
-    const subagentIds = new Set(subRows.map((r) => r.session_id));
-
-    const channelBuckets = new Map<string, typeof rows>();
-    const modelBuckets = new Map<string, typeof rows>();
-    for (const r of rows) {
-      const ch = channelBuckets.get(r.channel_id) ?? [];
-      ch.push(r);
-      channelBuckets.set(r.channel_id, ch);
-
-      const md = modelBuckets.get(r.canonical_model) ?? [];
-      md.push(r);
-      modelBuckets.set(r.canonical_model, md);
+      this.sessionQueryCache.set(cacheKey, skeleton);
     }
 
-    const byChannel: UsageSessionChannelRow[] = [...channelBuckets.entries()]
-      .map(([channelId, list]) => {
-        const sample = list[0];
-        const meta = this.channelMetadata(channelId, opts.providersById);
-        const wireApi = meta.wireApi ?? sample.wire_api ?? undefined;
-        const endpointHost = meta.endpointHost ?? sample.endpoint_host ?? undefined;
-        return {
-          channelId,
-          channelKind: sample.channel_kind as UsageChannelKind,
-          label: meta.label,
-          ...(wireApi && { wireApi }),
-          ...(endpointHost && { endpointHost }),
-          metrics: sumRows(list),
-        };
-      })
-      .sort((a, b) => b.metrics.totalTokens - a.metrics.totalTokens);
+    const byChannel: UsageSessionChannelRow[] = skeleton.byChannel.map((group) => {
+      const meta = this.channelMetadata(group.channelId, opts.providersById);
+      const wireApi = meta.wireApi ?? group.wireApi ?? undefined;
+      const endpointHost = meta.endpointHost ?? group.endpointHost ?? undefined;
+      return {
+        channelId: group.channelId,
+        channelKind: group.channelKind as UsageChannelKind,
+        label: meta.label,
+        ...(wireApi && { wireApi }),
+        ...(endpointHost && { endpointHost }),
+        metrics: group.metrics,
+      };
+    });
 
-    const byModel: UsageSessionModelRow[] = [...modelBuckets.entries()]
-      .map(([canonicalModel, list]) => ({
-        canonicalModel,
-        rawModels: [...new Set(list.map((r) => r.raw_model))].sort(),
-        metrics: sumRows(list),
-      }))
-      .sort((a, b) => b.metrics.totalTokens - a.metrics.totalTokens);
-
-    const calls: UsageSessionCallItem[] = rows.slice(0, limit).map((r) => ({
-      callKey: r.call_key,
-      ts: new Date(r.ts_ms).toISOString(),
-      runtime: r.runtime,
-      deviceId: r.device_id,
-      channelId: r.channel_id,
-      channelKind: r.channel_kind as UsageChannelKind,
-      rawModel: r.raw_model,
-      canonicalModel: r.canonical_model,
-      sessionId: r.session_id,
-      parentSessionId: r.parent_session_id,
-      inputTokens: r.input_tokens,
-      outputTokens: r.output_tokens,
-      cacheReadTokens: r.cache_read_tokens,
-      cacheWriteTokens: r.cache_write_tokens,
-      cacheWrite1hTokens: r.cache_write_1h_tokens,
-      reasoningTokens: r.reasoning_tokens,
-      totalTokens: r.total_tokens,
-      accuracy: r.accuracy as UsageAccuracy,
+    const byModel: UsageSessionModelRow[] = skeleton.byModel.map((group) => ({
+      canonicalModel: group.canonicalModel,
+      rawModels: group.rawModels,
+      metrics: group.metrics,
     }));
 
-    const primaryDeviceId = rows[0]?.device_id ?? opts.device;
+    const primaryDeviceId = skeleton.primaryDeviceId ?? opts.device;
     const primaryDeviceName = primaryDeviceId
       ? (opts.devicesById?.get(primaryDeviceId)?.name ??
         (primaryDeviceId === 'local' ? 'Local' : undefined))
@@ -2295,12 +2245,12 @@ export class UsageStore implements UsageStoreLike {
       sessionId,
       ...(primaryDeviceId && { deviceId: primaryDeviceId }),
       ...(primaryDeviceName && { deviceName: primaryDeviceName }),
-      totals: sumRows(rows),
-      subagentTotals: sumRows(subRows),
-      subagentCount: subagentIds.size,
+      totals: skeleton.totals,
+      subagentTotals: skeleton.subagentTotals,
+      subagentCount: skeleton.subagentCount,
       byChannel,
       byModel,
-      calls,
+      calls: skeleton.calls,
       ...(opts.devices && { devices: opts.devices }),
     };
   }

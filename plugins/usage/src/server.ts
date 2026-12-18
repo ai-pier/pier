@@ -256,6 +256,40 @@ export async function registerUsageServer(
   const collector = new UsageCollector(host, store, options);
   const federation = new UsageFederationSync(host, store, options);
 
+  const retentionOpts = {
+    ...(options.hotRetentionDays !== undefined && { hotRetentionDays: options.hotRetentionDays }),
+    ...(options.hourRollupRetentionDays !== undefined && {
+      hourRollupRetentionDays: options.hourRollupRetentionDays,
+    }),
+    ...(options.dayRollupRetentionDays !== undefined && {
+      dayRollupRetentionDays: options.dayRollupRetentionDays,
+    }),
+  };
+  const runMaintenance = () => {
+    try {
+      if (store instanceof UsageStore) {
+        const result = store.runMaintenance(Date.now(), retentionOpts);
+        if (result.prunedCalls > 0 || result.prunedHourRollups > 0 || result.prunedDayRollups > 0) {
+          host.log('info', 'pier.usage.maintenance_pruned', result);
+        }
+      } else {
+        Promise.resolve(store.pruneRetention(Date.now(), retentionOpts)).catch((err: unknown) =>
+          host.log('warn', 'pier.usage.maintenance_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    } catch (err) {
+      host.log('warn', 'pier.usage.maintenance_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+  const maintenanceStartupTimer = setTimeout(runMaintenance, 30_000);
+  maintenanceStartupTimer.unref?.();
+  const maintenanceInterval = setInterval(runMaintenance, 24 * 60 * 60 * 1000);
+  maintenanceInterval.unref?.();
+
   async function resolveRequestScope(
     req: FastifyRequest,
     scopeParam?: string,
@@ -472,6 +506,7 @@ export async function registerUsageServer(
             includeSubagents: parseBool(req.query.includeSubagents, true),
             ...(req.query.limit && { limit: Number(req.query.limit) }),
             ...(normalizedDevice && { device: normalizedDevice }),
+            skipCache: refresh,
             providersById: collector.getProvidersMap(),
             devicesById: deviceSnap.devicesById,
             devices: deviceSnap.devices,
@@ -640,6 +675,8 @@ export async function registerUsageServer(
     collector,
     federation,
     async close() {
+      clearTimeout(maintenanceStartupTimer);
+      clearInterval(maintenanceInterval);
       await quota.close();
       await federation.close();
       await collector.close();

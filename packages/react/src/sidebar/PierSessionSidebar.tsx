@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
+import { memo, useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   agentName,
@@ -10,7 +10,7 @@ import type { SidebarSessionRowOptions, PierWebSlotContexts } from '@ai-pier/cor
 import { PierPluginSlot, usePluginRuntime } from '../PierPluginHost.tsx';
 import { Icon } from './Icon.tsx';
 import { SidebarTools } from './SidebarTools.tsx';
-import { SessionRow, type RowContext } from './SessionRow.tsx';
+import { SessionRow, type RowContext, type RowMenuApi } from './SessionRow.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
@@ -37,6 +37,27 @@ function writeStandaloneCollapsed(collapsed: boolean) {
 }
 
 type TreeContext = Omit<PierWebSlotContexts['sidebar.top'], 'mountSessionRow'>;
+
+const ROW_PAGE_SIZE = 100;
+
+// Stable per-row options identity: the catalog refetch preserves unchanged
+// session references via react-query structural sharing, so a memoized host
+// row only re-renders when its own session or muted flag actually changes.
+const HostSessionRow = memo(function HostSessionRow({
+  session,
+  muted,
+  context,
+}: {
+  session: Session;
+  muted?: boolean;
+  context: RowContext;
+}) {
+  const options = useMemo<SidebarSessionRowOptions>(
+    () => ({ session, ...(muted ? { muted: true } : {}) }),
+    [session, muted],
+  );
+  return <SessionRow options={options} context={context} />;
+});
 
 // A row update must not feed a new context back to the plugin that sent it.
 function SidebarTree({ context, rows }: { context: TreeContext; rows: RowContext }) {
@@ -94,6 +115,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   } = props;
   const isEn = locale === 'en';
   const host = usePluginRuntime(props.host);
+  const { providerLabels, renderSessionExtra, sessionMenuItems } = props;
   const data = useSidebarData(props, host);
   const {
     sessions,
@@ -117,6 +139,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     groupMode,
     filtered,
     partition,
+    attentionSet,
     partitioned,
     standaloneActive,
     archivedItems,
@@ -129,29 +152,86 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const [renameId, setRenameId] = useState<string>();
   const target = renameId ? sessions.find((s) => s.id === renameId) : undefined;
   const menu = useRowMenu(isEn, theme);
-  const rows: RowContext = {
-    props,
-    host: host?.getSnapshot().pluginIds.length ? host : undefined,
-    menu,
-    attention: partition.attention,
-    attentionMode: triage === 'attention',
-    dismissals,
-    onDismissAttention,
-    onRenameSession: allowRename ? (s) => setRenameId(s.id) : undefined,
-    onArchiveSession:
-      allowArchive && onArchiveSession
-        ? (s, archived) => void onArchiveSession(s.id, archived)
-        : undefined,
-    archivingIds,
-  };
+
+  // Data-layer callbacks and web prop callbacks are recreated on parent
+  // renders. Ref-backed dispatchers keep the latest target while preserving a
+  // stable identity so memoized rows can skip unchanged sessions.
+  const selectRef = useRef(props.onSelectSession);
+  selectRef.current = props.onSelectSession;
+  const handleSelectSession = useCallback((id: string) => selectRef.current(id), []);
+  const dismissRef = useRef(onDismissAttention);
+  dismissRef.current = onDismissAttention;
+  const handleDismissAttention = useCallback(
+    (items: readonly Session[]) => dismissRef.current?.(items),
+    [],
+  );
+  const archiveRef = useRef(onArchiveSession);
+  archiveRef.current = onArchiveSession;
+  const handleArchiveSession = useCallback(
+    (s: Session, archived: boolean) => void archiveRef.current?.(s.id, archived),
+    [],
+  );
+  const handleRenameSession = useCallback((s: Session) => setRenameId(s.id), []);
+
+  const rowMenuApi = useMemo<RowMenuApi>(
+    () => ({
+      openRowMenu: menu.openRowMenu,
+      setOpenRowMenu: menu.setOpenRowMenu,
+      openSessionMenuAt: menu.openSessionMenuAt,
+    }),
+    [menu.openRowMenu, menu.setOpenRowMenu, menu.openSessionMenuAt],
+  );
+
+  // SessionRow consumes only these props fields. The spread keeps the full
+  // props shape; explicit field deps avoid rebuilding on unrelated prop churn.
+  const rowProps = useMemo<PierSessionSidebarProps>(
+    () => ({
+      ...props,
+      locale,
+      providerLabels,
+      selectedSessionId: selected,
+      onSelectSession: handleSelectSession,
+      renderSessionExtra,
+      sessionMenuItems,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [locale, providerLabels, selected, handleSelectSession, renderSessionExtra, sessionMenuItems],
+  );
+
+  const rowHost = host?.getSnapshot().pluginIds.length ? host : undefined;
+  const canDismissAttention = Boolean(onDismissAttention);
+  const canArchive = allowArchive && Boolean(onArchiveSession);
+  const rows: RowContext = useMemo<RowContext>(
+    () => ({
+      props: rowProps,
+      host: rowHost,
+      menu: rowMenuApi,
+      attention: attentionSet,
+      attentionMode: triage === 'attention',
+      dismissals,
+      onDismissAttention: canDismissAttention ? handleDismissAttention : undefined,
+      onRenameSession: allowRename ? handleRenameSession : undefined,
+      onArchiveSession: canArchive ? handleArchiveSession : undefined,
+      archivingIds,
+    }),
+    [
+      rowProps,
+      rowHost,
+      rowMenuApi,
+      attentionSet,
+      triage,
+      dismissals,
+      canDismissAttention,
+      canArchive,
+      allowRename,
+      handleDismissAttention,
+      handleRenameSession,
+      handleArchiveSession,
+      archivingIds,
+    ],
+  );
   function renderSessionItem(s: Session, muted = false) {
-    return (
-      <SessionRow
-        key={s.id}
-        options={{ session: s, ...(muted && { muted: true }) }}
-        context={rows}
-      />
-    );
+    return <HostSessionRow key={s.id} session={s} muted={muted} context={rows} />;
   }
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [standaloneCollapsed, setStandaloneCollapsed] = useState(readStandaloneCollapsed);
@@ -176,6 +256,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const hasSearchQuery = Boolean(search.trim());
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [archivedSearchExpanded, setArchivedSearchExpanded] = useState<boolean>();
+  const [archivedShown, setArchivedShown] = useState(ROW_PAGE_SIZE);
   useEffect(() => {
     if (!hasSearchQuery) setArchivedSearchExpanded(undefined);
   }, [hasSearchQuery]);
@@ -423,9 +504,21 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
               <Icon name={archivedExpandedEffective ? 'chevronDown' : 'chevronRight'} size={12} />
             </button>
             {archivedExpandedEffective && (
-              <ul className="session-list">
-                {archivedItems.map((s) => renderSessionItem(s, true))}
-              </ul>
+              <>
+                <ul className="session-list">
+                  {archivedItems.slice(0, archivedShown).map((s) => renderSessionItem(s, true))}
+                </ul>
+                {archivedItems.length > archivedShown && (
+                  <button
+                    type="button"
+                    className="more"
+                    data-testid="archived-show-more"
+                    onClick={() => setArchivedShown((n) => n + ROW_PAGE_SIZE)}
+                  >
+                    {isEn ? 'Show more archived sessions' : '显示更多归档会话'}
+                  </button>
+                )}
+              </>
             )}
           </section>
         )}

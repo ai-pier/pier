@@ -1,4 +1,4 @@
-import { useLayoutEffect } from 'react';
+import { memo, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   agentName,
@@ -48,10 +48,15 @@ export interface RowContext {
   onRenameSession?: (session: Session) => void;
   onArchiveSession?: (session: Session, archived: boolean) => void;
   archivingIds?: ReadonlySet<string>;
-  menu: ReturnType<typeof useRowMenu>;
+  menu: RowMenuApi;
 }
 
-export function SessionRow({
+export type RowMenuApi = Pick<
+  ReturnType<typeof useRowMenu>,
+  'openRowMenu' | 'setOpenRowMenu' | 'openSessionMenuAt'
+>;
+
+function SessionRowImpl({
   options: rowOptions,
   context,
   container,
@@ -385,3 +390,5 @@ export function SessionRow({
 
   return container ? createPortal(content, container) : <li className={className}>{content}</li>;
 }
+
+export const SessionRow = memo(SessionRowImpl);

@@ -33,6 +33,8 @@ import {
   TOOL_STATUS_EVENTS,
   validateHistoryCoverage,
 } from './storage/event-logic.ts';
+import { MarkBaselineCache, markInHistoryScope } from './mark-baseline-cache.ts';
+import type { StoredMarkRow } from './mark-baseline-cache.ts';
 
 type StoredSession = {
   id: string;
@@ -85,6 +87,7 @@ export class EventStore {
   }
   private readonly listeners = new Set<EventStoreListener>();
   private readonly directoryListeners = new Set<(revision: number) => void>();
+  private readonly markBaselines = new MarkBaselineCache();
   private pendingNotifications: StoredEventRow[] | null = null;
   private pendingDirectoryRevision: number | undefined;
   private streamsStopped = false;
@@ -583,6 +586,9 @@ export class EventStore {
         this.pendingNotifications = null;
         this.pendingDirectoryRevision = undefined;
       }
+      // Write-through mark updates may have mutated in-memory baselines; the
+      // rollback undoes their rows, so drop baselines and reload from disk.
+      this.markBaselines.clear();
       this.db.exec('ROLLBACK');
       throw err;
     } finally {
@@ -769,6 +775,7 @@ export class EventStore {
       for (const row of rows) {
         this.db.prepare('DELETE FROM events WHERE session=?').run(row.id);
         this.db.prepare('DELETE FROM marks WHERE session=?').run(row.id);
+        this.markBaselines.delete(row.id);
         this.db.prepare('DELETE FROM capabilities WHERE session=?').run(row.id);
         this.db.prepare('DELETE FROM observed WHERE id=?').run(row.id);
         this.db.prepare('DELETE FROM native_queue WHERE session=?').run(row.id);
@@ -896,12 +903,14 @@ export class EventStore {
             'native_queue',
           ])
             this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(s.id);
+          this.markBaselines.delete(s.id);
           this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
           continue;
         }
         if (!healthy.includes(s.agent)) continue;
         this.emit(s, { type: 'session.removed' });
         this.db.prepare('DELETE FROM marks WHERE session=?').run(s.id);
+        this.markBaselines.delete(s.id);
         this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(s.id);
         this.db.prepare('DELETE FROM history_work WHERE session=?').run(s.id);
         this.db.prepare('DELETE FROM capabilities WHERE session=?').run(s.id);
@@ -958,6 +967,16 @@ export class EventStore {
       .all()
       .map((s) => String(s.id));
   }
+  private loadMarkBaseline(sessionId: string): Map<string, StoredMarkRow> {
+    const cached = this.markBaselines.get(sessionId);
+    if (cached) return cached;
+    const rows = this.db
+      .prepare('SELECT id,digest,status,turn_id FROM marks WHERE session=?')
+      .all(sessionId) as unknown as StoredMarkRow[];
+    const marks = new Map<string, StoredMarkRow>(rows.map((row) => [String(row.id), row]));
+    this.markBaselines.set(sessionId, marks);
+    return marks;
+  }
   detail(
     {
       session,
@@ -1013,16 +1032,13 @@ export class EventStore {
           this.emit(session, { type: 'session.capabilities' });
         this.db.prepare('INSERT OR REPLACE INTO capabilities VALUES(?,?)').run(session.id, caps);
       }
-      let priorMarks;
+      const baseline = this.loadMarkBaseline(session.id);
+      let readTurnIds: ReadonlySet<string> | null = null;
+      let coverageTurnIds: ReadonlySet<string> | null = null;
       if (history) {
         const ids = validateHistoryCoverage(messages, history, work);
-        // Missing messages are removals only inside a hydrated turn or a turn absent from the native inventory.
-        priorMarks = this.db
-          .prepare(
-            `SELECT id,digest,status,turn_id FROM marks WHERE session=? AND (
-          turn_id IS NULL OR turn_id IN (SELECT value FROM json_each(?)) OR turn_id NOT IN (SELECT value FROM json_each(?)))`,
-          )
-          .all(session.id, JSON.stringify(history.readTurns), JSON.stringify(ids));
+        readTurnIds = new Set(history.readTurns.map((id) => String(id)));
+        coverageTurnIds = new Set(ids.map((id) => String(id)));
         this.db
           .prepare(
             `INSERT INTO history_checkpoints VALUES(?,?) ON CONFLICT(session) DO UPDATE SET turns=excluded.turns
@@ -1030,25 +1046,38 @@ export class EventStore {
           )
           .run(session.id, JSON.stringify(history.turns));
       } else {
-        priorMarks = this.db
-          .prepare('SELECT id,digest,status,turn_id FROM marks WHERE session=?')
-          .all(session.id);
         this.db.prepare('DELETE FROM history_checkpoints WHERE session=?').run(session.id);
       }
-      const old = new Map(priorMarks.map((row) => [String(row.id), row]));
+      const inHistoryScope = (row: StoredMarkRow): boolean =>
+        !history || markInHistoryScope(row, readTurnIds!, coverageTurnIds!);
       const announce = !!(observed.seen || observed.fresh);
       const save = this.db.prepare(
         'INSERT OR REPLACE INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)',
       );
+      const deleteMark = this.db.prepare('DELETE FROM marks WHERE session=? AND id=?');
+      // Consumed ids mirror the old `old.delete(m.id)` pass so duplicate ids in
+      // one observation keep the prior first-seen semantics.
+      const consumedMessageIds = new Set<string>();
+      const persistMark = (
+        id: string,
+        digest: string,
+        status: string | null,
+        turnId: string | null,
+      ) => {
+        save.run(session.id, id, digest, status, turnId);
+        baseline.set(id, { id, digest, status, turn_id: turnId });
+      };
       for (const m of messages) {
-        const before = old.get(m.id);
-        old.delete(m.id);
+        const id = String(m.id);
+        const duplicate = consumedMessageIds.has(id);
+        consumedMessageIds.add(id);
+        const cached = duplicate ? undefined : baseline.get(id);
+        const before = cached && inHistoryScope(cached) ? cached : undefined;
         const digest = hash(m);
         const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
         const turnId = m.turnId ?? null;
         if (before?.digest === digest) {
-          if (before.turn_id !== turnId)
-            save.run(session.id, m.id, digest, tool?.status ?? null, turnId);
+          if (before.turn_id !== turnId) persistMark(id, digest, tool?.status ?? null, turnId);
           continue;
         }
         if (announce || tool?.status === 'running') {
@@ -1067,15 +1096,17 @@ export class EventStore {
             ...(tool && { tool: { name: tool.name, callId: tool.callId, status: tool.status } }),
           });
         }
-        save.run(session.id, m.id, digest, tool?.status ?? null, turnId);
+        persistMark(id, digest, tool?.status ?? null, turnId);
       }
-      for (const [id, row] of old) {
+      for (const [id, row] of baseline) {
+        if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
         this.emit(session, {
           type: 'message.removed',
           messageId: id,
           ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
         });
-        this.db.prepare('DELETE FROM marks WHERE session=? AND id=?').run(session.id, id);
+        deleteMark.run(session.id, id);
+        baseline.delete(id);
       }
       const orderChanged = history?.turns.some(
         ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,

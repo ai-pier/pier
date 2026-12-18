@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useLayoutEffect } from 'react';
+import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import type { SidebarSessionMenuItem } from '@ai-pier/core/plugin';
 import type { PierTheme } from '../primitives/shared.ts';
@@ -38,26 +38,24 @@ export function useRowMenu(isEn: boolean, theme?: PierTheme) {
     };
   }, [openRowMenu]);
 
-  function openSessionMenuAt(
-    sessionId: string,
-    items: readonly SidebarSessionMenuItem[],
-    x: number,
-    y: number,
-  ) {
-    if (!items.length) return;
-    const menuWidth = 224;
+  const openSessionMenuAt = useCallback(
+    (sessionId: string, items: readonly SidebarSessionMenuItem[], x: number, y: number) => {
+      if (!items.length) return;
+      const menuWidth = 224;
 
-    const clampedX = Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8));
+      const clampedX = Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8));
 
-    setOpenRowMenu({
-      sessionId,
-      x: clampedX,
-      y,
-      items,
-      submenuPath: [],
-      filter: '',
-    });
-  }
+      setOpenRowMenu({
+        sessionId,
+        x: clampedX,
+        y,
+        items,
+        submenuPath: [],
+        filter: '',
+      });
+    },
+    [],
+  );
 
   // Re-measure after entering a submenu or narrowing the result list.
   useLayoutEffect(() => {
