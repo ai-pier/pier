@@ -3,6 +3,8 @@
 import { existsSync, globSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { parseShardSpec, shardFiles } from './test-shards.ts';
+
 const patterns = [
   'tests/*.test.{ts,mjs}',
   'apps/*/test/*.test.{ts,mjs}',
@@ -10,15 +12,31 @@ const patterns = [
   'plugins/*/test/*.test.{ts,mjs}',
 ];
 const available = globSync(patterns).sort();
-const requested = process.argv.slice(2).filter((arg) => arg !== '--');
-const options = requested.filter(
-  (arg) => arg.startsWith('--test-name-pattern=') || arg.startsWith('--test-skip-pattern='),
-);
-const selected = requested.filter(
-  (arg) => !(arg.startsWith('--test-name-pattern=') || arg.startsWith('--test-skip-pattern=')),
-);
-const files = selected.length ? selected : available;
-for (const file of files) {
+
+const rawArgs = process.argv.slice(2).filter((arg) => arg !== '--');
+let listFiles = false;
+let shardValue;
+const options = [];
+const requested = [];
+for (const arg of rawArgs) {
+  if (arg === '--list-files') {
+    listFiles = true;
+  } else if (arg.startsWith('--shard=')) {
+    shardValue = arg.slice('--shard='.length);
+  } else if (arg.startsWith('--test-name-pattern=') || arg.startsWith('--test-skip-pattern=')) {
+    options.push(arg);
+  } else {
+    requested.push(arg);
+  }
+}
+if (shardValue === undefined && process.env.SHARD_INDEX && process.env.SHARD_TOTAL) {
+  shardValue = `${process.env.SHARD_INDEX}/${process.env.SHARD_TOTAL}`;
+}
+// Fail closed on a malformed shard spec before touching the file list.
+const shard = parseShardSpec(shardValue);
+
+const selected = requested.length ? requested : available;
+for (const file of selected) {
   if (
     !existsSync(file) ||
     !available.some((candidate) => realpathSync(candidate) === realpathSync(file))
@@ -26,7 +44,25 @@ for (const file of files) {
     throw new Error('Unknown test file selector: ' + file);
   }
 }
-if (!files.length) throw new Error('No test files selected');
+if (!selected.length) throw new Error('No test files selected');
+
+const files = shard ? shardFiles(selected, shard) : selected;
+
+// Print the resolved, shard-filtered list for CI completeness checks and exit
+// without spawning a runner. Paths are absolute so different callers compare
+// the same canonical strings.
+if (listFiles) {
+  for (const file of files) console.log(resolve(file));
+  process.exit(0);
+}
+
+// An empty shard is a valid no-op (e.g. an explicit selector narrower than
+// the matrix); never fall through to Node's default discovery, which could run
+// unrelated tests.
+if (!files.length) {
+  console.error(`Shard ${shard?.index}/${shard?.total} selected no test files; nothing to run.`);
+  process.exit(0);
+}
 const args = ['--test', '--test-concurrency=1', ...options, ...files.map((file) => resolve(file))];
 console.error('node', ...args);
 const run = spawnSync(process.execPath, args, { stdio: 'inherit' });

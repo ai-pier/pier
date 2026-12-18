@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { PierError, type PierEvent } from '@ai-pier/core';
 import { parseRemote, type DeviceHub } from './device-hub.ts';
+import { resolveSelfOrigin } from './origin-policy.ts';
 
 export interface HubPrincipal {
   /** Stable host-defined user or service identifier (matched against device `ownerId`). */
@@ -147,8 +148,13 @@ export function checkRequestOrigin(
 ): { allowed: boolean; corsOrigin?: string } {
   const origin = req.headers.origin;
   if (!origin) return { allowed: true };
-  const selfOrigin = req.protocol + '://' + req.headers.host;
-  if (origin === selfOrigin) return { allowed: true };
+  const selfOrigin = resolveSelfOrigin({
+    protocol: req.protocol,
+    host: req.headers.host,
+    remoteAddress: req.raw.socket?.remoteAddress,
+    forwardedProto: req.headers['x-forwarded-proto'],
+  });
+  if (selfOrigin && origin === selfOrigin) return { allowed: true };
   if (allowedOrigins.has(origin)) return { allowed: true, corsOrigin: origin };
   return { allowed: false };
 }

@@ -270,6 +270,11 @@ async function startPrefixReverseProxy(options: {
   const { upstreamPort, prefix, tls } = options;
   const httpRequests: string[] = [];
   const wsUpgrades: string[] = [];
+  // Raw upgrade sockets are detached from the HTTP server's connection accounting,
+  // and the outbound upstream sockets are not owned by the server at all. Track
+  // every paired socket so teardown can destroy both ends instead of leaking
+  // handles (which keep the test process alive and slow the suite).
+  const upgradedSockets = new Set<import('node:stream').Duplex>();
 
   const stripPrefix = (rawUrl: string | undefined): string | undefined => {
     const url = rawUrl || '/';
@@ -341,6 +346,14 @@ async function startPrefixReverseProxy(options: {
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);
     });
+    upgradedSockets.add(clientSocket);
+    upgradedSockets.add(upstreamSocket);
+    const release = () => {
+      upgradedSockets.delete(clientSocket);
+      upgradedSockets.delete(upstreamSocket);
+    };
+    clientSocket.once('close', release);
+    upstreamSocket.once('close', release);
     upstreamSocket.on('error', () => clientSocket.destroy());
     clientSocket.on('error', () => upstreamSocket.destroy());
   });
@@ -358,6 +371,11 @@ async function startPrefixReverseProxy(options: {
     wsUpgrades,
     close: () =>
       new Promise<void>((resolve) => {
+        // Destroy residual upgraded pairs first: they are not tracked by the
+        // server's regular connection set, so closeAllConnections alone leaks
+        // the outbound upstream handles.
+        for (const socket of upgradedSockets) socket.destroy();
+        upgradedSockets.clear();
         server.closeAllConnections?.();
         server.close(() => resolve());
       }),

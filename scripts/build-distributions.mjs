@@ -26,6 +26,11 @@ const output = join(root, 'dist/packages');
 await mkdir(output, { recursive: true });
 const staging = await mkdtemp(join(output, 'build-'));
 const version = process.env.PIER_PACKAGE_VERSION || '0.1.0';
+// Callers that already ran the full `pnpm build` gate (which includes the same
+// `tsc -p tsconfig.json`) may skip the duplicate typecheck via the explicit
+// flag or env switch. Bare invocation / `pnpm pack:distribution` stays strict.
+const skipTypecheck =
+  process.argv.includes('--skip-typecheck') || process.env.PIER_PACK_SKIP_TYPECHECK === '1';
 const sdk = join(staging, 'sdk');
 const cli = join(staging, 'cli');
 const core = join(staging, 'core');
@@ -43,6 +48,16 @@ function run(command, args, cwd, env = process.env) {
   const result = spawnSync(command, args, { cwd, env, stdio: 'inherit' });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${command} exited with status ${result.status}`);
+}
+
+// The pack entry point is itself a release gate: run the same typecheck as
+// `pnpm typecheck` unless the caller has already passed `pnpm build`.
+if (!skipTypecheck) {
+  run(
+    node,
+    [join(root, 'node_modules/typescript/bin/tsc'), '-p', join(root, 'tsconfig.json')],
+    root,
+  );
 }
 
 async function includeNotices(inputs, baseDir, targetDir) {
