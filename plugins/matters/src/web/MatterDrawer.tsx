@@ -29,6 +29,7 @@ import {
   coordinatorsOf,
   openDelegationForChild,
 } from './member-delegation.tsx';
+import { stripMarkdownInline } from './escalation-format.ts';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
 }
@@ -1206,12 +1207,12 @@ export function MatterDrawer({
                                 >
                                   <strong>
                                     {d.status === 'needs-human'
-                                      ? `待人工拍板：${d.escalation.reason}`
-                                      : `历史升级记录：${d.escalation.reason}`}
+                                      ? `待人工拍板：${stripMarkdownInline(d.escalation.reason)}`
+                                      : `历史升级记录：${stripMarkdownInline(d.escalation.reason)}`}
                                   </strong>
                                   {d.escalation.resolution && (
                                     <p className="matter-escalation-resolution">
-                                      处理记录：{d.escalation.resolution}
+                                      处理记录：{stripMarkdownInline(d.escalation.resolution)}
                                     </p>
                                   )}
                                   {d.status === 'needs-human' &&
@@ -1219,14 +1220,16 @@ export function MatterDrawer({
                                     d.escalation.options.length > 0 && (
                                       <ul>
                                         {d.escalation.options.map((opt, idx) => (
-                                          <li key={idx}>{opt}</li>
+                                          <li key={idx}>{stripMarkdownInline(opt)}</li>
                                         ))}
                                       </ul>
                                     )}
                                 </div>
                               )}
                               {d.lastSummary && (!d.escalation || d.status !== 'needs-human') && (
-                                <p className="matter-delegation-summary">{d.lastSummary}</p>
+                                <p className="matter-delegation-summary">
+                                  {stripMarkdownInline(d.lastSummary)}
+                                </p>
                               )}
                             </li>
                           );

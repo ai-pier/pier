@@ -1,4 +1,12 @@
-import type { ParsedSessionMention, Receipt, Session, SessionList } from '@ai-pier/core';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  Detail,
+  ParsedSessionMention,
+  ProviderProfile,
+  Receipt,
+  Session,
+  SessionList,
+} from '@ai-pier/core';
 import type { MentionRanks } from '@ai-pier/core/plugin';
 import { PierClient, type PierWebPluginRuntime, type SharedEventStream } from '@ai-pier/sdk';
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
@@ -11,6 +19,8 @@ import { useEmbedSession } from './useEmbedSession.ts';
 import { useEmbedActions } from './useEmbedActions.ts';
 import { EmbedComposer } from './EmbedComposer.tsx';
 import { parsePromptEnvelopes } from '@ai-pier/core';
+import type { ReadOnlyRecoveryRuntimeRequest } from './ReadOnlyRecoveryActions.tsx';
+
 export type PierSessionEmbedClient = Pick<
   PierClient,
   | 'read'
@@ -33,11 +43,27 @@ export type PierSessionEmbedClient = Pick<
       | 'sessionPermissionModes'
       | 'permissionModes'
       | 'answerQuestion'
+      | 'fork'
+      | 'create'
+      | 'runtimes'
+      | 'providers'
     >
   > & {
     /** Optional structural alias for `list()` used by custom client wrappers. */
     sessions?: (options?: { signal?: AbortSignal }) => Promise<SessionList | Session[]>;
   };
+
+/** Host override for the provider/Fork recovery path. */
+export interface PierEmbedForkSessionRequest {
+  sessionId: string;
+  provider: ProviderProfile;
+  detail: Detail;
+}
+
+/** Host override for the runtime-switch recovery path. */
+export interface PierEmbedSwitchRuntimeRequest extends ReadOnlyRecoveryRuntimeRequest {
+  sessionId: string;
+}
 
 export interface PierSessionEmbedProps {
   /** Pre-configured PierClient (or compatible structural client; takes precedence over `hubOrigin` / `token`). */
@@ -90,6 +116,20 @@ export interface PierSessionEmbedProps {
   onOpenMention?: (mention: ParsedSessionMention) => void;
   /** Invoked when the user clicks a `file://` inline artifact chip. */
   onOpenFile?: (ref: FileLinkRef) => void;
+  /**
+   * Host override for the read-only "Switch channel (Fork)" recovery action.
+   * When omitted the embed opens its built-in Fork dialog and navigates to the
+   * receipt session using `client.fork`.
+   */
+  onForkSession?: (request: PierEmbedForkSessionRequest) => void | Promise<void>;
+  /**
+   * Host override for the read-only "Switch Runtime" recovery action. When
+   * omitted the embed creates a session on the selected runtime via
+   * `client.create` and navigates to it.
+   */
+  onSwitchRuntime?: (request: PierEmbedSwitchRuntimeRequest) => void | Promise<void>;
+  /** Fired whenever built-in recovery navigates the embed to another session. */
+  onSessionChange?: (sessionId: string, reason: 'fork' | 'runtime') => void;
   /** Fired on read/send/SSE errors. */
   onError?: (error: Error) => void;
   className?: string;
@@ -129,9 +169,29 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
     onOpenFile,
     className,
     onPreviewSession,
+    onSessionChange,
   } = options;
-  const session = useEmbedSession(options);
-  const actions = useEmbedActions(options, session);
+  // Built-in recovery (fork / runtime create) navigates inside the same embed.
+  // The override resets whenever the host-controlled `sessionId` prop changes.
+  const [internalSessionId, setInternalSessionId] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    setInternalSessionId(undefined);
+  }, [sessionId]);
+  const activeSessionId = internalSessionId ?? sessionId;
+  const effectiveOptions = useMemo(
+    () => ({ ...options, sessionId: activeSessionId }),
+    [options, activeSessionId],
+  );
+  const handleSessionNavigate = useCallback(
+    (nextSessionId: string, reason: 'fork' | 'runtime') => {
+      if (!nextSessionId) return;
+      setInternalSessionId(nextSessionId);
+      onSessionChange?.(nextSessionId, reason);
+    },
+    [onSessionChange],
+  );
+  const session = useEmbedSession(effectiveOptions);
+  const actions = useEmbedActions(effectiveOptions, session);
   const {
     isEn,
     client,
@@ -176,7 +236,7 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
       {showHeader && (
         <header className="dlg-embed-head">
           <div className="dlg-embed-title-wrap">
-            <strong className="dlg-embed-title">{detail?.session.title || sessionId}</strong>
+            <strong className="dlg-embed-title">{detail?.session.title || activeSessionId}</strong>
             <span className={`dlg-embed-status is-${detail?.session.activity.state ?? 'unknown'}`}>
               {activityLabel(detail?.session.activity.state, locale)}
             </span>
@@ -373,7 +433,7 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
       {enableQuestions && mode !== 'read-only' && detail && (
         <PierQuestionCard
           requests={pendingQuestions}
-          sessionId={sessionId}
+          sessionId={activeSessionId}
           client={questionClient}
           locale={locale}
           embedded
@@ -402,7 +462,12 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
         </details>
       )}
 
-      <EmbedComposer options={options} session={session} actions={actions} />
+      <EmbedComposer
+        options={effectiveOptions}
+        session={session}
+        actions={actions}
+        onNavigateSession={handleSessionNavigate}
+      />
     </div>
   );
 }

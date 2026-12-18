@@ -3,6 +3,7 @@
 @import './styles/picker.css';
 @import './styles/badges.css';
 @import './styles/drawer.css';
+@import './styles/drawer-binding.css';
 @import './styles/escalation.css';
 @import './styles/escalation-custom.css';
 @import './styles/error-toast.css';

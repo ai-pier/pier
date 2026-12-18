@@ -3,7 +3,7 @@ import { writeComposerDraft } from './composer-draft.ts';
 import { PluginSlot } from './plugin-host.ts';
 
 import { MarkdownEditor } from './MarkdownEditor.tsx';
-import { PlanDock } from '@ai-pier/react';
+import { PlanDock, ReadOnlyLastModelChip, ReadOnlyRecoveryActions } from '@ai-pier/react';
 import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
 
@@ -11,7 +11,6 @@ import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
-import { ReadOnlyRecoveryActions } from './ReadOnlyRecoveryActions.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
@@ -210,12 +209,14 @@ export function Composer(props: ComposerProps) {
                 <strong>{canReview ? '暂不可续聊' : '仅可查看'}</strong>
                 <span>{readOnlyReason}</span>
                 {detail.lastReplyModel && (
-                  <span className="readonly-model" title={detail.lastReplyModel}>
-                    上次使用 · {detail.lastReplyModel}
-                  </span>
+                  <ReadOnlyLastModelChip
+                    model={detail.lastReplyModel}
+                    locale={isEn ? 'en' : 'zh'}
+                  />
                 )}
                 <ReadOnlyRecoveryActions
                   detail={detail}
+                  locale={isEn ? 'en' : 'zh'}
                   offline={offline}
                   canSwitchProvider={canSwitchProvider}
                   providers={compatibleProviders}

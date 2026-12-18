@@ -1,15 +1,31 @@
 @import './primitives.css';
+@import './embed-recovery.css';
 
 :where([data-pier-embed]) {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  /* Fill a finite-height host column. Under an indefinite (auto-height) parent
+     the percentage basis resolves to content, so default sizing is preserved. */
+  flex: 1 1 0%;
+  min-height: 0;
+  max-height: 100%;
   color: var(--pier-text, #17171b);
   background: var(--pier-surface, #ffffff);
   border: 1px solid var(--pier-border, #e2e4ea);
   border-radius: 12px;
   padding: 12px;
+}
+
+/* Fixed-size embeds need every chrome region to keep its natural height and
+   the transcript body to be the single internal scroll region. */
+:where([data-pier-embed]) > header,
+:where([data-pier-embed]) > footer,
+:where([data-pier-embed]) > .pier-delivery-queue,
+:where([data-pier-embed]) > .dlg-embed-error {
+  flex-shrink: 0;
 }
 
 :where([data-pier-embed]) .dlg-embed-head {
@@ -102,7 +118,8 @@
 }
 
 :where([data-pier-embed]) .dlg-embed-body {
-  min-height: 120px;
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 560px;
   overflow-y: auto;
   overflow-anchor: none;
@@ -234,8 +251,7 @@
 }
 
 :where([data-pier-embed]) .dlg-embed-loading,
-:where([data-pier-embed]) .dlg-picker-none,
-:where([data-pier-embed]) .dlg-embed-readonly {
+:where([data-pier-embed]) .dlg-picker-none {
   font-size: 12px;
   color: var(--pier-muted, #696a73);
   padding: 8px 4px;

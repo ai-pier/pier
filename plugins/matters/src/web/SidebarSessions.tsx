@@ -20,6 +20,7 @@ import {
   type MatterModel,
 } from './sidebar-model.ts';
 import type { SessionActions } from './session-actions.ts';
+import { cleanSessionTitle, stripMarkdownInline } from './escalation-format.ts';
 type SidebarContext = PierWebSlotContexts['sidebar.top'];
 function serializeMenuItems(items?: readonly SidebarSessionMenuItem[]): string {
   if (!items?.length) return '';
@@ -203,7 +204,11 @@ export function createSessionRows(
     const delLabel = del ? delegationShortLabel[del.status][isEn ? 'en' : 'zh'] : undefined;
     const escalatedList = matterModel.needsHumanByChild.get(s.id) ?? [];
     const primaryEsc = escalatedList[0];
-    const escReason = primaryEsc?.escalation?.reason || primaryEsc?.lastSummary || primaryEsc?.goal;
+    const escReason =
+      cleanSessionTitle(
+        primaryEsc?.escalation?.reason,
+        stripMarkdownInline(primaryEsc?.lastSummary ?? primaryEsc?.goal ?? ''),
+      ) || undefined;
     const pills: SidebarSessionPill[] = [];
     if (extra?.matterTag) {
       pills.push({ label: extra.matterTag, tone: 'muted' });

@@ -9,14 +9,18 @@ import {
 import type { PierSessionEmbedProps } from './SessionEmbed.tsx';
 import type { useEmbedSession } from './useEmbedSession.ts';
 import type { useEmbedActions } from './useEmbedActions.ts';
+import { EmbedReadOnlyRecovery } from './EmbedReadOnlyRecovery.tsx';
+import { ReadOnlyLastModelChip } from './ReadOnlyRecoveryActions.tsx';
 export function EmbedComposer({
   options,
   session,
   actions,
+  onNavigateSession,
 }: {
   options: PierSessionEmbedProps;
   session: ReturnType<typeof useEmbedSession>;
   actions: ReturnType<typeof useEmbedActions>;
+  onNavigateSession: (sessionId: string, reason: 'fork' | 'runtime') => void;
 }) {
   const {
     enableMentions = false,
@@ -415,12 +419,33 @@ export function EmbedComposer({
       ) : (
         detail &&
         pendingQuestions.length === 0 && (
-          <footer className="dlg-embed-readonly">
-            {detail.access.mode === 'read-only'
-              ? detail.access.reason
-              : isEn
-                ? 'Read-only embedded mode.'
-                : '当前处于只读嵌入模式，仅可查看会话进展。'}
+          <footer className="dlg-embed-readonly" data-testid="read-only">
+            {detail.access.mode === 'read-only' ? (
+              <>
+                <strong>
+                  {detail.canReview
+                    ? isEn
+                      ? 'Reply unavailable'
+                      : '暂不可续聊'
+                    : isEn
+                      ? 'View only'
+                      : '仅可查看'}
+                </strong>
+                <span className="dlg-embed-readonly-reason">{detail.access.reason}</span>
+              </>
+            ) : (
+              <span className="dlg-embed-readonly-reason">
+                {isEn ? 'Read-only embedded mode.' : '当前处于只读嵌入模式，仅可查看会话进展。'}
+              </span>
+            )}
+            {detail.lastReplyModel && (
+              <ReadOnlyLastModelChip model={detail.lastReplyModel} locale={locale} />
+            )}
+            <EmbedReadOnlyRecovery
+              options={options}
+              session={session}
+              onNavigateSession={onNavigateSession}
+            />
           </footer>
         )
       )}

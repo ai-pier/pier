@@ -1,36 +1,75 @@
-import type { ProviderProfile } from '@ai-pier/core';
-import type { RuntimeChoice } from './ExecutionPanel.tsx';
-import type { ComposerProps } from './useReplyComposer.ts';
-import { Icon } from './Icon.tsx';
-import { useLocale } from './i18n.tsx';
+import type { Agent, Detail, ProviderProfile } from '@ai-pier/core';
+import { Icon } from './sidebar/Icon.tsx';
+import type { PierLocale } from './primitives/shared.ts';
 
-/** Recovery creates a new session; it never enables input on the read-only source. */
+/** Payload handed to a host when the user picks an alternative runtime. */
+export interface ReadOnlyRecoveryRuntimeRequest {
+  deviceId?: string;
+  agent: Agent;
+  cwd?: string;
+  permissionMode?: string;
+}
+
+/** Minimal runtime option; structurally compatible with core `RuntimeSource`. */
+export interface ReadOnlyRecoveryRuntimeOption {
+  id: Agent;
+  label: string;
+  canCreate?: boolean;
+}
+
+export interface ReadOnlyRecoveryActionsProps {
+  detail: Detail;
+  locale?: PierLocale;
+  offline?: boolean;
+  canSwitchProvider?: boolean;
+  providers?: readonly ProviderProfile[];
+  currentProviderId?: string;
+  runtimes?: readonly ReadOnlyRecoveryRuntimeOption[];
+  permissionMode?: string;
+  onSelectProvider?: (provider: ProviderProfile) => void;
+  onSwitchRuntime?: (request: ReadOnlyRecoveryRuntimeRequest) => void;
+}
+
+/** "Last used model" chip shown beside the read-only notice. */
+export function ReadOnlyLastModelChip({
+  model,
+  locale = 'zh',
+}: {
+  model: string;
+  locale?: PierLocale;
+}) {
+  const isEn = locale === 'en';
+  return (
+    <span className="readonly-model" title={model} data-testid="readonly-last-model">
+      {isEn ? 'Last used · ' : '上次使用 · '}
+      {model}
+    </span>
+  );
+}
+
+/**
+ * Read-only recovery bar shared by Hub web and `<PierSessionEmbed>`:
+ * switch channel via Fork and switch runtime. `detail.canFork === true` is
+ * the single master gate projected by the adapter; false means the source
+ * lacks confirmable ownership/reachability facts.
+ */
 export function ReadOnlyRecoveryActions({
   detail,
-  offline,
-  canSwitchProvider,
-  providers,
+  locale = 'zh',
+  offline = false,
+  canSwitchProvider = false,
+  providers = [],
   currentProviderId,
-  runtimes,
+  runtimes = [],
   permissionMode,
   onSelectProvider,
   onSwitchRuntime,
-}: Pick<ComposerProps, 'detail' | 'offline' | 'onSwitchRuntime'> & {
-  canSwitchProvider: boolean;
-  providers: readonly ProviderProfile[];
-  currentProviderId: string;
-  runtimes: readonly RuntimeChoice[];
-  permissionMode?: string;
-  onSelectProvider(provider: ProviderProfile): void;
-}) {
-  const { isEn } = useLocale();
-  // canFork is the single recovery capability projected by the adapter: false means
-  // the source lacks reachable directory/history or confirmable ownership facts.
-  // Shared views are sanitized to canFork=false and never receive onSwitchRuntime,
-  // so this master gate also keeps workspace actions off shared read-only sessions.
+}: ReadOnlyRecoveryActionsProps) {
+  const isEn = locale === 'en';
   if (detail.canFork !== true || (detail.session.device && offline)) return null;
+  const currentId = currentProviderId ?? detail.provider ?? detail.session.provider;
   const targets = canSwitchProvider
-    ? providers.filter((provider) => provider.id !== currentProviderId)
+    ? providers.filter((provider) => provider.id !== currentId)
     : [];
   const alternatives = onSwitchRuntime
     ? runtimes.filter((runtime) => runtime.canCreate && runtime.id !== detail.session.agent)
@@ -38,7 +77,7 @@ export function ReadOnlyRecoveryActions({
   if (!targets.length && !alternatives.length) return null;
   return (
     <div className="readonly-recovery" data-testid="readonly-recovery-actions">
-      {targets.length > 0 && (
+      {targets.length > 0 && onSelectProvider && (
         <label className="readonly-recovery-action">
           <Icon name="gitBranch" size={14} />
           <span>{isEn ? 'Switch channel (Fork)' : '切换通道（Fork）'}</span>

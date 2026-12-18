@@ -55,7 +55,7 @@
 .matter-picker-head input:focus {
   outline: none;
   border-color: var(--border-strong);
-  background: var(--bg-canvas);
+  background: var(--pier-preset-canvas, var(--bg-canvas, transparent));
 }
 
 .matter-picker-kbd {

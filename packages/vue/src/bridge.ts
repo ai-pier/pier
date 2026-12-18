@@ -10,8 +10,29 @@ const options = {
   vue: { componentWrapAttrs: host, slotWrapAttrs: host },
 };
 
+// Session embeds need a real flex box (not display:contents) so a finite-height
+// host column can constrain the bridge and let the transcript scroll internally.
+// Veaury's default `componentWrapAttrs` sets inline `style: { all: 'unset' }`
+// and shallow-merges keys via `{ ...origin, ...override }`; passing an explicit
+// empty `style` object clears Veaury's inline `all: unset` so `.pier-vue-embed-bridge`
+// rules in `@ai-pier/vue/styles.css` take effect without blocking host overrides.
+const embedBridgeAttrs = { class: 'pier-vue-embed-bridge', style: {} };
+const embedOptions = {
+  react: {
+    createRoot,
+    componentWrap: 'div',
+    componentWrapAttrs: embedBridgeAttrs,
+    slotWrapAttrs: host,
+  },
+  vue: { componentWrapAttrs: host, slotWrapAttrs: host },
+};
+
 export function wrapReactComponent<P extends object>(component: ComponentType<P>): Component {
   return applyReactInVue(component, options);
+}
+
+export function wrapReactEmbedComponent<P extends object>(component: ComponentType<P>): Component {
+  return applyReactInVue(component, embedOptions);
 }
 
 const Slot = VueContainer as ComponentType<{

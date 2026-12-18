@@ -73,6 +73,21 @@ export function PierSessionQuotaBadge({
       ? data.view
       : undefined;
   const snapshot = view?.current.kind === 'available' ? view.current.snapshot : view?.lastSnapshot;
+  // Wait for the first session response before rendering so switching sessions
+  // never flashes "通道待确认". Runtimes without provenance or quota support stay
+  // silent, while conflicts, source-unavailable, and fetch errors remain visible.
+  if (!data && !error) return null;
+  if (
+    data &&
+    data.attribution.channel === 'unknown' &&
+    data.attribution.reason === 'missing-provenance' &&
+    data.quotaVisibility === 'unavailable' &&
+    !snapshot &&
+    !error &&
+    !refreshError
+  ) {
+    return null;
+  }
   const windows = snapshot ? relevantQuotaWindows(snapshot, data?.attribution.model?.id) : [];
   const bottleneck = quotaBottleneck(windows);
   const label = quotaChannelLabel(data?.attribution, locale);
@@ -126,6 +141,8 @@ export function PierSessionQuotaBadge({
         type="button"
         className="pier-quota-badge"
         data-testid="pier-session-quota-badge"
+        title={summary || undefined}
+        aria-label={summary || undefined}
         popoverTarget={popoverId}
         aria-expanded={open}
         aria-controls={popoverId}
