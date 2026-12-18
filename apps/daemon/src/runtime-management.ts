@@ -364,15 +364,18 @@ export async function createRuntimeManagement(
     }
 
     for (const failure of runtimeFailures) {
-      const target = result.find(
-        (entry) =>
-          (failure.id && entry.id === failure.id) ||
-          (failure.module && entry.module === failure.module),
-      );
+      const target =
+        result.find(
+          (entry) =>
+            (failure.id && entry.id === failure.id) ||
+            (failure.module && entry.module === failure.module),
+        ) ?? (failure.id ? aliasToEntry.get(failure.id) : undefined);
+      const code = failure.code ?? 'runtime_load_failed';
+      const severity = normalizeSourceIssueSeverity(code);
       const issue: RuntimeManagementIssue = {
         error: failure.error,
-        code: failure.code ?? 'runtime_load_failed',
-        severity: 'error',
+        code,
+        severity,
         origin: 'load',
         ...(failure.hint && { hint: failure.hint }),
       };
