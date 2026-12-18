@@ -9,7 +9,7 @@ import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
 import { SettingsPage } from './SettingsPage.tsx';
-import { PluginManager } from './PluginManager.tsx';
+import { PluginManager, type ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { NewSession } from './NewSession.tsx';
 import { Sidebar } from './Sidebar.tsx';
@@ -163,6 +163,7 @@ export function Workspace({
     mainShortcutsActive,
   } = useSidePaneTabs(sessions);
   const [forcedTriage, setForcedTriage] = useState<'attention' | 'running' | undefined>();
+  const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
   const [demoResult, setDemoResult] = useState('');
 
   const {
@@ -183,6 +184,10 @@ export function Workspace({
     openInConsole,
     onSessionCreated,
   } = useWorkspaceNavigation({ demo, sessions, lifecycle, closeSidePane, closeSideTab });
+  const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
+    if (next === 'plugins') setManagerTab(tab);
+    selectView(next);
+  };
   useEffect(() => {
     if (catalog.error instanceof PierClientError && catalog.error.status === 401) {
       const token = readToken();
@@ -390,7 +395,7 @@ export function Workspace({
           {view !== 'settings' && (
             <CommandBar
               view={view}
-              onChangeView={selectView}
+              onChangeView={navigateView}
               sessions={sessions}
               dismissals={dismissals}
               demo={!!demo}
@@ -423,7 +428,7 @@ export function Workspace({
               <main className="workspace-page" aria-label={isEn ? 'Plugins' : '插件管理'}>
                 <div className="page-content">
                   <h1>{isEn ? 'Plugins' : '插件管理'}</h1>
-                  <PluginManager api={api} />
+                  <PluginManager api={api} initialTab={managerTab} />
                 </div>
               </main>
             )}
@@ -436,7 +441,7 @@ export function Workspace({
                 onBack={() =>
                   history.state?.fromWorkspace ? history.back() : selectView('console')
                 }
-                onOpenPlugins={() => selectView('plugins')}
+                onOpenPlugins={() => navigateView('plugins')}
                 workspacePermission={workspacePermission}
               />
             )}
@@ -477,6 +482,7 @@ export function Workspace({
                   forcedTriage={forcedTriage}
                   onClearForcedTriage={() => setForcedTriage(undefined)}
                   onCloseMobile={() => setMobileSidebarOpen(false)}
+                  onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
                 />
                 <div className="shell-workspace">
                   {selected ? (
@@ -560,7 +566,7 @@ export function Workspace({
                 theme={theme}
                 onSelectSession={openInConsole}
                 onOpenSidePaneTab={openPluginSideTab}
-                onNavigateView={selectView}
+                onNavigateView={navigateView}
                 sidePaneElement={sidePaneElement}
               />
             )}

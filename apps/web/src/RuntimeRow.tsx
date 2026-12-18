@@ -25,6 +25,26 @@ export function RuntimeRow({
   const name = locale === 'zh' ? (r.labelZh ?? r.label) : r.label;
   const description = locale === 'zh' ? (r.descriptionZh ?? r.description) : r.description;
   const installedLike = r.installed || r.active || Boolean(r.issue);
+  const cliMissing = r.issue?.code === 'cli_not_installed';
+  // Only an extension/load failure is a hard red error. A live catalog warning
+  // (missing optional CLI) or partial source degradation stays gentle/amber.
+  const issueGentle =
+    Boolean(r.issue) && (r.issue?.severity === 'warning' || r.issue?.origin === 'catalog');
+  const issueBadge = cliMissing
+    ? locale === 'zh'
+      ? '未检测到本机 CLI'
+      : 'CLI not installed'
+    : issueGentle && r.issue?.severity !== 'warning'
+      ? locale === 'zh'
+        ? '来源暂时异常'
+        : 'Source degraded'
+      : issueGentle
+        ? locale === 'zh'
+          ? '来源提示'
+          : 'Source notice'
+        : locale === 'zh'
+          ? '加载异常'
+          : 'Load failed';
 
   if (confirmRemove) {
     return (
@@ -75,8 +95,11 @@ export function RuntimeRow({
               </span>
             )}
             {r.issue && (
-              <span className="plugin-badge is-error">
-                {locale === 'zh' ? '加载异常' : 'Load failed'}
+              <span
+                className={'plugin-badge ' + (issueGentle ? 'is-warning' : 'is-error')}
+                data-testid="runtime-issue-badge"
+              >
+                {issueBadge}
               </span>
             )}
             {r.sourceKind === 'local' && installedLike && !r.issue && (
@@ -99,7 +122,11 @@ export function RuntimeRow({
             )}
           </p>
           {r.issue && (
-            <div className="plugin-issue" role="alert">
+            <div
+              className={'plugin-issue' + (issueGentle ? ' is-warning' : '')}
+              role={issueGentle ? 'status' : 'alert'}
+              data-testid="runtime-issue-detail"
+            >
               <Icon name="alert" size={14} />
               <div>
                 <span>{r.issue.error}</span>

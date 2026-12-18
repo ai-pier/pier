@@ -4,6 +4,7 @@ import {
   agentName,
   PierError,
   nativeProviderId,
+  normalizeSourceIssueSeverity,
   type Agent,
   type Decision,
   type Detail,
@@ -110,7 +111,13 @@ export class FederatedService extends PierService {
   }
   private decorate(device: import('./storage/types.ts').PairedDevice, s: Session): Session {
     const online = this.hub.online(device.id);
-    const sourceUnavailable = device.issues.some((issue) => issue.agent === s.agent);
+    // A P2 warning (e.g. CLI not installed) still leaves historical sessions
+    // readable, so it must not mark the source unavailable for activity.
+    const sourceUnavailable = device.issues.some(
+      (issue) =>
+        issue.agent === s.agent &&
+        normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+    );
     return {
       ...s,
       id: remoteSession(device.id, s.id),

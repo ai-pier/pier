@@ -124,6 +124,17 @@ export function isValidRegistryUrl(value: string): boolean {
 export interface RuntimeManagementIssue {
   readonly error: string;
   readonly hint?: string;
+  /**
+   * `warning` is a soft capability gap (e.g. the CLI binary is not installed).
+   * Absent/`error` is a real load or source failure and stays red.
+   */
+  readonly severity?: 'error' | 'warning';
+  readonly code?: string;
+  /**
+   * `load` is an extension/runtime load failure (always red); `catalog` is a
+   * live source observation such as a missing CLI or partial degradation.
+   */
+  readonly origin?: 'load' | 'catalog';
 }
 
 export interface RuntimeManagementEntry {
@@ -165,6 +176,7 @@ export interface RuntimeFailure {
   module?: string;
   error: string;
   hint?: string;
+  code?: string;
 }
 
 export type RuntimeManagement = (

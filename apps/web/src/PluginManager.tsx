@@ -293,16 +293,24 @@ function PluginManagerPanel({ api }: { api: PierClient }) {
   );
 }
 
-type ManagerTab = 'plugins' | 'runtimes';
+export type ManagerTab = 'plugins' | 'runtimes';
 
-export function PluginManager({ api }: { api: PierClient }) {
+export function PluginManager({
+  api,
+  initialTab = 'plugins',
+}: {
+  api: PierClient;
+  initialTab?: ManagerTab;
+}) {
   const { isEn } = useLocale();
-  const [tab, setTab] = useState<ManagerTab>('plugins');
+  const [tab, setTab] = useState<ManagerTab>(initialTab);
   const runtimeInventory = useRuntimeInventory(api);
+  // Gentle catalog warnings (e.g. optional CLI missing) must not raise the
+  // tab dot; only real load failures and pending restarts deserve attention.
   const runtimeAlert =
     runtimeInventory.data?.kind === 'ok' &&
     (runtimeInventory.data.data.restartRequired ||
-      (runtimeInventory.data.data.issues?.length ?? 0) > 0);
+      (runtimeInventory.data.data.issues ?? []).some((item) => item.severity !== 'warning'));
 
   return (
     <div className="manager-tabs">

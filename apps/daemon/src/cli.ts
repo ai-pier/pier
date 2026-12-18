@@ -216,6 +216,7 @@ program
         state: config.state,
         env: process.env,
         active: () => service.runtimeSources(),
+        liveIssues: () => service.lastCatalogIssues(),
       });
       const node = new DeviceNode(devices, service, journal, providers, { quota });
       const hasPolicyConfig = Boolean(

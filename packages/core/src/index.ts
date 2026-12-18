@@ -1,7 +1,9 @@
 import type { Detail, NativeTransition, PierMcpAccess, Receipt } from './adapter.ts';
 import type { ProviderWireApi } from './providers.ts';
 import type { ActivityWaitItem } from './waiting.ts';
+import type { SourceIssueSeverity } from './issues.ts';
 export * from './error.ts';
+export * from './issues.ts';
 export * from './maintenance.ts';
 export * from './peer-message.ts';
 export * from './replies.ts';
@@ -380,6 +382,12 @@ export interface SourceIssue {
   code: string;
   message: string;
   deviceId?: string;
+  /**
+   * `warning` marks an optional capability gap (e.g. CLI not installed) that
+   * must stay out of the blocking sidebar alert. Absent means `error` for
+   * backward compatibility with older nodes.
+   */
+  severity?: SourceIssueSeverity;
 }
 export interface SessionList {
   machineId?: string;

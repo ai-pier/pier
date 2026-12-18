@@ -126,6 +126,9 @@ export class PierService {
   // Facts that failed before any adapter binding existed (e.g. a broken
   // runtime extension). They stay observable in every catalog response.
   private readonly startupIssues: readonly SourceIssue[];
+  // Most recent local catalog issues, so management surfaces can associate
+  // live source warnings (e.g. CLI missing) without triggering a new scan.
+  private catalogIssueCache: SourceIssue[] = [];
   private readonly discoveryRoots: readonly string[];
   private readonly catalogSourceTimeoutMs?: number;
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
@@ -237,6 +240,11 @@ export class PierService {
     return [...this.roots.values()].map((entry) => ({ ...entry }));
   }
 
+  /** Latest issues produced by the most recent local catalog computation. */
+  lastCatalogIssues(): readonly SourceIssue[] {
+    return this.catalogIssueCache;
+  }
+
   runtimeSources() {
     return this.agents.map((id) => {
       const matching = [...this.bindings.values()].filter((adapter) => adapter.agent === id);
@@ -303,6 +311,7 @@ export class PierService {
       this.catalogSourceTimeoutMs,
     );
     if (this.startupIssues.length) list.issues.push(...this.startupIssues);
+    this.catalogIssueCache = list.issues;
     return list;
   }
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PierError } from '@ai-pier/core';
+import { normalizeSourceIssueSeverity, PierError, type SourceIssue } from '@ai-pier/core';
 import {
   addRuntimeEntries,
   listRuntimeEntries,
@@ -46,6 +46,12 @@ export interface RuntimeManagementDeps {
   env?: NodeJS.ProcessEnv;
   /** Live runtimes loaded by this process (id + optional label). */
   active?: () => ActiveRuntimeSource[] | Promise<ActiveRuntimeSource[]>;
+  /**
+   * Latest catalog source issues from the local daemon (including P2
+   * `cli_not_installed` warnings and P1 partial degradation). Used to decorate
+   * the matching runtime row without confusing optional-CLI gaps with load faults.
+   */
+  liveIssues?: () => readonly SourceIssue[] | Promise<readonly SourceIssue[]>;
   /** Test seam: replace the npm executor without touching the network. */
   npmRunner?: NpmRunner;
 }
@@ -245,6 +251,13 @@ export async function createRuntimeManagement(
     const seen = new Set<string>();
     const matchedCatalog = new Set<string>();
     const issues: RuntimeManagementIssue[] = [];
+    // Agent / identity aliases → row, so catalog `issues[].agent` (adapter id)
+    // resolves to the matching management card regardless of config handle.
+    const aliasToEntry = new Map<string, RuntimeManagementEntry>();
+    const indexAliases = (entry: RuntimeManagementEntry, aliases: Array<string | undefined>) => {
+      for (const alias of aliases) if (alias) aliasToEntry.set(alias, entry);
+    };
+    const liveIssues = (await deps.liveIssues?.()) ?? [];
 
     for (const summary of summaries) {
       const id = entryHandle(summary);
@@ -254,7 +267,7 @@ export async function createRuntimeManagement(
       if (catalogItem) matchedCatalog.add(catalogItem.id);
       const active = summary.id ? activeById.has(summary.id) : false;
       const canReinstall = info.sourceKind === 'npm' && Boolean(info.packageName);
-      result.push({
+      const entry: RuntimeManagementEntry = {
         id,
         label: catalogItem?.label.en ?? summary.label ?? info.packageName ?? id,
         ...(catalogItem && { labelZh: catalogItem.label.zh }),
@@ -271,13 +284,17 @@ export async function createRuntimeManagement(
         canReinstall,
         sourceKind: info.sourceKind,
         ...(!canReinstall && info.sourceKind === 'local' && { reinstallReason: 'local-path' }),
-        ...(summary.error && { issue: { error: summary.error } }),
-      });
+        ...(summary.error && {
+          issue: { error: summary.error, severity: 'error', origin: 'load' as const },
+        }),
+      };
+      result.push(entry);
+      indexAliases(entry, [id, summary.id, catalogItem?.id, catalogItem?.identityId]);
     }
 
     for (const catalogItem of BUILTIN_RUNTIME_CATALOG) {
       if (matchedCatalog.has(catalogItem.id)) continue;
-      result.push({
+      const entry: RuntimeManagementEntry = {
         id: catalogItem.id,
         label: catalogItem.label.en,
         labelZh: catalogItem.label.zh,
@@ -290,7 +307,9 @@ export async function createRuntimeManagement(
         managed: false,
         canReinstall: false,
         sourceKind: 'builtin',
-      });
+      };
+      result.push(entry);
+      indexAliases(entry, [catalogItem.id, catalogItem.identityId]);
     }
 
     for (const [id, source] of activeById) {
@@ -299,7 +318,7 @@ export async function createRuntimeManagement(
         (item) => item.id === id || item.identityId === id,
       );
       seen.add(id);
-      result.push({
+      const entry: RuntimeManagementEntry = {
         id,
         label: source.label ?? catalogItem?.label.en ?? id,
         ...(catalogItem && { labelZh: catalogItem.label.zh }),
@@ -313,7 +332,35 @@ export async function createRuntimeManagement(
         canReinstall: false,
         sourceKind: catalogItem ? 'builtin' : 'npm',
         reinstallReason: 'unknown-source',
-      });
+      };
+      result.push(entry);
+      indexAliases(entry, [id, source.id, catalogItem?.id, catalogItem?.identityId]);
+    }
+
+    // Attach live catalog source issues (P2 CLI-missing warnings and P1 partial
+    // degradation) to their runtime row. Load failures below take precedence.
+    const liveByEntry = new Map<RuntimeManagementEntry, SourceIssue[]>();
+    for (const live of liveIssues) {
+      const target = aliasToEntry.get(live.agent);
+      if (!target) continue;
+      const bucket = liveByEntry.get(target) ?? [];
+      bucket.push(live);
+      liveByEntry.set(target, bucket);
+    }
+    for (const [entry, bucket] of liveByEntry) {
+      // A concrete load failure (missing/broken extension module) stays red and
+      // must not be softened by a live catalog observation for the same row.
+      if (entry.issue?.origin === 'load') continue;
+      const chosen =
+        bucket.find((item) => normalizeSourceIssueSeverity(item.code, item.severity) === 'error') ??
+        bucket[0];
+      const severity = normalizeSourceIssueSeverity(chosen.code, chosen.severity);
+      entry.issue = {
+        error: chosen.message,
+        code: chosen.code,
+        severity,
+        origin: 'catalog',
+      };
     }
 
     for (const failure of runtimeFailures) {
@@ -324,6 +371,9 @@ export async function createRuntimeManagement(
       );
       const issue: RuntimeManagementIssue = {
         error: failure.error,
+        code: failure.code ?? 'runtime_load_failed',
+        severity: 'error',
+        origin: 'load',
         ...(failure.hint && { hint: failure.hint }),
       };
       if (target) {

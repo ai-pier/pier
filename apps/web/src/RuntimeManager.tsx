@@ -161,6 +161,9 @@ export function RuntimeManager({ api }: { api: PierClient }) {
   const data = inventory.data.data;
   const installed = data.entries.filter(isInstalledLike);
   const available = data.entries.filter((entry) => !isInstalledLike(entry));
+  // Soft catalog warnings (missing optional CLI) are rendered on their row only;
+  // the global banner stays reserved for real load failures.
+  const blockingIssues = (data.issues ?? []).filter((item) => item.severity !== 'warning');
   const busyId = change.isPending ? (change.variables?.id ?? null) : null;
 
   function install(entry: RuntimeEntry) {
@@ -207,11 +210,11 @@ export function RuntimeManager({ api }: { api: PierClient }) {
         canSelfRestart={data.canSelfRestart === true}
         restartRequired={data.restartRequired}
       />
-      {data.issues && data.issues.length > 0 && (
+      {blockingIssues.length > 0 && (
         <div className="plugin-issue" role="alert">
           <Icon name="alert" size={15} />
           <div>
-            {data.issues.map((item, idx) => (
+            {blockingIssues.map((item, idx) => (
               <div key={idx}>
                 <span>{item.error}</span>
                 {item.hint && <small>{item.hint}</small>}

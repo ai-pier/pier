@@ -89,21 +89,71 @@
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
-:where([data-pier-sidebar]) .problem-group {
-  cursor: default;
+:where([data-pier-sidebar]) .source-notice {
+  min-width: 0;
+  margin: 4px 0;
+  display: flex;
+  flex-direction: column;
 }
-:where([data-pier-sidebar]) .problem-group-summary {
-  cursor: pointer;
+:where([data-pier-sidebar]) .source-notice-capsule {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  font-size: 11.5px;
   font-weight: 600;
-  list-style-position: inside;
+  line-height: 1.3;
+  text-align: left;
 }
-:where([data-pier-sidebar]) .problem-group-list {
-  margin: 6px 0 0;
-  padding: 6px 0 0 14px;
-  border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+:where([data-pier-sidebar]) .source-notice-capsule svg {
+  flex: 0 0 auto;
+}
+:where([data-pier-sidebar]) .source-notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+:where([data-pier-sidebar]) .source-notice-detail {
+  margin: 4px 2px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--ink-primary, var(--pier-text));
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-sidebar]) .source-notice-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+:where([data-pier-sidebar]) .source-notice-guidance {
+  margin: 7px 0 0;
+  color: var(--ink-secondary, var(--pier-text));
+}
+:where([data-pier-sidebar]) .source-notice-action {
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tone-attention);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .pier-session-sidebar {
   display: flex;
