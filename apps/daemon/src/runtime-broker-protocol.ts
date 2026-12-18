@@ -333,7 +333,7 @@ export class BrokerPeer {
   constructor(socket: Socket, receive: (message: Message) => Promise<unknown>) {
     this.socket = socket;
     const decoder = new StringDecoder('utf8');
-    let buffered = '';
+    let parts: string[] = [];
     const handleLine = (line: string) => {
       if (!line) return;
       let frame: Frame;
@@ -362,25 +362,43 @@ export class BrokerPeer {
         else waiter?.resolve(frame.result);
       }
     };
+    const emitLine = (raw: string) => {
+      handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+    };
+    // Scan only each newly decoded chunk in O(N) so multi-megabyte JSON lines never flatten O(N^2).
+    const pushText = (text: string) => {
+      if (!text) return;
+      let start = 0;
+      for (;;) {
+        const nl = text.indexOf('\n', start);
+        if (nl < 0) {
+          if (start < text.length) parts.push(start === 0 ? text : text.slice(start));
+          return;
+        }
+        const tail = text.slice(start, nl);
+        if (parts.length > 0) {
+          parts.push(tail);
+          const raw = parts.join('');
+          parts = [];
+          emitLine(raw);
+        } else {
+          emitLine(tail);
+        }
+        start = nl + 1;
+      }
+    };
     socket.on('error', () => socket.destroy());
     socket.on('close', () => this.disconnect());
     // Frame strictly on LF (ignoring optional CR) so legal Unicode U+2028/U+2029 never split frames.
     socket.on('data', (chunk: Buffer) => {
-      buffered += decoder.write(chunk);
-      for (;;) {
-        const nl = buffered.indexOf('\n');
-        if (nl < 0) break;
-        const raw = buffered.slice(0, nl);
-        buffered = buffered.slice(nl + 1);
-        handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
-      }
+      pushText(decoder.write(chunk));
     });
     socket.on('end', () => {
-      buffered += decoder.end();
-      if (buffered) {
-        const raw = buffered;
-        buffered = '';
-        handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+      pushText(decoder.end());
+      if (parts.length > 0) {
+        const raw = parts.join('');
+        parts = [];
+        emitLine(raw);
       }
     });
   }

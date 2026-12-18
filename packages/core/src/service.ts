@@ -337,7 +337,8 @@ export class PierService {
           return await adapter.observe?.((change) => {
             if (!nativeIdPattern.test(change.nativeId)) return;
             const id = source + '.' + change.nativeId;
-            if (!this.ownershipEnabled) {
+            // Only adapters exposing nativeSessionRef can have external ownership aliases.
+            if (!this.ownershipEnabled || typeof adapter.nativeSessionRef !== 'function') {
               onChange(id, change);
               return;
             }

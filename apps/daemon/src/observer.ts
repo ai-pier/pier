@@ -155,11 +155,17 @@ export class NativeObserver {
     const locked = await this.store.withCollectorLock(async () => {
       const hints = new Set(this.hints);
       this.hints.clear();
+      const initialWork = await this.store.catalogWork();
+      const initialNow = Date.now();
+      const initialDue =
+        initialWork.requested > initialWork.completed ||
+        initialNow - initialWork.reconciledAt >= catalogReconciliationInterval ||
+        initialNow >= this.catalogDue;
       // Ownership inventory is a publication fence, not a later catalog clean-up.
-      // Native candidates must be enumerated before fresh claimant facts are committed.
-      if (this.service.ownershipEnabled) {
-        const work = await this.store.catalogWork();
-        await this.publishCatalog(work);
+      // Run it before publishing native updates whenever a catalog scan is actually due,
+      // without forcing a full cross-source scan on every 150ms known-session hint.
+      if (this.service.ownershipEnabled && initialDue) {
+        await this.publishCatalog(initialWork);
       }
       // Known sessions can be refreshed without waiting for a full cross-source catalog.
       // A slow or disconnected source must not delay a different session's message hint.
@@ -180,7 +186,10 @@ export class NativeObserver {
       const now = Date.now();
       const reconcile =
         work.requested > work.completed || now - work.reconciledAt >= catalogReconciliationInterval;
-      if (!this.service.ownershipEnabled && (reconcile || now >= this.catalogDue || hasUnknownHint))
+      if (
+        hasUnknownHint ||
+        (!this.service.ownershipEnabled && (reconcile || now >= this.catalogDue))
+      )
         await this.publishCatalog(work);
       // Catalog discovery may have made queued transitions for a new session publishable.
       await this.store.publishNative();

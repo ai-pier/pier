@@ -343,3 +343,67 @@ test('cold claimant inventory with no scope facts fails before catalog or observ
     [ownerId],
   );
 });
+
+test('observe bypasses per-event ownership authorization for adapters without nativeSessionRef', async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  let independentListener: ((change: NativeChange) => void) | undefined;
+  let lookupCalls = 0;
+  let inventoryCalls = 0;
+  const independentSession: NativeSession = {
+    nativeId: 'ind-1',
+    title: 'Independent',
+    cwd: '/project',
+    updatedAt: '2026-12-18T00:00:00.000Z',
+  };
+  const independent: Adapter = {
+    agent: 'independent',
+    list: async () => [independentSession],
+    locate: async () => {
+      lookupCalls += 1;
+      throw new PierError('session_not_found', 'missing', 404);
+    },
+    lookup: async () => {
+      lookupCalls += 1;
+      throw new PierError('session_not_found', 'missing', 404);
+    },
+    read: async () => ({ session: independentSession, access: { mode: 'reply' }, messages: [] }),
+    send: async (nativeId) => ({ nativeId }),
+    observe: async (callback) => {
+      independentListener = callback;
+      return () => {
+        independentListener = undefined;
+      };
+    },
+  };
+  const service = new PierService(
+    [
+      { adapter: independent, source: '/isolated/independent' },
+      {
+        adapter: {
+          ...f.owner,
+          externalSessionOwnership: async () => {
+            inventoryCalls += 1;
+            return snapshot(false);
+          },
+        },
+        source: '/isolated/owner',
+      },
+    ],
+    () => true,
+    { ownership: f.store },
+  );
+  const observed: string[] = [];
+  const errors: unknown[] = [];
+  const stop = await service.observe(
+    (sessionId) => observed.push(sessionId),
+    (_agent, error) => errors.push(error),
+  );
+  t.after(stop);
+  independentListener?.({ nativeId: 'ind-1', scope: 'messages' });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(observed.length, 1);
+  assert.equal(errors.length, 0);
+  assert.equal(lookupCalls, 0);
+  assert.equal(inventoryCalls, 0);
+});
