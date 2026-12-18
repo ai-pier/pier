@@ -483,9 +483,13 @@ test('graded review rejects invalid decisions, records suggestions and never acc
     { ...revise, findings: [{ ...blocker, fix: '' }] },
     { ...accept, findings: [blocker] },
   ]) {
+    const error = await f.api('POST', path + '/review', { ...body, reviewRev }, 400);
+    assert.equal(error.code, 'invalid_review_findings');
     assert.equal(
-      (await f.api('POST', path + '/review', { ...body, reviewRev }, 400)).code,
-      'invalid_review_findings',
+      error.message,
+      body.decision === 'accept'
+        ? '验收通过时不能包含阻断项，请改用打回或移除阻断项。'
+        : '打回必须包含完整的阻断项、触发路径和修复要求。仅剩建议时请验收通过。',
     );
   }
   assert.deepEqual((await f.api('GET', path)).reviews, []);

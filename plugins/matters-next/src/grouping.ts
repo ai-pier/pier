@@ -427,12 +427,14 @@ export class Grouping {
           if (!existing.includes(cid)) {
             i.suggestion = { ...i.suggestion, queuedClientMessageIds: [...existing, cid] };
             this.store.saveIntake(i);
+            this.host.notifyWorkspaceChange();
           }
         }
         return;
       }
       i.inputRev++;
       this.store.saveIntake(i);
+      this.host.notifyWorkspaceChange();
       return;
     }
     if (i.decision && groupedDecisions.has(i.decision)) {

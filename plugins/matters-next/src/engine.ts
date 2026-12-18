@@ -308,9 +308,13 @@ export class DelegationEngine {
       )
         stale();
       const blocking = r.findings?.filter((f) => f.level === 'blocking') ?? [];
+      if (r.decision === 'accept' && blocking.length)
+        throw new PierError(
+          'invalid_review_findings',
+          '验收通过时不能包含阻断项，请改用打回或移除阻断项。',
+        );
       if (
         blocking.some((f) => !f.title.trim() || !f.triggerPath.trim() || !f.fix.trim()) ||
-        (r.decision === 'accept' && blocking.length) ||
         (r.decision === 'revise' && !blocking.length)
       )
         throw new PierError(

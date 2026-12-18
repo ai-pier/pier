@@ -104,7 +104,12 @@ export async function groupingWeb(t: TestContext) {
   await prompt.getByRole('button', { name: '查看已有会话' }).click();
   await headerMatter.getByText('报表项目', { exact: true }).waitFor();
   assert.equal(await banner.count(), 0);
+  await f.send(duplicate, '已有会话具体在做什么？');
+  f.detail(duplicate).session.activity = { state: 'running' };
   await open(duplicate);
+  await composer.getByTestId('mn-intake-pending-reply').waitFor();
+  assert.equal(await prompt.count(), 0);
+  f.finishIdle(duplicate);
   await prompt.getByRole('button', { name: '仍在这里做' }).click();
   await prompt.waitFor({ state: 'detached' });
 
@@ -240,7 +245,12 @@ export async function groupingWeb(t: TestContext) {
     matterIds: [],
     reason: '当前仓库尚无活跃事项，可新建项目事项',
   });
+  const detail = f.detail(otherCreate);
+  detail.session.activity = { state: 'running' };
+  detail.turns!.push({ id: 'suggest-turn', status: 'running' });
+  detail.queueableTurnId = 'suggest-turn';
   await open(otherCreate);
+  await prompt.getByText(/当前仍在回复中/).waitFor();
   await prompt.getByText('当前仓库尚无活跃事项，可新建项目事项').waitFor();
   const titleInput = prompt.getByTestId('mn-intake-title');
   assert.equal(await titleInput.inputValue(), 'demo');
@@ -271,6 +281,23 @@ export async function groupingWeb(t: TestContext) {
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'mobile dark composer intake card has zero horizontal overflow',
   );
+
+  await f.queueSend(otherCreate, '为什么要新建事项？', 'suggest-turn');
+  for (const view of [page, mobile]) {
+    const dock = view.locator('.composer');
+    const pending = dock.getByTestId('mn-intake-pending-reply');
+    await pending.getByText('正在按你的回复处理归组…').waitFor();
+    assert.equal(await dock.getByTestId('mn-intake').count(), 0);
+    assert.equal(await dock.getByRole('button', { name: '忽略' }).count(), 0);
+    assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  }
+  f.finishIdle(otherCreate);
+  for (const view of [page, mobile]) {
+    const card = view.getByTestId('mn-intake');
+    await card.getByRole('button', { name: '忽略' }).waitFor();
+    await card.getByRole('button', { name: '新建事项并担任主控' }).waitFor();
+    assert.equal(await view.getByTestId('mn-intake-pending-reply').count(), 0);
+  }
 
   // Edit title on desktop and create -> undo card appears -> test mobile undo card -> dismiss hides notice without unbinding.
   await titleInput.fill('缓存改造项目');

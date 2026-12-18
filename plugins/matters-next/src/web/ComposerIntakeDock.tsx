@@ -290,6 +290,28 @@ export function ComposerIntakeDock({
     !intake.suggestionDismissedAt &&
     (intake.duplicateSessionId || intake.suggestion)
   ) {
+    const awaitingChatResolution = Boolean(
+      context.isActive &&
+      intake.suggestion?.initiatedBy === 'agent' &&
+      (intake.inputRev > (intake.suggestion.suggestedInputRev ?? 0) ||
+        Boolean(intake.suggestion.queuedClientMessageIds?.length)),
+    );
+    if (awaitingChatResolution) {
+      return (
+        <div
+          className="mn-composer-card mn-intake-undo"
+          role="status"
+          data-testid="mn-intake-pending-reply"
+        >
+          <span className="mn-intake-undo-copy">
+            <Icon name="layers" size={13} />
+            <span>
+              {isEn ? 'Updating matter grouping based on your reply…' : '正在按你的回复处理归组…'}
+            </span>
+          </span>
+        </div>
+      );
+    }
     return (
       <ComposerIntakePrompt
         key={session.id}
