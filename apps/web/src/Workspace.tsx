@@ -213,9 +213,28 @@ export function Workspace({
         : status;
 
   const catalogFailure = catalog.error ?? refreshCatalog.error;
+  const hasCatalogData = Boolean(catalogData);
+  // Connectivity outages while cached sessions are on screen are owned by the
+  // global connection banner. Other background failures (e.g. a 503 from one
+  // slow runtime) must stay visible but must not replace a usable catalog with a
+  // blocking red alert; only a first load with no snapshot is a hard failure.
+  const staleNetworkFailure = isStaleNetworkFailure(
+    disconnected,
+    sessions.length > 0,
+    catalogFailure,
+  );
   const sidebarFailure =
-    catalogFailure && !isStaleNetworkFailure(disconnected, sessions.length > 0, catalogFailure)
+    catalogFailure && !hasCatalogData && !staleNetworkFailure
       ? problem(catalogFailure, isEn ? 'en' : 'zh')
+      : '';
+  const sidebarNotice = catalogFailure
+    ? hasCatalogData && !staleNetworkFailure
+      ? problem(catalogFailure, isEn ? 'en' : 'zh')
+      : ''
+    : catalogData?.catalog?.refreshState === 'stale'
+      ? isEn
+        ? 'Catalog refresh is taking longer than expected; showing the last published sessions.'
+        : '目录刷新超时，当前显示上次采集的会话，稍后将自动更新。'
       : '';
 
   function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
@@ -442,6 +461,7 @@ export function Workspace({
                   issues={catalogData?.issues ?? []}
                   loading={catalog.isPending}
                   failure={sidebarFailure}
+                  notice={sidebarNotice}
                   onRefresh={refresh}
                   refreshing={refreshCatalog.isPending}
                   onNewSession={() => openNewSessionHome(sessionCreationContext())}

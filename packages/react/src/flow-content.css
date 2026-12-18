@@ -88,6 +88,7 @@
 }
 :where([data-pier-ui]) .flow-value {
   margin: 4px 0 8px;
+  min-width: 0;
 }
 :where([data-pier-ui]) .flow-inside pre,
 :where([data-pier-ui]) .flow-card pre,
@@ -100,6 +101,14 @@
   overflow: auto;
   max-height: 24rem;
   border-radius: 6px;
+}
+/* Diagnostic values (error detail, tool results) are prose-like JSON/paths:
+   wrap every token instead of clipping long unbroken strings at the edge. */
+:where([data-pier-ui]) .flow-value pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 :where([data-pier-ui]) .flow-status {
   font-size: 11px;

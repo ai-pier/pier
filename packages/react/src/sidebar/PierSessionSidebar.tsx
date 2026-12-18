@@ -100,6 +100,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     issues,
     loading,
     failure,
+    notice,
     attentionError,
     archiveError,
     archivingIds,
@@ -210,6 +211,11 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
         {failure && (
           <p role="alert" className="problem">
             {failure}
+          </p>
+        )}
+        {notice && !failure && (
+          <p role="status" className="sidebar-notice" data-testid="sidebar-notice">
+            {notice}
           </p>
         )}
         {issues.length === 1 && (
