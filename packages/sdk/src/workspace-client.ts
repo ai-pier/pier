@@ -69,6 +69,10 @@ export interface DeviceRegistration {
   origin: string;
 }
 
+export interface WorkspacePermissionDefault {
+  defaultDispatchPermissionMode: 'full-access' | 'auto' | 'ask' | 'read-only' | null;
+}
+
 export interface WorkspaceSearchOptions {
   agent?: Agent;
   deviceId?: string;
@@ -297,6 +301,22 @@ export class WorkspaceClient extends PierTransport {
   devices(options: { signal?: AbortSignal } = {}) {
     return this.request<PierWorkspace>('/api/devices', options);
   }
+  getWorkspacePermissionDefault(options: { signal?: AbortSignal } = {}) {
+    return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', options);
+  }
+  setWorkspacePermissionDefault(
+    defaultDispatchPermissionMode:
+      | WorkspacePermissionDefault['defaultDispatchPermissionMode']
+      | 'unset',
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', {
+      ...options,
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaultDispatchPermissionMode }),
+    });
+  }
   deviceInvitation(origin: string) {
     return this.request<DeviceInvitation>('/api/devices/invitation', {
       method: 'POST',
@@ -524,6 +544,8 @@ export class WorkspaceClient extends PierTransport {
     settings?: ReplySettings;
     mentions?: readonly SessionMention[];
     pluginData?: Record<string, unknown>;
+    callerSessionId?: string;
+    supervisorSessionId?: string;
   }) {
     return this.workspaceTool<Receipt>('workspace_session_create', {
       ...input,

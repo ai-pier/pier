@@ -43,6 +43,7 @@ const defaultPermissionLabels: Record<MatterDefaultPermissionMode | '', string> 
   'full-access': '完全访问',
   auto: '自动模式',
   ask: '请求批准',
+  'read-only': '只读',
 };
 
 function MemberNote({
@@ -687,6 +688,7 @@ export function MatterDrawer({
                   <option value="full-access">{isEn ? 'Full access' : '完全访问'}</option>
                   <option value="auto">{isEn ? 'Auto' : '自动模式'}</option>
                   <option value="ask">{isEn ? 'Ask approval' : '请求批准'}</option>
+                  <option value="read-only">{isEn ? 'Read only' : '只读'}</option>
                 </select>
               </label>
               <div className="matter-policy-row">
@@ -918,6 +920,7 @@ export function MatterDrawer({
                             <option value="full-access">完全访问</option>
                             <option value="auto">自动模式</option>
                             <option value="ask">请求批准</option>
+                            <option value="read-only">只读</option>
                           </select>
                         </label>
                         <div className="matter-policy-row">

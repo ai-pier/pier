@@ -17,6 +17,8 @@ import {
   type SessionVisibility,
 } from '@ai-pier/core';
 import { resolveAndFormatMentions } from '../mentions.ts';
+import { normalizeSessionReference } from '../permission-defaults.ts';
+import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import { replySettingsSchema, sessionMentionsSchema } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -33,8 +35,19 @@ export function registerCreateRoutes(
     localCreation,
     applyCreatePromptContributors,
     notifySessionCreated,
+    trustedCallers,
+    extensionHost,
+    permissionDefaultResolvers,
+    workspacePermissionSettings,
+    app,
   }: ServerContext,
 ) {
+  const permissionDeps = createPermissionResolutionDeps({
+    extensionHost,
+    permissionDefaultResolvers,
+    workspacePermissionSettings,
+    app,
+  });
   api.post<{
     Body: {
       agent: Agent;
@@ -49,6 +62,8 @@ export function registerCreateRoutes(
       visibility?: SessionVisibility;
       ephemeral?: boolean;
       delegatedOwnerId?: string;
+      callerSessionId?: string;
+      supervisorSessionId?: string;
     };
   }>(
     '/sessions',
@@ -72,6 +87,8 @@ export function registerCreateRoutes(
             visibility: { type: 'string', enum: [...sessionVisibilities] },
             ephemeral: { type: 'boolean' },
             delegatedOwnerId: { type: 'string', minLength: 1, maxLength: 256, pattern: '\\S' },
+            callerSessionId: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
+            supervisorSessionId: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
             pluginData: { type: 'object', additionalProperties: true },
           },
         },
@@ -88,13 +105,29 @@ export function registerCreateRoutes(
         visibility,
         ephemeral,
         delegatedOwnerId,
+        callerSessionId,
+        supervisorSessionId,
         ...rest
       } = req.body as typeof req.body & {
         pluginData?: Record<string, unknown>;
       };
+      const trustedCaller = trustedCallers.get(req as object);
+      const chainCallerSessionId =
+        normalizeSessionReference(callerSessionId) ??
+        normalizeSessionReference(trustedCaller?.sessionId);
+      const chainSupervisorSessionId = normalizeSessionReference(supervisorSessionId);
+      const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
+        agent: rest.agent,
+        cwd: rest.cwd,
+        requestId: rest.requestId,
+        settings: rest.settings,
+        ...(chainCallerSessionId && { callerSessionId: chainCallerSessionId }),
+        ...(chainSupervisorSessionId && { supervisorSessionId: chainSupervisorSessionId }),
+        ...(pluginData && { pluginData }),
+      });
       const trimmedMaxMode = maxPermissionMode?.trim() || undefined;
       let effectiveMaxMode = trimmedMaxMode;
-      let effectiveSettings = rest.settings;
+      let effectiveSettings = resolvedSettings;
       if (trimmedMaxMode) {
         if (
           rest.settings?.permissionMode &&
@@ -110,14 +143,18 @@ export function registerCreateRoutes(
         const resolvedCeiling =
           resolvePermissionModeForCeiling(trimmedMaxMode, availableModes) ?? trimmedMaxMode;
         effectiveMaxMode = resolvedCeiling;
-        if (!rest.settings?.permissionMode) {
-          effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
+        const resolvedMode = resolvedSettings?.permissionMode;
+        if (!resolvedMode) {
+          effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
+        } else if (!isPermissionModeWithinCeiling(resolvedMode, resolvedCeiling)) {
+          effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
         } else if (
+          rest.settings?.permissionMode &&
           availableModes.length > 0 &&
           !availableModes.some((mode) => mode.id === rest.settings!.permissionMode) &&
           isReadOnlyPermissionMode(rest.settings.permissionMode)
         ) {
-          effectiveSettings = { ...rest.settings, permissionMode: resolvedCeiling };
+          effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
         }
       }
       const resolveLocalMentions = async (receiverHasMcp: boolean) =>

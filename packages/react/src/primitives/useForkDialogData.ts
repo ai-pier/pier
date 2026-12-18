@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   nativeProviderId,
+  providerAllowsAgent,
   type Detail,
   type PermissionMode,
   type ProviderProfile,
@@ -113,9 +114,10 @@ export function useForkDialogData(input: {
   const compatibleProviders = useMemo(() => {
     const list = providers.filter(
       (profile) =>
-        profile.mode === 'native' ||
-        !supportedWireApis?.length ||
-        (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi)),
+        (profile.mode === 'native' ||
+          !supportedWireApis?.length ||
+          (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi))) &&
+        providerAllowsAgent(profile, agent),
     );
     if (!list.some((p) => p.id === nativeProviderId)) {
       list.unshift({
@@ -126,7 +128,7 @@ export function useForkDialogData(input: {
       });
     }
     return list;
-  }, [providers, supportedWireApis, isEn]);
+  }, [providers, supportedWireApis, isEn, agent]);
 
   const effectiveProviderId =
     providerId && compatibleProviders.some((p) => p.id === providerId)

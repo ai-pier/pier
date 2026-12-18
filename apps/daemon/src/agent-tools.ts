@@ -57,6 +57,8 @@ export const agentToolInputs = {
   workspace_session_create: collaborativeCreationSchema.extend({
     deviceId: z.string().min(1).max(128),
     mentions: mentionsSchema,
+    callerSessionId: z.string().min(1).max(200).optional(),
+    supervisorSessionId: z.string().min(1).max(200).optional(),
     pluginData: z.record(z.string(), z.unknown()).optional(),
   }),
   sessions_find: z.strictObject({

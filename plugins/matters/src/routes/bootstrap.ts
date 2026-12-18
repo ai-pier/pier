@@ -5,7 +5,6 @@ import {
   agentIdPattern,
   pierMcpAccessModes,
   providerIdPattern,
-  resolveInheritedPermissionMode,
   type Agent,
   type PierMcpAccess,
   type ReplySettings,
@@ -31,7 +30,6 @@ export function registerBootstrapRoute(
     assertMatterAccess,
     assertNoMatterGrant,
     resolveCreationOwner,
-    permissionModesForInheritance,
     resolvePierMcp,
   }: MatterRouteContext,
 ) {
@@ -259,14 +257,8 @@ export function registerBootstrapRoute(
           ...(effort !== undefined && { effort }),
           ...(permissionMode !== undefined && { permissionMode }),
         };
-        if (!mergedSettings.permissionMode && policy?.defaultPermissionMode) {
-          const targetPermissionModes = await permissionModesForInheritance(targetAgent, deviceId);
-          const inherited = resolveInheritedPermissionMode(
-            policy.defaultPermissionMode,
-            targetPermissionModes,
-          );
-          if (inherited) mergedSettings.permissionMode = inherited;
-        }
+        // The matter policy tier is contributed through the generic permission
+        // resolver during host.createSession and mapped to the target runtime.
         const effectivePierMcp = await resolvePierMcp(pierMcp, targetAgent, deviceId);
         launchTarget = {
           agent: targetAgent,

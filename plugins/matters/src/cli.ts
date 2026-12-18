@@ -224,6 +224,45 @@ export function registerCli(ctx: PierPluginCliContext) {
         ),
     );
   matterCommand
+    .command('update <matterId>')
+    .description('更新已有事项的默认权限策略等字段')
+    .addOption(
+      new Option(
+        '--permission-mode <mode>',
+        '事项默认权限档位（full-access / auto / ask / read-only，按目标运行时对称映射）',
+      ).choices([...matterDefaultPermissionModes]),
+    )
+    .option('--clear-permission-mode', '清除事项默认权限档位，改为继承父事项或工作区默认')
+    .option('--summary <text>', '更新事项背景与目标说明')
+    .action(
+      async (
+        matterId: string,
+        opts: {
+          permissionMode?: MatterDefaultPermissionMode;
+          clearPermissionMode?: boolean;
+          summary?: string;
+        },
+      ) => {
+        if (opts.permissionMode && opts.clearPermissionMode) {
+          throw new InvalidArgumentError(
+            '--permission-mode 与 --clear-permission-mode 不能同时使用',
+          );
+        }
+        const policy: MatterPolicyInput = {};
+        if (opts.permissionMode) policy.defaultPermissionMode = opts.permissionMode;
+        if (opts.clearPermissionMode) policy.defaultPermissionMode = null;
+        if (opts.summary === undefined && Object.keys(policy).length === 0) {
+          throw new InvalidArgumentError('请至少指定一个更新项，例如 --permission-mode <mode>。');
+        }
+        output(
+          await client().updateMatter(matterId, {
+            ...(opts.summary !== undefined && { summary: opts.summary }),
+            ...(Object.keys(policy).length > 0 && { policy }),
+          }),
+        );
+      },
+    );
+  matterCommand
     .command('show <matterId>')
     .description('查看事项上下文、继承记忆、成员会话与托管进度')
     .option('--session <sessionId>', '可选聚焦会话 ID')

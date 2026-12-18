@@ -9,6 +9,7 @@ import {
   pluginToolNamePattern,
   type CallDevicePluginOptions,
   type ConsumedPluginStreamTicket,
+  type DefaultPermissionModeResolver,
   type IssuedPluginStreamTicket,
   type ListDevicesOptions,
   type OpenDeviceStreamOptions,
@@ -159,6 +160,10 @@ export type PluginServerHost = Omit<
 
 export interface PluginHostBindings {
   registerSessionCreationHook(pluginId: string, hook: SessionCreationHook): void;
+  registerDefaultPermissionModeResolver(
+    pluginId: string,
+    resolver: DefaultPermissionModeResolver,
+  ): void;
   createSession(
     pluginId: string,
     input: Parameters<PierPluginServerHost['createSession']>[0],
@@ -308,6 +313,9 @@ export function pluginServer(
             },
             registerSessionCreationHook(hook) {
               bindings.registerSessionCreationHook(id, hook);
+            },
+            registerDefaultPermissionModeResolver(resolver) {
+              bindings.registerDefaultPermissionModeResolver(id, resolver);
             },
             createSession(input) {
               return bindings.createSession(id, input);

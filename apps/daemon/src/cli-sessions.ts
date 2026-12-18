@@ -113,7 +113,9 @@ export function registerSessionsCommands(cli: CliContext) {
 
   program
     .command('create')
-    .description('新建原生或代理通道 Agent 会话（支持本机及跨设备）')
+    .description(
+      '新建原生或代理通道 Agent 会话（支持本机及跨设备）；未显式指定权限档位时，按调用会话、通用插件策略、工作区默认与运行时原生默认的顺序继承，不会越权',
+    )
     .requiredOption('--agent <agent>', '目标运行时 ID（如 codex、claude）', (id) => {
       if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
       return id;
@@ -123,7 +125,10 @@ export function registerSessionsCommands(cli: CliContext) {
     .option('--provider <id>', '模型通道 ID（native 或自定义/扩展网关 ID）')
     .option('--model <model>', '可选模型名称')
     .option('--effort <effort>', '可选思考深度')
-    .option('--permission-mode <mode>', '可选权限模式')
+    .option(
+      '--permission-mode <mode>',
+      '显式权限档位；省略时依次继承调用会话（PIER_SESSION_ID）、通用插件策略与工作区默认档位，并按目标运行时能力对称映射',
+    )
     .addOption(
       new Option('--mcp <mode>', '接入 Pier MCP 访问模式').choices([...pierMcpAccessModes]),
     )
@@ -169,6 +174,9 @@ export function registerSessionsCommands(cli: CliContext) {
               }
             : undefined;
         console.error('operationId=' + requestId);
+        // When this CLI itself runs inside a Pier agent session, inherit that
+        // session's effective permission tier through the shared creation chain.
+        const callerSessionId = process.env.PIER_SESSION_ID?.trim() || undefined;
         if (options.device) {
           output(
             await client().createWorkspaceSession({
@@ -180,6 +188,7 @@ export function registerSessionsCommands(cli: CliContext) {
               pierMcp: options.mcp ?? 'read-write',
               ...(settings && { settings }),
               ...(options.mention.length && { mentions: options.mention }),
+              ...(callerSessionId && { callerSessionId }),
             }),
           );
           return;
@@ -189,6 +198,7 @@ export function registerSessionsCommands(cli: CliContext) {
             ...(settings && { settings }),
             ...(options.mention.length && { mentions: options.mention }),
             ...(options.mcp && { pierMcp: options.mcp }),
+            ...(callerSessionId && { callerSessionId }),
           }),
         );
       },

@@ -1,0 +1,59 @@
+import { PierError } from '@ai-pier/core';
+import type { FastifyInstance } from 'fastify';
+import {
+  parseWorkspaceDispatchPermissionModeOption,
+  workspaceDispatchPermissionModeOptions,
+} from '../permission-defaults.ts';
+import type { ServerContext } from '../server.ts';
+
+export interface WorkspacePermissionDefaultResponse {
+  defaultDispatchPermissionMode: (typeof workspaceDispatchPermissionModeOptions)[number] | null;
+}
+
+export function registerWorkspaceSettingsRoutes(
+  api: FastifyInstance,
+  { requireAdmin, workspacePermissionSettings }: ServerContext,
+) {
+  const read = (): WorkspacePermissionDefaultResponse => ({
+    defaultDispatchPermissionMode:
+      workspacePermissionSettings.getDefaultDispatchPermissionMode() ?? null,
+  });
+
+  api.get('/workspace/permission-default', async (req) => {
+    requireAdmin(req);
+    return read();
+  });
+
+  api.put<{ Body: { defaultDispatchPermissionMode?: unknown } }>(
+    '/workspace/permission-default',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            defaultDispatchPermissionMode: {
+              type: 'string',
+              enum: [...workspaceDispatchPermissionModeOptions],
+            },
+          },
+        },
+      },
+    },
+    async (req): Promise<WorkspacePermissionDefaultResponse> => {
+      requireAdmin(req);
+      const parsed = parseWorkspaceDispatchPermissionModeOption(
+        req.body?.defaultDispatchPermissionMode,
+      );
+      if (parsed === undefined) {
+        throw new PierError(
+          'invalid_request',
+          '工作区默认权限档位无效，可选 full-access / auto / ask / read-only / unset。',
+          400,
+        );
+      }
+      workspacePermissionSettings.setDefaultDispatchPermissionMode(parsed ?? null);
+      return read();
+    },
+  );
+}

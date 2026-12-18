@@ -32,6 +32,7 @@ import { SessionThreadPane, type DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
+import { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 
 function PluginWorkspaceViewOutlet({
   viewKey,
@@ -92,6 +93,7 @@ export function Workspace({
   const toggleTheme = onToggleTheme;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
+  const workspacePermission = useWorkspacePermissionDefault(api);
   const lifecycle = useMemo(
     () => createPierLifecycle(api, cache, { scope: pierCacheScope }),
     [api, cache],
@@ -392,6 +394,7 @@ export function Workspace({
                   history.state?.fromWorkspace ? history.back() : selectView('console')
                 }
                 onOpenPlugins={() => selectView('plugins')}
+                workspacePermission={workspacePermission}
               />
             )}
 

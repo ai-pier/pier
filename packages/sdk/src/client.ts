@@ -51,6 +51,10 @@ export interface CreateSessionOptions {
   ephemeral?: boolean;
   /** Optional delegated principal ID for restricted read-only access (admin only on create). */
   delegatedOwnerId?: string;
+  /** Trusted calling session whose effective permission tier is inherited (CLI/MCP identity). */
+  callerSessionId?: string;
+  /** Supervising coordinator session for delegated children. */
+  supervisorSessionId?: string;
 }
 
 export interface ForkSessionOptions {
@@ -319,6 +323,8 @@ export class PierClient extends WorkspaceClient {
       visibility,
       ephemeral,
       delegatedOwnerId,
+      callerSessionId,
+      supervisorSessionId,
     } = creation;
     return this.request<Receipt>('/api/sessions', {
       method: 'POST',
@@ -336,6 +342,8 @@ export class PierClient extends WorkspaceClient {
         ...(visibility !== undefined && { visibility }),
         ...(ephemeral !== undefined && { ephemeral }),
         ...(delegatedOwnerId !== undefined && { delegatedOwnerId }),
+        ...(callerSessionId && { callerSessionId }),
+        ...(supervisorSessionId && { supervisorSessionId }),
         pluginData,
       }),
     });

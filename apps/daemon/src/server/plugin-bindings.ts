@@ -6,6 +6,8 @@ import type { PierPluginDeviceInfo, PluginWorkspaceRole } from '@ai-pier/core/pl
 import { type PluginHostBindings } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
 import { type HubPrincipal } from '../hub-policy.ts';
+import { normalizeSessionReference } from '../permission-defaults.ts';
+import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import type { ActivePluginWsEntry, ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
 import type { HostContext } from '../server.ts';
 export function createPluginBindings({
@@ -37,15 +39,27 @@ export function createPluginBindings({
   issuePluginStreamTicket,
   consumePluginStreamTicket,
   creationHooks,
+  permissionDefaultResolvers,
+  workspacePermissionSettings,
+  extensionHost,
   createPromptContributors,
   sendPromptContributors,
   applyCreatePromptContributors,
   notifySessionCreated,
   attentionProviders,
 }: HostContext) {
+  const permissionDeps = createPermissionResolutionDeps({
+    extensionHost,
+    permissionDefaultResolvers,
+    workspacePermissionSettings,
+    app,
+  });
   const pluginBindings: PluginHostBindings = {
     registerSessionCreationHook(pluginId, hook) {
       creationHooks.push({ pluginId, hook });
+    },
+    registerDefaultPermissionModeResolver(pluginId, resolve) {
+      permissionDefaultResolvers.push({ pluginId, resolve });
     },
     getTrustedCallerSession(request) {
       return trustedCallers.get(request as object);
@@ -60,9 +74,23 @@ export function createPluginBindings({
       const restricted = input.restrictedMcp || !!trustedCaller;
       if (restricted && isTargetRemote)
         throw new PierError('forbidden', '受限插件会话只能在本机创建。', 403);
+      const callerSessionId =
+        normalizeSessionReference(input.callerSessionId) ??
+        normalizeSessionReference(trustedCaller?.sessionId);
+      const supervisorSessionId = normalizeSessionReference(input.supervisorSessionId);
+      const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
+        agent: input.agent,
+        cwd: input.cwd,
+        deviceId: input.deviceId,
+        requestId: input.requestId,
+        settings: input.settings,
+        ...(callerSessionId && { callerSessionId }),
+        ...(supervisorSessionId && { supervisorSessionId }),
+        ...(input.pluginData && { pluginData: input.pluginData }),
+      });
       if (
         trustedCaller?.access === 'read' &&
-        !isReadOnlyPermissionMode(input.settings?.permissionMode)
+        !isReadOnlyPermissionMode(resolvedSettings?.permissionMode)
       ) {
         throw new PierError('forbidden', '只读会话凭据不允许创建可写会话。', 403);
       }
@@ -88,7 +116,7 @@ export function createPluginBindings({
       const restrictedAccess: PierMcpAccess | undefined = restricted
         ? input.pierMcp === 'read' ||
           trustedCaller?.access === 'read' ||
-          isReadOnlyPermissionMode(input.settings?.permissionMode)
+          isReadOnlyPermissionMode(resolvedSettings?.permissionMode)
           ? 'read'
           : 'read-write'
         : input.pierMcp;
@@ -99,7 +127,7 @@ export function createPluginBindings({
         requestId: input.requestId,
         ...(restrictedAccess && { pierMcp: restrictedAccess }),
         ...(restricted && { restrictedPluginId: pluginId }),
-        ...(input.settings && { settings: input.settings }),
+        ...(resolvedSettings && { settings: resolvedSettings }),
       };
       const receipt = isTargetRemote
         ? await (async () => {
@@ -120,10 +148,10 @@ export function createPluginBindings({
             providerStore,
           );
       if (receipt.sessionId) {
-        if (isTargetRemote && input.settings?.permissionMode) {
+        if (isTargetRemote && resolvedSettings?.permissionMode) {
           await journal.rememberSessionPermissionMode(
             receipt.sessionId,
-            input.settings.permissionMode,
+            resolvedSettings.permissionMode,
           );
         }
         await notifySessionCreated({
@@ -414,10 +442,12 @@ export function createPluginBindings({
     },
     beginPluginRegistration(pluginId) {
       const hookCount = creationHooks.length;
+      const resolverCount = permissionDefaultResolvers.length;
       const createCount = createPromptContributors.length;
       const sendCount = sendPromptContributors.length;
       return () => {
         creationHooks.length = hookCount;
+        permissionDefaultResolvers.length = resolverCount;
         createPromptContributors.length = Math.min(createPromptContributors.length, createCount);
         sendPromptContributors.length = Math.min(sendPromptContributors.length, sendCount);
         for (let i = extensionRouteRegistrations.length - 1; i >= 0; i--) {

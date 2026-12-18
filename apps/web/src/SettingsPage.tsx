@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode, useEditorMarkdown, useSendMode } from './orchestration.ts';
+import type { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 
 interface SettingChoice {
   value: string;
@@ -49,6 +50,7 @@ export function SettingsPage({
   onToggleTheme,
   onBack,
   onOpenPlugins,
+  workspacePermission,
 }: {
   sendMode: ReturnType<typeof useSendMode>;
   editorMarkdown: ReturnType<typeof useEditorMarkdown>;
@@ -56,6 +58,7 @@ export function SettingsPage({
   onToggleTheme(): void;
   onBack(): void;
   onOpenPlugins?: () => void;
+  workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
 }) {
   const { pick } = useLocale();
   const [section, setSection] = useState('general');
@@ -111,6 +114,61 @@ export function SettingsPage({
         },
       ],
     },
+    ...(workspacePermission
+      ? [
+          {
+            id: 'workspace',
+            icon: 'settings' as const,
+            name: pick('工作区', 'Workspace'),
+            groups: [
+              {
+                id: 'permission-default',
+                title: pick('默认派发权限', 'Default dispatch permission'),
+                items: [
+                  {
+                    id: 'workspace-permission-default',
+                    kind: 'radio' as const,
+                    title: pick('工作区默认权限档位', 'Workspace default permission tier'),
+                    description: pick(
+                      '新建会话未显式指定权限、且调用会话与通用插件策略均未给出档位时使用；会按目标运行时能力对称映射，不会越权。',
+                      'Used when a new session has no explicit mode and neither the caller session nor a plugin policy supplies one; mapped to the target runtime without escalation.',
+                    ),
+                    keywords: 'permission 权限 档位 默认 派发 full-access auto ask read-only 只读',
+                    choices: [
+                      {
+                        value: '',
+                        label: pick('跟随运行时默认', 'Runtime default'),
+                        select: () => workspacePermission.select(''),
+                      },
+                      {
+                        value: 'full-access',
+                        label: pick('完全访问', 'Full access'),
+                        select: () => workspacePermission.select('full-access'),
+                      },
+                      {
+                        value: 'auto',
+                        label: pick('自动模式', 'Auto'),
+                        select: () => workspacePermission.select('auto'),
+                      },
+                      {
+                        value: 'ask',
+                        label: pick('请求批准', 'Ask approval'),
+                        select: () => workspacePermission.select('ask'),
+                      },
+                      {
+                        value: 'read-only',
+                        label: pick('只读', 'Read only'),
+                        select: () => workspacePermission.select('read-only'),
+                      },
+                    ],
+                    selected: workspacePermission.mode ?? '',
+                  },
+                ],
+              },
+            ],
+          },
+        ]
+      : []),
     {
       id: 'appearance',
       icon: 'sun',

@@ -10,6 +10,8 @@ import type { PierService } from '@ai-pier/core/service';
 import { resolveAndFormatMentions } from '../mentions.ts';
 import { FederatedService } from '../federated-service.ts';
 import { resolveSessionOwner } from '../hub-policy.ts';
+import { normalizeSessionReference } from '../permission-defaults.ts';
+import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import { params } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -27,6 +29,7 @@ export function registerWorkspaceRoutes(
     detailForRequest,
     shareGrants,
     principals,
+    trustedCallers,
     isDelegatedReadOnlyOwner,
     filterCatalogForPrincipal,
     authorizePrincipalSession,
@@ -34,8 +37,18 @@ export function registerWorkspaceRoutes(
     applyCreatePromptContributors,
     notifySessionCreated,
     maintenanceListeners,
+    extensionHost,
+    permissionDefaultResolvers,
+    workspacePermissionSettings,
+    app,
   }: ServerContext,
 ) {
+  const permissionDeps = createPermissionResolutionDeps({
+    extensionHost,
+    permissionDefaultResolvers,
+    workspacePermissionSettings,
+    app,
+  });
   eventRoutes(
     api,
     events,
@@ -198,7 +211,29 @@ export function registerWorkspaceRoutes(
     if (!parsed.success) throw new PierError('invalid_request', '新会话请求无效。', 400);
     if (await hub?.store.joined())
       throw new PierError('workspace_requires_center', '请通过汇总中心新建会话。', 409);
-    const { deviceId, mentions, pluginData, ...creation } = parsed.data;
+    const {
+      deviceId,
+      mentions,
+      pluginData,
+      callerSessionId: bodyCallerSessionId,
+      supervisorSessionId: bodySupervisorSessionId,
+      ...creation
+    } = parsed.data;
+    const trustedCaller = trustedCallers.get(req as object);
+    const chainCallerSessionId =
+      normalizeSessionReference(bodyCallerSessionId) ??
+      normalizeSessionReference(trustedCaller?.sessionId);
+    const chainSupervisorSessionId = normalizeSessionReference(bodySupervisorSessionId);
+    const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
+      agent: creation.agent,
+      cwd: creation.cwd,
+      deviceId,
+      requestId: creation.requestId,
+      settings: creation.settings,
+      ...(chainCallerSessionId && { callerSessionId: chainCallerSessionId }),
+      ...(chainSupervisorSessionId && { supervisorSessionId: chainSupervisorSessionId }),
+      ...(pluginData && { pluginData }),
+    });
     const principal = principals.get(req);
     if (principal?.role === 'user') {
       const target = await hub?.store.get(deviceId);
@@ -248,6 +283,7 @@ export function registerWorkspaceRoutes(
     }
     const effectiveCreation = {
       ...creation,
+      ...(resolvedSettings && { settings: resolvedSettings }),
       ...(restricted ?? {}),
       text: finalText,
     };

@@ -1,6 +1,11 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { nativeProviderId, type Detail, type ProviderProfile } from '@ai-pier/core';
+import {
+  nativeProviderId,
+  providerAllowsAgent,
+  type Detail,
+  type ProviderProfile,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { agentName } from './environment.ts';
 
@@ -75,8 +80,9 @@ export function useReplyRuntimes(client: PierClient, detail: Detail, offline: bo
     if (!canSwitchProvider || !supportedWireApis?.length) return [];
     const list = (providersQuery.data ?? []).filter(
       (profile) =>
-        profile.mode === 'native' ||
-        (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi)),
+        (profile.mode === 'native' ||
+          (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi))) &&
+        providerAllowsAgent(profile, detail.session.agent),
     );
     if (!list.some((p) => p.id === currentProviderId)) {
       list.unshift({
@@ -87,7 +93,13 @@ export function useReplyRuntimes(client: PierClient, detail: Detail, offline: bo
       });
     }
     return list;
-  }, [canSwitchProvider, supportedWireApis, providersQuery.data, currentProviderId]);
+  }, [
+    canSwitchProvider,
+    supportedWireApis,
+    providersQuery.data,
+    currentProviderId,
+    detail.session.agent,
+  ]);
   const currentProvider =
     compatibleProviders.find((p) => p.id === currentProviderId) ??
     ({

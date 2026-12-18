@@ -6,14 +6,21 @@ import {
   type PierMcpAccess,
   type ReplySettings,
 } from '@ai-pier/core';
-import type { HumanSendLifecycleEvent, SessionCreationHook } from '@ai-pier/core/plugin';
+import type {
+  DefaultPermissionModeResolver,
+  HumanSendLifecycleEvent,
+  SessionCreationHook,
+} from '@ai-pier/core/plugin';
+import { WorkspacePermissionSettingsStore } from '../permission-defaults.ts';
 import type { StreamContext } from '../server.ts';
 export function createSessionHooks({
   service,
   app,
   principals,
+  journal,
   isInternalAgentToolRequest,
 }: StreamContext) {
+  const workspacePermissionSettings = new WorkspacePermissionSettingsStore(journal.directory);
   const humanSendListeners = new Set<(sessionId: string) => void>();
   const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
   function emitHumanSend(event: HumanSendLifecycleEvent) {
@@ -40,6 +47,10 @@ export function createSessionHooks({
     }) => void | Promise<void>
   >();
   const creationHooks: Array<{ pluginId: string; hook: SessionCreationHook }> = [];
+  const permissionDefaultResolvers: Array<{
+    pluginId: string;
+    resolve: DefaultPermissionModeResolver;
+  }> = [];
   function localCreation(
     req: FastifyRequest,
     input: {
@@ -187,6 +198,8 @@ export function createSessionHooks({
     emitHumanSend,
     sessionCreatedListeners,
     creationHooks,
+    permissionDefaultResolvers,
+    workspacePermissionSettings,
     localCreation,
     createPromptContributors,
     sendPromptContributors,
