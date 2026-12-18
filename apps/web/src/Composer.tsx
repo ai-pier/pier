@@ -11,6 +11,7 @@ import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
+import { ReadOnlyRecoveryActions } from './ReadOnlyRecoveryActions.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
@@ -213,6 +214,19 @@ export function Composer(props: ComposerProps) {
                     上次使用 · {detail.lastReplyModel}
                   </span>
                 )}
+                <ReadOnlyRecoveryActions
+                  detail={detail}
+                  offline={offline}
+                  canSwitchProvider={canSwitchProvider}
+                  providers={compatibleProviders}
+                  currentProviderId={currentProviderId}
+                  runtimes={availableRuntimes}
+                  permissionMode={
+                    draft.settings?.permissionMode ?? detail.replySelection?.permissionMode
+                  }
+                  onSelectProvider={setForkTarget}
+                  onSwitchRuntime={onSwitchRuntime}
+                />
               </div>
             )
           ) : (
@@ -519,10 +533,14 @@ export function Composer(props: ComposerProps) {
           targetProvider={forkTarget}
           initialPrompt={draft.text}
           close={() => setForkTarget(null)}
-          onArmComposer={(plan) => {
-            setPendingFork(plan);
-            setForkError('');
-          }}
+          onArmComposer={
+            readOnly
+              ? undefined
+              : (plan) => {
+                  setPendingFork(plan);
+                  setForkError('');
+                }
+          }
         />
       )}
     </>

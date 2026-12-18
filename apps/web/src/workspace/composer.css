@@ -1,3 +1,36 @@
+/* Recovery actions wrap independently of the read-only notice on narrow screens. */
+.readonly-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.readonly-recovery-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+.readonly-recovery-action select {
+  min-width: 0;
+  max-width: 180px;
+  flex: 1;
+  border: 0;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font: inherit;
+}
+
 /* Composer */
 .composer {
   flex-shrink: 0;
