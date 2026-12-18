@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect } from 'react';
+import { useMemo, useRef, useState, useEffect } from 'react';
 import {
   agentName,
   isAttentionSession,
@@ -31,6 +31,26 @@ const unpartitioned = {
   groups: false,
   suppressStandalone: false,
 };
+
+// Plugin partitions build fresh sets on every catalog pass. Return the
+// previous set reference when membership is unchanged so memoized rows skip
+// re-rendering on high-frequency activity patches that do not move attention.
+function useStableIdSet(next: ReadonlySet<string>): ReadonlySet<string> {
+  const ref = useRef<ReadonlySet<string>>(next);
+  const previous = ref.current;
+  if (previous !== next && previous.size === next.size) {
+    let same = true;
+    for (const id of next) {
+      if (!previous.has(id)) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return previous;
+  }
+  ref.current = next;
+  return next;
+}
 
 export function useSidebarModel(
   { locale = 'zh', forcedTriage, onClearForcedTriage }: PierSessionSidebarProps,
@@ -84,24 +104,31 @@ export function useSidebarModel(
     [sessions, host, version, hasActiveFilter],
   );
 
+  const attentionSet = useStableIdSet(partition.attention);
+
   const isSessionAttention = (s: Session) =>
     isAttentionSession(s, dismissals) || partition.attention.has(s.id);
 
-  const attentionCount = useMemo(
-    () => sessions.filter((s) => isSessionAttention(s)).length,
-    [sessions, dismissals, partition.attention],
-  );
-  const dismissedCount = useMemo(
-    () =>
-      sessions.filter(
-        (s) =>
-          !isEffectivelyArchived(s) &&
-          isRecentFailedSession(s) &&
-          isSessionAttentionDismissed(s, dismissals),
-      ).length,
-    [sessions, dismissals],
-  );
-  const runningCount = useMemo(() => sessions.filter(isRunningSession).length, [sessions]);
+  // Three counters in one O(n) pass; each predicate is unchanged from the
+  // previous separate filters.
+  const counts = useMemo(() => {
+    let attention = 0;
+    let dismissed = 0;
+    let running = 0;
+    for (const s of sessions) {
+      if (isAttentionSession(s, dismissals) || attentionSet.has(s.id)) attention += 1;
+      if (isRunningSession(s)) running += 1;
+      if (
+        !isEffectivelyArchived(s) &&
+        isRecentFailedSession(s) &&
+        isSessionAttentionDismissed(s, dismissals)
+      ) {
+        dismissed += 1;
+      }
+    }
+    return { attentionCount: attention, dismissedCount: dismissed, runningCount: running };
+  }, [sessions, dismissals, attentionSet]);
+  const { attentionCount, dismissedCount, runningCount } = counts;
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -137,19 +164,21 @@ export function useSidebarModel(
   );
 
   const partitioned = groupMode === 'none' && partition.groups;
-  const hostFiltered = useMemo(
-    () => (partitioned ? filtered.filter((s) => !partition.hidden.has(s.id)) : filtered),
-    [partitioned, filtered, partition.hidden],
-  );
-  const standaloneActive = useMemo(
-    () => hostFiltered.filter((s) => !isEffectivelyArchived(s)),
-    [hostFiltered],
-  );
-  const archivedItems = useMemo(
-    () =>
-      partitioned && partition.suppressStandalone ? [] : hostFiltered.filter(isEffectivelyArchived),
-    [partitioned, partition.suppressStandalone, hostFiltered],
-  );
+  // Hidden/active/archived split in a single pass over the filtered list.
+  const { standaloneActive, archivedItems } = useMemo(() => {
+    const active: Session[] = [];
+    const archived: Session[] = [];
+    const suppressArchived = partitioned && partition.suppressStandalone;
+    for (const s of filtered) {
+      if (partitioned && partition.hidden.has(s.id)) continue;
+      if (isEffectivelyArchived(s)) {
+        if (!suppressArchived) archived.push(s);
+      } else {
+        active.push(s);
+      }
+    }
+    return { standaloneActive: active, archivedItems: archived };
+  }, [filtered, partitioned, partition.hidden, partition.suppressStandalone]);
 
   const groups = useMemo(() => {
     if (groupMode === 'none') {
@@ -195,6 +224,7 @@ export function useSidebarModel(
     sourceNames,
     hasActiveFilter,
     partition,
+    attentionSet,
     partitioned,
     standaloneActive,
     archivedItems,
