@@ -13,6 +13,11 @@ import type {
 } from './index.ts';
 import type { ActivePlan } from './timeline.ts';
 import type {
+  ExternalSessionOwnershipSnapshot,
+  NativeOwnershipCandidate,
+  NativeSessionRef,
+} from './session-ownership.ts';
+import type {
   ReplySettings,
   ReplyImage,
   ReplyModels,
@@ -170,6 +175,12 @@ export interface ForkAdapterOptions {
   onStream?: (nativeId: string, update: NativeStreamUpdate) => void;
 }
 export interface Adapter {
+  /** Pure storage identity: never resume, launch or materialize conversation history. */
+  nativeSessionRef?(nativeId: string): NativeSessionRef | Promise<NativeSessionRef>;
+  /** Cold identity inventory. The host supplies source identity and owns durable claims. */
+  externalSessionOwnership?(input: {
+    candidates: readonly NativeOwnershipCandidate[];
+  }): Promise<ExternalSessionOwnershipSnapshot>;
   readonly supportsTurnDelivery?: boolean;
   readonly supportsPierMcp?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];

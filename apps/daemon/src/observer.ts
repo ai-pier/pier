@@ -33,6 +33,10 @@ export class NativeObserver {
     this.service = service;
     this.log = log;
     this.interval = interval;
+    this.store.configureSessionPublicationPolicy?.(
+      (id, cwd) => !!parseRemote(id) || this.service.visibleRecord(id, cwd),
+      () => this.service.ownershipGeneration,
+    );
   }
   start() {
     this.observing = this.service.observe(
@@ -96,8 +100,8 @@ export class NativeObserver {
   }
   private async recordText(id: string, sample: NativeLiveText) {
     try {
-      let source = await this.store.trackedScope(id);
-      if (!source) {
+      let source: Pick<Session, 'id' | 'cwd' | 'agent'> | undefined;
+      {
         let read = this.scopeReads.get(id);
         if (!read) {
           read = this.service
@@ -151,6 +155,12 @@ export class NativeObserver {
     const locked = await this.store.withCollectorLock(async () => {
       const hints = new Set(this.hints);
       this.hints.clear();
+      // Ownership inventory is a publication fence, not a later catalog clean-up.
+      // Native candidates must be enumerated before fresh claimant facts are committed.
+      if (this.service.ownershipEnabled) {
+        const work = await this.store.catalogWork();
+        await this.publishCatalog(work);
+      }
       // Known sessions can be refreshed without waiting for a full cross-source catalog.
       // A slow or disconnected source must not delay a different session's message hint.
       await this.store.publishNative();
@@ -170,33 +180,8 @@ export class NativeObserver {
       const now = Date.now();
       const reconcile =
         work.requested > work.completed || now - work.reconciledAt >= catalogReconciliationInterval;
-      if (reconcile || now >= this.catalogDue || hasUnknownHint) {
-        const mode = reconcile ? 'reconcile' : 'indexed';
-        const started = performance.now();
-        const list = await this.service.localList(mode);
-        this.catalogDue = Date.now() + this.interval;
-        for (const issue of list.issues)
-          this.log.debug(
-            { agent: issue.agent, code: issue.code },
-            'pier.events.source_unavailable',
-          );
-        await this.store.catalog(
-          list,
-          (id, cwd) => this.service.visibleRecord(id, cwd),
-          this.service.agents,
-          { mode, request: work.requested },
-        );
-        this.log.debug(
-          {
-            mode,
-            durationMs: Math.round(performance.now() - started),
-            sessions: list.sessions.length,
-            issues: list.issues.length,
-            requested: work.requested,
-          },
-          'pier.catalog.publish',
-        );
-      }
+      if (!this.service.ownershipEnabled && (reconcile || now >= this.catalogDue || hasUnknownHint))
+        await this.publishCatalog(work);
       // Catalog discovery may have made queued transitions for a new session publishable.
       await this.store.publishNative();
       const pending = new Set(
@@ -212,6 +197,37 @@ export class NativeObserver {
     if (!locked.acquired) {
       this.catalogDue = Date.now() + this.interval;
     }
+  }
+  private async publishCatalog(work: {
+    requested: number;
+    completed: number;
+    reconciledAt: number;
+  }) {
+    const reconcile =
+      work.requested > work.completed ||
+      Date.now() - work.reconciledAt >= catalogReconciliationInterval;
+    const mode = reconcile ? 'reconcile' : 'indexed';
+    const started = performance.now();
+    const list = await this.service.localList(mode);
+    this.catalogDue = Date.now() + this.interval;
+    for (const issue of list.issues)
+      this.log.debug({ agent: issue.agent, code: issue.code }, 'pier.events.source_unavailable');
+    await this.store.catalog(
+      list,
+      (id, cwd) => this.service.visibleRecord(id, cwd),
+      this.service.agents,
+      { mode, request: work.requested },
+    );
+    this.log.debug(
+      {
+        mode,
+        durationMs: Math.round(performance.now() - started),
+        sessions: list.sessions.length,
+        issues: list.issues.length,
+        requested: work.requested,
+      },
+      'pier.catalog.publish',
+    );
   }
   private async collectSession(id: string) {
     try {

@@ -108,6 +108,7 @@ export function eventRoutes(
               await reply.sse.send({ event: 'catalog', data: { revision } });
             }
           }
+          await service.refreshOwnershipLedger();
           for (const { cwd, event } of page.rows) {
             cursor = event.cursor;
             if (event.source === 'plugin') {

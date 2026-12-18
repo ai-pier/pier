@@ -11,6 +11,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./service": "./src/service.ts",
+    "./session-ownership": "./src/session-ownership.ts",
     "./timeline": "./src/timeline.ts",
     "./live": "./src/live.ts",
     "./local": "./src/local.ts",

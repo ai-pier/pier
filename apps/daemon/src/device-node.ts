@@ -1,4 +1,5 @@
 import { localNotice } from './upgrade-state.ts';
+import { canonicalEventRows } from './event-session-ownership.ts';
 import { type DeviceMaintenance } from '@ai-pier/core';
 import { channel } from 'node:diagnostics_channel';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
@@ -345,7 +346,7 @@ export class DeviceNode {
         this.cursor = reset;
         await this.store.saveEventCursor(hub.id, events.epoch, this.cursor);
       } else {
-        const rows = page.filter(
+        const rows = (await canonicalEventRows(this.service, page)).filter(
           (row) =>
             row.event.source !== 'plugin' && localSessionId.safeParse(row.event.sessionId).success,
         );

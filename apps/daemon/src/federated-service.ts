@@ -14,6 +14,7 @@ import {
   type Operation,
   type PermissionMode,
   type ProviderDefaults,
+  type PierServiceOptions,
   type ProviderProfile,
   type ProviderWireApi,
   type Receipt,
@@ -90,8 +91,9 @@ export class FederatedService extends PierService {
     visible: (session: { cwd: string }) => boolean,
     hub: DeviceHub,
     journal: JournalStoreInput,
+    options: PierServiceOptions = {},
   ) {
-    super(bindings, visible);
+    super(bindings, visible, options);
     this.hub = hub;
     this.journal = asJournalStorage(journal);
   }

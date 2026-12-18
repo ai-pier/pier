@@ -19,6 +19,7 @@ import { build } from 'esbuild';
 import { generateDtsBundle } from 'dts-bundle-generator';
 import { runNpm } from '../apps/daemon/src/npm-command.ts';
 import { buildHtmlRuntime } from '../packages/react/build-html-runtime.mjs';
+import { buildCorePackage } from './build-core.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const output = join(root, 'dist/packages');
@@ -213,75 +214,7 @@ await writeFile(
   ) + '\n',
 );
 
-const coreManifest = JSON.parse(await readFile(join(root, 'packages/core/package.json'), 'utf8'));
-const coreEntries = Object.fromEntries(
-  Object.entries(coreManifest.exports).map(([name, file]) => [
-    name === '.' ? 'index' : name.slice(2),
-    join(root, 'packages/core', file),
-  ]),
-);
-await build({
-  entryPoints: coreEntries,
-  outdir: join(core, 'dist'),
-  bundle: true,
-  splitting: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node24',
-});
-const coreTypes = join(core, 'types');
-run(
-  node,
-  [
-    join(root, 'node_modules/typescript/bin/tsc'),
-    '--declaration',
-    '--emitDeclarationOnly',
-    '--rewriteRelativeImportExtensions',
-    '--target',
-    'ES2023',
-    '--module',
-    'NodeNext',
-    '--strict',
-    '--skipLibCheck',
-    '--types',
-    'node',
-    '--rootDir',
-    join(root, 'packages/core/src'),
-    '--outDir',
-    coreTypes,
-    ...Object.values(coreEntries),
-  ],
-  root,
-);
-// TypeScript rewrites runtime imports, but keeps the original specifier in declarations.
-for (const name of await readdir(coreTypes)) {
-  const file = join(coreTypes, name);
-  const declaration = await readFile(file, 'utf8');
-  await writeFile(file, declaration.replace(/(from '\.\/[^']+)\.ts'/g, "$1.js'"));
-}
-await writeFile(
-  join(core, 'package.json'),
-  JSON.stringify(
-    {
-      name: coreManifest.name,
-      version,
-      license: 'MIT',
-      ...repoMeta('packages/core'),
-      description:
-        'Core session, timeline, live-stream, share, and RuntimeExtension v1 contracts for AI Pier',
-      type: 'module',
-      exports: Object.fromEntries(
-        Object.keys(coreEntries).map((entry) => [
-          entry === 'index' ? '.' : './' + entry,
-          { types: './types/' + entry + '.d.ts', import: './dist/' + entry + '.js' },
-        ]),
-      ),
-      engines: { node: '>=24.12' },
-    },
-    null,
-    2,
-  ) + '\n',
-);
+await buildCorePackage(root, core, version);
 
 const daemonManifest = JSON.parse(await readFile(join(root, 'apps/daemon/package.json'), 'utf8'));
 const hubDependencies = {

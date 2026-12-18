@@ -30,10 +30,14 @@ export class SessionDirectory {
   }
 
   async local(minimumRequest = 0) {
+    await this.service.initializeOwnership();
     const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(45_000)]);
     while (!signal.aborted) {
       const current = await this.events.catalogAfter(0);
-      if (current && current.completed >= minimumRequest) return this.scoped(current);
+      if (current && current.completed >= minimumRequest) {
+        await this.service.refreshOwnershipLedger();
+        return this.scoped(current);
+      }
       try {
         await delay(50, undefined, { signal });
       } catch (error) {

@@ -365,6 +365,9 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     async removeDevice(deviceId, sessions) {
       store.removeDevice(deviceId, sessions);
     },
+    configureSessionPublicationPolicy(visible, expectedGeneration) {
+      store.configureSessionPublicationPolicy?.(visible, expectedGeneration);
+    },
     async publishNative() {
       store.publishNative();
     },

@@ -40,6 +40,10 @@ import {
 } from './index.ts';
 import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
+import { ServiceOwnership } from './session-ownership-service.ts';
+import { localSessionCatalog } from './session-catalog.ts';
+import type { PierServiceOptions } from './session-ownership.ts';
+export type { PierServiceOptions } from './session-ownership.ts';
 
 export interface Binding {
   adapter: Adapter;
@@ -98,7 +102,10 @@ export class PierService {
   >();
   private readonly labels = new Map<Agent, string>();
   private readonly visible: Scope;
-  constructor(bindings: Binding[], visible: Scope) {
+  private readonly ownership: ServiceOwnership;
+  private ownershipInitialization?: Promise<void>;
+  readonly ownershipEnabled: boolean;
+  constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
@@ -128,6 +135,22 @@ export class PierService {
         identityNamespace,
       });
     }
+    this.ownershipEnabled = !!options.ownership;
+    this.ownership = new ServiceOwnership(this.bindings, options.ownership);
+  }
+
+  /** Cold identity inventory completes before any directory or observer is exposed. */
+  initializeOwnership(): Promise<void> {
+    if (!this.ownershipEnabled) return Promise.resolve();
+    return (this.ownershipInitialization ??= this.localList().then(() => undefined));
+  }
+
+  get ownershipGeneration() {
+    return this.ownership.generation;
+  }
+
+  refreshOwnershipLedger() {
+    return this.ownership.refreshLedger();
   }
 
   get agents(): Agent[] {
@@ -195,44 +218,16 @@ export class PierService {
 
   /** The originating machine's native sources, excluding any federated devices. */
   async localList(scan: CatalogScan = 'reconcile'): Promise<SessionList> {
-    const sources = [...this.bindings];
-    const results = await Promise.allSettled(
-      sources.map(async ([key, adapter]) => {
-        const issues: SessionList['issues'] = [];
-        const records = await adapter.list(({ code, message }) => {
-          issues.push({ agent: adapter.agent, code, message });
-        }, scan);
-        const sessions = records
-          .filter(this.visible)
-          .map((s) => this.summary(key + '.' + s.nativeId, adapter, s));
-        if (new Set(sessions.map((s) => s.id)).size !== sessions.length) {
-          throw new PierError('duplicate_session', '同一来源返回重复的会话身份', 502);
-        }
-        return { sessions, issues };
-      }),
+    return localSessionCatalog(
+      this.bindings,
+      this.visible,
+      (id, adapter, session) => this.summary(id, adapter, session),
+      this.ownership,
+      scan,
     );
-    const list: SessionList = { sessions: [], issues: [] };
-    results.forEach((result, i) => {
-      if (result.status === 'fulfilled') {
-        list.sessions.push(...result.value.sessions);
-        list.issues.push(...result.value.issues);
-      } else {
-        const err: unknown = result.reason;
-        list.issues.push({
-          agent: sources[i][1].agent,
-          code: err instanceof PierError ? err.code : 'source_unavailable',
-          message:
-            err instanceof PierError ? err.message : '无法读取此来源，请检查原生客户端和运行日志',
-        });
-      }
-    });
-    list.sessions.sort(
-      (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
-    );
-    return list;
   }
 
-  async authorize(id: string) {
+  async authorize(id: string, write = false) {
     const target = this.target(id);
     const { adapter, nativeId } = target;
     const session = adapter.locate
@@ -241,11 +236,16 @@ export class PierService {
     if (session.nativeId !== target.nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(session)) return notFound();
+    await this.ownership.authorize(id, adapter, session, write);
     return { ...target, session };
   }
 
   visibleRecord(id: string, cwd: string) {
-    return this.bindings.has(id.slice(0, id.lastIndexOf('.'))) && this.visible({ cwd });
+    return (
+      this.bindings.has(id.slice(0, id.lastIndexOf('.'))) &&
+      this.visible({ cwd }) &&
+      this.ownership.visible(id)
+    );
   }
 
   async observe(
@@ -256,8 +256,17 @@ export class PierService {
       [...this.bindings].map(async ([source, adapter]) => {
         try {
           return await adapter.observe?.((change) => {
-            if (nativeIdPattern.test(change.nativeId))
-              onChange(source + '.' + change.nativeId, change);
+            if (!nativeIdPattern.test(change.nativeId)) return;
+            const id = source + '.' + change.nativeId;
+            if (!this.ownershipEnabled) {
+              onChange(id, change);
+              return;
+            }
+            void this.authorize(id)
+              .then(() => {
+                if (this.ownership.visible(id)) onChange(id, change);
+              })
+              .catch((error: unknown) => onError(adapter.agent, error));
           });
         } catch (error) {
           onError(adapter.agent, error);
@@ -272,6 +281,7 @@ export class PierService {
   authorizeRecord(id: string, cwd: string) {
     this.target(id);
     if (!this.visible({ cwd })) return notFound();
+    this.ownership.assertRecord(id);
   }
 
   authorizeDirectory(cwd: string) {
@@ -323,6 +333,7 @@ export class PierService {
     if (detail.session.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(detail.session)) return notFound();
+    detail = this.ownership.detail(id, detail);
     const session = this.summary(id, adapter, detail.session);
     return {
       ...detail,
@@ -331,7 +342,7 @@ export class PierService {
         adapter.supportsImageInput === true &&
         (detail.access.mode === 'reply' || !!detail.steerableTurnId || !!detail.queueableTurnId),
       ...(session.provider && { provider: session.provider }),
-      ...(adapter.fork && { canFork: true }),
+      ...(adapter.fork && detail.access.mode === 'reply' && { canFork: true }),
       ...(adapter.forkRequiresPrompt && { forkRequiresPrompt: true }),
     };
   }
@@ -407,7 +418,7 @@ export class PierService {
   }
 
   async replyModels(id: string) {
-    const { adapter, nativeId } = await this.authorize(id);
+    const { adapter, nativeId } = await this.authorize(id, true);
     if (!adapter.replyModels)
       throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
     return adapter.replyModels(nativeId);
@@ -505,6 +516,9 @@ export class PierService {
         );
         if (!nativeIdPattern.test(receipt.nativeId))
           throw new PierError('delivery_unknown', '原生客户端未返回有效的会话身份。', 502);
+        if (this.ownershipEnabled) {
+          await this.authorize(source + '.' + receipt.nativeId, true);
+        }
         return { ...receipt, sessionId: source + '.' + receipt.nativeId };
       },
     };
@@ -530,7 +544,7 @@ export class PierService {
     id: string,
     options: Omit<ForkAdapterOptions, 'onStream'> & { requestId: string },
   ) {
-    const { adapter, nativeId, session } = await this.authorize(id);
+    const { adapter, nativeId, session } = await this.authorize(id, true);
     if (!adapter.fork) throw new PierError('fork_unavailable', '当前来源暂不支持 Fork 会话。', 409);
     const source = id.slice(0, id.lastIndexOf('.'));
     const { text, images, settings, pierMcp, requestId } = options;
@@ -545,7 +559,9 @@ export class PierService {
       agent: adapter.agent,
       session: source + '.' + requestId,
       deliver: async (onStream?: (sessionId: string, update: NativeStreamUpdate) => void) => {
+        await this.authorize(id, true);
         await validatePermission(adapter, settings?.permissionMode, nativeId);
+        this.ownership.assertRecord(id, true);
         const receipt = await mcpScope.run({ requestId }, () =>
           adapter.fork!(nativeId, {
             ...(text !== undefined && { text }),
@@ -564,6 +580,9 @@ export class PierService {
         );
         if (!nativeIdPattern.test(receipt.nativeId))
           throw new PierError('delivery_unknown', '原生客户端未返回有效的 Fork 会话身份。', 502);
+        if (this.ownershipEnabled) {
+          await this.authorize(source + '.' + receipt.nativeId, true);
+        }
         return { ...receipt, sessionId: source + '.' + receipt.nativeId };
       },
     };
@@ -577,7 +596,7 @@ export class PierService {
     requestId?: string,
     delivery?: TurnDelivery,
   ) {
-    const { adapter, nativeId, session } = await this.authorize(id);
+    const { adapter, nativeId, session } = await this.authorize(id, true);
     const currentProvider =
       adapter.sessionProvider?.(nativeId) ??
       ('provider' in session && session.provider ? session.provider : nativeProviderId);
@@ -592,6 +611,7 @@ export class PierService {
       cwd: session.cwd,
       agent: adapter.agent,
       deliver: async (onStream?: (update: NativeStreamUpdate) => void) => {
+        await this.authorize(id, true);
         if (delivery && (!adapter.supportsTurnDelivery || !requestId))
           throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
         if (delivery && settings)
@@ -609,6 +629,7 @@ export class PierService {
             '此来源由原生客户端管理模型设置。',
             409,
           );
+        this.ownership.assertRecord(id, true);
         const receipt = await mcpScope.run({ nativeId, sessionId: id }, () =>
           requestId
             ? adapter.send(nativeId, text, images, settings, {
@@ -630,10 +651,11 @@ export class PierService {
   }
 
   async prepareInterrupt(id: string, turnId: string) {
-    const { adapter, nativeId, session } = await this.authorize(id);
+    const { adapter, nativeId, session } = await this.authorize(id, true);
     return {
       cwd: session.cwd,
       deliver: async () => {
+        await this.authorize(id, true);
         if (!adapter.interrupt)
           throw new PierError('interrupt_unavailable', '此来源无法中断原生轮次。', 409);
         await adapter.interrupt(nativeId, turnId);
@@ -650,10 +672,11 @@ export class PierService {
   }
 
   async prepareDecision(id: string, key: string, decision: Decision) {
-    const { adapter, nativeId, session } = await this.authorize(id);
+    const { adapter, nativeId, session } = await this.authorize(id, true);
     return {
       cwd: session.cwd,
       deliver: async () => {
+        await this.authorize(id, true);
         if (!adapter.decideApproval)
           throw new PierError('review_unavailable', '请在原客户端处理权限请求', 409);
         await adapter.decideApproval(nativeId, key, decision);
@@ -663,10 +686,11 @@ export class PierService {
   }
 
   async prepareAnswer(id: string, response: QuestionResponse, requestId: string) {
-    const { adapter, nativeId, session } = await this.authorize(id);
+    const { adapter, nativeId, session } = await this.authorize(id, true);
     return {
       cwd: session.cwd,
       deliver: async () => {
+        await this.authorize(id, true);
         if (!adapter.answerQuestion)
           throw new PierError('question_unavailable', '请在原客户端回答此问题。', 409);
         await adapter.answerQuestion(nativeId, response, requestId);

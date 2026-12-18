@@ -57,6 +57,7 @@ export function registerCatalogRoutes(
     async (req, reply) => {
       const principal = principals.get(req);
       const includeHidden = req.query.includeHidden === 'true' || req.query.includeHidden === '1';
+      await service.initializeOwnership();
       const rawResult = await directory.read();
       const result = await filterCatalogForPrincipal(rawResult, principal, { includeHidden });
       req.log.debug(

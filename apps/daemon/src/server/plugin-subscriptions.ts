@@ -2,6 +2,7 @@ import { PierError } from '@ai-pier/core';
 import type { PluginWorkspaceInfo } from '@ai-pier/core/plugin';
 import type { PluginServerHost } from '../plugin-server.ts';
 import type { HookContext } from '../server.ts';
+import { canonicalEventRows } from '../event-session-ownership.ts';
 
 function compileEventTypeMatcher(types: readonly string[]): (type: string) => boolean {
   if (!Array.isArray(types)) {
@@ -26,6 +27,7 @@ export function createPluginSubscriptions({
   app,
   events,
   eventBus,
+  service,
 }: HookContext) {
   const watchEventUnsubscribes = new Set<() => void>();
   const workspaceChangeListeners = new Set<(ws: PluginWorkspaceInfo) => void>();
@@ -124,7 +126,7 @@ export function createPluginSubscriptions({
               }
               if (!page.rows.length) break;
               const nextCursor = page.rows.at(-1)!.event.cursor;
-              const matched = page.rows
+              const matched = (await canonicalEventRows(service, page.rows))
                 .map((row) => row.event)
                 .filter((event) => matchesType(event.type));
               if (matched.length) {

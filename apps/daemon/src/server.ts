@@ -287,6 +287,7 @@ function createRuntime({
   const observer = new NativeObserver(events, service, app.log);
   app.addHook('onReady', async () => {
     if (ownsEventBus) await eventBus.init();
+    await service.initializeOwnership();
     const reclassified = await events.alignSourceAgents(service.sourceAgents);
     if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
     observer.start();
