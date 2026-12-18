@@ -53,6 +53,8 @@ export interface ComposerProps {
   client: PierClient;
   stale: boolean;
   offline: boolean;
+  /** Global Hub/browser connectivity is down; drafts remain local. */
+  connectionDisconnected?: boolean;
   operationOptions: ReturnType<typeof createPierLifecycle>['operationOptions'];
   canReview?: boolean;
   photosInThread: ReadonlySet<string>;

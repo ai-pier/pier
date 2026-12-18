@@ -25,6 +25,7 @@ export function ThreadHeader({
   onShare,
   sidePaneTriggers,
   onOpenSidebar,
+  connectionDegraded = false,
 }: {
   prompts: Prompts;
   session?: Session;
@@ -37,6 +38,7 @@ export function ThreadHeader({
   onShare?(session: Session): void;
   sidePaneTriggers?: ReactNode;
   onOpenSidebar?(): void;
+  connectionDegraded?: boolean;
 }) {
   const { locale, isEn } = useLocale();
   const plugins = usePierPluginHost(true);
@@ -97,7 +99,19 @@ export function ThreadHeader({
                 {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
               </h2>
               <span className="thread-head-meta">
-                {hasStatus && <ActivityBadge activity={session.activity} compact />}
+                {connectionDegraded ? (
+                  <span
+                    className="activity activity-disconnected"
+                    data-activity="disconnected"
+                    data-testid="connection-status"
+                    title={isEn ? 'Status sync paused' : '状态待同步'}
+                  >
+                    <i aria-hidden="true" />
+                    {isEn ? 'Disconnected' : '连接已断开'}
+                  </span>
+                ) : (
+                  hasStatus && <ActivityBadge activity={session.activity} compact />
+                )}
                 {canDismissStatus && (
                   <button
                     type="button"

@@ -207,7 +207,15 @@
 }
 
 .detail-error {
-  margin: 12px 24px 0;
+  flex-shrink: 0;
+  min-width: 0;
+  margin: 12px 24px 4px;
+}
+
+@media (max-width: 760px) {
+  .detail-error {
+    margin: 10px 12px 4px;
+  }
 }
 
 /* Approvals */

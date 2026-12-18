@@ -11,6 +11,12 @@ export interface PierWebState {
   catalogRevision?: number;
   runtimes: readonly RuntimeSource[];
   dismissals?: Readonly<Record<string, string>>;
+  /**
+   * True while the browser is offline or the Hub/SSE link is down.
+   * Optional for backward compatibility; plugins may use it to suppress
+   * background refresh noise and show only actionable errors.
+   */
+  disconnected?: boolean;
 }
 export interface SidebarSessionPill {
   label: string;

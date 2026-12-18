@@ -13,14 +13,17 @@ import { createPierLifecycle, isPierAccessDenied } from '@ai-pier/sdk/lifecycle'
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AgentLogo, BrandMark } from './AgentLogo.tsx';
 import { Composer } from './Composer.tsx';
+import { ConnectionBanner } from './ConnectionBanner.tsx';
 import { Icon } from './Icon.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { Transcript, userPrompts } from './Thread.tsx';
+import { useLocale } from './i18n.tsx';
 import { useEditorMarkdown, useTheme } from './orchestration.ts';
 import { useSubmissionPreviews } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import {
   clearShareSession,
+  isStaleNetworkFailure,
   problem,
   readShareSession,
   securePasswordPage,
@@ -190,7 +193,12 @@ function SharedSessionReader({
   onRevoked(): void;
   onSignOut(): void;
 }) {
-  const [disconnected, setDisconnected] = useState(false);
+  const { isEn } = useLocale();
+  const [sseDisconnected, setSseDisconnected] = useState(false);
+  const [browserOnline, setBrowserOnline] = useState(
+    () => typeof navigator === 'undefined' || navigator.onLine,
+  );
+  const [retryNonce, setRetryNonce] = useState(0);
   const [jump, setJump] = useState<{ sessionId: string; messageId: string }>();
   const directory = useRef<HTMLDetailsElement>(null);
 
@@ -228,11 +236,34 @@ function SharedSessionReader({
             onRevoked();
             return;
           }
-          setDisconnected(conn.state === 'reconnecting' || conn.state === 'closed');
+          setSseDisconnected(conn.state === 'reconnecting' || conn.state === 'closed');
         },
       }),
-    [lifecycle, grant.sessionId, onRevoked],
+    [lifecycle, grant.sessionId, onRevoked, retryNonce],
   );
+
+  useEffect(() => {
+    const goOnline = () => setBrowserOnline(true);
+    const goOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  const connectionStatus: 'online' | 'offline' | 'reconnecting' = !browserOnline
+    ? 'offline'
+    : sseDisconnected
+      ? 'reconnecting'
+      : 'online';
+  const disconnected = connectionStatus !== 'online';
+
+  const retryConnection = () => {
+    setRetryNonce((nonce) => nonce + 1);
+    void queries.invalidateQueries({ queryKey: lifecycle.keys.session(grant.sessionId) });
+  };
 
   const detail = useQuery(
     lifecycle.detailOptions(grant.sessionId, {
@@ -253,6 +284,8 @@ function SharedSessionReader({
   const forbidden = isPierAccessDenied(detail.error) || isPierAccessDenied(live.error);
   const head = forbidden ? undefined : detail.data;
   const stale = !!detail.error;
+  const transportError = detail.error ?? live.error;
+  const suppressNetworkError = isStaleNetworkFailure(disconnected, !!head, transportError);
   const { page, earlier } = useTranscriptHistory(head, lifecycle.historyOptions);
   const transcript = useMemo(
     () =>
@@ -289,7 +322,19 @@ function SharedSessionReader({
           <span className="tier-tag" data-testid="share-mode-tag">
             {grant.mode === 'reply' ? '可续聊分享' : '只读分享'}
           </span>
-          {hasStatus && session && <ActivityBadge activity={session.activity} compact />}
+          {disconnected && session ? (
+            <span
+              className="activity activity-disconnected"
+              data-activity="disconnected"
+              data-testid="connection-status"
+              title={isEn ? 'Status sync paused' : '状态待同步'}
+            >
+              <i aria-hidden="true" />
+              {isEn ? 'Disconnected' : '连接已断开'}
+            </span>
+          ) : (
+            hasStatus && session && <ActivityBadge activity={session.activity} compact />
+          )}
         </div>
 
         <div className="shared-topbar-right">
@@ -330,15 +375,17 @@ function SharedSessionReader({
         </div>
       </header>
 
+      {disconnected && (
+        <ConnectionBanner
+          kind={connectionStatus === 'offline' ? 'offline' : 'reconnecting'}
+          onRetry={retryConnection}
+        />
+      )}
+
       <main className="thread shared-thread" aria-label="分享会话">
-        {disconnected && (
-          <p role="status" className="connection-note">
-            事件连接已断开，正在尝试重新连接。
-          </p>
-        )}
-        {(detail.error || live.error) && (
+        {transportError && !suppressNetworkError && (
           <div role="alert" className="detail-error problem">
-            {problem(detail.error ?? live.error)}{' '}
+            {problem(transportError, isEn ? 'en' : 'zh')}{' '}
             <button
               type="button"
               className="text-button"
@@ -348,7 +395,7 @@ function SharedSessionReader({
                 })
               }
             >
-              刷新
+              {isEn ? 'Refresh' : '刷新'}
             </button>
           </div>
         )}
@@ -381,6 +428,7 @@ function SharedSessionReader({
                     canReview={false}
                     stale={stale}
                     offline={false}
+                    connectionDisconnected={disconnected}
                     operationOptions={lifecycle.operationOptions}
                     client={client}
                   />

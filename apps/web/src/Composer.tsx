@@ -23,6 +23,7 @@ export function Composer(props: ComposerProps) {
     client,
     stale,
     offline,
+    connectionDisconnected = false,
     canReview,
     example,
     onManageProviders,
@@ -83,6 +84,23 @@ export function Composer(props: ComposerProps) {
     compatibleProviders,
     currentProvider,
   } = runtimes;
+  const connectionStatusText = busy
+    ? ''
+    : connectionDisconnected
+      ? isEn
+        ? 'Disconnected · Drafts saved locally'
+        : '连接已断开，可先写草稿'
+      : offline
+        ? '原设备离线，可先写草稿'
+        : awaitingReceipt
+          ? receiptStatus
+          : stale
+            ? '暂时无法确认会话状态'
+            : occupied
+              ? '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
+              : settingsPending
+                ? '设置将在下一轮生效'
+                : '';
   return (
     <>
       <div className="composer">
@@ -440,20 +458,8 @@ export function Composer(props: ComposerProps) {
                 </div>
 
                 <div className="compose-right">
-                  <span role="status" className="compose-status">
-                    {busy
-                      ? ''
-                      : offline
-                        ? '原设备离线，可先写草稿'
-                        : awaitingReceipt
-                          ? receiptStatus
-                          : stale
-                            ? '暂时无法确认会话状态'
-                            : occupied
-                              ? '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
-                              : settingsPending
-                                ? '设置将在下一轮生效'
-                                : ''}
+                  <span role="status" className="compose-status" title={connectionStatusText}>
+                    {connectionStatusText}
                   </span>
                   {voice.button ?? (
                     <button

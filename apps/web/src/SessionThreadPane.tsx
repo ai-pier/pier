@@ -25,7 +25,7 @@ import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
 import { isSessionAttentionDismissed, type ThemeMode } from './orchestration.ts';
-import { problem, isDeviceOffline } from './environment.ts';
+import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
 
 function SubmissionHandoff({
   detail,
@@ -158,6 +158,8 @@ export function SessionThreadPane({
     [head, offline],
   );
   const stale = !!detail.error || offline;
+  const transportError = detail.error ?? live.error;
+  const suppressNetworkError = isStaleNetworkFailure(disconnected, !!current, transportError);
   const { page, earlier } = useTranscriptHistory(head, lifecycle.historyOptions);
   const transcript = useMemo(
     () =>
@@ -237,12 +239,7 @@ export function SessionThreadPane({
       onFocusCapture={onActivatePane}
       onPointerDownCapture={onActivatePane}
     >
-      {disconnected && (
-        <p role="status" className="connection-note">
-          事件连接已断开，当前显示上次读取的状态。
-        </p>
-      )}
-      {offline && current && (
+      {offline && current && !disconnected && (
         <p role="status" className="connection-note">
           {maintenanceLabel(listed?.device?.maintenance, isEn) || '原设备已离线'}
           ，当前显示已读取的会话记录。
@@ -261,12 +258,13 @@ export function SessionThreadPane({
         onShare={onShare}
         sidePaneTriggers={sidePaneTriggers}
         onOpenSidebar={onOpenSidebar}
+        connectionDegraded={disconnected}
       />
-      {(detail.error || live.error) && !offline && (
+      {transportError && !offline && !suppressNetworkError && (
         <div role="alert" className="detail-error problem">
-          {problem(detail.error ?? live.error)}{' '}
+          {problem(transportError, isEn ? 'en' : 'zh')}{' '}
           <button type="button" className="text-button" onClick={onRefresh}>
-            刷新
+            {isEn ? 'Refresh' : '刷新'}
           </button>
         </div>
       )}
@@ -323,6 +321,7 @@ export function SessionThreadPane({
                 canReview={current.canReview}
                 stale={stale}
                 offline={offline}
+                connectionDisconnected={disconnected}
                 operationOptions={lifecycle.operationOptions}
                 client={api}
                 shortcutsActive={shortcutsActive}

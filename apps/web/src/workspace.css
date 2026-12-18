@@ -1,4 +1,5 @@
 @import './workspace/navigation.css';
+@import './workspace/connection-banner.css';
 @import './workspace/settings.css';
 @import './workspace/showcase.css';
 @import './workspace/thread.css';
