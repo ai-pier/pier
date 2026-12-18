@@ -375,7 +375,7 @@ export async function serveAgentMcp(
     {
       title: '在指定设备新建协作会话',
       description:
-        '在用户授权的编排或层级派发任务中，在指定在线设备（deviceId 取自 workspace_devices，agent 取自该设备的 creationAgents）上创建原生会话并发送首条任务消息，支持通过 settings 指定 provider 与 model。权限档位无需手动指定：省略 settings.permissionMode 时，服务端按“调用方/主控会话当前有效档位 → 通用插件策略（如事项策略及其祖先事项）→ 工作区全局默认 → 目标运行时原生默认”的顺序解析，并在目标运行时能力目录内对称映射、绝不越权；显式 settings.permissionMode 始终优先且不被降级。为事项派发首个子任务时优先使用 pier matter dispatch（或 matters 插件的派发工具），以便自动绑定事项、记忆与托管回调。重发时沿用同一 requestId 保持幂等。',
+        '在用户授权的编排或层级派发任务中，在指定在线设备（deviceId 取自 workspace_devices，agent 取自该设备的 creationAgents）上创建原生会话并发送首条任务消息，支持通过 settings 指定 provider 与 model。权限档位无需手动指定：省略 settings.permissionMode 时，服务端按“调用方/主控会话当前有效档位 → 通用只读插件策略 → 工作区全局默认 → 目标运行时原生默认”的顺序解析，并在目标运行时能力目录内对称映射、绝不越权；显式 settings.permissionMode 始终优先且不被降级。若已安装的编排类插件提供专用派发入口，优先使用该入口以自动绑定其上下文与回调。重发时沿用同一 requestId 保持幂等。',
       inputSchema: agentToolInputs.workspace_session_create,
       annotations: {
         readOnlyHint: false,

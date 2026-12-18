@@ -169,7 +169,7 @@ export interface CreatePermissionResolutionDeps {
  * 1. explicit `settings.permissionMode` (never remapped, never overridden);
  * 2. caller/supervisor session real `replySelection.permissionMode`, mapped
  *    across runtimes without escalation;
- * 3. generic read-only plugin resolvers (e.g. matter policy);
+ * 3. generic read-only plugin resolvers contributed through the shared contract;
  * 4. persisted workspace global default tier;
  * 5. undefined -> target runtime native default.
  *

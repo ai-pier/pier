@@ -130,8 +130,8 @@ export function SettingsPage({
                     kind: 'radio' as const,
                     title: pick('工作区默认权限档位', 'Workspace default permission tier'),
                     description: pick(
-                      '新建会话未显式指定权限、且调用会话与事项策略均未给出档位时使用；会按目标运行时能力对称映射，不会越权。',
-                      'Used when a new session has no explicit mode and neither the caller session nor matter policy supplies one; mapped to the target runtime without escalation.',
+                      '新建会话未显式指定权限、且调用会话与通用插件策略均未给出档位时使用；会按目标运行时能力对称映射，不会越权。',
+                      'Used when a new session has no explicit mode and neither the caller session nor a plugin policy supplies one; mapped to the target runtime without escalation.',
                     ),
                     keywords: 'permission 权限 档位 默认 派发 full-access auto ask read-only 只读',
                     choices: [
