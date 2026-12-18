@@ -606,18 +606,22 @@ test(
     await blockingList.getByText('空目录提交触发未捕获异常').waitFor();
     await blockingList.getByText(/清空工作目录后直接按 Enter 提交/).waitFor();
 
+    await page.getByTestId('mn-header-matter').getByText('托管中', { exact: true }).waitFor();
     await banner.getByTestId('mn-btn-takeover').click();
     await banner
       .getByTestId('mn-delegation-status')
       .getByText('已人工接管', { exact: true })
       .waitFor();
+    await page.getByTestId('mn-header-matter').getByText('已接管', { exact: true }).waitFor();
     await banner.getByTestId('mn-btn-resume').click();
     await banner.getByTestId('mn-btn-takeover').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('托管中', { exact: true }).waitFor();
 
     // 4. Completed worktree session: collapsed optional suggestion + worktree cleanup rejection -> merge -> cleanup success
     await page.getByTestId(`mn-history-toggle-${matter.id}`).click();
     await page.getByTestId('session-row').filter({ hasText: '完成工作副本隔离功能' }).click();
     await banner.getByTestId('mn-delegation-status').getByText('已验收', { exact: true }).waitFor();
+    await page.getByTestId('mn-header-matter').getByText('已验收', { exact: true }).waitFor();
     assert.equal(await banner.getByTestId('mn-suggestions-list').count(), 0);
     await banner.getByTestId('mn-suggestions-toggle').getByText('查看 1 条可选优化建议').waitFor();
     await banner.getByTestId('mn-suggestions-toggle').click();
@@ -1054,8 +1058,9 @@ test(
     await drawer.getByTestId('mn-bootstrap-prompt').fill('启动新项目主控目标');
     await drawer.getByTestId('mn-create-submit').click();
     await drawer.waitFor({ state: 'detached' });
-    await page.getByTestId('mn-thread-banner').getByText('新项目事项').waitFor();
-    await page.getByTestId('mn-thread-banner').getByText('主控').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('新项目事项').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('主控').waitFor();
+    assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
 
     assert.deepEqual(pageErrors, [], 'zero uncaught page errors');
   },
@@ -1226,10 +1231,8 @@ test(
 
     // 4. Manual supervisor selection in MatterDrawer stays on B when defaultSupervisorId is A
     await page.getByTestId('session-row').filter({ hasText: '主控 A' }).click();
-    await page
-      .getByTestId('mn-thread-banner')
-      .getByRole('button', { name: '新建干活对话' })
-      .click();
+    await page.getByTestId('mn-header-matter').click();
+    await page.getByTestId('mn-header-new-chat').click();
     await drawer.waitFor();
     const supSelect = drawer.getByTestId('mn-supervisor-select');
     assert.equal(await supSelect.inputValue(), leadAId);
@@ -1345,10 +1348,43 @@ test(
     await page.locator('[title="预览「Claude 只读方案会话」"]').click();
     const sidePane = page.getByTestId('pier-side-pane');
     await sidePane.getByTestId('composer-exec-trigger').waitFor();
-    await sidePane
-      .getByTestId('mn-thread-banner')
-      .getByRole('button', { name: '新建干活对话' })
-      .click();
+    // Ultra-narrow 340px SidePane collapses matter pill to icon-only so native header buttons never clip.
+    const narrowBounds = await sidePane.evaluate((el) => {
+      const prevWidth = el.style.width;
+      const prevTransition = el.style.transition;
+      el.style.transition = 'none';
+      el.style.width = '340px';
+      const head = el.querySelector<HTMLElement>('.thread-head');
+      const actions = el.querySelector<HTMLElement>('.thread-head-actions');
+      const title = el.querySelector<HTMLElement>('.mn-head-pill-title');
+      const role = el.querySelector<HTMLElement>('.mn-head-pill-role');
+      const res = {
+        headRight: head ? head.getBoundingClientRect().right : 0,
+        actionsRight: actions ? actions.getBoundingClientRect().right : 0,
+        titleHidden: title ? getComputedStyle(title).display === 'none' : false,
+        roleHidden: role ? getComputedStyle(role).display === 'none' : false,
+      };
+      el.style.width = prevWidth;
+      el.style.transition = prevTransition;
+      return res;
+    });
+    assert.equal(narrowBounds.titleHidden, true);
+    assert.equal(narrowBounds.roleHidden, true);
+    assert.ok(
+      narrowBounds.actionsRight <= narrowBounds.headRight + 1,
+      `expected actions (${narrowBounds.actionsRight}) to stay inside 340px header (${narrowBounds.headRight})`,
+    );
+    // Below 1024px overlay SidePane: Escape closes only the open matter menu, leaving the SidePane open.
+    await page.setViewportSize({ width: 900, height: 860 });
+    await sidePane.getByTestId('mn-header-matter').click();
+    await sidePane.getByTestId('mn-header-matter-menu').waitFor();
+    await page.keyboard.press('Escape');
+    await sidePane.getByTestId('mn-header-matter-menu').waitFor({ state: 'hidden' });
+    await sidePane.getByTestId('mn-header-matter').waitFor({ state: 'visible' });
+    await page.setViewportSize({ width: 1280, height: 860 });
+
+    await sidePane.getByTestId('mn-header-matter').click();
+    await sidePane.getByTestId('mn-header-new-chat').click();
     await drawer.waitFor();
     await drawer.getByTestId('mn-start-session-btn').click();
     await home.waitFor();
@@ -1419,11 +1455,12 @@ test(
     assert.equal(reassignRes.statusCode, 200);
     await page.goto(`${base}/#session=${encodeURIComponent(leadCId)}`);
     await page.reload();
-    const banner = page.getByTestId('mn-thread-banner');
-    await banner.waitFor();
-    assert.match((await banner.textContent()) ?? '', /Isolated Matter B/);
-    assert.match((await banner.textContent()) ?? '', /仅归类/);
-    assert.doesNotMatch((await banner.textContent()) ?? '', /已验收/);
+    const headerMatter = page.getByTestId('mn-header-matter');
+    await headerMatter.waitFor();
+    assert.match((await headerMatter.textContent()) ?? '', /Isolated Matter B/);
+    assert.match((await headerMatter.textContent()) ?? '', /仅归类/);
+    assert.doesNotMatch((await headerMatter.textContent()) ?? '', /已验收/);
+    assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
 
     // 9. Unsent Home Composer draft (text + @mention + image) survives navigating to another session and returning,
     //    editing after a failed submit invalidates the stale snapshot, and submitting clears the draft cleanly

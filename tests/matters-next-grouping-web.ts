@@ -19,6 +19,8 @@ export async function groupingWeb(t: TestContext) {
   const scope = home.getByTestId('mn-home-scope-pill');
   const composer = page.locator('.composer');
   const banner = page.getByTestId('mn-thread-banner');
+  const headerMatter = page.getByTestId('mn-header-matter');
+  const headerMenu = page.getByTestId('mn-header-matter-menu');
   const prompt = composer.getByTestId('mn-intake');
   const undoBar = composer.getByTestId('mn-intake-undo');
   const transcript = page.getByTestId('transcript');
@@ -58,10 +60,11 @@ export async function groupingWeb(t: TestContext) {
   const lead = await submit('开发导出功能', 'auto');
   await route(lead, { decision: 'create_matter', title: '报表项目' });
 
-  // ThreadBanner keeps persistent matter identity only; undo card lives in composer.top.
-  await banner.getByText('报表项目', { exact: true }).waitFor();
-  await banner.getByText('主控', { exact: true }).waitFor();
-  assert.equal(await banner.getByRole('button', { name: /撤销/ }).count(), 0);
+  // Non-delegated matter sessions show compact identity in session.header.actions (no top banner);
+  // undo card lives in composer.top.
+  await headerMatter.getByText('报表项目', { exact: true }).waitFor();
+  await headerMatter.getByText('主控', { exact: true }).waitFor();
+  assert.equal(await banner.count(), 0);
   await undoBar.getByText('已新建事项「报表项目」').waitFor();
   await undoBar.getByRole('button', { name: '撤销归组', exact: true }).waitFor();
   const { id: matterId } = (await f.call('GET', '/workspace')).matters[0];
@@ -70,7 +73,8 @@ export async function groupingWeb(t: TestContext) {
   const drawer = page.getByTestId('mn-drawer');
   const roots = drawer.getByTestId('mn-project-roots');
   async function showRoots() {
-    await banner.getByRole('button', { name: '事项详情' }).click();
+    await headerMatter.click();
+    await headerMenu.getByTestId('mn-header-matter-detail').click();
     await drawer.getByRole('tab', { name: '管理' }).click();
     await roots.getByText(f.repo, { exact: true }).waitFor();
   }
@@ -98,7 +102,8 @@ export async function groupingWeb(t: TestContext) {
   await prompt.getByText('也可直接在下方对话回复决定').waitFor();
   assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
   await prompt.getByRole('button', { name: '查看已有会话' }).click();
-  await banner.getByText('报表项目', { exact: true }).waitFor();
+  await headerMatter.getByText('报表项目', { exact: true }).waitFor();
+  assert.equal(await banner.count(), 0);
   await open(duplicate);
   await prompt.getByRole('button', { name: '仍在这里做' }).click();
   await prompt.waitFor({ state: 'detached' });
@@ -134,15 +139,16 @@ export async function groupingWeb(t: TestContext) {
   await f.send(research, 'edit');
   await transcript.getByText('edit', { exact: true }).waitFor();
   await prompt.getByRole('button', { name: '作为新主控加入「报表项目」' }).click();
-  await banner.getByText('报表项目', { exact: true }).waitFor();
-  await banner.getByText('主控', { exact: true }).waitFor();
+  await headerMatter.getByText('报表项目', { exact: true }).waitFor();
+  await headerMatter.getByText('主控', { exact: true }).waitFor();
+  assert.equal(await banner.count(), 0);
   await undoBar.getByText('已归入「报表项目」').waitFor();
   assert.ok(page.url().includes(research));
   await transcript.getByText('研究报表查询', { exact: true }).waitFor();
   await transcript.getByText('edit', { exact: true }).waitFor();
   await undoBar.getByRole('button', { name: '撤销归组', exact: true }).click();
   await undoBar.waitFor({ state: 'detached' });
-  await banner.waitFor({ state: 'detached' });
+  await headerMatter.waitFor({ state: 'detached' });
   assert.equal(await prompt.count(), 0);
 
   await suggest('修复导出异常');
@@ -158,6 +164,7 @@ export async function groupingWeb(t: TestContext) {
   await undoBar.getByRole('button', { name: '撤销归组', exact: true }).click();
   await undoBar.waitFor({ state: 'detached' });
   await banner.waitFor({ state: 'detached' });
+  await headerMatter.waitFor({ state: 'detached' });
   assert.equal((await f.call('GET', '/workspace')).delegations.length, 0);
 
   // Candidate card provides inline "新建事项…" toggle with "返回候选" and creates a separate matter cleanly.
@@ -171,7 +178,8 @@ export async function groupingWeb(t: TestContext) {
   await inlineTitle.fill('独立专题事项');
   await prompt.getByRole('button', { name: '确认新建并担任主控' }).click();
   await prompt.waitFor({ state: 'detached' });
-  await banner.getByText('独立专题事项', { exact: true }).waitFor();
+  await headerMatter.getByText('独立专题事项', { exact: true }).waitFor();
+  assert.equal(await banner.count(), 0);
   await transcript.getByText('已确认归组 · 主控 · 独立专题事项', { exact: true }).waitFor();
   await undoBar.getByRole('button', { name: '撤销归组', exact: true }).click();
   await undoBar.waitFor({ state: 'detached' });
@@ -268,19 +276,29 @@ export async function groupingWeb(t: TestContext) {
   await titleInput.fill('缓存改造项目');
   await prompt.getByRole('button', { name: '新建事项并担任主控' }).click();
   await prompt.waitFor({ state: 'detached' });
-  await banner.getByText('缓存改造项目', { exact: true }).waitFor();
+  await headerMatter.getByText('缓存改造项目', { exact: true }).waitFor();
+  assert.equal(await banner.count(), 0);
   await undoBar.getByText('已新建事项「缓存改造项目」').waitFor();
 
   await mobile.locator('.composer').getByTestId('mn-intake-undo').waitFor();
+  const mobileHeaderMatter = mobile.getByTestId('mn-header-matter');
+  await mobileHeaderMatter.waitFor();
+  assert.equal(await mobile.getByTestId('mn-thread-banner').count(), 0);
+  await mobileHeaderMatter.click();
+  const mobileHeaderMenu = mobile.getByTestId('mn-header-matter-menu');
+  await mobileHeaderMenu.getByTestId('mn-header-new-chat').waitFor();
+  await mobileHeaderMenu.getByTestId('mn-header-matter-detail').waitFor();
   assert.ok(
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-    'mobile dark undo card has zero horizontal overflow',
+    'mobile dark header matter menu and undo card have zero horizontal overflow',
   );
+  await mobile.keyboard.press('Escape');
+  await mobileHeaderMenu.waitFor({ state: 'hidden' });
 
   // Dismiss button on undo bar hides the notice without unbinding the session.
   await undoBar.getByTestId('mn-intake-undo-dismiss').click();
   await undoBar.waitFor({ state: 'detached' });
-  await banner.getByText('缓存改造项目', { exact: true }).waitFor();
+  await headerMatter.getByText('缓存改造项目', { exact: true }).waitFor();
 
   // Auto-disappear when canUndo flips to false (e.g. coordinator writes shared memory).
   await open(lead);
@@ -292,7 +310,8 @@ export async function groupingWeb(t: TestContext) {
     content: '只改报表导出',
   });
   await undoBar.waitFor({ state: 'detached' });
-  await banner.getByText('报表项目', { exact: true }).waitFor();
+  await headerMatter.getByText('报表项目', { exact: true }).waitFor();
+  assert.equal(await banner.count(), 0);
 
   assert.deepEqual(errors, []);
 }
