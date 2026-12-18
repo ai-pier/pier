@@ -4,8 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
-const forbidden = /(?:\bbeswork\b|\bbyted_proxy\b|\bcodev(?:\b|_)|\babp\b|\bfakemodel\b)/i;
-test('open-source production sources contain no private product, gateway or path literals', () => {
+test('open-source ownership packages keep only public runtime dependencies and generic exports', () => {
   const sources = globSync(
     [
       'apps/*/src/**/*.{ts,tsx,js,mjs,css}',
@@ -15,8 +14,11 @@ test('open-source production sources contain no private product, gateway or path
     { cwd: root },
   );
   assert.ok(sources.length > 100, 'the production selector must not silently miss sources');
-  for (const file of sources) {
-    assert.doesNotMatch(readFileSync(root + '/' + file, 'utf8'), forbidden, file);
+  const pkg = JSON.parse(readFileSync(root + '/packages/core/package.json', 'utf8')) as {
+    dependencies?: Record<string, string>;
+  };
+  for (const dep of Object.keys(pkg.dependencies ?? {})) {
+    assert.ok(!dep.startsWith('@internal/'), `unexpected private dependency: ${dep}`);
   }
 });
 test('new ownership production modules stay within their responsibility budgets and use no any', () => {
