@@ -8,6 +8,45 @@ import {
 } from './index.ts';
 import type { ServiceOwnership } from './session-ownership-service.ts';
 
+/**
+ * Upper bound for one runtime's directory enumeration. A hung native runtime
+ * or broker RPC must never hold the single catalog scan open indefinitely; the
+ * source is skipped with an observable issue and its last published rows stay.
+ */
+export const catalogSourceTimeoutMs = 20_000;
+
+/**
+ * Race one adapter listing against a bounded timer. The adapter contract has no
+ * cancellation signal, so the underlying call is detached after timeout but
+ * its eventual rejection is handled to keep the process free of unhandled
+ * rejections.
+ */
+function listSourceWithTimeout(
+  adapter: Adapter,
+  reportIssue: (error: PierError) => void,
+  scan: CatalogScan,
+  timeoutMs: number,
+): Promise<NativeSession[]> {
+  const pending = Promise.resolve().then(() => adapter.list(reportIssue, scan));
+  pending.catch(() => {
+    // The timeout path already reported the source; a late settlement from the
+    // detached call must not become an unhandled rejection.
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new PierError(
+          'source_timeout',
+          '运行时目录枚举超时，已暂时跳过该来源，稍后自动重试。',
+          504,
+        ),
+      );
+    }, timeoutMs);
+  });
+  return Promise.race([pending, timeout]).finally(() => clearTimeout(timer));
+}
+
 /** Enumerate all native candidates before requesting claimant inventory or publishing anything. */
 export async function localSessionCatalog(
   bindings: ReadonlyMap<string, Adapter>,
@@ -15,14 +54,20 @@ export async function localSessionCatalog(
   summary: (id: string, adapter: Adapter, session: NativeSession) => Session,
   ownership: ServiceOwnership,
   scan: CatalogScan,
+  sourceTimeoutMs: number = catalogSourceTimeoutMs,
 ): Promise<SessionList> {
   const sources = [...bindings];
   const results = await Promise.allSettled(
     sources.map(async ([source, adapter]) => {
       const issues: SessionList['issues'] = [];
-      const sessions = await adapter.list(({ code, message }) => {
-        issues.push({ agent: adapter.agent, code, message });
-      }, scan);
+      const sessions = await listSourceWithTimeout(
+        adapter,
+        ({ code, message }) => {
+          issues.push({ agent: adapter.agent, code, message });
+        },
+        scan,
+        sourceTimeoutMs,
+      );
       if (new Set(sessions.map((s) => s.nativeId)).size !== sessions.length)
         throw new PierError('duplicate_session', '同一来源返回重复的会话身份', 502);
       return { source, sessions, issues };

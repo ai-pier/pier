@@ -294,7 +294,16 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
     loading: props.loading ?? (!controlled && !catalog.data && !catalog.error),
     refreshing: props.refreshing ?? catalog.pending,
     issues: props.issues ?? catalog.data?.issues ?? [],
-    failure: props.failure || catalog.error || inventory.error || runtimes.error || streamError,
+    failure:
+      props.failure ||
+      (!controlled && catalog.error && !catalog.data ? catalog.error : undefined) ||
+      inventory.error ||
+      runtimes.error ||
+      streamError,
+    // A failed background refresh keeps the cached catalog usable; surface it
+    // as a soft note instead of a blocking red alert.
+    notice:
+      props.notice ?? (!controlled && catalog.error && catalog.data ? catalog.error : undefined),
     attentionError: props.attentionError || mutationError || alerts.error,
   };
 }

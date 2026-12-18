@@ -78,6 +78,17 @@
   overflow-wrap: anywhere;
   color: var(--pier-danger);
 }
+:where([data-pier-sidebar]) .sidebar-notice {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
 :where([data-pier-sidebar]) .problem-group {
   cursor: default;
 }

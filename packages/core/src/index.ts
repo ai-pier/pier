@@ -383,7 +383,17 @@ export interface SourceIssue {
 }
 export interface SessionList {
   machineId?: string;
-  catalog?: { revision: number; observedAt?: string; reconciledAt?: string };
+  /**
+   * `stale` means the served snapshot is the last durable catalog because the
+   * requested fresh generation did not finish in time. It is still usable and
+   * must not be presented as a total initialization failure.
+   */
+  catalog?: {
+    revision: number;
+    observedAt?: string;
+    reconciledAt?: string;
+    refreshState?: 'fresh' | 'stale';
+  };
   sessions: Session[];
   issues: SourceIssue[];
 }

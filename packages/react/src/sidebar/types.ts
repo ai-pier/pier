@@ -57,6 +57,8 @@ export interface PierSessionSidebarProps {
   issues?: readonly SessionList['issues'][number][];
   loading?: boolean;
   failure?: string;
+  /** Non-blocking degradation note (e.g. background refresh failed while cached sessions remain). */
+  notice?: string;
   onRefresh?(): void;
   refreshing?: boolean;
   dismissals?: PierWebState['dismissals'];

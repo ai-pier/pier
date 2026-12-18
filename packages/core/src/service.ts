@@ -55,6 +55,8 @@ export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
   startupIssues?: readonly SourceIssue[];
   roots?: readonly string[] | null;
+  /** Bound a single runtime's catalog enumeration. Defaults to the core timeout. */
+  catalogSourceTimeoutMs?: number;
 }
 
 export interface Binding {
@@ -125,11 +127,13 @@ export class PierService {
   // runtime extension). They stay observable in every catalog response.
   private readonly startupIssues: readonly SourceIssue[];
   private readonly discoveryRoots: readonly string[];
+  private readonly catalogSourceTimeoutMs?: number;
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
     this.startupIssues = [...(options.startupIssues ?? [])];
     this.discoveryRoots = options.roots ? [...options.roots] : [];
+    this.catalogSourceTimeoutMs = options.catalogSourceTimeoutMs;
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
       if (!source) throw new Error('a stable source identity is required');
       if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
@@ -280,6 +284,7 @@ export class PierService {
       (id, adapter, session) => this.summary(id, adapter, session),
       this.ownership,
       scan,
+      this.catalogSourceTimeoutMs,
     );
     if (this.startupIssues.length) list.issues.push(...this.startupIssues);
     return list;
