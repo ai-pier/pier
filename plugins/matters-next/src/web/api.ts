@@ -1,3 +1,4 @@
+import type { ReplyModel, ReplyModels } from '@ai-pier/core';
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import type { ColdStartLocale } from '../cold-start.ts';
 import type { IntakeRecord, ProjectRoot } from '../grouping.ts';
@@ -24,6 +25,8 @@ export type {
   Matter,
   MatterSettings,
   Note,
+  ReplyModel,
+  ReplyModels,
   Review,
   ReviewRecord,
   IntakeRecord,
@@ -152,6 +155,11 @@ export function createMattersApi(host: PierWebPluginHost) {
     settings: () => host.request<MatterSettings>(API_BASE + '/settings'),
     updateSettings: (patch: Partial<MatterSettings>) =>
       json<MatterSettings>('/settings', 'PATCH', patch),
+    createModels: (agent: string, signal?: AbortSignal) =>
+      host.request<ReplyModels>(
+        '/api/sources/' + encodeURIComponent(agent) + '/create-models',
+        signal ? { signal } : undefined,
+      ),
     createMatter: (input: { title: string; summary?: string; parentId?: string | null }) =>
       json<{ matter: Matter }>('/matters', 'POST', input),
     updateMatter: (

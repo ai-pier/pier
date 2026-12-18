@@ -133,7 +133,7 @@ export function registerDeviceSessionHandlers(
     z
       .object({
         agent: z.string().regex(agentIdPattern),
-        cwd: z.string().min(1).max(4096),
+        cwd: z.string().min(1).max(4096).optional(),
         provider: z.string().regex(providerIdPattern).optional(),
       })
       .strict(),

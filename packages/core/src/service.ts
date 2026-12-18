@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type {
   Adapter,
@@ -47,6 +48,9 @@ export interface Binding {
   label?: string;
   /** Stable identity for the storage family. Compatible runtimes can keep existing public IDs. */
   identityNamespace?: Agent;
+}
+export interface PierServiceOptions {
+  roots?: readonly string[] | null;
 }
 type Scope = (session: Pick<NativeSession, 'cwd'>) => boolean;
 // Runtime v1 adapters can call the provider without forwarding scope. Preserve the identity
@@ -98,9 +102,11 @@ export class PierService {
   >();
   private readonly labels = new Map<Agent, string>();
   private readonly visible: Scope;
-  constructor(bindings: Binding[], visible: Scope) {
+  private readonly discoveryRoots: readonly string[];
+  constructor(bindings: Binding[], visible: Scope, options?: PierServiceOptions) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
+    this.discoveryRoots = options?.roots ? [...options.roots] : [];
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
       if (!source) throw new Error('a stable source identity is required');
       if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
@@ -438,7 +444,22 @@ export class PierService {
     return directory;
   }
 
-  async createModels(agent: Agent, cwd: string) {
+  private async defaultModelDiscoveryDirectory() {
+    const candidates = [...new Set([...this.discoveryRoots, homedir(), process.cwd()])];
+    for (const candidate of candidates) {
+      if (!candidate || !isAbsolute(candidate)) continue;
+      try {
+        const directory = await realpath(candidate);
+        if ((await stat(directory)).isDirectory() && this.visible({ cwd: directory }))
+          return directory;
+      } catch {
+        /* Try next fallback directory. */
+      }
+    }
+    throw new PierError('invalid_directory', '请提供可访问的工作目录以查询可用模型。', 400);
+  }
+
+  async createModels(agent: Agent, cwd?: string) {
     const sources = [...this.bindings.values()].filter(
       (adapter) => adapter.agent === agent && adapter.create,
     );
@@ -446,7 +467,11 @@ export class PierService {
       throw new PierError('create_unavailable', '当前来源无法确定新会话的创建位置。', 409);
     if (!sources[0].createModels)
       throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
-    return sources[0].createModels(await this.creationDirectory(cwd));
+    const directory =
+      cwd !== undefined
+        ? await this.creationDirectory(cwd)
+        : await this.defaultModelDiscoveryDirectory();
+    return sources[0].createModels(directory);
   }
 
   async prepareCreate(

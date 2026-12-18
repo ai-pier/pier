@@ -1,11 +1,52 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
-import { formatError, type DispatchMode, type MatterSettings } from './api.ts';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { findReplyModel } from '@ai-pier/core';
+import { formatError, type DispatchMode, type MatterSettings, type ReplyModels } from './api.ts';
 import type { MattersWebStore } from './store.ts';
 
 interface ProfileDraft {
   agent: string;
   model: string;
   effort: string;
+}
+
+type ModelCatalogState =
+  | { status: 'loading' }
+  | { status: 'ready'; catalog: ReplyModels }
+  | { status: 'error'; message: string; unsupported: boolean };
+
+const CUSTOM_MODEL_SENTINEL = '__custom_model__';
+
+const EFFORT_LABELS_ZH: Record<string, string> = {
+  none: '无',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '很高',
+  max: '最高',
+  ultra: '超高',
+};
+
+const EFFORT_LABELS_EN: Record<string, string> = {
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+function formatEffort(effort: string, isEn: boolean): string {
+  const table = isEn ? EFFORT_LABELS_EN : EFFORT_LABELS_ZH;
+  return table[effort] ?? effort;
+}
+
+function isUnsupportedCatalogError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'reply_settings_unavailable' || code === 'create_unavailable';
 }
 
 const MODES: Array<{ key: DispatchMode; zh: string; en: string; descZh: string; descEn: string }> =
@@ -88,6 +129,77 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
   const [error, setError] = useState('');
+  const [catalogs, setCatalogs] = useState<Record<string, ModelCatalogState>>({});
+  const [customModelModes, setCustomModelModes] = useState<Partial<Record<DispatchMode, boolean>>>(
+    {},
+  );
+  const inflightRef = useRef(new Map<string, AbortController>());
+
+  const fetchCatalog = useCallback(
+    (agent: string) => {
+      const existing = inflightRef.current.get(agent);
+      existing?.abort();
+      const controller = new AbortController();
+      inflightRef.current.set(agent, controller);
+      setCatalogs((map) => ({ ...map, [agent]: { status: 'loading' } }));
+      void store.api
+        .createModels(agent, controller.signal)
+        .then((catalog) => {
+          if (controller.signal.aborted) return;
+          inflightRef.current.delete(agent);
+          setCatalogs((map) => ({ ...map, [agent]: { status: 'ready', catalog } }));
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          inflightRef.current.delete(agent);
+          setCatalogs((map) => ({
+            ...map,
+            [agent]: {
+              status: 'error',
+              message: formatError(err, isEn),
+              unsupported: isUnsupportedCatalogError(err),
+            },
+          }));
+        });
+    },
+    [store, isEn],
+  );
+
+  useEffect(() => {
+    return () => {
+      for (const controller of inflightRef.current.values()) controller.abort();
+      inflightRef.current.clear();
+    };
+  }, [store]);
+
+  useEffect(() => {
+    if (loading || loadFailed) return;
+    const needed = [...new Set(MODES.map((m) => profiles[m.key].agent).filter(Boolean))];
+    if (!needed.length) return;
+    const runtimeMap = new Map(runtimes.map((r) => [r.id, r]));
+    for (const agent of needed) {
+      if (catalogs[agent] || inflightRef.current.has(agent)) continue;
+      const rt = runtimeMap.get(agent);
+      if (runtimes.length > 0 && (!rt || !rt.canCreate)) {
+        setCatalogs((map) =>
+          map[agent]
+            ? map
+            : {
+                ...map,
+                [agent]: {
+                  status: 'error',
+                  message: isEn
+                    ? 'Runtime does not support creating sessions.'
+                    : '当前运行时不可用或不支持新建会话。',
+                  unsupported: true,
+                },
+              },
+        );
+        continue;
+      }
+      fetchCatalog(agent);
+    }
+  }, [loading, loadFailed, profiles, runtimes, catalogs, fetchCatalog, isEn]);
 
   useEffect(() => {
     let alive = true;
@@ -277,7 +389,349 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
         <div className="mn-profiles-grid">
           {MODES.map((item) => {
             const draft = profiles[item.key];
-            const runtimeIds = new Set(runtimes.map((r) => r.id));
+            const runtimeById = new Map(runtimes.map((r) => [r.id, r]));
+            const creatableRuntimes = runtimes.filter((r) => r.canCreate);
+            const creatableIds = new Set(creatableRuntimes.map((r) => r.id));
+            const catalogState = draft.agent ? catalogs[draft.agent] : undefined;
+            const catalog = catalogState?.status === 'ready' ? catalogState.catalog : undefined;
+            const catalogLoading = Boolean(
+              draft.agent && (!catalogState || catalogState.status === 'loading'),
+            );
+            const catalogUnsupported = Boolean(
+              draft.agent && catalogState?.status === 'error' && catalogState.unsupported,
+            );
+            const modelManaged = catalog?.controls?.model === false || catalogUnsupported;
+            const effortManaged = catalog?.controls?.effort === false || catalogUnsupported;
+            const hasModelList = Boolean(catalog && !modelManaged && catalog.models.length > 0);
+            const isCustomModel = Boolean(hasModelList && customModelModes[item.key]);
+            const transientFallback = Boolean(
+              draft.agent &&
+              !catalogLoading &&
+              !catalogUnsupported &&
+              (catalogState?.status === 'error' ||
+                (catalog && !modelManaged && catalog.models.length === 0)),
+            );
+
+            const selectedModel = catalog
+              ? draft.model
+                ? findReplyModel(catalog.models, draft.model)
+                : modelManaged
+                  ? findReplyModel(catalog.models, catalog.current?.model)
+                  : undefined
+              : undefined;
+            const draftModelInList = Boolean(
+              catalog && draft.model && catalog.models.some((m) => m.id === draft.model),
+            );
+            const draftEffortInList = Boolean(
+              selectedModel &&
+              draft.effort &&
+              selectedModel.efforts.some((opt) => opt.id === draft.effort),
+            );
+
+            const defaultInheritLabel = isEn ? 'Default / inherit lead' : '跟随默认 / 继承主控';
+
+            const updateProfile = (patch: Partial<ProfileDraft>) => {
+              setProfiles((prev) => ({
+                ...prev,
+                [item.key]: { ...prev[item.key], ...patch },
+              }));
+              setSavedNotice('');
+            };
+
+            const setCustomMode = (enabled: boolean) => {
+              setCustomModelModes((prev) => ({ ...prev, [item.key]: enabled }));
+            };
+
+            const handleAgentChange = (agent: string) => {
+              setCustomMode(false);
+              updateProfile({ agent, model: '', effort: '' });
+            };
+
+            const handleModelChange = (model: string) => {
+              if (model === CUSTOM_MODEL_SENTINEL) {
+                const keepUnlisted = Boolean(draft.model && !selectedModel);
+                setCustomMode(true);
+                if (!keepUnlisted) updateProfile({ model: '', effort: '' });
+                return;
+              }
+              if (!model) {
+                updateProfile({ model: '', effort: '' });
+                return;
+              }
+              if (catalog) {
+                const nextEntry = findReplyModel(catalog.models, model);
+                const keepEffort = Boolean(
+                  draft.effort && nextEntry?.efforts.some((opt) => opt.id === draft.effort),
+                );
+                updateProfile({ model, effort: keepEffort ? draft.effort : '' });
+                return;
+              }
+              updateProfile({ model });
+            };
+
+            const modelFieldId = `mn-profile-${item.key}-model`;
+            const effortFieldId = `mn-profile-${item.key}-effort`;
+
+            const renderModelControl = () => {
+              const testId = `mn-profile-${item.key}-model`;
+              if (!draft.agent) {
+                return (
+                  <select
+                    id={modelFieldId}
+                    data-testid={testId}
+                    value={draft.model}
+                    disabled={!draft.model}
+                    onChange={(e) => handleModelChange(e.target.value)}
+                  >
+                    <option value="">{isEn ? 'Inherit lead' : '随主控继承'}</option>
+                    {draft.model && (
+                      <option value={draft.model}>
+                        {draft.model}
+                        {isEn ? ' (saved)' : '（当前配置）'}
+                      </option>
+                    )}
+                  </select>
+                );
+              }
+              if (catalogLoading) {
+                return (
+                  <select id={modelFieldId} data-testid={testId} value={draft.model} disabled>
+                    {draft.model && <option value={draft.model}>{draft.model}</option>}
+                    <option value="">{isEn ? 'Loading models…' : '正在读取模型…'}</option>
+                  </select>
+                );
+              }
+              if (modelManaged) {
+                return (
+                  <select
+                    id={modelFieldId}
+                    data-testid={testId}
+                    value={draft.model}
+                    disabled={!draft.model}
+                    onChange={(e) => updateProfile({ model: e.target.value })}
+                  >
+                    <option value="">{isEn ? 'Managed by runtime' : '由原生客户端管理'}</option>
+                    {draft.model && (
+                      <option value={draft.model}>
+                        {draft.model}
+                        {isEn ? ' (saved)' : '（当前配置）'}
+                      </option>
+                    )}
+                  </select>
+                );
+              }
+              if (isCustomModel) {
+                return (
+                  <input
+                    id={modelFieldId}
+                    type="text"
+                    data-testid={testId}
+                    value={draft.model}
+                    placeholder={
+                      isEn ? 'Enter model ID (e.g. proxy model)' : '输入模型 ID（如代理专属模型）'
+                    }
+                    onChange={(e) => updateProfile({ model: e.target.value })}
+                  />
+                );
+              }
+              if (hasModelList && catalog) {
+                const aliasMatch =
+                  draft.model && !draftModelInList
+                    ? findReplyModel(catalog.models, draft.model)
+                    : undefined;
+                return (
+                  <select
+                    id={modelFieldId}
+                    data-testid={testId}
+                    value={draft.model}
+                    onChange={(e) => handleModelChange(e.target.value)}
+                  >
+                    <option value="">{defaultInheritLabel}</option>
+                    {catalog.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name || m.id}
+                      </option>
+                    ))}
+                    {draft.model && !draftModelInList && (
+                      <option value={draft.model}>
+                        {aliasMatch
+                          ? `${aliasMatch.name || aliasMatch.id} (${draft.model})`
+                          : isEn
+                            ? `${draft.model} (custom)`
+                            : `${draft.model}（自定义）`}
+                      </option>
+                    )}
+                    <option value={CUSTOM_MODEL_SENTINEL}>
+                      {isEn ? 'Custom model ID…' : '其他模型（手动输入）…'}
+                    </option>
+                  </select>
+                );
+              }
+              return (
+                <input
+                  id={modelFieldId}
+                  type="text"
+                  data-testid={testId}
+                  value={draft.model}
+                  placeholder={isEn ? 'Default / inherit lead' : '留空跟随默认或继承主控'}
+                  onChange={(e) => updateProfile({ model: e.target.value })}
+                />
+              );
+            };
+
+            const renderEffortControl = () => {
+              const testId = `mn-profile-${item.key}-effort`;
+              if (!draft.agent) {
+                return (
+                  <select
+                    id={effortFieldId}
+                    data-testid={testId}
+                    value={draft.effort}
+                    disabled={!draft.effort}
+                    onChange={(e) => updateProfile({ effort: e.target.value })}
+                  >
+                    <option value="">{isEn ? 'Inherit lead' : '随主控继承'}</option>
+                    {draft.effort && (
+                      <option value={draft.effort}>
+                        {formatEffort(draft.effort, isEn)}
+                        {isEn ? ' (saved)' : '（当前配置）'}
+                      </option>
+                    )}
+                  </select>
+                );
+              }
+              if (catalogLoading) {
+                return (
+                  <select id={effortFieldId} data-testid={testId} value={draft.effort} disabled>
+                    {draft.effort && (
+                      <option value={draft.effort}>{formatEffort(draft.effort, isEn)}</option>
+                    )}
+                    <option value="">{isEn ? 'Waiting for models…' : '等待模型列表…'}</option>
+                  </select>
+                );
+              }
+              if (effortManaged) {
+                return (
+                  <select
+                    id={effortFieldId}
+                    data-testid={testId}
+                    value={draft.effort}
+                    disabled={!draft.effort}
+                    onChange={(e) => updateProfile({ effort: e.target.value })}
+                  >
+                    <option value="">{isEn ? 'Managed by runtime' : '由原生客户端管理'}</option>
+                    {draft.effort && (
+                      <option value={draft.effort}>
+                        {formatEffort(draft.effort, isEn)}
+                        {isEn ? ' (saved)' : '（当前配置）'}
+                      </option>
+                    )}
+                  </select>
+                );
+              }
+              if (transientFallback || isCustomModel) {
+                return (
+                  <input
+                    id={effortFieldId}
+                    type="text"
+                    data-testid={testId}
+                    value={draft.effort}
+                    placeholder={isEn ? 'e.g. high' : '例如 high / medium'}
+                    onChange={(e) => updateProfile({ effort: e.target.value })}
+                  />
+                );
+              }
+              if (catalog && !modelManaged && !draft.model) {
+                return (
+                  <select
+                    id={effortFieldId}
+                    data-testid={testId}
+                    value={draft.effort}
+                    disabled={!draft.effort}
+                    onChange={(e) => updateProfile({ effort: e.target.value })}
+                  >
+                    <option value="">{isEn ? 'Select a model first' : '先选择模型'}</option>
+                    {draft.effort && (
+                      <option value={draft.effort}>
+                        {formatEffort(draft.effort, isEn)}
+                        {isEn ? ' (saved)' : '（当前配置）'}
+                      </option>
+                    )}
+                  </select>
+                );
+              }
+              if (catalog && draft.model && !selectedModel) {
+                return (
+                  <input
+                    id={effortFieldId}
+                    type="text"
+                    data-testid={testId}
+                    value={draft.effort}
+                    placeholder={isEn ? 'e.g. high' : '例如 high / medium'}
+                    onChange={(e) => updateProfile({ effort: e.target.value })}
+                  />
+                );
+              }
+              if (!selectedModel || selectedModel.efforts.length === 0) {
+                return (
+                  <select
+                    id={effortFieldId}
+                    data-testid={testId}
+                    value={draft.effort}
+                    disabled={!draft.effort}
+                    onChange={(e) => updateProfile({ effort: e.target.value })}
+                  >
+                    <option value="">{isEn ? 'Not supported by model' : '该模型不支持调整'}</option>
+                    {draft.effort && (
+                      <option value={draft.effort}>
+                        {formatEffort(draft.effort, isEn)}
+                        {isEn ? ' (unsupported)' : '（当前模型不支持）'}
+                      </option>
+                    )}
+                  </select>
+                );
+              }
+              return (
+                <select
+                  id={effortFieldId}
+                  data-testid={testId}
+                  value={draft.effort}
+                  onChange={(e) => updateProfile({ effort: e.target.value })}
+                >
+                  <option value="">{defaultInheritLabel}</option>
+                  {selectedModel.efforts.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {formatEffort(opt.id, isEn)}
+                    </option>
+                  ))}
+                  {draft.effort && !draftEffortInList && (
+                    <option value={draft.effort}>
+                      {formatEffort(draft.effort, isEn)}
+                      {isEn ? ' (not in list)' : '（未在列表中）'}
+                    </option>
+                  )}
+                </select>
+              );
+            };
+
+            const fallbackHint = catalogUnsupported
+              ? isEn
+                ? 'Model and effort settings are managed by this runtime; leave blank.'
+                : '当前运行时由原生客户端管理模型与思考深度，留空即可。'
+              : transientFallback
+                ? catalogState?.status === 'error'
+                  ? isEn
+                    ? `Could not load models (${catalogState.message}); manual input enabled.`
+                    : `未能读取模型列表（${catalogState.message}），已切换为手动输入。`
+                  : isEn
+                    ? 'No models were returned; leave blank or enter values manually.'
+                    : '当前运行时返回了空的模型列表，可留空或手动填写。'
+                : '';
+            const canRetryCatalog = transientFallback;
+            const fallbackRuntimeLabel = draft.agent
+              ? (runtimeById.get(draft.agent)?.label ?? draft.agent)
+              : '';
+
             return (
               <div
                 key={item.key}
@@ -294,61 +748,63 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
                     <select
                       data-testid={`mn-profile-${item.key}-agent`}
                       value={draft.agent}
-                      onChange={(e) => {
-                        const agent = e.target.value;
-                        setProfiles((prev) => ({
-                          ...prev,
-                          [item.key]: { ...prev[item.key], agent },
-                        }));
-                        setSavedNotice('');
-                      }}
+                      onChange={(e) => handleAgentChange(e.target.value)}
                     >
                       <option value="">{isEn ? 'Inherit lead' : '继承主控'}</option>
-                      {runtimes.map((rt) => (
+                      {creatableRuntimes.map((rt) => (
                         <option key={rt.id} value={rt.id}>
                           {rt.label}
                         </option>
                       ))}
-                      {draft.agent && !runtimeIds.has(draft.agent) && (
-                        <option value={draft.agent}>{draft.agent}</option>
+                      {draft.agent && !creatableIds.has(draft.agent) && (
+                        <option value={draft.agent}>{fallbackRuntimeLabel}</option>
                       )}
                     </select>
                   </label>
-                  <label className="mn-field">
-                    <span>{isEn ? 'Model' : '模型'}</span>
-                    <input
-                      type="text"
-                      data-testid={`mn-profile-${item.key}-model`}
-                      value={draft.model}
-                      placeholder={isEn ? 'Inherit lead' : '留空继承主控'}
-                      onChange={(e) => {
-                        const model = e.target.value;
-                        setProfiles((prev) => ({
-                          ...prev,
-                          [item.key]: { ...prev[item.key], model },
-                        }));
-                        setSavedNotice('');
-                      }}
-                    />
-                  </label>
-                  <label className="mn-field">
-                    <span>{isEn ? 'Effort' : '思考深度'}</span>
-                    <input
-                      type="text"
-                      data-testid={`mn-profile-${item.key}-effort`}
-                      value={draft.effort}
-                      placeholder={isEn ? 'e.g. high' : '例如 high / medium'}
-                      onChange={(e) => {
-                        const effort = e.target.value;
-                        setProfiles((prev) => ({
-                          ...prev,
-                          [item.key]: { ...prev[item.key], effort },
-                        }));
-                        setSavedNotice('');
-                      }}
-                    />
-                  </label>
+                  <span className="mn-cascade-arrow" aria-hidden="true">
+                    ›
+                  </span>
+                  <div className="mn-field">
+                    <div className="mn-field-head">
+                      <label htmlFor={modelFieldId}>{isEn ? 'Model' : '模型'}</label>
+                      {isCustomModel && (
+                        <button
+                          type="button"
+                          className="mn-inline-link"
+                          data-testid={`mn-profile-${item.key}-use-list`}
+                          onClick={() => setCustomMode(false)}
+                        >
+                          {isEn ? 'Use list' : '返回列表'}
+                        </button>
+                      )}
+                    </div>
+                    {renderModelControl()}
+                  </div>
+                  <span className="mn-cascade-arrow" aria-hidden="true">
+                    ›
+                  </span>
+                  <div className="mn-field">
+                    <div className="mn-field-head">
+                      <label htmlFor={effortFieldId}>{isEn ? 'Effort' : '思考深度'}</label>
+                    </div>
+                    {renderEffortControl()}
+                  </div>
                 </div>
+                {fallbackHint && (
+                  <div className="mn-profile-hint" data-testid={`mn-profile-${item.key}-hint`}>
+                    <span>{fallbackHint}</span>
+                    {canRetryCatalog && (
+                      <button
+                        type="button"
+                        className="mn-inline-link"
+                        data-testid={`mn-profile-${item.key}-retry`}
+                        onClick={() => fetchCatalog(draft.agent)}
+                      >
+                        {isEn ? 'Retry' : '重试'}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}

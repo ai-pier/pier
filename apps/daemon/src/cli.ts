@@ -128,6 +128,7 @@ program
         projectPolicy(config.roots),
         hub,
         journal,
+        { roots: config.roots },
       );
       const node = new DeviceNode(devices, service, journal, providers);
       const hasPolicyConfig = Boolean(
