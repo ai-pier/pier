@@ -1,5 +1,6 @@
 import { runNpm } from './npm-command.ts';
 import { randomBytes } from 'node:crypto';
+import type { ExecFileOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { access, chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -43,6 +44,8 @@ export const builtinRuntimeAliases: Readonly<Record<string, string>> = {
   claude: '@ai-pier/runtime-claude',
   agy: '@ai-pier/runtime-agy',
   'agy-app': '@ai-pier/runtime-agy-app',
+  pi: '@ai-pier/runtime-pi',
+  zcode: '@ai-pier/runtime-zcode',
   gemini: '@ai-pier/runtime-acp',
   opencode: '@ai-pier/runtime-acp',
   acp: '@ai-pier/runtime-acp',
@@ -66,6 +69,7 @@ export interface AddRuntimeResult {
   label: string;
   module: string;
   installedFrom?: string;
+  packageName?: string;
   updated: boolean;
 }
 
@@ -253,11 +257,17 @@ async function findInstalledPackageDir(stateDir: string, pkgName: string): Promi
   }
 }
 
+export type NpmRunner = (
+  args: string[],
+  options: ExecFileOptions,
+) => Promise<{ stdout: string; stderr: string }>;
+
 async function runNpmInstall(
   installDir: string,
   spec: string,
   registry: string | undefined,
   env: NodeJS.ProcessEnv,
+  npmRunner: NpmRunner = runNpm,
 ): Promise<void> {
   await mkdir(installDir, { recursive: true, mode: 0o700 });
   const pkgJsonPath = join(installDir, 'package.json');
@@ -273,7 +283,7 @@ async function runNpmInstall(
   baseArgs.push(spec);
 
   try {
-    await runNpm(baseArgs, {
+    await npmRunner(baseArgs, {
       env,
       maxBuffer: 10 * 1024 * 1024,
     });
@@ -296,7 +306,7 @@ async function runNpmInstall(
         spec,
       ];
       try {
-        await runNpm(retryArgs, {
+        await npmRunner(retryArgs, {
           env,
           maxBuffer: 10 * 1024 * 1024,
         });
@@ -346,7 +356,12 @@ function looksLikeLocalPath(target: string): boolean {
 async function resolveRuntimeTarget(
   stateDir: string,
   rawTarget: string,
-  opts: { registry?: string; upgrade?: boolean; env?: NodeJS.ProcessEnv },
+  opts: {
+    registry?: string;
+    upgrade?: boolean;
+    env?: NodeJS.ProcessEnv;
+    npmRunner?: NpmRunner;
+  },
 ): Promise<{ modulePath: string; installedFrom?: string; packageName?: string }> {
   const env = opts.env ?? process.env;
   const trimmed = rawTarget.trim();
@@ -360,7 +375,7 @@ async function resolveRuntimeTarget(
     if (absPath.endsWith('.tgz') || absPath.endsWith('.tar.gz')) {
       const installDir = runtimePackagesDir(stateDir);
       const before = await readInstallDeps(installDir);
-      await runNpmInstall(installDir, absPath, opts.registry, env);
+      await runNpmInstall(installDir, absPath, opts.registry, env, opts.npmRunner);
       const after = await readInstallDeps(installDir);
       const matchedName =
         Object.keys(after).find((name) => after[name]?.includes(absPath)) ??
@@ -400,7 +415,7 @@ async function resolveRuntimeTarget(
   }
   const installDir = runtimePackagesDir(stateDir);
   const installSpec = opts.upgrade && !hasVersion ? `${name}@latest` : expanded;
-  await runNpmInstall(installDir, installSpec, opts.registry, env);
+  await runNpmInstall(installDir, installSpec, opts.registry, env, opts.npmRunner);
   const pkgDir = join(installDir, 'node_modules', ...name.split('/'));
   return {
     modulePath: await resolvePackageEntry(pkgDir),
@@ -444,6 +459,7 @@ export async function addRuntimeEntries(
     registry?: string;
     upgrade?: boolean;
     env?: NodeJS.ProcessEnv;
+    npmRunner?: NpmRunner;
   } = {},
 ): Promise<{ file: string; added: AddRuntimeResult[]; restartRequired: true }> {
   if (!targets.length) {
@@ -554,6 +570,7 @@ export async function addRuntimeEntries(
       label: identity.label,
       module: normalizedModule,
       ...(installedFrom && { installedFrom }),
+      ...(packageName && { packageName }),
       updated: existingIndex >= 0,
     });
   }

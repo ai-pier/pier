@@ -19,6 +19,7 @@ import {
   type PluginLoadFailure,
   type PluginManagement,
 } from './plugins.ts';
+import type { RuntimeManagement } from './runtime-catalog.ts';
 import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
@@ -84,6 +85,8 @@ export interface ServerDependencies {
   pluginFailures?: readonly PluginLoadFailure[];
   /** Only a standalone CLI host owns the persistent plugin configuration. */
   pluginManagement?: PluginManagement;
+  /** Optional runtime inventory/mutation manager owned by the standalone CLI host. */
+  runtimeManagement?: RuntimeManagement;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -126,6 +129,7 @@ function createRuntime({
   plugins = [],
   pluginFailures = [],
   pluginManagement,
+  runtimeManagement,
   version,
   isShuttingDown,
   publicBasePath,
@@ -348,6 +352,7 @@ function createRuntime({
     policy,
     suggestOrigin,
     pluginManagement,
+    runtimeManagement,
     isShuttingDown,
     journal,
     serverVersion,

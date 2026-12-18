@@ -11,6 +11,7 @@ import { Command } from 'commander';
 import { isPierPluginCliError, PierPluginCliError, type PierPlugin } from '@ai-pier/core/plugin';
 import { type SessionMcpProvider } from '@ai-pier/core';
 import { loadRuntimes } from './runtimes.ts';
+import { createRuntimeManagement } from './runtime-management.ts';
 import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { buildServer } from './server.ts';
@@ -129,6 +130,11 @@ program
         hub,
         journal,
       );
+      const runtimeManagement = await createRuntimeManagement({
+        state: config.state,
+        env: process.env,
+        active: () => service.runtimeSources(),
+      });
       const node = new DeviceNode(devices, service, journal, providers);
       const hasPolicyConfig = Boolean(
         config.allowedOrigins.length ||
@@ -159,6 +165,7 @@ program
         plugins,
         pluginFailures: pluginLoadFailures,
         pluginManagement,
+        runtimeManagement,
         service,
         journal,
         storage,
