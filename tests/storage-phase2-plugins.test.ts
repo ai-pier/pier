@@ -331,6 +331,21 @@ async function runMattersStoreContract(
       goal: 'Ship PG storage',
     });
     assert.equal(await store.hasOpenChildDelegations('codex.lead'), true);
+    // autoCallback defaults to true for legacy rows / omitted input, and persists false for observe-only.
+    assert.equal(del.autoCallback, true);
+    const observeDel = await store.createDelegation({
+      matterId: child.id,
+      supervisorSessionId: 'codex.lead',
+      childSessionId: 'codex.worker',
+      goal: 'Observe progress only',
+      autoCallback: false,
+    });
+    assert.equal(observeDel.autoCallback, false);
+    const flipped = await store.updateDelegation(del.id, { autoCallback: false });
+    assert.equal(flipped.autoCallback, false);
+    assert.equal(flipped.pendingCallback, false);
+    const restored = await store.updateDelegation(del.id, { autoCallback: true });
+    assert.equal(restored.autoCallback, true);
     await assert.rejects(
       async () =>
         await store.createDelegation({
@@ -454,8 +469,12 @@ async function runMattersStoreContract(
         cancelDelegations: true,
       });
       assert.equal(unassign.unbound, true);
-      assert.equal(unassign.cancelledDelegations.length, 1);
-      assert.equal(unassign.cancelledDelegations[0].status, 'cancelled');
+      // Both the auto-callback and observe-only rows for this child are open and must cancel.
+      assert.equal(unassign.cancelledDelegations.length, 2);
+      const cancelledIds = new Set(unassign.cancelledDelegations.map((d) => d.id));
+      assert.ok(cancelledIds.has(del.id));
+      assert.ok(cancelledIds.has(observeDel.id));
+      assert.ok(unassign.cancelledDelegations.every((d) => d.status === 'cancelled'));
 
       assert.equal(await reopened.removeMemory(child.id, 'local'), true);
       assert.equal(await reopened.deleteMatter(root.id), true);
@@ -999,6 +1018,7 @@ test(
         { plugin_id: 'cron', version: 1 },
         { plugin_id: 'matters', version: 1 },
         { plugin_id: 'matters', version: 2 },
+        { plugin_id: 'matters', version: 3 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

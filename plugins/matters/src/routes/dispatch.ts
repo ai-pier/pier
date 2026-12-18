@@ -66,6 +66,7 @@ export function registerDispatchRoute(
       settings?: ReplySettings;
       pierMcp?: PierMcpAccess;
       maxAutoRounds?: number;
+      autoCallback?: boolean;
       requestId?: string;
     };
   }>(
@@ -106,6 +107,7 @@ export function registerDispatchRoute(
               minimum: 0,
               maximum: matterLimits.maxAutoRounds,
             },
+            autoCallback: { type: 'boolean' },
             requestId: { type: 'string', format: 'uuid' },
           },
         },
@@ -123,6 +125,7 @@ export function registerDispatchRoute(
         childRole = 'member',
         pierMcp,
         maxAutoRounds,
+        autoCallback,
         requestId = randomUUID(),
       } = req.body;
       const matter = await store.requireMatter(matterId);
@@ -172,6 +175,7 @@ export function registerDispatchRoute(
             goal,
             acceptanceCriteria,
             maxAutoRounds,
+            ...(autoCallback !== undefined && { autoCallback }),
           },
         },
       });

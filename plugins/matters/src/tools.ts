@@ -209,6 +209,10 @@ const inputs = {
     settings: settingsSchema.optional(),
     pierMcp: z.enum(pierMcpAccessModes).default('read-write'),
     maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
+    autoCallback: z
+      .boolean()
+      .optional()
+      .describe('false 为观察型派发：只追踪进度，不自动回调唤醒主控；省略时默认 true。'),
     requestId: requestId.optional(),
   }),
   matter_delegate: z.strictObject({
@@ -245,6 +249,12 @@ const inputs = {
     lastSummary: z.string().max(2000).optional().describe('更新结论或当前进展摘要。'),
     maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
     resetAutoRounds: z.boolean().optional().describe('重置自动打回计数。'),
+    autoCallback: z
+      .boolean()
+      .optional()
+      .describe(
+        '是否自动回调唤醒主控：false 为观察型托管，仅追踪状态与上下级进度，绝不自动唤醒主控或打断等待审批的会话；省略时默认 true（保持自动回调）。',
+      ),
   }),
   matter_escalate: z.strictObject({
     delegationId: z.string().min(1).max(128).describe('要升级的托管任务 ID。'),

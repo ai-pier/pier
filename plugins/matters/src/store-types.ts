@@ -92,6 +92,7 @@ export type DelegationRow = {
   escalation_revision?: number | string;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
+  auto_callback?: number | boolean;
   created_at: string;
   updated_at: string;
   completed_at: string | null;

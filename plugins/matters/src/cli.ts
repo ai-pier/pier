@@ -344,6 +344,7 @@ export function registerCli(ctx: PierPluginCliContext) {
       return rounds;
     })
     .option('--request-id <uuid>', '幂等操作标识')
+    .option('--no-auto-callback', '观察型派发：子会话只追踪进度，完成/需介入时不自动回调唤醒主控')
     .action(
       async (
         matterId: string,
@@ -360,6 +361,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           device?: string;
           mcp?: PierMcpAccess;
           maxAutoRounds?: number;
+          autoCallback?: boolean;
           requestId?: string;
         },
       ) => {
@@ -387,6 +389,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           pierMcp: opts.mcp,
           acceptanceCriteria: opts.acceptance,
           maxAutoRounds: opts.maxAutoRounds,
+          ...(opts.autoCallback === false && { autoCallback: false }),
           requestId,
         });
         output(receipt);
@@ -457,12 +460,13 @@ export function registerCli(ctx: PierPluginCliContext) {
     .requiredOption('--goal <text>', '子任务目标')
     .option('--acceptance <text>', '验收标准')
     .option('--max-auto-rounds <n>', '自动推进轮次上限')
+    .option('--no-auto-callback', '观察型：只追踪进度与关系，不自动回调主控')
     .action(
       async (
         matterId: string,
         supervisorSessionId: string,
         childSessionId: string,
-        opts: { goal: string; acceptance?: string; maxAutoRounds?: string },
+        opts: { goal: string; acceptance?: string; maxAutoRounds?: string; autoCallback?: boolean },
       ) =>
         output(
           await client().createDelegation({
@@ -472,6 +476,7 @@ export function registerCli(ctx: PierPluginCliContext) {
             goal: opts.goal,
             ...(opts.acceptance && { acceptanceCriteria: opts.acceptance }),
             ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: Number(opts.maxAutoRounds) }),
+            ...(opts.autoCallback === false && { autoCallback: false }),
           }),
         ),
     );
@@ -533,6 +538,8 @@ export function registerCli(ctx: PierPluginCliContext) {
       return rounds;
     })
     .option('--reset-auto-rounds', '重置自动推进计数')
+    .option('--auto-callback', '恢复自动回调主控（自动推进托管）')
+    .option('--no-auto-callback', '设为观察型托管，不自动回调主控')
     .option('--clear-escalation', '清除当前人工升级记录')
     .action(
       async (
@@ -546,6 +553,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           acceptance?: string;
           maxAutoRounds?: number;
           resetAutoRounds?: boolean;
+          autoCallback?: boolean;
           clearEscalation?: boolean;
         },
       ) => {
@@ -564,6 +572,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           ...(opts.acceptance !== undefined && { acceptanceCriteria: opts.acceptance }),
           ...(opts.maxAutoRounds !== undefined && { maxAutoRounds: opts.maxAutoRounds }),
           ...(opts.resetAutoRounds && { resetAutoRounds: true }),
+          ...(opts.autoCallback !== undefined && { autoCallback: opts.autoCallback }),
           ...(opts.clearEscalation && { escalation: null }),
         };
         if (Object.keys(patch).length === 0) {

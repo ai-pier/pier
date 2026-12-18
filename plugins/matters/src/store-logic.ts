@@ -284,6 +284,12 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     typeof row.pending_callback === 'boolean'
       ? row.pending_callback
       : Number(row.pending_callback) === 1;
+  const autoCallback =
+    row.auto_callback === undefined || row.auto_callback === null
+      ? true
+      : typeof row.auto_callback === 'boolean'
+        ? row.auto_callback
+        : Number(row.auto_callback) === 1;
   return {
     id: row.id,
     matterId: row.matter_id,
@@ -302,6 +308,7 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
     escalationRevision,
     ...(pendingEscalationClaim && { pendingEscalationClaim }),
     pendingCallback,
+    autoCallback,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.completed_at && { completedAt: row.completed_at }),

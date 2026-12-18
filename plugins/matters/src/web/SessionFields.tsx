@@ -7,6 +7,7 @@ import {
   type MatterWorkspaceSnapshot,
 } from '../model.ts';
 import { Icon } from './Icon.tsx';
+import { mc } from './i18n.ts';
 
 export function Header({
   session,
@@ -46,14 +47,15 @@ export function Header({
           {sessionBinding?.role === 'coordinator' && <em>{isEn ? 'Lead' : '主控'}</em>}
         </button>
       )}
-      <details className="head-menu" ref={matterMenu}>
+      <details className="head-menu matter-entry" ref={matterMenu}>
         <summary
-          className="icon-button"
-          aria-label={isEn ? 'Assign to matter' : '归入事项'}
-          title={isEn ? 'Assign to matter' : '归入事项 / 事项管理'}
+          className="icon-button matter-entry-trigger"
+          aria-label={isEn ? 'Matter & membership' : '事项与归属管理'}
+          title={mc(isEn).headerEntryTitle}
           data-testid="thread-matter-menu"
         >
           <Icon name="folder" size={15} />
+          <span className="matter-entry-label">{mc(isEn).headerEntry}</span>
         </summary>
         <nav aria-label={isEn ? 'Matter actions' : '事项归属'}>
           {!sessionMatter && (

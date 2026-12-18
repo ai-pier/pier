@@ -268,6 +268,12 @@ export interface MatterDelegation {
   escalationRevision: number;
   pendingEscalationClaim?: MatterPendingEscalationClaim;
   pendingCallback: boolean;
+  /**
+   * Whether this delegation may automatically wake the supervisor on child progress.
+   * `false` = observe-only delegation: track status/hierarchy but never inject a callback
+   * wake-up into supervisor or child. Defaults to `true` so legacy records keep behavior.
+   */
+  autoCallback: boolean;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -288,6 +294,7 @@ export interface CreateMatterContext {
   goal?: string;
   acceptanceCriteria?: string;
   maxAutoRounds?: number;
+  autoCallback?: boolean;
 }
 
 export interface MatterMemberSummary extends MatterSessionIndex {
@@ -423,6 +430,8 @@ export interface CreateDelegationInput {
   goal: string;
   acceptanceCriteria?: string;
   maxAutoRounds?: number;
+  /** false = observe-only delegation (no automatic supervisor wake-up). Defaults to true. */
+  autoCallback?: boolean;
 }
 
 export interface UpdateDelegationInput {
@@ -434,6 +443,8 @@ export interface UpdateDelegationInput {
   lastSummary?: string;
   escalation?: MatterEscalation | null;
   resetAutoRounds?: boolean;
+  /** Toggle observe-only mode after creation. */
+  autoCallback?: boolean;
 }
 
 export interface MatterEnvelopeInfo {
@@ -703,6 +714,10 @@ const matterContextSchema = z
       .max(matterLimits.maxAutoRounds)
       .optional()
       .describe('自动推进打回上限（防死循环熔断）。'),
+    autoCallback: z
+      .boolean()
+      .optional()
+      .describe('是否允许自动回调唤醒主控；false 为观察型托管，仅追踪状态与上下级关系。'),
   })
   .optional();
 
