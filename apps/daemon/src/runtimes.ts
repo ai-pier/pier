@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { access, chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -117,11 +117,16 @@ async function writeRuntimeEntries(file: string, entries: readonly RuntimeConfig
   await rename(temp, file);
 }
 
-export async function importRuntimeExtension(modulePath: string): Promise<RuntimeExtension> {
+export async function importRuntimeExtension(
+  modulePath: string,
+  cacheBust?: string,
+): Promise<RuntimeExtension> {
   if (!isAbsolute(modulePath)) {
     throw new PierError('invalid_request', '运行时扩展模块路径必须是绝对路径。', 400);
   }
-  const { default: extension } = (await import(pathToFileURL(modulePath).href)) as {
+  const baseUrl = pathToFileURL(modulePath).href;
+  const url = cacheBust ? `${baseUrl}?v=${encodeURIComponent(cacheBust)}` : baseUrl;
+  const { default: extension } = (await import(url)) as {
     default?: RuntimeExtension;
   };
   if (
@@ -618,6 +623,7 @@ export async function removeRuntimeEntry(
 export async function resolveRuntimeEntries(
   state: string,
   env: NodeJS.ProcessEnv,
+  options?: { bypassModuleCache?: boolean },
 ): Promise<ResolvedRuntimeEntry[]> {
   const file = runtimesFile(state, env);
   const config = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
@@ -628,7 +634,12 @@ export async function resolveRuntimeEntries(
   const resolved: ResolvedRuntimeEntry[] = [];
   const agentIds = new Set<string>();
   for (const entry of entries) {
-    const extension = await importRuntimeExtension(entry.module);
+    let cacheBust: string | undefined;
+    if (options?.bypassModuleCache) {
+      const info = await stat(entry.module);
+      cacheBust = `${info.mtimeMs}-${info.size}`;
+    }
+    const extension = await importRuntimeExtension(entry.module, cacheBust);
     const identity = resolveRuntimeIdentity(extension, entry.options);
     if (agentIds.has(identity.id)) throw new Error('Duplicate runtime extension: ' + identity.id);
     agentIds.add(identity.id);

@@ -20,6 +20,7 @@ import type { ProviderStore } from './provider-store.ts';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
+  adapterMethods,
   BrokerDetachedError,
   BrokerPeer,
   brokerOperationScope,
@@ -35,6 +36,7 @@ import {
   type BrokerCall,
   type BrokerCallResult,
   type BrokerEventEnvelope,
+  type BrokerExpectedRuntime,
   type BrokerHost,
   type BrokerHostRequest,
   type BrokerMethod,
@@ -50,6 +52,7 @@ interface Options {
   events: EventStorage;
   providers: ProviderStore;
   servers: SessionMcpProvider['servers'];
+  expectedRuntimes?: BrokerExpectedRuntime[];
 }
 
 async function launch(entryScript: string, { stateDir, env = process.env }: Options) {
@@ -192,6 +195,7 @@ export class RuntimeBrokerClient {
       providerProfiles,
       compatibleProviders,
       runtimeEnv: brokerRuntimeEnv(this.options.env ?? process.env),
+      ...(this.options.expectedRuntimes && { expectedRuntimes: this.options.expectedRuntimes }),
     };
   }
 
@@ -328,17 +332,32 @@ export class RuntimeBrokerClient {
         };
       },
     } as Adapter;
-    for (const method of methods) {
+    const attachMethod = (method: BrokerMethod) => {
       Object.assign(adapter, {
         [method]: async (...args: unknown[]) => {
           const result = await this.call(descriptor, method, args);
+          if (result.capabilities) syncCapabilities(result.capabilities);
           for (const item of result.bindings ?? []) metadata.set(item.nativeId, item);
           if (method === 'list' && typeof args[0] === 'function')
             for (const issue of result.issues ?? []) args[0](deserializePierError(issue));
           return method === 'readImage' ? decodeBrokerImage(result.value as string) : result.value;
         },
       });
-    }
+    };
+    const syncCapabilities = (caps: Pick<BrokerBinding, 'adapter' | 'methods'>) => {
+      Object.assign(adapter, caps.adapter);
+      descriptor.adapter = caps.adapter;
+      descriptor.methods = caps.methods;
+      const allowed = new Set(caps.methods);
+      for (const name of adapterMethods) {
+        if (allowed.has(name)) {
+          if (typeof adapter[name] !== 'function') attachMethod(name);
+        } else if (name in adapter) {
+          delete (adapter as unknown as Record<string, unknown>)[name];
+        }
+      }
+    };
+    for (const method of methods) attachMethod(method);
     return { ...binding, adapter };
   }
 

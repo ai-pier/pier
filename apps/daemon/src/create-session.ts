@@ -29,6 +29,7 @@ type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
   settings?: ReplySettings;
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
+  pluginData?: Record<string, unknown>;
 };
 
 export async function createNativeSession(
@@ -67,14 +68,24 @@ export async function createNativeSession(
     text,
     requestId,
     async () => {
-      // Only the dispatch owner may bind permissions to this request ID.
-      const { maxPermissionMode, isolation } = request;
+      // Only the dispatch owner may bind permissions and plugin metadata to this request ID.
+      const { maxPermissionMode, isolation, pluginData } = request;
       const permissionMode = effectiveSettings?.permissionMode;
-      if (permissionMode || maxPermissionMode || isolation)
+      const sessionCreated = pluginData
+        ? {
+            agent,
+            cwd: prepared.cwd,
+            requestId,
+            ...(pierMcp && { pierMcp }),
+            pluginData,
+          }
+        : undefined;
+      if (permissionMode || maxPermissionMode || isolation || sessionCreated)
         await journal.savePendingOperationSecurity(requestId, {
           permissionMode,
           maxPermissionMode,
           isolation,
+          sessionCreated,
         });
       return prepared.deliver((id, update) => {
         void events.stream({ id, cwd: prepared.cwd, agent }, requestId, update);

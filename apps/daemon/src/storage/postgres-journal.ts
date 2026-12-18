@@ -35,6 +35,7 @@ import type {
   MaybePromise,
   OperationOutcome,
   PendingOperationSecurity,
+  PendingSessionCreated,
   RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
@@ -51,6 +52,7 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
   }
   private _token?: string;
   private isActive?: (requestId: string) => boolean;
+  private readonly pendingCreatedListeners = new Set<() => void>();
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
   private readonly providerCache = new Map<string, string>();
@@ -449,8 +451,37 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
     );
   }
 
+  onPendingSessionCreated(listener: () => void): () => void {
+    this.pendingCreatedListeners.add(listener);
+    return () => {
+      this.pendingCreatedListeners.delete(listener);
+    };
+  }
+
+  async listPendingSessionCreated(): Promise<PendingSessionCreated[]> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key LIKE 'op-created:%'`,
+    );
+    const items: PendingSessionCreated[] = [];
+    for (const row of res.rows) {
+      try {
+        items.push(JSON.parse(row.value) as PendingSessionCreated);
+      } catch {
+        /* Ignore malformed leftover entry. */
+      }
+    }
+    return items;
+  }
+
+  async clearPendingSessionCreated(requestId: string): Promise<void> {
+    await this.runner.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+      'op-created:' + requestId,
+    ]);
+  }
+
   async reconcileOperation(requestId: string, outcome: OperationOutcome): Promise<boolean> {
     let credential: SessionCredentialRecord | undefined;
+    let queuedCreated = false;
     const changed = await this.runner.transaction(async (tx) => {
       const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
       const send = await tx.query<{ session: string }>(
@@ -481,11 +512,25 @@ export class PostgresJournalStorage extends PostgresJournalAccess implements Jou
             await this.rememberPermission(tx, session ?? send.rows[0].session, meta.permissionMode);
           if (session && meta.isolation)
             await this.setSessionIsolation(session, meta.isolation, tx);
+          if (session && meta.sessionCreated) {
+            await tx.query(
+              `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+              [
+                'op-created:' + requestId,
+                JSON.stringify({ ...meta.sessionCreated, sessionId: session }),
+              ],
+            );
+            queuedCreated = true;
+          }
         }
       }
       return true;
     });
     if (credential) this.sessionCredentials.index(credential);
+    if (queuedCreated) {
+      for (const listener of [...this.pendingCreatedListeners]) listener();
+    }
     return changed;
   }
 

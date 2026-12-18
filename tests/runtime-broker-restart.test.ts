@@ -685,3 +685,193 @@ test(
     }
   },
 );
+
+test(
+  'in-place hosting upgrade, dynamic ACP capability recovery, and detached plugin sessionCreated replay',
+  unix,
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-rb-upg-')));
+    const state = join(root, 'state');
+    await mkdir(state, { mode: 0o700 });
+    const upgradeMod = join(root, 'upgradable-runtime.mjs');
+    const onlineFlag = join(root, 'acp-online');
+    const writeRuntime = async (hosting: 'broker' | undefined) => {
+      await writeFile(
+        upgradeMod,
+        `import { existsSync } from 'node:fs';
+const onlineFlag = ${JSON.stringify(onlineFlag)};
+const root = ${JSON.stringify(root)};
+let online = existsSync(onlineFlag);
+export default {
+  protocolVersion: 1,
+  ${hosting ? "hosting: 'broker'," : ''}
+  id: 'dyn-acp',
+  label: 'Dynamic ACP',
+  create() {
+    return {
+      source: root,
+      adapter: {
+        agent: 'dyn-acp',
+        get supportsImageInput() { return online; },
+        get supportsPierMcp() { return online; },
+        async list() {
+          online = existsSync(onlineFlag);
+          return [{ nativeId: 'dyn-1', cwd: root, title: 'Dynamic', updatedAt: new Date().toISOString(), activity: { state: 'idle' } }];
+        },
+        async lookup(id) {
+          return { nativeId: id, cwd: root, title: 'Dynamic', updatedAt: new Date().toISOString(), activity: { state: 'idle' } };
+        },
+        async read(id) {
+          return {
+            session: { nativeId: id, cwd: root, title: 'Dynamic', updatedAt: new Date().toISOString(), activity: { state: 'idle' } },
+            access: { mode: 'reply' },
+            messages: [],
+          };
+        },
+        async send(id) { return { nativeId: id }; },
+        async create() { return { nativeId: 'dyn-created' }; },
+      },
+    };
+  },
+};`,
+      );
+    };
+    // 1. Start with broker-test (broker) + dyn-acp (in-process)
+    await writeRuntime(undefined);
+    await writeFile(
+      join(state, 'runtimes.json'),
+      JSON.stringify([{ module: fixture }, { module: upgradeMod }]),
+    );
+    const srv = createServer().listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    const port = (srv.address() as { port: number }).port;
+    srv.close();
+    await once(srv, 'close');
+    const env = {
+      PATH: process.env.PATH,
+      HOME: root,
+      PIER_STATE_DIR: state,
+      PIER_PORT: String(port),
+      PIER_PROJECTS: JSON.stringify([root]),
+    };
+    const pidFile = join(state, 'runtime-broker.pid');
+    t.after(async () => {
+      try {
+        const pid = readLiveDaemonPid(state);
+        if (pid) process.kill(pid, 'SIGTERM');
+        if (existsSync(pidFile)) {
+          const b = Number(readFileSync(pidFile));
+          if (isProcessAlive(b)) process.kill(b, 'SIGTERM');
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+    const cli = async (...args: string[]) =>
+      JSON.parse((await run(process.execPath, [entry, ...args], { env, timeout: 25_000 })).stdout);
+    await cli('connect');
+    const client = openLocalPier(env);
+    assert.ok((await client.list()).sessions.some((s) => s.agent === 'dyn-acp'));
+
+    // 2. Upgrade dyn-acp in-place from in-process to broker hosting and restart: must NOT vanish!
+    await delay(25);
+    await writeRuntime('broker');
+    await cli('connect', '--restart');
+    const status = await cli('runtime', 'status');
+    assert.ok(status.agents.includes('dyn-acp'), 'upgraded runtime must be hosted in broker');
+    assert.ok((await client.list()).sessions.some((s) => s.agent === 'dyn-acp'));
+
+    // 3. dyn-acp starts offline (supportsImageInput=false, supportsPierMcp=false), then comes online on list():
+    const samplePng = {
+      mediaType: 'image/png' as const,
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    };
+    const beforeCaps = await client.creationCapabilities('dyn-acp');
+    assert.equal(beforeCaps.pierMcp, false);
+    await assert.rejects(
+      client.create('dyn-acp', root, 'img before', crypto.randomUUID(), { images: [samplePng] }),
+      { code: 'image_input_unavailable' },
+    );
+    await writeFile(onlineFlag, '1');
+    await client.refreshCatalog();
+    const afterCaps = await client.creationCapabilities('dyn-acp');
+    assert.equal(afterCaps.pierMcp, true);
+    const createdWithImg = await client.create('dyn-acp', root, 'img after', crypto.randomUUID(), {
+      images: [samplePng],
+      pierMcp: 'read',
+    });
+    assert.equal(createdWithImg.nativeId, 'dyn-created');
+    await cli('disconnect', '--stop', '--stop-runtimes');
+
+    // 4. Detached broker creation replays plugin onSessionCreated on fresh server onReady once.
+    const pluginDir = await mkdtemp(join(tmpdir(), 'pier-plugin-replay-'));
+    t.after(() => rm(pluginDir, { recursive: true, force: true }));
+    const journal1 = new SendJournal(pluginDir);
+    const reqId = crypto.randomUUID();
+    const createdSessionId = 'dyn-acp.src.created-1';
+    await assert.rejects(
+      journal1.dispatch(
+        'dyn-acp.src.' + reqId,
+        'dispatch child',
+        reqId,
+        async () => {
+          journal1.savePendingOperationSecurity(reqId, {
+            sessionCreated: {
+              agent: 'dyn-acp',
+              cwd: pluginDir,
+              requestId: reqId,
+              pierMcp: 'read-write',
+              pluginData: { matterId: 'matter-42', role: 'worker' },
+            },
+          });
+          throw new BrokerDetachedError();
+        },
+        { cwd: pluginDir, kind: 'message', creation: true, pierMcp: 'read-write' },
+      ),
+      { code: 'delivery_unknown' },
+    );
+    journal1.reconcileOperation(reqId, {
+      state: 'completed',
+      receipt: { nativeId: 'created-1', sessionId: createdSessionId },
+    });
+    journal1.close();
+
+    const received: unknown[] = [];
+    const journal2 = new SendJournal(pluginDir);
+    const app = buildServer({
+      service: new PierService([], () => true),
+      journal: journal2,
+      plugins: [
+        {
+          protocolVersion: 1,
+          id: 'test-matters',
+          name: 'Test Matters',
+          version: '1.0.0',
+          server(host) {
+            host.onSessionCreated(async (info) => {
+              received.push(info);
+            });
+          },
+        },
+      ],
+    });
+    await app.ready();
+    await app.close();
+    assert.deepEqual(received, [
+      {
+        sessionId: createdSessionId,
+        agent: 'dyn-acp',
+        cwd: pluginDir,
+        requestId: reqId,
+        pierMcp: 'read-write',
+        pluginData: { matterId: 'matter-42', role: 'worker' },
+      },
+    ]);
+    const journal3 = new SendJournal(pluginDir);
+    try {
+      assert.deepEqual(journal3.listPendingSessionCreated(), []);
+    } finally {
+      journal3.close();
+    }
+  },
+);

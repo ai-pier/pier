@@ -71,6 +71,7 @@ import type {
   MaybePromise,
   OperationOutcome,
   PendingOperationSecurity,
+  PendingSessionCreated,
   RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
@@ -307,6 +308,7 @@ export class SendJournal {
   private readonly db: DatabaseSync;
   private readonly locks: string;
   private isActive?: (requestId: string) => boolean;
+  private readonly pendingCreatedListeners = new Set<() => void>();
   private closed = false;
   readonly token: string;
   readonly directory: string;
@@ -1019,8 +1021,35 @@ export class SendJournal {
       .run('op-meta:' + requestId, JSON.stringify(meta));
   }
 
+  onPendingSessionCreated(listener: () => void): () => void {
+    this.pendingCreatedListeners.add(listener);
+    return () => {
+      this.pendingCreatedListeners.delete(listener);
+    };
+  }
+
+  listPendingSessionCreated(): PendingSessionCreated[] {
+    const rows = this.db
+      .prepare("SELECT value FROM settings WHERE key LIKE 'op-created:%'")
+      .all() as { value: string }[];
+    const items: PendingSessionCreated[] = [];
+    for (const row of rows) {
+      try {
+        items.push(JSON.parse(row.value) as PendingSessionCreated);
+      } catch {
+        /* Ignore malformed leftover entry. */
+      }
+    }
+    return items;
+  }
+
+  clearPendingSessionCreated(requestId: string) {
+    this.db.prepare('DELETE FROM settings WHERE key=?').run('op-created:' + requestId);
+  }
+
   reconcileOperation(requestId: string, outcome: OperationOutcome): boolean {
     let credential: SessionCredentialRecord | undefined;
+    let queuedCreated = false;
     const changed = this.transaction(() => {
       const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
       const send = this.db
@@ -1051,11 +1080,23 @@ export class SendJournal {
               meta.permissionMode,
             );
           if (session && meta.isolation) this.setSessionIsolation(session, meta.isolation);
+          if (session && meta.sessionCreated) {
+            this.db
+              .prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)')
+              .run(
+                'op-created:' + requestId,
+                JSON.stringify({ ...meta.sessionCreated, sessionId: session }),
+              );
+            queuedCreated = true;
+          }
         }
       }
       return true;
     });
     if (credential) this.sessionCredentials.index(credential);
+    if (queuedCreated) {
+      for (const listener of [...this.pendingCreatedListeners]) listener();
+    }
     return changed;
   }
 

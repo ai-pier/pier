@@ -15,7 +15,7 @@ import {
   type ResolvedPluginSkillBundle,
 } from './plugins.ts';
 import { execSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -177,6 +177,16 @@ program
       const entries = await resolveRuntimeEntries(config.state, process.env);
       const { broker, inProcess } = splitRuntimeEntries(entries);
       if (broker.length) {
+        const expectedRuntimes = broker.map((entry) => {
+          const info = statSync(entry.module);
+          return {
+            id: entry.identity.id,
+            module: entry.module,
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+            optionsJson: JSON.stringify(entry.options ?? {}),
+          };
+        });
         brokerClient = await connectRuntimeBroker(process.argv[1], {
           stateDir: config.state,
           env: process.env,
@@ -184,6 +194,7 @@ program
           events: storage.events,
           providers,
           servers,
+          expectedRuntimes,
         });
       }
       const runtimeBindings = await loadRuntimeBindings(

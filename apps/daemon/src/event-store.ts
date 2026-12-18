@@ -234,7 +234,7 @@ export class EventStore {
           .prepare('UPDATE live_messages SET interrupted=1 WHERE session=? AND request=?')
           .run(session.id, request);
         if (update.type === 'turnFailed') {
-          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native');
+          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native', true);
         } else {
           this.emit(session, { type: 'message.failed' });
         }
@@ -607,12 +607,18 @@ export class EventStore {
     session: Pick<Session, 'id' | 'agent' | 'cwd'>,
     event: Emission,
     source: 'snapshot' | 'native' = 'snapshot',
+    ignoreDuplicate = false,
   ) {
     const at = new Date().toISOString();
     const payload = { ...event, source };
     const result = this.db
-      .prepare('INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)')
+      .prepare(
+        ignoreDuplicate
+          ? 'INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING'
+          : 'INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)',
+      )
       .run(session.id, session.agent, session.cwd, at, JSON.stringify(payload));
+    if (ignoreDuplicate && !result.changes) return;
     this.enqueueNotification({
       cwd: session.cwd,
       event: {

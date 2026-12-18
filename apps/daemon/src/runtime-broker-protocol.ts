@@ -118,12 +118,21 @@ export type BrokerOperationRecord = { requestId: string } & (
   | OperationOutcome
 );
 
+export interface BrokerExpectedRuntime {
+  id: string;
+  module: string;
+  mtimeMs: number;
+  size: number;
+  optionsJson: string;
+}
+
 export interface BrokerHost {
   mcpAccess: [string, PierMcpAccess][];
   sessionProviders: [string, string][];
   providerProfiles: ProviderProfile[];
   compatibleProviders: Record<ProviderWireApi, string[]>;
   runtimeEnv?: Record<string, string>;
+  expectedRuntimes?: BrokerExpectedRuntime[];
 }
 
 export const adapterMethods = [
@@ -189,6 +198,7 @@ export interface BrokerCallResult {
   value: unknown;
   issues?: WireError[];
   bindings?: { nativeId: string; access?: PierMcpAccess; provider?: string }[];
+  capabilities?: Pick<BrokerBinding, 'adapter' | 'methods'>;
 }
 
 export interface BrokerStatus {

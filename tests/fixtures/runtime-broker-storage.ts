@@ -66,6 +66,13 @@ export function registerBrokerStorageTests() {
               permissionMode: 'read-only',
               maxPermissionMode: 'read-only',
               isolation: { visibility: 'hidden', ephemeral: true, delegatedOwnerId: 'owner' },
+              sessionCreated: {
+                agent: 'test',
+                cwd: session.cwd,
+                requestId,
+                pierMcp: 'read',
+                pluginData: { matterId: 'matter-1', role: 'member' },
+              },
             });
             await storage.journal.applyRuntimeBinding(mutation);
             throw new BrokerDetachedError();
@@ -124,6 +131,27 @@ export function registerBrokerStorageTests() {
       );
       assert.equal(await events.brokerCursor('epoch'), 7);
 
+      // Duplicate native turnFailed frames (e.g. Agy disconnect race) must be idempotent and advance cursor.
+      assert.equal(
+        await events.applyBrokerStream('epoch', 8, session, 'dup-req', {
+          type: 'turnFailed',
+          turnId: 'dup-turn',
+        }),
+        true,
+      );
+      assert.equal(
+        await events.applyBrokerStream('epoch', 9, session, 'dup-req', {
+          type: 'turnFailed',
+          turnId: 'dup-turn',
+        }),
+        true,
+      );
+      assert.equal(await events.brokerCursor('epoch'), 9);
+      const dupRows = (await events.replay(0, session.id)).rows.filter(
+        (r) => r.event.type === 'turn.failed' && 'turnId' in r.event && r.event.turnId === 'dup-turn',
+      );
+      assert.equal(dupRows.length, 1);
+
       await journal.applyRuntimeBinding(mutation);
       journal.setActiveOperationProbe?.((id) => id === requestId);
       assert.equal((await journal.operation(requestId)).state, 'submitted');
@@ -180,6 +208,19 @@ export function registerBrokerStorageTests() {
       assert.deepEqual((await restored.runtimeBindings()).mcpAccess, [
         ['test:source\0native', 'read'],
       ]);
+      const pendingCreated = await restored.listPendingSessionCreated();
+      assert.deepEqual(pendingCreated, [
+        {
+          sessionId: session.id,
+          agent: 'test',
+          cwd: session.cwd,
+          requestId,
+          pierMcp: 'read',
+          pluginData: { matterId: 'matter-1', role: 'member' },
+        },
+      ]);
+      await restored.clearPendingSessionCreated(requestId);
+      assert.deepEqual(await restored.listPendingSessionCreated(), []);
     });
   }
 }

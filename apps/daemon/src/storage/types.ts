@@ -1,4 +1,5 @@
 import type {
+  Agent,
   IssuedSessionGrant,
   Operation,
   PierMcpAccess,
@@ -91,10 +92,21 @@ export interface SetSessionIsolationInput {
   delegatedOwnerId?: string;
 }
 
+export interface PendingSessionCreated {
+  sessionId: string;
+  agent: Agent;
+  cwd: string;
+  deviceId?: string;
+  requestId: string;
+  pierMcp?: PierMcpAccess;
+  pluginData?: Record<string, unknown>;
+}
+
 export interface PendingOperationSecurity {
   permissionMode?: string;
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
+  sessionCreated?: Omit<PendingSessionCreated, 'sessionId'>;
 }
 
 export type OperationOutcome =
@@ -187,6 +199,9 @@ export interface JournalStorage {
   setActiveOperationProbe?(probe: (requestId: string) => boolean): void;
   savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity): Promise<void>;
   reconcileOperation(requestId: string, outcome: OperationOutcome): Promise<boolean>;
+  listPendingSessionCreated(): Promise<PendingSessionCreated[]>;
+  clearPendingSessionCreated(requestId: string): Promise<void>;
+  onPendingSessionCreated?(listener: () => void): () => void;
   sessionProviders(source: string): SessionProvidersHandle;
   rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void>;
   sessionPermissionMode(sessionId: string): Promise<string | undefined>;

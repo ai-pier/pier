@@ -161,6 +161,15 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async reconcileOperation(requestId, outcome) {
       return journal.reconcileOperation(requestId, outcome);
     },
+    async listPendingSessionCreated() {
+      return journal.listPendingSessionCreated();
+    },
+    async clearPendingSessionCreated(requestId) {
+      journal.clearPendingSessionCreated(requestId);
+    },
+    onPendingSessionCreated(listener) {
+      return journal.onPendingSessionCreated(listener);
+    },
     async rememberSessionPermissionMode(sessionId, mode) {
       journal.rememberSessionPermissionMode(sessionId, mode);
     },

@@ -52,6 +52,7 @@ import {
   type BrokerCall,
   type BrokerCallResult,
   type BrokerEventEnvelope,
+  type BrokerExpectedRuntime,
   type BrokerHost,
   type BrokerOperationRecord,
   type BrokerStatus,
@@ -61,6 +62,7 @@ type Options = { stateDir: string; env?: NodeJS.ProcessEnv };
 type Hosted = {
   binding: Binding;
   descriptor: BrokerBinding;
+  syncedCapabilities?: string;
   prefix: string;
   fingerprint: ReturnType<typeof fingerprint>;
   touched: boolean;
@@ -79,6 +81,10 @@ function fingerprint(entry: ResolvedRuntimeEntry, runtimeEnv: Record<string, str
     optionsJson: JSON.stringify(entry.options ?? {}),
     runtimeEnvJson: JSON.stringify(runtimeEnv),
   };
+}
+
+function capabilitiesKey(descriptor: BrokerBinding) {
+  return JSON.stringify({ adapter: descriptor.adapter, methods: descriptor.methods });
 }
 
 function describe(
@@ -342,16 +348,23 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       });
   }
 
-  async function load(attachRuntimeEnv?: Record<string, string>) {
+  async function load(
+    attachRuntimeEnv?: Record<string, string>,
+    expectedRuntimes?: BrokerExpectedRuntime[],
+  ) {
     if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
     const loadEnv = effectiveEnv(currentRuntimeEnv);
-    const { broker } = splitRuntimeEntries(await resolveRuntimeEntries(stateDir, loadEnv));
+    const { broker } = splitRuntimeEntries(
+      await resolveRuntimeEntries(stateDir, loadEnv, { bypassModuleCache: true }),
+    );
     changed = false;
     const descriptors: BrokerBinding[] = [];
     for (const [id, loaded] of hosted) {
       if (!broker.some((entry) => entry.identity.id === id)) {
         changed = true;
         loaded.createBlocked = true;
+        loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
+        loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         descriptors.push(loaded.descriptor);
       }
     }
@@ -366,6 +379,8 @@ async function startBroker({ stateDir, env = process.env }: Options) {
           loaded.fingerprint.module !== current.module ||
           loaded.fingerprint.optionsJson !== current.optionsJson ||
           loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson;
+        loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
+        loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         startObserving(agent, loaded);
         descriptors.push(loaded.descriptor);
         continue;
@@ -386,6 +401,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       const runtime: Hosted = {
         binding,
         descriptor,
+        syncedCapabilities: capabilitiesKey(descriptor),
         prefix,
         fingerprint: current,
         touched: false,
@@ -395,6 +411,23 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       hosted.set(agent, runtime);
       startObserving(agent, runtime);
       descriptors.push(descriptor);
+    }
+    if (expectedRuntimes) {
+      for (const expected of expectedRuntimes) {
+        const loaded = hosted.get(expected.id);
+        if (
+          !loaded ||
+          loaded.fingerprint.module !== expected.module ||
+          loaded.fingerprint.mtimeMs !== expected.mtimeMs ||
+          loaded.fingerprint.size !== expected.size ||
+          loaded.fingerprint.optionsJson !== expected.optionsJson
+        ) {
+          changed = true;
+        }
+      }
+      for (const id of hosted.keys()) {
+        if (!expectedRuntimes.some((expected) => expected.id === id)) changed = true;
+      }
     }
     return descriptors;
   }
@@ -454,12 +487,19 @@ async function startBroker({ stateDir, env = process.env }: Options) {
         provider: adapter.sessionProvider?.(nativeId),
       }));
     }
+    const latest = describe(runtime.binding, runtime.descriptor.mcpSources);
+    runtime.descriptor = latest;
+    const latestKey = capabilitiesKey(latest);
+    if (latestKey !== runtime.syncedCapabilities) {
+      runtime.syncedCapabilities = latestKey;
+      result.capabilities = { adapter: latest.adapter, methods: latest.methods };
+    }
     return result;
   }
 
   async function execute(call: BrokerCall) {
     const runtime = hosted.get(call.agent);
-    if (!runtime?.descriptor.methods.includes(call.method))
+    if (!runtime || typeof runtime.binding.adapter[call.method] !== 'function')
       throw new PierError('runtime_unavailable', '此运行时不支持该操作。', 409);
     const { method, operationId } = call;
     if (method === 'create' && runtime.createBlocked)
@@ -625,7 +665,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
           attaching = peer;
           try {
             syncHost(request.host);
-            const bindings = await load(request.host.runtimeEnv);
+            const bindings = await load(request.host.runtimeEnv, request.host.expectedRuntimes);
             const upgrade = changed && !pending() ? await status() : undefined;
             if (socket.destroyed || closing) return;
             client = peer;

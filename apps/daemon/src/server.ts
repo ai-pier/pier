@@ -819,11 +819,46 @@ export function buildServer({
   // and plugin WebSocket routes share a single HTTP upgrade listener without double-routing.
   app.register(websocket, { options: { maxPayload: maxDeviceFrame } });
   const observer = new NativeObserver(events, service, app.log);
+  let pluginsReady = false;
+  let drainingSessionCreated: Promise<void> | undefined;
+  const inFlightSessionCreated = new Map<string, Promise<void>>();
+  const drainPendingSessionCreated = () => {
+    if (!pluginsReady || shutdown.signal.aborted) return;
+    if (drainingSessionCreated) return;
+    drainingSessionCreated = (async () => {
+      try {
+        const pending = await journal.listPendingSessionCreated();
+        for (const info of pending) {
+          if (shutdown.signal.aborted) break;
+          try {
+            await notifySessionCreated(info);
+          } catch (error) {
+            app.log.warn(
+              {
+                requestId: info.requestId,
+                sessionId: info.sessionId,
+                code: error instanceof PierError ? error.code : 'session_created_failed',
+              },
+              'pier.plugin.pending_session_created_failed',
+            );
+          }
+        }
+      } finally {
+        drainingSessionCreated = undefined;
+      }
+    })();
+  };
+  const unsubscribePendingCreated = journal.onPendingSessionCreated?.(() =>
+    drainPendingSessionCreated(),
+  );
   app.addHook('onReady', async () => {
     if (ownsEventBus) await eventBus.init();
     const reclassified = await events.alignSourceAgents(service.sourceAgents);
     if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
     observer.start();
+    pluginsReady = true;
+    drainPendingSessionCreated();
+    await drainingSessionCreated;
   });
   app.addHook('preClose', async () => {
     shutdown.abort();
@@ -1303,23 +1338,36 @@ export function buildServer({
     pierMcp?: PierMcpAccess;
     pluginData?: Record<string, unknown>;
   }) {
-    for (const listener of [...sessionCreatedListeners]) {
-      try {
-        await listener(info);
-      } catch (err) {
-        app.log.warn(
-          {
-            code: err instanceof PierError ? err.code : 'session_created_failed',
-            sessionId: info.sessionId,
-            requestId: info.requestId,
-          },
-          'pier.plugin.session_created_failed',
-        );
-        throw new PierError(
-          'plugin_binding_failed',
-          '原生会话已创建，插件写入失败。请按操作标识核对回执。',
-          500,
-        );
+    const existing = inFlightSessionCreated.get(info.requestId);
+    if (existing) return existing;
+    const run = (async () => {
+      for (const listener of [...sessionCreatedListeners]) {
+        try {
+          await listener(info);
+        } catch (err) {
+          app.log.warn(
+            {
+              code: err instanceof PierError ? err.code : 'session_created_failed',
+              sessionId: info.sessionId,
+              requestId: info.requestId,
+            },
+            'pier.plugin.session_created_failed',
+          );
+          throw new PierError(
+            'plugin_binding_failed',
+            '原生会话已创建，插件写入失败。请按操作标识核对回执。',
+            500,
+          );
+        }
+      }
+      await journal.clearPendingSessionCreated(info.requestId);
+    })();
+    inFlightSessionCreated.set(info.requestId, run);
+    try {
+      await run;
+    } finally {
+      if (inFlightSessionCreated.get(info.requestId) === run) {
+        inFlightSessionCreated.delete(info.requestId);
       }
     }
   }
@@ -2505,7 +2553,10 @@ export function buildServer({
             service,
             journal,
             events,
-            creationPayload,
+            {
+              ...creationPayload,
+              ...(input.pluginData && { pluginData: input.pluginData }),
+            },
             undefined,
             providerStore,
           );
@@ -3955,7 +4006,10 @@ export function buildServer({
                 service,
                 journal,
                 events,
-                effectiveCreation,
+                {
+                  ...effectiveCreation,
+                  ...(pluginData && { pluginData }),
+                },
                 undefined,
                 providerStore,
               );
@@ -4314,6 +4368,7 @@ export function buildServer({
               text: finalText,
               maxPermissionMode: effectiveMaxMode,
               isolation: requestedIsolation(visibility, ephemeral, delegatedOwnerId),
+              ...(pluginData && { pluginData }),
             },
             undefined,
             providerStore,
@@ -5615,6 +5670,7 @@ export function buildServer({
       await providerStore.close();
     } finally {
       unsubscribeOnEvent?.();
+      unsubscribePendingCreated?.();
       unsubscribeBusEvents();
       unsubscribeBusDirectory?.();
       unsubscribeBusDeviceStatus?.();

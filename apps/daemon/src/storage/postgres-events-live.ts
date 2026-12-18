@@ -116,15 +116,22 @@ export abstract class PostgresEventLiveStorage {
     session: EventSessionScope,
     event: EventEmission,
     source: 'snapshot' | 'native' = 'snapshot',
-  ): Promise<PierEvent> {
+    ignoreDuplicate = false,
+  ): Promise<PierEvent | undefined> {
     const at = new Date().toISOString();
     const payload = { ...event, source };
     const res = await tx.query<{ id: number | string }>(
-      `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
-       VALUES ($1, $2, $3, $4, $5::jsonb)
-       RETURNING id`,
+      ignoreDuplicate
+        ? `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           ON CONFLICT DO NOTHING
+           RETURNING id`
+        : `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           RETURNING id`,
       [session.id, session.agent, session.cwd, at, JSON.stringify(payload)],
     );
+    if (!res.rows.length) return undefined;
     const cursor = Number(res.rows[0].id);
     await this.recordLastEventCursor(tx, cursor);
     const full = {
@@ -266,6 +273,7 @@ export abstract class PostgresEventLiveStorage {
             session,
             { type: 'turn.failed', turnId: update.turnId },
             'native',
+            true,
           );
         } else {
           await this.emitInTx(tx, batch, session, { type: 'message.failed' });
