@@ -1,96 +1,14 @@
-import type { Message, Presentation, TranscriptPage, TurnSummary } from './index.ts';
-
-export interface PlanStepItem {
-  text: string;
-  status: string;
-}
-
-export type NormalizedPlanStepStatus =
-  | 'pending'
-  | 'in_progress'
-  | 'completed'
-  | 'skipped'
-  | 'failed'
-  | 'cancelled';
-
-export type StepsPlanPresentation = {
-  kind: 'plan';
-  steps: PlanStepItem[];
-};
-
-export interface ActivePlan {
-  messageId: string;
-  exchangeId: string;
-  turnId?: string;
-  text: string;
-  steps: readonly PlanStepItem[];
-}
-
-/** Normalize provider-specific plan step statuses into Pier's canonical UI state set. */
-export function normalizePlanStepStatus(status: string): NormalizedPlanStepStatus | 'unknown' {
-  const trimmed = status.trim();
-  switch (trimmed) {
-    case 'pending':
-    case 'todo':
-      return 'pending';
-    case 'in_progress':
-    case 'inProgress':
-    case 'running':
-      return 'in_progress';
-    case 'completed':
-    case 'done':
-      return 'completed';
-    case 'skipped':
-      return 'skipped';
-    case 'failed':
-      return 'failed';
-    case 'cancelled':
-    case 'canceled':
-    case 'interrupted':
-      return 'cancelled';
-    default: {
-      const lower = trimmed.toLowerCase();
-      if (lower === 'pending' || lower === 'todo') return 'pending';
-      if (lower === 'in_progress' || lower === 'inprogress' || lower === 'running')
-        return 'in_progress';
-      if (lower === 'completed' || lower === 'done') return 'completed';
-      if (lower === 'skipped') return 'skipped';
-      if (lower === 'failed') return 'failed';
-      if (lower === 'cancelled' || lower === 'canceled' || lower === 'interrupted')
-        return 'cancelled';
-      return 'unknown';
-    }
-  }
-}
-
-/** True only for structured step checklists (`steps` is a non-empty array), not pure Markdown plan docs. */
-export function isStepsPlanPresentation(
-  presentation: Presentation | undefined,
-): presentation is StepsPlanPresentation {
-  return (
-    presentation?.kind === 'plan' &&
-    Array.isArray(presentation.steps) &&
-    presentation.steps.length > 0
-  );
-}
-
-export function isStepsPlan(
-  message: Pick<Message, 'presentation'>,
-): message is Message & { presentation: StepsPlanPresentation } {
-  return isStepsPlanPresentation(message.presentation);
-}
-
-/** Identify earlier structured steps-plan snapshots superseded by a later snapshot in the same sequence. */
-export function supersededPlanIds(messages: readonly Message[]): Set<string> {
-  let latestId: string | undefined;
-  const superseded = new Set<string>();
-  for (const m of messages) {
-    if (!isStepsPlan(m)) continue;
-    if (latestId !== undefined) superseded.add(latestId);
-    latestId = m.id;
-  }
-  return superseded;
-}
+import type { Message, TranscriptPage, TurnSummary } from './index.ts';
+import { exchangeContent, type ExchangeContent } from './exchange-content.ts';
+import { groupWorkSteps, type WorkEntry } from './work-steps.ts';
+export { groupWorkSteps, type WorkAction, type WorkEntry } from './work-steps.ts';
+import {
+  isStepsPlan,
+  normalizePlanStepStatus,
+  supersededPlanIds,
+  type ActivePlan,
+} from './plan-steps.ts';
+export * from './plan-steps.ts';
 
 /** A new latest window replaces the overlapping suffix. An exact source turn is the continuity proof. */
 export function advanceTranscript(
@@ -293,20 +211,13 @@ function exchanges(messages: readonly Message[], start: number) {
   return groups;
 }
 export function visibleAnswer(items: readonly Message[]) {
-  const words = items.filter(assistantWords);
-  // An explicitly marked final answer takes precedence over progress narration even if a late event follows it.
-  const newest = words.findLast((m) => m.phase === 'final_answer') ?? words.at(-1);
-  // Cards remain independently visible even when an assistant posts a later answer.
+  // Phase describes native turn completion, not whether text is disposable narration.
+  // Every public assistant reply stays visible; only structured work belongs in a disclosure.
   return items.filter(
     (m) =>
+      assistantWords(m) ||
       m.presentation?.kind === 'card' ||
-      (m.presentation?.kind === 'notice' && m.presentation.status === 'failed') ||
-      (newest &&
-        (m === newest ||
-          (newest.sourceMessageId &&
-            assistantWords(m) &&
-            m.sourceMessageId === newest.sourceMessageId &&
-            m.phase === newest.phase))),
+      (m.presentation?.kind === 'notice' && m.presentation.status === 'failed'),
   );
 }
 
@@ -365,6 +276,8 @@ export interface Exchange {
   /** ID of the newest visible work step when it is still the latest trace item (not followed by hidden steps snapshots). */
   activeStepId?: string;
   answer: Message[];
+  /** Ordered public replies and the structured work between them; no duplicated assistant text. */
+  content: ExchangeContent[];
   images: Message[];
   live: boolean;
   turn?: TurnSummary;
@@ -397,18 +310,8 @@ export function selectExchanges(
     const firstStep = items.findIndex((m) => !isInput(m));
     const prompt = items.slice(0, firstStep < 0 ? items.length : firstStep);
     const rest = items.slice(prompt.length);
-    const answer =
-        turn?.status === 'incomplete'
-          ? rest.filter(
-              (message) =>
-                message.presentation?.kind === 'card' || message.phase === 'final_answer',
-            )
-          : visibleAnswer(rest),
-      outside = new Set(
-        answer
-          .filter((m) => m.presentation !== undefined || !live || m.phase === 'final_answer')
-          .map((m) => m.id),
-      );
+    const answer = visibleAnswer(rest),
+      outside = new Set(answer.map((m) => m.id));
     const uniqueImages = new Map<string, Message>();
     const trace = rest.filter((m) => {
       const p = m.presentation;
@@ -450,6 +353,7 @@ export function selectExchanges(
       ...(activeStepId !== undefined && { activeStepId }),
       images,
       answer,
+      content: exchangeContent(history, answer, id, showWork),
       turn,
       live,
       showWork,
@@ -498,72 +402,4 @@ export function selectActivePlan(
   if (running && plan.turnId !== undefined && running.id !== plan.turnId) return;
   const turn = opts.turns?.find(({ id }) => id === plan.turnId);
   if (!turn || turn.status === 'unknown' || turn.status === 'running') return plan;
-}
-
-export type WorkAction = {
-  kind: 'command' | 'read' | 'edit' | 'tool';
-  name: string;
-  count: number;
-};
-export type WorkEntry =
-  | { kind: 'step'; message: Message }
-  | { kind: 'actions'; messages: Message[]; actions: WorkAction[] };
-/** Narration and document plans delimit runs. Structured steps checklists are omitted from
- * work traces (rendered in PlanDock) so adjacent tool runs merge cleanly. Thoughts, notices and
- * tools keep their original positions inside the run; the header counts tool calls only. */
-export function groupWorkSteps(
-  steps: readonly Message[],
-  outside: ReadonlySet<string> = new Set(),
-): WorkEntry[] {
-  const visibleSteps = steps.filter((m) => !isStepsPlan(m));
-  const result: WorkEntry[] = [];
-  const narration = (m: Message) => m.role === 'assistant' && !m.presentation && !!m.text.trim();
-  const narrated = visibleSteps.some(
-    (m, i) => narration(m) && (!outside.has(m.id) || i < visibleSteps.length - 1),
-  );
-  let run: Message[] = [];
-  function flush() {
-    const byKind = new Map<string, WorkAction>();
-    const readPaths = new Set<string>(),
-      editedPaths = new Set<string>();
-    let toolCount = 0;
-    for (const { presentation: p } of run) {
-      if (p?.kind !== 'tool') continue;
-      toolCount++;
-      const kind = p.actionKind ?? (p.changes?.length ? 'edit' : 'tool');
-      const key = kind === 'tool' ? 'tool:' + p.name : kind;
-      let count = 1;
-      if (kind === 'read' && p.readPath) {
-        count = readPaths.has(p.readPath) ? 0 : 1;
-        readPaths.add(p.readPath);
-      } else if (kind === 'edit') {
-        const before = editedPaths.size;
-        for (const change of p.changes ?? []) editedPaths.add(change.path);
-        count = editedPaths.size - before;
-      }
-      const entry = byKind.get(key);
-      if (entry) entry.count += count;
-      else byKind.set(key, { kind, name: kind === 'tool' ? p.name : '', count });
-    }
-    if (toolCount > 1 || (narrated && toolCount > 0)) {
-      const actions = [...byKind.values()];
-      const classified = actions.filter((a) => a.kind !== 'tool');
-      // A provider's unclassified tool still has its own full row. Use its name in the heading
-      // when none of the calls in this run has a user-facing action classification.
-      result.push({
-        kind: 'actions',
-        messages: run,
-        actions: classified.length ? classified : actions,
-      });
-    } else for (const message of run) result.push({ kind: 'step', message });
-    run = [];
-  }
-  for (const m of visibleSteps) {
-    if (narration(m) || m.role === 'user' || m.presentation?.kind === 'plan') {
-      flush();
-      if (!outside.has(m.id)) result.push({ kind: 'step', message: m });
-    } else if (!outside.has(m.id)) run.push(m);
-  }
-  flush();
-  return result;
 }
