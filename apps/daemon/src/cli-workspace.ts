@@ -24,6 +24,10 @@ import {
 
 import type { CliContext } from './cli.ts';
 import { countOption } from './cli-options.ts';
+import {
+  parseWorkspaceDispatchPermissionModeOption,
+  workspaceDispatchPermissionModeOptions,
+} from './permission-defaults.ts';
 export async function reportOfflineMaintenance({ config, output }: CliContext) {
   const maintenance = localNotice(config.state);
   if (!maintenance || (await isLocalDaemonReachable(config.port))) return false;
@@ -350,6 +354,26 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .description('列出工作区设备与连接状态')
     .action(async () => {
       if (!(await reportOfflineMaintenance(cli))) output(await client().devices());
+    });
+  program
+    .command('permission-default')
+    .description(
+      '查看或设置工作区全局默认派发权限档位（full-access / auto / ask / read-only；传 unset 清除）',
+    )
+    .argument('[mode]', '默认权限档位；省略时仅查看当前值')
+    .action(async (mode?: string) => {
+      if (!(await reportOfflineMaintenance(cli))) return;
+      if (mode === undefined) {
+        output(await client().getWorkspacePermissionDefault());
+        return;
+      }
+      const parsed = parseWorkspaceDispatchPermissionModeOption(mode);
+      if (parsed === undefined) {
+        throw new InvalidArgumentError(
+          `权限档位无效，可选：${workspaceDispatchPermissionModeOptions.join(' / ')}。`,
+        );
+      }
+      output(await client().setWorkspacePermissionDefault(parsed ?? 'unset'));
     });
   program
     .command('revoke-device <deviceId>')

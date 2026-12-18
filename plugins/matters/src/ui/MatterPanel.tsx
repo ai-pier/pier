@@ -478,6 +478,7 @@ export function PierMatterPanel({
               <option value="ask">{isEn ? 'Ask approval' : '请求批准'}</option>
               <option value="auto">{isEn ? 'Auto mode' : '自动模式'}</option>
               <option value="full-access">{isEn ? 'Full access' : '完全访问'}</option>
+              <option value="read-only">{isEn ? 'Read only' : '只读'}</option>
             </select>
             <button
               type="submit"

@@ -70,6 +70,22 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
 
       const context = createMatterRouteContext(host, store, engine);
       const { matterGrants, assertMatterAccess, pendingClaimSeqBeforeSend } = context;
+
+      // Generic, read-only permission contribution: the target matter's own
+      // policy wins, then the nearest ancestor up to the root. The daemon maps
+      // the returned tier onto the target runtime catalog without escalation.
+      host.registerDefaultPermissionModeResolver?.(async (ctx) => {
+        const matterContext = readMatterContext(ctx.pluginData);
+        if (!matterContext) return undefined;
+        const matter = await store.getMatter(matterContext.matterId);
+        if (!matter) return undefined;
+        const ancestors = await store.ancestorChain(matter.id);
+        for (const candidate of [matter, ...ancestors.reverse()]) {
+          const mode = candidate.policy.defaultPermissionMode;
+          if (mode) return mode;
+        }
+        return undefined;
+      });
       // Register plugin attention provider: surface needs-human delegations into GET /api/attention
       // while strictly respecting multi-tenant resource isolation.
       host.registerAttentionProvider(async (ctx) => {

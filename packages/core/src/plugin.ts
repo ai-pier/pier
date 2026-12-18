@@ -384,6 +384,27 @@ export type SessionCreationHook = (input: {
   text: string;
   pluginData?: Record<string, unknown>;
 }) => { text: string; restrictedMcp: true } | undefined;
+/**
+ * Generic, read-only contribution of the default permission mode for a session
+ * being created. Plugins return a source/canonical mode id; the host maps it to
+ * the target runtime catalog without ever escalating privilege. Return
+ * `undefined` to abstain. Core never calls a plugin by id and keeps working
+ * when no resolver is registered.
+ */
+export interface DefaultPermissionModeContext {
+  agent: Agent;
+  cwd: string;
+  deviceId?: string;
+  requestId?: string;
+  /** Explicit caller session resolved from an MCP credential, CLI identity or API field. */
+  callerSessionId?: string;
+  /** Supervising coordinator session for delegated child creations. */
+  supervisorSessionId?: string;
+  pluginData?: Record<string, unknown>;
+}
+export type DefaultPermissionModeResolver = (
+  context: DefaultPermissionModeContext,
+) => string | undefined | Promise<string | undefined>;
 export interface PierPluginServerHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
@@ -501,6 +522,13 @@ export interface PierPluginServerHost {
   ): () => void;
   /** Opt a local web creation into only this plugin's tools on MCP-capable runtimes. */
   registerSessionCreationHook?(hook: SessionCreationHook): void;
+  /**
+   * Register a generic read-only default permission mode contributor. The host
+   * invokes registered resolvers in registration order only when no higher
+   * priority source (explicit mode, caller session) resolved one. The core
+   * never imports or branches on the registering plugin's identity.
+   */
+  registerDefaultPermissionModeResolver?(resolver: DefaultPermissionModeResolver): void;
   /** Validate the plugin’s creation data before dispatch. Return unmodified text for unrelated sessions. */
   registerCreatePromptContributor(
     contributor: (input: {
@@ -558,6 +586,10 @@ export interface PierPluginServerHost {
     settings?: ReplySettings;
     pluginData?: Record<string, unknown>;
     request?: unknown;
+    /** Caller session whose effective permission mode should be inherited. */
+    callerSessionId?: string;
+    /** Supervising coordinator session for delegated children. */
+    supervisorSessionId?: string;
   }): Promise<Receipt>;
   log(
     level: 'debug' | 'info' | 'warn' | 'error',

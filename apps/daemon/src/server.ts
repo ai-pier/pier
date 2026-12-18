@@ -52,6 +52,7 @@ import { registerAttentionRoutes } from './server/attention.ts';
 import { registerProviderRoutes } from './server/providers.ts';
 import { registerDeviceRoutes } from './server/devices.ts';
 import { registerWorkspaceRoutes } from './server/workspace.ts';
+import { registerWorkspaceSettingsRoutes } from './server/workspace-settings.ts';
 import { registerCatalogRoutes } from './server/catalog.ts';
 import { registerCreateRoutes } from './server/create.ts';
 import { registerMessageRoutes } from './server/messages.ts';
@@ -435,6 +436,7 @@ export function buildServer(dependencies: ServerDependencies) {
       await api.register(fastifySSE.default);
       registerDeviceRoutes(api, context);
       registerWorkspaceRoutes(api, context);
+      registerWorkspaceSettingsRoutes(api, context);
       registerCatalogRoutes(api, context);
       registerCreateRoutes(api, context);
       registerMessageRoutes(api, context);

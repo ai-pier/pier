@@ -53,7 +53,7 @@ export const matterLimits = {
   escalationOptionChars: 200,
 } as const;
 
-export const matterDefaultPermissionModes = ['full-access', 'auto', 'ask'] as const;
+export const matterDefaultPermissionModes = ['full-access', 'auto', 'ask', 'read-only'] as const;
 export type MatterDefaultPermissionMode = (typeof matterDefaultPermissionModes)[number];
 
 export const matterGrantModes = ['read-only', 'collaborate'] as const;

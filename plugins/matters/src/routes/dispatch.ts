@@ -4,18 +4,11 @@ import {
   PierError,
   agentIdPattern,
   pierMcpAccessModes,
-  resolveInheritedPermissionMode,
   type Agent,
-  type PermissionMode,
   type PierMcpAccess,
   type ReplySettings,
 } from '@ai-pier/core';
-import {
-  matterLimits,
-  matterSessionRoles,
-  type MatterDefaultPermissionMode,
-  type MatterDelegation,
-} from '../model.ts';
+import { matterLimits, matterSessionRoles, type MatterDelegation } from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
 import { uuidParam, sessionIdParam } from './schemas.ts';
@@ -24,14 +17,12 @@ type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
-// Permission mode maps symmetrically across runtimes & devices without silent escalation.
+// Permission mode is resolved by the daemon's shared creation chain from the
+// supervisor session and the matter policy resolver; this helper only inherits
+// runtime-independent routing and model settings.
 export function dispatchTarget(
   input: { agent?: Agent; cwd?: string; deviceId?: string; settings?: ReplySettings },
   lead?: SupervisorConfiguration,
-  options?: {
-    targetPermissionModes?: readonly PermissionMode[];
-    policyDefaultPermissionMode?: MatterDefaultPermissionMode;
-  },
 ) {
   const agent = input.agent ?? lead?.session.agent;
   const cwd = input.cwd ?? lead?.session.cwd;
@@ -52,33 +43,13 @@ export function dispatchTarget(
         settings.effort = current.effort;
     }
   }
-  if (!input.settings?.permissionMode) {
-    const sourcePermissionMode =
-      lead?.replySelection?.permissionMode ?? options?.policyDefaultPermissionMode;
-    if (options?.targetPermissionModes !== undefined) {
-      const inherited = resolveInheritedPermissionMode(
-        sourcePermissionMode,
-        options.targetPermissionModes,
-      );
-      if (inherited) settings.permissionMode = inherited;
-    } else if (sameDeviceAndRuntime && lead?.replySelection?.permissionMode) {
-      settings.permissionMode = lead.replySelection.permissionMode;
-    }
-  }
   Object.assign(settings, input.settings);
   return { agent, cwd, deviceId, ...(Object.keys(settings).length && { settings }) };
 }
 
 export function registerDispatchRoute(
   api: FastifyInstance,
-  {
-    host,
-    store,
-    assertMatterAccess,
-    assertNoMatterGrant,
-    permissionModesForInheritance,
-    resolvePierMcp,
-  }: MatterRouteContext,
+  { host, store, assertMatterAccess, assertNoMatterGrant, resolvePierMcp }: MatterRouteContext,
 ) {
   api.post<{
     Body: {
@@ -183,26 +154,14 @@ export function registerDispatchRoute(
           throw error;
         }
       }
-      const targetAgent = req.body.agent ?? lead?.session.agent;
-      const targetDeviceId = req.body.deviceId ?? lead?.session.device?.id;
-      let targetPermissionModes: readonly PermissionMode[] | undefined;
-      if (
-        targetAgent &&
-        !req.body.settings?.permissionMode &&
-        (lead?.replySelection?.permissionMode || matter.policy.defaultPermissionMode)
-      ) {
-        targetPermissionModes = await permissionModesForInheritance(targetAgent, targetDeviceId);
-      }
-      const target = dispatchTarget(req.body, lead, {
-        targetPermissionModes,
-        policyDefaultPermissionMode: matter.policy.defaultPermissionMode,
-      });
+      const target = dispatchTarget(req.body, lead);
       const effectivePierMcp = await resolvePierMcp(pierMcp, target.agent, target.deviceId);
       const receipt = await host.createSession({
         ...target,
         text,
         requestId,
         request: req,
+        ...(effectiveSupervisorId && { supervisorSessionId: effectiveSupervisorId }),
         ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
         pluginData: {
           matters: {

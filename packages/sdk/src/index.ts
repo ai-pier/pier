@@ -145,6 +145,7 @@ export type {
   DeviceInvitation,
   DeviceRegistration,
   WorkspaceSearchOptions,
+  WorkspacePermissionDefault,
   PierSubscriptionOptions,
   ConversationRead,
 } from './workspace-client.ts';

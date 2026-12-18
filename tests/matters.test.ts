@@ -335,26 +335,26 @@ test('Old binding table migrates in place and a fresh store consumes the index d
   }
 });
 
-test('Dispatch inherits device-local settings only when compatible', () => {
+test('Dispatch inherits device-local model settings only when compatible', () => {
   const lead = {
     session: { agent: 'codex', device: { id: 'remote' }, cwd: '/repo' },
     provider: 'gateway',
     replySelection: { model: 'alpha', effort: 'medium', permissionMode: 'review' },
   } as Detail;
+  // Permission mode is owned by the daemon's shared creation chain (supervisor
+  // session + matter resolver); dispatchTarget only carries model routing.
   assert.deepEqual(dispatchTarget({}, lead), {
     agent: 'codex',
     cwd: '/repo',
     deviceId: 'remote',
-    settings: { provider: 'gateway', model: 'alpha', effort: 'medium', permissionMode: 'review' },
+    settings: { provider: 'gateway', model: 'alpha', effort: 'medium' },
   });
   assert.deepEqual(dispatchTarget({ settings: { model: 'beta' } }, lead).settings, {
     provider: 'gateway',
     model: 'beta',
-    permissionMode: 'review',
   });
   assert.deepEqual(dispatchTarget({ settings: { provider: 'native' } }, lead).settings, {
     provider: 'native',
-    permissionMode: 'review',
   });
   assert.deepEqual(dispatchTarget({ deviceId: 'other', cwd: '/work' }, lead), {
     agent: 'codex',
@@ -1298,6 +1298,32 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
       (await execFileAsync(process.execPath, [cliEntry, 'matter', ...args], { env })).stdout,
     );
   assert.equal((await cli('show', cliMatter.id)).members[0].contextMode, 'collaborate');
+
+  // `pier matter update --permission-mode` persists the tier and `--clear-permission-mode` clears it.
+  const updatedCli = await cli('update', cliMatter.id, '--permission-mode', 'read-only');
+  assert.equal(updatedCli.policy.defaultPermissionMode, 'read-only');
+  const clearedCli = await cli('update', cliMatter.id, '--clear-permission-mode');
+  assert.equal(clearedCli.policy.defaultPermissionMode, undefined);
+  await assert.rejects(
+    () =>
+      execFileAsync(
+        process.execPath,
+        [
+          cliEntry,
+          'matter',
+          'update',
+          cliMatter.id,
+          '--permission-mode',
+          'ask',
+          '--clear-permission-mode',
+        ],
+        { env },
+      ),
+    (error: unknown) =>
+      error instanceof Error &&
+      /不能同时使用/.test(`${error.message} ${(error as { stderr?: string }).stderr ?? ''}`),
+  );
+
   mock.selections.delete(leadRec.nativeId);
   mock.catalogSelections.set(leadRec.nativeId, selection);
   const child = await cli(
