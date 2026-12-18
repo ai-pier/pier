@@ -2,10 +2,15 @@ import {
   formatWorkDuration,
   runningBarPresentation,
   runningSparklePaths,
+  waitingPresentation,
+  waitKindLabel,
+  resolveWaitLocale,
   workDisclosureLabel,
   type RunningBarProps as ReactRunningBarProps,
+  type WaitLocale,
   type WorkDisclosureProps as ReactWorkDisclosureProps,
 } from '@ai-pier/react';
+import type { ActivityWaitItem } from '@ai-pier/core';
 import {
   defineComponent,
   getCurrentInstance,
@@ -18,6 +23,11 @@ import {
 } from 'vue';
 
 export type RunningBarProps = Omit<ReactRunningBarProps, 'leading' | 'trailing'>;
+export type WaitingLineProps = {
+  waiting: readonly ActivityWaitItem[];
+  locale?: WaitLocale;
+  className?: string;
+};
 export type WorkDisclosureProps = Omit<ReactWorkDisclosureProps, 'children' | 'onExpandedChange'>;
 
 const LiveClock = defineComponent({
@@ -39,6 +49,96 @@ const LiveClock = defineComponent({
   },
 });
 
+export const WaitingLine = defineComponent({
+  name: 'PierWaitingLine',
+  props: {
+    waiting: { type: Array as PropType<readonly ActivityWaitItem[]>, required: true },
+    locale: { type: String as PropType<WaitLocale>, default: undefined },
+    className: String,
+  },
+  setup(props) {
+    const expanded = ref(false);
+    const region = 'pier-waiting-detail-' + getCurrentInstance()!.uid;
+    return () => {
+      const presentation = waitingPresentation(props.waiting, resolveWaitLocale(props.locale));
+      if (!presentation) return null;
+      const expandable =
+        props.waiting.length > 1 || props.waiting.some((item) => item.label || item.id);
+      const children: VNodeChild[] = [
+        h('span', { class: 'flow-waiting-glyph', 'aria-hidden': 'true' }, [
+          h('span', { class: 'flow-waiting-dot' }),
+        ]),
+        h('span', { class: 'flow-waiting-label' }, presentation.headline),
+      ];
+      if (presentation.start !== undefined)
+        children.push(h(LiveClock, { start: presentation.start, class: 'flow-waiting-clock' }));
+      if (expandable)
+        children.push(
+          h(
+            'span',
+            {
+              class: 'flow-waiting-chevron' + (expanded.value ? ' is-open' : ''),
+              'aria-hidden': 'true',
+            },
+            '▾',
+          ),
+        );
+      const detail =
+        expandable && expanded.value
+          ? h(
+              'ul',
+              { id: region, class: 'flow-waiting-detail' },
+              props.waiting.map((item, index) => {
+                const start = item.since ? Date.parse(item.since) : NaN;
+                const name = waitKindLabel(
+                  item.kind,
+                  resolveWaitLocale(props.locale),
+                  item.count ?? 1,
+                );
+                return h(
+                  'li',
+                  { key: item.id ?? item.label ?? index, 'data-waiting-kind': item.kind },
+                  [
+                    h('span', { class: 'flow-waiting-detail-name' }, item.label || item.id || name),
+                    h('span', { class: 'flow-waiting-detail-kind' }, name),
+                    Number.isFinite(start)
+                      ? h(LiveClock, { start: start, class: 'flow-waiting-clock' })
+                      : null,
+                  ],
+                );
+              }),
+            )
+          : null;
+      return h(
+        'div',
+        {
+          'data-pier-ui': '',
+          'data-waiting-line': '',
+          'data-waiting-kinds': presentation.groups.map((group) => group.kind).join(' '),
+          'data-waiting-count': presentation.total,
+          class: props.className ? 'flow-waiting ' + props.className : 'flow-waiting',
+        },
+        [
+          h('span', { class: 'flow-waiting-sr-only', role: 'status' }, presentation.headline),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'flow-waiting-toggle',
+              'aria-expanded': expandable ? expanded.value : undefined,
+              'aria-controls': expandable ? region : undefined,
+              title: presentation.description,
+              onClick: expandable ? () => (expanded.value = !expanded.value) : undefined,
+            },
+            children,
+          ),
+          detail,
+        ],
+      );
+    };
+  },
+});
+
 export const RunningBar = defineComponent({
   name: 'PierRunningBar',
   props: {
@@ -47,6 +147,7 @@ export const RunningBar = defineComponent({
     pendingSince: Number,
     awaitingReply: Object as PropType<NonNullable<RunningBarProps['awaitingReply']>>,
     className: String,
+    locale: String as PropType<WaitLocale>,
   },
   slots: Object as SlotsType<{ leading?: () => VNodeChild; trailing?: () => VNodeChild }>,
   setup(props, { slots }) {
@@ -57,42 +158,54 @@ export const RunningBar = defineComponent({
         props.pendingSince,
         props.awaitingReply,
       );
-      if (!presentation) return null;
-      return h(
-        'div',
-        {
-          'data-pier-ui': '',
-          'data-running-bar': '',
-          'data-activity': presentation.state,
-          class: props.className,
-        },
-        [
-          slots.leading
-            ? slots.leading()
-            : h(
-                'svg',
-                {
-                  'aria-hidden': 'true',
-                  width: 16,
-                  height: 16,
-                  viewBox: '0 0 24 24',
-                  fill: 'none',
-                  stroke: 'currentColor',
-                  'stroke-width': 1.65,
-                  'stroke-linecap': 'round',
-                  'stroke-linejoin': 'round',
-                },
-                runningSparklePaths.map((d) => h('path', { d })),
-              ),
-          h('span', { role: 'status', title: presentation.label }, presentation.label),
-          h('div', { class: 'flow-running-controls' }, [
-            presentation.start !== undefined
-              ? h(LiveClock, { start: presentation.start, class: 'flow-running-clock' })
-              : null,
-            slots.trailing?.(),
-          ]),
-        ],
-      );
+      const waiting =
+        props.activity.waiting && props.activity.waiting.length > 0
+          ? props.activity.waiting
+          : undefined;
+      if (!presentation && !waiting) return null;
+      const nodes: VNodeChild[] = [];
+      if (presentation) {
+        nodes.push(
+          h(
+            'div',
+            {
+              key: 'bar',
+              'data-pier-ui': '',
+              'data-running-bar': '',
+              'data-activity': presentation.state,
+              class: props.className,
+            },
+            [
+              slots.leading
+                ? slots.leading()
+                : h(
+                    'svg',
+                    {
+                      'aria-hidden': 'true',
+                      width: 16,
+                      height: 16,
+                      viewBox: '0 0 24 24',
+                      fill: 'none',
+                      stroke: 'currentColor',
+                      'stroke-width': 1.65,
+                      'stroke-linecap': 'round',
+                      'stroke-linejoin': 'round',
+                    },
+                    runningSparklePaths.map((d) => h('path', { d })),
+                  ),
+              h('span', { role: 'status', title: presentation.label }, presentation.label),
+              h('div', { class: 'flow-running-controls' }, [
+                presentation.start !== undefined
+                  ? h(LiveClock, { start: presentation.start, class: 'flow-running-clock' })
+                  : null,
+                slots.trailing?.(),
+              ]),
+            ],
+          ),
+        );
+      }
+      if (waiting) nodes.push(h(WaitingLine, { key: 'waiting', waiting, locale: props.locale }));
+      return nodes;
     };
   },
 });

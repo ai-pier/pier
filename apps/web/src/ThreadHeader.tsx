@@ -58,11 +58,11 @@ export function ThreadHeader({
     };
   }, []);
 
+  const hasWaiting = !!session?.activity.waiting?.length;
   const hasStatus =
     !!session &&
     !attentionDismissed &&
-    session.activity.state !== 'idle' &&
-    session.activity.state !== 'unknown';
+    (hasWaiting || (session.activity.state !== 'idle' && session.activity.state !== 'unknown'));
   const canDismissStatus =
     !!session && !attentionDismissed && isDismissibleAttention(session) && !!onDismissAttention;
   const sessionProviderId = detail?.provider ?? session?.provider;

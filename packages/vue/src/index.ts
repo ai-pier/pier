@@ -66,8 +66,10 @@ export { WorkSteps } from './WorkSteps.ts';
 export type { PierToolBodyLoader } from '@ai-pier/react';
 export {
   RunningBar,
+  WaitingLine,
   WorkDisclosure,
   type RunningBarProps,
+  type WaitingLineProps,
   type WorkDisclosureProps,
 } from './run-controls.ts';
 export { PlanDock, type PlanDockProps } from './PlanDock.ts';

@@ -3,6 +3,7 @@ import { defineComponent, h, inject, provide, ref } from 'vue';
 import {
   formatMentionEnvelope,
   type Activity,
+  type ActivityWaitItem,
   type Message,
   type TurnSummary,
 } from '@ai-pier/core';
@@ -12,6 +13,7 @@ import {
   MessageFlow,
   RunningBar,
   TurnImages,
+  WaitingLine,
   WorkDisclosure,
   WorkSteps,
   type CardReply,
@@ -86,6 +88,23 @@ const session = ref('A');
 const messages = ref(transcript('A'));
 const turns = ref<TurnSummary[]>([{ id: 'work', status: 'completed', durationMs: 61_000 }]);
 const activity = ref<Activity>({ state: 'running' });
+const waits = ref<readonly ActivityWaitItem[]>([
+  {
+    kind: 'subagent',
+    id: 'vue-agent-1',
+    label: 'Code Reviewer',
+    since: '2026-12-18T09:59:00.000Z',
+  },
+  {
+    kind: 'task',
+    id: 'vue-bash-1',
+    label: 'Run targeted tests',
+    since: '2026-12-18T10:00:00.000Z',
+  },
+]);
+function clearWaits() {
+  waits.value = [];
+}
 const expanded = ref(false);
 const embeddedSteps: Message[] = ['pwd', 'ls'].map((command, index) => ({
   id: 'command:' + index,
@@ -168,6 +187,11 @@ const html = '<button onclick="persona.reply(\'继续讨论\')">继续</button>'
       ><button @click="activity.state = 'waiting-input'">等待用户</button></template
     >
   </RunningBar>
+  <section aria-label="等待事件">
+    <WaitingLine data-testid="vue-waiting-zh" :waiting="waits" locale="zh" />
+    <WaitingLine data-testid="vue-waiting-en" :waiting="waits" locale="en" />
+    <button type="button" @click="clearWaits">清空等待</button>
+  </section>
   <TurnImages
     :session-id="session"
     :client="client"

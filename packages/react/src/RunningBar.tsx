@@ -2,6 +2,8 @@ import type { ReactNode } from 'react';
 import type { Activity, TurnSummary } from '@ai-pier/core';
 import { LiveClock } from './flow/LiveClock.tsx';
 import { runningBarPresentation, runningSparklePaths } from './flow/run-presentation.ts';
+import { WaitingLine } from './WaitingLine.tsx';
+import type { WaitLocale } from './flow/waiting-presentation.ts';
 
 export interface RunningBarProps {
   activity: Activity;
@@ -15,6 +17,8 @@ export interface RunningBarProps {
   leading?: ReactNode;
   /** Host-owned controls shown after the clock. */
   trailing?: ReactNode;
+  /** UI language for the waiting line; defaults to the document language. */
+  locale?: WaitLocale;
 }
 function Sparkles() {
   return (
@@ -46,22 +50,37 @@ export function RunningBar({
   leading = <Sparkles />,
   trailing,
   className,
+  locale,
 }: RunningBarProps) {
   const presentation = runningBarPresentation(activity, turns, pendingSince, awaitingReply);
-  if (!presentation) return null;
-  const { state, label, start } = presentation;
+  const waiting = activity.waiting && activity.waiting.length > 0 ? activity.waiting : undefined;
+  if (!presentation && !waiting) return null;
   return (
-    <div data-pier-ui="" data-running-bar="" data-activity={state} className={className}>
-      {leading}
-      <span role="status" title={label}>
-        {label}
-      </span>
-      <div className="flow-running-controls">
-        {start !== undefined && (
-          <LiveClock key={start} start={start} className="flow-running-clock" />
-        )}
-        {trailing}
-      </div>
-    </div>
+    <>
+      {presentation && (
+        <div
+          data-pier-ui=""
+          data-running-bar=""
+          data-activity={presentation.state}
+          className={className}
+        >
+          {leading}
+          <span role="status" title={presentation.label}>
+            {presentation.label}
+          </span>
+          <div className="flow-running-controls">
+            {presentation.start !== undefined && (
+              <LiveClock
+                key={presentation.start}
+                start={presentation.start}
+                className="flow-running-clock"
+              />
+            )}
+            {trailing}
+          </div>
+        </div>
+      )}
+      {waiting && <WaitingLine waiting={waiting} locale={locale} />}
+    </>
   );
 }
