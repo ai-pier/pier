@@ -97,6 +97,14 @@ export interface HubAuthPolicy {
    * Additional server-to-server admin Bearer tokens checked in constant time.
    */
   serviceTokens?: readonly string[];
+
+  /**
+   * Normalized, safety-filtered inbound header names allowed to reach auth webhooks and to be
+   * replayed on `host.requestAs` internal sub-requests. Absent or empty means no custom headers
+   * are forwarded. Implementations that parse configuration should expose the normalized set so
+   * the plugin host and the outbound webhook client share one source of truth.
+   */
+  webhookForwardHeaders?: readonly string[];
 }
 
 export interface HubEventMetadata {

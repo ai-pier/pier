@@ -19,6 +19,7 @@ import {
   type FilesWriteResponse,
 } from '../model.ts';
 import { CodeViewer, MarkdownViewer, type LineRange } from './CodeViewer.tsx';
+import { resolveDeviceBadgeState } from './device-badge.ts';
 
 type ViewMode = 'preview' | 'rendered' | 'edit';
 type MobileStage = 'tree' | 'file';
@@ -222,6 +223,8 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState<ErrorBannerState | null>(null);
+  // Root-load outcome only: subdirectory expansion failures must not flip the device badge.
+  const [rootError, setRootError] = useState(false);
 
   const [filterText, setFilterText] = useState('');
   const [searchResults, setSearchResults] = useState<FileSearchMatch[] | null>(null);
@@ -248,6 +251,30 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
     draftContent !== activeFile.content,
   );
   const canWrite = workspaceCtx?.canWrite ?? false;
+  const deviceBadge = resolveDeviceBadgeState({
+    workspaceCtx,
+    treeLoading,
+    rootError,
+    hasTarget: Boolean(ctx.sessionId || ctx.cwd),
+  });
+  const deviceBadgeLabel =
+    deviceBadge.kind === 'ready'
+      ? deviceBadge.local
+        ? isEn
+          ? 'Local'
+          : '本机'
+        : deviceBadge.deviceName
+      : deviceBadge.kind === 'error'
+        ? isEn
+          ? 'Load failed'
+          : '加载失败'
+        : deviceBadge.kind === 'idle'
+          ? isEn
+            ? 'Idle'
+            : '空闲'
+          : isEn
+            ? 'Loading'
+            : '加载中';
 
   // Observe container width to seamlessly switch between desktop split and mobile single-column nav.
   const prevNarrowRef = useRef(isNarrow);
@@ -333,8 +360,12 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
       if (!ctx.sessionId && !ctx.cwd) return;
       setTreeLoading(true);
       setTreeError(null);
+      setRootError(false);
       try {
-        const [contextRes, rootRes] = await Promise.all([
+        // Context and root tree are independent facts: /context degrades to the declared root
+        // when stat fails, while /tree is what reports a missing workdir. Settling them together
+        // used to discard the context whenever the tree 404'd, freezing the badge on "loading".
+        const [contextOutcome, treeOutcome] = await Promise.allSettled([
           ctx.client.request<FilesContextResponse>(
             `/api/plugins/files/context?${buildTargetQuery()}`,
             { signal },
@@ -345,11 +376,24 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
           ),
         ]);
         if (signal?.aborted) return;
-        setWorkspaceCtx(contextRes);
-        setDirEntries(new Map([['', rootRes.entries]]));
-      } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
-        setTreeError(extractError(err));
+        if (contextOutcome.status === 'fulfilled') {
+          setWorkspaceCtx(contextOutcome.value);
+        }
+        if (treeOutcome.status === 'fulfilled') {
+          setDirEntries(new Map([['', treeOutcome.value.entries]]));
+          setTreeError(null);
+        } else {
+          if ((treeOutcome.reason as { name?: string } | undefined)?.name === 'AbortError') return;
+          setTreeError(extractError(treeOutcome.reason));
+          setRootError(true);
+        }
+        if (contextOutcome.status === 'rejected') {
+          if ((contextOutcome.reason as { name?: string } | undefined)?.name === 'AbortError')
+            return;
+          setRootError(true);
+          // The tree already surfaced its own root error; context failure owns the banner only when tree succeeded.
+          if (treeOutcome.status === 'fulfilled') setTreeError(extractError(contextOutcome.reason));
+        }
       } finally {
         if (!signal?.aborted) setTreeLoading(false);
       }
@@ -372,6 +416,7 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
     setFileError(null);
     setConflictBanner(false);
     setUnsavedPrompt(null);
+    setRootError(false);
     setViewMode('preview');
     setMobileStage('tree');
     void loadWorkspaceRoot(controller.signal);
@@ -732,22 +777,19 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
             </button>
           )}
           <span
-            className={`pf-device-badge${workspaceCtx?.local === false ? ' is-remote' : ''}`}
+            className={`pf-device-badge${workspaceCtx?.local === false ? ' is-remote' : ''}${
+              deviceBadge.kind === 'error' ? ' is-error' : ''
+            }${deviceBadge.kind === 'loading' ? ' is-loading' : ''}`}
             data-testid="files-device-badge"
-            title={workspaceCtx?.root || ctx.cwd || ''}
+            data-badge-state={deviceBadge.kind}
+            title={
+              deviceBadge.kind === 'error'
+                ? treeError?.message || ctx.cwd || ''
+                : workspaceCtx?.root || ctx.cwd || ''
+            }
           >
             <i aria-hidden="true" />
-            <span>
-              {workspaceCtx
-                ? workspaceCtx.local
-                  ? isEn
-                    ? 'Local'
-                    : '本机'
-                  : workspaceCtx.deviceName
-                : isEn
-                  ? 'Loading'
-                  : '加载中'}
-            </span>
+            <span>{deviceBadgeLabel}</span>
           </span>
           <nav
             className="pf-breadcrumbs"

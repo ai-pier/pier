@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { SessionOwnershipPublicationGate } from './session-ownership-publication.ts';
 import type {
   CatalogScan,
@@ -88,6 +88,10 @@ export class EventStore {
   private readonly listeners = new Set<EventStoreListener>();
   private readonly directoryListeners = new Set<(revision: number) => void>();
   private readonly markBaselines = new MarkBaselineCache();
+  // Hot catalog statements are compiled once and reused across the 4s scans and detail writes;
+  // preparing them per session (500 rows x 2 statements) dominated steady-state catalog CPU.
+  private catalogPayloadStmt?: StatementSync;
+  private observedUpsertStmt?: StatementSync;
   private pendingNotifications: StoredEventRow[] | null = null;
   private pendingDirectoryRevision: number | undefined;
   private streamsStopped = false;
@@ -389,12 +393,13 @@ export class EventStore {
   private saveSummary(session: Session) {
     this.publicationGate?.assert(session.id);
     if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return 0;
-    return this.db
-      .prepare(
+    const stmt =
+      this.catalogPayloadStmt ??
+      (this.catalogPayloadStmt = this.db.prepare(
         `INSERT INTO local_catalog VALUES(?,?)
       ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload`,
-      )
-      .run(session.id, JSON.stringify(session)).changes;
+      ));
+    return stmt.run(session.id, JSON.stringify(session)).changes;
   }
   private bumpCatalog() {
     this.db.exec(`INSERT INTO event_settings VALUES('catalog_revision','1')
@@ -883,14 +888,29 @@ export class EventStore {
               old.state !== activity.state ||
               (old.wait_signature ?? '') !== waitSig))
         );
-        this.db
-          .prepare(
+        const observedStmt =
+          this.observedUpsertStmt ??
+          (this.observedUpsertStmt = this.db.prepare(
             `INSERT INTO observed(id,cwd,agent,summary,state,wait_signature,pending,fresh) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,state=excluded.state,
           wait_signature=excluded.wait_signature,
-          pending=max(observed.pending,excluded.pending)`,
-          )
-          .run(s.id, s.cwd, s.agent, signature, activity.state, waitSig, +pending, +fresh);
+          pending=max(observed.pending,excluded.pending)
+          WHERE observed.cwd IS NOT excluded.cwd
+             OR observed.summary IS NOT excluded.summary
+             OR observed.state IS NOT excluded.state
+             OR observed.wait_signature IS NOT excluded.wait_signature
+             OR excluded.pending > observed.pending`,
+          ));
+        observedStmt.run(
+          s.id,
+          s.cwd,
+          s.agent,
+          signature,
+          activity.state,
+          waitSig,
+          +pending,
+          +fresh,
+        );
       }
       for (const s of previous.values()) {
         if (!visible(s.id, s.cwd)) {
