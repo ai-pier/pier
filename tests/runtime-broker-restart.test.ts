@@ -490,7 +490,10 @@ test(
     // 3. Changing CODEX_HOME on connect --restart blocks create while busy and reloads once idle.
     const req2 = crypto.randomUUID();
     const activeTurn = client.send(id, 'Keep busy', req2);
-    await until(async () => (await client.readLive(id)).messages.length > 0, 'busy stream');
+    await until(
+      async () => (await client.readLive(id)).messages.some((m) => m.text === 'before|'),
+      'busy stream',
+    );
     process.kill(native, 'SIGUSR2');
     await activeTurn;
     await until(async () => (await client.approvals(id)).length === 1, 'busy approval');

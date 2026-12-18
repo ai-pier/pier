@@ -163,6 +163,13 @@ export class PierService {
   /** Cold identity inventory completes before any directory or observer is exposed. */
   initializeOwnership(): Promise<void> {
     if (!this.ownershipEnabled) return Promise.resolve();
+    const hasOwnershipParticipant = [...this.bindings.values()].some(
+      (adapter) =>
+        typeof adapter.externalSessionOwnership === 'function' ||
+        typeof adapter.nativeSessionRef === 'function',
+    );
+    if (!hasOwnershipParticipant)
+      return (this.ownershipInitialization ??= this.ownership.registry.initialize());
     return (this.ownershipInitialization ??= this.localList().then(() => undefined));
   }
 
