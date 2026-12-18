@@ -1,6 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
 import { type FastifyRequest } from 'fastify';
 import { pluginManagementRoutes } from '../plugin-management-routes.ts';
+import { runtimeManagementRoutes } from '../runtime-management-routes.ts';
+import { workspaceRestartRoutes } from '../workspace-restart-routes.ts';
 import { PierError } from '@ai-pier/core';
 import type { ConsumedPluginStreamTicket } from '@ai-pier/core/plugin';
 import { authorizedAsset } from '../plugin-server.ts';
@@ -15,6 +17,8 @@ export function registerAuthentication(
     hub,
     policy,
     pluginManagement,
+    runtimeManagement,
+    workspaceRestart,
     journal,
     allowedOrigins,
     serviceTokens,
@@ -24,6 +28,7 @@ export function registerAuthentication(
     requestAsRoutes,
     assetScopedRequests,
     collectPluginFailures,
+    runtimeFailures,
     shareGrants,
     principals,
     requireAdmin,
@@ -239,5 +244,20 @@ export function registerAuthentication(
     }
   });
   if (pluginManagement)
-    pluginManagementRoutes(api, requireAdmin, pluginManagement, collectPluginFailures);
+    pluginManagementRoutes(
+      api,
+      requireAdmin,
+      pluginManagement,
+      collectPluginFailures,
+      workspaceRestart,
+    );
+  if (runtimeManagement)
+    runtimeManagementRoutes(
+      api,
+      requireAdmin,
+      runtimeManagement,
+      workspaceRestart,
+      () => runtimeFailures,
+    );
+  workspaceRestartRoutes(api, requireAdmin, workspaceRestart);
 }

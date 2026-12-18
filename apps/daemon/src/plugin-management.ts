@@ -71,6 +71,8 @@ export interface PluginManagementInventory {
   plugins: PluginManagementEntry[];
   sources: PluginSource[];
   restartRequired: boolean;
+  /** Decorated by HTTP routes; the factory itself never reports the capability. */
+  canSelfRestart?: boolean;
   issues?: PluginManagementIssue[];
 }
 

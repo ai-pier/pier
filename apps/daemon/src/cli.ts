@@ -17,6 +17,7 @@ import {
   runtimeFailuresToIssues,
   type RuntimeLoadFailure,
 } from './runtime-load.ts';
+import { createRuntimeManagement } from './runtime-management.ts';
 import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { buildServer } from './server.ts';
@@ -33,7 +34,8 @@ import { certificatePin } from './device-tls.ts';
 import { readFileSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
-import { restartCommand, runRestartHandoff } from './daemon-restart.ts';
+import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
+import { detectSelfRestart } from './workspace-restart.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
 
@@ -162,6 +164,11 @@ program
         store: quotaStore,
         providers: providers.quotaReader(),
       });
+      const runtimeManagement = await createRuntimeManagement({
+        state: config.state,
+        env: process.env,
+        active: () => service.runtimeSources(),
+      });
       const node = new DeviceNode(devices, service, journal, providers, { quota });
       const hasPolicyConfig = Boolean(
         config.allowedOrigins.length ||
@@ -188,12 +195,22 @@ program
         webhookSecret: config.webhooks.webhookSecret,
       });
       let shuttingDown = false;
+      const selfRestart = detectSelfRestart(config.state);
       const app = buildServer({
         quota,
         plugins,
         pluginFailures: pluginLoadFailures,
         pluginManagement,
         runtimeFailures,
+        runtimeManagement,
+        canSelfRestart: selfRestart.canSelfRestart,
+        ...(selfRestart.canSelfRestart && selfRestart.entryScript
+          ? {
+              triggerRestart: async () => {
+                await restartBackgroundDaemon(selfRestart.entryScript as string, daemonOptions);
+              },
+            }
+          : {}),
         service,
         journal,
         storage,
