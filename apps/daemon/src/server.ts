@@ -59,6 +59,8 @@ import { registerForkRoutes } from './server/fork.ts';
 import { registerTurnRoutes } from './server/turns.ts';
 import { registerShareRoutes } from './server/shares.ts';
 import { registerPluginRoutes } from './server/plugins.ts';
+import { registerDoctorRoutes } from './server/doctor.ts';
+import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 export interface ServerDependencies {
   service: PierService;
   journal: JournalStoreInput;
@@ -82,6 +84,8 @@ export interface ServerDependencies {
   plugins?: readonly PierPlugin[];
   /** Non-fatal plugin load failures captured before server startup (exposed for structured logs & diagnostics). */
   pluginFailures?: readonly PluginLoadFailure[];
+  /** Non-fatal runtime extension load failures captured before server startup (exposed via /api/doctor). */
+  runtimeFailures?: readonly RuntimeLoadFailure[];
   /** Only a standalone CLI host owns the persistent plugin configuration. */
   pluginManagement?: PluginManagement;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
@@ -125,6 +129,7 @@ function createRuntime({
   suggestOrigin,
   plugins = [],
   pluginFailures = [],
+  runtimeFailures = [],
   pluginManagement,
   version,
   isShuttingDown,
@@ -178,6 +183,23 @@ function createRuntime({
         hint: failure.hint,
       },
       'pier.plugin.load_failed',
+    );
+  }
+  const startupRuntimeFailures: RuntimeLoadFailure[] = runtimeFailures.map((failure) => ({
+    ...failure,
+    hint: failure.hint || formatRuntimeRemediationHint(failure.stage),
+  }));
+  for (const failure of startupRuntimeFailures) {
+    app.log.warn(
+      {
+        runtimeId: failure.id ?? null,
+        module: failure.module,
+        stage: failure.stage,
+        code: failure.code ?? null,
+        error: failure.error,
+        hint: failure.hint,
+      },
+      'pier.runtime.load_failed',
     );
   }
   const nativeDiagnostics = [
@@ -359,6 +381,7 @@ function createRuntime({
     providerStore,
     app,
     routePluginFailures,
+    runtimeFailures: startupRuntimeFailures,
     nativeDiagnostics,
     ownsEvents,
     events,
@@ -441,6 +464,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerForkRoutes(api, context);
       registerTurnRoutes(api, context);
       registerShareRoutes(api, context);
+      registerDoctorRoutes(api, context);
       await registerPluginRoutes(api, context);
     },
     { prefix: '/api' },

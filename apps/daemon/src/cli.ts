@@ -10,7 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { isPierPluginCliError, PierPluginCliError, type PierPlugin } from '@ai-pier/core/plugin';
 import { type SessionMcpProvider } from '@ai-pier/core';
-import { loadRuntimes } from './runtimes.ts';
+import {
+  loadRuntimesResilient,
+  runtimeFailuresToIssues,
+  type RuntimeLoadFailure,
+} from './runtime-load.ts';
 import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { buildServer } from './server.ts';
@@ -117,17 +121,27 @@ program
           args: [process.argv[1]],
           env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
         });
-      const runtimeBindings = await loadRuntimes(
+      const loadedRuntimes = await loadRuntimesResilient(
         config.state,
         process.env,
         (identity) => journal.sessionMcp(identity, servers),
         (identity) => providers.forSource(journal.sessionProviders(identity)),
       );
+      const runtimeBindings = loadedRuntimes.bindings;
+      const runtimeFailures: RuntimeLoadFailure[] = loadedRuntimes.failures;
+      for (const failure of runtimeFailures) {
+        console.error(
+          `[pier] 运行时扩展加载失败（${failure.stage}）${failure.id ? ' ' + failure.id : ''}：${failure.error}\n` +
+            `[pier] 修复指引：${failure.hint}`,
+        );
+      }
+      const runtimeIssues = runtimeFailuresToIssues(runtimeFailures);
       const service = new FederatedService(
         runtimeBindings,
         projectPolicy(config.roots),
         hub,
         journal,
+        runtimeIssues,
       );
       const node = new DeviceNode(devices, service, journal, providers);
       const hasPolicyConfig = Boolean(
@@ -159,6 +173,7 @@ program
         plugins,
         pluginFailures: pluginLoadFailures,
         pluginManagement,
+        runtimeFailures,
         service,
         journal,
         storage,
@@ -249,7 +264,7 @@ program
   .action(async () => {
     if (await reportOfflineMaintenance(cli)) return;
     const local = client();
-    const [workspace, list, runtimes, pluginDiagnostics] = await Promise.all([
+    const [workspace, list, runtimes, pluginDiagnostics, runtimeDiagnostics] = await Promise.all([
       local.devices(),
       local.list(),
       local.runtimes(),
@@ -259,8 +274,12 @@ program
           failures: PluginLoadFailure[];
         }>('/api/plugins/diagnostics')
         .catch(() => undefined),
+      local
+        .requestJson<{ runtimeFailures: RuntimeLoadFailure[] }>('/api/doctor')
+        .catch(() => undefined),
     ]);
     const pluginIssues = pluginDiagnostics?.failures ?? [];
+    const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
     output({
       url: base,
       upgrade: readUpgrade(config.state),
@@ -273,11 +292,13 @@ program
       ),
       issues: list.issues,
       pluginIssues,
-      ...(runtimes.length === 0 && {
-        hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
-      }),
+      runtimeFailures,
+      ...(runtimes.length === 0 &&
+        runtimeFailures.length === 0 && {
+          hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
+        }),
     });
-    if (list.issues.length || pluginIssues.length) process.exitCode = 1;
+    if (list.issues.length || pluginIssues.length || runtimeFailures.length) process.exitCode = 1;
   });
 
 function formatPluginCliErrorPayload(err: {

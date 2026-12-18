@@ -28,6 +28,7 @@ import type {
   SessionArtifact,
   SessionList,
   SessionMcpScope,
+  SourceIssue,
   ToolBodyRef,
 } from './index.ts';
 import {
@@ -98,9 +99,13 @@ export class PierService {
   >();
   private readonly labels = new Map<Agent, string>();
   private readonly visible: Scope;
-  constructor(bindings: Binding[], visible: Scope) {
+  // Facts that failed before any adapter binding existed (e.g. a broken
+  // runtime extension). They stay observable in every catalog response.
+  private readonly startupIssues: readonly SourceIssue[];
+  constructor(bindings: Binding[], visible: Scope, startupIssues: readonly SourceIssue[] = []) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
+    this.startupIssues = [...startupIssues];
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
       if (!source) throw new Error('a stable source identity is required');
       if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
@@ -226,6 +231,7 @@ export class PierService {
         });
       }
     });
+    list.issues.push(...this.startupIssues);
     list.sessions.sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
     );

@@ -160,19 +160,34 @@ export function registerWorkspaceCommands(cli: CliContext) {
         return;
       }
       const local = client();
-      const [workspace, runtimes, list, tailscaleOrigin, pluginDiagnostics] = await Promise.all([
-        local.devices(),
-        local.runtimes(),
-        local.list(),
-        detectTailscaleServeOrigin(config.port, { timeoutMs: 1200 }).catch(() => undefined),
-        local
-          .requestJson<{
-            loaded: string[];
-            failures: PluginLoadFailure[];
-          }>('/api/plugins/diagnostics')
-          .catch(() => undefined),
-      ]);
+      const [workspace, runtimes, list, tailscaleOrigin, pluginDiagnostics, runtimeDiagnostics] =
+        await Promise.all([
+          local.devices(),
+          local.runtimes(),
+          local.list(),
+          detectTailscaleServeOrigin(config.port, { timeoutMs: 1200 }).catch(() => undefined),
+          local
+            .requestJson<{
+              loaded: string[];
+              failures: PluginLoadFailure[];
+            }>('/api/plugins/diagnostics')
+            .catch(() => undefined),
+          local
+            .requestJson<{
+              runtimeFailures: Array<{
+                module: string;
+                id?: string;
+                label?: string;
+                stage: string;
+                code?: string;
+                error: string;
+                hint: string;
+              }>;
+            }>('/api/doctor')
+            .catch(() => undefined),
+        ]);
       const pluginIssues = pluginDiagnostics?.failures ?? [];
+      const runtimeFailures = runtimeDiagnostics?.runtimeFailures ?? [];
       output({
         running: true,
         version: cliVersion,
@@ -190,6 +205,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
         sessionCount: list.sessions.length,
         issues: list.issues,
         ...(pluginIssues.length > 0 && { pluginIssues }),
+        ...(runtimeFailures.length > 0 && { runtimeFailures }),
       });
     });
   program

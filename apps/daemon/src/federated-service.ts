@@ -90,8 +90,9 @@ export class FederatedService extends PierService {
     visible: (session: { cwd: string }) => boolean,
     hub: DeviceHub,
     journal: JournalStoreInput,
+    startupIssues?: readonly import('@ai-pier/core').SourceIssue[],
   ) {
-    super(bindings, visible);
+    super(bindings, visible, startupIssues);
     this.hub = hub;
     this.journal = asJournalStorage(journal);
   }
