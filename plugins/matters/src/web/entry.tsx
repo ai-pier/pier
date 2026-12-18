@@ -449,10 +449,17 @@ export function register(host: PierWebPluginHost) {
             clearActionError={clearActionError}
             key={promoteTarget.id}
             session={promoteTarget}
+            sessions={host.getState().sessions}
             workspace={workspace}
             isEn={isEn}
             onClose={closePromoteModal}
             onBootstrapped={focusBootstrappedMatter}
+            onPartialFailure={(message) =>
+              showActionError(new Error(message), {
+                zh: '部分会话归入失败',
+                en: 'Some sessions could not be added',
+              })
+            }
           />
         )}
       </>

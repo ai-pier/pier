@@ -1,3 +1,25 @@
+.thread-head-actions .matter-entry-trigger.icon-button {
+  width: auto;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.thread-head-actions .matter-entry-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+@container thread-head (max-width: 640px) {
+  .thread-head-actions .matter-entry-trigger.icon-button {
+    width: 28px;
+    gap: 0;
+  }
+  .thread-head-actions .matter-entry-label {
+    display: none;
+  }
+}
+
 .thread-head-actions .matter-thread-pill {
   max-width: 148px;
   height: 26px;

@@ -217,7 +217,7 @@ const inputs = {
       .min(1)
       .max(128)
       .optional()
-      .describe('更新已有托管单时传入；新建托管关注已有会话时省略。'),
+      .describe('更新已有托管单时传入；为已有会话新建托管关系时省略。'),
     matterId: z.string().min(1).max(128).optional().describe('新建托管单时必填：所属事项 ID。'),
     supervisorSessionId: z
       .string()

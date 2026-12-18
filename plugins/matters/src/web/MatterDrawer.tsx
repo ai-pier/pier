@@ -22,6 +22,13 @@ import {
 import type { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { MatterBootstrapSection } from './MatterBootstrapSection.tsx';
+import { mc, formatCopy } from './i18n.ts';
+import {
+  MemberBindActions,
+  MemberDelegationGuide,
+  coordinatorsOf,
+  openDelegationForChild,
+} from './member-delegation.tsx';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
 }
@@ -166,6 +173,9 @@ export function MatterDrawer({
   const isCreateMode = matterId === '__create__';
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [quickBindKey, setQuickBindKey] = useState('');
+  const [bindAllBusy, setBindAllBusy] = useState(false);
 
   const currentSession = useMemo(
     () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0],
@@ -528,6 +538,74 @@ export function MatterDrawer({
     return parts.join(' / ');
   };
 
+  const detailMembers = detailQuery.data?.members ?? [];
+  const detailDelegations = detailQuery.data?.delegations ?? [];
+  const coordinators = useMemo(() => coordinatorsOf(detailMembers), [detailMembers]);
+  const bindableMembers = useMemo(
+    () =>
+      detailMembers.filter(
+        (m) =>
+          m.role === 'member' &&
+          m.workState !== 'archived' &&
+          !openDelegationForChild(detailDelegations, m.sessionId),
+      ),
+    [detailMembers, detailDelegations],
+  );
+
+  async function quickBind(childSessionId: string, supervisorSessionId: string) {
+    if (!supervisorSessionId || quickBindKey) return;
+    const membersCopy = mc(isEn).members;
+    setQuickBindKey(childSessionId);
+    setError('');
+    setNotice('');
+    try {
+      await client.createDelegation({
+        matterId,
+        supervisorSessionId,
+        childSessionId,
+        goal: membersCopy.defaultGoal,
+      });
+      setNotice(membersCopy.bound);
+      invalidate();
+    } catch (err) {
+      setError(problem(err) || membersCopy.bindFailed);
+    } finally {
+      setQuickBindKey('');
+    }
+  }
+
+  async function bindAll(supervisorSessionId: string) {
+    if (!supervisorSessionId || bindAllBusy || bindableMembers.length === 0) return;
+    const membersCopy = mc(isEn).members;
+    setBindAllBusy(true);
+    setError('');
+    setNotice('');
+    let failed = 0;
+    for (const member of bindableMembers) {
+      try {
+        await client.createDelegation({
+          matterId,
+          supervisorSessionId,
+          childSessionId: member.sessionId,
+          goal: membersCopy.defaultGoal,
+        });
+      } catch {
+        failed += 1;
+      }
+    }
+    invalidate();
+    setBindAllBusy(false);
+    if (failed > 0) {
+      setError(membersCopy.bindAllFailed);
+    } else {
+      setNotice(formatCopy(membersCopy.bindAllDone, { n: bindableMembers.length }));
+    }
+  }
+
+  function goManualDelegation() {
+    setTab('overview');
+  }
+
   return (
     <div
       className="drawer-backdrop"
@@ -576,6 +654,17 @@ export function MatterDrawer({
           {error && (
             <p role="alert" className="problem" style={{ marginBottom: 12 }}>
               {error}
+            </p>
+          )}
+          {notice && (
+            <p
+              role="status"
+              className="matter-bind-notice"
+              data-testid="matter-bind-notice"
+              style={{ marginBottom: 12 }}
+            >
+              <Icon name="check" size={13} />
+              {notice}
             </p>
           )}
 
@@ -1009,13 +1098,24 @@ export function MatterDrawer({
 
                   <section className="matter-card">
                     <div className="matter-card-head">
-                      <h3>托管任务板（支持多主控递归托管）</h3>
+                      <h3>{mc(isEn).members.boardTitle}</h3>
                     </div>
                     {detailQuery.data.delegations.length === 0 ? (
-                      <p className="empty" style={{ padding: '12px 0' }}>
-                        暂无托管任务。主控会话可通过 <code>matter_dispatch</code>{' '}
-                        派发子会话，或在下方手动绑定托管关系。
-                      </p>
+                      <div className="matter-board-empty">
+                        <p className="empty" style={{ padding: '4px 0' }}>
+                          {mc(isEn).members.boardEmpty}
+                        </p>
+                        {detailMembers.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            data-testid="matter-board-go-members"
+                            onClick={() => setTab('members')}
+                          >
+                            {mc(isEn).members.goBindMembers}
+                          </button>
+                        )}
+                      </div>
                     ) : (
                       <ul className="matter-delegation-list">
                         {detailQuery.data.delegations.map((d) => {
@@ -1148,14 +1248,15 @@ export function MatterDrawer({
                         createDelegationMutation.mutate();
                       }}
                     >
-                      <h4>手动添加托管关注（支持上级主控托管下级主控）</h4>
+                      <h4>{mc(isEn).members.manualTitle}</h4>
                       <div className="matter-inline-grid">
                         <select
                           value={delSupervisorId}
                           onChange={(e) => setDelSupervisorId(e.target.value)}
-                          aria-label="主控会话"
+                          aria-label={isEn ? 'Supervisor session' : '主控会话'}
+                          data-testid="matter-manual-supervisor"
                         >
-                          <option value="">选择主控会话…</option>
+                          <option value="">{isEn ? 'Select supervisor…' : '选择主控会话…'}</option>
                           {sessions.slice(0, 80).map((s) => (
                             <option key={s.id} value={s.id}>
                               {s.title || s.nativeId}
@@ -1165,9 +1266,12 @@ export function MatterDrawer({
                         <select
                           value={delChildId}
                           onChange={(e) => setDelChildId(e.target.value)}
-                          aria-label="被托管会话"
+                          aria-label={isEn ? 'Child session' : '被托管会话'}
+                          data-testid="matter-manual-child"
                         >
-                          <option value="">选择被托管子会话…</option>
+                          <option value="">
+                            {isEn ? 'Select child session…' : '选择被托管子会话…'}
+                          </option>
                           {sessions
                             .filter((s) => s.id !== delSupervisorId)
                             .slice(0, 80)
@@ -1180,19 +1284,25 @@ export function MatterDrawer({
                       </div>
                       <input
                         type="text"
-                        placeholder="任务目标（例：完成运行时测试与文档更新）"
+                        placeholder={
+                          isEn
+                            ? 'Goal (e.g. finish runtime tests and docs)'
+                            : '任务目标（例：完成运行时测试与文档更新）'
+                        }
                         value={delGoal}
                         onChange={(e) => setDelGoal(e.target.value)}
+                        data-testid="matter-manual-goal"
                       />
                       <input
                         type="text"
-                        placeholder="验收标准（可选）"
+                        placeholder={isEn ? 'Acceptance criteria (optional)' : '验收标准（可选）'}
                         value={delAcceptance}
                         onChange={(e) => setDelAcceptance(e.target.value)}
                       />
                       <button
                         type="submit"
                         className="btn"
+                        data-testid="matter-manual-submit"
                         disabled={
                           !delSupervisorId ||
                           !delChildId ||
@@ -1200,7 +1310,7 @@ export function MatterDrawer({
                           createDelegationMutation.isPending
                         }
                       >
-                        建立托管关系
+                        {isEn ? 'Create delegation' : '建立托管关系'}
                       </button>
                     </form>
                   </section>
@@ -1344,6 +1454,17 @@ export function MatterDrawer({
                         共 {roster?.total} / 活跃 {roster?.active} / 有新进展 {roster?.dirty}
                       </h3>
                     </div>
+                    {detailMembers.length > 0 && detailDelegations.length === 0 && (
+                      <MemberDelegationGuide
+                        memberCount={detailMembers.length}
+                        bindableCount={bindableMembers.length}
+                        coordinators={coordinators}
+                        busy={bindAllBusy}
+                        isEn={isEn}
+                        onBindAll={(supervisorId) => void bindAll(supervisorId)}
+                        onGoManual={goManualDelegation}
+                      />
+                    )}
                     <div className="matter-roster-filter">
                       <input
                         type="search"
@@ -1422,6 +1543,22 @@ export function MatterDrawer({
                               <p className="matter-roster-digest">{member.lastDigest}</p>
                             )}
                             <div className="matter-member-actions">
+                              {member.role === 'member' && (
+                                <MemberBindActions
+                                  member={member}
+                                  coordinators={coordinators}
+                                  existing={openDelegationForChild(
+                                    detailDelegations,
+                                    member.sessionId,
+                                  )}
+                                  busy={quickBindKey === member.sessionId}
+                                  isEn={isEn}
+                                  onBind={(childId, supervisorId) =>
+                                    void quickBind(childId, supervisorId)
+                                  }
+                                  onGoManual={goManualDelegation}
+                                />
+                              )}
                               <button
                                 type="button"
                                 className="quiet-link-btn"

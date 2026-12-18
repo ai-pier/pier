@@ -9,28 +9,40 @@ import {
 import { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { sanitizeErrorReason } from './web-errors.ts';
+import { mc, formatCopy } from './i18n.ts';
+import { buildCandidates } from './promote-candidates.ts';
+import { PromoteCandidateList } from './PromoteCandidateList.tsx';
+
 export function PromoteSessionModal({
   session,
+  sessions,
   workspace: ws,
   client,
   clearActionError,
   isEn,
   onClose,
   onBootstrapped,
+  onPartialFailure,
 }: {
   session: Session;
+  sessions: readonly Session[];
   workspace: MatterWorkspaceSnapshot;
   client: MattersClient;
   clearActionError(): void;
   isEn: boolean;
   onClose(): void;
   onBootstrapped(result: BootstrapMatterResult): Promise<void>;
+  onPartialFailure?(message: string): void;
 }) {
+  const copy = mc(isEn).promote;
   const initialTitle = (session.title || (isEn ? 'New Matter' : '新事项'))
     .trim()
     .slice(0, matterLimits.titleChars);
   const [title, setTitle] = useState(initialTitle);
+  const [summary, setSummary] = useState('');
   const [parentId, setParentId] = useState('');
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [withDelegation, setWithDelegation] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [modalError, setModalError] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -39,6 +51,7 @@ export function PromoteSessionModal({
     () => ws.matters.filter((m) => m.status === 'active'),
     [ws.matters],
   );
+  const candidates = useMemo(() => buildCandidates(sessions, session, ws), [sessions, session, ws]);
   const matterTitlePath = (m: Matter) => {
     const byId = new Map(ws.matters.map((x) => [x.id, x]));
     const parts = [m.title];
@@ -68,24 +81,71 @@ export function PromoteSessionModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose, submitting]);
 
+  function toggleCandidate(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     const trimmed = title.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
     setModalError('');
+    let result: BootstrapMatterResult;
     try {
-      const result = await client.bootstrapMatter({
+      result = await client.bootstrapMatter({
         title: trimmed,
+        ...(summary.trim() && { summary: summary.trim() }),
         ...(parentId && { parentId }),
         coordinatorSessionId: session.id,
       });
-      clearActionError();
-      await onBootstrapped(result);
     } catch (err) {
-      setModalError(sanitizeErrorReason(err, isEn) || (isEn ? 'Operation failed' : '操作失败'));
+      setModalError(
+        sanitizeErrorReason(err, isEn) ||
+          copy.createFailed ||
+          (isEn ? 'Operation failed' : '操作失败'),
+      );
       setSubmitting(false);
+      return;
     }
+
+    const matterId = result.matter.id;
+    const ids = [...selected];
+    let failures = 0;
+    for (const childSessionId of ids) {
+      try {
+        await client.assignSessionMatter(matterId, {
+          sessionId: childSessionId,
+          role: 'member',
+          contextMode: 'organize',
+        });
+      } catch {
+        failures += 1;
+        continue;
+      }
+      if (!withDelegation) continue;
+      try {
+        await client.createDelegation({
+          matterId,
+          supervisorSessionId: session.id,
+          childSessionId,
+          goal: copy.defaultGoal,
+        });
+      } catch {
+        failures += 1;
+      }
+    }
+
+    clearActionError();
+    if (failures > 0) {
+      onPartialFailure?.(formatCopy(copy.partialWarning, { failed: failures, total: ids.length }));
+    }
+    await onBootstrapped(result);
   }
 
   return (
@@ -97,16 +157,16 @@ export function PromoteSessionModal({
       }}
     >
       <div
-        className="matter-promote-dialog"
+        className="matter-promote-dialog matter-promote-dialog--wide"
         role="dialog"
         aria-modal="true"
-        aria-label={isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项'}
+        aria-label={copy.title}
         data-testid="matter-promote-modal"
       >
         <header className="matter-promote-head">
           <span className="matter-promote-heading">
             <Icon name="layers" size={15} />
-            <strong>{isEn ? 'Start Matter as Coordinator' : '以此会话为主控新建事项'}</strong>
+            <strong>{copy.title}</strong>
           </span>
           <button
             type="button"
@@ -120,46 +180,58 @@ export function PromoteSessionModal({
         </header>
 
         <form className="matter-promote-form" onSubmit={(e) => void handleSubmit(e)}>
+          <p className="matter-promote-subtitle">{copy.subtitle}</p>
           <div className="matter-promote-session-chip">
             <span className="matter-promote-session-name" title={session.title || session.id}>
               {session.title || (isEn ? 'Untitled Session' : '未命名会话')}
             </span>
-            <span className="matter-bootstrap-badge">
-              {isEn ? 'Lead · Collaborate' : '主控 · 协作'}
-            </span>
+            <span className="matter-bootstrap-badge">{copy.leadChip}</span>
           </div>
 
           {modalError && (
-            <p role="alert" className="matter-promote-error">
+            <p role="alert" className="matter-promote-error" data-testid="matter-promote-error">
               {modalError}
             </p>
           )}
 
           <label className="matter-promote-field">
-            <span>{isEn ? 'Matter Name' : '事项名称'}</span>
+            <span>{copy.nameLabel}</span>
             <input
               ref={inputRef}
               type="text"
               required
               maxLength={matterLimits.titleChars}
               data-testid="matter-promote-title"
-              placeholder={isEn ? 'Enter Matter name…' : '输入新事项名称…'}
+              placeholder={copy.namePlaceholder}
               value={title}
               disabled={submitting}
               onChange={(e) => setTitle(e.target.value)}
             />
           </label>
 
+          <label className="matter-promote-field">
+            <span>{copy.summaryLabel}</span>
+            <textarea
+              rows={2}
+              maxLength={matterLimits.sessionSummaryChars}
+              data-testid="matter-promote-summary"
+              placeholder={copy.summaryPlaceholder}
+              value={summary}
+              disabled={submitting}
+              onChange={(e) => setSummary(e.target.value)}
+            />
+          </label>
+
           {activeMatters.length > 0 && (
             <label className="matter-promote-field">
-              <span>{isEn ? 'Parent Matter (Optional)' : '上级事项（可选）'}</span>
+              <span>{copy.parentLabel}</span>
               <select
                 data-testid="matter-promote-parent"
                 value={parentId}
                 disabled={submitting}
                 onChange={(e) => setParentId(e.target.value)}
               >
-                <option value="">{isEn ? 'Root Matter' : '根级事项'}</option>
+                <option value="">{copy.parentNone}</option>
                 {activeMatters.map((m) => (
                   <option key={m.id} value={m.id}>
                     {matterTitlePath(m)}
@@ -169,15 +241,42 @@ export function PromoteSessionModal({
             </label>
           )}
 
-          <p className="matter-promote-hint">
-            {isEn
-              ? 'Press Enter to create the Matter, promote this session in place, and switch into it.'
-              : '按回车 1 秒创建事项，原地升格为主控并切入该事项。'}
-          </p>
+          <PromoteCandidateList
+            candidates={candidates}
+            selected={selected}
+            onToggle={toggleCandidate}
+            onSelectAll={(ids) =>
+              setSelected((prev) => {
+                const next = new Set(prev);
+                ids.forEach((id) => next.add(id));
+                return next;
+              })
+            }
+            onClear={() => setSelected(new Set())}
+            isEn={isEn}
+            disabled={submitting}
+          />
+
+          <label
+            className="matter-promote-delegation-option"
+            data-testid="matter-promote-with-delegation"
+          >
+            <input
+              type="checkbox"
+              checked={withDelegation}
+              disabled={submitting}
+              data-testid="matter-promote-with-delegation-input"
+              onChange={(e) => setWithDelegation(e.target.checked)}
+            />
+            <span className="matter-promote-delegation-body">
+              <span className="matter-promote-delegation-title">{copy.withDelegationLabel}</span>
+              <span className="matter-promote-delegation-desc">{copy.withDelegationHint}</span>
+            </span>
+          </label>
 
           <div className="matter-promote-actions">
             <button type="button" className="btn" disabled={submitting} onClick={onClose}>
-              {isEn ? 'Cancel' : '取消'}
+              {copy.cancel}
             </button>
             <button
               type="submit"
@@ -185,13 +284,7 @@ export function PromoteSessionModal({
               data-testid="matter-promote-submit"
               disabled={!title.trim() || submitting}
             >
-              {submitting
-                ? isEn
-                  ? 'Creating…'
-                  : '创建中…'
-                : isEn
-                  ? 'Create & Set as Lead'
-                  : '创建并升格为主控'}
+              {submitting ? copy.submitting : copy.submit}
             </button>
           </div>
         </form>

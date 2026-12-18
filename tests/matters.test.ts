@@ -5631,3 +5631,337 @@ test(
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   },
 );
+
+test(
+  'Retroactive promote: default-on delegation checkbox, group-only opt-out, quick-bind, multi-lead picker and 390/1440 light-dark',
+  { timeout: 180_000 },
+  async (t) => {
+    const shotDir = '/tmp/matters-retro-ux-shots';
+    const dir = await mkdtemp(join(tmpdir(), 'pier-matters-retro-promote-'));
+    const mock = createReactiveMockAdapter(dir);
+    const leadA = mock.addSession('Retro Lead Alpha');
+    const leadB = mock.addSession('Retro Lead Beta');
+    const leadC = mock.addSession('Retro Lead Gamma');
+    const w1 = mock.addSession('Retro Worker Idle One');
+    const w2 = mock.addSession('Retro Worker Idle Two');
+    const w3 = mock.addSession('Retro Worker Running', { activity: 'running' });
+    const w4 = mock.addSession('Retro Worker Approval', { activity: 'waiting-approval' });
+    const w5 = mock.addSession('Retro Worker Five');
+    const w6 = mock.addSession('Retro Worker Six Running', { activity: 'running' });
+    const w7 = mock.addSession('Retro Worker Seven');
+    const w8 = mock.addSession('Retro Worker Eight');
+    const w9 = mock.addSession('Retro Worker Nine');
+
+    const journal = new SendJournal(dir);
+    const service = new PierService(
+      [{ adapter: mock.adapter, source: dir, label: 'Codex' }],
+      () => true,
+    );
+    const server = buildServer({
+      service,
+      journal,
+      webRoot: webDistDir,
+      plugins: [createMattersPlugin({ coalesceMs: 60 })],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(async () => {
+      await browser.close();
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const client = new PierClient({ baseUrl: base, token: journal.token });
+    const matters = new MattersClient(client);
+    const allSessions = (await client.list()).sessions;
+    const idOf = new Map(allSessions.map((s) => [s.nativeId, s.id]));
+    const sid = (nativeId: string) => idOf.get(nativeId)!;
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.route('**/api/devices', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 'test-hub', name: 'Test', role: 'hub', devices: [] }),
+      }),
+    );
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const assertNoHorizontalOverflow = async (label: string, selector: string) => {
+      const metrics = await page.evaluate((sel) => {
+        const doc = document.documentElement;
+        const target = document.querySelector<HTMLElement>(sel);
+        return {
+          docOverflow: doc.scrollWidth - doc.clientWidth,
+          elOverflow: target ? target.scrollWidth - target.clientWidth : 0,
+        };
+      }, selector);
+      assert.ok(metrics.docOverflow <= 1, `${label}: doc overflow ${metrics.docOverflow}px`);
+      assert.ok(metrics.elOverflow <= 1, `${label}: target overflow ${metrics.elOverflow}px`);
+    };
+
+    const openPromote = async (title: string) => {
+      const row = page.locator('.session-item', { hasText: title }).first();
+      await row.waitFor();
+      await row.hover();
+      await row.getByTestId('session-menu-btn').click();
+      await page.getByTestId('session-menu-item-start-matter-coordinator').click();
+      const modal = page.getByTestId('matter-promote-modal');
+      await modal.waitFor();
+      return modal;
+    };
+
+    // After a promote the sidebar is scoped to the new matter, which hides other
+    // unbound leads. Reset to the standalone list before promoting another lead.
+    const resetToStandalone = async () => {
+      const standalone = page.getByTestId('matter-scope-standalone').first();
+      await standalone.waitFor();
+      await standalone.click();
+    };
+
+    const openDrawerMembers = async () => {
+      await page.getByTestId('thread-matter-badge').first().waitFor();
+      await page.getByTestId('thread-matter-badge').first().click();
+      const drawer = page.getByTestId('matter-drawer');
+      await drawer.waitFor();
+      await drawer.getByRole('tab', { name: /成员会话/ }).click();
+      return drawer;
+    };
+
+    await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await page.waitForSelector(`[data-session-id="${sid(leadA.nativeId)}"]`);
+
+    // ---- Phase A: uncheck the default delegation checkbox -> group-only ----
+    const modalA = await openPromote('Retro Lead Alpha');
+    await modalA.getByTestId('matter-promote-title').fill('Group Guide Matter');
+    const delegationCheckboxA = modalA.getByTestId('matter-promote-with-delegation-input');
+    assert.equal(await delegationCheckboxA.isChecked(), true, 'delegation checkbox defaults on');
+    await modalA
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w1.nativeId) + '"]',
+      )
+      .click();
+    await modalA
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w2.nativeId) + '"]',
+      )
+      .click();
+    await delegationCheckboxA.uncheck();
+    await modalA.getByTestId('matter-promote-submit').click();
+    await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
+
+    let ws = await matters.mattersWorkspace();
+    const matterA = ws.matters.find((m) => m.title === 'Group Guide Matter')!;
+    assert.ok(matterA, 'group matter created');
+    assert.equal(
+      ws.bindings.filter((b) => b.matterId === matterA.id && b.role === 'member').length,
+      2,
+    );
+    assert.equal(ws.delegations.filter((d) => d.matterId === matterA.id).length, 0);
+
+    // Add a running member out-of-band so bind-all covers an active session too.
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: sid(w3.nativeId),
+      role: 'member',
+      contextMode: 'organize',
+    });
+
+    // Empty-state guide with a single bind-all action to the unique coordinator.
+    let drawer = await openDrawerMembers();
+    const guide = drawer.getByTestId('matter-bind-guide');
+    await guide.waitFor();
+    const guideTitle = await guide.getByText(/个成员会话/).textContent();
+    assert.match(guideTitle ?? '', /已有\s*4\s*个成员会话/);
+    await assertNoHorizontalOverflow(
+      'bind-guide-desktop-1440-light',
+      '[data-testid="matter-drawer"]',
+    );
+    await page.screenshot({ path: `${shotDir}/members-guide-1440-light.png` });
+
+    await drawer.getByTestId('matter-bind-all').click();
+    await drawer.getByTestId('matter-bind-notice').waitFor();
+    await waitFor(async () => (await drawer.getByTestId('matter-member-bound').count()) >= 3);
+    ws = await matters.mattersWorkspace();
+    const delA = ws.delegations.filter((d) => d.matterId === matterA.id);
+    assert.equal(delA.length, 3);
+    assert.ok(
+      delA.every((d) => d.supervisorSessionId === sid(leadA.nativeId)),
+      'unique lead auto-filled',
+    );
+
+    // Add an approval member, reopen drawer, bind it per row with the single action.
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+    await matters.assignSessionMatter(matterA.id, {
+      sessionId: sid(w4.nativeId),
+      role: 'member',
+      contextMode: 'organize',
+    });
+    drawer = await openDrawerMembers();
+    const w4Row = drawer.locator('li.matter-member-item', { hasText: 'Retro Worker Approval' });
+    await w4Row.getByTestId('matter-member-bind').click();
+    await w4Row.getByTestId('matter-member-bound').waitFor();
+    ws = await matters.mattersWorkspace();
+    const delW4 = ws.delegations.find(
+      (d) => d.matterId === matterA.id && d.childSessionId === sid(w4.nativeId),
+    );
+    assert.ok(delW4, 'per-row bind creates a standard delegation');
+    assert.equal(delW4?.supervisorSessionId, sid(leadA.nativeId));
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+
+    // ---- Phase B: default-on checkbox, search, responsive themes ----
+    await resetToStandalone();
+    const modalB = await openPromote('Retro Lead Beta');
+    await modalB.getByTestId('matter-promote-title').fill('Default Delegation Matter');
+    await modalB.getByTestId('matter-promote-search').fill('Six Running');
+    await waitFor(async () => (await modalB.getByTestId('matter-promote-candidate').count()) === 1);
+    await modalB.getByTestId('matter-promote-search').fill('');
+    await modalB
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w5.nativeId) + '"]',
+      )
+      .click();
+    await modalB
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w6.nativeId) + '"]',
+      )
+      .click();
+    assert.equal(
+      await modalB.getByTestId('matter-promote-with-delegation-input').isChecked(),
+      true,
+    );
+
+    await assertNoHorizontalOverflow('promote-1440-light', '[data-testid="matter-promote-modal"]');
+    await page.screenshot({ path: `${shotDir}/promote-1440-light.png` });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertNoHorizontalOverflow('promote-1440-dark', '[data-testid="matter-promote-modal"]');
+    await page.screenshot({ path: `${shotDir}/promote-1440-dark.png` });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    const modalBox390 = await modalB.boundingBox();
+    assert.ok(modalBox390 && modalBox390.x >= 0 && modalBox390.x + modalBox390.width <= 390.5);
+    await assertNoHorizontalOverflow('promote-390-light', '[data-testid="matter-promote-modal"]');
+    await page.screenshot({ path: `${shotDir}/promote-390-light.png` });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertNoHorizontalOverflow('promote-390-dark', '[data-testid="matter-promote-modal"]');
+    await page.screenshot({ path: `${shotDir}/promote-390-dark.png` });
+
+    await modalB.getByTestId('matter-promote-submit').click();
+    await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
+    ws = await matters.mattersWorkspace();
+    const matterB = ws.matters.find((m) => m.title === 'Default Delegation Matter')!;
+    const delB = ws.delegations.filter((d) => d.matterId === matterB.id);
+    assert.equal(delB.length, 2);
+    assert.ok(delB.every((d) => d.supervisorSessionId === sid(leadB.nativeId)));
+
+    // At 390 the wide header label collapses to an icon-only trigger (container query).
+    const threadMenu = page.getByTestId('thread-matter-menu').first();
+    await threadMenu.waitFor({ state: 'visible', timeout: 15_000 });
+    const labelDisplay390 = await page
+      .locator('.matter-entry-label')
+      .first()
+      .evaluate((el) => getComputedStyle(el).display);
+    assert.equal(labelDisplay390, 'none', 'header label must collapse under 640px container');
+
+    // Drawer members at 390 light + dark must not overflow.
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    drawer = await openDrawerMembers();
+    await assertNoHorizontalOverflow('drawer-members-390-light', '[data-testid="matter-drawer"]');
+    await page.screenshot({ path: `${shotDir}/members-390-light.png` });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertNoHorizontalOverflow('drawer-members-390-dark', '[data-testid="matter-drawer"]');
+    await page.screenshot({ path: `${shotDir}/members-390-dark.png` });
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+
+    // ---- Multi-coordinator: per-row quick picker targets the chosen lead ----
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: sid(w5.nativeId),
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: sid(w7.nativeId),
+      role: 'member',
+      contextMode: 'organize',
+    });
+    drawer = await openDrawerMembers();
+    const w7Row = drawer.locator('li.matter-member-item', { hasText: 'Retro Worker Seven' });
+    const leadPicker = w7Row.getByTestId('matter-member-lead-picker');
+    await leadPicker.waitFor();
+    assert.equal(await leadPicker.locator('option').count(), 2);
+    await leadPicker.selectOption(sid(w5.nativeId));
+    await w7Row.getByTestId('matter-member-bind').click();
+    await w7Row.getByTestId('matter-member-bound').waitFor();
+    ws = await matters.mattersWorkspace();
+    const delW7 = ws.delegations.find(
+      (d) => d.matterId === matterB.id && d.childSessionId === sid(w7.nativeId),
+    );
+    assert.equal(delW7?.supervisorSessionId, sid(w5.nativeId), 'picker chooses the second lead');
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+
+    // ---- Phase C: group-only modal, then guide multi-lead picker -> bind-all ----
+    await resetToStandalone();
+    const modalC = await openPromote('Retro Lead Gamma');
+    await modalC.getByTestId('matter-promote-title').fill('Guide Multi Lead Matter');
+    await modalC
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w8.nativeId) + '"]',
+      )
+      .click();
+    await modalC
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w9.nativeId) + '"]',
+      )
+      .click();
+    await modalC.getByTestId('matter-promote-with-delegation-input').uncheck();
+    await modalC.getByTestId('matter-promote-submit').click();
+    await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
+    ws = await matters.mattersWorkspace();
+    const matterC = ws.matters.find((m) => m.title === 'Guide Multi Lead Matter')!;
+    assert.equal(ws.delegations.filter((d) => d.matterId === matterC.id).length, 0);
+
+    await matters.assignSessionMatter(matterC.id, {
+      sessionId: sid(w8.nativeId),
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    drawer = await openDrawerMembers();
+    const guideC = drawer.getByTestId('matter-bind-guide');
+    await guideC.waitFor();
+    const guidePicker = guideC.getByTestId('matter-bind-all-lead-picker');
+    await guidePicker.waitFor();
+    await guidePicker.selectOption(sid(w8.nativeId));
+    await guideC.getByTestId('matter-bind-all').click();
+    await drawer.getByTestId('matter-bind-notice').waitFor();
+    await waitFor(async () => (await drawer.getByTestId('matter-member-bound').count()) >= 1);
+    ws = await matters.mattersWorkspace();
+    const delW9 = ws.delegations.find(
+      (d) => d.matterId === matterC.id && d.childSessionId === sid(w9.nativeId),
+    );
+    assert.equal(delW9?.supervisorSessionId, sid(w8.nativeId), 'guide picker chooses lead');
+    await page.screenshot({ path: `${shotDir}/guide-multi-lead-1440-light.png` });
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+
+    const headerLabel = page.locator('.matter-entry-label').first();
+    await headerLabel.waitFor({ state: 'visible' });
+    assert.equal((await headerLabel.textContent())?.trim(), '事项');
+
+    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);
