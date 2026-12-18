@@ -5310,6 +5310,9 @@ test(
     const escChild = mock.addSession('Release Gate Child Worker', {
       updatedAt: '2026-12-16T09:00:00.000Z',
     });
+    const mdChild = mock.addSession('**Markdown Gate** `v2` Worker', {
+      updatedAt: '2026-12-16T08:50:00.000Z',
+    });
 
     const journal = new SendJournal(dir);
     const service = new PierService(
@@ -5340,6 +5343,7 @@ test(
     const standalone1Id = byNative(standalone1.nativeId);
     const standalone2Id = byNative(standalone2.nativeId);
     const escChildId = byNative(escChild.nativeId);
+    const mdChildId = byNative(mdChild.nativeId);
 
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.route('**/api/devices', (route) =>
@@ -5528,6 +5532,11 @@ test(
     // Long reason is clamped by default & zero bottom clipping on desktop 1440px (light + dark)
     const reasonEl = escCard.getByTestId('escalation-reason');
     assert.match((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+    // Collapse toggle exposes the distinct full label while expanded (not a duplicate bare「收起」)
+    await escCard
+      .getByTestId('escalation-collapse-btn')
+      .getByText('收起卡片', { exact: true })
+      .waitFor();
     const assertEscalationNotClipped = async (label: string) => {
       const strip = page.getByTestId('thread-escalation-strip');
       const stripBox = await strip.boundingBox();
@@ -5549,12 +5558,20 @@ test(
     };
     await assertEscalationNotClipped('escalation-desktop-1440-light');
 
-    // Expand & collapse full reason toggle works
+    // Expand & collapse full reason toggle works, with a distinct「收起说明」label when open
     const reasonToggle = escCard.getByTestId('escalation-reason-toggle');
     await reasonToggle.click();
     assert.doesNotMatch((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+    await reasonToggle.getByText('收起说明', { exact: true }).waitFor();
     await reasonToggle.click();
     assert.match((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+
+    // Options card also carries the compact inline custom reply, coexisting with the option buttons
+    const inlineCustomBox = escCard.getByTestId('escalation-custom-box');
+    assert.equal(await inlineCustomBox.getAttribute('data-variant'), 'inline');
+    await escCard.getByText('或填写自定义拍板意见', { exact: true }).waitFor();
+    const inlineSubmit = escCard.getByTestId('escalation-custom-submit');
+    assert.equal(await inlineSubmit.isDisabled(), true, 'empty custom reply must not submit');
 
     // Collapse & expand entire escalation card to 1-line compact bar works
     await escCard.getByTestId('escalation-collapse-btn').click();
@@ -5562,6 +5579,10 @@ test(
     const collapsedBox = await escCard.boundingBox();
     assert.ok(collapsedBox && collapsedBox.height <= 46, 'Collapsed bar must stay single-line');
     await escCard.getByText('3 个方案待选').waitFor();
+    await escCard
+      .getByTestId('escalation-collapse-btn')
+      .getByText('展开', { exact: true })
+      .waitFor();
     await escCard.getByTestId('escalation-collapse-btn').click();
     assert.equal(await escCard.getAttribute('data-collapsed'), 'false');
 
@@ -5601,6 +5622,103 @@ test(
     // Back to desktop and click Option B via accessible button name -> sends decision & resumes delegation
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+
+    // 5. Option-less needs-human card produced by a direct status transition (no escalation options):
+    //    inline Markdown in the child title is cleaned, and a large primary custom reply is offered.
+    await matters.assignSessionMatter(launchedMatter.id, {
+      sessionId: mdChildId,
+      role: 'member',
+      contextMode: 'collaborate',
+    });
+    const bareDel = await matters.createDelegation({
+      matterId: launchedMatter.id,
+      supervisorSessionId: launchedBinding.sessionId,
+      childSessionId: mdChildId,
+      goal: '无结构化选项的自动轮次熔断升级',
+    });
+    await matters.updateDelegation(bareDel.id, {
+      status: 'needs-human',
+      lastSummary: 'auto rounds exhausted, no options recorded',
+    });
+    const bareCard = page.locator(
+      `[data-testid="thread-escalation-card"][data-delegation-id="${bareDel.id}"]`,
+    );
+    await bareCard.waitFor();
+    const childLink = bareCard.getByTestId('escalation-child-link');
+    await childLink.getByText('Markdown Gate v2 Worker', { exact: true }).waitFor();
+    const childLinkText = (await childLink.textContent()) ?? '';
+    assert.ok(!childLinkText.includes('**'), `bold markers must be stripped: ${childLinkText}`);
+    assert.ok(!childLinkText.includes('`'), `backticks must be stripped: ${childLinkText}`);
+    const primaryBox = bareCard.getByTestId('escalation-custom-box');
+    assert.equal(await primaryBox.getAttribute('data-variant'), 'primary');
+    await bareCard.getByText('填写你的拍板意见', { exact: true }).waitFor();
+    const primaryInput = bareCard.getByTestId('escalation-custom-input');
+    const primarySubmit = bareCard.getByTestId('escalation-custom-submit');
+    assert.equal(await primarySubmit.isDisabled(), true, 'blank primary reply must be disabled');
+    await assertNoHorizontalOverflow(
+      'bare-custom-1440-light',
+      '[data-testid="thread-escalation-strip"]',
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await assertNoHorizontalOverflow(
+      'bare-custom-390-light',
+      '[data-testid="thread-escalation-strip"]',
+    );
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await assertNoHorizontalOverflow(
+      'bare-custom-390-dark',
+      '[data-testid="thread-escalation-strip"]',
+    );
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    const bareCustomText = '先补回归测试，再恢复托管，不要跳过校验。';
+    await primaryInput.fill(bareCustomText);
+    await primarySubmit.click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === bareDel.id)?.status === 'active';
+    });
+    await waitFor(async () => (await bareCard.count()) === 0);
+    // The card is rendered in the coordinator/supervisor thread, so the decision is delivered there.
+    assert.ok(
+      mock.sessions
+        .get(launchedSession.nativeId)!
+        .received.some((msg) => msg.includes(bareCustomText)),
+      'custom decision must be delivered to the supervisor session from its card',
+    );
+
+    // 6. Options card inline custom reply is independently submittable alongside option buttons.
+    const customOptDel = await matters.createDelegation({
+      matterId: launchedMatter.id,
+      supervisorSessionId: launchedBinding.sessionId,
+      childSessionId: escChildId,
+      goal: '选项卡片与自定义意见并存',
+    });
+    await matters.escalateDelegation(customOptDel.id, {
+      reason: '请选择一个方案，或直接填写自定义决定。',
+      options: ['方案甲：按默认路径', '方案乙：先做灰度'],
+    });
+    const customOptCard = page.locator(
+      `[data-testid="thread-escalation-card"][data-delegation-id="${customOptDel.id}"]`,
+    );
+    await customOptCard.waitFor();
+    const optCustomInput = customOptCard.getByTestId('escalation-custom-input');
+    const optCustomSubmit = customOptCard.getByTestId('escalation-custom-submit');
+    const optCustomText = '两个方案都不选，按我补充的第三条路径执行。';
+    await optCustomInput.fill(optCustomText);
+    await optCustomSubmit.click();
+    await waitFor(async () => {
+      const ws = await matters.mattersWorkspace();
+      return ws.delegations.find((d) => d.id === customOptDel.id)?.status === 'active';
+    });
+    await waitFor(async () => (await customOptCard.count()) === 0);
+    assert.ok(
+      mock.sessions
+        .get(launchedSession.nativeId)!
+        .received.some((msg) => msg.includes(optCustomText)),
+      'inline custom decision must be delivered from the options card',
+    );
+
     await escCard.getByRole('button', { name: chineseOptions[1], exact: true }).click();
     await waitFor(async () => {
       const ws = await matters.mattersWorkspace();

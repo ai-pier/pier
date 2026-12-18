@@ -14,6 +14,12 @@ const paths = {
   list: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
   search: <path d="M21 21l-4.4-4.4m2.4-5.6a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" />,
   arrowRight: <path d="M5 12h14M13 6l6 6-6 6" />,
+  send: (
+    <g>
+      <path d="M22 2 11 13" />
+      <path d="M22 2 15 22l-4-9-9-4Z" />
+    </g>
+  ),
   check: <path d="m5 12 4 4L19 6" />,
   alert: (
     <g>

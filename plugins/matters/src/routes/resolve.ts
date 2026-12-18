@@ -1,8 +1,33 @@
 import type { FastifyInstance } from 'fastify';
 import { PierError, type Detail, type Operation, type Receipt } from '@ai-pier/core';
-import { matterLimits, type ResolveDelegationEscalationInput } from '../model.ts';
+import {
+  matterLimits,
+  normalizeCustomEscalationText,
+  type ResolveDelegationEscalationInput,
+} from '../model.ts';
 import type { MatterRouteContext } from './context.ts';
 import { delegationIdParams } from './schemas.ts';
+
+type ResolveDecision = { optionIndex?: number; customText?: string };
+
+function parseResolveDecision(body: ResolveDelegationEscalationInput): ResolveDecision {
+  const hasOption = body.optionIndex !== undefined;
+  const hasCustom = body.customText !== undefined;
+  if (hasOption === hasCustom) {
+    throw new PierError(
+      'invalid_request',
+      'optionIndex 与 customText 必须二选一：选择结构化方案或提交自定义拍板意见。',
+      400,
+    );
+  }
+  if (hasCustom) {
+    return { customText: normalizeCustomEscalationText(body.customText) };
+  }
+  if (!Number.isInteger(body.optionIndex) || (body.optionIndex as number) < 0) {
+    throw new PierError('invalid_request', '拍板选项索引无效。', 400);
+  }
+  return { optionIndex: body.optionIndex };
+}
 
 export function registerResolveRoute(
   api: FastifyInstance,
@@ -27,14 +52,18 @@ export function registerResolveRoute(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['requestId', 'escalationRevision', 'optionIndex', 'target'],
+          required: ['requestId', 'escalationRevision', 'target'],
           properties: {
             requestId: { type: 'string', format: 'uuid' },
-            escalationRevision: { type: 'integer', minimum: 1 },
+            escalationRevision: { type: 'integer', minimum: 0 },
             optionIndex: {
               type: 'integer',
               minimum: 0,
               maximum: matterLimits.maxEscalationOptions - 1,
+            },
+            customText: {
+              type: 'string',
+              maxLength: matterLimits.escalationCustomReplyChars,
             },
             target: { type: 'string', enum: ['child', 'supervisor'] },
           },
@@ -56,7 +85,8 @@ export function registerResolveRoute(
       if (!subject) {
         throw new PierError('forbidden', '无权执行拍板操作。', 403);
       }
-      const { requestId, escalationRevision, optionIndex, target } = req.body;
+      const { requestId, escalationRevision, target } = req.body;
+      const decision = parseResolveDecision(req.body);
       // Pre-fetch child title BEFORE acquiring the atomic claim so there is no async window
       // between claim acquisition and message delivery.
       let prefetchedChildTitle = '';
@@ -81,26 +111,29 @@ export function registerResolveRoute(
         }
       }
       const settle = async (
-        decision: Pick<ResolveDelegationEscalationInput, 'requestId' | 'optionIndex' | 'target'> & {
+        decisionInput: ResolveDecision & {
+          requestId: string;
+          target: 'child' | 'supervisor';
           optionText: string;
         },
         receipt: Receipt | undefined,
         duplicate: boolean,
       ) => {
-        const savedSeq = pendingClaimSeqBeforeSend.get(decision.requestId);
+        const savedSeq = pendingClaimSeqBeforeSend.get(decisionInput.requestId);
         const { delegation: resolved, settled } = await store.completeEscalationResolution(
           existing.id,
           {
             escalationRevision,
-            requestId: decision.requestId,
-            target: decision.target,
-            optionIndex: decision.optionIndex,
-            optionText: decision.optionText,
+            requestId: decisionInput.requestId,
+            target: decisionInput.target,
+            optionIndex: decisionInput.optionIndex,
+            customText: decisionInput.customText,
+            optionText: decisionInput.optionText,
           },
         );
-        pendingClaimSeqBeforeSend.delete(decision.requestId);
+        pendingClaimSeqBeforeSend.delete(decisionInput.requestId);
         if (settled) {
-          if (decision.target === 'child') {
+          if (decisionInput.target === 'child') {
             await engine.observeEscalationResolvedChild(
               resolved,
               receipt?.turnStatus,
@@ -118,7 +151,8 @@ export function registerResolveRoute(
       const replyUnknownClaim = (pendingClaim: {
         requestId: string;
         target: 'child' | 'supervisor';
-        optionIndex: number;
+        optionIndex?: number;
+        customText?: string;
       }) =>
         reply.status(409).send({
           error: {
@@ -130,7 +164,10 @@ export function registerResolveRoute(
             requestId: pendingClaim.requestId,
             escalationRevision,
             target: pendingClaim.target,
-            optionIndex: pendingClaim.optionIndex,
+            ...(pendingClaim.optionIndex !== undefined && {
+              optionIndex: pendingClaim.optionIndex,
+            }),
+            ...(pendingClaim.customText !== undefined && { customText: pendingClaim.customText }),
           },
         });
       const readOperation = (id: string) =>
@@ -148,9 +185,9 @@ export function registerResolveRoute(
       const claimDecision = () =>
         store.claimEscalationResolution(existing.id, {
           escalationRevision,
-          optionIndex,
-          target,
           requestId,
+          target,
+          ...decision,
         });
       let claim = await claimDecision();
       if (claim.kind === 'already_resolved') {
@@ -190,15 +227,18 @@ export function registerResolveRoute(
           escalationRevision,
           pending.requestId,
           pending.target,
-          pending.optionIndex,
+          {
+            optionIndex: pending.optionIndex,
+            customText: pending.customText,
+          },
         );
         host.notifyWorkspaceChange();
         if (requestId === pending.requestId) {
           throw new PierError(
             'escalation_resolve_failed',
             op.error?.message
-              ? `原拍板操作已确认失败（${op.error.message}），已释放占位，请重新点击选项发送。`
-              : '原拍板操作已确认失败，已释放占位，请重新点击选项发送。',
+              ? `原拍板操作已确认失败（${op.error.message}），已释放占位，请重新提交拍板意见。`
+              : '原拍板操作已确认失败，已释放占位，请重新提交拍板意见。',
             409,
           );
         }
@@ -245,7 +285,7 @@ export function registerResolveRoute(
           }
         } else if (error instanceof PierError && error.code === 'delivery_unknown') {
           host.notifyWorkspaceChange();
-          return replyUnknownClaim({ requestId, target, optionIndex });
+          return replyUnknownClaim({ requestId, target, ...decision });
         } else {
           pendingClaimSeqBeforeSend.delete(requestId);
           await store.releaseEscalationClaim(
@@ -253,13 +293,13 @@ export function registerResolveRoute(
             escalationRevision,
             requestId,
             target,
-            optionIndex,
+            decision,
           );
           throw error;
         }
       }
       return settle(
-        { requestId, target, optionIndex, optionText: claim.optionText },
+        { requestId, target, ...decision, optionText: claim.optionText },
         receipt,
         false,
       );

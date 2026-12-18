@@ -402,7 +402,7 @@ async function runMattersStoreContract(
     });
     assert.equal(dupClaim.kind, 'existing_claim');
     assert.equal(dupClaim.claim.requestId, req1);
-    await store.releaseEscalationClaim(del.id, 2, req1, 'child', 0);
+    await store.releaseEscalationClaim(del.id, 2, req1, 'child', { optionIndex: 0 });
     const req2 = randomUUID();
     const secondClaim = await store.claimEscalationResolution(del.id, {
       escalationRevision: 2,
@@ -428,6 +428,101 @@ async function runMattersStoreContract(
       requestId: req2,
     });
     assert.equal(replayClaim.kind, 'already_resolved');
+
+    // Custom free-text decision for a bare needs-human row without escalation options (SQLite + PostgreSQL parity)
+    const customDel = await store.createDelegation({
+      matterId: root.id,
+      supervisorSessionId: 'codex.lead.custom',
+      childSessionId: 'codex.worker.custom',
+      goal: 'Bare needs-human stop without options',
+    });
+    await store.transitionDelegation(customDel.id, {
+      status: 'needs-human',
+      lastSummary: 'auto rounds exhausted',
+    });
+    const customReq = randomUUID();
+    const customText = '按建议先补回归测试再继续托管';
+    const customClaim = await store.claimEscalationResolution(customDel.id, {
+      escalationRevision: 0,
+      customText,
+      target: 'child',
+      requestId: customReq,
+    });
+    assert.equal(customClaim.kind, 'claimed');
+    assert.equal(customClaim.optionText, customText);
+    assert.deepEqual((await store.getDelegation(customDel.id))?.pendingEscalationClaim, {
+      requestId: customReq,
+      escalationRevision: 0,
+      target: 'child',
+      customText,
+    });
+    const customReconcile = await store.claimEscalationResolution(customDel.id, {
+      escalationRevision: 0,
+      customText: 'another text',
+      target: 'supervisor',
+      requestId: randomUUID(),
+    });
+    assert.equal(customReconcile.kind, 'existing_claim');
+    if (customReconcile.kind === 'existing_claim') {
+      assert.equal(customReconcile.claim.requestId, customReq);
+      assert.equal(customReconcile.claim.customText, customText);
+    }
+    await store.releaseEscalationClaim(customDel.id, 0, customReq, 'child', { customText });
+    const customReclaim = await store.claimEscalationResolution(customDel.id, {
+      escalationRevision: 0,
+      customText,
+      target: 'child',
+      requestId: customReq,
+    });
+    assert.equal(customReclaim.kind, 'claimed');
+    const customSettled = await store.completeEscalationResolution(customDel.id, {
+      escalationRevision: 0,
+      requestId: customReq,
+      target: 'child',
+      customText,
+      optionText: customText,
+    });
+    assert.equal(customSettled.settled, true);
+    assert.equal(customSettled.delegation.status, 'active');
+    assert.equal(customSettled.delegation.escalation?.resolution, customText);
+    assert.equal(customSettled.delegation.escalation?.resolvedOptionIndex, undefined);
+    const customReplay = await store.claimEscalationResolution(customDel.id, {
+      escalationRevision: 0,
+      customText,
+      target: 'child',
+      requestId: customReq,
+    });
+    assert.equal(customReplay.kind, 'already_resolved');
+
+    // Decision validation parity on a fresh bare needs-human row
+    const invalidDel = await store.createDelegation({
+      matterId: root.id,
+      supervisorSessionId: 'codex.lead.invalid',
+      childSessionId: 'codex.worker.invalid',
+      goal: 'Validation',
+    });
+    await store.transitionDelegation(invalidDel.id, { status: 'needs-human' });
+    await assert.rejects(
+      async () =>
+        await store.claimEscalationResolution(invalidDel.id, {
+          escalationRevision: 0,
+          optionIndex: 0,
+          customText: 'both',
+          target: 'child',
+          requestId: randomUUID(),
+        }),
+      /只能二选一/,
+    );
+    await assert.rejects(
+      async () =>
+        await store.claimEscalationResolution(invalidDel.id, {
+          escalationRevision: 0,
+          customText: '   ',
+          target: 'child',
+          requestId: randomUUID(),
+        }),
+      /自定义拍板意见不能为空/,
+    );
 
     const grant = await store.issueMatterGrant(root.id, {
       mode: 'read-only',
@@ -999,6 +1094,7 @@ test(
         { plugin_id: 'cron', version: 1 },
         { plugin_id: 'matters', version: 1 },
         { plugin_id: 'matters', version: 2 },
+        { plugin_id: 'matters', version: 3 },
         { plugin_id: 'usage', version: 1 },
       ],
     );

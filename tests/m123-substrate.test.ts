@@ -1381,6 +1381,266 @@ test('Matters /resolve guards: no unauthorized child title leak, post-delivery h
   assert.equal(failedDel.lastChildActivity, 'failed');
 });
 
+test('Matters /resolve accepts custom text on option-less legacy needs-human rows, validates XOR/length, replays idempotently, and reconciles delivery_unknown with customText', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-matters-custom-api-'));
+  const cwd = join(root, 'work');
+  await mkdir(cwd, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const now = new Date().toISOString();
+  const sentMessages: Array<{ nativeId: string; text: string }> = [];
+  let failNextSendWithUnknown = false;
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [
+        {
+          nativeId: 'sup_c',
+          title: 'Custom Supervisor',
+          cwd,
+          updatedAt: now,
+          activity: { state: 'idle' },
+        },
+        {
+          nativeId: 'child_c',
+          title: 'Custom Child',
+          cwd,
+          updatedAt: now,
+          activity: { state: 'idle' },
+        },
+      ];
+    },
+    async lookup(id) {
+      const nativeId = id;
+      if (nativeId === 'sup_c' || nativeId === 'child_c') {
+        return {
+          nativeId,
+          title: nativeId === 'sup_c' ? 'Custom Supervisor' : 'Custom Child',
+          cwd,
+          updatedAt: now,
+          activity: { state: 'idle' },
+        };
+      }
+      throw new Error('missing ' + id);
+    },
+    async read(id) {
+      return { session: await this.lookup(id), access: { mode: 'reply' }, messages: [] };
+    },
+    async send(id, text) {
+      if (failNextSendWithUnknown) {
+        failNextSendWithUnknown = false;
+        throw new PierError('delivery_unknown', 'connection lost before receipt', 502);
+      }
+      sentMessages.push({ nativeId: id, text });
+      return { nativeId: id, deliveredAt: now, turnId: 'turn-custom-' + sentMessages.length };
+    },
+  };
+
+  const hubStateDir = join(root, 'hub');
+  const hub = await createPierHub({
+    stateDir: hubStateDir,
+    bindings: [{ adapter, source: 'custom-src' }],
+    plugins: [createMattersPlugin({ coalesceMs: 50 })],
+  });
+  t.after(() => hub.close());
+  await hub.app.ready();
+  const auth = { authorization: 'Bearer ' + hub.masterToken };
+
+  const sessions = (
+    await hub.app.inject({ method: 'GET', url: '/api/sessions', headers: auth })
+  ).json().sessions as Array<{ id: string; nativeId: string }>;
+  const supId = sessions.find((s) => s.nativeId === 'sup_c')!.id;
+  const childId = sessions.find((s) => s.nativeId === 'child_c')!.id;
+
+  const matter = (
+    await hub.app.inject({
+      method: 'POST',
+      url: '/api/matters',
+      headers: auth,
+      payload: { title: 'Custom Decision Matter' },
+    })
+  ).json() as { id: string };
+
+  const createBareDelegation = async (goal: string) => {
+    const createdRes = await hub.app.inject({
+      method: 'POST',
+      url: '/api/matters/delegations',
+      headers: auth,
+      payload: { matterId: matter.id, supervisorSessionId: supId, childSessionId: childId, goal },
+    });
+    assert.equal(createdRes.statusCode, 200, createdRes.body);
+    const created = createdRes.json() as { id: string };
+    // Direct status transition without an escalation payload: the legacy/option-less producer path at revision 0.
+    const patched = await hub.app.inject({
+      method: 'PATCH',
+      url: `/api/matters/delegations/${created.id}`,
+      headers: auth,
+      payload: { status: 'needs-human', lastSummary: 'auto rounds exhausted, no options recorded' },
+    });
+    assert.equal(patched.statusCode, 200);
+    return patched.json() as {
+      id: string;
+      status: string;
+      escalationRevision: number;
+      escalation?: unknown;
+    };
+  };
+
+  const bare = await createBareDelegation('Bare legacy stop');
+  // The public PATCH transition stamps revision 1 for a fresh needs-human entry even with no
+  // escalation payload; raw legacy rev-0 rows are covered by the store/contract suites.
+  assert.equal(bare.status, 'needs-human');
+  assert.equal(bare.escalationRevision, 1);
+  assert.equal(bare.escalation, undefined);
+  const bareRev = bare.escalationRevision;
+
+  const resolveUrl = `/api/matters/delegations/${bare.id}/resolve`;
+  const postResolve = (payload: Record<string, unknown>) =>
+    hub.app.inject({ method: 'POST', url: resolveUrl, headers: auth, payload });
+
+  // Validation: exactly one of optionIndex/customText, non-blank, length-capped.
+  const neither = await postResolve({
+    requestId: randomUUID(),
+    escalationRevision: bareRev,
+    target: 'child',
+  });
+  assert.equal(neither.statusCode, 400);
+  const both = await postResolve({
+    requestId: randomUUID(),
+    escalationRevision: bareRev,
+    target: 'child',
+    optionIndex: 0,
+    customText: 'both',
+  });
+  assert.equal(both.statusCode, 400);
+  const blank = await postResolve({
+    requestId: randomUUID(),
+    escalationRevision: bareRev,
+    target: 'child',
+    customText: '   ',
+  });
+  assert.equal(blank.statusCode, 400);
+  const tooLong = await postResolve({
+    requestId: randomUUID(),
+    escalationRevision: bareRev,
+    target: 'child',
+    customText: 'x'.repeat(1001),
+  });
+  assert.equal(tooLong.statusCode, 400);
+  const badOption = await postResolve({
+    requestId: randomUUID(),
+    escalationRevision: bareRev,
+    target: 'child',
+    optionIndex: 0,
+  });
+  assert.equal(badOption.statusCode, 400);
+
+  // Happy path: custom text decides the option-less row and resumes the child.
+  const customText = '按这个方向继续：先补测试，再合入。';
+  const reqOk = randomUUID();
+  const okRes = await postResolve({
+    requestId: reqOk,
+    escalationRevision: bareRev,
+    target: 'child',
+    customText,
+  });
+  assert.equal(okRes.statusCode, 200, okRes.body);
+  const okBody = okRes.json() as {
+    delegation: {
+      status: string;
+      escalation?: { resolution?: string; resolvedOptionIndex?: number };
+    };
+  };
+  assert.equal(okBody.delegation.status, 'active');
+  assert.equal(okBody.delegation.escalation?.resolution, customText);
+  assert.equal(okBody.delegation.escalation?.resolvedOptionIndex, undefined);
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].nativeId, 'child_c');
+  assert.ok(
+    sentMessages[0].text.startsWith(`人工拍板决定：${customText}`),
+    `decision message must carry the custom text as its prefix, got: ${sentMessages[0].text}`,
+  );
+
+  // Idempotent replay with the same requestId is a duplicate and must not resend.
+  const replayRes = await postResolve({
+    requestId: reqOk,
+    escalationRevision: bareRev,
+    target: 'child',
+    customText,
+  });
+  assert.equal(replayRes.statusCode, 200);
+  assert.equal((replayRes.json() as { duplicate?: boolean }).duplicate, true);
+  assert.equal(sentMessages.length, 1);
+
+  // delivery_unknown: the pending claim must carry the full custom text for retry-without-resend.
+  const unknownDel = await createBareDelegation('Custom unknown delivery');
+  const unknownRev = unknownDel.escalationRevision;
+  failNextSendWithUnknown = true;
+  const reqUnknown = randomUUID();
+  const unknownText = '网络恢复后按原意见执行，不要改写。';
+  const unknownRes = await hub.app.inject({
+    method: 'POST',
+    url: `/api/matters/delegations/${unknownDel.id}/resolve`,
+    headers: auth,
+    payload: {
+      requestId: reqUnknown,
+      escalationRevision: unknownRev,
+      target: 'child',
+      customText: unknownText,
+    },
+  });
+  assert.equal(unknownRes.statusCode, 409);
+  const unknownBody = unknownRes.json() as {
+    error: { code: string };
+    pendingClaim: { requestId: string; customText?: string; optionIndex?: number };
+  };
+  assert.equal(unknownBody.error.code, 'delivery_unknown');
+  assert.equal(unknownBody.pendingClaim.requestId, reqUnknown);
+  assert.equal(unknownBody.pendingClaim.customText, unknownText);
+  assert.equal(unknownBody.pendingClaim.optionIndex, undefined);
+
+  const ws = (
+    await hub.app.inject({ method: 'GET', url: '/api/matters/workspace', headers: auth })
+  ).json() as {
+    delegations: Array<{ id: string; pendingEscalationClaim?: { customText?: string } }>;
+  };
+  assert.deepEqual(ws.delegations.find((d) => d.id === unknownDel.id)?.pendingEscalationClaim, {
+    requestId: reqUnknown,
+    escalationRevision: unknownRev,
+    target: 'child',
+    customText: unknownText,
+  });
+
+  const journalDb = new DatabaseSync(join(hubStateDir, 'pier.sqlite'));
+  t.after(() => journalDb.close());
+  journalDb
+    .prepare("UPDATE sends SET state='completed', result=? WHERE id=?")
+    .run(
+      JSON.stringify({ nativeId: 'child_c', deliveredAt: now, turnId: 'turn-confirmed' }),
+      reqUnknown,
+    );
+
+  const reconciled = await hub.app.inject({
+    method: 'POST',
+    url: `/api/matters/delegations/${unknownDel.id}/resolve`,
+    headers: auth,
+    payload: {
+      requestId: reqUnknown,
+      escalationRevision: unknownRev,
+      target: 'child',
+      customText: unknownText,
+    },
+  });
+  assert.equal(reconciled.statusCode, 200);
+  const reconciledBody = reconciled.json() as {
+    duplicate?: boolean;
+    delegation: { status: string };
+  };
+  assert.equal(reconciledBody.duplicate, true);
+  assert.equal(reconciledBody.delegation.status, 'active');
+  assert.equal(sentMessages.length, 1, 'reconciliation must not resend');
+});
+
 test(
   'non-admin user can access visible plugin settings.plugin without plugin management, and thread.top receives accurate isActive state',
   { timeout: 35_000 },

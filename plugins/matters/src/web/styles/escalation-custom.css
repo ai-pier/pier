@@ -1,0 +1,155 @@
+/* ==========================================================================
+   Escalation custom free-text decision (primary textarea + compact inline)
+   ========================================================================== */
+.matter-esc-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.matter-esc-custom-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.matter-esc-custom-textarea {
+  width: 100%;
+  min-height: 74px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.55;
+  box-sizing: border-box;
+}
+
+.matter-esc-custom-textarea::placeholder,
+.matter-esc-custom-input::placeholder {
+  color: var(--pier-muted, var(--ink-muted));
+}
+
+.matter-esc-custom-textarea:focus,
+.matter-esc-custom-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.matter-esc-custom-textarea:disabled,
+.matter-esc-custom-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.matter-esc-custom-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.matter-esc-custom-hint {
+  font-size: 11px;
+  color: var(--pier-muted, var(--ink-muted));
+  min-width: 0;
+}
+
+.matter-esc-custom-hint.is-error {
+  color: var(--pier-error, var(--tone-danger));
+  font-weight: 600;
+}
+
+.matter-esc-custom-submit {
+  height: 30px;
+  padding: 0 14px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.matter-esc-custom-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.matter-esc-custom-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.matter-esc-custom-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
+  font: inherit;
+  font-size: 12.5px;
+  box-sizing: border-box;
+}
+
+.matter-esc-custom-inline-row .matter-esc-custom-submit {
+  flex: 0 0 auto;
+}
+
+.matter-esc-custom-error {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--pier-error, var(--tone-danger));
+}
+
+.matter-esc-custom-inline-slot {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--pier-border-subtle, var(--border-subtle));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.matter-esc-custom:focus-within .matter-esc-custom-label {
+  color: var(--accent);
+}
+
+@media (max-width: 760px) {
+  .matter-esc-custom-textarea {
+    font-size: 13px;
+    min-height: 84px;
+  }
+  .matter-esc-custom-foot {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .matter-esc-custom-foot .matter-esc-custom-submit {
+    width: 100%;
+    height: 34px;
+  }
+  .matter-esc-custom-inline-slot {
+    margin-top: 6px;
+    padding-top: 6px;
+    gap: 3px;
+  }
+  .matter-esc-custom-inline-slot .matter-esc-custom-label {
+    font-size: 11.5px;
+    line-height: 1.25;
+  }
+  .matter-esc-custom-inline-row .matter-esc-custom-input {
+    height: 34px;
+    font-size: 13px;
+  }
+  .matter-esc-custom-inline-row .matter-esc-custom-submit {
+    height: 34px;
+  }
+}

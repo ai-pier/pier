@@ -4,6 +4,7 @@
 @import './styles/badges.css';
 @import './styles/drawer.css';
 @import './styles/escalation.css';
+@import './styles/escalation-custom.css';
 @import './styles/error-toast.css';
 @import './styles/bootstrap.css';
 @import './styles/thread-actions.css';

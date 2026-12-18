@@ -245,6 +245,114 @@ function parseEscalation(raw: string | null): MatterEscalation | undefined {
   }
 }
 
+export interface EscalationClaimTokenPayload {
+  requestId: string;
+  target: 'child' | 'supervisor';
+  optionIndex?: number;
+  customText?: string;
+}
+
+/**
+ * Serialize the atomic claim token. Option tokens keep the historical
+ * {requestId,target,optionIndex} shape/key order so in-flight claims survive upgrades.
+ */
+export function buildEscalationClaimToken(input: EscalationClaimTokenPayload): string {
+  if (input.customText !== undefined) {
+    return JSON.stringify({
+      requestId: input.requestId,
+      target: input.target,
+      customText: input.customText,
+    });
+  }
+  return JSON.stringify({
+    requestId: input.requestId,
+    target: input.target,
+    optionIndex: input.optionIndex,
+  });
+}
+
+export function parseEscalationClaimToken(raw: string): EscalationClaimTokenPayload | undefined {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed.requestId !== 'string') return undefined;
+    if (parsed.target !== 'child' && parsed.target !== 'supervisor') return undefined;
+    const token: EscalationClaimTokenPayload = {
+      requestId: parsed.requestId,
+      target: parsed.target,
+    };
+    if (typeof parsed.optionIndex === 'number' && Number.isInteger(parsed.optionIndex)) {
+      token.optionIndex = parsed.optionIndex;
+    } else if (typeof parsed.customText === 'string') {
+      token.customText = parsed.customText;
+    }
+    return token;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface EscalationDecisionInput {
+  optionIndex?: number;
+  customText?: string;
+}
+
+export interface ResolvedEscalationDecision extends EscalationDecisionInput {
+  optionText: string;
+}
+
+/**
+ * Validate the decision against the current escalation options and return its canonical
+ * text. Custom text is trimmed and length-bounded here as the store-level boundary; the route
+ * performs the same checks earlier for fast 400 responses.
+ */
+export function resolveEscalationDecision(
+  options: readonly string[] | undefined,
+  decision: EscalationDecisionInput,
+): ResolvedEscalationDecision {
+  if (decision.customText !== undefined) {
+    if (decision.optionIndex !== undefined) {
+      throw new PierError('invalid_request', 'optionIndex 与 customText 只能二选一。', 400);
+    }
+    const customText = decision.customText.trim();
+    if (!customText) {
+      throw new PierError('invalid_request', '自定义拍板意见不能为空。', 400);
+    }
+    if (customText.length > matterLimits.escalationCustomReplyChars) {
+      throw new PierError(
+        'invalid_request',
+        `自定义拍板意见不能超过 ${matterLimits.escalationCustomReplyChars} 字。`,
+        400,
+      );
+    }
+    return { customText, optionText: customText };
+  }
+  const { optionIndex } = decision;
+  if (
+    !Array.isArray(options) ||
+    !Number.isInteger(optionIndex) ||
+    (optionIndex as number) < 0 ||
+    (optionIndex as number) >= options.length ||
+    !options[optionIndex as number]?.trim()
+  ) {
+    throw new PierError('invalid_request', '拍板选项索引无效。', 400);
+  }
+  const index = optionIndex as number;
+  return { optionIndex: index, optionText: options[index].trim() };
+}
+
+/** Same decision identity (mode + value) for requestId conflict detection. */
+export function isSameEscalationDecision(
+  a: EscalationDecisionInput,
+  b: EscalationDecisionInput,
+): boolean {
+  if (a.customText !== undefined || b.customText !== undefined) {
+    return (
+      a.customText !== undefined && b.customText !== undefined && a.customText === b.customText
+    );
+  }
+  return a.optionIndex === b.optionIndex;
+}
+
 export function mapDelegation(row: DelegationRow): MatterDelegation {
   const rawEscalation = parseEscalation(row.escalation_json);
   const escalationRevision = Number(row.escalation_revision ?? 0);
@@ -257,27 +365,15 @@ export function mapDelegation(row: DelegationRow): MatterDelegation {
   ) as DelegationStatus;
   let pendingEscalationClaim: MatterDelegation['pendingEscalationClaim'];
   if (status === 'needs-human' && row.escalation_claim_request_id) {
-    try {
-      const parsed = JSON.parse(row.escalation_claim_request_id) as {
-        requestId?: unknown;
-        target?: unknown;
-        optionIndex?: unknown;
+    const token = parseEscalationClaimToken(row.escalation_claim_request_id);
+    if (token && (token.optionIndex !== undefined || token.customText !== undefined)) {
+      pendingEscalationClaim = {
+        requestId: token.requestId,
+        escalationRevision,
+        target: token.target,
+        ...(token.optionIndex !== undefined && { optionIndex: token.optionIndex }),
+        ...(token.customText !== undefined && { customText: token.customText }),
       };
-      if (
-        typeof parsed?.requestId === 'string' &&
-        (parsed.target === 'child' || parsed.target === 'supervisor') &&
-        typeof parsed.optionIndex === 'number' &&
-        Number.isInteger(parsed.optionIndex)
-      ) {
-        pendingEscalationClaim = {
-          requestId: parsed.requestId,
-          escalationRevision,
-          target: parsed.target,
-          optionIndex: parsed.optionIndex,
-        };
-      }
-    } catch {
-      /* ignore legacy non-JSON claim */
     }
   }
   const pendingCallback =

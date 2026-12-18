@@ -207,6 +207,23 @@ export async function migrateMattersPostgresSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+    const appliedV3 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 3`,
+    );
+    if (appliedV3.rows.length === 0) {
+      // Parity with the SQLite backfill: bare needs-human rows without an escalation payload
+      // (e.g. direct status transitions) must start from a valid revision baseline.
+      await tx.query(
+        `UPDATE ${tables.delegations}
+            SET escalation_revision = 1
+          WHERE escalation_revision = 0 AND status = 'needs-human'`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+         VALUES ('matters', 3, '003_matters_needs_human_revision_backfill')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
     await tx.query(
       `INSERT INTO ${tables.settings} (key, value) VALUES ('grant_signing_key', $1)
        ON CONFLICT (key) DO NOTHING`,

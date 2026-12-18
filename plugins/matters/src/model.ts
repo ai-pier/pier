@@ -51,6 +51,7 @@ export const matterLimits = {
   escalationReasonChars: 1000,
   maxEscalationOptions: 6,
   escalationOptionChars: 200,
+  escalationCustomReplyChars: 1000,
 } as const;
 
 export const matterDefaultPermissionModes = ['full-access', 'auto', 'ask', 'read-only'] as const;
@@ -249,7 +250,16 @@ export interface MatterPendingEscalationClaim {
   requestId: string;
   escalationRevision: number;
   target: 'child' | 'supervisor';
-  optionIndex: number;
+  /** Structured option decision; absent for free-text decisions. */
+  optionIndex?: number;
+  /** Free-text decision; absent for structured option decisions. */
+  customText?: string;
+}
+
+/** Exactly one of optionIndex / customText must be present for a resolution decision. */
+export interface EscalationDecision {
+  optionIndex?: number;
+  customText?: string;
 }
 
 export interface MatterDelegation {
@@ -276,8 +286,30 @@ export interface MatterDelegation {
 export interface ResolveDelegationEscalationInput {
   requestId: string;
   escalationRevision: number;
-  optionIndex: number;
   target: 'child' | 'supervisor';
+  /** Structured option decision; mutually exclusive with customText. */
+  optionIndex?: number;
+  /** Free-text decision; mutually exclusive with optionIndex. */
+  customText?: string;
+}
+
+/** Trim and validate a human free-text decision. Returns undefined when empty/invalid? No — throws via caller. */
+export function normalizeCustomEscalationText(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new PierError('invalid_request', '自定义拍板意见必须是文本。', 400);
+  }
+  const text = raw.trim();
+  if (!text) {
+    throw new PierError('invalid_request', '自定义拍板意见不能为空。', 400);
+  }
+  if (text.length > matterLimits.escalationCustomReplyChars) {
+    throw new PierError(
+      'invalid_request',
+      `自定义拍板意见不能超过 ${matterLimits.escalationCustomReplyChars} 字。`,
+      400,
+    );
+  }
+  return text;
 }
 
 export interface CreateMatterContext {

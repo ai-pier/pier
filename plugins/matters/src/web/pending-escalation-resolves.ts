@@ -3,22 +3,64 @@ import type { MatterDelegation } from '../model.ts';
 const PENDING_RESOLVE_STORAGE_KEY = 'pier.matters.pendingEscalationResolves.v1';
 const PENDING_RESOLVE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
-export interface PendingEscalationResolveEntry {
+export interface EscalationDecisionRef {
+  optionIndex?: number;
+  customText?: string;
+}
+
+/**
+ * A pending card entry is either the server-authoritative claim
+ * (`MatterPendingEscalationClaim`) or a local localStorage mirror. Both carry the
+ * exact decision identity so receipt verification can retry the same parameters.
+ */
+export interface PendingEscalationResolveEntry extends EscalationDecisionRef {
   delegationId: string;
   escalationRevision: number;
   target: 'child' | 'supervisor';
-  optionIndex: number;
   requestId: string;
   updatedAt: number;
+}
+
+export type PendingCardEntry = {
+  requestId: string;
+  escalationRevision: number;
+  target: 'child' | 'supervisor';
+} & EscalationDecisionRef;
+
+export function isCustomDecision(decision: EscalationDecisionRef): boolean {
+  return decision.customText !== undefined;
+}
+
+export function decisionIdentityKey(decision: EscalationDecisionRef): string {
+  return decision.customText !== undefined
+    ? `custom:${decision.customText}`
+    : `option:${decision.optionIndex ?? ''}`;
 }
 
 export function pendingResolveKey(
   delegationId: string,
   escalationRevision: number,
   target: 'child' | 'supervisor',
-  optionIndex: number,
+  decision: EscalationDecisionRef,
 ): string {
-  return `${delegationId}:${escalationRevision}:${target}:${optionIndex}`;
+  return `${delegationId}:${escalationRevision}:${target}:${decisionIdentityKey(decision)}`;
+}
+
+export function sameDecision(a: EscalationDecisionRef, b: EscalationDecisionRef): boolean {
+  if (a.customText !== undefined || b.customText !== undefined) {
+    return (
+      a.customText !== undefined && b.customText !== undefined && a.customText === b.customText
+    );
+  }
+  return a.optionIndex === b.optionIndex;
+}
+
+function isValidDecision(entry: unknown): entry is EscalationDecisionRef {
+  if (!entry || typeof entry !== 'object') return false;
+  const candidate = entry as Record<string, unknown>;
+  const hasOption = typeof candidate.optionIndex === 'number';
+  const hasCustom = typeof candidate.customText === 'string';
+  return hasOption || hasCustom;
 }
 
 export function loadPendingResolveMap(): Record<string, PendingEscalationResolveEntry> {
@@ -36,7 +78,7 @@ export function loadPendingResolveMap(): Record<string, PendingEscalationResolve
         typeof entry.delegationId === 'string' &&
         typeof entry.escalationRevision === 'number' &&
         (entry.target === 'child' || entry.target === 'supervisor') &&
-        typeof entry.optionIndex === 'number' &&
+        isValidDecision(entry) &&
         typeof entry.updatedAt === 'number' &&
         entry.updatedAt >= cutoff
       ) {
@@ -85,17 +127,17 @@ export function extractResolveErrorFields(err: unknown): { code: string; request
 export function resolveDecisionRequest(
   d: MatterDelegation,
   target: 'child' | 'supervisor',
-  optionIndex: number,
+  decision: EscalationDecisionRef,
   explicitRequestId?: string,
 ) {
   const escalationRevision = d.escalationRevision ?? d.escalation?.escalationRevision ?? 1;
-  const key = pendingResolveKey(d.id, escalationRevision, target, optionIndex);
+  const key = pendingResolveKey(d.id, escalationRevision, target, decision);
   const serverClaim =
     d.pendingEscalationClaim && d.pendingEscalationClaim.escalationRevision === escalationRevision
       ? d.pendingEscalationClaim
       : undefined;
   const matchedServerClaim =
-    serverClaim && serverClaim.target === target && serverClaim.optionIndex === optionIndex
+    serverClaim && serverClaim.target === target && sameDecision(serverClaim, decision)
       ? serverClaim
       : undefined;
   const savedEntry = loadPendingResolveMap()[key];
@@ -110,16 +152,14 @@ export function resolveDecisionRequest(
 export function findPendingCardEntry(
   d: MatterDelegation,
   pendingResolves: Record<string, PendingEscalationResolveEntry>,
-) {
+): PendingCardEntry | undefined {
   const revision = d.escalationRevision ?? d.escalation?.escalationRevision ?? 1;
   const serverPendingClaim =
     d.pendingEscalationClaim && d.pendingEscalationClaim.escalationRevision === revision
       ? d.pendingEscalationClaim
       : undefined;
-  return (
-    serverPendingClaim ??
-    Object.values(pendingResolves).find(
-      (entry) => entry.delegationId === d.id && entry.escalationRevision === revision,
-    )
+  if (serverPendingClaim) return serverPendingClaim;
+  return Object.values(pendingResolves).find(
+    (entry) => entry.delegationId === d.id && entry.escalationRevision === revision,
   );
 }

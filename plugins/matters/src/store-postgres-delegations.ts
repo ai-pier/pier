@@ -20,13 +20,17 @@ import {
 } from './model.ts';
 import {
   activeDelegationStatusSet,
+  buildEscalationClaimToken,
   clampRounds,
   cleanOptional,
   cleanOptionalId,
   cleanRequired,
   hasDelegationCycleFromEdges,
+  isSameEscalationDecision,
   mapDelegation,
   mapMatterGrant,
+  parseEscalationClaimToken,
+  resolveEscalationDecision,
   sha256Hex,
   signMatterGrantPayload,
   verifyMatterGrantSignature,
@@ -565,17 +569,13 @@ export abstract class PostgresMattersDelegationsBase {
     id: string,
     input: {
       escalationRevision: number;
-      optionIndex: number;
+      optionIndex?: number;
+      customText?: string;
       target: 'child' | 'supervisor';
       requestId: string;
     },
   ): Promise<EscalationClaimResult> {
     this.ensureOpen();
-    const claimToken = JSON.stringify({
-      requestId: input.requestId,
-      target: input.target,
-      optionIndex: input.optionIndex,
-    });
     return this.db.transaction(async (tx) => {
       const rowRes = await tx.query<DelegationRow>(
         `SELECT * FROM ${this.tables.delegations} WHERE id = $1 FOR UPDATE`,
@@ -585,10 +585,15 @@ export abstract class PostgresMattersDelegationsBase {
       if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
       const delegation = mapDelegation(row);
       if (delegation.escalation?.resolvedRequestId === input.requestId) {
+        const sameDecision =
+          input.customText !== undefined
+            ? delegation.escalation.resolvedOptionIndex === undefined &&
+              delegation.escalation.resolution === input.customText.trim()
+            : delegation.escalation.resolvedOptionIndex === input.optionIndex;
         if (
           delegation.escalationRevision !== input.escalationRevision ||
           delegation.escalation.resolvedTarget !== input.target ||
-          delegation.escalation.resolvedOptionIndex !== input.optionIndex
+          !sameDecision
         ) {
           throw new PierError('request_conflict', '该请求标识已用于不同的拍板参数。', 409);
         }
@@ -609,51 +614,38 @@ export abstract class PostgresMattersDelegationsBase {
       if (delegation.escalationRevision !== input.escalationRevision) {
         throw new PierError('escalation_revision_mismatch', '升级版本已变更，请刷新后重试。', 409);
       }
-      const options = delegation.escalation?.options;
-      if (
-        !Array.isArray(options) ||
-        !Number.isInteger(input.optionIndex) ||
-        input.optionIndex < 0 ||
-        input.optionIndex >= options.length ||
-        !options[input.optionIndex]?.trim()
-      ) {
-        throw new PierError('invalid_request', '拍板选项索引无效。', 400);
-      }
-      const optionText = options[input.optionIndex].trim();
+      const decision = resolveEscalationDecision(delegation.escalation?.options, input);
       if (row.escalation_claim_request_id) {
-        let existingClaim:
-          | { requestId?: string; target?: string; optionIndex?: number }
-          | undefined;
-        try {
-          existingClaim = JSON.parse(row.escalation_claim_request_id) as {
-            requestId?: string;
-            target?: string;
-            optionIndex?: number;
-          };
-        } catch {
-          existingClaim = { requestId: row.escalation_claim_request_id };
-        }
-        const claimedRequestId = existingClaim.requestId ?? row.escalation_claim_request_id;
+        const parsedToken = parseEscalationClaimToken(row.escalation_claim_request_id);
+        const claimedRequestId = parsedToken?.requestId ?? row.escalation_claim_request_id;
         const claimedTarget: 'child' | 'supervisor' =
-          existingClaim.target === 'supervisor'
-            ? 'supervisor'
-            : existingClaim.target === 'child'
-              ? 'child'
-              : input.target;
-        const claimedOptionIndex =
-          typeof existingClaim.optionIndex === 'number' &&
-          Number.isInteger(existingClaim.optionIndex) &&
-          existingClaim.optionIndex >= 0 &&
-          existingClaim.optionIndex < options.length
-            ? existingClaim.optionIndex
-            : input.optionIndex;
+          parsedToken?.target === 'supervisor' || parsedToken?.target === 'child'
+            ? parsedToken.target
+            : input.target;
+        const claimedDecision =
+          parsedToken &&
+          (parsedToken.optionIndex !== undefined || parsedToken.customText !== undefined)
+            ? { optionIndex: parsedToken.optionIndex, customText: parsedToken.customText }
+            : input;
         if (
           claimedRequestId === input.requestId &&
-          (claimedTarget !== input.target || claimedOptionIndex !== input.optionIndex)
+          (claimedTarget !== input.target || !isSameEscalationDecision(claimedDecision, input))
         ) {
           throw new PierError('request_conflict', '该请求标识已用于不同的拍板参数。', 409);
         }
-        const claimedOptionText = options[claimedOptionIndex]?.trim() || optionText;
+        let claimedOptionText: string;
+        if (claimedDecision.customText !== undefined) {
+          claimedOptionText = claimedDecision.customText;
+        } else if (
+          typeof claimedDecision.optionIndex === 'number' &&
+          Array.isArray(delegation.escalation?.options)
+        ) {
+          claimedOptionText =
+            delegation.escalation.options[claimedDecision.optionIndex]?.trim() ||
+            decision.optionText;
+        } else {
+          claimedOptionText = decision.optionText;
+        }
         return {
           kind: 'existing_claim' as const,
           alreadyResolved: false as const,
@@ -661,11 +653,21 @@ export abstract class PostgresMattersDelegationsBase {
           claim: {
             requestId: claimedRequestId,
             target: claimedTarget,
-            optionIndex: claimedOptionIndex,
+            ...(claimedDecision.optionIndex !== undefined && {
+              optionIndex: claimedDecision.optionIndex,
+            }),
+            ...(claimedDecision.customText !== undefined && {
+              customText: claimedDecision.customText,
+            }),
             optionText: claimedOptionText,
           },
         };
       }
+      const claimToken = buildEscalationClaimToken({
+        requestId: input.requestId,
+        target: input.target,
+        ...decision,
+      });
       const claimRes = await tx.query(
         `UPDATE ${this.tables.delegations}
             SET escalation_claim_request_id = $1
@@ -682,7 +684,12 @@ export abstract class PostgresMattersDelegationsBase {
           409,
         );
       }
-      return { kind: 'claimed' as const, alreadyResolved: false as const, delegation, optionText };
+      return {
+        kind: 'claimed' as const,
+        alreadyResolved: false as const,
+        delegation,
+        optionText: decision.optionText,
+      };
     });
   }
 
@@ -691,10 +698,10 @@ export abstract class PostgresMattersDelegationsBase {
     escalationRevision: number,
     requestId: string,
     target: 'child' | 'supervisor',
-    optionIndex: number,
+    decision: { optionIndex?: number; customText?: string },
   ): Promise<void> {
     this.ensureOpen();
-    const claimToken = JSON.stringify({ requestId, target, optionIndex });
+    const claimToken = buildEscalationClaimToken({ requestId, target, ...decision });
     await this.db.query(
       `UPDATE ${this.tables.delegations}
           SET escalation_claim_request_id = NULL
@@ -709,15 +716,18 @@ export abstract class PostgresMattersDelegationsBase {
       escalationRevision: number;
       requestId: string;
       target: 'child' | 'supervisor';
-      optionIndex: number;
+      optionIndex?: number;
+      customText?: string;
       optionText: string;
     },
   ): Promise<{ delegation: MatterDelegation; settled: boolean }> {
     this.ensureOpen();
-    const claimToken = JSON.stringify({
+    const claimToken = buildEscalationClaimToken({
       requestId: input.requestId,
       target: input.target,
-      optionIndex: input.optionIndex,
+      ...(input.customText !== undefined
+        ? { customText: input.customText }
+        : { optionIndex: input.optionIndex }),
     });
     const outcome = await this.db.transaction(async (tx) => {
       const rowRes = await tx.query<DelegationRow>(
@@ -727,11 +737,16 @@ export abstract class PostgresMattersDelegationsBase {
       const row = rowRes.rows[0];
       if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
       const current = mapDelegation(row);
+      const sameDecision =
+        input.customText !== undefined
+          ? current.escalation?.resolvedOptionIndex === undefined &&
+            current.escalation?.resolution === input.optionText
+          : current.escalation?.resolvedOptionIndex === input.optionIndex;
       if (
         current.escalation?.resolvedRequestId === input.requestId &&
         current.escalationRevision === input.escalationRevision &&
         current.escalation.resolvedTarget === input.target &&
-        current.escalation.resolvedOptionIndex === input.optionIndex
+        sameDecision
       ) {
         return { delegation: current, settled: false };
       }

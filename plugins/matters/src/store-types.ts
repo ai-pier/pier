@@ -136,7 +136,8 @@ export type EscalationClaimResult =
       claim: {
         requestId: string;
         target: 'child' | 'supervisor';
-        optionIndex: number;
+        optionIndex?: number;
+        customText?: string;
         optionText: string;
       };
     };
@@ -223,7 +224,8 @@ export interface MattersStoreLike {
     id: string,
     input: {
       escalationRevision: number;
-      optionIndex: number;
+      optionIndex?: number;
+      customText?: string;
       target: 'child' | 'supervisor';
       requestId: string;
     },
@@ -233,7 +235,7 @@ export interface MattersStoreLike {
     escalationRevision: number,
     requestId: string,
     target: 'child' | 'supervisor',
-    optionIndex: number,
+    decision: { optionIndex?: number; customText?: string },
   ): MaybePromise<void>;
   completeEscalationResolution(
     id: string,
@@ -241,7 +243,8 @@ export interface MattersStoreLike {
       escalationRevision: number;
       requestId: string;
       target: 'child' | 'supervisor';
-      optionIndex: number;
+      optionIndex?: number;
+      customText?: string;
       optionText: string;
     },
   ): MaybePromise<{ delegation: MatterDelegation; settled: boolean }>;

@@ -42,6 +42,12 @@ import {
   type UpsertMatterMemoryInput,
 } from './model.ts';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
+import {
+  buildEscalationClaimToken,
+  isSameEscalationDecision,
+  parseEscalationClaimToken,
+  resolveEscalationDecision,
+} from './store-logic.ts';
 
 export const mattersDatabase = 'matters.sqlite';
 
@@ -297,27 +303,15 @@ function mapDelegation(row: DelegationRow): MatterDelegation {
   ) as DelegationStatus;
   let pendingEscalationClaim: MatterDelegation['pendingEscalationClaim'];
   if (status === 'needs-human' && row.escalation_claim_request_id) {
-    try {
-      const parsed = JSON.parse(row.escalation_claim_request_id) as {
-        requestId?: unknown;
-        target?: unknown;
-        optionIndex?: unknown;
+    const token = parseEscalationClaimToken(row.escalation_claim_request_id);
+    if (token && (token.optionIndex !== undefined || token.customText !== undefined)) {
+      pendingEscalationClaim = {
+        requestId: token.requestId,
+        escalationRevision,
+        target: token.target,
+        ...(token.optionIndex !== undefined && { optionIndex: token.optionIndex }),
+        ...(token.customText !== undefined && { customText: token.customText }),
       };
-      if (
-        typeof parsed?.requestId === 'string' &&
-        (parsed.target === 'child' || parsed.target === 'supervisor') &&
-        typeof parsed.optionIndex === 'number' &&
-        Number.isInteger(parsed.optionIndex)
-      ) {
-        pendingEscalationClaim = {
-          requestId: parsed.requestId,
-          escalationRevision,
-          target: parsed.target,
-          optionIndex: parsed.optionIndex,
-        };
-      }
-    } catch {
-      /* ignore legacy non-JSON claim */
     }
   }
   return {
@@ -551,12 +545,20 @@ export class MattersStore {
         'ALTER TABLE matter_delegations ADD COLUMN escalation_revision INTEGER NOT NULL DEFAULT 0',
       );
       this.db.exec(
-        'UPDATE matter_delegations SET escalation_revision = 1 WHERE escalation_revision = 0 AND escalation_json IS NOT NULL',
+        `UPDATE matter_delegations SET escalation_revision = 1
+          WHERE escalation_revision = 0 AND (status = 'needs-human' OR escalation_json IS NOT NULL)`,
       );
     }
     if (!delegationCols.has('escalation_claim_request_id')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN escalation_claim_request_id TEXT');
     }
+    // Idempotent backfill for databases that already had escalation_revision but were
+    // migrated by the narrower historical statement (escalation_json IS NOT NULL only),
+    // which left bare needs-human rows (e.g. direct matter_delegate status transitions) at revision 0.
+    this.db.exec(
+      `UPDATE matter_delegations SET escalation_revision = 1
+        WHERE escalation_revision = 0 AND status = 'needs-human'`,
+    );
     this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
   }
 
@@ -1549,7 +1551,8 @@ export class MattersStore {
     id: string,
     input: {
       escalationRevision: number;
-      optionIndex: number;
+      optionIndex?: number;
+      customText?: string;
       target: 'child' | 'supervisor';
       requestId: string;
     },
@@ -1573,15 +1576,11 @@ export class MattersStore {
         claim: {
           requestId: string;
           target: 'child' | 'supervisor';
-          optionIndex: number;
+          optionIndex?: number;
+          customText?: string;
           optionText: string;
         };
       } {
-    const claimToken = JSON.stringify({
-      requestId: input.requestId,
-      target: input.target,
-      optionIndex: input.optionIndex,
-    });
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare('SELECT * FROM matter_delegations WHERE id = ?').get(id) as
@@ -1590,10 +1589,15 @@ export class MattersStore {
       if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
       const delegation = mapDelegation(row);
       if (delegation.escalation?.resolvedRequestId === input.requestId) {
+        const sameDecision =
+          input.customText !== undefined
+            ? delegation.escalation.resolvedOptionIndex === undefined &&
+              delegation.escalation.resolution === input.customText.trim()
+            : delegation.escalation.resolvedOptionIndex === input.optionIndex;
         if (
           delegation.escalationRevision !== input.escalationRevision ||
           delegation.escalation.resolvedTarget !== input.target ||
-          delegation.escalation.resolvedOptionIndex !== input.optionIndex
+          !sameDecision
         ) {
           throw new PierError('request_conflict', '该请求标识已用于不同的拍板参数。', 409);
         }
@@ -1615,51 +1619,38 @@ export class MattersStore {
       if (delegation.escalationRevision !== input.escalationRevision) {
         throw new PierError('escalation_revision_mismatch', '升级版本已变更，请刷新后重试。', 409);
       }
-      const options = delegation.escalation?.options;
-      if (
-        !Array.isArray(options) ||
-        !Number.isInteger(input.optionIndex) ||
-        input.optionIndex < 0 ||
-        input.optionIndex >= options.length ||
-        !options[input.optionIndex]?.trim()
-      ) {
-        throw new PierError('invalid_request', '拍板选项索引无效。', 400);
-      }
-      const optionText = options[input.optionIndex].trim();
+      const decision = resolveEscalationDecision(delegation.escalation?.options, input);
       if (row.escalation_claim_request_id) {
-        let existingClaim:
-          | { requestId?: string; target?: string; optionIndex?: number }
-          | undefined;
-        try {
-          existingClaim = JSON.parse(row.escalation_claim_request_id) as {
-            requestId?: string;
-            target?: string;
-            optionIndex?: number;
-          };
-        } catch {
-          existingClaim = { requestId: row.escalation_claim_request_id };
-        }
-        const claimedRequestId = existingClaim.requestId ?? row.escalation_claim_request_id;
+        const parsedToken = parseEscalationClaimToken(row.escalation_claim_request_id);
+        const claimedRequestId = parsedToken?.requestId ?? row.escalation_claim_request_id;
         const claimedTarget: 'child' | 'supervisor' =
-          existingClaim.target === 'supervisor'
-            ? 'supervisor'
-            : existingClaim.target === 'child'
-              ? 'child'
-              : input.target;
-        const claimedOptionIndex =
-          typeof existingClaim.optionIndex === 'number' &&
-          Number.isInteger(existingClaim.optionIndex) &&
-          existingClaim.optionIndex >= 0 &&
-          existingClaim.optionIndex < options.length
-            ? existingClaim.optionIndex
-            : input.optionIndex;
+          parsedToken?.target === 'supervisor' || parsedToken?.target === 'child'
+            ? parsedToken.target
+            : input.target;
+        const claimedDecision =
+          parsedToken &&
+          (parsedToken.optionIndex !== undefined || parsedToken.customText !== undefined)
+            ? { optionIndex: parsedToken.optionIndex, customText: parsedToken.customText }
+            : input;
         if (
           claimedRequestId === input.requestId &&
-          (claimedTarget !== input.target || claimedOptionIndex !== input.optionIndex)
+          (claimedTarget !== input.target || !isSameEscalationDecision(claimedDecision, input))
         ) {
           throw new PierError('request_conflict', '该请求标识已用于不同的拍板参数。', 409);
         }
-        const claimedOptionText = options[claimedOptionIndex]?.trim() || optionText;
+        let claimedOptionText: string;
+        if (claimedDecision.customText !== undefined) {
+          claimedOptionText = claimedDecision.customText;
+        } else if (
+          typeof claimedDecision.optionIndex === 'number' &&
+          Array.isArray(delegation.escalation?.options)
+        ) {
+          claimedOptionText =
+            delegation.escalation.options[claimedDecision.optionIndex]?.trim() ||
+            decision.optionText;
+        } else {
+          claimedOptionText = decision.optionText;
+        }
         this.db.exec('COMMIT');
         return {
           kind: 'existing_claim',
@@ -1668,11 +1659,21 @@ export class MattersStore {
           claim: {
             requestId: claimedRequestId,
             target: claimedTarget,
-            optionIndex: claimedOptionIndex,
+            ...(claimedDecision.optionIndex !== undefined && {
+              optionIndex: claimedDecision.optionIndex,
+            }),
+            ...(claimedDecision.customText !== undefined && {
+              customText: claimedDecision.customText,
+            }),
             optionText: claimedOptionText,
           },
         };
       }
+      const claimToken = buildEscalationClaimToken({
+        requestId: input.requestId,
+        target: input.target,
+        ...decision,
+      });
       const claimRes = this.db
         .prepare(
           `UPDATE matter_delegations
@@ -1691,7 +1692,12 @@ export class MattersStore {
         );
       }
       this.db.exec('COMMIT');
-      return { kind: 'claimed', alreadyResolved: false, delegation, optionText };
+      return {
+        kind: 'claimed',
+        alreadyResolved: false,
+        delegation,
+        optionText: decision.optionText,
+      };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -1703,9 +1709,9 @@ export class MattersStore {
     escalationRevision: number,
     requestId: string,
     target: 'child' | 'supervisor',
-    optionIndex: number,
+    decision: { optionIndex?: number; customText?: string },
   ): void {
-    const claimToken = JSON.stringify({ requestId, target, optionIndex });
+    const claimToken = buildEscalationClaimToken({ requestId, target, ...decision });
     this.db
       .prepare(
         `UPDATE matter_delegations
@@ -1721,14 +1727,17 @@ export class MattersStore {
       escalationRevision: number;
       requestId: string;
       target: 'child' | 'supervisor';
-      optionIndex: number;
+      optionIndex?: number;
+      customText?: string;
       optionText: string;
     },
   ): { delegation: MatterDelegation; settled: boolean } {
-    const claimToken = JSON.stringify({
+    const claimToken = buildEscalationClaimToken({
       requestId: input.requestId,
       target: input.target,
-      optionIndex: input.optionIndex,
+      ...(input.customText !== undefined
+        ? { customText: input.customText }
+        : { optionIndex: input.optionIndex }),
     });
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1737,11 +1746,16 @@ export class MattersStore {
         | undefined;
       if (!row) throw new PierError('delegation_not_found', '未找到指定的托管任务。', 404);
       const current = mapDelegation(row);
+      const sameDecision =
+        input.customText !== undefined
+          ? current.escalation?.resolvedOptionIndex === undefined &&
+            current.escalation?.resolution === input.optionText
+          : current.escalation?.resolvedOptionIndex === input.optionIndex;
       if (
         current.escalation?.resolvedRequestId === input.requestId &&
         current.escalationRevision === input.escalationRevision &&
         current.escalation.resolvedTarget === input.target &&
-        current.escalation.resolvedOptionIndex === input.optionIndex
+        sameDecision
       ) {
         this.db.exec('COMMIT');
         return { delegation: current, settled: false };
