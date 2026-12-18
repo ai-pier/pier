@@ -372,3 +372,147 @@ createApp(App).mount('#app');
     assert.deepEqual(errors, []);
   },
 );
+
+test(
+  'Vue PierSessionEmbed groups @ mention popover items by MentionRank.group inside PierPluginHost',
+  { timeout: 45000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'pier-vue-embed-mentions-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await writeFile(
+      join(directory, 'index.html'),
+      '<!doctype html><html lang="zh"><meta charset="utf-8"><link rel="stylesheet" href="/host.css"><main id="app"></main><script type="module" src="/host.js"></script></html>',
+    );
+    const entrySource = `
+import { createApp, defineComponent, h, ref } from 'vue';
+import { PierPluginHost, PierSessionEmbed } from '@ai-pier/vue';
+import '@ai-pier/vue/styles.css';
+
+const sessions = [
+  { id: 'cur', nativeId: 'cur', agent: 'codex', cwd: '/repo/a', title: '当前主控会话', updatedAt: '2026-12-18T10:00:00Z', activity: { state: 'idle' } },
+  { id: 'm1-a', nativeId: 'm1-a', agent: 'claude', cwd: '/repo/a', title: '事项一子会话', updatedAt: '2026-12-18T09:50:00Z', activity: { state: 'running' } },
+  { id: 'm1-b', nativeId: 'm1-b', agent: 'codex', cwd: '/repo/a', title: '事项一评审会话', updatedAt: '2026-12-18T09:40:00Z', activity: { state: 'idle' } },
+  { id: 'm2-a', nativeId: 'm2-a', agent: 'agy', cwd: '/repo/b', title: '事项二排查会话', updatedAt: '2026-12-18T09:30:00Z', activity: { state: 'idle' } },
+  { id: 'solo', nativeId: 'solo', agent: 'codex', cwd: '/repo/c', title: '独立测试会话', updatedAt: '2026-12-18T09:20:00Z', activity: { state: 'idle' } },
+];
+
+const client = {
+  async list() { return { sessions, issues: [] }; },
+  async read(id) {
+    const s = sessions.find((item) => item.id === id) || sessions[0];
+    return {
+      session: s,
+      access: { mode: 'reply' },
+      acceptsImages: false,
+      messages: [
+        { id: 'u1', turnId: 't1', role: 'user', text: 'hello' },
+        { id: 'a1', turnId: 't1', role: 'assistant', phase: 'final_answer', text: 'ready' },
+      ],
+      turns: [{ id: 't1', status: 'completed' }],
+    };
+  },
+  async readLive() { return { sessionId: 'cur', version: { epoch: 'e', sequence: 0 }, messages: [] }; },
+  async readToolBody() { throw new Error('unused'); },
+  async approvals() { return []; },
+  async decide() {},
+  async interrupt() {},
+  async send() { return { nativeId: 'cur' }; },
+  subscribe() { return () => {}; },
+  async image() { throw new Error('unused'); },
+  async html() { throw new Error('unused'); },
+  async plugins() { return { plugins: [] }; },
+  async webPlugins() { return []; },
+  async requestJson() { return {}; },
+  async readArtifact() { throw new Error('unused'); },
+  withBaseUrl() { return client; },
+};
+
+const builtinPlugins = [
+  {
+    id: 'mock-matters',
+    register(api) {
+      return api.registerMentionRanker(() => new Map([
+        ['m1-a', { score: 80, label: '托管', group: { id: 'matter-1', label: 'AI Pier 发布', order: 0 } }],
+        ['m1-b', { score: 60, label: '归类', group: { id: 'matter-1', label: 'AI Pier 发布', order: 0 } }],
+        ['m2-a', { score: 40, label: '主控', group: { id: 'matter-2', label: '驾驶舱联调', order: 1 } }],
+      ]));
+    },
+  },
+];
+
+const App = defineComponent({
+  setup() {
+    const theme = ref('light');
+    window.__setTheme = (next) => { theme.value = next; };
+    return () => h(PierPluginHost, { client, builtinPlugins, theme: theme.value }, {
+      default: () => h('div', { style: { maxWidth: '100%', padding: '8px' } }, [
+        h(PierSessionEmbed, { client, sessionId: 'cur', enableMentions: true, locale: 'zh', theme: theme.value }),
+      ]),
+    });
+  },
+});
+createApp(App).mount('#app');
+`;
+    const vueDir = fileURLToPath(new URL('../packages/vue', import.meta.url));
+    const server = await context({
+      stdin: { contents: entrySource, resolveDir: vueDir, loader: 'ts' },
+      outfile: join(directory, 'host.js'),
+      bundle: true,
+      format: 'esm',
+      jsx: 'automatic',
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        __VUE_OPTIONS_API__: 'true',
+        __VUE_PROD_DEVTOOLS__: 'false',
+        __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+      },
+    });
+    t.after(() => server.dispose());
+    const { port } = await server.serve({ host: '127.0.0.1', port: 0, servedir: directory });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(8000);
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto('http://127.0.0.1:' + port);
+
+    const input = page.getByTestId('pier-embed-input');
+    await input.waitFor();
+    await input.fill('@');
+    const popover = page.getByTestId('pier-embed-mention-popover');
+    await popover.waitFor();
+
+    const groups = popover.getByTestId('pier-embed-mention-group');
+    await groups.first().waitFor();
+    assert.equal(await groups.count(), 3);
+    assert.deepEqual(await groups.locator('.mention-group-label').allTextContents(), [
+      'AI Pier 发布',
+      '驾驶舱联调',
+      '独立会话',
+    ]);
+    assert.deepEqual(await groups.locator('.mention-group-count').allTextContents(), [
+      '2',
+      '1',
+      '1',
+    ]);
+
+    // Verify zero horizontal overflow in both light and dark themes at 390px.
+    for (const mode of ['light', 'dark']) {
+      await page.evaluate((next) => Reflect.get(window, '__setTheme')(next), mode);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      assert.equal(overflow, false, `unexpected horizontal overflow in ${mode} theme at 390px`);
+    }
+
+    // Collapsing a group hides its options; picking a remaining option inserts the mention.
+    await groups.nth(0).click();
+    assert.equal(await popover.getByTestId('pier-embed-mention-option').count(), 2);
+    await popover.getByTestId('pier-embed-mention-option').first().click();
+    assert.match(await input.inputValue(), /@事项二排查会话/);
+    assert.deepEqual(errors, []);
+  },
+);
