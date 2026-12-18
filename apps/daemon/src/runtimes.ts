@@ -70,7 +70,7 @@ export interface AddRuntimeResult {
   updated: boolean;
 }
 
-const configSchema = z
+export const configSchema = z
   .array(
     z.strictObject({
       module: z.string().refine(isAbsolute, 'Extension module paths must be absolute'),
@@ -658,3 +658,11 @@ export async function loadRuntimes(
     throw error;
   }
 }
+
+export {
+  loadRuntimesResilient,
+  runtimeFailuresToIssues,
+  formatRuntimeRemediationHint,
+  syntheticRuntimeAgent,
+} from './runtime-load.ts';
+export type { RuntimeLoadFailure, RuntimeLoadStage, ResilientRuntimeLoad } from './runtime-load.ts';

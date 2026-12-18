@@ -33,6 +33,7 @@ import type {
   SessionArtifact,
   SessionList,
   SessionMcpScope,
+  SourceIssue,
   ToolBodyRef,
 } from './index.ts';
 import {
@@ -47,8 +48,12 @@ import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
 import { ServiceOwnership } from './session-ownership-service.ts';
 import { localSessionCatalog } from './session-catalog.ts';
-import type { PierServiceOptions } from './session-ownership.ts';
-export type { PierServiceOptions } from './session-ownership.ts';
+import type { SessionOwnershipStore } from './session-ownership.ts';
+
+export interface PierServiceOptions {
+  ownership?: SessionOwnershipStore;
+  startupIssues?: readonly SourceIssue[];
+}
 
 export interface Binding {
   adapter: Adapter;
@@ -110,9 +115,13 @@ export class PierService {
   private readonly ownership: ServiceOwnership;
   private ownershipInitialization?: Promise<void>;
   readonly ownershipEnabled: boolean;
+  // Facts that failed before any adapter binding existed (e.g. a broken
+  // runtime extension). They stay observable in every catalog response.
+  private readonly startupIssues: readonly SourceIssue[];
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
+    this.startupIssues = [...(options.startupIssues ?? [])];
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
       if (!source) throw new Error('a stable source identity is required');
       if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
@@ -251,13 +260,15 @@ export class PierService {
 
   /** The originating machine's native sources, excluding any federated devices. */
   async localList(scan: CatalogScan = 'reconcile'): Promise<SessionList> {
-    return localSessionCatalog(
+    const list = await localSessionCatalog(
       this.bindings,
       this.visible,
       (id, adapter, session) => this.summary(id, adapter, session),
       this.ownership,
       scan,
     );
+    if (this.startupIssues.length) list.issues.push(...this.startupIssues);
+    return list;
   }
 
   async authorize(id: string, write = false) {
