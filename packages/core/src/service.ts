@@ -44,6 +44,7 @@ import {
   historyLimits,
   nativeIdPattern,
   nativeProviderId,
+  normalizeSourceIssueSeverity,
 } from './index.ts';
 import { selectLatestPlan } from './timeline.ts';
 import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
@@ -135,7 +136,12 @@ export class PierService {
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
-    this.startupIssues = [...(options.startupIssues ?? [])];
+    this.startupIssues = (options.startupIssues ?? []).map((issue) => {
+      const severity =
+        issue.severity ??
+        (normalizeSourceIssueSeverity(issue.code) === 'warning' ? 'warning' : undefined);
+      return severity ? { ...issue, severity } : { ...issue };
+    });
     this.discoveryRoots = options.roots ? [...options.roots] : [];
     this.catalogSourceTimeoutMs = options.catalogSourceTimeoutMs;
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {

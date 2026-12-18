@@ -7,6 +7,7 @@ import { chmod, mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   agentIdPattern,
+  normalizeSourceIssueSeverity,
   PierError,
   type LocalQuotaScope,
   type SessionMcpProvider,
@@ -244,9 +245,14 @@ export async function loadRuntimesResilient(
 }
 
 export function runtimeFailuresToIssues(failures: readonly RuntimeLoadFailure[]): SourceIssue[] {
-  return failures.map((item) => ({
-    agent: item.id && agentIdPattern.test(item.id) ? item.id : syntheticRuntimeAgent(item.module),
-    code: item.code ?? 'runtime_load_failed',
-    message: item.error,
-  }));
+  return failures.map((item) => {
+    const code = item.code ?? 'runtime_load_failed';
+    const severity = normalizeSourceIssueSeverity(code) === 'warning' ? 'warning' : undefined;
+    return {
+      agent: item.id && agentIdPattern.test(item.id) ? item.id : syntheticRuntimeAgent(item.module),
+      code,
+      message: item.error,
+      ...(severity ? { severity } : {}),
+    };
+  });
 }
