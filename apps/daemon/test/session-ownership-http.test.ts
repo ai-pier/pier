@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Adapter, NativeSession } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { refKey } from '@ai-pier/core/session-ownership';
 import { PierClient, PierClientError } from '../../../packages/sdk/src/index.ts';
 import { buildServer } from '../src/server.ts';
 import { EventStore } from '../src/event-store.ts';
@@ -105,6 +106,88 @@ test('HTTP cold daemon restarts retain canonical ownership and reject direct-ID 
   } finally {
     if (second) await second.close();
     else await first.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('slow native runtime listing never blocks server listen/readyz while persisted ownership stays fail-closed', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pier-ownership-http-slow-'));
+  let releaseList!: () => void;
+  const listGate = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  let listStarted!: () => void;
+  const listEntered = new Promise<void>((resolve) => {
+    listStarted = resolve;
+  });
+  const scans: string[] = [];
+  const slowNative: Adapter = {
+    agent: 'sample',
+    nativeSessionRef: (nativeId) => ({ ...ref, nativeId }),
+    list: async (_reportIssue, scan) => {
+      scans.push(scan ?? 'default');
+      listStarted();
+      await listGate;
+      return [nativeSession];
+    },
+    lookup: async () => nativeSession,
+    locate: async (nativeId) => ({ nativeId, cwd: nativeSession.cwd }),
+    read: async () => ({ session: nativeSession, access: { mode: 'reply' }, messages: [] }),
+    send: async (nativeId) => ({ nativeId }),
+  };
+  const ownership = new SqliteSessionOwnershipStore(directory);
+  const events = new EventStore(directory);
+  const journal = new SendJournal(directory);
+  const service = new PierService([{ adapter: slowNative, source: ref.storage }], () => true, {
+    ownership,
+  });
+  const nativeId =
+    service.runtimeRoots().find(({ agent }) => agent === slowNative.agent)!.sourcePrefix +
+    '.' +
+    nativeSession.nativeId;
+  await ownership.commit({
+    upserts: [
+      {
+        key: refKey(ref),
+        ref,
+        owner: { source: 'manager.deadbeef', nativeId: 'owner-one' },
+        evidenceVersion: 'v1',
+      },
+    ],
+    releases: [],
+  });
+  const app = buildServer({ service, journal, events, plugins: [] });
+  try {
+    const startedAt = performance.now();
+    const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+    assert.ok(
+      performance.now() - startedAt < 2000,
+      'app.listen must not block on slow external runtime scans',
+    );
+    await listEntered;
+    const readyz = await fetch(baseUrl + '/readyz');
+    assert.equal(readyz.status, 200);
+    const diag = await fetch(baseUrl + '/api/plugins/diagnostics', {
+      headers: { Authorization: `Bearer ${journal.token}` },
+    });
+    assert.equal(diag.status, 200);
+    assert.deepEqual((await diag.json()).failures, []);
+    const client = new PierClient({ baseUrl, token: journal.token });
+    await assert.rejects(client.read(nativeId), (error: unknown) => {
+      return (
+        error instanceof PierClientError &&
+        error.status === 409 &&
+        error.code === 'session_owned_elsewhere'
+      );
+    });
+    assert.deepEqual(scans, ['indexed']);
+    releaseList();
+    assert.equal((await client.list()).sessions.length, 0);
+  } finally {
+    releaseList();
+    await app.close();
+    events.close();
+    await ownership.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

@@ -319,13 +319,27 @@ test('a native reference identity mismatch fails at the producer boundary before
   assert.deepEqual(f.calls, []);
 });
 
-test('cold claimant inventory with no scope facts fails before catalog or observation is exposed', async (t) => {
+test('cold claimant inventory with no scope facts fails before catalog or observation is exposed and recovers on retry', async (t) => {
   const f = await fixture();
   t.after(f.close);
+  const scans: string[] = [];
+  const originalList = f.native.list;
+  f.native.list = async (reportIssue, scan) => {
+    scans.push(scan ?? 'default');
+    return originalList(reportIssue, scan);
+  };
   f.setInventory(new Error('unavailable'));
   await assert.rejects(f.service.initializeOwnership(), {
     code: 'ownership_unavailable',
     status: 503,
   });
+  assert.deepEqual(scans, ['indexed']);
   assert.deepEqual(f.calls, []);
+  f.setInventory(snapshot());
+  await f.service.initializeOwnership();
+  assert.deepEqual(scans, ['indexed', 'indexed']);
+  assert.deepEqual(
+    (await f.service.list()).sessions.map(({ id }) => id),
+    [ownerId],
+  );
 });

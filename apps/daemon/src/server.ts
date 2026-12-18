@@ -342,10 +342,29 @@ function createRuntime({
   const observer = new NativeObserver(events, service, app.log);
   app.addHook('onReady', async () => {
     if (ownsEventBus) await eventBus.init();
-    await service.initializeOwnership();
+    await service.loadOwnershipLedger();
     const reclassified = await events.alignSourceAgents(service.sourceAgents);
     if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
-    observer.start();
+    if (!service.ownershipEnabled) {
+      observer.start();
+      return;
+    }
+    // Cold ownership inventory may enumerate slow external runtimes (up to catalogSourceTimeoutMs).
+    // Never block Fastify's onReady hook or HTTP port binding on it: persisted claims are already
+    // loaded above, direct-ID access authorizes on demand, and directory reads share this promise.
+    void service.initializeOwnership().then(
+      () => {
+        if (!shutdown.signal.aborted) observer.start();
+      },
+      (error) => {
+        if (shutdown.signal.aborted) return;
+        app.log.warn(
+          { error: error instanceof Error ? error.message : String(error) },
+          'pier.ownership.startup_failed',
+        );
+        observer.start();
+      },
+    );
   });
   app.addHook('preClose', async () => {
     events.stopStreams?.();

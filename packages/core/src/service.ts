@@ -164,6 +164,12 @@ export class PierService {
     this.ownership = new ServiceOwnership(this.bindings, options.ownership);
   }
 
+  /** Load persisted ownership facts without blocking daemon startup on external runtime scans. */
+  loadOwnershipLedger(): Promise<void> {
+    if (!this.ownershipEnabled) return Promise.resolve();
+    return this.ownership.registry.initialize();
+  }
+
   /** Cold identity inventory completes before any directory or observer is exposed. */
   initializeOwnership(): Promise<void> {
     if (!this.ownershipEnabled) return Promise.resolve();
@@ -174,7 +180,17 @@ export class PierService {
     );
     if (!hasOwnershipParticipant)
       return (this.ownershipInitialization ??= this.ownership.registry.initialize());
-    return (this.ownershipInitialization ??= this.localList().then(() => undefined));
+    if (!this.ownershipInitialization) {
+      const pending = this.localList('indexed').then(
+        () => undefined,
+        (error) => {
+          if (this.ownershipInitialization === pending) this.ownershipInitialization = undefined;
+          throw error;
+        },
+      );
+      this.ownershipInitialization = pending;
+    }
+    return this.ownershipInitialization;
   }
 
   get ownershipGeneration() {
