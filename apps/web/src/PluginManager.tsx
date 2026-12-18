@@ -12,6 +12,7 @@ import type {
 } from '../../daemon/src/plugin-management.ts';
 import { PluginSourcesPanel } from './PluginSourcesPanel.tsx';
 import { PluginRow } from './PluginRow.tsx';
+import { RestartApplyBanner } from './RestartApplyBanner.tsx';
 import { RuntimeManager, useRuntimeInventory } from './RuntimeManager.tsx';
 
 interface Request {
@@ -192,7 +193,7 @@ function PluginManagerPanel({ api }: { api: PierClient }) {
     );
   }
 
-  const { plugins, sources, restartRequired, issues } = inventory.data.data;
+  const { plugins, sources, restartRequired, canSelfRestart, issues } = inventory.data.data;
   const configurable = (p: PluginEntry) =>
     p.active && isInstalled(p) && !p.issue && host.hasSlot('settings.plugin', p.id);
   const selected = plugins.find((p) => p.id === editing && isInstalled(p));
@@ -248,15 +249,12 @@ function PluginManagerPanel({ api }: { api: PierClient }) {
     <div className="plugin-manager">
       {sources && <PluginSourcesPanel sources={sources} {...controls} />}
       {busy && <div role="status">{pick('正在更新…', 'Updating…')}</div>}
-      {restartRequired && (
-        <div className="plugin-restart" role="status">
-          {isEn ? 'Run ' : '在服务所在设备上执行 '}
-          <code>pier connect --restart</code>
-          {isEn
-            ? ' on the host, then reload this page to apply the changes.'
-            : '，再刷新页面使插件变更生效。'}
-        </div>
-      )}
+      <RestartApplyBanner
+        api={api}
+        scope="plugin"
+        canSelfRestart={canSelfRestart === true}
+        restartRequired={restartRequired}
+      />
       {issues && issues.length > 0 && (
         <div className="plugin-issue" role="alert">
           <Icon name="alert" size={15} />

@@ -149,6 +149,8 @@ export interface RuntimeManagementEntry {
 export interface RuntimeManagementInventory {
   entries: RuntimeManagementEntry[];
   restartRequired: boolean;
+  /** Decorated by HTTP routes; the factory itself never reports the capability. */
+  canSelfRestart?: boolean;
   issues?: RuntimeManagementIssue[];
 }
 

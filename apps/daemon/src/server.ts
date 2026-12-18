@@ -20,6 +20,7 @@ import {
   type PluginManagement,
 } from './plugins.ts';
 import type { RuntimeManagement } from './runtime-catalog.ts';
+import { createWorkspaceRestart } from './workspace-restart.ts';
 import { annotateSession } from './session-annotations.ts';
 import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
@@ -87,6 +88,10 @@ export interface ServerDependencies {
   pluginManagement?: PluginManagement;
   /** Optional runtime inventory/mutation manager owned by the standalone CLI host. */
   runtimeManagement?: RuntimeManagement;
+  /** Explicit fact for whether this host can detach a self-restart (defaults to owner detection). */
+  canSelfRestart?: boolean;
+  /** Safe restart executor seam; the CLI wires daemon-restart.ts, tests inject a spy. */
+  triggerRestart?: () => Promise<void> | void;
   /** Optional version reported by `GET /healthz` (falls back to package.json). */
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
@@ -130,6 +135,8 @@ function createRuntime({
   pluginFailures = [],
   pluginManagement,
   runtimeManagement,
+  canSelfRestart,
+  triggerRestart,
   version,
   isShuttingDown,
   publicBasePath,
@@ -300,6 +307,11 @@ function createRuntime({
     shutdown.abort();
   });
   const expected = Buffer.from('Bearer ' + journal.token);
+  const workspaceRestart = createWorkspaceRestart({
+    stateDir: journal.directory,
+    ...(canSelfRestart !== undefined && { canSelfRestart }),
+    ...(triggerRestart && { triggerRestart }),
+  });
   const internalAuth = createInternalAuth();
   const executeAgentTool = createAgentToolExecutor(app, journal.token, (context) => {
     const principal =
@@ -353,6 +365,7 @@ function createRuntime({
     suggestOrigin,
     pluginManagement,
     runtimeManagement,
+    workspaceRestart,
     isShuttingDown,
     journal,
     serverVersion,

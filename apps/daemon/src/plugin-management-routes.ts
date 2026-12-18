@@ -3,6 +3,7 @@ import { PierError } from '@ai-pier/core';
 import { z } from 'zod';
 import { sourceInputSchema } from './plugin-catalog.ts';
 import type { PluginManagement, PluginLoadFailure } from './plugins.ts';
+import type { WorkspaceRestartManager } from './workspace-restart.ts';
 
 const enableOptions = z.strictObject({ replaceConflicts: z.boolean().optional() });
 const installOptions = enableOptions.extend({ sourceId: z.string().min(1).optional() });
@@ -13,6 +14,7 @@ export function pluginManagementRoutes(
   requireAdmin: (request: FastifyRequest) => void,
   manage: PluginManagement,
   failures: () => Promise<PluginLoadFailure[]>,
+  restart: WorkspaceRestartManager,
 ) {
   function input<T>(request: FastifyRequest, schema: z.ZodType<T>) {
     requireAdmin(request);
@@ -22,21 +24,26 @@ export function pluginManagementRoutes(
     return result.data;
   }
 
+  const view = async (change?: Parameters<PluginManagement>[0]) => ({
+    ...(await manage(change, await failures())),
+    canSelfRestart: restart.canSelfRestart,
+  });
+
   api.get(root, async (req) => {
     requireAdmin(req);
-    return manage(undefined, await failures());
+    return view();
   });
   api.post(root + '/sources', async (req) => {
     const source = input(req, sourceInputSchema);
-    return manage({ action: 'addSource', source }, await failures());
+    return view({ action: 'addSource', source });
   });
   api.delete<{ Params: { sourceId: string } }>(root + '/sources/:sourceId', async (req) => {
     input(req, z.undefined());
-    return manage({ action: 'removeSource', id: req.params.sourceId }, await failures());
+    return view({ action: 'removeSource', id: req.params.sourceId });
   });
   api.post(root + '/sources/refresh', async (req) => {
     input(req, z.undefined());
-    return manage({ action: 'refreshSources' }, await failures());
+    return view({ action: 'refreshSources' });
   });
   for (const action of ['install', 'enable', 'disable', 'remove'] as const) {
     api.post<{ Params: { id: string } }>(root + '/:id/' + action, async (req) => {
@@ -44,14 +51,14 @@ export function pluginManagementRoutes(
       if (action === 'install') {
         const options = input(req, installOptions.optional());
         const revision = req.headers['if-match']?.replace(/^"|"$/g, '');
-        return manage({ action, id, revision, ...options }, await failures());
+        return view({ action, id, revision, ...options });
       }
       if (action === 'enable') {
         const options = input(req, enableOptions.optional());
-        return manage({ action, id, ...options }, await failures());
+        return view({ action, id, ...options });
       }
       input(req, z.undefined());
-      return manage({ action, id }, await failures());
+      return view({ action, id });
     });
   }
 }

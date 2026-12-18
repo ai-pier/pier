@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { z } from 'zod';
 import type { RuntimeManagement } from './runtime-catalog.ts';
+import type { WorkspaceRestartManager } from './workspace-restart.ts';
 
 const root = '/runtime-management';
 
@@ -15,6 +16,7 @@ export function runtimeManagementRoutes(
   api: FastifyInstance,
   requireAdmin: (request: FastifyRequest) => void,
   manage: RuntimeManagement,
+  restart: WorkspaceRestartManager,
 ) {
   function input<T>(request: FastifyRequest, schema: z.ZodType<T>) {
     requireAdmin(request);
@@ -24,23 +26,28 @@ export function runtimeManagementRoutes(
     return result.data;
   }
 
+  const view = async (change?: Parameters<RuntimeManagement>[0]) => ({
+    ...(await manage(change, [])),
+    canSelfRestart: restart.canSelfRestart,
+  });
+
   api.get(root, async (req) => {
     requireAdmin(req);
-    return manage(undefined, []);
+    return view();
   });
 
   api.post(root + '/install', async (req) => {
     const body = input(req, installSchema);
-    return manage({ action: 'install', ...body }, []);
+    return view({ action: 'install', ...body });
   });
 
   api.post<{ Params: { id: string } }>(root + '/:id/reinstall', async (req) => {
     input(req, z.undefined());
-    return manage({ action: 'reinstall', id: req.params.id }, []);
+    return view({ action: 'reinstall', id: req.params.id });
   });
 
   api.post<{ Params: { id: string } }>(root + '/:id/remove', async (req) => {
     input(req, z.undefined());
-    return manage({ action: 'remove', id: req.params.id }, []);
+    return view({ action: 'remove', id: req.params.id });
   });
 }

@@ -27,7 +27,8 @@ import { certificatePin } from './device-tls.ts';
 import { readFileSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
-import { restartCommand, runRestartHandoff } from './daemon-restart.ts';
+import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
+import { detectSelfRestart } from './workspace-restart.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
 
@@ -161,11 +162,20 @@ program
         webhookSecret: config.webhooks.webhookSecret,
       });
       let shuttingDown = false;
+      const selfRestart = detectSelfRestart(config.state);
       const app = buildServer({
         plugins,
         pluginFailures: pluginLoadFailures,
         pluginManagement,
         runtimeManagement,
+        canSelfRestart: selfRestart.canSelfRestart,
+        ...(selfRestart.canSelfRestart && selfRestart.entryScript
+          ? {
+              triggerRestart: async () => {
+                await restartBackgroundDaemon(selfRestart.entryScript as string, daemonOptions);
+              },
+            }
+          : {}),
         service,
         journal,
         storage,

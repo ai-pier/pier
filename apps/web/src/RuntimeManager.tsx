@@ -9,6 +9,7 @@ import type {
   RuntimeManagementInventory as Inventory,
 } from '../../daemon/src/runtime-catalog.ts';
 import { RuntimeRow } from './RuntimeRow.tsx';
+import { RestartApplyBanner } from './RestartApplyBanner.tsx';
 
 export const runtimeQueryKey = ['runtime-management'];
 
@@ -200,15 +201,12 @@ export function RuntimeManager({ api }: { api: PierClient }) {
 
   return (
     <div className="plugin-manager">
-      {data.restartRequired && (
-        <div className="plugin-restart" role="status">
-          {isZh ? '在服务所在设备上执行 ' : 'Run '}
-          <code>pier connect --restart</code>
-          {isZh
-            ? '，再刷新页面使运行时变更生效。'
-            : ' on the host, then reload to apply runtime changes.'}
-        </div>
-      )}
+      <RestartApplyBanner
+        api={api}
+        scope="runtime"
+        canSelfRestart={data.canSelfRestart === true}
+        restartRequired={data.restartRequired}
+      />
       {data.issues && data.issues.length > 0 && (
         <div className="plugin-issue" role="alert">
           <Icon name="alert" size={15} />
