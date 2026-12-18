@@ -183,6 +183,7 @@ export interface TurnSummary {
 export interface Message {
   completedAt?: string;
   sourceMessageId?: string;
+  /** Native completion phase, never a text-importance or disclosure hint. Missing phase stays unknown. */
   phase?: 'commentary' | 'final_answer';
   turnId?: string;
   nativeType?: string;

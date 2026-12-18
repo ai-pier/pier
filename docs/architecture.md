@@ -54,6 +54,8 @@ flowchart LR
 - **Native Question Cards (`enableQuestions` & Standalone `<PierQuestionCard />`)**: Renders interactive single-select, multi-select, and free-text cards for `detail.pendingQuestions` via `client.answerQuestion`. You can also import **`<PierQuestionCard />`** standalone from both `@ai-pier/react` and `@ai-pier/vue` (`request`/`requests`, `sessionId`, `client`/`onSubmit`, `collapsible`, `locale`, `embedded`).
 - **Zero-Jump Upward History & Multi-Answer Exchanges**: Upward scroll automatically loads earlier history pages with zero-jump scroll anchoring; `@ai-pier/core/timeline` (`selectExchanges`) splits multiple `phase: 'final_answer'` wakeups under the same `turnId` into independent top-level exchanges; `enableReplyControls` displays standard `read-only` permission labels.
 
+- **Public Replies & Work Boundaries**: `phase` records native reply completion, not text importance. All public assistant text (including brief commentary, stage reports and unphased legacy replies) stays directly visible exactly once in native order. `Exchange.content` interleaves these replies with independently collapsible structured work runs; only tools, reasoning and other structured trace items belong inside `WorkDisclosure`. Mixed action headings count both named tools and classified commands/files.
+
 ## Wave 3 Embedded UI Primitives (React 19 & Vue 3 Parity)
 
 Both `@ai-pier/react` and `@ai-pier/vue` symmetrically export 5 standalone, zero-glue workspace primitives sharing the same `client` / `hubOrigin` / `token` / `theme` (`'light' | 'dark'`) / `locale` (`'zh' | 'en'`), `SharedEventStream`, and `--pier-*` CSS tokens as `PierSessionEmbed`:

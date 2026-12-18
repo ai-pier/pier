@@ -72,6 +72,8 @@ flowchart LR
 - **原生提问答题卡（`enableQuestions` 与独立 `<PierQuestionCard />`）**：开启 `enableQuestions` 后自动渲染 `detail.pendingQuestions`（单选、多选与自定义填写，通过 `client.answerQuestion` 提交）；宿主也可直接从 `@ai-pier/react` 或 `@ai-pier/vue` 独立导入 **`<PierQuestionCard />`**（支持 `request` / `requests`、`sessionId`、`client` / `onSubmit`、`collapsible`、`locale`、`embedded`）嵌入自定义页面。
 - **向上滚动无感加载历史与多段正式回复直显**：向上滚至顶部自动分页加载更早历史并保持零跳动锚定；底层 `@ai-pier/core/timeline`（`selectExchanges`）会自动把同一 `turnId` 下的多段 `phase: 'final_answer'` 正式回复切分为独立顶层对话分段，而 `enableReplyControls` 同步展示标准 `read-only` 权限模式标签。
 
+- **正文与工作折叠边界**：`phase` 表示原生回复阶段，不表示文字是否重要。简短旁白、阶段汇报以及无 phase 的历史正文均按原生顺序直接显示一次。`Exchange.content` 将这些回复与可独立折叠的结构化工作段交错排列，`WorkDisclosure` 只容纳工具、思考等过程项；混合步骤标题同时计入命名工具与命令/文件操作。
+
 ### 嵌入式原语矩阵（React 19 & Vue 3 对称导出，Wave 3）
 
 除 `<PierSessionPicker />`、`<PierSessionEmbed />` 与 `<PierQuestionCard />` 外，`@ai-pier/react` 与 `@ai-pier/vue` 现已对称导出 **5 个可独立组合的嵌入式原语**，全部复用同一套 `client` / `hubOrigin` / `token` / `theme`（`'light' | 'dark'`）/ `locale`（`'zh' | 'en'`）、`SharedEventStream` 与 `--pier-*` CSS Token，无需宿主重复编写胶水代码：

@@ -84,7 +84,7 @@ test('history follows exact boundaries as the recent window advances or the sour
   assert.equal(advanceTranscript(full, revised), revised);
 });
 
-test('one native exchange keeps only its complete public answer and deduplicated tool images outside work', () => {
+test('one native exchange keeps every public reply and deduplicated tool images outside work', () => {
   const items: Message[] = [
     { id: 'q', role: 'user', text: 'question' },
     {
@@ -140,11 +140,11 @@ test('one native exchange keeps only its complete public answer and deduplicated
   );
   assert.deepEqual(
     exchange.steps.map((m) => m.id),
-    ['p', 'r', 'late'],
+    ['r'],
   );
   assert.deepEqual(
     exchange.answer.map((m) => m.id),
-    ['a1', 'a2'],
+    ['p', 'a1', 'a2', 'late'],
   );
   assert.deepEqual(
     exchange.images.map((m) => m.id),
@@ -155,7 +155,7 @@ test('one native exchange keeps only its complete public answer and deduplicated
   assert.equal(exchangeStartAt(items, 7), 0);
 });
 
-test('legacy exchanges start at real user input and active commentary moves into history as soon as the final arrives', () => {
+test('legacy exchanges start at real user input and commentary remains public when the final arrives', () => {
   const messages: Message[] = [
     { id: 'q1', role: 'user', text: 'first' },
     { id: 'a1', role: 'assistant', text: 'first answer' },
@@ -177,11 +177,11 @@ test('legacy exchanges start at real user input and active commentary moves into
   assert.equal(past.id, 'q1');
   assert.deepEqual(
     done.steps.map((m) => m.id),
-    ['progress'],
+    [],
   );
   assert.deepEqual(
     done.answer.map((m) => m.id),
-    ['a2'],
+    ['progress', 'a2'],
   );
 });
 test('narration separates action groups; thinking and notices sit among their commands in native order', () => {
@@ -326,17 +326,20 @@ test('latest visible narration splits the work before and after it even when dra
   ]);
   assert.deepEqual(
     turn.answer.map((m) => m.id),
-    ['newest'],
+    ['opening', 'newest'],
   );
   assert.deepEqual(
     turn.steps.map((m) => m.id),
-    ['opening', '1', '2', '3', '4'],
+    ['1', '2', '3', '4'],
   );
   assert.deepEqual(
     turn.workEntries.map((e) =>
       e.kind === 'actions' ? e.messages.map((m) => m.id) : e.message.id,
     ),
-    ['opening', ['1', '2'], ['3', '4']],
+    [
+      ['1', '2'],
+      ['3', '4'],
+    ],
   );
 });
 
@@ -382,7 +385,7 @@ test('action headings count each read path once and preserve source notices in t
   ]);
 });
 
-test('unclassified tooling stays in its original position without displacing a recognized action heading', () => {
+test('unclassified tooling keeps its position and is counted alongside recognized actions', () => {
   const other: Message = {
     id: 'provider',
     role: 'tool',
@@ -403,6 +406,7 @@ test('unclassified tooling stays in its original position without displacing a r
   };
   const [known] = groupWorkSteps([other, command]);
   assert.deepEqual(known.kind === 'actions' && known.actions, [
+    { kind: 'tool', name: 'provider.update', count: 1 },
     { kind: 'command', name: '', count: 1 },
   ]);
   assert.deepEqual(known.kind === 'actions' && known.messages, [other, command]);
@@ -489,11 +493,11 @@ test('multi-round wakeups within one turnId split after each final_answer with i
   );
   assert.deepEqual(
     result.map((e) => e.steps.map((m) => m.id)),
-    [['t1'], ['n2', 't2'], ['c3', 't3']],
+    [['t1'], ['n2', 't2'], ['t3']],
   );
   assert.deepEqual(
     result.map((e) => e.answer.map((m) => m.id)),
-    [['a1'], ['a2'], ['a3']],
+    [['a1'], ['a2'], ['c3', 'a3']],
   );
   assert.deepEqual(
     result.map((e) => e.durationMs),
@@ -521,7 +525,7 @@ test('multi-round wakeups within one turnId split after each final_answer with i
     sliced.map((e) => ({ id: e.id, answer: e.answer.map((m) => m.id), durationMs: e.durationMs })),
     [
       { id: 'n2', answer: ['a2'], durationMs: 60_000 },
-      { id: 'c3', answer: ['a3'], durationMs: 30_000 },
+      { id: 'c3', answer: ['c3', 'a3'], durationMs: 30_000 },
     ],
   );
 });
@@ -616,11 +620,11 @@ test('single-round commentary, shared-sourceMessageId blocks, and trailing attac
   assert.equal(selectExchanges(singleRound).length, 1);
   assert.deepEqual(
     merged.steps.map((m) => m.id),
-    ['c1', 't1', 'c2', 't2'],
+    ['t1', 't2'],
   );
   assert.deepEqual(
     merged.answer.map((m) => m.id),
-    ['a1'],
+    ['c1', 'c2', 'a1'],
   );
 
   // Shared sourceMessageId text + visualization + card + trailing assistant attachment stay in 1 exchange.

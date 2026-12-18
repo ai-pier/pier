@@ -241,7 +241,10 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
   const firstUser =
     candidates.find((m) => m.role === 'user' && !m.presentation) ??
     candidates.find((m) => m.role === 'user');
-  const primaryAnswer = answer.find((m) => !m.presentation) ?? answer[0];
+  const primaryAnswer =
+    answer.findLast((m) => !m.presentation && m.phase === 'final_answer') ??
+    answer.findLast((m) => !m.presentation) ??
+    answer.at(-1);
   // Reserve the first user input and its main answer. A 1,400-character cap leaves room for both
   // even when a single exchange contains thousands of tools or a very long pasted prompt.
   const primary: Message[] = [],

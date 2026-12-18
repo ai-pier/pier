@@ -16,7 +16,7 @@ import { FileLinkHandler, RichText } from './flow/RichText.tsx';
 import { parseFileLink, type FileLinkRef } from './flow/file-link.ts';
 import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.tsx';
 import { UserBubble } from './flow/UserBubble.tsx';
-import { selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
+import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
 import { WorkSteps } from './WorkSteps.tsx';
 import { webLink } from './flow/view-data.ts';
@@ -246,9 +246,10 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
 function Exchange() {
   const scope = useScope(),
     { renderers, exchange, hideClock } = scope;
-  const { id, prompt, steps, answer, live, turn, startedAtMs, durationMs, images, showWork } =
-    exchange;
+  const { id, prompt, steps, answer, live, turn, startedAtMs, durationMs, images } = exchange;
   const inputAttachments = prompt.filter((m) => m.presentation?.kind === 'attachment');
+  const workCount = exchange.content.filter((entry) => entry.kind === 'work').length;
+  const lastWork = exchange.content.findLastIndex((entry) => entry.kind === 'work');
   return (
     <section className="flow-exchange" data-turn={exchange.nativeTurnId ?? id} data-exchange={id}>
       {!!prompt.length &&
@@ -266,67 +267,84 @@ function Exchange() {
             }
           />,
         )}
-      {showWork &&
-        slot(
-          renderers?.work,
-          scope,
-          { steps },
-          <WorkDisclosure
-            id={id}
-            live={live}
-            start={hideClock ? undefined : startedAtMs}
-            duration={durationMs}
-            status={turn?.status}
-            toolCount={steps.filter((message) => message.presentation?.kind === 'tool').length}
-          >
-            {steps.length > 0 ? (
-              <WorkSteps
-                entries={exchange.workEntries}
-                live={live}
-                lastId={steps.at(-1)?.id}
-                activeId={exchange.activeStepId ?? null}
-                renderStep={(message, active) => <Step message={message} live={active} />}
-              />
-            ) : undefined}
-          </WorkDisclosure>,
-        )}
       {!!images.length && <Attachments items={images} />}
-      {answer.map((m, i) => (
-        <article
-          className="entry entry-assistant"
-          data-testid="message"
-          data-role={m.role}
-          data-message-id={m.id}
-          key={m.id}
-        >
-          {slot(
-            renderers?.answer,
-            scope,
-            { message: m },
-            m.presentation?.kind === 'card' ? (
-              slot(
-                renderers?.card,
+      {exchange.content.map((entry, index) => {
+        if (entry.kind === 'work') {
+          const current = live && index === lastWork;
+          const timing =
+            workCount === 1 ? { start: startedAtMs, duration: durationMs } : clock(entry.steps);
+          return (
+            <div key={'work:' + entry.id}>
+              {slot(
+                renderers?.work,
                 scope,
-                { message: m, presentation: m.presentation },
-                <span>{m.presentation.card.summary}</span>,
-              )
-            ) : m.presentation?.kind === 'visualization' ? (
-              <VisualizationBlock message={m} presentation={m.presentation} />
-            ) : m.presentation?.kind === 'notice' ? (
-              <Step message={m} live={false} />
-            ) : (
-              <RichText messageId={m.id} text={m.text} active={live && i === answer.length - 1} />
-            ),
-          )}
-          {m.provisional && (
-            <span className="flow-submission-status">
-              {m.provisionalFrom === 'mid-message'
-                ? '显示接入后收到的片段'
-                : '输出尚待原生记录确认'}
-            </span>
-          )}
-        </article>
-      ))}
+                { steps: entry.steps },
+                <WorkDisclosure
+                  id={entry.id}
+                  live={current}
+                  start={hideClock || !current ? undefined : (timing.start ?? startedAtMs)}
+                  duration={timing.duration}
+                  status={index === lastWork ? turn?.status : undefined}
+                  toolCount={
+                    steps.filter((message) => message.presentation?.kind === 'tool').length
+                  }
+                >
+                  {entry.steps.length > 0 ? (
+                    <WorkSteps
+                      entries={entry.entries}
+                      live={current}
+                      lastId={entry.steps.at(-1)?.id}
+                      activeId={exchange.activeStepId ?? null}
+                      renderStep={(message, active) => <Step message={message} live={active} />}
+                    />
+                  ) : undefined}
+                </WorkDisclosure>,
+              )}
+            </div>
+          );
+        }
+        const m = entry.message;
+        return (
+          <article
+            className="entry entry-assistant"
+            data-testid="message"
+            data-role={m.role}
+            data-message-id={m.id}
+            key={m.id}
+          >
+            {slot(
+              renderers?.answer,
+              scope,
+              { message: m },
+              m.presentation?.kind === 'card' ? (
+                slot(
+                  renderers?.card,
+                  scope,
+                  { message: m, presentation: m.presentation },
+                  <span>{m.presentation.card.summary}</span>,
+                )
+              ) : m.presentation?.kind === 'visualization' ? (
+                <VisualizationBlock message={m} presentation={m.presentation} />
+              ) : m.presentation?.kind === 'notice' ? (
+                <Step message={m} live={false} />
+              ) : (
+                <RichText
+                  messageId={m.id}
+                  text={m.text}
+                  active={live && m.id === answer.at(-1)?.id}
+                />
+              ),
+            )}
+            {m.provisional && (
+              <span className="flow-submission-status">
+                {m.provisionalFrom === 'mid-message'
+                  ? '显示接入后收到的片段'
+                  : '输出尚待原生记录确认'}
+              </span>
+            )}
+          </article>
+        );
+      })}
     </section>
   );
 }

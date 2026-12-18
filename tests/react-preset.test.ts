@@ -127,7 +127,7 @@ test(
       await page.getByRole('button', { name: '切换宿主计时器' }).click();
       await live.locator('.flow-work-clock').waitFor({ state: 'detached' });
       await live.getByRole('button', { name: /正在工作.*已执行 1 步/ }).click();
-      assert.equal(await live.getByText('仍在处理', { exact: true }).count(), 2);
+      assert.equal(await live.getByText('仍在处理', { exact: true }).count(), 1);
       const media = flow.getByLabel('宿主图片 1');
       await media.getByRole('img', { name: '项目图' }).waitFor();
       await media.getByRole('button', { name: '查看 项目图' }).click();
@@ -635,13 +635,13 @@ createRoot(document.getElementById('root')).render(
       assert.equal(await runningExchanges.nth(0).locator('.flow-work-spinner').count(), 0);
       assert.equal(await runningExchanges.nth(1).locator('.flow-work-spinner').count(), 1);
 
-      // (c) Single round with commentary + tools + 1 final_answer stays 1 exchange with commentary folded.
+      // (c) Commentary stays public while tools remain independently collapsible in one exchange.
       const single = page.locator('.host-single-commentary');
       assert.equal(await single.locator('.flow-exchange').count(), 1);
       await single.getByText('单轮最终结论：全部通过').waitFor();
-      assert.equal(await single.getByText('中间旁白：先检查依赖').count(), 0);
-      assert.equal(await single.getByText('无 phase 旁白：继续跑单测').count(), 0);
-      await single.getByRole('button', { name: '已工作 15s', exact: true }).click();
+      assert.equal(await single.getByText('中间旁白：先检查依赖').count(), 1);
+      assert.equal(await single.getByText('无 phase 旁白：继续跑单测').count(), 1);
+      await single.locator('.flow-work-toggle').first().click();
       await single.getByText('中间旁白：先检查依赖').waitFor();
       await single.getByText('无 phase 旁白：继续跑单测').waitFor();
 

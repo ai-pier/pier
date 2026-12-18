@@ -31,7 +31,6 @@ export function WorkSteps({
       {entries.map((entry) => {
         if (entry.kind === 'step') return render(entry.message);
         const label = entry.actions
-          .slice(0, 3)
           .map((action) => {
             if (action.kind === 'command') return '运行 ' + action.count + ' 条命令';
             if (action.kind === 'read') return '读取 ' + action.count + ' 个文件';
