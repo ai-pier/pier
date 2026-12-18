@@ -138,6 +138,7 @@ export interface UsageStoreLike {
       includeSubagents?: boolean;
       limit?: number;
       device?: string;
+      skipCache?: boolean;
       providersById?: ReadonlyMap<string, ProviderProfile>;
       devicesById?: ReadonlyMap<string, UsageDeviceStatus>;
       devices?: UsageDeviceStatus[];
