@@ -8,10 +8,14 @@
 // the config directory of another runtime already registered in runtimes.json
 // (two bindings sharing one source make PierService throw `duplicate source`).
 //
-// A user who deliberately points CLAUDE_CONFIG_DIR at an independent Claude
-// profile keeps it: only a directory that collides with another registered
-// runtime's claimed home is removed, letting the built-in Claude runtime fall
-// back to its own PIER_CLAUDE_HOME / ~/.claude default.
+// A non-empty parent session marker is the signal that CLAUDE_CONFIG_DIR was
+// injected by the parent agent session itself, so it is removed together with
+// the markers even when that runtime declares no explicit `options.profile`
+// and no ambient home variable. In a plain terminal (no markers), a user who
+// deliberately points CLAUDE_CONFIG_DIR at an independent Claude profile keeps
+// it unless it collides with another registered runtime's claimed home; then
+// only the colliding selector is removed and the built-in runtime falls back to
+// its own PIER_CLAUDE_HOME / ~/.claude default.
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
@@ -112,26 +116,43 @@ export function sanitizeDaemonEnv(
   for (const [key, value] of Object.entries(parentEnv)) {
     if (value !== undefined) env[key] = value;
   }
+
+  // Detect a parent agent session from the raw parent environment before the
+  // markers are deleted. Any non-empty marker means the shell was launched
+  // inside a parent CLI, so its injected CLAUDE_CONFIG_DIR is session context.
+  const parentSessionActive = parentSessionEnvKeys.some((key) => {
+    const value = parentEnv[key];
+    return typeof value === 'string' && value.trim() !== '';
+  });
+
   for (const key of parentSessionEnvKeys) delete env[key];
 
   const claudeDir = env.CLAUDE_CONFIG_DIR;
   if (claudeDir) {
-    const target = canonicalConfigDir(claudeDir);
-    const claimed = new Set<string>();
-    for (const dir of options.claimedDirs ?? []) {
-      const canonical = canonicalConfigDir(dir);
-      if (canonical) claimed.add(canonical);
-    }
-    if (options.scanAmbientHomes !== false) {
-      for (const [key, value] of Object.entries(env)) {
-        if (key === 'CLAUDE_CONFIG_DIR' || sameFamilyHomeKeys.has(key) || sharedRootKeys.has(key))
-          continue;
-        if (typeof value !== 'string' || !value || !isRuntimeHomeKey(key)) continue;
-        const canonical = canonicalConfigDir(value);
+    if (parentSessionActive) {
+      // Parent-injected selector: remove unconditionally so it cannot alias a
+      // co-located runtime whose manifest entry omits options.profile. The
+      // claimed-dir collision check below remains as the plain-terminal path
+      // and a second line of defence.
+      delete env.CLAUDE_CONFIG_DIR;
+    } else {
+      const target = canonicalConfigDir(claudeDir);
+      const claimed = new Set<string>();
+      for (const dir of options.claimedDirs ?? []) {
+        const canonical = canonicalConfigDir(dir);
         if (canonical) claimed.add(canonical);
       }
+      if (options.scanAmbientHomes !== false) {
+        for (const [key, value] of Object.entries(env)) {
+          if (key === 'CLAUDE_CONFIG_DIR' || sameFamilyHomeKeys.has(key) || sharedRootKeys.has(key))
+            continue;
+          if (typeof value !== 'string' || !value || !isRuntimeHomeKey(key)) continue;
+          const canonical = canonicalConfigDir(value);
+          if (canonical) claimed.add(canonical);
+        }
+      }
+      if (target && claimed.has(target)) delete env.CLAUDE_CONFIG_DIR;
     }
-    if (target && claimed.has(target)) delete env.CLAUDE_CONFIG_DIR;
   }
   return env;
 }

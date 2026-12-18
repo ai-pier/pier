@@ -100,6 +100,11 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Fresh runner lacks build-pack's workspace outputs; plugin/web tests read
+      # their dist directories. Core resolves to source TS, so these two filter
+      # builds are enough and omit the duplicate typecheck (build-pack ran it).
+      - name: Build workspace plugins and web assets
+        run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
       - name: Download distribution tarballs
         uses: actions/download-artifact@v4
         with:

@@ -55,6 +55,12 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Shard jobs run on fresh runners without build-pack's workspace
+      # artifacts. Core resolves to source TS, but plugin and web tests read
+      # plugins/*/dist and apps/web/dist, so build those explicitly (no typecheck:
+      # build-pack already passed the full `pnpm build` gate).
+      - name: Build workspace plugins and web assets
+        run: pnpm --filter "./plugins/*" build && pnpm --filter @ai-pier/web build
       - name: Download distribution tarballs
         uses: actions/download-artifact@v4
         with:
