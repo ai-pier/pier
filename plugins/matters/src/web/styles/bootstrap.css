@@ -1,0 +1,387 @@
+/* ==========================================================================
+   Zero-Friction Bootstrap: Create Drawer Launch Card & Session Promote Modal
+   (Strictly built on --pier-* semantic tokens with theme-safe fallbacks)
+   ========================================================================== */
+.matter-bootstrap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--pier-radius-md, var(--radius-md, 10px));
+  border: 1px dashed var(--pier-border, var(--border-default));
+  background: var(--pier-subtle-fill, var(--bg-subtle));
+  color: var(--pier-text, var(--ink-primary));
+  font-family: var(--pier-font, var(--font-sans));
+  transition: border-color 140ms ease;
+}
+
+.matter-bootstrap-card.is-armed {
+  border-style: solid;
+  border-color: var(--pier-focus, var(--border-strong));
+}
+
+.matter-bootstrap-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.matter-bootstrap-toggle {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--pier-text, var(--ink-primary));
+  cursor: pointer;
+  min-width: 0;
+  flex: 1 1 190px;
+}
+
+.matter-bootstrap-toggle input {
+  margin: 2px 0 0;
+  accent-color: var(--pier-focus, var(--accent));
+  flex-shrink: 0;
+}
+
+.matter-bootstrap-head-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.matter-bootstrap-template-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text-secondary, var(--ink-secondary));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.matter-bootstrap-template-btn:hover {
+  background: var(--pier-hover, var(--bg-hover));
+  border-color: var(--pier-focus, var(--border-strong));
+  color: var(--pier-text, var(--ink-primary));
+}
+
+.matter-bootstrap-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pier-text, var(--ink-primary));
+  cursor: pointer;
+  min-width: 0;
+}
+
+.matter-bootstrap-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.matter-bootstrap-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 54px;
+  padding: 7px 9px;
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
+  font-family: var(--pier-font, var(--font-sans));
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.matter-bootstrap-card textarea::placeholder {
+  color: var(--pier-muted, var(--ink-muted));
+}
+
+.matter-bootstrap-card textarea:focus {
+  outline: none;
+  border-color: var(--pier-focus, var(--accent));
+}
+
+.matter-bootstrap-env {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.matter-bootstrap-env-grid {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.9fr) minmax(0, 1.5fr);
+  gap: 8px;
+}
+
+.matter-bootstrap-env-grid .matter-field {
+  min-width: 0;
+}
+
+.matter-bootstrap-env-grid input,
+.matter-bootstrap-env-grid select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--pier-border, var(--border-default));
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
+  font-size: 12.5px;
+}
+
+.matter-bootstrap-env-grid input:focus,
+.matter-bootstrap-env-grid select:focus {
+  outline: none;
+  border-color: var(--pier-focus, var(--accent));
+}
+
+.matter-bootstrap-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--pier-muted, var(--ink-muted));
+}
+
+.matter-bootstrap-coldstart-hint {
+  color: var(--pier-text-secondary, var(--ink-secondary));
+}
+
+/* Lightweight Session -> Matter Coordinator Promotion Modal */
+.matter-promote-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--pier-overlay, var(--bg-overlay, rgba(15, 23, 42, 0.34)));
+  backdrop-filter: blur(4px);
+}
+
+.matter-promote-dialog {
+  width: min(440px, 100%);
+  max-height: min(86dvh, 520px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  border-radius: var(--pier-radius-lg, var(--radius-lg, 14px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-surface-elevated, var(--bg-elevated, var(--pier-preset-canvas)));
+  color: var(--pier-text, var(--ink-primary));
+  box-shadow: var(--pier-shadow-lg, var(--shadow-lg));
+  font-family: var(--pier-font, var(--font-sans));
+  padding: 16px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.matter-promote-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+}
+
+.matter-promote-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--pier-text, var(--ink-primary));
+}
+
+.matter-promote-heading > svg {
+  flex-shrink: 0;
+  color: var(--pier-muted, var(--ink-muted));
+}
+
+.matter-promote-heading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-promote-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  background: transparent;
+  color: var(--pier-muted, var(--ink-muted));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .matter-promote-close:hover:not(:disabled) {
+    background: var(--pier-hover-fill, var(--bg-hover));
+    color: var(--pier-text, var(--ink-primary));
+  }
+}
+
+.matter-promote-form {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.matter-promote-session-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
+  background: var(--pier-subtle-fill, var(--bg-subtle));
+  font-size: 12px;
+}
+
+.matter-promote-session-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+  color: var(--pier-text, var(--ink-primary));
+}
+
+.matter-promote-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  border: 1px solid var(--pier-danger-border, var(--tone-danger-border));
+  background: var(--pier-danger-bg, var(--tone-danger-bg));
+  color: var(--pier-error, var(--tone-danger));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.matter-promote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--pier-muted, var(--ink-secondary));
+  min-width: 0;
+}
+
+.matter-promote-field input,
+.matter-promote-field select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
+  font-family: var(--pier-font, var(--font-sans));
+  font-size: 13px;
+  font-weight: 450;
+}
+
+.matter-promote-field select {
+  padding-right: 26px;
+}
+
+.matter-promote-field input:focus,
+.matter-promote-field select:focus {
+  outline: none;
+  border-color: var(--pier-focus, var(--accent));
+}
+
+.matter-promote-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pier-muted, var(--ink-muted));
+}
+
+.matter-promote-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+@media (max-width: 760px) {
+  .matter-bootstrap-env-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .matter-bootstrap-card textarea,
+  .matter-bootstrap-env-grid input,
+  .matter-bootstrap-env-grid select {
+    font-size: 13px;
+  }
+
+  .matter-promote-field input,
+  .matter-promote-field select {
+    font-size: 15px;
+  }
+
+  .matter-promote-backdrop {
+    padding: 12px;
+    align-items: flex-end;
+  }
+
+  .matter-promote-dialog {
+    width: 100%;
+    padding: 16px 14px calc(16px + env(safe-area-inset-bottom, 0px));
+    border-radius: var(--pier-radius-xl, var(--radius-xl, 18px));
+  }
+
+  .matter-promote-actions {
+    flex-direction: row;
+  }
+}

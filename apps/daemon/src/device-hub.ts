@@ -1,3 +1,4 @@
+import { freshNotice } from './upgrade-state.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { channel } from 'node:diagnostics_channel';
@@ -23,6 +24,7 @@ import { asDevicesStorage, asEventStorage } from './storage/sqlite.ts';
 import type { DeviceCatalogSync, EventStorage, EventStoreInput } from './storage/event-types.ts';
 import type { DevicesStorage, DevicesStoreInput } from './storage/types.ts';
 import {
+  maintenanceSchema,
   catalogUpdateSchema,
   connection,
   deviceCapabilitiesSchema,
@@ -282,6 +284,20 @@ export class DeviceHub {
           });
       }
     });
+    rpc.onRequest('device.maintenance', async (input: unknown) => {
+      const parsed = z.strictObject({ notice: maintenanceSchema.nullable() }).safeParse(input);
+      if (!parsed.success || !link.ready || this.links.get(id) !== link)
+        throw rpcError(new PierError('invalid_maintenance', '设备维护预告无效。', 400));
+      const notice = parsed.data.notice;
+      await this.store.setMaintenance(
+        id,
+        notice ? { ...notice, at: new Date().toISOString() } : undefined,
+      );
+      const device = await this.store.get(id);
+      if (device)
+        await this.events?.deviceCatalog(id, device.sessions, device.sessions, { force: true });
+      return { ok: true };
+    });
     rpc.onRequest('catalog', async (params: unknown) => {
       const p = catalogUpdateSchema.safeParse(params);
       if (
@@ -340,6 +356,7 @@ export class DeviceHub {
           deviceId: z.string().uuid(),
           hubId: z.string().uuid(),
           version: z.literal(1),
+          maintenance: maintenanceSchema.optional(),
           platform: z.string().min(1).max(64).optional(),
           nodeVersion: z.string().min(1).max(32).optional(),
           historyWindows: z.boolean().optional(),
@@ -402,6 +419,15 @@ export class DeviceHub {
         const label = hello.runtimeLabels?.[source.agent];
         return { ...source, ...(label && { label }) };
       });
+      await this.store.setMaintenance(
+        id,
+        hello.maintenance &&
+          freshNotice({
+            ...hello.maintenance,
+            at: new Date(Math.min(Date.now(), Date.parse(hello.maintenance.at))).toISOString(),
+          }),
+      );
+      if (this.links.get(id) !== link) return;
       link.ready = true;
       await this.saveCatalog(id, initial.sessions as Session[], initial.issues, { force: true });
       const connectedDevice = await this.store.get(id);
@@ -409,6 +435,7 @@ export class DeviceHub {
       stage = 'ready';
       await rpc.sendNotification('ready', {
         hubId: this.store.id,
+        maintenance: true,
         agentTools: !!executeAgentTool,
         workspaceDiscovery: !!executeAgentTool,
         workspaceSessionCreation: !!executeAgentTool,

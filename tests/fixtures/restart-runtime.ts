@@ -60,6 +60,9 @@ export default {
           for (const child of children) process.kill(child, 'SIGTERM');
           process.kill(-pid, 'SIGTERM');
           const [code, signal] = await exited;
+          // Simulate an extension that leaked a referenced handle after close.
+          // The daemon must still flush its logs and exit normally.
+          setInterval(() => {}, 60_000);
           writeFileSync(
             join(state, 'caller-exit'),
             JSON.stringify({ pid, code, signal, children }),

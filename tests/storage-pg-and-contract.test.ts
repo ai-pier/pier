@@ -302,6 +302,14 @@ async function runSymmetricStorageContract(
       (err: unknown) => err instanceof PierError && err.code === 'device_owner_conflict',
     );
 
+    const maintenance = {
+      state: 'upgrading',
+      fromVersion: '1.0.0',
+      targetVersion: '2.0.0',
+      expectedReturnSec: 180,
+      at: new Date().toISOString(),
+    } as const;
+    await storage.devices.setMaintenance(aliceDeviceId, maintenance);
     // Metadata, snapshots (preserving failed-agent sessions), list filtering, rename.
     await storage.devices.updateMetadata(aliceDeviceId, {
       platform: 'linux/x64',
@@ -322,6 +330,11 @@ async function runSymmetricStorageContract(
     assert.equal(aliceFetched.nodeVersion, 'v24.17.0');
     assert.equal(aliceFetched.sessions.length, 2);
     assert.equal(aliceFetched.issues.length, 1);
+    assert.deepEqual(aliceFetched.maintenance, maintenance);
+    assert.deepEqual((await storage.devices.list('alice'))[0].maintenance, maintenance);
+    assert.equal((await storage.devices.list('bob'))[0].maintenance, undefined);
+    await storage.devices.setMaintenance(aliceDeviceId, undefined);
+    assert.equal((await storage.devices.get(aliceDeviceId))?.maintenance, undefined);
 
     assert.equal((await storage.devices.list()).length, 2);
     assert.deepEqual(
@@ -435,6 +448,28 @@ async function runSymmetricStorageContract(
     assert.equal(await storage.journal.setSessionTitle(secondTitleSession, '  \n\t  '), null);
     assert.equal(await storage.journal.sessionTitle(secondTitleSession), undefined);
     assert.equal((await storage.journal.allSessionTitles()).has(secondTitleSession), false);
+
+    // An unescaped LIKE on the encoded scope "team%25_ops" would also match "teamX25Yops".
+    const scope = 'team%_ops';
+    const { journal } = storage;
+    assert.equal(await journal.setSessionArchived(sCodex.id, true), true);
+    assert.equal(await journal.isSessionArchived(sCodex.id, 'admin'), true);
+    assert.equal(await journal.isSessionArchived(sCodex.id, scope), false);
+    await journal.setSessionArchived(lockedSessionId, true, 'teamX25Yops');
+    await journal.setSessionArchived(sCodex.id, true, scope);
+    await journal.setSessionArchived(` ${sClaude.id} `, true, ` ${scope} `);
+    assert.deepEqual(await journal.archivedSessionIds(scope), new Set([sCodex.id, sClaude.id]));
+    assert.equal(await journal.setSessionArchived(sCodex.id, false, scope), false);
+    assert.equal(await journal.isSessionArchived(sCodex.id, scope), false);
+    assert.deepEqual(await journal.archivedSessionIds(), new Set([sCodex.id]));
+    await assert.rejects(() => journal.setSessionArchived(' ', true), {
+      code: 'invalid_request',
+      status: 400,
+    });
+    await assert.rejects(() => journal.archivedSessionIds(' '), {
+      code: 'invalid_request',
+      status: 400,
+    });
 
     // SessionGrant lifecycle: validation, issue, resolve, list, revoke.
     await assert.rejects(
@@ -625,6 +660,9 @@ async function runSymmetricStorageContract(
       );
       assert.equal(await reopened.journal.setSessionTitle(lockedSessionId, null), null);
       assert.equal(await reopened.journal.sessionTitle(lockedSessionId), undefined);
+      assert.equal(await reopened.journal.isSessionArchived(sCodex.id), true);
+      assert.equal(await reopened.journal.isSessionArchived(sClaude.id, scope), true);
+      assert.deepEqual(await reopened.journal.archivedSessionIds(scope), new Set([sClaude.id]));
       assert.equal(
         (await reopened.journal.resolveSessionGrant(grant.token))?.grantId,
         grant.grantId,
@@ -690,7 +728,7 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded versions 1, 2, and 3 in the custom schema.
+    // Verify migration ledger recorded versions 1 through 4 in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -700,6 +738,7 @@ test(
         { version: 1, name: '001_phase1_devices_and_journal' },
         { version: 2, name: '002_phase2_events' },
         { version: 3, name: '003_session_titles' },
+        { version: 4, name: '004_device_maintenance' },
       ],
     );
 
@@ -1171,6 +1210,30 @@ test(
         'SELECT count(*) AS count FROM "pier_external_pool"."pier_session_grants"',
       );
       assert.equal(Number(stillAlive.rows[0].count), 1);
+
+      // Non-C collation guard: under ICU collation (matching glibc UTF-8 locales where punctuation
+      // sorts differently from ASCII), starts_with() MUST still return archived sessions.
+      const collationStorage = createPostgresHubStorage({
+        stateDir: join(root, 'icu-collation'),
+        pool: externalPool,
+        schema: 'pier_archive_icu',
+      });
+      await collationStorage.init();
+      await externalPool.query(
+        'ALTER TABLE "pier_archive_icu"."pier_journal_settings" ALTER COLUMN key TYPE TEXT COLLATE "und-x-icu"',
+      );
+      await collationStorage.journal.setSessionArchived('codex.a123.b', true, 'admin');
+      await collationStorage.journal.setSessionArchived('codex.a123.c', true, 'team%_ops');
+      await collationStorage.journal.setSessionArchived('codex.a123.d', true, 'teamX25Yops');
+      assert.deepEqual(
+        await collationStorage.journal.archivedSessionIds('admin'),
+        new Set(['codex.a123.b']),
+      );
+      assert.deepEqual(
+        await collationStorage.journal.archivedSessionIds('team%_ops'),
+        new Set(['codex.a123.c']),
+      );
+      await collationStorage.close();
     } finally {
       await externalPool.end();
     }

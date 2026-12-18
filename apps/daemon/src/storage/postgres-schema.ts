@@ -244,6 +244,15 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 4,
+    name: '004_device_maintenance',
+    statements(schema) {
+      return [
+        `ALTER TABLE ${postgresTables(schema).devices} ADD COLUMN IF NOT EXISTS maintenance TEXT`,
+      ];
+    },
+  },
 ];
 
 /**

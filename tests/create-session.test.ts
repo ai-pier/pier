@@ -520,3 +520,98 @@ test(
     await freshPage.close();
   },
 );
+
+test('create-models supports omitting cwd with roots fallback while still enforcing explicit cwd policy', async (t) => {
+  const { mkdirSync } = await import('node:fs');
+  const { realpath } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pier-create-models-')));
+  const allowedDir = join(root, 'allowed');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const seenCwds: string[] = [];
+  const adapter: Adapter = {
+    agent: 'codex',
+    async createModels(cwd) {
+      seenCwds.push(cwd);
+      return {
+        controls: { model: true, effort: true },
+        models: [
+          {
+            id: 'gpt-5-codex',
+            name: 'GPT-5 Codex',
+            efforts: [
+              { id: 'medium', description: '' },
+              { id: 'high', description: '' },
+            ],
+            defaultEffort: 'medium',
+          },
+        ],
+      };
+    },
+    async create() {
+      return { nativeId: randomUUID() };
+    },
+    async list() {
+      return [];
+    },
+    async lookup() {
+      throw new Error('not found');
+    },
+    async read() {
+      throw new Error('not found');
+    },
+    async send() {
+      return { nativeId: 'x' };
+    },
+  };
+
+  const service = new PierService(
+    [{ adapter, source: 'codex-roots-fixture' }],
+    ({ cwd }) => cwd === allowedDir,
+    { roots: [allowedDir] },
+  );
+  const journal = new SendJournal(join(root, 'state'));
+  const app = buildServer({ service, journal });
+  t.after(() => app.close());
+
+  const auth = { authorization: `Bearer ${journal.token}` };
+  // 1. Omitting cwd resolves to the first visible configured root
+  const ok = await app.inject({
+    method: 'GET',
+    url: '/api/sources/codex/create-models',
+    headers: auth,
+  });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().models[0].id, 'gpt-5-codex');
+  assert.deepEqual(seenCwds, [allowedDir]);
+
+  // 2. Explicit empty cwd query string is rejected
+  const empty = await app.inject({
+    method: 'GET',
+    url: '/api/sources/codex/create-models?cwd=',
+    headers: auth,
+  });
+  assert.equal(empty.statusCode, 400);
+
+  // 3. Explicit out-of-scope cwd is still rejected
+  const outside = await app.inject({
+    method: 'GET',
+    url: '/api/sources/codex/create-models?cwd=' + encodeURIComponent(outsideDir),
+    headers: auth,
+  });
+  assert.equal(outside.statusCode, 404);
+
+  // 4. SDK createModels works without cwd and preserves explicit empty-string rejection
+  const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl, token: journal.token });
+  const viaSdk = await client.createModels('codex');
+  assert.equal(viaSdk.models[0].id, 'gpt-5-codex');
+  await assert.rejects(
+    () => client.createModels('codex', ''),
+    (err: unknown) =>
+      typeof err === 'object' && err !== null && (err as { status?: number }).status === 400,
+  );
+});

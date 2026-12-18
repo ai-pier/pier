@@ -37,6 +37,7 @@ export async function resolveAndFormatMentions(params: {
   receiverHasMcp: boolean;
   service: PierService;
   directory: SessionDirectory;
+  catalog?: readonly Session[];
   authorizeMention?: (sessionId: string) => Promise<void>;
 }): Promise<{ text: string; resolved: ResolvedSessionMention[] }> {
   const {
@@ -78,8 +79,8 @@ export async function resolveAndFormatMentions(params: {
 
   let byId = new Map<string, Session>();
   try {
-    const catalog = await directory.read();
-    byId = new Map(catalog.sessions.map((s) => [s.id, s]));
+    const sessions = params.catalog ?? (await directory.read()).sessions;
+    byId = new Map(sessions.map((s) => [s.id, s]));
   } catch {
     /* Fall back gracefully to caller-provided metadata if catalog read fails. */
   }

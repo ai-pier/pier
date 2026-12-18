@@ -1,0 +1,294 @@
+import { localNotice } from '../upgrade-state.ts';
+import { hostname } from 'node:os';
+import { sessionImageRoutes } from '../session-images.ts';
+import { eventRoutes } from '../event-stream.ts';
+import { agentReadRoutes } from '../agent-routes.ts';
+import { agentToolInputs } from '../agent-tools.ts';
+import { createNativeSession } from '../create-session.ts';
+import { PierError } from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import { resolveAndFormatMentions } from '../mentions.ts';
+import { FederatedService } from '../federated-service.ts';
+import { resolveSessionOwner } from '../hub-policy.ts';
+import { params } from './schemas.ts';
+import type { FastifyInstance } from 'fastify';
+import type { ServerContext } from '../server.ts';
+export function registerWorkspaceRoutes(
+  api: FastifyInstance,
+  {
+    service,
+    hub,
+    journal,
+    providerStore,
+    events,
+    eventBus,
+    shutdown,
+    directory,
+    detailForRequest,
+    shareGrants,
+    principals,
+    isDelegatedReadOnlyOwner,
+    filterCatalogForPrincipal,
+    authorizePrincipalSession,
+    localCreation,
+    applyCreatePromptContributors,
+    notifySessionCreated,
+    maintenanceListeners,
+  }: ServerContext,
+) {
+  eventRoutes(
+    api,
+    events,
+    service,
+    shutdown.signal,
+    async (req) => {
+      const grant = shareGrants.get(req);
+      return !grant || !!(await journal.resolveShareSession(grant.token));
+    },
+    async (req, sessionId) => {
+      const principal = principals.get(req);
+      if (!principal || principal.role === 'admin') return true;
+      const querySession = (req.query as { session?: string } | undefined)?.session;
+      if (typeof querySession === 'string') return sessionId === querySession;
+      return (
+        (await resolveSessionOwner(hub, sessionId)).ownerId === principal.id ||
+        (await isDelegatedReadOnlyOwner(principal.id, sessionId))
+      );
+    },
+    async (req, event) => {
+      if (shareGrants.has(req)) return false;
+      const principal = principals.get(req);
+      if (!principal) return false;
+      const querySession = (req.query as { session?: string } | undefined)?.session;
+      if (typeof querySession === 'string' && event.sessionId !== querySession) return false;
+      if (principal.role === 'admin') return true;
+      if (event.ownerId) return event.ownerId === principal.id;
+      if (event.sessionId)
+        return (
+          (await resolveSessionOwner(hub, event.sessionId)).ownerId === principal.id ||
+          (await isDelegatedReadOnlyOwner(principal.id, event.sessionId))
+        );
+      return false;
+    },
+    eventBus,
+    maintenanceListeners,
+    () => localNotice(journal.directory),
+  );
+  sessionImageRoutes(api, service);
+  api.get<{ Params: { id: string; key: string } }>(
+    '/sessions/:id/visualizations/:key',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['id', 'key'],
+          properties: {
+            id: { type: 'string', maxLength: 200 },
+            key: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+          },
+        },
+      },
+    },
+    async (req) => ({ html: await service.readHtml(req.params.id, req.params.key) }),
+  );
+  api.get<{ Params: { id: string }; Querystring: { path: string } }>(
+    '/sessions/:id/artifact',
+    {
+      schema: {
+        params,
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['path'],
+          properties: {
+            path: { type: 'string', minLength: 1, maxLength: 4096 },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (shareGrants.has(req)) {
+        throw new PierError(
+          'share_scope_denied',
+          '外部单会话分享默认禁止预览宿主机 file:// 产物。',
+          403,
+        );
+      }
+      const artifact = await service.readArtifact(req.params.id, req.query.path);
+      reply
+        .type('application/json; charset=utf-8')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Cache-Control', 'no-store');
+      return artifact;
+    },
+  );
+  const creationFields = (sources: ReturnType<PierService['pierCreationSources']>) => ({
+    ...(sources.length > 0 && {
+      creationAgents: sources.map(({ agent }) => agent),
+      creationAgentLabels: Object.fromEntries(
+        sources.flatMap(({ agent, label }) => (label ? [[agent, label]] : [])),
+      ),
+    }),
+  });
+  agentReadRoutes(
+    api,
+    service,
+    events,
+    directory,
+    {
+      id: hub?.store.id ?? hostname(),
+      name: hub?.store.name ?? hostname(),
+      role: 'center',
+      online: true,
+      ...creationFields(service.pierCreationSources()),
+    },
+    async () =>
+      hub
+        ? (await hub.store.list()).map((d) => ({
+            id: d.id,
+            name: d.name,
+            role: 'node' as const,
+            online: hub.online(d.id),
+            ...(d.maintenance && { maintenance: d.maintenance }),
+            ...creationFields(hub.pierCreationSources(d.id)),
+          }))
+        : [],
+    async () => !!(await hub?.store.joined()),
+    detailForRequest,
+    (req) => {
+      const principal = principals.get(req);
+      if (!principal || principal.role === 'admin') {
+        return {
+          key: 'admin',
+          includeCenter: true,
+          devices: async () =>
+            hub
+              ? (await hub.store.list()).map((d) => ({
+                  id: d.id,
+                  name: d.name,
+                  role: 'node' as const,
+                  online: hub.online(d.id),
+                  ...(d.maintenance && { maintenance: d.maintenance }),
+                  ...creationFields(hub.pierCreationSources(d.id)),
+                }))
+              : [],
+          filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
+        };
+      }
+      return {
+        key: 'user:' + principal.id,
+        includeCenter: false,
+        devices: async () =>
+          hub
+            ? (await hub.store.list(principal.id)).map((d) => ({
+                id: d.id,
+                name: d.name,
+                role: 'node' as const,
+                online: hub.online(d.id),
+                ...(d.maintenance && { maintenance: d.maintenance }),
+                ...creationFields(hub.pierCreationSources(d.id)),
+              }))
+            : [],
+        filterCatalog: (list) => filterCatalogForPrincipal(list, principal),
+      };
+    },
+  );
+  api.post('/workspace/sessions', async (req) => {
+    const parsed = agentToolInputs.workspace_session_create.safeParse(req.body);
+    if (!parsed.success) throw new PierError('invalid_request', '新会话请求无效。', 400);
+    if (await hub?.store.joined())
+      throw new PierError('workspace_requires_center', '请通过汇总中心新建会话。', 409);
+    const { deviceId, mentions, pluginData, ...creation } = parsed.data;
+    const principal = principals.get(req);
+    if (principal?.role === 'user') {
+      const target = await hub?.store.get(deviceId);
+      if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+      if (target.ownerId !== principal.id)
+        throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+    }
+    const localDeviceId = hub?.store.id ?? hostname();
+    const isTargetRemote = deviceId !== localDeviceId;
+    const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
+      mentions?.length
+        ? await resolveAndFormatMentions({
+            text: creation.text,
+            mentions,
+            receiverDeviceId: isTargetRemote ? deviceId : undefined,
+            receiverHasMcp,
+            service,
+            directory,
+            authorizeMention:
+              principal?.role === 'user'
+                ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
+                : undefined,
+          })
+        : undefined;
+    const resolvedMentions = await resolveWorkspaceMentions(!!creation.pierMcp);
+    const withMentions = resolvedMentions ? resolvedMentions.text : creation.text;
+    const contributedText = await applyCreatePromptContributors(
+      withMentions,
+      creation.pierMcp,
+      pluginData,
+      req,
+    );
+    const restricted = !isTargetRemote
+      ? localCreation(req, { ...creation, text: contributedText }, pluginData)
+      : undefined;
+    let finalText = restricted?.text ?? contributedText;
+    if (restricted?.restrictedPluginId && mentions?.length && creation.pierMcp) {
+      const suffix = restricted.text.slice(contributedText.length);
+      const resolvedRestricted = await resolveWorkspaceMentions(false);
+      const restrictedContributed = await applyCreatePromptContributors(
+        resolvedRestricted ? resolvedRestricted.text : creation.text,
+        creation.pierMcp,
+        pluginData,
+        req,
+      );
+      finalText = restrictedContributed + suffix;
+    }
+    const effectiveCreation = {
+      ...creation,
+      ...(restricted ?? {}),
+      text: finalText,
+    };
+    const receipt = isTargetRemote
+      ? await (async () => {
+          if (!(service instanceof FederatedService))
+            throw new PierError('device_not_found', '设备不存在。', 404);
+          return service.createRemoteSession(deviceId, effectiveCreation);
+        })()
+      : await (async () => {
+          if (await hub?.store.operationRoute(effectiveCreation.requestId))
+            throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
+          return createNativeSession(
+            service,
+            journal,
+            events,
+            {
+              ...effectiveCreation,
+              ...(pluginData && { pluginData }),
+            },
+            undefined,
+            providerStore,
+          );
+        })();
+    if (receipt.sessionId) {
+      if (isTargetRemote && effectiveCreation.settings?.permissionMode) {
+        await journal.rememberSessionPermissionMode(
+          receipt.sessionId,
+          effectiveCreation.settings.permissionMode,
+        );
+      }
+      await notifySessionCreated({
+        sessionId: receipt.sessionId,
+        agent: effectiveCreation.agent,
+        cwd: effectiveCreation.cwd,
+        ...(isTargetRemote && { deviceId }),
+        requestId: effectiveCreation.requestId,
+        pierMcp: effectiveCreation.pierMcp,
+        pluginData,
+      });
+    }
+    return receipt;
+  });
+}

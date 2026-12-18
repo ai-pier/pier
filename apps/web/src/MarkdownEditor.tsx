@@ -1,4 +1,5 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
+import { history } from '@codemirror/commands';
 import { Compartment, EditorState, Prec, Transaction } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { createMarkdownLiveExtensions, mentionTitlesFacet } from './markdown-live-preview.ts';
@@ -43,7 +44,6 @@ function buildContentAttributes({
   placeholder,
   disabled,
   readOnly,
-  empty,
 }: {
   id?: string;
   ariaLabel?: string;
@@ -51,7 +51,6 @@ function buildContentAttributes({
   placeholder?: string;
   disabled?: boolean;
   readOnly?: boolean;
-  empty: boolean;
 }): Record<string, string> {
   const attrs: Record<string, string> = {
     role: 'textbox',
@@ -64,8 +63,20 @@ function buildContentAttributes({
   if (testId) attrs['data-testid'] = testId;
   if (disabled) attrs['aria-disabled'] = 'true';
   if (readOnly) attrs['aria-readonly'] = 'true';
-  if (empty) attrs['data-empty'] = 'true';
   return attrs;
+}
+
+const draftHistory = new Compartment();
+
+function clearDraft(view: EditorView) {
+  // setState replaces the document without notifying Android's EditContext.
+  // Send a real deletion and reset undo/redo in the same view update.
+  const clear = view.state.update({
+    changes: { from: 0, to: view.state.doc.length },
+    selection: { anchor: 0 },
+    effects: draftHistory.reconfigure([]),
+  });
+  view.update([clear, clear.state.update({ effects: draftHistory.reconfigure(history()) })]);
 }
 
 const emptyMentions: readonly string[] = [];
@@ -109,7 +120,6 @@ export function MarkdownEditor({
   const syncingRef = useRef(false);
   const composingKeyRef = useRef(false);
   const pendingCaretRef = useRef<number | null>(null);
-  const prevResetKeyRef = useRef(resetKey);
   const wasReadOnlyRef = useRef(readOnly);
 
   const callbacksRef = useRef({
@@ -190,16 +200,15 @@ export function MarkdownEditor({
           EditorView.domEventObservers({
             keydown(event, view) {
               composingKeyRef.current =
-                event.isComposing || event.keyCode === 229 || view.composing;
+                event.isComposing || event.keyCode === 229 || view.compositionStarted;
             },
           }),
         ),
         Prec.highest(
           EditorView.domEventHandlers({
-            keydown(event, view) {
-              if (event.isComposing || event.keyCode === 229 || view.composing) return false;
-              if (callbacksRef.current.onMentionKeyDown?.(event)) return true;
-              return false;
+            keydown(event) {
+              if (composingKeyRef.current) return false;
+              return callbacksRef.current.onMentionKeyDown?.(event) ?? false;
             },
             paste(event) {
               if (callbacksRef.current.acceptsFiles && event.clipboardData?.files?.length) {
@@ -223,6 +232,7 @@ export function MarkdownEditor({
             },
           }),
         ),
+        draftHistory.of(history()),
         ...createMarkdownLiveExtensions(() => ({
           onSubmit: () => callbacksRef.current.onSubmit(),
           shouldSubmitOnEnter: () =>
@@ -230,6 +240,9 @@ export function MarkdownEditor({
           isComposingKey: () => composingKeyRef.current,
         })),
         editableComp.current.of([EditorState.readOnly.of(locked), EditorView.editable.of(!locked)]),
+        EditorView.contentAttributes.of((view) =>
+          view.state.doc.length === 0 ? { 'data-empty': 'true' } : null,
+        ),
         attrsComp.current.of(
           EditorView.contentAttributes.of(
             buildContentAttributes({
@@ -239,7 +252,6 @@ export function MarkdownEditor({
               placeholder,
               disabled,
               readOnly,
-              empty: doc.length === 0,
             }),
           ),
         ),
@@ -287,14 +299,26 @@ export function MarkdownEditor({
     const contentDom = view.contentDOM as ContentDOMWithRawGetter;
     contentDom[EDITOR_RAW_VALUE_SYMBOL] = () => view.state.doc.toString();
     viewRef.current = view;
-    prevResetKeyRef.current = resetKey;
+    // A smaller editor can clip the caret in a long draft without a document
+    // or selection change. Let CodeMirror reveal it within its own scroller.
+    let height = 0;
+    const observer = new ResizeObserver(([entry]) => {
+      const previous = height;
+      height = entry.contentRect.height;
+      if (height < previous && view.hasFocus && view.scrollDOM.scrollHeight > height) {
+        view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main.head) });
+      }
+    });
+    observer.observe(view.scrollDOM);
     return () => {
+      observer.disconnect();
       delete contentDom[EDITOR_RAW_VALUE_SYMBOL];
       view.destroy();
       if (viewRef.current === view) viewRef.current = null;
+      pendingCaretRef.current = null;
       setComposing(false);
     };
-  }, [markdown]);
+  }, [markdown, resetKey]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;
@@ -304,16 +328,6 @@ export function MarkdownEditor({
     }
     const skipHistory = readOnly || wasReadOnlyRef.current;
     wasReadOnlyRef.current = readOnly;
-    if (prevResetKeyRef.current !== resetKey) {
-      prevResetKeyRef.current = resetKey;
-      syncingRef.current = true;
-      try {
-        view.setState(buildState(value));
-      } finally {
-        syncingRef.current = false;
-      }
-      return;
-    }
     const current = view.state.doc.toString();
     if (current !== value) {
       const queued = pendingCaretRef.current;
@@ -321,7 +335,7 @@ export function MarkdownEditor({
       syncingRef.current = true;
       try {
         if (!value) {
-          view.setState(buildState(''));
+          clearDraft(view);
         } else {
           const prevHead = view.state.selection.main.head;
           const target = queued ?? prevHead;
@@ -371,13 +385,12 @@ export function MarkdownEditor({
               placeholder,
               disabled,
               readOnly,
-              empty: value.length === 0,
             }),
           ),
         ),
       ],
     });
-  }, [markdown, id, ariaLabel, testId, placeholder, disabled, readOnly, value.length === 0]);
+  }, [markdown, id, ariaLabel, testId, placeholder, disabled, readOnly]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;

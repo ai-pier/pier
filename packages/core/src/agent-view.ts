@@ -1,5 +1,8 @@
 import {
   agentName,
+  parsePromptEnvelopes,
+  type ParsedSessionMention,
+  type PeerMessageMeta,
   type Agent,
   type Detail,
   type Message,
@@ -7,7 +10,7 @@ import {
   type SessionList,
   type StepStatus,
 } from './index.ts';
-import { exchangeStartAt, visibleAnswer } from './timeline.ts';
+import { exchangeStartAt, selectLatestPlan, visibleAnswer } from './timeline.ts';
 
 /** Text budgets count UTF-16 code units and never split a surrogate pair. */
 export const conversationLimits = {
@@ -51,6 +54,7 @@ export interface WorkspaceDeviceSummary {
   name: string;
   role: 'center' | 'node';
   online: boolean;
+  maintenance?: import('./maintenance.ts').DeviceMaintenance;
   sessionCount: number;
   creationAgents?: Agent[];
   creationAgentLabels?: Record<string, string>;
@@ -173,6 +177,8 @@ export interface ConversationMessage {
   phase?: Message['phase'];
   status?: StepStatus;
   truncated?: true;
+  peer?: PeerMessageMeta;
+  mentions?: ParsedSessionMention[];
   provisional?: true;
   provisionalFrom?: 'mid-message';
 }
@@ -186,6 +192,7 @@ export interface ConversationExchange {
   omittedMessages: number;
 }
 export interface Conversation {
+  latestPlan?: Detail['latestPlan'];
   session: Detail['session'];
   access: Detail['access'];
   exchanges: ConversationExchange[];
@@ -260,7 +267,8 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         remaining,
         words ? conversationLimits.charactersPerMessage : conversationLimits.charactersPerStep,
       );
-      const content = clipped(compactText(m), budget);
+      const prompt = m.role === 'user' && !p ? parsePromptEnvelopes(m.text) : undefined;
+      const content = clipped(prompt?.peer ? prompt.text : compactText(m), budget);
       if (!content.text && content.truncated) continue;
       remaining -= content.text.length;
       selected.set(m, {
@@ -272,6 +280,10 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         ...(m.provisional && { provisional: true as const }),
         ...(m.provisionalFrom && { provisionalFrom: m.provisionalFrom }),
         ...((p?.kind === 'tool' || p?.kind === 'notice') && p.status && { status: p.status }),
+        ...(prompt?.peer && {
+          peer: prompt.peer,
+          ...(prompt.mentions.length && { mentions: prompt.mentions }),
+        }),
         ...content,
       });
     }
@@ -302,7 +314,9 @@ export function selectConversation(
     }
     end = start;
   }
+  const latestPlan = detail.latestPlan ?? selectLatestPlan(detail.messages);
   return {
+    ...(latestPlan && { latestPlan }),
     session: detail.session,
     access: detail.access,
     exchanges: exchanges.reverse(),

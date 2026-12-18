@@ -54,7 +54,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   tool(
     'matter_intake_candidates',
     '查看当前对话的归组候选',
-    '仅自动归组对话可用。实干任务先查按目录匹配排序的活跃事项、主控目标和在办摘要。纯问答或调研请直接回答。',
+    '仅自动归组对话可用。首次明确要动工时（无论首轮或调研后）先调用，查看归组粒度、当前 Git 仓库的 projectName/projectRoot，以及按目录匹配排序的活跃事项、主控目标和在办摘要。纯问答或调研请直接回答。',
     z.object({}).catchall(idSchema),
     (query) => ({ method: 'GET', url: '/intake/candidates' + queryString(query) }),
     'read',
@@ -62,7 +62,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   tool(
     'matter_route',
     '提交本对话的归组决定',
-    '首轮实干只提交一次。新项目或独立需求 create_matter 填 title，同项目新需求 join_as_coordinator 填 matterId，已有需求后续工作 delegate_to_coordinator 再填 targetSupervisorId、goal，重复工作 duplicate_in_progress 填 duplicateSessionId。拿不准或后续调研转需求只能 suggest_only，填候选 matterIds 和 reason。身份由服务端提供。',
+    '首次转入实干无歧义可直接落定：新建用 create_matter（project 粒度用项目/仓库名作 title、当前需求放 goal；requirement 粒度用需求名作 title），同项目新需求用 join_as_coordinator 填 matterId，已有需求后续工作用 delegate_to_coordinator 填 matterId、targetSupervisorId、goal，重复工作用 duplicate_in_progress 填 duplicateSessionId，独立推进用 standalone；多仓库或非 Git 父目录可用 projectPaths 绑定多个关联目录或先 suggest_only 确认。提交 suggest_only 或 duplicate_in_progress 后必须停手不改代码、不派子会话，等待用户点卡片（自动唤醒）或在对话答复后再次调用 matter_route 落定（create_matter/join_as_coordinator/delegate_to_coordinator/standalone）。身份由服务端提供。',
     z.object(routeSchema.shape).catchall(idSchema),
     (payload) => ({ method: 'POST', url: '/intake/route', payload }),
   ),
@@ -143,7 +143,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
   tool(
     'matter_dispatch',
     '派发正式子会话',
-    '主控为独立交付派发正式子会话并独立验收。用户已挂入的干活对话就是执行者，勿重复派发。work 默认自动隔离工作树，review 只读核查，plan 只读盲出方案，仅传原始诉求和代码基线。',
+    '主控为独立交付派发正式子会话并独立验收。用户已挂入的干活对话就是执行者，勿重复派发。work 默认自动隔离工作树；若当前在非 Git 父目录，派发改代码子会话时需显式指定具体子仓库 cwd，跨多个独立仓库的改动按仓库拆成多个子会话分别隔离。review 只读核查，plan 只读盲出方案，仅传原始诉求和代码基线。',
     z.strictObject({ ...dispatchSchema.shape, supervisorSessionId: idSchema.optional() }),
     (payload) => ({ method: 'POST', url: '/dispatch', payload }),
   ),

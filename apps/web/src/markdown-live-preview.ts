@@ -9,12 +9,7 @@ import {
   type KeyBinding,
   type ViewUpdate,
 } from '@codemirror/view';
-import {
-  defaultKeymap,
-  history,
-  historyKeymap,
-  insertNewlineAndIndent,
-} from '@codemirror/commands';
+import { defaultKeymap, historyKeymap, insertNewlineAndIndent } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
 import { commonmarkLanguage, markdown } from '@codemirror/lang-markdown';
 import { GFM } from '@lezer/markdown';
@@ -662,6 +657,20 @@ function buildLivePreviewDecorations(view: EditorView): DecorationSet {
     }
   }
 
+  // Touch selection can still belong to the browser after a tap. Splitting
+  // its text node to hide syntax then moves the next IME insertion to column 0.
+  // EditContext has its own selection, independent of these DOM nodes.
+  if (
+    focused &&
+    matchMedia('(pointer: coarse)').matches &&
+    !('editContext' in view.contentDOM && view.contentDOM.editContext)
+  ) {
+    const line = doc.lineAt(state.selection.main.head);
+    return Decoration.set(
+      items.filter(({ from, to }) => from === to || to <= line.from || from >= line.to),
+      true,
+    );
+  }
   return Decoration.set(items, true);
 }
 
@@ -762,7 +771,6 @@ export function createMarkdownLiveExtensions(
   ];
 
   return [
-    history(),
     markdown({
       base: commonmarkLanguage,
       extensions: GFM,

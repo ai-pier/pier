@@ -6,11 +6,8 @@ import { registerNotifyServer, type NotifyPluginOptions } from './server.ts';
 
 export {
   DEFAULT_ACTION_TTL_MS,
-  DEFAULT_LONG_TURN_THRESHOLD_MS,
   DEFAULT_PAIR_CODE_TTL_MS,
   DEFAULT_PRESENCE_TTL_MS,
-  MAX_LONG_TURN_THRESHOLD_MS,
-  MIN_LONG_TURN_THRESHOLD_MS,
   defaultNotifyPreferences,
   feishuDomainValues,
   isStandaloneLocalAdminSubject,
@@ -28,11 +25,11 @@ export {
   type NotifyCategory,
   type NotifyEscalationDetail,
   type NotifyEventPayload,
-  type NotifyLongTurnDetail,
   type NotifyPreferences,
   type NotifyPreferencesPatch,
   type NotifyQuestionDetail,
   type NotifyStatusSnapshot,
+  type NotifyTurnTerminalDetail,
   type PresenceInput,
   type TestNotificationInput,
   type WebPushSubscriptionInput,
@@ -63,6 +60,7 @@ export {
   FeishuChannel,
   assertLarkApiSuccess,
   createSanitizedLarkLogger,
+  resolveUnsupportedEnvProxy,
   type FeishuCardActionEvent,
   type FeishuCardCallbackResponse,
   type FeishuChannelOptions,
@@ -78,16 +76,15 @@ export {
   buildActionStatusCard,
   buildApprovalCard,
   buildEscalationCard,
-  buildLongTurnCard,
   buildQuestionCard,
+  buildTurnTerminalCard,
   evaluateApprovalCardSafety,
-  formatDuration,
   isSimpleSingleSelectQuestion,
   scrubSensitiveTokens,
   type ApprovalCardRenderResult,
   type FeishuCardJson,
 } from './channels/feishu-cards.ts';
-export { NotifyRouter, WATCHED_EVENT_TYPES, resolveReliableTurnDurationMs } from './router.ts';
+export { NotifyRouter, WATCHED_EVENT_TYPES, extractTurnFinalText } from './router.ts';
 export {
   registerNotifyServer,
   type NotifyPluginOptions,
@@ -106,7 +103,7 @@ export function createNotifyPlugin(options: NotifyPluginOptions = {}): PierPlugi
     id: 'notify',
     name: 'Proactive Notify',
     description:
-      'Anti-disturbance notifications, in-view presence silencing, PWA Web Push, and Feishu WSClient interactive cards.',
+      'Proactive notifications with app-wide presence silencing, PWA Web Push, and Feishu WSClient interactive cards.',
     version: manifest.version,
     cli: registerCli,
     skill: () => readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8'),

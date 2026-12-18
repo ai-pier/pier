@@ -105,6 +105,7 @@ export function advanceTranscript(
   const prefix = previous.turns.slice(0, boundary);
   const ids = new Set(prefix.map(({ id }) => id));
   return {
+    ...(latest.latestPlan && { latestPlan: latest.latestPlan }),
     turns: [...prefix, ...latest.turns!],
     messages: [
       ...previous.messages.filter(
@@ -127,6 +128,7 @@ export function prependTranscript(
   if (older.turns?.some(({ id }) => ids.has(id)))
     throw new Error('The source returned overlapping history pages');
   return {
+    ...(current.latestPlan && { latestPlan: current.latestPlan }),
     messages: [...older.messages, ...current.messages],
     turns: [...(older.turns ?? []), ...(current.turns ?? [])],
     history: older.history,
@@ -354,12 +356,14 @@ export interface Exchange {
   lastInput: boolean;
   prompt: Message[];
   steps: Message[];
-  /** Grouped trace, retaining narration and plan boundaries even when a message is shown in the answer slot. */
+  /** Grouped trace, retaining narration and document plan boundaries even when a message is shown in the answer slot. Structured steps checklists are omitted here (rendered in PlanDock). */
   workEntries: WorkEntry[];
   /** Structured steps-plan message IDs superseded by a newer steps snapshot in this exchange. */
   supersededPlanIds: ReadonlySet<string>;
   /** Latest structured steps-plan snapshot in this exchange, excluding pure document plans. */
   latestStepsPlan?: ActivePlan;
+  /** ID of the newest visible work step when it is still the latest trace item (not followed by hidden steps snapshots). */
+  activeStepId?: string;
   answer: Message[];
   images: Message[];
   live: boolean;
@@ -406,7 +410,7 @@ export function selectExchanges(
           .map((m) => m.id),
       );
     const uniqueImages = new Map<string, Message>();
-    const history = rest.filter((m) => {
+    const trace = rest.filter((m) => {
       const p = m.presentation;
       if (p?.kind === 'attachment' && m.role !== 'user' && p.imageKey) {
         if (!uniqueImages.has(p.imageKey)) uniqueImages.set(p.imageKey, m);
@@ -414,19 +418,17 @@ export function selectExchanges(
       }
       return p?.kind !== 'reasoning' || (!p.redacted && !!m.text.trim());
     });
+    const latestTraceStepId = trace.findLast((m) => !outside.has(m.id))?.id;
+    const history = trace.filter((m) => !isStepsPlan(m));
     const steps = history.filter((m) => !outside.has(m.id));
     const workEntries = groupWorkSteps(history, outside);
-    const supersededPlans = supersededPlanIds(steps);
-    const latestPlanMessage = steps.findLast(isStepsPlan);
-    const latestStepsPlan: ActivePlan | undefined = latestPlanMessage
-      ? {
-          messageId: latestPlanMessage.id,
-          exchangeId: id,
-          ...(latestPlanMessage.turnId !== undefined && { turnId: latestPlanMessage.turnId }),
-          text: latestPlanMessage.text,
-          steps: latestPlanMessage.presentation.steps,
-        }
-      : undefined;
+    const planMessages = rest.filter(isStepsPlan).filter((m) => !outside.has(m.id));
+    const supersededPlans = supersededPlanIds(planMessages);
+    const activeStepId =
+      live && latestTraceStepId !== undefined && steps.at(-1)?.id === latestTraceStepId
+        ? latestTraceStepId
+        : undefined;
+    const latestStepsPlan = selectLatestPlan(planMessages, id);
     const timing = clock(items, wholeTurn);
     const images = [...uniqueImages.values()];
     const hasTurnStatusBadge =
@@ -445,6 +447,7 @@ export function selectExchanges(
       workEntries,
       supersededPlanIds: supersededPlans,
       ...(latestStepsPlan && { latestStepsPlan }),
+      ...(activeStepId !== undefined && { activeStepId }),
       images,
       answer,
       turn,
@@ -456,27 +459,45 @@ export function selectExchanges(
   });
 }
 
-/** Extract the latest structured steps checklist for the active live exchange, or undefined when idle/completed. */
+/** Project the last snapshot, including terminal plans which supersede earlier open steps. */
+export function selectLatestPlan(
+  messages: readonly Message[],
+  exchangeId?: string,
+): ActivePlan | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (!isStepsPlan(message)) continue;
+    return {
+      messageId: message.id,
+      exchangeId: exchangeId ?? messages[exchangeStartAt(messages, i)].id,
+      ...(message.turnId !== undefined && { turnId: message.turnId }),
+      text: message.text,
+      steps: message.presentation.steps,
+    };
+  }
+}
+
+/** Open work spans exchanges. A settled list only belongs to its own live exchange. */
 export function selectActivePlan(
   messages: readonly Message[],
-  opts: { active?: boolean; turns?: readonly TurnSummary[] } = {},
+  opts: { active?: boolean; turns?: readonly TurnSummary[]; latestPlan?: ActivePlan } = {},
 ): ActivePlan | undefined {
-  if (!opts.active || !messages.length) return undefined;
-  const current = selectExchanges(messages, {
-    start: exchangeStartAt(messages, messages.length - 1),
-    active: true,
-    turns: opts.turns,
-  }).at(-1);
-  if (!current?.live || !current.latestStepsPlan) return undefined;
-  const runningTurn = opts.turns?.findLast((turn) => turn.status === 'running');
+  const plan = opts.latestPlan ?? selectLatestPlan(messages);
+  if (!plan?.steps.length) return;
   if (
-    runningTurn &&
-    current.latestStepsPlan.turnId !== undefined &&
-    current.latestStepsPlan.turnId !== runningTurn.id
-  ) {
-    return undefined;
-  }
-  return current.latestStepsPlan;
+    plan.steps.some(({ status }) => {
+      const state = normalizePlanStepStatus(status);
+      return state === 'pending' || state === 'in_progress';
+    })
+  )
+    return plan;
+  if (!opts.active || !messages.length) return;
+  const current = messages[exchangeStartAt(messages, messages.length - 1)];
+  if (current.id !== plan.exchangeId) return;
+  const running = opts.turns?.findLast((turn) => turn.status === 'running');
+  if (running && plan.turnId !== undefined && running.id !== plan.turnId) return;
+  const turn = opts.turns?.find(({ id }) => id === plan.turnId);
+  if (!turn || turn.status === 'unknown' || turn.status === 'running') return plan;
 }
 
 export type WorkAction = {
@@ -487,16 +508,18 @@ export type WorkAction = {
 export type WorkEntry =
   | { kind: 'step'; message: Message }
   | { kind: 'actions'; messages: Message[]; actions: WorkAction[] };
-/** Narration and plan updates delimit runs. Thoughts, notices and tools keep their
- * original positions inside the run; the header counts tool calls only. */
+/** Narration and document plans delimit runs. Structured steps checklists are omitted from
+ * work traces (rendered in PlanDock) so adjacent tool runs merge cleanly. Thoughts, notices and
+ * tools keep their original positions inside the run; the header counts tool calls only. */
 export function groupWorkSteps(
   steps: readonly Message[],
   outside: ReadonlySet<string> = new Set(),
 ): WorkEntry[] {
+  const visibleSteps = steps.filter((m) => !isStepsPlan(m));
   const result: WorkEntry[] = [];
   const narration = (m: Message) => m.role === 'assistant' && !m.presentation && !!m.text.trim();
-  const narrated = steps.some(
-    (m, i) => narration(m) && (!outside.has(m.id) || i < steps.length - 1),
+  const narrated = visibleSteps.some(
+    (m, i) => narration(m) && (!outside.has(m.id) || i < visibleSteps.length - 1),
   );
   let run: Message[] = [];
   function flush() {
@@ -535,7 +558,7 @@ export function groupWorkSteps(
     } else for (const message of run) result.push({ kind: 'step', message });
     run = [];
   }
-  for (const m of steps) {
+  for (const m of visibleSteps) {
     if (narration(m) || m.role === 'user' || m.presentation?.kind === 'plan') {
       flush();
       if (!outside.has(m.id)) result.push({ kind: 'step', message: m });

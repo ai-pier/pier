@@ -15,14 +15,79 @@ import {
 } from '../apps/daemon/src/plugins.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { PierError, type Adapter } from '../packages/core/src/index.ts';
-import type { HumanSendLifecycleEvent, PierPluginServerHost } from '../packages/core/src/plugin.ts';
+import type {
+  HumanSendLifecycleEvent,
+  PierPlugin,
+  PierPluginServerHost,
+  PluginWorkspaceInfo,
+} from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { createPierHub } from '../packages/hub/src/index.ts';
+import mattersPlugin from '../plugins/matters/src/index.ts';
+import mattersNextPlugin from '../plugins/matters-next/src/index.ts';
 
 async function temporaryState(t: TestContext) {
   const state = await mkdtemp(join(tmpdir(), 'pier-plugin-conflicts-'));
   t.after(() => rm(state, { recursive: true, force: true }));
   return state;
 }
+
+test('workspace reports the active grouping plugin to earlier subscribers after registration', async (t) => {
+  const failed: PierPlugin = {
+    protocolVersion: 1,
+    id: 'failed-grouping',
+    name: 'Failed grouping',
+    exclusiveCapabilities: ['session-grouping'],
+    server() {
+      throw new Error('initialization failed');
+    },
+  };
+  const failedRoutes: PierPlugin = {
+    ...failed,
+    server(host) {
+      host.registerRoutes(() => {
+        throw new Error('route registration failed');
+      });
+    },
+  };
+  const legacyMatters: PierPlugin = {
+    protocolVersion: 1,
+    id: 'matters',
+    name: 'Legacy Matters',
+    server() {},
+  };
+  for (const [plugins, expected] of [
+    [[], undefined],
+    [[failedRoutes], undefined],
+    [[legacyMatters], 'matters'],
+    [[failed, mattersPlugin], 'matters'],
+    [[mattersNextPlugin, mattersPlugin], 'matters-next'],
+  ] as const) {
+    let observer!: PierPluginServerHost;
+    const changes: PluginWorkspaceInfo[] = [];
+    const probe: PierPlugin = {
+      protocolVersion: 1,
+      id: 'observer',
+      name: 'Observer',
+      server(host) {
+        observer = host;
+        return { close: host.onWorkspaceChange((ws) => changes.push(ws)) };
+      },
+    };
+    const hub = await createPierHub({
+      stateDir: await temporaryState(t),
+      plugins: [probe, ...plugins],
+    });
+    try {
+      await hub.app.ready();
+      const workspace = observer.workspace();
+      assert.equal(workspace.sessionGroupingPluginId, expected);
+      assert.deepEqual(changes, expected ? [workspace] : []);
+    } finally {
+      await hub.close();
+    }
+  }
+});
 
 test('loader rejects the later plugin for either declaration direction and shared exclusive capabilities', async (t) => {
   const state = await temporaryState(t);

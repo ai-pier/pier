@@ -1,0 +1,145 @@
+.compose-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: nowrap;
+}
+
+.compose-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.compose-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-default);
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+.compose-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.compose-status {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compose-status:empty,
+.compose-status:has(+ .dictation-wave) {
+  display: none;
+}
+
+.reply-queue {
+  font-size: 13px;
+  color: var(--ink-muted);
+  margin: 0 6px 8px;
+}
+
+.reply-queue summary {
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reply-queue summary span {
+  margin-left: 12px;
+  color: var(--ink-secondary);
+}
+
+.reply-queue[open] summary span {
+  display: none;
+}
+
+.reply-queue ol {
+  max-height: calc(var(--pier-vv-height) * 0.15);
+  overflow: auto;
+  padding-left: 24px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.compose-attach {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.compose-attach:hover:not(:disabled),
+.compose-attach.is-active {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.dictation-wave {
+  width: clamp(72px, 24vw, 120px);
+  height: 24px;
+  flex-shrink: 0;
+  color: var(--link-color);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-wave path {
+    transition: d 50ms linear;
+  }
+}
+
+@media (max-width: 540px) {
+  :is(.compose-actions, .launch-control-strip):has(.dictation-wave)
+    .exec-trigger
+    > span:not(.exec-seg-runtime) {
+    display: none;
+  }
+}
+
+@media (max-width: 374px) {
+  :is(.compose-actions, .launch-control-strip):has(.dictation-wave)
+    .exec-seg-runtime
+    > span:last-child {
+    display: none;
+  }
+}
+
+.dictation-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--tone-danger);
+}
+
+.dictation-state button {
+  flex-shrink: 0;
+}

@@ -54,7 +54,7 @@ export class MattersStore {
     requirePrivateStateDirectory(stateDir);
     const path = join(stateDir, mattersDatabase);
     this.db = new DatabaseSync(path);
-    chmodSync(path, 0o600);
+    if (process.platform !== 'win32') chmodSync(path, 0o600);
     initializeMattersSchema(this.db);
   }
 
@@ -113,6 +113,11 @@ export class MattersStore {
           'INSERT OR IGNORE INTO matter_project_roots(matter_id,root_key,display_path,added_at,added_by_request_id) VALUES(?,?,?,?,?)',
         )
         .run(matterId, rootKey, path, now(), addedByRequestId);
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO matter_intake_roots(request_id,matter_id,root_key) VALUES(?,?,?)',
+        )
+        .run(addedByRequestId, matterId, rootKey);
     } else {
       this.db
         .prepare(
@@ -132,14 +137,19 @@ export class MattersStore {
   rootKnown(key: string) {
     return !!this.db.prepare('SELECT 1 FROM matter_project_roots WHERE root_key=?').get(key);
   }
-  projectForRoot(key: string) {
+  mattersForRoot(key: string): Matter[] {
     return this.rows<Matter>(
-      `SELECT m.* FROM matter_project_roots r JOIN matters m ON m.id=r.matter_id
-       JOIN matter_intake_records i ON i.created_matter_id=m.id
-       WHERE r.root_key=? AND i.granularity='project' AND m.status='active'
-       ORDER BY m.created_at DESC LIMIT 1`,
+      `SELECT DISTINCT m.* FROM matter_project_roots r
+       JOIN matters m ON m.id=r.matter_id
+       LEFT JOIN matter_intake_records i ON i.created_matter_id=m.id
+       WHERE r.root_key=? AND m.status='active'
+         AND (i.granularity IS NULL OR i.granularity='project')
+       ORDER BY m.created_at DESC`,
       key,
-    )[0];
+    );
+  }
+  projectForRoot(key: string) {
+    return this.mattersForRoot(key)[0];
   }
 
   intake(requestId: string): IntakeRecord | undefined {
@@ -157,12 +167,18 @@ export class MattersStore {
   intakes() {
     return this.rows<IntakeRecord>(
       `SELECT * FROM matter_intake_records WHERE session_id IS NOT NULL AND decision IS NOT NULL
-       AND manual_override=0 AND locked_standalone=0 AND undone_at IS NULL AND suggestion_dismissed_at IS NULL`,
+       AND manual_override=0 AND locked_standalone=0 AND undone_at IS NULL
+       AND (suggestion_dismissed_at IS NULL OR pending_wakeup_json IS NOT NULL)`,
     );
   }
   pendingIntakes() {
     return this.rows<IntakeRecord>(
       'SELECT * FROM matter_intake_records WHERE session_id IS NULL OR pending_json IS NOT NULL',
+    );
+  }
+  pendingWakeupIntakes() {
+    return this.rows<IntakeRecord>(
+      'SELECT * FROM matter_intake_records WHERE session_id IS NOT NULL AND pending_wakeup_json IS NOT NULL',
     );
   }
   startIntake(requestId: string, cwd: string, granularity: MatterSettings['autoGroupGranularity']) {
@@ -179,7 +195,7 @@ export class MattersStore {
         `UPDATE matter_intake_records SET session_id=?,root_key=?,decision=?,pending_json=?,
         target_matter_id=?,target_supervisor_id=?,duplicate_session_id=?,created_matter_id=?,created_title=?,
         created_delegation_id=?,suggestion_json=?,suggestion_shown_at=?,suggestion_dismissed_at=?,
-        undone_at=?,locked_standalone=?,input_rev=?,manual_override=?,updated_at=? WHERE request_id=?`,
+        undone_at=?,locked_standalone=?,input_rev=?,manual_override=?,pending_wakeup_json=?,updated_at=? WHERE request_id=?`,
       )
       .run(
         i.sessionId ?? null,
@@ -199,6 +215,7 @@ export class MattersStore {
         +i.lockedStandalone,
         i.inputRev,
         +i.manualOverride,
+        i.pendingWakeup ? JSON.stringify(i.pendingWakeup) : null,
         now(),
         i.requestId,
       );
@@ -234,14 +251,98 @@ export class MattersStore {
     return saved;
   }
   private manualOverride(sessionId: string) {
-    if (
-      !this.db
+    this.transaction(() => {
+      const existing = this.sessionIntake(sessionId);
+      if (!existing) {
+        this.interruptIntake(sessionId, 'manual');
+        return;
+      }
+      const wakeup = existing.pendingWakeup;
+      this.db
         .prepare(
-          'UPDATE matter_intake_records SET manual_override=1,pending_json=NULL,updated_at=? WHERE session_id=?',
+          'UPDATE matter_intake_records SET manual_override=1,pending_json=NULL,pending_wakeup_json=NULL,updated_at=? WHERE session_id=?',
         )
-        .run(now(), sessionId).changes
+        .run(now(), sessionId);
+      if (wakeup?.delegationId) {
+        const prev = this.inputs(wakeup.delegationId).find(
+          (entry) => entry.requestId === wakeup.requestId,
+        );
+        if (prev && prev.state === 'dispatching') {
+          this.putInput(wakeup.delegationId, { ...prev, state: 'failed' });
+        }
+      }
+    });
+  }
+
+  canUndoIntake(i: IntakeRecord): boolean {
+    if (
+      !i.sessionId ||
+      !i.targetMatterId ||
+      i.undoneAt ||
+      i.lockedStandalone ||
+      i.manualOverride ||
+      !['create_matter', 'join_as_coordinator', 'delegate_to_coordinator'].includes(
+        i.decision ?? '',
+      )
     )
-      this.interruptIntake(sessionId, 'manual');
+      return false;
+    const binding = this.getBinding(i.sessionId);
+    if (!binding || binding.matterId !== i.targetMatterId) return false;
+    const supervised = this.db
+      .prepare(
+        `SELECT 1 FROM matter_delegations
+         WHERE supervisor_session_id=? AND (? IS NULL OR id<>?)
+         LIMIT 1`,
+      )
+      .get(i.sessionId, i.createdDelegationId ?? null, i.createdDelegationId ?? null);
+    if (supervised) return false;
+    const externalDelegation = this.db
+      .prepare(
+        `SELECT 1 FROM matter_delegations
+         WHERE child_session_id=? AND ${open} AND (? IS NULL OR id<>?)
+         LIMIT 1`,
+      )
+      .get(i.sessionId, i.createdDelegationId ?? null, i.createdDelegationId ?? null);
+    if (externalDelegation) return false;
+    const wroteMemory = this.db
+      .prepare('SELECT 1 FROM matter_memory WHERE matter_id=? AND updated_by=? LIMIT 1')
+      .get(i.targetMatterId, i.sessionId);
+    if (wroteMemory) return false;
+    if (i.createdDelegationId) {
+      const d = this.getDelegation(i.createdDelegationId);
+      if (
+        !d ||
+        d.childSessionId !== i.sessionId ||
+        d.status === 'completed' ||
+        d.status === 'cancelled'
+      )
+        return false;
+    }
+    if (i.createdMatterId) {
+      if (!i.createdTitle) return false;
+      const deletable = this.db
+        .prepare(
+          `SELECT 1 FROM matters
+           WHERE id=? AND title=? AND summary='' AND status='active' AND parent_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM matter_sessions WHERE matter_id=matters.id AND session_id<>?)
+             AND NOT EXISTS (SELECT 1 FROM matter_memory WHERE matter_id=matters.id)
+             AND NOT EXISTS (
+               SELECT 1 FROM matter_delegations
+               WHERE matter_id=matters.id AND (? IS NULL OR id<>?)
+             )
+             AND NOT EXISTS (SELECT 1 FROM matters child WHERE child.parent_id=matters.id)
+           LIMIT 1`,
+        )
+        .get(
+          i.createdMatterId,
+          i.createdTitle,
+          i.sessionId,
+          i.createdDelegationId ?? null,
+          i.createdDelegationId ?? null,
+        );
+      if (!deletable) return false;
+    }
+    return true;
   }
 
   undoIntake(i: IntakeRecord) {
@@ -272,26 +373,54 @@ export class MattersStore {
       i.targetMatterId &&
       !i.manualOverride &&
       !i.duplicateSessionId &&
-      i.decision !== 'suggest_only'
+      i.decision !== 'suggest_only' &&
+      i.decision !== 'standalone'
     ) {
       this.db
         .prepare('DELETE FROM matter_sessions WHERE matter_id=? AND session_id=?')
         .run(i.targetMatterId, i.sessionId!);
       this.db
         .prepare(
-          `DELETE FROM matter_project_roots WHERE matter_id=? AND added_by_request_id=?
-           AND NOT EXISTS (
-             SELECT 1 FROM matter_intake_records other
-             WHERE other.target_matter_id=matter_project_roots.matter_id
-               AND other.root_key=matter_project_roots.root_key
-               AND other.request_id<>?
-               AND other.undone_at IS NULL
-               AND other.locked_standalone=0
-               AND other.manual_override=0
-               AND other.decision IN ('create_matter','join_as_coordinator','delegate_to_coordinator')
-           )`,
+          `DELETE FROM matter_project_roots
+           WHERE matter_id=?
+             AND added_by_request_id IS NOT NULL
+             AND (
+               added_by_request_id=?
+               OR EXISTS (
+                 SELECT 1 FROM matter_intake_roots own
+                 WHERE own.request_id=?
+                   AND own.matter_id=matter_project_roots.matter_id
+                   AND own.root_key=matter_project_roots.root_key
+               )
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM matter_intake_records other
+               WHERE other.target_matter_id=matter_project_roots.matter_id
+                 AND other.request_id<>?
+                 AND other.undone_at IS NULL
+                 AND other.locked_standalone=0
+                 AND (
+                   other.manual_override=0
+                   OR EXISTS (
+                     SELECT 1 FROM matter_sessions ms
+                     WHERE ms.matter_id=matter_project_roots.matter_id
+                       AND ms.session_id=other.session_id
+                   )
+                 )
+                 AND other.decision IN ('create_matter','join_as_coordinator','delegate_to_coordinator')
+                 AND (
+                   other.root_key=matter_project_roots.root_key
+                   OR EXISTS (
+                     SELECT 1 FROM matter_intake_roots ir
+                     WHERE ir.request_id=other.request_id
+                       AND ir.matter_id=matter_project_roots.matter_id
+                       AND ir.root_key=matter_project_roots.root_key
+                   )
+                 )
+             )`,
         )
-        .run(i.targetMatterId, i.requestId, i.requestId);
+        .run(i.targetMatterId, i.requestId, i.requestId, i.requestId);
+      this.db.prepare('DELETE FROM matter_intake_roots WHERE request_id=?').run(i.requestId);
     }
     if (i.createdMatterId && i.createdTitle) {
       this.db
@@ -307,6 +436,7 @@ export class MattersStore {
         .run(i.createdMatterId, i.createdTitle);
     }
     delete i.pending;
+    delete i.pendingWakeup;
     i.undoneAt = now();
     i.lockedStandalone = true;
     return this.saveIntake(i);

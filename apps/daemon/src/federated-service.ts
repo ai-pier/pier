@@ -26,7 +26,7 @@ import {
   type SessionList,
   type ToolBodyRef,
 } from '@ai-pier/core';
-import { PierService, type Binding } from '@ai-pier/core/service';
+import { PierService, type Binding, type PierServiceOptions } from '@ai-pier/core/service';
 import type {
   PierDeviceCapabilities,
   PierDevicePluginDescriptor,
@@ -37,6 +37,7 @@ import { DeviceHub, parseRemote, remoteSession } from './device-hub.ts';
 import {
   historyMetadata,
   historyPageSchema,
+  latestPlanSchema,
   liveSchema,
   localSessionId,
   sessionSchema,
@@ -73,6 +74,7 @@ const sessionArtifactSchema = z
 const detailSchema = z
   .object({
     session: sessionSchema,
+    latestPlan: latestPlanSchema.optional(),
     access: z.object({ mode: z.enum(['reply', 'read-only']) }).passthrough(),
     messages: z.array(z.unknown()).max(200000),
     acceptsImages: z.boolean(),
@@ -88,8 +90,9 @@ export class FederatedService extends PierService {
     visible: (session: { cwd: string }) => boolean,
     hub: DeviceHub,
     journal: JournalStoreInput,
+    options?: PierServiceOptions,
   ) {
-    super(bindings, visible);
+    super(bindings, visible, options);
     this.hub = hub;
     this.journal = asJournalStorage(journal);
   }
@@ -100,10 +103,7 @@ export class FederatedService extends PierService {
     if (!device) throw new PierError('session_not_found', '设备不存在或已解除配对。', 404);
     return { ...ref, info: device };
   }
-  private decorate(
-    device: { id: string; name: string; lastSeen?: string; issues: SessionList['issues'] },
-    s: Session,
-  ): Session {
+  private decorate(device: import('./storage/types.ts').PairedDevice, s: Session): Session {
     const online = this.hub.online(device.id);
     const sourceUnavailable = device.issues.some((issue) => issue.agent === s.agent);
     return {
@@ -114,6 +114,7 @@ export class FederatedService extends PierService {
         id: device.id,
         name: device.name,
         online,
+        ...(device.maintenance && { maintenance: device.maintenance }),
         ...(sourceUnavailable && { sourceUnavailable: true }),
         ...(device.lastSeen && { lastSeen: device.lastSeen }),
       },
@@ -257,7 +258,7 @@ export class FederatedService extends PierService {
   async remoteCreateModels(
     deviceId: string,
     agent: Agent,
-    cwd: string,
+    cwd?: string,
     provider?: string,
   ): Promise<ReplyModels> {
     const info = await this.hub.store.get(deviceId);
@@ -267,7 +268,7 @@ export class FederatedService extends PierService {
     if (this.hub.supportsCreationControls(deviceId)) {
       return this.hub.call<ReplyModels>(deviceId, 'createModels', {
         agent,
-        cwd,
+        ...(cwd !== undefined && { cwd }),
         ...(provider && { provider }),
       });
     }

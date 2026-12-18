@@ -30,6 +30,7 @@ export interface PairedDevice {
   ownerId?: string;
   platform?: string;
   nodeVersion?: string;
+  maintenance?: import('@ai-pier/core').DeviceMaintenance;
   lastSeen?: string;
   sessions: Session[];
   issues: SessionList['issues'];
@@ -107,6 +108,7 @@ export interface PendingOperationSecurity {
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
   sessionCreated?: Omit<PendingSessionCreated, 'sessionId'>;
+  humanSend?: { delivery: 'start' | 'steer' | 'queue' };
 }
 
 export type OperationOutcome =
@@ -118,6 +120,7 @@ export interface ReconciledOperationEvent {
   sessionId: string;
   kind: Operation['kind'];
   outcome: OperationOutcome;
+  humanSend?: { delivery: 'start' | 'steer' | 'queue' };
 }
 
 export interface RuntimeBindings {
@@ -159,6 +162,7 @@ export interface DevicesStorage {
   ): Promise<{ hubId: string; ownerId?: string }>;
   authorized(id: string, token: string): Promise<boolean>;
   snapshot(id: string, sessions: Session[], issues: SessionList['issues']): Promise<void>;
+  setMaintenance(id: string, value?: PairedDevice['maintenance']): Promise<void>;
   updateMetadata(id: string, meta: { platform?: string; nodeVersion?: string }): Promise<void>;
   pruneOffline(
     maxAgeMs: number,
@@ -232,6 +236,9 @@ export interface JournalStorage {
   setSessionTitle(sessionId: string, title: string | null): Promise<string | null>;
   sessionTitle(sessionId: string): Promise<string | undefined>;
   allSessionTitles(): Promise<Map<string, string>>;
+  setSessionArchived(sessionId: string, archived: boolean, scope?: string): Promise<boolean>;
+  isSessionArchived(sessionId: string, scope?: string): Promise<boolean>;
+  archivedSessionIds(scope?: string): Promise<Set<string>>;
   issueAccessLink(): Promise<string>;
   redeemAccessLink(invite: string): Promise<string>;
   issueBrowserGrant(): Promise<string>;
@@ -419,6 +426,7 @@ export type DevicesStoreInput =
       ): MaybePromise<{ hubId: string; ownerId?: string }>;
       authorized(id: string, token: string): MaybePromise<boolean>;
       snapshot(id: string, sessions: Session[], issues: SessionList['issues']): MaybePromise<void>;
+      setMaintenance(id: string, value?: PairedDevice['maintenance']): MaybePromise<void>;
       updateMetadata(
         id: string,
         meta: { platform?: string; nodeVersion?: string },
@@ -485,6 +493,13 @@ export type JournalStoreInput =
       setSessionTitle(sessionId: string, title: string | null): MaybePromise<string | null>;
       sessionTitle(sessionId: string): MaybePromise<string | undefined>;
       allSessionTitles(): MaybePromise<Map<string, string>>;
+      setSessionArchived(
+        sessionId: string,
+        archived: boolean,
+        scope?: string,
+      ): MaybePromise<boolean>;
+      isSessionArchived(sessionId: string, scope?: string): MaybePromise<boolean>;
+      archivedSessionIds(scope?: string): MaybePromise<Set<string>>;
       issueAccessLink(): MaybePromise<string>;
       redeemAccessLink(invite: string): MaybePromise<string>;
       issueBrowserGrant(): MaybePromise<string>;

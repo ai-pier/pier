@@ -1,9 +1,10 @@
+import { resolveOpenPluginTabs } from './PluginSidePane.tsx';
 import { SidePaneIcon } from './SidePaneIcon.tsx';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import type { PierWebPluginRuntime, RegisteredSidePaneTab } from '@ai-pier/sdk';
 import type { PierSidePaneVisibilityContext } from '@ai-pier/core/plugin';
-import { PierPluginSlot, usePluginRuntime } from './PierPluginHost.tsx';
+import { PierPluginSlot, usePluginRuntime, usePluginTheme } from './PierPluginHost.tsx';
 
 export interface PierToolsMenuProps extends Partial<PierSidePaneVisibilityContext> {
   host?: PierWebPluginRuntime;
@@ -22,7 +23,7 @@ export function PierToolsMenu({
   cwd = session?.cwd,
   deviceId = session?.device?.id,
   locale = 'zh',
-  theme = 'light',
+  theme: overrideTheme,
   activeTabId,
   openTabIds,
   onOpenTab,
@@ -30,7 +31,8 @@ export function PierToolsMenu({
   showHeaderActions,
 }: PierToolsMenuProps) {
   const host = usePluginRuntime(override);
-  const ctx = { sessionId, cwd, deviceId, locale, theme };
+  const theme = usePluginTheme(overrideTheme);
+  const ctx = { sessionId, cwd, deviceId, locale, theme: theme ?? 'light' };
   useLayoutEffect(() => {
     if (!host) return;
     const detach = host.setSidePaneContext(ctx);
@@ -43,7 +45,7 @@ export function PierToolsMenu({
   if (!host) return null;
   const state = host.getSnapshot();
   const active = activeTabId ?? state.activeTabId;
-  const opened = new Set(openTabIds ?? state.openTabIds);
+  const opened = resolveOpenPluginTabs(host, { openTabIds, activeTabId });
   function open(key: string) {
     if (onToggleTab && (opened.has(key) || !onOpenTab)) onToggleTab(key);
     else if (onOpenTab) onOpenTab(key);
@@ -52,17 +54,20 @@ export function PierToolsMenu({
   return (
     <>
       {showHeaderActions && session && (
-        <PierPluginSlot
-          host={host}
-          name="session.header.actions"
-          context={{ session, isEn: locale === 'en' }}
-        />
+        <div className="pier-sp-header-actions" data-pier-theme={theme}>
+          <PierPluginSlot
+            host={host}
+            theme={theme}
+            name="session.header.actions"
+            context={{ session, isEn: locale === 'en' }}
+          />
+        </div>
       )}
       <ToolTriggers
         visible={host.visibleSidePaneTabs(ctx)}
         sessionId={sessionId}
         activeTabId={active}
-        openPluginKeys={opened}
+        openPluginTabs={opened}
         isEn={locale === 'en'}
         theme={theme}
         onOpenPluginTab={open}
@@ -75,7 +80,7 @@ function ToolTriggers({
   visible,
   sessionId,
   activeTabId,
-  openPluginKeys,
+  openPluginTabs,
   isEn,
   theme,
   onOpenPluginTab,
@@ -83,9 +88,9 @@ function ToolTriggers({
   visible: RegisteredSidePaneTab[];
   sessionId?: string;
   activeTabId?: string;
-  openPluginKeys: ReadonlySet<string>;
+  openPluginTabs: ReadonlyMap<string, RegisteredSidePaneTab>;
   isEn: boolean;
-  theme: 'light' | 'dark';
+  theme?: 'light' | 'dark';
   onOpenPluginTab(key: string): void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -135,7 +140,7 @@ function ToolTriggers({
 
   if (visible.length === 1) {
     const entry = visible[0];
-    const isOpen = openPluginKeys.has(entry.key);
+    const isOpen = openPluginTabs.has(entry.key);
     return (
       <button
         key={entry.key}
@@ -157,7 +162,7 @@ function ToolTriggers({
     );
   }
 
-  const openCount = visible.filter((entry) => openPluginKeys.has(entry.key)).length;
+  const openCount = openPluginTabs.size;
 
   return (
     <div className="pier-sp-tools-menu" data-pier-ui="" data-pier-theme={theme} ref={containerRef}>
@@ -212,7 +217,7 @@ function ToolTriggers({
           <div className="pier-sp-tools-list">
             {visible.map((entry) => {
               const sideEntryId = entry.key;
-              const isOpen = openPluginKeys.has(entry.key);
+              const isOpen = openPluginTabs.has(entry.key);
               const isActive = activeTabId === sideEntryId;
               return (
                 <button

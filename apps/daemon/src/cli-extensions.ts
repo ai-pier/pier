@@ -48,7 +48,7 @@ async function writeCliExtensionEntries(file: string, entries: readonly CliExten
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   const temp = file + '.' + randomBytes(6).toString('hex') + '.tmp';
   await writeFile(temp, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600 });
-  await chmod(temp, 0o600);
+  if (process.platform !== 'win32') await chmod(temp, 0o600);
   await rename(temp, file);
 }
 

@@ -105,7 +105,7 @@ Designed for high-concurrency workspaces on both desktop and mobile:
 
 ```mermaid
 flowchart LR
-  subgraph Devices["Origin Devices (macOS / Linux)"]
+  subgraph Devices["Origin Devices (macOS / Linux / Windows)"]
     R1["Codex CLI"]
     R2["Claude Code"]
     R3["Custom RuntimeExtension v1"]
@@ -173,9 +173,15 @@ Pier loads zero plugins by default and exposes 7 read or 16 read-write MCP tools
 
 ## Quick Start
 
-### 1. Start in 1 Minute — Local Mac/Linux or Remote SSH Devbox
+### 1. Start in 1 Minute — Local Mac, Linux, Windows or Remote SSH Devbox
 
 No repository clone, no manual `nvm` switching (works on **Node.js 18+**), and no memorized SSH port-forwarding flags.
+
+On **Windows x64 or arm64**, open Windows PowerShell 5.1 or later. The [Windows installer](./packages/setup/README.md#windows) can prepare Node automatically.
+
+```powershell
+irm https://raw.githubusercontent.com/ai-pier/pier/main/packages/setup/install.ps1 | iex
+```
 
 **Option A — Paste to Your Agent (Recommended)**
 
@@ -265,16 +271,16 @@ See [examples/README.md](./examples/README.md) for how to run each script agains
 
 ## Packages (`@ai-pier/*`)
 
-| Package              | Role                                                                                                                                                    | Docs                                                             |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `@ai-pier/cli`       | CLI (`pier`), Fastify HTTP/SSE/WSS daemon, SQLite journal, MCP server, and bundled Web showcase                                                         | [apps/daemon/README.md](./apps/daemon/README.md)                 |
-| `@ai-pier/hub`       | Embeddable multi-user Hub server (`createPierHub`) with pluggable `HubAuthPolicy`, direct device enrollment, capability grants, and `onEvent` hooks     | [packages/hub/README.md](./packages/hub/README.md)               |
-| `@ai-pier/core`      | Session, message, event, share, and `RuntimeExtension` v1 contracts; headless timeline & live reducers                                                  | [docs/architecture.md](./docs/architecture.md)                   |
-| `@ai-pier/sdk`       | Typed HTTP/SSE client, local auth helper (`/local`), MCP config builder, and framework-agnostic TanStack lifecycle (`/lifecycle`)                       | [packages/sdk/README.md](./packages/sdk/README.md)               |
-| `@ai-pier/react`     | Embeddable React 19 `MessageFlow`, `RunningBar`, `TurnImages`, `CardHost`, and QuickJS `HtmlPreview`                                                    | [packages/react/README.md](./packages/react/README.md)           |
-| `@ai-pier/vue`       | Embeddable Vue 3 (`>= 3.3.8`) `MessageFlow`, `MessageBlock`, scoped slots, custom card registry, and `HtmlPreview`                                      | [packages/vue/README.md](./packages/vue/README.md)               |
-| `@ai-pier/setup`     | Zero-dependency one-command installer (`npx -y @ai-pier/setup` / `install.sh`, Node 18+, auto Node 24, runtimes, plugins & SSH detection)               | [packages/setup/README.md](./packages/setup/README.md)           |
-| `@ai-pier/runtime-*` | Standalone runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App) in [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions) | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md) |
+| Package              | Role                                                                                                                                                      | Docs                                                             |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `@ai-pier/cli`       | CLI (`pier`), Fastify HTTP/SSE/WSS daemon, SQLite journal, MCP server, and bundled Web showcase                                                           | [apps/daemon/README.md](./apps/daemon/README.md)                 |
+| `@ai-pier/hub`       | Embeddable multi-user Hub server (`createPierHub`) with pluggable `HubAuthPolicy`, direct device enrollment, capability grants, and `onEvent` hooks       | [packages/hub/README.md](./packages/hub/README.md)               |
+| `@ai-pier/core`      | Session, message, event, share, and `RuntimeExtension` v1 contracts; headless timeline & live reducers                                                    | [docs/architecture.md](./docs/architecture.md)                   |
+| `@ai-pier/sdk`       | Typed HTTP/SSE client, local auth helper (`/local`), MCP config builder, and framework-agnostic TanStack lifecycle (`/lifecycle`)                         | [packages/sdk/README.md](./packages/sdk/README.md)               |
+| `@ai-pier/react`     | Embeddable React 19 `MessageFlow`, `RunningBar`, `TurnImages`, `CardHost`, and QuickJS `HtmlPreview`                                                      | [packages/react/README.md](./packages/react/README.md)           |
+| `@ai-pier/vue`       | Embeddable Vue 3 (`>= 3.3.8`) `MessageFlow`, `MessageBlock`, scoped slots, custom card registry, and `HtmlPreview`                                        | [packages/vue/README.md](./packages/vue/README.md)               |
+| `@ai-pier/setup`     | Zero-dependency one-command installer (`npx -y @ai-pier/setup` / `install.sh` / `install.ps1`, Node 18+, auto Node 24, runtimes, plugins & SSH detection) | [packages/setup/README.md](./packages/setup/README.md)           |
+| `@ai-pier/runtime-*` | Standalone runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App) in [`ai-pier/runtime-extensions`](https://github.com/ai-pier/runtime-extensions)   | [docs/runtime-extensions.en.md](./docs/runtime-extensions.en.md) |
 
 ### Official Plugins (`@ai-pier/plugin-*`, 10 Built-In Aliases)
 
@@ -284,18 +290,18 @@ Install all 10 official `PierPlugin v1` packages in one line (or pick any subset
 pier plugin add matters terminal preview files git screen cron usage notify sync
 ```
 
-| Alias      | Package                    | Capabilities, CLI, MCP / Skill & Cross-Device Support                                                                                                                                                                                                                         | Docs                                                       |
-| ---------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `matters`  | `@ai-pier/plugin-matters`  | Recursive Matters, ancestor-inherited shared memory, managed review/acceptance, zero-friction bootstrap (`pier matter start` / `matter_bootstrap`), Coordinators tab, and thread-top escalation decision cards (`pier matter`, 10 `matter_*` MCP tools)                       | [plugins/matters/README.md](./plugins/matters/README.md)   |
-| `terminal` | `@ai-pier/plugin-terminal` | `xterm.js` local & cross-device interactive PTY terminal (`node()` + outbound `openDeviceStream` + `appendComposerContext`, `pier terminal`)                                                                                                                                  | [plugins/terminal/README.md](./plugins/terminal/README.md) |
-| `preview`  | `@ai-pier/plugin-preview`  | Local & cross-device Dev Server headless Chromium preview (loopback-only anti-SSRF) + Pick Element / Attach Screenshot to composer (`pier preview`, 5 `preview_*` MCP tools)                                                                                                  | [plugins/preview/README.md](./plugins/preview/README.md)   |
-| `files`    | `@ai-pier/plugin-files`    | Cross-device workspace file explorer, search & safe text editor (`realpath` sandbox + optimistic locking, `pier files`, read-only `files_*` MCP, `ai-pier-files` Skill)                                                                                                       | [plugins/files/README.md](./plugins/files/README.md)       |
-| `git`      | `@ai-pier/plugin-git`      | Cross-device Git Diff review, line comments appended to composer drafts & local commit (`pier git`, read-only `git_*` MCP, `pier-git` Skill; auto-hides outside Git repos via `watchVisibility`)                                                                              | [plugins/git/README.md](./plugins/git/README.md)           |
-| `screen`   | `@ai-pier/plugin-screen`   | Cross-device read-only / interactive remote desktop (VNC over outbound WSS, RFB 3.3/3.7/3.8, loopback-only anti-SSRF, server-enforced View-Only filter, screenshot to composer, `pier screen`, `pier-screen` Skill)                                                           | [plugins/screen/README.md](./plugins/screen/README.md)     |
-| `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron (IANA timezone/DST) & one-shot automation scheduler with SQLite persistence & reentrancy lock; wakes existing or spawns new sessions (`pier cron`, 6 `cron_*` MCP tools, `pier-cron` Skill, primary rail view)                                                   | [plugins/cron/README.md](./plugins/cron/README.md)         |
-| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device federated Token usage analytics (`pier usage`, read-only `usage_*` MCP, left-rail **More** & `⌘K`, embeddable `@ai-pier/plugin-usage/ui` React & `@ai-pier/plugin-usage/vue` Vue dashboards)                                                     | [plugins/usage/README.md](./plugins/usage/README.md)       |
-| `notify`   | `@ai-pier/plugin-notify`   | Anti-disturbance proactive notifications & mobile decision loop (PWA Web Push + Feishu WSClient interactive cards for approvals, questions, Matter escalations & long turns, in-view presence silencing, `pier notify`, read-only `notify_status` MCP)                        | [plugins/notify/README.md](./plugins/notify/README.md)     |
-| `sync`     | `@ai-pier/plugin-sync`     | Cross-device bidirectional sync for memories, skills, rules & typed MCP configs (Hub canonical store + optional private Git one-way backup, 3-way merge, dry-run/conflicts, zero-pollution surgical writers & lossless rollback, `pier sync`, 2 read-only `sync_*` MCP tools) | [plugins/sync/README.md](./plugins/sync/README.md)         |
+| Alias      | Package                    | Capabilities, CLI, MCP / Skill & Cross-Device Support                                                                                                                                                                                                                                  | Docs                                                       |
+| ---------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `matters`  | `@ai-pier/plugin-matters`  | Recursive Matters, ancestor-inherited shared memory, managed review/acceptance, zero-friction bootstrap (`pier matter start` / `matter_bootstrap`), Coordinators tab, and thread-top escalation decision cards (`pier matter`, 10 `matter_*` MCP tools)                                | [plugins/matters/README.md](./plugins/matters/README.md)   |
+| `terminal` | `@ai-pier/plugin-terminal` | `xterm.js` local & cross-device interactive PTY terminal (`node()` + outbound `openDeviceStream` + `appendComposerContext`, `pier terminal`)                                                                                                                                           | [plugins/terminal/README.md](./plugins/terminal/README.md) |
+| `preview`  | `@ai-pier/plugin-preview`  | Local & cross-device Dev Server headless Chromium preview (loopback-only anti-SSRF) + Pick Element / Attach Screenshot to composer (`pier preview`, 5 `preview_*` MCP tools)                                                                                                           | [plugins/preview/README.md](./plugins/preview/README.md)   |
+| `files`    | `@ai-pier/plugin-files`    | Cross-device workspace file explorer, search & safe text editor (`realpath` sandbox + optimistic locking, `pier files`, read-only `files_*` MCP, `ai-pier-files` Skill)                                                                                                                | [plugins/files/README.md](./plugins/files/README.md)       |
+| `git`      | `@ai-pier/plugin-git`      | Cross-device Git Diff review, line comments appended to composer drafts & local commit (`pier git`, read-only `git_*` MCP, `pier-git` Skill; auto-hides outside Git repos via `watchVisibility`)                                                                                       | [plugins/git/README.md](./plugins/git/README.md)           |
+| `screen`   | `@ai-pier/plugin-screen`   | Cross-device read-only / interactive remote desktop (VNC over outbound WSS, RFB 3.3/3.7/3.8, loopback-only anti-SSRF, server-enforced View-Only filter, screenshot to composer, `pier screen`, `pier-screen` Skill)                                                                    | [plugins/screen/README.md](./plugins/screen/README.md)     |
+| `cron`     | `@ai-pier/plugin-cron`     | 5-field Cron (IANA timezone/DST) & one-shot automation scheduler with SQLite persistence & reentrancy lock; wakes existing or spawns new sessions (`pier cron`, 6 `cron_*` MCP tools, `pier-cron` Skill, primary rail view)                                                            | [plugins/cron/README.md](./plugins/cron/README.md)         |
+| `usage`    | `@ai-pier/plugin-usage`    | Multi-channel & cross-device federated Token usage analytics (`pier usage`, read-only `usage_*` MCP, left-rail **More** & `⌘K`, embeddable `@ai-pier/plugin-usage/ui` React & `@ai-pier/plugin-usage/vue` Vue dashboards)                                                              | [plugins/usage/README.md](./plugins/usage/README.md)       |
+| `notify`   | `@ai-pier/plugin-notify`   | Anti-disturbance proactive notifications & mobile decision loop (PWA Web Push + Feishu WSClient interactive cards for approvals, questions, Matter escalations & coordinator/standalone terminal replies, app-wide Pier focus silencing, `pier notify`, read-only `notify_status` MCP) | [plugins/notify/README.md](./plugins/notify/README.md)     |
+| `sync`     | `@ai-pier/plugin-sync`     | Cross-device bidirectional sync for memories, skills, rules & typed MCP configs (Hub canonical store + optional private Git one-way backup, 3-way merge, dry-run/conflicts, zero-pollution surgical writers & lossless rollback, `pier sync`, 2 read-only `sync_*` MCP tools)          | [plugins/sync/README.md](./plugins/sync/README.md)         |
 
 ---
 

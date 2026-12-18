@@ -7,6 +7,7 @@ import {
   resolveUsageClient,
   type UsageClientLike,
   type UsageLocale,
+  type UsageTheme,
 } from './format.ts';
 
 export interface PierUsageBadgeProps {
@@ -16,6 +17,8 @@ export interface PierUsageBadgeProps {
   fetch?: typeof fetch;
   sessionId: string;
   locale?: UsageLocale;
+  theme?: UsageTheme;
+  'data-pier-theme'?: UsageTheme;
   refreshKey?: number | string;
   className?: string;
   onClick?: () => void;
@@ -28,6 +31,8 @@ export function PierUsageBadge({
   fetch: customFetch,
   sessionId,
   locale = 'zh',
+  theme,
+  'data-pier-theme': dataTheme,
   refreshKey,
   className,
   onClick,
@@ -73,6 +78,8 @@ export function PierUsageBadge({
     <button
       type="button"
       className={`pier-usage-badge${className ? ` ${className}` : ''}`}
+      data-pier-ui={theme || dataTheme ? '' : undefined}
+      data-pier-theme={theme ?? dataTheme}
       data-testid="pier-usage-badge"
       title={tooltip}
       aria-label={tooltip}

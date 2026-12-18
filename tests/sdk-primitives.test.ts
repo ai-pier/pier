@@ -897,6 +897,19 @@ test(
     await matterPanel.getByTestId('pier-matter-create-submit').click();
     await log.filter({ hasText: 'matter-created:Release Follow-up' }).waitFor();
 
+    // The embedded composer belongs to its host, even on a narrow touch screen.
+    assert.equal(await input.evaluate((el) => getComputedStyle(el).fontSize), '13px');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addStyleTag({ content: '.dlg-embed { height: 400px; box-sizing: border-box; }' });
+    await input.focus();
+    await page.evaluate(() => {
+      const viewport = window.visualViewport!;
+      Object.defineProperty(viewport, 'height', { value: 524 });
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    assert.equal(await input.evaluate((el) => getComputedStyle(el).fontSize), '16px');
+    assert.equal(await embed.evaluate((el) => el.getBoundingClientRect().height), 400);
+
     assert.deepEqual(reactErrors, [], 'React page should have zero console/page errors');
     await page.close();
 

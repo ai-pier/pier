@@ -281,7 +281,11 @@ export function registerCli(ctx: PierPluginCliContext) {
     .addOption(new Option('--text <text>', '首条指令，默认使用目标').conflicts('stdin'))
     .option('--stdin', '从标准输入读取首条指令')
     .option('--acceptance <text>', '验收标准')
-    .option('--supervisor <sessionId>', '回调主控会话 ID')
+    .option(
+      '--supervisor <sessionId>',
+      '回调主控会话 ID（省略时自动绑定已绑定 PIER_SESSION_ID 或事项唯一主控）',
+    )
+    .option('--no-delegate', '仅派发事项成员会话，不自动建立托管回调')
     .addOption(
       new Option('--role <role>', '子会话角色').choices([...matterSessionRoles]).default('member'),
     )
@@ -312,6 +316,7 @@ export function registerCli(ctx: PierPluginCliContext) {
           stdin?: boolean;
           acceptance?: string;
           supervisor?: string;
+          delegate?: boolean;
           role: MatterSessionRole;
           device?: string;
           mcp?: PierMcpAccess;
@@ -324,14 +329,19 @@ export function registerCli(ctx: PierPluginCliContext) {
           throw new InvalidArgumentError('无效的通道 ID');
         const requestId = opts.requestId ?? randomUUID();
         const text = opts.stdin ? await readText(process.stdin) : (opts.text ?? opts.goal);
+        const noDelegate = opts.delegate === false;
+        const supervisorSessionId = noDelegate
+          ? undefined
+          : (opts.supervisor ?? (process.env.PIER_SESSION_ID?.trim() || undefined));
         console.error('operationId=' + requestId);
         const { receipt } = await client().dispatchMatterSession({
           matterId,
           goal: opts.goal,
           agent: opts.agent,
-          cwd: opts.cwd ?? (opts.supervisor ? undefined : process.cwd()),
+          cwd: opts.cwd ?? (noDelegate ? process.cwd() : undefined),
           text,
-          supervisorSessionId: opts.supervisor,
+          ...(supervisorSessionId && { supervisorSessionId }),
+          ...(noDelegate && { delegate: false }),
           childRole: opts.role,
           deviceId: opts.device,
           settings: { provider, model, effort, permissionMode },

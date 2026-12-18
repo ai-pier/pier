@@ -24,6 +24,9 @@ export function initializeMattersSchema(db: DatabaseSync) {
       display_path TEXT NOT NULL, added_at TEXT NOT NULL, added_by_request_id TEXT,
       PRIMARY KEY(matter_id,root_key));
     CREATE INDEX IF NOT EXISTS matter_root_lookup ON matter_project_roots(root_key);
+    CREATE TABLE IF NOT EXISTS matter_intake_roots (
+      request_id TEXT NOT NULL, matter_id TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+      root_key TEXT NOT NULL, PRIMARY KEY(request_id, root_key));
     CREATE TABLE IF NOT EXISTS matter_intake_records (
       request_id TEXT PRIMARY KEY, session_id TEXT UNIQUE, cwd TEXT NOT NULL, root_key TEXT,
       granularity TEXT NOT NULL, decision TEXT, pending_json TEXT, target_matter_id TEXT,
@@ -31,7 +34,7 @@ export function initializeMattersSchema(db: DatabaseSync) {
       created_delegation_id TEXT, suggestion_json TEXT, suggestion_shown_at TEXT,
       suggestion_dismissed_at TEXT, undone_at TEXT, locked_standalone INTEGER NOT NULL DEFAULT 0,
       input_rev INTEGER NOT NULL DEFAULT 0, manual_override INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      pending_wakeup_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS matter_intake_interruptions (
       session_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS matter_memory (
@@ -74,6 +77,11 @@ export function initializeMattersSchema(db: DatabaseSync) {
   `);
   try {
     db.exec('ALTER TABLE matter_project_roots ADD COLUMN added_by_request_id TEXT');
+  } catch {
+    // Column already exists on fresh or migrated databases.
+  }
+  try {
+    db.exec('ALTER TABLE matter_intake_records ADD COLUMN pending_wakeup_json TEXT');
   } catch {
     // Column already exists on fresh or migrated databases.
   }

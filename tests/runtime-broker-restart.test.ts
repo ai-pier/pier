@@ -1124,18 +1124,32 @@ export default {
     await rm(delayFlag, { force: true });
     await cli({}, 'disconnect', '--stop', '--stop-runtimes');
 
-    // 5. Detached message reconciliation emits onHumanSendLifecycle (including pre-ready buffer)
-    //    while non-message operations (e.g. approval) do not.
+    // 5. Detached human message reconciliation emits onHumanSendLifecycle (including pre-ready
+    //    buffer) with delivery mode, while non-human messages and approvals do not.
     const recDir = await mkdtemp(join(tmpdir(), 'pier-reconcile-human-'));
     t.after(() => rm(recDir, { recursive: true, force: true }));
     const recJournal = new SendJournal(recDir);
     const msgReq = crypto.randomUUID();
+    const agentMsgReq = crypto.randomUUID();
     const approvalReq = crypto.randomUUID();
     await assert.rejects(
       recJournal.dispatch(
         'guard-rt.guard-src.s1',
         'detached hello',
         msgReq,
+        async () => {
+          recJournal.savePendingOperationSecurity(msgReq, { humanSend: { delivery: 'steer' } });
+          throw new BrokerDetachedError();
+        },
+        { cwd: recDir, kind: 'message', settings: { permissionMode: 'full-access' } },
+      ),
+      { code: 'delivery_unknown' },
+    );
+    await assert.rejects(
+      recJournal.dispatch(
+        'guard-rt.guard-src.s1',
+        'agent message',
+        agentMsgReq,
         async () => {
           throw new BrokerDetachedError();
         },
@@ -1179,6 +1193,11 @@ export default {
       { notifyPendingCreated: true },
     );
     recJournal.reconcileOperation(
+      agentMsgReq,
+      { state: 'completed', receipt: { nativeId: 's1', turnId: 't-agent' } },
+      { notifyPendingCreated: true },
+    );
+    recJournal.reconcileOperation(
       approvalReq,
       { state: 'completed', receipt: { nativeId: 's1' } },
       { notifyPendingCreated: true },
@@ -1190,8 +1209,15 @@ export default {
         sessionId: 'guard-rt.guard-src.s1',
         requestId: msgReq,
         phase: 'delivered',
+        delivery: 'steer',
         receipt: { nativeId: 's1', turnId: 't-detached' },
       },
     ]);
+    const verifyJournal = new SendJournal(recDir);
+    try {
+      assert.equal(verifyJournal.sessionPermissionMode('guard-rt.guard-src.s1'), 'full-access');
+    } finally {
+      verifyJournal.close();
+    }
   },
 );

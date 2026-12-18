@@ -2,13 +2,16 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline/promises';
 import { openLocalPier } from '@ai-pier/sdk/local';
+import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
 
 export async function launchWorkspace(entry: string, open?: () => Promise<void>) {
   const shutdown = new AbortController();
   const server = spawn(process.execPath, [entry, 'serve'], {
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    windowsHide: true,
     detached: process.platform !== 'win32',
   });
+  let shutdownKey: string | undefined;
   const stopped = new Promise<number | null>((resolve) => server.once('close', resolve));
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
   const stop = () => shutdown.abort();
@@ -23,6 +26,8 @@ export async function launchWorkspace(entry: string, open?: () => Promise<void>)
       }),
     ]);
     if (ready?.type !== 'pier.ready') throw new Error('未收到 Pier 服务就绪确认。');
+    if (process.platform === 'win32')
+      shutdownKey = windowsDaemon.parse({ ...ready, pid: server.pid }).shutdownKey;
     if (ready.canJoin) {
       const prompt = createInterface({ input: process.stdin, output: process.stderr });
       const closePrompt = () => prompt.close();
@@ -56,7 +61,10 @@ export async function launchWorkspace(entry: string, open?: () => Promise<void>)
   } catch (error) {
     if (!shutdown.signal.aborted) throw error;
   } finally {
-    if (server.exitCode === null && server.signalCode === null) server.kill('SIGTERM');
+    if (server.exitCode === null && server.signalCode === null) {
+      if (shutdownKey) await requestWindowsShutdown(shutdownKey);
+      else server.kill('SIGTERM');
+    }
     await stopped;
     for (const signal of signals) process.removeListener(signal, stop);
   }

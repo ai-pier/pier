@@ -72,6 +72,7 @@ export interface PierWatchOptions {
   session?: string;
   after?: number;
   onConnection?: ObservationHook<PierConnection>;
+  onMaintenance?: PierSubscriptionOptions['onMaintenance'];
   onObservation?: ObservationHook<PierObservation>;
   /** Keep notifications observable while choosing which cursorless hints trigger an immediate read. */
   refreshTransient?: (event: PierObservation) => boolean;
@@ -355,6 +356,9 @@ export function createPierLifecycle<Snapshot, Catalog>(
       {
         session,
         after,
+        onMaintenance: (notice) => {
+          if (!disposed) settings.onMaintenance?.(notice);
+        },
         onCatalog: () => {
           if (disposed || !source.list) return;
           catalog = true;

@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useRef } from 'react';
+import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   agentName,
@@ -16,6 +16,25 @@ import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
 import { useRowMenu } from './RowMenu.tsx';
 import type { PierSessionSidebarProps } from './types.ts';
+
+const STANDALONE_COLLAPSED_KEY = 'ai-pier.sidebar.standalone-collapsed.v1';
+
+function readStandaloneCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(STANDALONE_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStandaloneCollapsed(collapsed: boolean) {
+  try {
+    if (collapsed) window.localStorage.setItem(STANDALONE_COLLAPSED_KEY, '1');
+    else window.localStorage.removeItem(STANDALONE_COLLAPSED_KEY);
+  } catch {
+    /* Ignore restricted storage environments. */
+  }
+}
 
 type TreeContext = Omit<PierWebSlotContexts['sidebar.top'], 'mountSessionRow'>;
 
@@ -70,6 +89,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     selectedSessionId: selected,
     footerExtra,
     allowRename = true,
+    allowArchive = true,
     showPluginOverlays = true,
   } = props;
   const isEn = locale === 'en';
@@ -81,9 +101,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     loading,
     failure,
     attentionError,
+    archiveError,
+    archivingIds,
     dismissals,
     dismiss: onDismissAttention,
     restore: onRestoreAttention,
+    archive: onArchiveSession,
   } = data;
   const model = useSidebarModel(props, data, host);
   const {
@@ -94,11 +117,11 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     filtered,
     partition,
     partitioned,
-    standaloneFiltered,
+    standaloneActive,
+    archivedItems,
     groups,
     shown,
     setShown,
-    hasMore,
     dismissedCount,
     dismissibleInAttention,
   } = model;
@@ -114,11 +137,64 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     dismissals,
     onDismissAttention,
     onRenameSession: allowRename ? (s) => setRenameId(s.id) : undefined,
+    onArchiveSession:
+      allowArchive && onArchiveSession
+        ? (s, archived) => void onArchiveSession(s.id, archived)
+        : undefined,
+    archivingIds,
   };
-  function renderSessionItem(s: Session) {
-    return <SessionRow key={s.id} options={{ session: s }} context={rows} />;
+  function renderSessionItem(s: Session, muted = false) {
+    return (
+      <SessionRow
+        key={s.id}
+        options={{ session: s, ...(muted && { muted: true }) }}
+        context={rows}
+      />
+    );
   }
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [standaloneCollapsed, setStandaloneCollapsed] = useState(readStandaloneCollapsed);
+  const [standaloneFilterCollapsed, setStandaloneFilterCollapsed] = useState<boolean>();
+  useEffect(() => {
+    if (!hasActiveFilter) setStandaloneFilterCollapsed(undefined);
+  }, [hasActiveFilter]);
+  const standaloneCollapsedEffective = hasActiveFilter
+    ? (standaloneFilterCollapsed ?? false)
+    : standaloneCollapsed;
+  function toggleStandalone() {
+    if (hasActiveFilter) {
+      setStandaloneFilterCollapsed((prev) => !(prev ?? false));
+      return;
+    }
+    setStandaloneCollapsed((prev) => {
+      const next = !prev;
+      writeStandaloneCollapsed(next);
+      return next;
+    });
+  }
+  const hasSearchQuery = Boolean(search.trim());
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [archivedSearchExpanded, setArchivedSearchExpanded] = useState<boolean>();
+  useEffect(() => {
+    if (!hasSearchQuery) setArchivedSearchExpanded(undefined);
+  }, [hasSearchQuery]);
+  const archivedExpandedEffective = hasSearchQuery
+    ? (archivedSearchExpanded ?? true)
+    : archivedExpanded;
+  function toggleArchived() {
+    if (hasSearchQuery) {
+      setArchivedSearchExpanded((prev) => !(prev ?? true));
+      return;
+    }
+    setArchivedExpanded((prev) => !prev);
+  }
+  const hasMore = partitioned
+    ? !partition.suppressStandalone &&
+      !standaloneCollapsedEffective &&
+      standaloneActive.length > shown
+    : groupMode === 'none'
+      ? Boolean(groups[0] && groups[0].items.length > shown)
+      : groups.some((g) => !collapsedGroups[g.key] && g.items.length > shown);
 
   return (
     <aside
@@ -145,6 +221,11 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
         {attentionError && (
           <p role="alert" className="problem" data-testid="attention-error">
             {attentionError}
+          </p>
+        )}
+        {archiveError && (
+          <p role="alert" className="problem" data-testid="archive-error">
+            {archiveError}
           </p>
         )}
         {triage === 'attention' && dismissibleInAttention.length > 0 && onDismissAttention && (
@@ -221,18 +302,32 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
         )}
         {partitioned ? (
           <>
-            {!partition.suppressStandalone && standaloneFiltered.length > 0 && (
+            {!partition.suppressStandalone && standaloneActive.length > 0 && (
               <section
                 className="standalone-zone"
                 aria-label={isEn ? 'Standalone sessions' : '独立会话'}
               >
-                <div className="session-section-divider">
-                  <span>{isEn ? 'Standalone Sessions' : '独立会话'}</span>
-                  <small>{standaloneFiltered.length}</small>
-                </div>
-                <ul className="session-list">
-                  {standaloneFiltered.slice(0, shown).map((s) => renderSessionItem(s))}
-                </ul>
+                <button
+                  type="button"
+                  className="session-section-toggle"
+                  data-testid="standalone-section-toggle"
+                  aria-expanded={!standaloneCollapsedEffective}
+                  onClick={toggleStandalone}
+                >
+                  <span className="session-section-toggle-label">
+                    <span>{isEn ? 'Standalone Sessions' : '独立会话'}</span>
+                    <small className="session-group-count">{standaloneActive.length}</small>
+                  </span>
+                  <Icon
+                    name={standaloneCollapsedEffective ? 'chevronRight' : 'chevronDown'}
+                    size={12}
+                  />
+                </button>
+                {!standaloneCollapsedEffective && (
+                  <ul className="session-list">
+                    {standaloneActive.slice(0, shown).map((s) => renderSessionItem(s))}
+                  </ul>
+                )}
               </section>
             )}
           </>
@@ -281,6 +376,34 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           <button type="button" className="more" onClick={() => setShown(shown + 100)}>
             {isEn ? 'Show more sessions' : '显示更多会话'}
           </button>
+        )}
+
+        {archivedItems.length > 0 && (
+          <section
+            className="archived-zone"
+            data-testid="archived-zone"
+            aria-label={isEn ? 'Archived sessions' : '已归档'}
+          >
+            <button
+              type="button"
+              className="session-section-toggle archived-section-toggle"
+              data-testid="archived-section-toggle"
+              aria-expanded={archivedExpandedEffective}
+              onClick={toggleArchived}
+            >
+              <span className="session-section-toggle-label">
+                <Icon name="archive" size={12} />
+                <span>{isEn ? 'Archived' : '已归档'}</span>
+                <small className="session-group-count">{archivedItems.length}</small>
+              </span>
+              <Icon name={archivedExpandedEffective ? 'chevronDown' : 'chevronRight'} size={12} />
+            </button>
+            {archivedExpandedEffective && (
+              <ul className="session-list">
+                {archivedItems.map((s) => renderSessionItem(s, true))}
+              </ul>
+            )}
+          </section>
         )}
 
         {triage === 'attention' && dismissedCount > 0 && onRestoreAttention && (

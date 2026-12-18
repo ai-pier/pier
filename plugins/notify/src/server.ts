@@ -24,7 +24,6 @@ import { NotifyStore } from './store.ts';
 
 export interface NotifyPluginOptions {
   now?: () => number;
-  defaultLongTurnThresholdMs?: number;
   presenceTtlMs?: number;
   vapidSubject?: string;
   extraTrustedPushHosts?: readonly string[];
@@ -46,10 +45,7 @@ export async function registerNotifyServer(
   host: PierPluginServerHost,
   options: NotifyPluginOptions = {},
 ): Promise<NotifyRuntimeHandle> {
-  const store = new NotifyStore(host.stateDir, {
-    now: options.now,
-    defaultLongTurnThresholdMs: options.defaultLongTurnThresholdMs,
-  });
+  const store = new NotifyStore(host.stateDir, { now: options.now });
   const presence = new PresenceTracker({
     ttlMs: options.presenceTtlMs,
     now: options.now,
@@ -66,6 +62,7 @@ export async function registerNotifyServer(
     store,
     presence,
     channels: [webPush, feishu],
+    now: options.now,
   });
 
   async function requireAuthorized(
@@ -267,9 +264,9 @@ export async function registerNotifyServer(
         const { ownerKey } = await requireAuthorized(req, 'write', 'notify_presence');
         const parsed = presenceInputSchema.safeParse(req.body);
         if (!parsed.success) {
-          throw new PierError('invalid_request', '在看状态上报参数无效。', 400);
+          throw new PierError('invalid_request', '在场状态上报参数无效。', 400);
         }
-        presence.update(ownerKey, parsed.data.tabId, parsed.data.sessionId, parsed.data.active);
+        presence.update(ownerKey, parsed.data.tabId, parsed.data.active);
         return { ok: true };
       });
 

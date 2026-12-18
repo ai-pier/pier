@@ -1,0 +1,345 @@
+/* ==========================================================================
+   Console Workspace Shell (Sidebar + Thread)
+   ========================================================================== */
+.shell {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.quiet-select {
+  height: 24px;
+  max-width: 112px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: right;
+  text-align-last: right;
+  cursor: pointer;
+}
+
+.quiet-select:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.demo-controls {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.demo-controls summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.demo-controls-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.demo-controls-buttons .text-button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.demo-controls p {
+  margin: 5px 0 0;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.empty {
+  margin: 28px 12px;
+  text-align: center;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+/* ==========================================================================
+   Thread Canvas (Clean, Spacious, Single Header)
+   ========================================================================== */
+.thread {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  position: relative;
+}
+
+.connection-note.maintenance-note {
+  position: fixed;
+  z-index: 1100;
+  top: max(8px, env(safe-area-inset-top));
+  inset-inline: 12px;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  overflow-wrap: anywhere;
+  border: 1px solid var(--tone-attention-border);
+  border-radius: var(--radius-sm);
+  pointer-events: none;
+}
+
+.connection-note {
+  margin: 0;
+  padding: 6px 16px;
+  font-size: 12px;
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  border-bottom: 1px solid var(--tone-attention-border);
+  text-align: center;
+}
+
+.thread-head {
+  height: 52px;
+  min-height: 52px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+  position: relative;
+  z-index: 12;
+  container-type: inline-size;
+  container-name: thread-head;
+}
+
+.shell.has-side-pane .thread-head {
+  padding: 0 12px;
+  gap: 8px;
+}
+
+.thread-head .back {
+  display: none;
+}
+
+.thread-head-identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 112px;
+  flex: 1 1 140px;
+  overflow: hidden;
+}
+
+.thread-head-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.thread-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 68px;
+  flex: 0 1 auto;
+}
+
+.thread-head-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.thread-dismiss-btn {
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (hover: hover) {
+  .thread-dismiss-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--ink-primary);
+  }
+}
+
+.thread-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.thread-head-actions .icon-button {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+@container thread-head (max-width: 720px) {
+  .thread-head-identity .device-badge:not([data-remote]),
+  .thread-head-identity .meta-sep-local-device {
+    display: none;
+  }
+}
+
+@container thread-head (max-width: 560px) {
+  .thread-head-identity {
+    min-width: 96px;
+    flex-basis: 110px;
+  }
+  .thread-head-meta .collaboration-badge {
+    display: none;
+  }
+  .thread-head-actions {
+    gap: 2px;
+  }
+  .thread-head-actions .icon-button {
+    width: 26px;
+    height: 26px;
+  }
+  .thread-head-actions .thread-action-mesh {
+    display: none;
+  }
+  .thread-head .head-menu {
+    position: static;
+  }
+  .thread-head .head-menu > nav,
+  .thread-head .head-menu > dl {
+    left: 10px;
+    right: 10px;
+    top: calc(100% + 4px);
+    width: auto;
+    max-width: calc(100% - 20px);
+    max-height: min(65dvh, calc(100dvh - 140px));
+  }
+}
+
+@container thread-head (max-width: 440px) {
+  .thread-head-meta {
+    display: none;
+  }
+  .thread-head-actions .pier-sp-tools-label {
+    display: none;
+  }
+}
+
+.head-menu {
+  position: relative;
+}
+
+.head-menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.head-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.head-menu > nav,
+.head-menu > dl {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  width: min(330px, 85vw);
+  max-height: 60dvh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-md);
+}
+
+.head-menu > nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.head-menu > nav button {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  text-align: left;
+  font-size: 12.5px;
+}
+
+.head-menu > nav button:hover {
+  background: var(--bg-hover);
+}
+
+.head-menu > nav small {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-faint);
+  flex-shrink: 0;
+}
+
+.head-menu > nav span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.head-menu > dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 7px 14px;
+  font-size: 12px;
+  padding: 12px 14px;
+}
+
+.head-menu dt {
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.head-menu dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.head-menu dd code {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+}

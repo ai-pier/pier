@@ -9,7 +9,7 @@ export async function groupingWeb(t: TestContext) {
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
   });
   t.after(() => browser.close());
-  const page = await browser.newPage({ locale: 'zh-CN' });
+  const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1280, height: 860 } });
   page.setDefaultTimeout(9_000);
   const errors: string[] = [];
   page.on('pageerror', (err) => errors.push(err.message));
@@ -17,8 +17,10 @@ export async function groupingWeb(t: TestContext) {
 
   const home = page.getByTestId('home-composer');
   const scope = home.getByTestId('mn-home-scope-pill');
+  const composer = page.locator('.composer');
   const banner = page.getByTestId('mn-thread-banner');
-  const prompt = page.getByTestId('mn-intake');
+  const prompt = composer.getByTestId('mn-intake');
+  const undoBar = composer.getByTestId('mn-intake-undo');
   const transcript = page.getByTestId('transcript');
 
   async function submit(text: string, mode: 'auto' | 'standalone') {
@@ -55,7 +57,13 @@ export async function groupingWeb(t: TestContext) {
   await page.getByTestId('sidebar-new-chat').click();
   const lead = await submit('开发导出功能', 'auto');
   await route(lead, { decision: 'create_matter', title: '报表项目' });
-  await banner.getByText('已新建事项「报表项目」').waitFor();
+
+  // ThreadBanner keeps persistent matter identity only; undo card lives in composer.top.
+  await banner.getByText('报表项目', { exact: true }).waitFor();
+  await banner.getByText('主控', { exact: true }).waitFor();
+  assert.equal(await banner.getByRole('button', { name: /撤销/ }).count(), 0);
+  await undoBar.getByText('已新建事项「报表项目」').waitFor();
+  await undoBar.getByRole('button', { name: '撤销归组', exact: true }).waitFor();
   const { id: matterId } = (await f.call('GET', '/workspace')).matters[0];
 
   // Verify linked directories against the live project roots before and after re-opening.
@@ -87,8 +95,10 @@ export async function groupingWeb(t: TestContext) {
   await route(duplicate, { decision: 'duplicate_in_progress', duplicateSessionId: lead, matterId });
   await open(duplicate);
   await prompt.getByText('这项工作似乎已在进行').waitFor();
+  await prompt.getByText('也可直接在下方对话回复决定').waitFor();
+  assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
   await prompt.getByRole('button', { name: '查看已有会话' }).click();
-  await banner.getByText('已新建事项「报表项目」').waitFor();
+  await banner.getByText('报表项目', { exact: true }).waitFor();
   await open(duplicate);
   await prompt.getByRole('button', { name: '仍在这里做' }).click();
   await prompt.waitFor({ state: 'detached' });
@@ -124,21 +134,165 @@ export async function groupingWeb(t: TestContext) {
   await f.send(research, 'edit');
   await transcript.getByText('edit', { exact: true }).waitFor();
   await prompt.getByRole('button', { name: '作为新主控加入「报表项目」' }).click();
-  await banner.getByText('已归入「报表项目」').waitFor();
+  await banner.getByText('报表项目', { exact: true }).waitFor();
   await banner.getByText('主控', { exact: true }).waitFor();
+  await undoBar.getByText('已归入「报表项目」').waitFor();
   assert.ok(page.url().includes(research));
   await transcript.getByText('研究报表查询', { exact: true }).waitFor();
   await transcript.getByText('edit', { exact: true }).waitFor();
-  await banner.getByRole('button', { name: '撤销' }).click();
+  await undoBar.getByRole('button', { name: '撤销归组', exact: true }).click();
+  await undoBar.waitFor({ state: 'detached' });
   await banner.waitFor({ state: 'detached' });
   assert.equal(await prompt.count(), 0);
 
   await suggest('修复导出异常');
   await prompt.getByRole('button', { name: /交给.*托管/ }).click();
-  await banner.getByText('已归入「报表项目」').waitFor();
   await banner.getByRole('button', { name: /由.*托管/ }).waitFor();
-  await banner.getByRole('button', { name: '撤销' }).click();
+  await undoBar.getByText('已归入「报表项目」').waitFor();
+  // Wakeup message renders as a compact status pill without raw <pier-intake-wakeup> or instruction text.
+  await transcript.getByText('已确认归组 · 托管执行 · 报表项目', { exact: true }).waitFor();
+  assert.doesNotMatch(
+    await transcript.innerText(),
+    /pier-intake-wakeup|请按目标继续处理上一轮任务/,
+  );
+  await undoBar.getByRole('button', { name: '撤销归组', exact: true }).click();
+  await undoBar.waitFor({ state: 'detached' });
   await banner.waitFor({ state: 'detached' });
   assert.equal((await f.call('GET', '/workspace')).delegations.length, 0);
+
+  // Candidate card provides inline "新建事项…" toggle with "返回候选" and creates a separate matter cleanly.
+  const separateTrack = await suggest('另起一个专题');
+  await prompt.getByTestId('mn-intake-create-new').click();
+  const inlineTitle = prompt.getByTestId('mn-intake-title');
+  assert.equal(await inlineTitle.inputValue(), 'demo');
+  await prompt.getByTestId('mn-intake-back-candidates').click();
+  await prompt.getByRole('button', { name: '作为新主控加入「报表项目」' }).waitFor();
+  await prompt.getByTestId('mn-intake-create-new').click();
+  await inlineTitle.fill('独立专题事项');
+  await prompt.getByRole('button', { name: '确认新建并担任主控' }).click();
+  await prompt.waitFor({ state: 'detached' });
+  await banner.getByText('独立专题事项', { exact: true }).waitFor();
+  await transcript.getByText('已确认归组 · 主控 · 独立专题事项', { exact: true }).waitFor();
+  await undoBar.getByRole('button', { name: '撤销归组', exact: true }).click();
+  await undoBar.waitFor({ state: 'detached' });
+  assert.ok(
+    !(await f.call('GET', '/workspace')).matters.some(
+      (m: { title: string }) => m.title === '独立专题事项',
+    ),
+  );
+  assert.ok(separateTrack);
+
+  // Read-only session hides ComposerIntakeDock completely.
+  const readonlySession = await f.create(f.repo, '只读查看归组建议');
+  await route(readonlySession, {
+    decision: 'suggest_only',
+    reason: '只读会话不展示操作卡',
+    matterId,
+  });
+  f.detail(readonlySession).access = { mode: 'read-only', reason: 'Read-only preview' };
+  await open(readonlySession);
+  await transcript.getByText('只读查看归组建议', { exact: true }).waitFor();
+  assert.equal(await prompt.count(), 0);
+  assert.equal(await undoBar.count(), 0);
+
+  // Non-delegated wakeup failure renders dismissible alert without re-showing dismissed prompt card.
+  const failedWakeSession = await suggest('测试唤醒失败反馈');
+  f.failNextSend(failedWakeSession);
+  await prompt.getByRole('button', { name: '忽略' }).click();
+  await prompt.waitFor({ state: 'detached' });
+  const wakeupAlert = composer.getByTestId('mn-intake-wakeup-failed');
+  await wakeupAlert.getByText(/自动继续失败/).waitFor();
+  await wakeupAlert.getByTestId('mn-intake-wakeup-dismiss').click();
+  await wakeupAlert.waitFor({ state: 'detached' });
+
+  // Quoted <pier-intake-wakeup> (single or paired with text in between) and quoted <pier-intake>
+  // inside ordinary user messages must NOT be stripped or rendered as a grouping pill.
+  await f.send(
+    failedWakeSession,
+    '排查日志引用：\n```html\n<pier-intake-wakeup kind="coordinator">sample</pier-intake-wakeup>\n```',
+  );
+  await f.send(
+    failedWakeSession,
+    '<pier-intake-wakeup kind="coordinator">a</pier-intake-wakeup> 中间正文 <pier-intake-wakeup kind="dismiss">b</pier-intake-wakeup>',
+  );
+  await f.send(failedWakeSession, '请解释这段日志\n\n<pier-intake>示例内容</pier-intake>');
+  await open(failedWakeSession);
+  await page
+    .getByTestId('transcript')
+    .getByText('<pier-intake-wakeup kind="coordinator">sample</pier-intake-wakeup>')
+    .waitFor();
+  await page.getByTestId('transcript').getByText('中间正文').waitFor();
+  await page.getByTestId('transcript').getByText('示例内容').waitFor();
+  assert.equal(await page.getByTestId('transcript').getByText('已确认归组 · 主控').count(), 0);
+
+  // Project-granularity new-matter confirmation card defaults title to Git repo name ('demo') & supports editing + dismissible undo bar.
+  const otherCreate = await f.create(f.otherRepo, '重构缓存失效策略');
+  await route(otherCreate, {
+    decision: 'suggest_only',
+    matterIds: [],
+    reason: '当前仓库尚无活跃事项，可新建项目事项',
+  });
+  await open(otherCreate);
+  await prompt.getByText('当前仓库尚无活跃事项，可新建项目事项').waitFor();
+  const titleInput = prompt.getByTestId('mn-intake-title');
+  assert.equal(await titleInput.inputValue(), 'demo');
+
+  // Verify desktop dark theme + 390px mobile (light & dark) layout on confirmation card & undo bar.
+  await page.getByRole('button', { name: '切换到深色模式' }).click();
+  assert.ok(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'desktop dark composer intake card has zero horizontal overflow',
+  );
+
+  const mobile = await browser.newPage({
+    locale: 'zh-CN',
+    viewport: { width: 390, height: 844 },
+  });
+  mobile.setDefaultTimeout(9_000);
+  t.after(() => mobile.close());
+  mobile.on('pageerror', (err) => errors.push(err.message));
+  await mobile.goto(`${f.baseUrl}/#token=${encodeURIComponent(f.token)}`);
+  await mobile.goto(`${f.baseUrl}/#session=${encodeURIComponent(otherCreate)}`);
+  await mobile.locator('.composer').getByTestId('mn-intake').waitFor();
+  assert.ok(
+    await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'mobile light composer intake card has zero horizontal overflow',
+  );
+  await mobile.getByRole('button', { name: '切换到深色模式' }).click();
+  assert.ok(
+    await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'mobile dark composer intake card has zero horizontal overflow',
+  );
+
+  // Edit title on desktop and create -> undo card appears -> test mobile undo card -> dismiss hides notice without unbinding.
+  await titleInput.fill('缓存改造项目');
+  await prompt.getByRole('button', { name: '新建事项并担任主控' }).click();
+  await prompt.waitFor({ state: 'detached' });
+  await banner.getByText('缓存改造项目', { exact: true }).waitFor();
+  await undoBar.getByText('已新建事项「缓存改造项目」').waitFor();
+
+  await mobile.locator('.composer').getByTestId('mn-intake-undo').waitFor();
+  assert.ok(
+    await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'mobile dark undo card has zero horizontal overflow',
+  );
+
+  // Dismiss button on undo bar hides the notice without unbinding the session.
+  await undoBar.getByTestId('mn-intake-undo-dismiss').click();
+  await undoBar.waitFor({ state: 'detached' });
+  await banner.getByText('缓存改造项目', { exact: true }).waitFor();
+
+  // Auto-disappear when canUndo flips to false (e.g. coordinator writes shared memory).
+  await open(lead);
+  await undoBar.getByText('已新建事项「报表项目」').waitFor();
+  await f.tool(lead, 'matter_memory_upsert', {
+    matterId,
+    key: 'scope',
+    title: '范围',
+    content: '只改报表导出',
+  });
+  await undoBar.waitFor({ state: 'detached' });
+  await banner.getByText('报表项目', { exact: true }).waitFor();
+
   assert.deepEqual(errors, []);
 }

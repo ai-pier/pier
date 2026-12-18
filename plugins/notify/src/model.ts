@@ -2,12 +2,9 @@ import { z } from 'zod';
 import type { Decision, PendingQuestion } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 
-export const notifyCategories = ['approval', 'question', 'escalation', 'long_turn'] as const;
+export const notifyCategories = ['approval', 'question', 'escalation', 'turn_terminal'] as const;
 export type NotifyCategory = (typeof notifyCategories)[number];
 
-export const DEFAULT_LONG_TURN_THRESHOLD_MS = 120_000;
-export const MIN_LONG_TURN_THRESHOLD_MS = 10_000;
-export const MAX_LONG_TURN_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_PRESENCE_TTL_MS = 45_000;
 export const DEFAULT_PAIR_CODE_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_ACTION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -18,27 +15,23 @@ export interface NotifyPreferences {
     approval: boolean;
     question: boolean;
     escalation: boolean;
-    long_turn: boolean;
+    turn_terminal: boolean;
   };
-  longTurnThresholdMs: number;
   channels: {
     webPush: boolean;
     feishu: boolean;
   };
 }
 
-export function defaultNotifyPreferences(
-  longTurnThresholdMs = DEFAULT_LONG_TURN_THRESHOLD_MS,
-): NotifyPreferences {
+export function defaultNotifyPreferences(): NotifyPreferences {
   return {
     enabled: true,
     categories: {
       approval: true,
       question: true,
       escalation: true,
-      long_turn: true,
+      turn_terminal: true,
     },
-    longTurnThresholdMs,
     channels: {
       webPush: true,
       feishu: true,
@@ -53,14 +46,8 @@ export const notifyPreferencesPatchSchema = z.strictObject({
       approval: z.boolean().optional(),
       question: z.boolean().optional(),
       escalation: z.boolean().optional(),
-      long_turn: z.boolean().optional(),
+      turn_terminal: z.boolean().optional(),
     })
-    .optional(),
-  longTurnThresholdMs: z
-    .number()
-    .int()
-    .min(MIN_LONG_TURN_THRESHOLD_MS)
-    .max(MAX_LONG_TURN_THRESHOLD_MS)
     .optional(),
   channels: z
     .strictObject({
@@ -76,9 +63,8 @@ export interface NotifyPreferencesPatch {
     approval?: boolean;
     question?: boolean;
     escalation?: boolean;
-    long_turn?: boolean;
+    turn_terminal?: boolean;
   };
-  longTurnThresholdMs?: number;
   channels?: {
     webPush?: boolean;
     feishu?: boolean;
@@ -210,13 +196,11 @@ export interface FeishuAppConfigPublic {
 
 export const presenceInputSchema = z.strictObject({
   tabId: z.string().min(1).max(128),
-  sessionId: z.string().min(1).max(200).nullable(),
   active: z.boolean(),
 });
 
 export interface PresenceInput {
   tabId: string;
-  sessionId: string | null;
   active: boolean;
 }
 
@@ -263,6 +247,7 @@ export interface NotifyQuestionDetail {
 }
 
 export interface NotifyEscalationDetail {
+  source?: 'matters' | 'matters-next';
   matterId: string;
   matterTitle?: string;
   delegationId: string;
@@ -274,11 +259,12 @@ export interface NotifyEscalationDetail {
   options: string[];
 }
 
-export interface NotifyLongTurnDetail {
+export interface NotifyTurnTerminalDetail {
   sessionId: string;
   turnId: string;
   status: 'completed' | 'failed';
-  durationMs: number;
+  role: 'coordinator' | 'standalone';
+  finalText?: string;
 }
 
 export interface NotifyEventPayload {
@@ -293,7 +279,7 @@ export interface NotifyEventPayload {
   approval?: NotifyApprovalDetail;
   question?: NotifyQuestionDetail;
   escalation?: NotifyEscalationDetail;
-  longTurn?: NotifyLongTurnDetail;
+  turnTerminal?: NotifyTurnTerminalDetail;
 }
 
 /**
@@ -343,9 +329,8 @@ export function mergeNotifyPreferences(
       approval: patch.categories?.approval ?? base.categories.approval,
       question: patch.categories?.question ?? base.categories.question,
       escalation: patch.categories?.escalation ?? base.categories.escalation,
-      long_turn: patch.categories?.long_turn ?? base.categories.long_turn,
+      turn_terminal: patch.categories?.turn_terminal ?? base.categories.turn_terminal,
     },
-    longTurnThresholdMs: patch.longTurnThresholdMs ?? base.longTurnThresholdMs,
     channels: {
       webPush: patch.channels?.webPush ?? base.channels.webPush,
       feishu: patch.channels?.feishu ?? base.channels.feishu,

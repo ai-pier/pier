@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
-import { formatError, isOpenDelegation, type ReviewFinding, type Route } from './api.ts';
+import { formatError, isOpenDelegation, type ReviewFinding } from './api.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
-import { dispatchModeLabel, FindingsList, IntakePrompt } from './ThreadBannerParts.tsx';
+import { dispatchModeLabel, FindingsList } from './ThreadBannerParts.tsx';
 
 export function ThreadTopSlot({
   store,
@@ -81,57 +81,7 @@ export function ThreadTopSlot({
     trackedDelegation?.status,
   ]);
 
-  async function runIntake(action: 'undo' | 'dismiss' | 'apply', input?: Route) {
-    if (busyAction) return;
-    setBusyAction(action);
-    store.clearError();
-    try {
-      await store.api.intake(session.id, action, input);
-      await store.refreshWorkspace();
-    } catch (err) {
-      store.setError(formatError(err, isEn));
-    } finally {
-      setBusyAction('');
-    }
-  }
-
-  const intake = snap.intakes.find((record) => record.sessionId === session.id);
-  if (!binding && !delegation) {
-    if (!intake || (!intake.duplicateSessionId && !intake.suggestion)) return null;
-    return (
-      <IntakePrompt
-        key={session.id}
-        store={store}
-        context={context}
-        intake={intake}
-        busy={Boolean(busyAction)}
-        submit={runIntake}
-      />
-    );
-  }
-
-  const grouped = matter && intake && binding && intake.targetMatterId === matter.id;
-  const groupingLabel = grouped && (
-    <span className="mn-chip">
-      {intake.createdMatterId
-        ? isEn
-          ? `Created “${matter.title}”`
-          : `已新建事项「${matter.title}」`
-        : isEn
-          ? `Joined “${matter.title}”`
-          : `已归入「${matter.title}」`}
-    </span>
-  );
-  const undo = grouped && (
-    <button
-      type="button"
-      className="mn-btn-sm"
-      disabled={Boolean(busyAction)}
-      onClick={() => void runIntake('undo')}
-    >
-      {isEn ? 'Undo' : '撤销'}
-    </button>
-  );
+  if (!binding && !delegation) return null;
 
   const detailRecord = delegation ? snap.delegationDetails.get(delegation.id) : undefined;
   const reviews = detailRecord?.reviews ?? [];
@@ -184,16 +134,13 @@ export function ThreadTopSlot({
       <div className="mn-thread-wrap">
         <div className="mn-thread-banner is-quiet" data-testid="mn-thread-banner">
           <div className="mn-thread-main">
-            {groupingLabel || (
-              <span className="mn-chip">
-                <Icon name="folder" size={12} />
-                <span>{matter.title}</span>
-              </span>
-            )}
+            <span className="mn-chip">
+              <Icon name="folder" size={12} />
+              <span>{matter.title}</span>
+            </span>
             <span className={'mn-status-pill' + (isLead ? ' is-lead' : ' is-muted')}>
               {isLead ? (isEn ? 'Lead' : '主控') : isEn ? 'Filed only' : '仅归类'}
             </span>
-            {undo}
             {isLead && childDelegations.length > 0 && (
               <span className="mn-muted">
                 {isEn
@@ -334,7 +281,6 @@ export function ThreadTopSlot({
               {statusText}
             </span>
 
-            {groupingLabel}
             <button
               type="button"
               className="mn-link-chip"
@@ -343,7 +289,6 @@ export function ThreadTopSlot({
             >
               {isEn ? `Supervised by "${supervisorName}"` : `由「${supervisorName}」托管`}
             </button>
-            {undo}
 
             {modeTag && <span className="mn-chip">{modeTag}</span>}
 

@@ -1,0 +1,79 @@
+.launch-matter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  color: var(--ink-muted);
+}
+
+.launch-matter-select {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 144px;
+  min-width: 0;
+  height: 30px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+}
+
+.launch-matter-select + .launch-matter-select {
+  flex: 0 0 auto;
+}
+
+.launch-matter-select:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.launch-matter-select:focus-within {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.launch-matter-select svg {
+  position: absolute;
+  right: 10px;
+  pointer-events: none;
+}
+
+.launch-matter-select svg:first-child {
+  left: 10px;
+}
+
+.launch-matter-select select {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 28px 0 12px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.launch-matter-select svg + select {
+  padding-left: 31px;
+}
+
+.launch-matter-select option {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+.launch-matter-hint {
+  flex-basis: 100%;
+  font-size: 11px;
+  padding-left: 12px;
+}
+
+@media (max-width: 760px) {
+  .launch-matter-select {
+    height: 34px;
+  }
+}

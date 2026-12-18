@@ -1,0 +1,126 @@
+/* Cross-Matter Coordinators View & Unread Reply Dot */
+.matter-coordinators-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-item[data-coord-unread='true'] .row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-item[data-coord-unread='true'] .row-title::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dot-mesh, #3b82f6);
+  flex-shrink: 0;
+}
+
+.session-item[data-coord-unread='true'] .row-title strong {
+  font-weight: 650;
+  min-width: 0;
+}
+
+.matter-role-pill,
+.matter-status-pill,
+.matter-alert-pill,
+.mention-plugin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-style: normal;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.matter-role-pill {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--ink-primary);
+}
+
+.matter-status-pill {
+  background: var(--bg-hover);
+  color: var(--ink-secondary);
+}
+
+.matter-status-pill.is-active {
+  color: var(--tone-running);
+}
+
+.matter-status-pill.is-reviewing,
+.matter-status-pill.is-waiting-approval {
+  color: var(--tone-attention);
+}
+
+.matter-status-pill.is-needs-human,
+.matter-alert-pill {
+  background: color-mix(in srgb, var(--dot-attention) 16%, transparent);
+  color: var(--tone-attention);
+}
+
+.matter-status-pill.is-completed {
+  opacity: 0.72;
+}
+
+.mention-plugin-badge {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  margin-left: 6px;
+}
+
+.mention-plugin-badge[data-highlight='true'] {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.matter-thread-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  max-width: 220px;
+}
+
+.matter-thread-pill > svg,
+.matter-thread-pill em {
+  flex: none;
+  white-space: nowrap;
+}
+
+.matter-thread-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matter-thread-pill em {
+  font-style: normal;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+.matter-thread-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}

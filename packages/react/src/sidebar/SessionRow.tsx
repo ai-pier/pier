@@ -2,12 +2,17 @@ import { useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   agentName,
+  canArchiveSession,
   isSessionAttentionDismissed,
   isDismissibleAttention,
   isRecentFailedSession,
   type Session,
 } from '@ai-pier/core';
-import type { SidebarSessionRowOptions, SidebarSessionMenuItem } from '@ai-pier/core/plugin';
+import type {
+  SidebarSessionAction,
+  SidebarSessionRowOptions,
+  SidebarSessionMenuItem,
+} from '@ai-pier/core/plugin';
 import type { PierWebPluginRuntime } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
 import { AgentLogo } from './AgentLogo.tsx';
@@ -41,6 +46,8 @@ export interface RowContext {
   dismissals?: PierSessionSidebarProps['dismissals'];
   onDismissAttention?: PierSessionSidebarProps['onDismissAttention'];
   onRenameSession?: (session: Session) => void;
+  onArchiveSession?: (session: Session, archived: boolean) => void;
+  archivingIds?: ReadonlySet<string>;
   menu: ReturnType<typeof useRowMenu>;
 }
 
@@ -60,6 +67,8 @@ export function SessionRow({
     dismissals,
     onDismissAttention,
     onRenameSession,
+    onArchiveSession,
+    archivingIds,
     menu,
     props,
   } = context;
@@ -88,7 +97,12 @@ export function SessionRow({
       reasons.push(isEn ? 'Waiting for approval' : '等待审批');
     } else if (s.activity.state === 'waiting-input') {
       reasons.push(isEn ? 'Waiting for your answer' : '等待提问回复');
-    } else if (s.activity.state === 'failed' && !dismissed && isRecentFailedSession(s)) {
+    } else if (
+      s.activity.state === 'failed' &&
+      !dismissed &&
+      !s.archived &&
+      isRecentFailedSession(s)
+    ) {
       reasons.push(isEn ? 'Last turn failed' : '执行失败');
     }
     if (!reasons.length) return undefined;
@@ -96,31 +110,105 @@ export function SessionRow({
     return prefix + [...new Set(reasons)].join(' · ');
   }
 
-  function buildSessionMenuItems(
-    s: Session,
-    rawItems?: readonly SidebarSessionMenuItem[],
-  ): readonly SidebarSessionMenuItem[] {
-    const contributed = rawItems ?? host?.sessionMenuItems(s, { isEn }) ?? [];
-    const pluginItems = props.sessionMenuItems
-      ? [...contributed, ...props.sessionMenuItems(s)]
-      : contributed;
-    if (!onRenameSession) return pluginItems;
-    const renameItem: SidebarSessionMenuItem = {
+  const isHostRow = !container;
+  const isArchived = s.archived === true;
+  const isArchiving = Boolean(archivingIds?.has(s.id));
+  const contributed = rowOptions?.menuItems ?? host?.sessionMenuItems(s, { isEn }) ?? [];
+  const pluginItems = props.sessionMenuItems
+    ? [...contributed, ...props.sessionMenuItems(s)]
+    : contributed;
+  const pluginHasArchive = pluginItems.some(
+    (item) =>
+      item.id === 'archive' ||
+      item.id === 'restore' ||
+      item.id === 'mn-mark-archived' ||
+      item.id === 'mn-mark-active',
+  );
+  const canHostArchive = !!onArchiveSession && (isArchived || (isHostRow && !pluginHasArchive));
+  let archiveMenuItem: SidebarSessionMenuItem | undefined;
+  let hostQuickAction: SidebarSessionAction | undefined;
+  if (canHostArchive) {
+    if (isArchived) {
+      archiveMenuItem = {
+        id: 'session-restore',
+        label: isHostRow
+          ? isEn
+            ? 'Restore session'
+            : '还原会话'
+          : isEn
+            ? 'Unarchive in Pier'
+            : '取消 Pier 归档',
+        icon: 'restore',
+        disabled: isArchiving,
+        onSelect: () => onArchiveSession(s, false),
+      };
+      if (isHostRow) {
+        hostQuickAction = {
+          label: isEn ? 'Restore session' : '还原会话',
+          title: isEn ? 'Restore to session list' : '还原到会话列表',
+          icon: 'restore',
+          testId: 'session-quick-restore-btn',
+          onClick: () => {
+            if (!isArchiving) onArchiveSession(s, false);
+          },
+        };
+      }
+    } else if (canArchiveSession(s)) {
+      archiveMenuItem = {
+        id: 'session-archive',
+        label: isEn ? 'Archive session' : '归档会话',
+        icon: 'archive',
+        disabled: isArchiving,
+        onSelect: () => onArchiveSession(s, true),
+      };
+      hostQuickAction = {
+        label: isEn ? 'Archive session' : '归档会话',
+        title: isEn ? 'Archive stopped session' : '归档已停止会话',
+        icon: 'archive',
+        testId: 'session-quick-archive-btn',
+        onClick: () => {
+          if (!isArchiving) onArchiveSession(s, true);
+        },
+      };
+    } else {
+      archiveMenuItem = {
+        id: 'session-archive',
+        label: isEn ? 'Archive session' : '归档会话',
+        description:
+          s.activity.state === 'unknown'
+            ? isEn
+              ? 'Status unavailable'
+              : '状态未知，暂不可归档'
+            : isEn
+              ? 'Stop session first'
+              : '需先停止运行',
+        icon: 'archive',
+        disabled: true,
+      };
+    }
+  }
+  const hostItems: SidebarSessionMenuItem[] = [];
+  if (onRenameSession) {
+    hostItems.push({
       id: 'rename',
       label: isEn ? 'Rename' : '重命名',
       icon: 'pencil',
       onSelect: () => onRenameSession(s),
-    };
-    if (!pluginItems.length) return [renameItem];
-    const [first, ...rest] = pluginItems;
-    return [renameItem, { ...first, dividerBefore: true }, ...rest];
+    });
   }
+  if (archiveMenuItem) hostItems.push(archiveMenuItem);
+  const menuItems: readonly SidebarSessionMenuItem[] = !hostItems.length
+    ? pluginItems
+    : !pluginItems.length
+      ? hostItems
+      : [...hostItems, { ...pluginItems[0], dividerBefore: true }, ...pluginItems.slice(1)];
+
   const pills = rowOptions?.pills;
   const rowAction = rowOptions?.action;
-  const quickAction = rowOptions?.quickAction;
-  const menuItems = buildSessionMenuItems(s, rowOptions?.menuItems);
+  const quickAction = rowOptions?.quickAction ?? hostQuickAction;
   const isDismissed = isSessionAttentionDismissed(s, dismissals);
-  const canDismiss = !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+  const canDismiss =
+    !isArchived && !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
   const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
   const showQuickAction = Boolean(!hasPrimaryDismiss && quickAction);
   const hasMenu = menuItems.length > 0;
@@ -129,7 +217,7 @@ export function SessionRow({
     !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
-  const indent = Math.min(rowOptions.indent ?? 0, 4) * 12;
+  const indent = Math.min(rowOptions.indent ?? 0, 4);
   const className =
     'session-item' +
     (hasPrimaryDismiss ? ' has-dismiss' : '') +
@@ -142,7 +230,7 @@ export function SessionRow({
   useLayoutEffect(() => {
     if (!container) return;
     container.className = className;
-    container.style.paddingLeft = indent ? indent + 'px' : '';
+    container.style.setProperty('--session-depth', String(indent));
   }, [container, className, indent]);
   const content = (
     <>
@@ -250,6 +338,7 @@ export function SessionRow({
               <button
                 type="button"
                 className="session-action-btn session-quick-action-btn"
+                disabled={isArchiving}
                 aria-label={quickAction.label}
                 title={quickAction.title ?? quickAction.label}
                 data-testid={quickAction.testId ?? 'session-quick-action-btn'}

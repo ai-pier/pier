@@ -1,3 +1,6 @@
+import { freshNotice, maintenanceSchema } from '../upgrade-state.ts';
+import { duringMaintenance } from '@ai-pier/core';
+import { messageIdentity } from './message-identity.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { PierError, type Session, type SessionList } from '@ai-pier/core';
 import type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute } from './types.ts';
@@ -100,7 +103,7 @@ export function selectOfflineDevicesToPrune(
   const cutoff = nowMs - Math.max(0, maxAgeMs);
   const candidates: PairedDevice[] = [];
   for (const device of devices) {
-    if (isOnline(device.id)) continue;
+    if (isOnline(device.id) || duringMaintenance(device.maintenance)) continue;
     const seenMs = device.lastSeen ? Date.parse(device.lastSeen) : 0;
     if (Number.isNaN(seenMs) || seenMs <= cutoff) {
       candidates.push(device);
@@ -115,6 +118,15 @@ export function computeRemoteOperationDigest(
   kind: string,
   payload: unknown,
 ): string {
+  if (
+    kind === 'message' &&
+    payload &&
+    typeof payload === 'object' &&
+    'text' in payload &&
+    typeof payload.text === 'string'
+  ) {
+    payload = { ...payload, text: messageIdentity(payload.text) };
+  }
   return digestSecret(JSON.stringify([device, session, kind, payload]));
 }
 
@@ -188,13 +200,18 @@ export interface RawDeviceRow {
   owner_id: unknown;
   platform: unknown;
   node_version: unknown;
+  maintenance?: unknown;
   last_seen: unknown;
   sessions: unknown;
   issues: unknown;
 }
 
 export function mapDeviceRow(row: RawDeviceRow): PairedDevice {
+  const maintenance = row.maintenance
+    ? freshNotice(maintenanceSchema.parse(JSON.parse(String(row.maintenance))))
+    : undefined;
   return {
+    ...(maintenance && { maintenance }),
     id: String(row.id),
     name: String(row.name),
     ...(row.owner_id ? { ownerId: String(row.owner_id) } : {}),

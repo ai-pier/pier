@@ -75,6 +75,10 @@ export class EventStore {
   private readonly directoryListeners = new Set<(revision: number) => void>();
   private pendingNotifications: StoredEventRow[] | null = null;
   private pendingDirectoryRevision: number | undefined;
+  private streamsStopped = false;
+  stopStreams() {
+    this.streamsStopped = true;
+  }
   private closed = false;
   readonly collectorLock: DatabaseSync;
   readonly epoch: string;
@@ -227,6 +231,7 @@ export class EventStore {
     update: NativeStreamUpdate,
     cursor?: { epoch: string; seq: number },
   ) {
+    if (this.streamsStopped || this.closed || !this.db.isOpen) return false;
     return this.transaction(() => {
       if (cursor && !this.advanceBrokerCursor(cursor.epoch, cursor.seq)) return false;
       if (update.type === 'interrupted' || update.type === 'turnFailed') {

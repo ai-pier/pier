@@ -1,0 +1,477 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { chromium, devices, type Page } from 'playwright';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
+import { createCronPlugin } from '../plugins/cron/src/index.ts';
+import { createFilesPlugin } from '../plugins/files/src/index.ts';
+import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
+import { createTerminalPlugin } from '../plugins/terminal/src/index.ts';
+import {
+  createUsagePlugin,
+  emptyMetrics,
+  type UsageSessionResponse,
+} from '../plugins/usage/src/index.ts';
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-layout-'));
+  const sessions: NativeSession[] = ['lead', 'first', 'second', 'project'].map((nativeId, i) => ({
+    nativeId,
+    title: ['项目计划与交付评审', '整理反馈并核对界面交互', '检查长标题和窄屏可用性', '阶段一'][i],
+    activity: { state: 'running' },
+    cwd: join(dir, 'workspaces', 'release-planning-and-design', 'project'),
+    updatedAt: new Date().toISOString(),
+  }));
+  const messages: Message[] = Array.from({ length: 32 }, (_, i) => ({
+    id: 'm' + i,
+    role: i % 2 ? 'assistant' : 'user',
+    text:
+      i % 2
+        ? '已核对日程和项目资料，下一步将把各小组提交的方案合并到评审文档，并附上需要讨论的问题。'
+        : '请整理第 ' + (i / 2 + 1) + ' 轮反馈。',
+  }));
+  const lookup = async (id: string) => {
+    const record = sessions.find((s) => s.nativeId === id);
+    assert.ok(record);
+    return record;
+  };
+  const adapter: Adapter = {
+    agent: 'codex',
+    supportsPierMcp: true,
+    async list() {
+      return sessions;
+    },
+    lookup,
+    async read(id) {
+      return { session: await lookup(id), messages, access: { mode: 'reply' } };
+    },
+    async create() {
+      assert.fail('Unexpected create');
+    },
+    async send() {
+      assert.fail('Unexpected send');
+    },
+  };
+  const entryFile = join(dir, 'views.js');
+  await writeFile(
+    entryFile,
+    `
+    export function register(host) {
+      const views = [
+        { id: 'contacts', title: '通讯', order: 20 },
+        { id: 'reports', title: '项目报告与工作记录'.repeat(6), placement: 'secondary' }
+      ];
+      if (location.search.includes('extra')) views.push({ id: 'calendar', title: '日程' });
+      const dispose = views.map(view => host.registerWorkspaceView({
+        ...view, icon: 'layers', mount() {}
+      }));
+      return () => dispose.forEach(remove => remove());
+    }
+  `,
+  );
+  const service = new PierService([{ adapter, source: 'layout' }], () => true);
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    service,
+    journal,
+    webRoot: resolve('apps/web/dist'),
+    plugins: [
+      { id: 'contacts', name: 'Contacts', protocolVersion: 1, web: { entryFile } },
+      createCronPlugin(),
+      createMattersPlugin(),
+      createFilesPlugin(),
+      createTerminalPlugin(),
+      createUsagePlugin({ disableAutoDiscovery: true, disableStartupScan: true, runtimeRoots: [] }),
+    ],
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const base = await server.listen({ host: '127.0.0.1', port: 0 });
+  const client = new PierClient({ baseUrl: base, token: journal.token });
+  const matters = new MattersClient(client);
+  const root = await matters.createMatter({
+    title: '设计工作组年度项目计划与用户反馈汇总及后续跟进事项',
+  });
+  const sub = await matters.createMatter({
+    title: '项目进展与下一阶段的设计评审和交付计划'.repeat(2),
+    parentId: root.id,
+  });
+  await matters.upsertMatterMemory(root.id, {
+    key: 'goals',
+    title: '计划',
+    content: '跟踪评审进展',
+  });
+  const records = (await client.list()).sessions;
+  const id = (nativeId: string) => records.find((s) => s.nativeId === nativeId)!.id;
+  for (const { nativeId } of sessions) {
+    await matters.assignSessionMatter(nativeId === 'project' ? sub.id : root.id, {
+      sessionId: id(nativeId),
+      role: nativeId === 'lead' ? 'coordinator' : 'member',
+      contextMode: 'organize',
+    });
+    if (nativeId === 'first' || nativeId === 'second') {
+      await matters.createDelegation({
+        matterId: root.id,
+        supervisorSessionId: id('lead'),
+        childSessionId: id(nativeId),
+        goal: '检查项目计划',
+      });
+    }
+  }
+  return {
+    home: base + '/#token=' + encodeURIComponent(journal.token),
+    lead: id('lead'),
+    matterId: root.id,
+  };
+}
+
+async function checkBounds(page: Page, name: string) {
+  const overflow = await page
+    .locator(
+      'html, .app-frame, .nav-rail, .nav-rail-group, .home-form:visible, .home-context-row:visible, .side-scroll:visible, .thread-head:visible, .thread-head-actions:visible',
+    )
+    .evaluateAll((els) =>
+      els
+        .filter((el) => el.scrollWidth > el.clientWidth)
+        .map((el) => [el.className, el.scrollWidth, el.clientWidth]),
+    );
+  assert.deepEqual(overflow, [], name);
+  const outside = await page
+    .locator(':is(.nav-rail, .thread-head) :is(button, summary):visible')
+    .evaluateAll((els) =>
+      els.flatMap((el) => {
+        const { left, right } = el.getBoundingClientRect();
+        return left < 0 || right > innerWidth - 2 ? [[el.className, left, right]] : [];
+      }),
+    );
+  assert.deepEqual(outside, [], name);
+  const dir = process.env.PIER_SAVE_SCREENSHOTS_DIR;
+  if (dir) await page.screenshot({ path: join(dir, name + '.png') });
+}
+
+async function checkRail(page: Page, name: string, views = 4) {
+  const rail = page.locator('.nav-rail');
+  await rail
+    .locator('[role=tab]')
+    .nth(views - 1)
+    .waitFor();
+  assert.equal(await rail.locator('.nav-rail-utilities .rail-btn:visible').count(), 6);
+  const inset = await rail.locator('.rail-btn-dot').evaluate((dot) => {
+    const tab = dot.parentElement!.getBoundingClientRect();
+    const rect = dot.getBoundingClientRect();
+    return Math.min(tab.right - rect.right, rect.top - tab.top);
+  });
+  assert.ok(inset >= 4, 'Status dot touches the tab edge');
+  await page.getByTestId('nav-more-views-trigger').click();
+  await page.getByTestId('nav-more-views-menu').getByText('用量', { exact: true }).waitFor();
+  await checkBounds(page, name + 'more');
+  await page.getByTestId('nav-more-views-trigger').click();
+}
+
+async function checkHome(page: Page, mobile: boolean, name: string, matterId: string) {
+  await page.getByTestId('home-mcp-toggle').waitFor();
+  const fields = page.getByTestId('new-session-matter-row');
+  await fields.waitFor();
+  const layout = await page.locator('.home-form').evaluate((form) => {
+    const input = form.querySelector('input[data-testid=new-session-cwd-input]')!;
+    const dir = form.querySelector('.dir-picker-field')!.getBoundingClientRect();
+    const toggle = form.querySelector('.dir-picker-toggle')!.getBoundingClientRect();
+    const mcp = form.querySelector('.home-mcp-pill')!.getBoundingClientRect();
+    const row = form.querySelector('.launch-matter-row')!.getBoundingClientRect();
+    return {
+      sameLine: dir.right < mcp.left && Math.abs(dir.top - mcp.top) <= 1,
+      pathOverflows: input.scrollWidth > input.clientWidth,
+      overflow: getComputedStyle(input).textOverflow,
+      clearance: toggle.left - input.getBoundingClientRect().right,
+      fieldGap: row.top - mcp.bottom,
+    };
+  });
+  assert.ok(
+    layout.sameLine && layout.pathOverflows && layout.clearance >= 6 && layout.fieldGap >= 6,
+    JSON.stringify(layout),
+  );
+  assert.equal(layout.overflow, 'ellipsis');
+  if (mobile) {
+    const title = await page.locator('.home-title').boundingBox();
+    const menu = await page.getByTestId('mobile-sidebar-toggle').boundingBox();
+    assert.ok(title && menu && Math.abs(title.y - menu.y) <= 2);
+  }
+  async function checkSelects(count: number) {
+    const styles = await fields.locator('select').evaluateAll((els) =>
+      els.map((el) => {
+        const style = getComputedStyle(el);
+        return [
+          style.appearance,
+          style.borderWidth,
+          style.backgroundColor,
+          style.textOverflow,
+          el.getBoundingClientRect().top,
+        ];
+      }),
+    );
+    assert.equal(styles.length, count);
+    for (const style of styles)
+      assert.deepEqual(style, ['none', '0px', 'rgba(0, 0, 0, 0)', 'ellipsis', styles[0][4]]);
+  }
+  await checkSelects(1);
+  await checkBounds(page, name + 'home');
+  await page.getByLabel('所属事项').selectOption(matterId);
+  await page.getByLabel('事项角色').selectOption('member');
+  await checkSelects(2);
+  await checkBounds(page, name + 'selected');
+  await page.getByLabel('所属事项').selectOption('');
+}
+
+async function checkDrawer(page: Page, name: string) {
+  await page.locator('.is-nested-session').nth(1).waitFor();
+  const geometry = await page.getByTestId('matter-tree').evaluate((tree) => {
+    const box = (selector: string) => tree.querySelector(selector)!.getBoundingClientRect();
+    const scope = [...tree.querySelectorAll('.matter-scope-bar button')].map((el) =>
+      el.getBoundingClientRect(),
+    );
+    const titles = [
+      ...tree.querySelectorAll(
+        '.matter-scope-dropdown-label, .matter-focus-name, .matter-sub-title',
+      ),
+    ];
+    const children = [...tree.querySelectorAll('.is-nested-session')];
+    const lines = children.map((row) => {
+      const rect = row.getBoundingClientRect();
+      const line = getComputedStyle(row, '::before');
+      const top = rect.top + parseFloat(line.top);
+      return {
+        top,
+        bottom: top + parseFloat(line.height),
+        left: rect.left + parseFloat(line.left),
+        painted: line.content !== 'none' && line.backgroundImage !== 'none',
+      };
+    });
+    const parent = box('.session-list .runtime-badge');
+    return {
+      scopeFits:
+        scope.length === 4 &&
+        scope.every(
+          (r, i) =>
+            r.height >= 28 &&
+            r.top === scope[0].top &&
+            (i === 0 || r.left > scope[i - 1].right) &&
+            r.right <= box('.matter-scope-bar').right,
+        ),
+      ellipsized:
+        titles.length === 3 &&
+        titles.every(
+          (el) =>
+            el.scrollWidth > el.clientWidth &&
+            el.clientWidth > 32 &&
+            getComputedStyle(el).textOverflow === 'ellipsis',
+        ),
+      spacing: [
+        box('.matter-focus-mem').left - box('.matter-focus-name').right,
+        box('.matter-sub-toggle .matter-node-count').left - box('.matter-sub-title').right,
+        box('.matter-sub-actions').left - box('.matter-sub-toggle .matter-node-count').right,
+      ],
+      lines,
+      parentCenter: parent.left + parent.width / 2,
+    };
+  });
+  assert.ok(
+    geometry.scopeFits && geometry.ellipsized && geometry.spacing.every((gap) => gap >= 5),
+    JSON.stringify(geometry),
+  );
+  const [first, second] = geometry.lines;
+  assert.ok(
+    first.painted &&
+      second.painted &&
+      Math.abs(first.bottom - second.top) < 1 &&
+      first.left === second.left &&
+      Math.abs(first.left - geometry.parentCenter) < 1,
+    JSON.stringify(geometry),
+  );
+  await checkBounds(page, name + 'drawer');
+}
+
+// Observe the painted intersection. A long message may begin above the scrollport.
+async function checkMessages(page: Page, mobile: boolean, atStart: boolean) {
+  const geometry = await page.getByTestId('transcript').evaluate(async (list) => {
+    const head = document.querySelector('.thread-head')!;
+    const viewport = list.getBoundingClientRect();
+    const messages = list.querySelectorAll('[data-message-id]');
+    const first = await new Promise<IntersectionObserverEntry>((resolve, reject) => {
+      const observer = new IntersectionObserver((entries) => {
+        observer.disconnect();
+        const visible = entries.find((entry) => entry.intersectionRect.height > 0);
+        if (visible) resolve(visible);
+        else reject(new Error('No messages visible'));
+      });
+      messages.forEach((message) => observer.observe(message));
+    });
+    return {
+      border: parseFloat(getComputedStyle(head).borderBottomWidth),
+      headerBottom: head.getBoundingClientRect().bottom,
+      viewportTop: viewport.top,
+      messageTop: first.intersectionRect.top,
+      boxTop: first.boundingClientRect.top,
+      scroll: list.scrollTop,
+    };
+  });
+  const gap = mobile ? 12 : 0;
+  assert.ok(
+    geometry.border >= 1 &&
+      geometry.viewportTop >= geometry.headerBottom + gap &&
+      geometry.messageTop >= geometry.headerBottom + gap,
+    JSON.stringify(geometry),
+  );
+  if (atStart)
+    assert.ok(
+      geometry.scroll === 0 && geometry.boxTop >= geometry.headerBottom + gap,
+      JSON.stringify(geometry),
+    );
+  else assert.ok(geometry.scroll > 0);
+}
+
+async function checkSession(page: Page, mobile: boolean, name: string) {
+  await page.getByTestId('reply-input').waitFor();
+  await page.getByTestId('pier-usage-badge').getByText('1.24B').waitFor();
+  await page.getByTestId('plugin-sidepane-tools-trigger').waitFor();
+  await page.getByTestId('thread-matter-badge').waitFor();
+  await page.locator('[data-message-id]').last().waitFor();
+  const head = page.locator('.thread-head');
+  assert.equal(await head.locator('.pier-usage-badge').count(), 1);
+  assert.equal(await head.locator('.head-menu').count(), 3);
+  assert.equal(await head.locator('.pier-usage-badge-hit').isVisible(), !mobile);
+  const layout = await head
+    .locator('.thread-head-actions :is(button,summary):visible')
+    .evaluateAll((els) =>
+      els.map((el) => {
+        const { top, bottom, left, right } = el.getBoundingClientRect();
+        return { y: (top + bottom) / 2, left, right };
+      }),
+    );
+  assert.equal(layout.length, 7);
+  assert.ok(
+    layout.every(
+      (r, i) => Math.abs(r.y - layout[0].y) <= 1 && (i === 0 || r.left > layout[i - 1].right),
+    ),
+    JSON.stringify(layout),
+  );
+  if (mobile) {
+    assert.ok(layout[0].left <= 12);
+    const safe = await page
+      .locator('.compose-context-cwd')
+      .evaluate((el) => innerHeight - el.getBoundingClientRect().bottom);
+    assert.ok(safe >= 34);
+  } else {
+    const role = await head.locator('.matter-thread-pill em').boundingBox();
+    assert.ok(role && role.height <= 24);
+  }
+  await checkMessages(page, mobile, false);
+  await checkBounds(page, name + 'session');
+  for (const trigger of await head.locator('.pier-sp-tools-trigger, .head-menu > summary').all()) {
+    await trigger.click();
+    const popover = head.locator('.pier-sp-tools-popover, .head-menu[open] > :is(nav,dl)');
+    const box = await popover.boundingBox();
+    const viewport = page.viewportSize()!;
+    assert.ok(
+      box &&
+        box.x >= 2 &&
+        box.y >= 0 &&
+        box.x + box.width <= viewport.width - 2 &&
+        box.y + box.height <= viewport.height,
+      JSON.stringify(box),
+    );
+    await checkBounds(page, name + (await trigger.getAttribute('aria-label')));
+    await page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'hidden' });
+  }
+  if (mobile) {
+    await head.locator('summary[aria-label="对话目录"]').click();
+    await head.getByText('请整理第 5 轮反馈。', { exact: true }).click();
+    const offset = await page
+      .locator('[data-message-id="m8"]')
+      .evaluate(
+        (el) =>
+          el.getBoundingClientRect().top - el.closest('.transcript')!.getBoundingClientRect().top,
+      );
+    assert.ok(offset >= 21 && offset <= 23, 'Outline jump offset ' + offset);
+    await checkBounds(page, name + 'jump');
+  }
+  await page.getByTestId('transcript').evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await checkMessages(page, mobile, true);
+}
+
+test(
+  'responsive workspace with multiple views, delegated sessions and header plugins',
+  { timeout: 90000 },
+  async (t) => {
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    t.after(() => browser.close());
+    const { home, lead, matterId } = await fixture(t);
+    for (const width of [360, 390, 1440]) {
+      for (const theme of ['light', 'dark'] as const) {
+        const mobile = width < 760;
+        const name = width + '-' + theme + '-';
+        await t.test(width + ' ' + theme, async (t) => {
+          const page = await browser.newPage({
+            ...(mobile ? devices['Pixel 7'] : {}),
+            viewport: { width, height: mobile ? 844 : 900 },
+            deviceScaleFactor: 1,
+            locale: 'zh-CN',
+          });
+          t.after(() => page.close());
+          page.setDefaultTimeout(6000);
+          const errors: string[] = [];
+          page.on('pageerror', (error) => errors.push(error.message));
+          await page.addInitScript((theme) => localStorage.setItem('ai-pier.theme', theme), theme);
+          const usage: UsageSessionResponse = {
+            sessionId: lead,
+            totals: {
+              ...emptyMetrics(),
+              totalTokens: 1240000000,
+              callCount: 1000,
+              cacheHitRate: 0.75,
+            },
+            subagentTotals: emptyMetrics(),
+            subagentCount: 0,
+            byChannel: [],
+            byModel: [],
+            calls: [],
+          };
+          await page.route('**/api/plugins/usage/sessions/*', (route) =>
+            route.fulfill({ json: usage }),
+          );
+          if (mobile) {
+            const cdp = await page.context().newCDPSession(page);
+            await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { bottom: 34 } });
+          }
+          await page.goto(home);
+          await page.locator('html[data-theme="' + theme + '"]').waitFor();
+          await page.getByTestId('nav-more-views-trigger').waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          await checkHome(page, mobile, name, matterId);
+          await checkRail(page, name);
+          if (mobile) await page.getByTestId('mobile-sidebar-toggle').click();
+          await checkDrawer(page, name);
+          await page.locator('[data-session-id="' + lead + '"]').click();
+          await checkSession(page, mobile, name);
+          if (mobile) {
+            await page.goto(home.replace('/#', '/?extra#'));
+            await checkRail(page, name + 'extra-', 5);
+          }
+          assert.deepEqual(errors, []);
+        });
+      }
+    }
+  },
+);

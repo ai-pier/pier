@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
 import {
   deriveGoalFromText,
@@ -148,7 +148,8 @@ export function HomeContextPillSlot({
       disableMcp?.();
     }
   }, [busy, isRemoteTarget, current, store, derivedGoal, setPluginData, enableMcp, disableMcp]);
-  useEffect(() => {
+  // Apply a drawer-provided goal before the input can display the prior prompt's first sentence.
+  useLayoutEffect(() => {
     const incomingGoal = current?.goal ?? '';
     const externalGoalSeeded = Boolean(incomingGoal && incomingGoal !== lastWrittenGoalRef.current);
     const targetChanged = prevTargetKeyRef.current !== targetKey;
@@ -173,10 +174,9 @@ export function HomeContextPillSlot({
     }
 
     if (!isDelegated || !current?.matterId || !current.supervisorSessionId) return;
-    const nextGoal = goalManual ? goalDraft.trim() : derivedGoal;
-    if (!goalManual && goalDraft !== derivedGoal) {
-      setGoalDraft(derivedGoal);
-    }
+    // Keep only manual edits in local state. Mirroring an auto goal here schedules a
+    // second render before the host has acknowledged the new plugin data.
+    const nextGoal = !targetChanged && goalManual ? goalDraft.trim() : derivedGoal;
     if (nextGoal !== incomingGoal) {
       lastWrittenGoalRef.current = nextGoal || undefined;
       setPluginData({
@@ -295,7 +295,7 @@ export function HomeContextPillSlot({
     const nextGoal = preservedGoal || undefined;
     if (!sameMatter) {
       setGoalManual(false);
-      setGoalDraft(derivedGoal);
+      setGoalDraft('');
     }
     prevTargetKeyRef.current = `${matterId}:${chosenSup}`;
     lastWrittenGoalRef.current = nextGoal;

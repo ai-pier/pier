@@ -17,6 +17,7 @@ import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { generateDtsBundle } from 'dts-bundle-generator';
+import { runNpm } from '../apps/daemon/src/npm-command.ts';
 import { buildHtmlRuntime } from '../packages/react/build-html-runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -855,11 +856,11 @@ for (const [pkg, framework] of [
 const setupRoot = join(root, 'packages/setup');
 const setupManifest = JSON.parse(await readFile(join(setupRoot, 'package.json'), 'utf8'));
 await mkdir(join(setupPkg, 'bin'), { recursive: true });
-await copyFile(join(setupRoot, 'bin/pier-setup.mjs'), join(setupPkg, 'bin/pier-setup.mjs'));
-await copyFile(join(setupRoot, 'install.sh'), join(setupPkg, 'install.sh'));
-await copyFile(join(setupRoot, 'README.md'), join(setupPkg, 'README.md'));
-await chmod(join(setupPkg, 'bin/pier-setup.mjs'), 0o755);
-await chmod(join(setupPkg, 'install.sh'), 0o755);
+for (const file of setupManifest.files) await copyFile(join(setupRoot, file), join(setupPkg, file));
+if (process.platform !== 'win32') {
+  await chmod(join(setupPkg, 'bin/pier-setup.mjs'), 0o755);
+  await chmod(join(setupPkg, 'install.sh'), 0o755);
+}
 await writeFile(
   join(setupPkg, 'package.json'),
   JSON.stringify(
@@ -872,7 +873,7 @@ await writeFile(
       description: setupManifest.description,
       bin: setupManifest.bin,
       engines: setupManifest.engines,
-      files: ['bin/pier-setup.mjs', 'install.sh', 'README.md', 'LICENSE'],
+      files: [...setupManifest.files, 'LICENSE'],
     },
     null,
     2,
@@ -919,7 +920,10 @@ try {
         await cp(dir, join(cli, 'plugins', id), { recursive: true });
       }
     }
-    run('npm', ['pack', '--quiet', '--pack-destination', output], packageDir);
+    const packed = await runNpm(['pack', '--quiet', '--pack-destination', output], {
+      cwd: packageDir,
+    });
+    process.stdout.write(packed.stdout);
   }
 } finally {
   await rm(staging, { recursive: true, force: true });

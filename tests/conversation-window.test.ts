@@ -15,6 +15,7 @@ import type {
   Message,
   NativeSession,
 } from '../packages/core/src/index.ts';
+import { selectLatestPlan } from '../packages/core/src/timeline.ts';
 import { selectConversation } from '../packages/core/src/agent-view.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { DeviceHub, remoteSession } from '../apps/daemon/src/device-hub.ts';
@@ -159,8 +160,17 @@ test(
     const largeOutput = 'x'.repeat(maxDeviceFrame + 128);
     const fullHistory: Message[] = [
       { id: 'old-question', role: 'user', text: largeOutput, turnId: 'old' },
+      {
+        id: 'old-plan',
+        role: 'assistant',
+        turnId: 'old',
+        text: '',
+        presentation: { kind: 'plan', steps: [{ text: 'Verify the result', status: 'pending' }] },
+      },
       { id: 'old-answer', role: 'assistant', text: 'Old answer', turnId: 'old' },
     ];
+    const latestPlan = selectLatestPlan(fullHistory);
+    assert.ok(latestPlan);
     let answer = 'Latest answer';
     const toolRef = { turnId: 'latest', itemId: 'download', revision: 'a'.repeat(64) };
     const source: Adapter = {
@@ -202,8 +212,18 @@ test(
         return {
           session: native,
           access: { mode: 'reply' },
+          latestPlan,
           messages: options.recentTurns === 1 ? latest.slice(2) : latest,
           history: { before: 'source-issued-earlier-cursor' },
+        };
+      },
+      readHistory: async (id, request) => {
+        assert.equal(request.before, 'source-issued-earlier-cursor');
+        return {
+          source: { nativeId: id, cwd: root },
+          messages: [fullHistory[1]],
+          latestPlan,
+          history: {},
         };
       },
       send: async () => {
@@ -261,22 +281,38 @@ test(
     assert.equal(first.conversation.access.mode, 'reply');
     assert.equal(first.conversation.hasEarlier, true);
     assert.equal(first.conversation.exchanges.length, 2);
+    assert.deepEqual(first.conversation.latestPlan, latestPlan);
+    assert.deepEqual(requests.at(-1), { recentTurns: 2, toolBodies: 'on-demand' });
+    const detail = await center.client.read(id, { recentTurns: 1, toolBodies: 'on-demand' });
+    assert.deepEqual(detail.latestPlan, latestPlan);
+    assert.ok(!detail.messages.some((m) => m.id === latestPlan.messageId));
+    assert.ok(detail.history?.before);
+    const older = await center.client.readHistory(id, { before: detail.history.before, turns: 1 });
+    assert.deepEqual(older.latestPlan, latestPlan);
     assert.match(JSON.stringify(first.conversation), /Download archive/);
     assert.ok(Buffer.byteLength(JSON.stringify(first)) < 32 * 1024);
     assert.ok(center.hub.online(pairedId));
-    assert.deepEqual(requests.at(-1), { recentTurns: 2, toolBodies: 'on-demand' });
+    assert.deepEqual(requests.at(-1), { recentTurns: 1, toolBodies: 'on-demand' });
     assert.deepEqual(
       await center.client.readConversation(id, { turns: 2, ifRevision: first.revision }),
       { changed: false, revision: first.revision },
     );
     assert.ok(center.hub.online(pairedId));
-    answer = 'Updated source answer';
-    const changed = await center.client.readConversation(id, {
+    latestPlan.steps[0].status = 'completed';
+    const planOnly = await center.client.readConversation(id, {
       turns: 2,
       ifRevision: first.revision,
     });
+    assert.ok(planOnly.changed);
+    assert.equal(planOnly.conversation.latestPlan?.steps[0].status, 'completed');
+    assert.notEqual(planOnly.revision, first.revision);
+    answer = 'Updated source answer';
+    const changed = await center.client.readConversation(id, {
+      turns: 2,
+      ifRevision: planOnly.revision,
+    });
     assert.ok(changed.changed);
-    assert.notEqual(changed.revision, first.revision);
+    assert.notEqual(changed.revision, planOnly.revision);
     assert.match(JSON.stringify(changed.conversation), /Updated source answer/);
     assert.equal(changed.conversation.hasEarlier, true);
     const one = await center.client.readConversation(id, { turns: 1 });
@@ -327,6 +363,7 @@ test(
     assert.ok(fresh.changed);
     assert.equal(fresh.conversation.session.id, id);
     assert.equal(fresh.conversation.hasEarlier, true);
+    assert.deepEqual(fresh.conversation.latestPlan, latestPlan);
     assert.ok(
       requests.every(
         (options) =>
@@ -334,5 +371,24 @@ test(
       ),
     );
     assert.ok(center.hub.online(pairedId));
+
+    // Local Node isolation flags survive federated read RPC and Hub annotation.
+    const readDetail = async () => {
+      const res = await center.server.inject({
+        method: 'GET',
+        url: `/api/sessions/${encodeURIComponent(id)}?turns=1&toolBodies=on-demand`,
+        headers: { authorization: `Bearer ${center.journal.token}` },
+      });
+      assert.equal(res.statusCode, 200);
+      return res.json<{ session: { visibility?: string; ephemeral?: boolean } }>();
+    };
+    remote.journal.setSessionIsolation(sourceId, { visibility: 'hidden', ephemeral: true });
+    const remoteHidden = await readDetail();
+    assert.equal(remoteHidden.session.visibility, 'hidden');
+    assert.equal(remoteHidden.session.ephemeral, true);
+    center.journal.setSessionIsolation(id, { visibility: 'normal', ephemeral: false });
+    const hubAnnotated = await readDetail();
+    assert.equal(hubAnnotated.session.visibility, 'hidden');
+    assert.equal(hubAnnotated.session.ephemeral, true);
   },
 );

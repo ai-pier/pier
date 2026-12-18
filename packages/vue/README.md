@@ -10,7 +10,7 @@ Embeddable **Vue 3 (`>= 3.3.8`)** conversation components for AI Pier. Customize
 <script setup lang="ts">
 import type { Detail } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { MessageFlow, RunningBar } from '@ai-pier/vue';
+import { MessageFlow, PlanDock, RunningBar } from '@ai-pier/vue';
 import '@ai-pier/vue/styles.css';
 
 defineProps<{ detail: Detail; client: PierClient }>();
@@ -30,9 +30,18 @@ defineProps<{ detail: Detail; client: PierClient }>();
       <section class="team-answer"><component :is="preset" /></section>
     </template>
   </MessageFlow>
+  <PlanDock
+    :session-id="detail.session.id"
+    :messages="detail.messages"
+    :turns="detail.turns"
+    :latest-plan="detail.latestPlan"
+    :active="detail.session.activity.state === 'running'"
+  />
   <RunningBar :activity="detail.session.activity" :turns="detail.turns" />
 </template>
 ```
+
+Pass the latest detail’s `latestPlan` through pagination. Pending and in-progress steps stay visible between turns. The dock closes when the list is settled and the turn ends. While running, `RunningBar` displays `activity.focus.text` and measures elapsed time from `activity.focus.since` when provided.
 
 ## High-Level Drop-In Embedding (`PierSessionPicker` & `PierSessionEmbed`)
 
@@ -69,9 +78,9 @@ const selectedId = ref('');
 
 - **Standalone Workspace Primitives (Wave 3)**: Symmetrically exports `PierAttentionList`, `PierDevicesPanel`, `PierNewSessionDialog`, `PierShareDialog`, and `PierForkDialog` (Normal Fork & locked Read-only Fork) with full `theme` (`'light' | 'dark'`) and `locale` (`'zh' | 'en'`) support. See [Architecture & Embedding](../../docs/architecture.md#wave-3-embedded-ui-primitives-react-19--vue-3-parity).
 - **Progressive Embed Enhancements (`enableDeliveryControls` & `enableQuestions`)**: Enable in-flight `steer` / `queue` delivery switching + queued message previews and interactive native question cards on `PierSessionEmbed`, or mount `PierQuestionCard` standalone.
-- **Scoped Slots**: Customize `user`, `answer`, `work`, `tool`, `reasoning`, `plan`, `notice`, `visualization`, and `attachment` on `MessageFlow`, plus `#leading` / `#trailing` on `RunningBar`.
+- **Scoped Slots**: Customize `user`, `answer`, `work`, `tool`, `reasoning`, `plan`, `notice`, `visualization`, and `attachment` on `MessageFlow`, plus `#leading` / `#trailing` on `RunningBar`. `#plan` receives Markdown document plans inside work traces; structured step checklists render exclusively via `PlanDock` during running turns (pass `:on-open-file` to keep `file://` links inside plan notes clickable).
 - **Clickable `@session` Mentions (`onOpenMention`)**: Pass `:on-open-mention` on `MessageFlow`, `PierSessionEmbed`, or `SubmissionPreview` to handle clicked `@Title` mention chips consistently with `@ai-pier/react`.
-- **Clickable `file://` Artifact Chips (`onOpenFile` / `@open-file`)**: Pass `:onOpenFile` / `:on-open-file` or listen to `@open-file` on `PierSessionEmbed` (and `:onOpenFile` on `MessageFlow`) to receive `FileLinkRef` and open `<PierArtifactPreview />`.
+- **Clickable `file://` Artifact Chips (`onOpenFile` / `@open-file`)**: Pass `:onOpenFile` / `:on-open-file` or listen to `@open-file` on `PierSessionEmbed` (and `:onOpenFile` on `MessageFlow` / `PlanDock`) to receive `FileLinkRef` and open `<PierArtifactPreview />`.
 - **Single-Block Embedding (`MessageBlock`)**: Keep your existing chat list/pagination and delegate individual messages, tool records, and custom cards to `MessageBlock`.
 - **Custom Card Registry (`createPierCards`)**: Register Vue components per `(type, version)` globally via `app.use(extensions)` or per session via `:extensions`.
 - **HTML Sandbox (`HtmlPreview` + Vite Plugin / `buildHtmlRuntime`)**: In Vite apps, add `pierHtmlRuntime()` from `@ai-pier/sdk/vite` (also re-exported from `@ai-pier/vue/vite` as `pierHtmlRuntime` / `pierHtmlRuntimePlugin`) to serve QuickJS runtime assets with strict CSP in dev/preview, adapt subpath reverse-proxy `base`/dev `proxy`, and emit assets on build automatically; for custom bundlers, call `await buildHtmlRuntime(distDir)` from `@ai-pier/vue/build-html-runtime`.

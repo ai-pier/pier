@@ -15,6 +15,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createPierHub, normalizePublicBasePath } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { runNpm } from '../apps/daemon/src/npm-command.ts';
 import { configuration } from '../apps/daemon/src/config.ts';
 import {
   addPluginEntries,
@@ -39,7 +40,12 @@ async function fixture(t: TestContext, plugins?: readonly PierPlugin[]) {
   const baseUrl = await hub.listen();
   const api = new PierClient({ baseUrl, token: hub.masterToken });
   const homeDir = join(stateDir, 'home');
-  const env = { HOME: homeDir, PIER_STATE_DIR: stateDir, PIER_PORT: new URL(baseUrl).port };
+  const env = {
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    PIER_STATE_DIR: stateDir,
+    PIER_PORT: new URL(baseUrl).port,
+  };
   const command = async (...args: string[]) =>
     (await run(process.execPath, [cli, ...args], { env: { ...process.env, ...env } })).stdout;
   const commandWithStderr = async (...args: string[]) =>
@@ -263,7 +269,7 @@ test('plugin management persists module options, survives missing modules and in
     join(stateDir, 'demo.js'),
     "export default {protocolVersion:1,id:'demo',name:'Demo'}",
   );
-  await run('npm', ['pack', '--quiet', '--ignore-scripts'], { cwd: stateDir });
+  await runNpm(['pack', '--quiet', '--ignore-scripts'], { cwd: stateDir });
   const tarball = join(stateDir, 'pier-demo-1.0.0.tgz');
   await command('plugin', 'add', tarball);
   assert.equal((await loadServerPlugins(stateDir, env))[0].id, 'demo');
@@ -526,6 +532,7 @@ test('pier serve isolates broken/incompatible plugins, keeps healthy plugins fun
   const baseEnv: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PIER_STATE_DIR: stateDir,
     PIER_PORT: String(port),
     PIER_HOST: '127.0.0.1',
@@ -1201,6 +1208,7 @@ test('real subpath reverse proxy + Chromium browser end-to-end loads plugin JS/C
     env: {
       ...process.env,
       HOME: cliHomeDir,
+      USERPROFILE: cliHomeDir,
       PIER_STATE_DIR: cliStateDir,
       PIER_PUBLIC_BASE_PATH: '/bad; Domain=attacker.com',
     },
@@ -1218,6 +1226,7 @@ test('real subpath reverse proxy + Chromium browser end-to-end loads plugin JS/C
   const serveEnv: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: cliHomeDir,
+    USERPROFILE: cliHomeDir,
     PIER_STATE_DIR: cliStateDir,
     PIER_PORT: String(servePort),
     PIER_HOST: '127.0.0.1',

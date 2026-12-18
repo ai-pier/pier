@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import type { PierWebPluginHost, PierWebSlotContexts } from '@ai-pier/core/plugin';
 import { NotifySettingsPanel } from './SettingsPanel.tsx';
-import { createThreadPresenceSlot } from './presence-slot.ts';
+import { createAppPresenceTracker } from './presence-slot.ts';
 
 function getOrCreateTabId(): string {
   try {
@@ -41,22 +41,11 @@ export function register(host: PierWebPluginHost) {
     };
   });
 
-  // 2. Invisible in-view presence heartbeat (`thread.top`) with unique per-mount instance IDs.
-  const mountPresence = createThreadPresenceSlot(host, tabId);
-  const unregisterPresence = host.registerSlot('thread.top', (container, initialCtx) => {
-    const handle = mountPresence(container, initialCtx);
-    return {
-      update(nextCtx) {
-        handle.update(nextCtx);
-      },
-      dispose() {
-        handle.dispose();
-      },
-    };
-  });
+  // 2. App-wide presence heartbeat (covers Home, Matters, Settings, and all session views).
+  const presence = createAppPresenceTracker(host, tabId);
 
   return () => {
     unregisterSettings();
-    unregisterPresence();
+    presence.dispose();
   };
 }

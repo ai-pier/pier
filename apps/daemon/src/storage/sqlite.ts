@@ -57,6 +57,9 @@ export function asDevicesStorage(input: DevicesStoreInput): DevicesStorage {
     async snapshot(id, sessions, issues) {
       store.snapshot(id, sessions, issues);
     },
+    async setMaintenance(id, value) {
+      store.setMaintenance(id, value);
+    },
     async updateMetadata(id, meta) {
       store.updateMetadata(id, meta);
     },
@@ -206,6 +209,15 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async allSessionTitles() {
       return journal.allSessionTitles();
     },
+    async setSessionArchived(sessionId, archived, scope) {
+      return journal.setSessionArchived(sessionId, archived, scope);
+    },
+    async isSessionArchived(sessionId, scope) {
+      return journal.isSessionArchived(sessionId, scope);
+    },
+    async archivedSessionIds(scope) {
+      return journal.archivedSessionIds(scope);
+    },
     async issueAccessLink() {
       return journal.issueAccessLink();
     },
@@ -316,6 +328,9 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     },
     async appendDeviceEvents(device, epoch, rows) {
       return store.appendDeviceEvents(device, epoch, rows);
+    },
+    stopStreams() {
+      store.stopStreams();
     },
     async stream(session, request, update) {
       store.stream(session, request, update);

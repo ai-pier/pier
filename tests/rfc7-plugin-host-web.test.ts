@@ -8,9 +8,11 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright';
+import { checkWidth, checkHeaderActions, checkStandalone, checkTabOverflow } from './cockpit-ux.ts';
 import type { NativeSession } from '../packages/core/src/index.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { createFilesPlugin } from '../plugins/files/src/index.ts';
+import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 import { createUsagePlugin } from '../plugins/usage/src/index.ts';
 
 const extension = `
@@ -19,6 +21,14 @@ export function register(host) {
   host.registerWorkspaceView({
     id:'board', title:'Board',
     mount(node, ctx) {node.textContent = 'Board ' + ctx.theme},
+  });
+  host.registerSlot('session.header.actions', node => {
+    const button = document.createElement('button');
+    button.className = 'icon-button';
+    button.dataset.testid = 'header-action';
+    button.textContent = '+';
+    node.append(button);
+    return () => button.remove();
   });
   host.registerSlot('settings.plugin', (node, ctx) => {
     const input = document.createElement('input');
@@ -32,6 +42,12 @@ export function register(host) {
   host.registerSlot('workbench.sidePane', (node, ctx) => {
     node.textContent = 'Companion ' + ctx.sessionId;
   });
+  for (const [id, title] of [['logs', 'Build log'], ['output', 'Test output']]) {
+    host.registerSidePaneTab({
+      id, title, isVisible: () => false,
+      mount(node) {node.textContent = title},
+    });
+  }
   host.registerSidePaneTab({
     id:'notes', title:'Notes', order:1,
     isVisible(ctx){ return visible && ctx.cwd !== 'hide' },
@@ -56,6 +72,7 @@ async function consumer(framework: 'react' | 'vue') {
         import {PierClient, createPierWebPluginHost} from '@ai-pier/sdk';
         import {PierPluginHost, PierPluginSlot, PierToolsMenu, PierSidePane, PierPluginWorkspaceView, usePierPluginHost} from '@ai-pier/${framework}';
         import '@ai-pier/${framework}/styles.css';
+        import {PierUsageBadge} from '../../plugins/usage/src/${react ? 'ui' : 'vue'}/index.ts';
         ${
           react
             ? "import {createElement as h, useState, StrictMode} from 'react';import {createRoot} from 'react-dom/client';"
@@ -67,16 +84,33 @@ async function consumer(framework: 'react' | 'vue') {
           appendComposerContext(payload) {window.drafts.push(payload)},
         };
         window.drafts = [];
-        const options = {actions, allowPlugins:['files','usage','probe']};
-        const theme = new URLSearchParams(location.search).get('theme');
+        const options = {actions, allowPlugins:['files','usage','matters','probe']};
+        const params = new URLSearchParams(location.search);
+        const theme = params.get('theme');
+        const standalone = params.has('slot');
+        const controlled = params.has('active') ? {
+          activeTabId:'usage:usage',
+          openTabIds:params.has('tabs') ? ['files:files','usage:usage','usage:usage','other:unknown'] : undefined,
+        } : {};
         const external = theme === 'dark' ? createPierWebPluginHost(client,options) : undefined;
         const provider = external ? {host:external} : {client,...options};
-        const pane = () => h(PierSidePane, external ? {pluginTabs:external.sidePaneTabs} : {});
+        if (standalone) provider['data-pier-theme'] = theme;
+        const pane = (en, onClose) => {
+          if (standalone) return h('div',{id:'direct-badge'},[h(PierUsageBadge,{client,theme,sessionId:session.id})]);
+          if (en) return h(PierSidePane, {
+            onClose, theme, locale:'en',
+            tabs:[{id:'custom', title:'Review', subtitle:'Review',
+              actionButtons:[{id:'done', label:'Done', onClick:onClose}]}],
+          });
+          return h(PierSidePane, {...controlled, defaultWidth:380, pluginTabs:external?.sidePaneTabs});
+        };
         const settings = (en) => h(PierPluginSlot, {
           name:'settings.plugin', pluginId:'probe', context:{isEn:en},
         });
-        const tools = (en) => h(PierToolsMenu, {
-          session, sessionId:session.id, cwd:en ? 'hide' : session.cwd,
+        const tools = (en) => standalone
+          ? h(PierPluginSlot, {name:'session.header.actions', context:{session,isEn:en}})
+          : h(PierToolsMenu, {
+          ...controlled, session, sessionId:session.id, cwd:en ? 'hide' : session.cwd,
           showHeaderActions:true, theme, locale:en ? 'en' : 'zh',
         });
         const board = en => {
@@ -98,8 +132,8 @@ async function consumer(framework: 'react' | 'vue') {
             const [en,setEn] = useState(false);
             window.pluginHost = usePierPluginHost();
             return h('div',{className:'layout'},h('header',null,
-              h('button',{onClick:()=>setEn(!en)},'Switch'),settings(en),tools(en)),
-              board(en), pane());
+              h('button',{className:'icon-button',onClick:()=>setEn(!en)},'Switch'),settings(en),tools(en)),
+              board(en), pane(en,()=>setEn(false)));
           }
           const root = createRoot(mount);
           root.render(h(StrictMode,null,h(PierPluginHost,provider,h(Body))));
@@ -112,8 +146,8 @@ async function consumer(framework: 'react' | 'vue') {
             return () => {
               window.pluginHost = host.value;
               return h('div',{class:'layout'},[
-                h('header',[h('button',{onClick:()=>en.value=!en.value},'Switch'),settings(en.value),tools(en.value)]),
-                board(en.value), pane(),
+                h('header',[h('button',{class:'icon-button',onClick:()=>en.value=!en.value},'Switch'),settings(en.value),tools(en.value)]),
+                board(en.value), pane(en.value,()=>en.value=false),
               ]);
             };
           }};
@@ -139,8 +173,34 @@ async function consumer(framework: 'react' | 'vue') {
   return new Map(result.outputFiles.map((file) => [file.path.split('/').at(-1), file.contents]));
 }
 
-async function checkWidth(page: Page) {
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+async function checkFilesAndUsage(page: Page) {
+  const count = page.getByTestId('plugin-sidepane-tools-count');
+  const pane = page.getByTestId('pier-side-pane');
+  const badge = page.locator('.pier-usage-badge');
+  assert.equal(await count.textContent(), '1');
+  await badge.click();
+  await pane.getByTestId('pier-usage-sidepane').waitFor();
+  assert.deepEqual(await pane.getByRole('tab').allTextContents(), ['文件', '用量']);
+  assert.equal(await count.textContent(), '2');
+  await badge.click();
+  assert.equal(await count.textContent(), '2');
+  await pane.locator('.pier-sp-tab.is-active [data-testid="side-pane-tab-close"]').click();
+  await pane.getByTestId('pier-usage-sidepane').waitFor({ state: 'detached' });
+  assert.equal(await count.textContent(), '1');
+}
+
+async function checkUsageTab(page: Page) {
+  const pane = page.getByTestId('pier-side-pane');
+  await pane.getByTestId('pier-usage-sidepane').waitFor();
+  assert.ok(await pane.getByRole('tab', { name: '用量', exact: true }).isVisible());
+  assert.equal(await pane.getByText('用量', { exact: true }).count(), 1);
+  assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
+  assert.equal(await pane.locator('.pier-usage-sp-title').count(), 0);
+  assert.ok(await pane.getByTestId('usage-open-dashboard-btn').isVisible());
+  await pane.getByRole('button', { name: '刷新', exact: true }).click();
+  await checkWidth(page);
+  await pane.getByTestId('side-pane-tab-close').click();
+  await pane.waitFor({ state: 'detached' });
 }
 
 test(
@@ -162,41 +222,46 @@ test(
       activity: { state: 'waiting-input' },
     };
     let sent = 0;
-    const hub = await createPierHub({
-      publicBasePath: '/pier-hub',
-      stateDir: join(dir, 'state'),
-      env: {},
-      plugins: [
-        createFilesPlugin(),
-        createUsagePlugin({
-          disableAutoDiscovery: true,
-          disableStartupScan: true,
-          runtimeRoots: [],
-        }),
-        { id: 'probe', protocolVersion: 1, name: 'Probe', web: { entryFile } },
-      ],
-      bindings: [
-        {
-          source: 'fixture',
-          adapter: {
-            agent: 'codex',
-            async list() {
-              return [native];
-            },
-            async lookup() {
-              return native;
-            },
-            async read() {
-              return { session: native, access: { mode: 'reply' }, messages: [] };
-            },
-            async send() {
-              sent++;
-              return { nativeId: native.nativeId };
+    const createHub = (mode: 'web' | 'embed') =>
+      createPierHub({
+        ...(mode === 'web'
+          ? { webRoot: resolve('apps/web/dist') }
+          : { publicBasePath: '/pier-hub' }),
+        stateDir: join(dir, mode),
+        env: {},
+        plugins: [
+          createFilesPlugin(),
+          createMattersPlugin(),
+          createUsagePlugin({
+            disableAutoDiscovery: true,
+            disableStartupScan: true,
+            runtimeRoots: [],
+          }),
+          { id: 'probe', protocolVersion: 1, name: 'Probe', web: { entryFile } },
+        ],
+        bindings: [
+          {
+            source: 'fixture',
+            adapter: {
+              agent: 'codex',
+              async list() {
+                return [native];
+              },
+              async lookup() {
+                return native;
+              },
+              async read() {
+                return { session: native, access: { mode: 'reply' }, messages: [] };
+              },
+              async send() {
+                sent++;
+                return { nativeId: native.nativeId };
+              },
             },
           },
-        },
-      ],
-    });
+        ],
+      });
+    const hub = await createHub('embed');
     t.after(() => hub.close());
     const session = (await hub.service.list()).sessions[0];
     const upstream = await hub.listen();
@@ -227,8 +292,8 @@ test(
           res.end(`<!doctype html><html lang="zh"><meta name="viewport" content="width=device-width">
           <link rel="stylesheet" href="/entry.css">
           <style>*{box-sizing:border-box}body{margin:0}.layout{display:flex;height:100vh}
-          header{display:flex;align-items:center;align-self:flex-start;gap:6px;flex:1;min-width:0;padding:8px}
-          header input{width:60px}</style>
+          .layout > header{display:flex;align-items:center;align-self:flex-start;gap:6px;flex:1;min-width:0;padding:8px}
+          header input{width:60px} .layout > header > button:first-child{border:3px solid purple}</style>
           <main id="app"></main><script>window.session=${JSON.stringify(session)}</script>
           <script type="module" src="/entry.js"></script>`);
         } else if (files.has(url.slice(1))) {
@@ -241,7 +306,30 @@ test(
       t.after(() => server.close());
       const address = server.address();
       assert.ok(address && typeof address !== 'string');
+      const controlled = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      controlled.setDefaultTimeout(6500);
+      for (const [query, expected] of [
+        ['active', ['用量']],
+        ['active&tabs', ['文件', '用量']],
+      ] as const) {
+        await controlled.goto(
+          `http://127.0.0.1:${address.port}/?theme=light&${query}#${hub.masterToken}`,
+        );
+        await controlled.getByTestId('pier-usage-sidepane').waitFor();
+        const count = controlled.getByTestId('plugin-sidepane-tools-count');
+        assert.equal(await count.textContent(), String(expected.length));
+        assert.deepEqual(await controlled.getByRole('tab').allTextContents(), expected);
+      }
+      await controlled.close();
       for (const theme of ['light', 'dark']) {
+        const standalone = await browser.newPage({ viewport: { width: 380, height: 844 } });
+        standalone.setDefaultTimeout(6500);
+        await standalone.goto(
+          `http://127.0.0.1:${address.port}/?theme=${theme}&slot#${hub.masterToken}`,
+        );
+        await checkStandalone(standalone, theme);
+        await standalone.close();
+        t.diagnostic(`${framework} standalone slot ${theme} 380px passed`);
         for (const width of [1440, 390]) {
           const page = await browser.newPage({
             viewport: { width, height: width === 390 ? 844 : 900 },
@@ -257,6 +345,16 @@ test(
           await tools.waitFor();
           const badge = page.getByTestId('pier-usage-badge');
           await badge.waitFor();
+          await checkHeaderActions(page, theme);
+          const custom = page.getByTestId('header-action');
+          assert.equal(await custom.evaluate((el) => getComputedStyle(el).paddingLeft), '4px');
+          assert.equal(await badge.evaluate((el) => getComputedStyle(el).borderRadius), '999px');
+          assert.equal(
+            await page
+              .getByText('Switch', { exact: true })
+              .evaluate((el) => getComputedStyle(el).borderLeftWidth),
+            '3px',
+          );
           const cookie = (await page.context().cookies()).find(
             (item) => item.name === 'pier_assets',
           );
@@ -275,7 +373,10 @@ test(
           assert.equal(await input.inputValue(), 'retained');
           await page.getByTestId('plugin-sidepane-trigger').waitFor();
           assert.equal(await tools.count(), 0);
-          await toggle.click();
+          const customBar = page.getByTestId('side-pane-action-bar');
+          await customBar.waitFor();
+          assert.equal(await customBar.getByTestId('side-pane-subtitle').count(), 0);
+          await customBar.getByRole('button', { name: 'Done' }).click();
           await tools.click();
           await checkWidth(page);
           const items = page.getByRole('menuitem');
@@ -283,6 +384,7 @@ test(
           await items.filter({ hasText: 'Notes' }).click();
           const pane = page.getByTestId('pier-side-pane');
           await pane.getByText('Notes ' + theme).waitFor();
+          assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
           await pane.getByText('Companion ' + session.id).waitFor();
           assert.equal(await pane.getAttribute('data-mode'), width === 390 ? 'drawer' : 'docked');
           assert.equal(await page.getByTestId('plugin-sidepane-tools-count').textContent(), '1');
@@ -291,6 +393,7 @@ test(
           await tools.click();
           await items.filter({ hasText: '文件' }).click();
           await page.getByTestId('files-tree-file-quote.txt').click();
+          assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
           await page.getByTestId('files-quote-btn').click();
           const drafts = await page.evaluate(
             () =>
@@ -312,17 +415,23 @@ test(
             assert.equal(await page.getByTestId('plugin-sidepane-tools-count').textContent(), '2');
             await page.getByTestId('side-pane-tab').filter({ hasText: 'Notes' }).click();
             await pane.getByText('Notes ' + theme).waitFor();
+            await pane
+              .locator('[data-tab-id="probe:notes"] [data-testid="side-pane-tab-close"]')
+              .click();
+            await checkFilesAndUsage(page);
+            await badge.click();
+            await checkTabOverflow(page);
           }
           await close.click();
           await badge.click();
-          await page.getByTestId('pier-usage-sidepane').waitFor();
+          await checkUsageTab(page);
           await checkWidth(page);
           await page.evaluate(() => (window as unknown as { unmount(): void }).unmount());
           await page.waitForFunction(
             () => (window as unknown as { disposed: number }).disposed === 1,
           );
           if (theme === 'dark') {
-            assert.equal(await page.locator('link[data-pier-plugin]').count(), 2);
+            assert.equal(await page.locator('link[data-pier-plugin]').count(), 3);
             await page.evaluate(() =>
               (window as unknown as { pluginHost: { dispose(): void } }).pluginHost.dispose(),
             );
@@ -347,6 +456,34 @@ test(
           await page.close();
           t.diagnostic(`${framework} ${theme} ${width}px passed`);
         }
+      }
+    }
+    const web = await createHub('web');
+    t.after(() => web.close());
+    const origin = await web.listen();
+    const current = (await web.service.list()).sessions[0];
+    for (const theme of ['light', 'dark']) {
+      for (const width of [1440, 390]) {
+        const page = await browser.newPage({ viewport: { width, height: 844 } });
+        page.setDefaultTimeout(8000);
+        await page.addInitScript((value) => localStorage.setItem('ai-pier.theme', value), theme);
+        await page.goto(
+          origin + '/#token=' + web.masterToken + '&session=' + encodeURIComponent(current.id),
+        );
+        await checkHeaderActions(page, theme);
+        if (width === 1440) {
+          await page.getByTestId('plugin-sidepane-tools-trigger').click();
+          await page.getByRole('menuitem').filter({ hasText: '文件' }).click();
+          await checkFilesAndUsage(page);
+          await page.getByTestId('side-pane-close').click();
+        }
+        await page.getByTestId('pier-usage-badge').click();
+        await checkUsageTab(page);
+        await page.getByTestId('pier-usage-badge').click();
+        await page.getByTestId('usage-open-dashboard-btn').click();
+        await page.getByRole('heading', { name: '多通道 Token 用量看板' }).waitFor();
+        await page.close();
+        t.diagnostic(`web ${theme} ${width}px passed`);
       }
     }
     assert.equal(sent, 0);

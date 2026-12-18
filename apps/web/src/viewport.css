@@ -1,0 +1,55 @@
+body[data-pier-workbench] {
+  --pier-vv-height: 100dvh;
+  --pier-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --pier-editor-max-height: 220px;
+}
+
+/* Fixed coordinates are relative to the layout viewport. Keep the same
+   containing block for floating pickers that measure their own anchors. */
+body[data-pier-vv] {
+  --pier-safe-bottom: 0px;
+}
+
+body[data-pier-vv]
+  :is(
+    .app-frame,
+    .shared-shell,
+    .modal-overlay,
+    .new-session-overlay,
+    .pier-dialog-overlay,
+    .pier-sp-backdrop,
+    .drawer-backdrop
+  ) {
+  position: fixed;
+  inset: var(--pier-vv-top) 0 auto;
+  height: var(--pier-vv-height);
+}
+
+body[data-pier-vv] :is(.modal-card, .new-session, .pier-dialog-card) {
+  max-height: calc(var(--pier-vv-height) - 32px);
+}
+
+body[data-pier-vv] dialog:is(.modal-card, .pier-rename-dialog) {
+  inset-block: var(--pier-vv-top) calc(100% - var(--pier-vv-top) - var(--pier-vv-height));
+  max-height: calc(var(--pier-vv-height) - 24px);
+}
+
+/* Prevent focus zoom on touch devices, including landscape and tablet widths. */
+@media (max-width: 760px), (pointer: coarse) {
+  /* Leave room for the two headers, composer controls and latest message. */
+  body[data-pier-workbench] {
+    --pier-editor-max-height: clamp(40px, var(--pier-vv-height) - 300px, 220px);
+  }
+
+  body[data-pier-workbench]
+    :is(
+      input:not([type='checkbox'], [type='radio'], [type='file']),
+      select,
+      textarea,
+      .md-editor-shell .cm-scroller,
+      .md-editor-shell .cm-content,
+      .md-editor-placeholder
+    ) {
+    font-size: 16px !important;
+  }
+}

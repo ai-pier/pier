@@ -103,6 +103,11 @@
     background: var(--bg-hover);
   }
 
+  .session-context-menu-item:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
   .session-context-menu-item.is-danger {
     color: var(--tone-danger);
   }

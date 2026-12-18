@@ -122,9 +122,8 @@ test('@ai-pier/setup argument parsing, help output, and platform checks', async 
   assert.equal(mod.checkPlatform('darwin').supported, true);
   assert.equal(mod.checkPlatform('linux').supported, true);
   const win = mod.checkPlatform('win32');
-  assert.equal(win.supported, false);
-  assert.match(win.message, /WSL2/);
-  assert.match(win.message, /@ai-pier\/cli/);
+  assert.equal(win.supported, true);
+  assert.equal(mod.checkPlatform('freebsd').supported, false);
 
   const helpText = mod.formatHelp('0.9.4');
   assert.match(helpText, /--hub <origin>/);
@@ -575,9 +574,6 @@ test('@ai-pier/setup pair mode strips --no-open from pier connect and skips pier
         }
         const pierArgs = args.slice(1);
         pierCalls.push(pierArgs);
-        if (pierArgs[0] === 'connect' && pierArgs.includes('--restart')) {
-          return { status: 1, stdout: '', stderr: 'foreground serve owns port 4477' };
-        }
         return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
       },
     },
@@ -590,16 +586,17 @@ test('@ai-pier/setup pair mode strips --no-open from pier connect and skips pier
   assert.deepEqual(payload.plugins.selected, []);
   assert.equal(payload.access.loginUrl, null);
   assert.equal(payload.access.hubOrigin, 'https://hub.example.com');
-  assert.ok(payload.warnings.some((w: string) => w.includes('foreground Pier server')));
+  assert.deepEqual(payload.warnings, []);
 
   const connectCalls = pierCalls.filter((args) => args[0] === 'connect');
-  assert.equal(connectCalls.length, 2);
+  assert.equal(connectCalls.length, 1);
+  assert.ok(connectCalls[0].includes('--restart'));
   assert.ok(!connectCalls[0].includes('--no-open'));
-  assert.ok(connectCalls[1].includes('--hub') && connectCalls[1].includes('ABCD-1234'));
+  assert.ok(connectCalls[0].includes('--hub') && connectCalls[0].includes('ABCD-1234'));
   assert.ok(!pierCalls.some((args) => args[0] === 'open'));
 });
 
-test('@ai-pier/setup CLI --help, --version, --dry-run --json, invalid flags, and install.sh syntax', async (t) => {
+test('@ai-pier/setup CLI --help, --version, --dry-run --json, and invalid flags', async (t) => {
   const help = spawnSync(process.execPath, [binPath, '--help'], { encoding: 'utf8' });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /npx -y @ai-pier\/setup/);
@@ -631,6 +628,7 @@ test('@ai-pier/setup CLI --help, --version, --dry-run --json, invalid flags, and
   const localEnv: NodeJS.ProcessEnv = {
     PATH: '/usr/bin:/bin',
     HOME: tempHome,
+    USERPROFILE: tempHome,
     USER: 'localtester',
   };
   const dryLocal = spawnSync(process.execPath, [binPath, '--dry-run', '--json'], {
@@ -669,7 +667,9 @@ test('@ai-pier/setup CLI --help, --version, --dry-run --json, invalid flags, and
   );
   assert.doesNotMatch(sshReport.access.sshForwardCommand, /<user>|<host>/);
   assert.match(sshReport.access.ideAutoForwardHint, /Remote-SSH/);
+});
 
+test('POSIX setup shell syntax and options', { skip: process.platform === 'win32' }, () => {
   const bashCheck = spawnSync('bash', ['-n', installerPath], { encoding: 'utf8' });
   assert.equal(bashCheck.status, 0, bashCheck.stderr);
 
@@ -699,6 +699,8 @@ test('@ai-pier/setup manifest provenance metadata and release publish order', as
   assert.deepEqual(manifest.engines, { node: '>=18' });
   assert.ok(manifest.files.includes('bin/pier-setup.mjs'));
   assert.ok(manifest.files.includes('install.sh'));
+  for (const file of ['install.ps1', 'bin/setup-options.mjs', 'bin/setup-output.mjs'])
+    assert.ok(manifest.files.includes(file));
 
   const workflow = await readFile(releaseWorkflowPath, 'utf8');
   const pkgLine = workflow.match(/PACKAGES=\(([^)]+)\)/);

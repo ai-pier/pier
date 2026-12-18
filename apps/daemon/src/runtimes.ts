@@ -1,11 +1,10 @@
-import { execFile } from 'node:child_process';
+import { runNpm } from './npm-command.ts';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { access, chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import {
   agentIdPattern,
   PierError,
@@ -16,7 +15,6 @@ import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/run
 import type { Binding } from '@ai-pier/core/service';
 import { z } from 'zod';
 
-const execFileAsync = promisify(execFile);
 const PUBLIC_NPM_REGISTRY = 'https://registry.npmjs.org/';
 export const NPM_SPEC_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._^~+-]+)?$/;
@@ -110,10 +108,10 @@ export async function readRuntimeEntries(
 async function writeRuntimeEntries(file: string, entries: readonly RuntimeConfigEntry[]) {
   const dir = dirname(file);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  await chmod(dir, 0o700).catch(() => {});
+  if (process.platform !== 'win32') await chmod(dir, 0o700);
   const temp = file + '.' + randomBytes(6).toString('hex') + '.tmp';
   await writeFile(temp, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600 });
-  await chmod(temp, 0o600);
+  if (process.platform !== 'win32') await chmod(temp, 0o600);
   await rename(temp, file);
 }
 
@@ -283,13 +281,12 @@ async function runNpmInstall(
       { mode: 0o600 },
     );
   }
-  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const baseArgs = ['install', '--prefix', installDir, '--no-audit', '--no-fund', '--save-exact'];
   if (registry) baseArgs.push('--registry', registry);
   baseArgs.push(spec);
 
   try {
-    await execFileAsync(npmBin, baseArgs, {
+    await runNpm(baseArgs, {
       env,
       maxBuffer: 10 * 1024 * 1024,
     });
@@ -312,7 +309,7 @@ async function runNpmInstall(
         spec,
       ];
       try {
-        await execFileAsync(npmBin, retryArgs, {
+        await runNpm(retryArgs, {
           env,
           maxBuffer: 10 * 1024 * 1024,
         });

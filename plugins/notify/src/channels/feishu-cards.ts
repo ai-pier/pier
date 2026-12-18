@@ -2,8 +2,8 @@ import type { Decision, PendingQuestion } from '@ai-pier/core';
 import type {
   NotifyApprovalDetail,
   NotifyEscalationDetail,
-  NotifyLongTurnDetail,
   NotifyQuestionDetail,
+  NotifyTurnTerminalDetail,
 } from '../model.ts';
 
 export type FeishuCardJson = Record<string, unknown>;
@@ -18,7 +18,15 @@ export function scrubSensitiveTokens(text: string): string {
       '[REDACTED]',
     )
     .replace(
-      /((?:^|[\s{,(\[;])["']?(?:[A-Za-z0-9_.-]*?(?:app_secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret))["']?\s*[:=]\s*["']?)[^\s"',;}{]{4,}/gi,
+      /((?:^|[\s{,(\[;`?&#<|])["']?(?:[A-Za-z0-9_.-]*?(?:app_secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret))["']?\s*[:=]\s*")((?:\\.|[^"\\\r\n]){4,})(")/gi,
+      '$1[REDACTED]$3',
+    )
+    .replace(
+      /((?:^|[\s{,(\[;`?&#<|])["']?(?:[A-Za-z0-9_.-]*?(?:app_secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret))["']?\s*[:=]\s*')((?:\\.|[^'\\\r\n]){4,})(')/gi,
+      '$1[REDACTED]$3',
+    )
+    .replace(
+      /((?:^|[\s{,(\[;`?&#<|])["']?(?:[A-Za-z0-9_.-]*?(?:app_secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret))["']?\s*[:=]\s*(?!["']))[^\s"',;}{`&#)\]>|]{4,}/gi,
       '$1[REDACTED]',
     );
 }
@@ -27,16 +35,6 @@ function truncate(text: string, maxLen: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxLen) return trimmed;
   return trimmed.slice(0, Math.max(1, maxLen - 1)) + '…';
-}
-
-export function formatDuration(ms: number): string {
-  const totalSec = Math.max(1, Math.round(ms / 1000));
-  const hours = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
 }
 
 export interface ApprovalCardRenderResult {
@@ -321,10 +319,11 @@ export function buildQuestionCard(input: {
 }
 
 export function buildEscalationCard(input: {
-  actionId: string;
+  actionId?: string;
   escalation: NotifyEscalationDetail;
 }): FeishuCardJson {
   const { escalation } = input;
+  const isNext = escalation.source === 'matters-next';
   const elements: Record<string, unknown>[] = [
     {
       tag: 'div',
@@ -338,7 +337,13 @@ export function buildEscalationCard(input: {
     },
   ];
 
-  if (escalation.options.length > 0) {
+  if (isNext && escalation.options.length > 0) {
+    const options = escalation.options
+      .map((opt, index) => `${index + 1}. ${truncate(scrubSensitiveTokens(opt), 200)}`)
+      .join('\n');
+    elements.push({ tag: 'div', text: { tag: 'lark_md', content: `**备选选项**：\n${options}` } });
+  } else if (escalation.options.length > 0) {
+    if (!input.actionId) throw new Error('Matters escalation buttons require an action ID.');
     const actions = escalation.options.map((opt, optionIndex) => ({
       tag: 'button',
       type: optionIndex === 0 ? 'primary' : 'default',
@@ -346,7 +351,7 @@ export function buildEscalationCard(input: {
       value: { actionId: input.actionId, optionIndex },
     }));
     elements.push({ tag: 'action', actions });
-  } else {
+  } else if (!isNext) {
     elements.push({
       tag: 'note',
       elements: [
@@ -364,7 +369,9 @@ export function buildEscalationCard(input: {
     elements: [
       {
         tag: 'plain_text',
-        content: `子会话：${escalation.childSessionId} · 升级版本 v${escalation.escalationRevision}`,
+        content:
+          `子会话：${escalation.childSessionId} · 升级版本 v${escalation.escalationRevision}` +
+          (isNext ? '\n直接回复此卡片话题向子会话发指令，或在 Pier Web 处理。' : ''),
       },
     ],
   });
@@ -379,43 +386,79 @@ export function buildEscalationCard(input: {
   };
 }
 
-export function buildLongTurnCard(input: {
+const TURN_CARD_MAX_BYTES = 22_000;
+
+function closeMarkdownFence(text: string): string {
+  return (text.match(/```/g)?.length ?? 0) % 2 ? text + '\n```' : text;
+}
+
+export function buildTurnTerminalCard(input: {
   sessionTitle: string;
-  longTurn: NotifyLongTurnDetail;
+  deviceName?: string;
+  turnTerminal: NotifyTurnTerminalDetail;
 }): FeishuCardJson {
-  const isFailed = input.longTurn.status === 'failed';
-  const safeSessionTitle = scrubSensitiveTokens(input.sessionTitle || input.longTurn.sessionId);
-  return {
-    config: { wide_screen_mode: true, update_multi: true },
+  const { turnTerminal, deviceName } = input;
+  const failed = turnTerminal.status === 'failed';
+  const role = turnTerminal.role === 'coordinator' ? '主控' : '';
+  const title = truncate(scrubSensitiveTokens(input.sessionTitle || turnTerminal.sessionId), 120);
+  const device = deviceName ? ` · ${truncate(scrubSensitiveTokens(deviceName), 80)}` : '';
+  const text = scrubSensitiveTokens(
+    turnTerminal.finalText || (failed ? '任务执行失败，请在 Pier 查看详情。' : ''),
+  );
+  const reply = { tag: 'markdown', content: text };
+  const elements: FeishuCardJson[] = [{ tag: 'markdown', content: `**会话**：${title}${device}` }];
+  // Only the first card's worth of code points can fit, even for a single unbroken line.
+  const chars = Array.from(text.slice(0, TURN_CARD_MAX_BYTES));
+  if (chars.length > 600 || text.split('\n', 13).length > 12) {
+    const preview = chars.slice(0, 240).join('').split('\n', 4).join('\n').trimEnd();
+    elements.push(
+      { tag: 'markdown', content: closeMarkdownFence(preview + '…') },
+      {
+        tag: 'collapsible_panel',
+        expanded: false,
+        header: { title: { tag: 'markdown', content: '**展开完整回复**' } },
+        elements: [reply],
+      },
+    );
+  } else {
+    elements.push(reply);
+  }
+  elements.push({
+    tag: 'markdown',
+    content: `会话 ID：${turnTerminal.sessionId} · 直接回复此卡片即可继续对话`,
+  });
+
+  const card = {
+    schema: '2.0',
+    config: { wide_screen_mode: true, update_multi: true, enable_forward: false },
     header: {
-      template: isFailed ? 'red' : 'green',
+      template: failed ? 'red' : 'green',
       title: {
         tag: 'plain_text',
-        content: isFailed ? 'AI Pier · 长耗时任务失败' : 'AI Pier · 长耗时任务已完成',
+        content: `AI Pier · ${role}${failed ? '任务执行失败' : '会话已回复'}`,
       },
     },
-    elements: [
-      {
-        tag: 'div',
-        text: {
-          tag: 'lark_md',
-          content:
-            `**会话**：${truncate(safeSessionTitle, 120)}\n` +
-            `**结果**：${isFailed ? '执行失败' : '已完成'}\n` +
-            `**耗时**：${formatDuration(input.longTurn.durationMs)}`,
-        },
-      },
-      {
-        tag: 'note',
-        elements: [
-          {
-            tag: 'plain_text',
-            content: `会话 ID：${input.longTurn.sessionId} · 直接回复此卡片话题可继续向该会话发消息`,
-          },
-        ],
-      },
-    ],
+    body: { elements },
   };
+  const cardBytes = () => Buffer.byteLength(JSON.stringify(card), 'utf8');
+  if (cardBytes() > TURN_CARD_MAX_BYTES) {
+    const notice = '\n\n> 回复内容较长，余下内容请在 Pier 查看。';
+    // Reserve space for a closing fence while finding the largest JSON-safe prefix.
+    let low = 0;
+    let high = chars.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      reply.content = chars.slice(0, mid).join('') + '\n```' + notice;
+      if (cardBytes() <= TURN_CARD_MAX_BYTES) low = mid;
+      else high = mid - 1;
+    }
+    const prefix = chars.slice(0, low).join('');
+    const lineEnd = prefix.lastIndexOf('\n');
+    const trimmed = lineEnd > prefix.length * 0.6 ? prefix.slice(0, lineEnd) : prefix;
+    reply.content = closeMarkdownFence(trimmed) + notice;
+    if (cardBytes() > TURN_CARD_MAX_BYTES) throw new Error('Feishu card exceeds byte budget.');
+  }
+  return card;
 }
 
 export function buildActionStatusCard(input: {

@@ -64,6 +64,7 @@ function defaultRunner(env: NodeJS.ProcessEnv = process.env): TailscaleCommandRu
   return async (args, { timeoutMs }) => {
     const result = await execFileAsync(binary, [...args], {
       env,
+      windowsHide: true,
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
       encoding: 'utf8',

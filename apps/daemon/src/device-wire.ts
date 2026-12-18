@@ -6,6 +6,7 @@ import {
   PierError,
   historyLimits,
   nativeIdPattern,
+  sessionVisibilities,
 } from '@ai-pier/core';
 import {
   pluginIdPattern,
@@ -16,6 +17,7 @@ import { z } from 'zod';
 
 export { maxDeviceFrame } from './device-chunking.ts';
 export { connection, fromRpc, rpcError, rpcFailure } from './device-rpc.ts';
+export { maintenanceSchema } from './upgrade-state.ts';
 export const uuid = z.string().uuid();
 export const localSessionId = z.string().regex(localSessionIdPattern).max(146);
 export const requestId = uuid;
@@ -90,7 +92,16 @@ export const toolBodySchema = z.object({
 export const historyTurns = z.number().int().min(1).max(historyLimits.maxTurns);
 export const historyCursor = z.string().min(1).max(historyLimits.cursorLength);
 export const historyMetadata = z.object({ before: historyCursor.optional() });
+export const latestPlanSchema = z.object({
+  messageId: z.string().min(1),
+  exchangeId: z.string().min(1),
+  turnId: z.string().optional(),
+  text: z.string(),
+  steps: z.array(z.object({ text: z.string(), status: z.string() })).min(1),
+});
+const focusSchema = z.object({ text: z.string().min(1), since: z.string().optional() });
 export const historyPageSchema = z.object({
+  latestPlan: latestPlanSchema.optional(),
   sessionId: localSessionId,
   messages: z.array(z.unknown()).max(200000),
   turns: z.array(z.unknown()).max(historyLimits.maxTurns).optional(),
@@ -125,6 +136,8 @@ export const sessionSchema = z
     title: z.string().max(10000),
     cwd: z.string().max(4096),
     updatedAt: z.string().max(100),
+    visibility: z.enum(sessionVisibilities).optional(),
+    ephemeral: z.boolean().optional(),
     activity: z
       .object({
         state: z.enum([
@@ -137,6 +150,7 @@ export const sessionSchema = z
           'unknown',
         ]),
         since: z.string().optional(),
+        focus: focusSchema.optional(),
       })
       .passthrough(),
   })
@@ -244,7 +258,11 @@ export const eventBatchSchema = z
             sourceMessageId: z.string().max(256).optional(),
             nativeType: z.string().max(128).optional(),
             activity: z
-              .object({ state: activityState, since: z.string().max(100).optional() })
+              .object({
+                state: activityState,
+                since: z.string().max(100).optional(),
+                focus: focusSchema.optional(),
+              })
               .optional(),
             previousState: activityState.optional(),
             tool: z

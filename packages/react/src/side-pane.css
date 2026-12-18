@@ -1,3 +1,5 @@
+@import './artifact-preview.css';
+
 /* ==========================================================================
    Inline file:// Artifact Chip (Distinct from monospace backtick code pills)
    ========================================================================== */
@@ -234,15 +236,54 @@
   min-width: 0;
 }
 
-:where([data-pier-ui]) .pier-sp-tabs {
+:where([data-pier-ui]) .pier-sp-tab-strip {
+  --scroll-edge: 24px;
+  position: relative;
   flex: 1;
   min-width: 0;
+}
+
+:where([data-pier-ui]) .pier-sp-tabs {
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  scroll-padding-inline: var(--scroll-edge);
+}
+
+:where([data-pier-ui]) .pier-sp-tab-track {
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-top: 4px;
+  width: max-content;
+  height: 100%;
+}
+
+:where([data-pier-ui]) .pier-sp-tab-scroll {
+  --fade-direction: to right;
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: var(--scroll-edge);
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: var(--sp-ink-secondary);
+  background: linear-gradient(var(--fade-direction), var(--sp-chrome-bg) 66%, transparent);
+}
+
+:where([data-pier-ui]) .pier-sp-tab-scroll[data-direction='right'] {
+  --fade-direction: to left;
+  left: auto;
+  right: 0;
+}
+
+:where([data-pier-ui]) .pier-sp-tab-scroll:is(:hover, :focus-visible) {
+  background: var(--sp-hover);
+  color: var(--sp-ink);
 }
 
 :where([data-pier-ui]) .pier-sp-tabs::-webkit-scrollbar {
@@ -504,340 +545,4 @@
 
 :where([data-pier-ui]) .pier-sp-panel[hidden] {
   display: none !important;
-}
-
-/* ==========================================================================
-   PierArtifactPreview (HTML Sandbox / Markdown / Code Lines / Image / Errors)
-   ========================================================================== */
-:where([data-pier-ui]).pier-artifact-preview {
-  --art-bg: var(--bg-canvas, var(--pier-surface, #ffffff));
-  --art-subtle: var(--bg-subtle, var(--pier-subtle-fill, #f3f4f6));
-  --art-code-bg: var(--bg-code, var(--pier-code-fill, #f6f7f9));
-  --art-border: var(--border-default, var(--pier-border, rgba(17, 24, 39, 0.1)));
-  --art-border-subtle: var(--border-subtle, var(--pier-border, rgba(17, 24, 39, 0.07)));
-  --art-ink: var(--ink-primary, var(--pier-text, #111827));
-  --art-muted: var(--ink-muted, var(--pier-muted, #6b7280));
-  --art-danger: var(--tone-danger, var(--pier-error, #dc2626));
-  --art-danger-bg: var(--tone-danger-bg, #fef2f2);
-  --art-danger-border: var(--tone-danger-border, rgba(220, 38, 38, 0.22));
-  --art-highlight-bg: rgba(245, 158, 11, 0.14);
-  --art-highlight-bar: #d97706;
-
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--art-bg);
-  color: var(--art-ink);
-  overflow: hidden;
-}
-
-:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']).pier-artifact-preview {
-  --art-bg: var(--bg-canvas, #14171e);
-  --art-subtle: var(--bg-subtle, #1d222c);
-  --art-code-bg: var(--bg-code, #0e1117);
-  --art-border: var(--border-default, rgba(255, 255, 255, 0.11));
-  --art-border-subtle: var(--border-subtle, rgba(255, 255, 255, 0.07));
-  --art-ink: var(--ink-primary, #f3f4f6);
-  --art-muted: var(--ink-muted, #9ca3af);
-  --art-danger: var(--tone-danger, #f87171);
-  --art-danger-bg: var(--tone-danger-bg, rgba(239, 68, 68, 0.12));
-  --art-danger-border: var(--tone-danger-border, rgba(248, 113, 113, 0.26));
-  --art-highlight-bg: rgba(251, 191, 36, 0.14);
-  --art-highlight-bar: #fbbf24;
-}
-
-:where([data-pier-ui]) .pier-artifact-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 36px;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--art-border-subtle);
-  background: var(--art-bg);
-  flex-shrink: 0;
-  min-width: 0;
-}
-
-:where([data-pier-ui]) .pier-artifact-path {
-  flex: 1;
-  min-width: 0;
-  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
-  font-size: 11px;
-  color: var(--art-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-:where([data-pier-ui]) .pier-artifact-toolbar-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-:where([data-pier-ui]) .pier-artifact-body {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-/* HTML Isolated Full-Bleed Sandbox Stage */
-:where([data-pier-ui]) .pier-artifact-html-stage {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  background: #ffffff;
-  color-scheme: light;
-}
-
-:where([data-pier-ui]) .pier-artifact-iframe {
-  flex: 1;
-  width: 100%;
-  height: 100%;
-  border: 0;
-  display: block;
-  background: #ffffff;
-}
-
-/* Markdown Preview Stage */
-:where([data-pier-ui]) .pier-artifact-md-stage {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  padding: 18px 22px 28px;
-  font-size: 14px;
-  line-height: 1.65;
-}
-
-/* Image Preview Stage (reuses ImageViewport) */
-:where([data-pier-ui]) .pier-artifact-image-stage {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--art-code-bg);
-  overflow: hidden;
-}
-
-:where([data-pier-ui]) .pier-artifact-image-stage .turn-image-actions {
-  border-top: 1px solid var(--art-border-subtle);
-  background: var(--art-bg);
-}
-
-:where([data-pier-ui]) .pier-artifact-image-stage .turn-image-actions :is(button, a) {
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--art-border);
-  background: var(--art-subtle);
-  color: var(--art-ink);
-  font-size: 12px;
-  text-decoration: none;
-  cursor: pointer;
-}
-
-/* Code / JSON / SVG / Text Line-Numbered Viewer */
-:where([data-pier-ui]) .pier-artifact-code {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  background: var(--art-code-bg);
-  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
-  font-size: 12.5px;
-  line-height: 1.6;
-}
-
-:where([data-pier-ui]) .pier-code-lines {
-  display: table;
-  min-width: 100%;
-  padding: 8px 0 24px;
-}
-
-:where([data-pier-ui]) .pier-code-line {
-  display: table-row;
-}
-
-:where([data-pier-ui]) .pier-code-line.is-highlighted {
-  background: var(--art-highlight-bg);
-}
-
-:where([data-pier-ui]) .pier-code-ln {
-  display: table-cell;
-  width: 1%;
-  min-width: 44px;
-  padding: 0 12px 0 10px;
-  text-align: right;
-  color: var(--art-muted);
-  opacity: 0.68;
-  user-select: none;
-  vertical-align: top;
-  font-variant-numeric: tabular-nums;
-  border-left: 3px solid transparent;
-}
-
-:where([data-pier-ui]) .pier-code-line.is-highlighted .pier-code-ln {
-  border-left-color: var(--art-highlight-bar);
-  color: var(--art-ink);
-  opacity: 1;
-  font-weight: 600;
-}
-
-:where([data-pier-ui]) .pier-code-text {
-  display: table-cell;
-  padding: 0 16px 0 4px;
-  white-space: pre;
-  color: var(--art-ink);
-  background: transparent;
-}
-
-/* Dark theme high-contrast syntax colors for highlight.js (higher specificity than flow.css light defaults) */
-[data-theme='dark'] [data-pier-ui] .hljs-comment,
-[data-theme='dark'] [data-pier-ui] .hljs-quote,
-[data-pier-theme='dark'] .hljs-comment,
-[data-pier-theme='dark'] .hljs-quote {
-  color: #8b949e;
-}
-
-[data-theme='dark'] [data-pier-ui] .hljs-keyword,
-[data-theme='dark'] [data-pier-ui] .hljs-selector-tag,
-[data-theme='dark'] [data-pier-ui] .hljs-literal,
-[data-pier-theme='dark'] .hljs-keyword,
-[data-pier-theme='dark'] .hljs-selector-tag,
-[data-pier-theme='dark'] .hljs-literal {
-  color: #d2a8ff;
-}
-
-[data-theme='dark'] [data-pier-ui] .hljs-title,
-[data-theme='dark'] [data-pier-ui] .hljs-function,
-[data-theme='dark'] [data-pier-ui] .hljs-section,
-[data-theme='dark'] [data-pier-ui] .hljs-name,
-[data-pier-theme='dark'] .hljs-title,
-[data-pier-theme='dark'] .hljs-function,
-[data-pier-theme='dark'] .hljs-section,
-[data-pier-theme='dark'] .hljs-name {
-  color: #79c0ff;
-}
-
-[data-theme='dark'] [data-pier-ui] .hljs-number,
-[data-theme='dark'] [data-pier-ui] .hljs-built_in,
-[data-theme='dark'] [data-pier-ui] .hljs-attr,
-[data-pier-theme='dark'] .hljs-number,
-[data-pier-theme='dark'] .hljs-built_in,
-[data-pier-theme='dark'] .hljs-attr {
-  color: #ffa657;
-}
-
-[data-theme='dark'] [data-pier-ui] .hljs-string,
-[data-theme='dark'] [data-pier-ui] .hljs-regexp,
-[data-theme='dark'] [data-pier-ui] .hljs-addition,
-[data-pier-theme='dark'] .hljs-string,
-[data-pier-theme='dark'] .hljs-regexp,
-[data-pier-theme='dark'] .hljs-addition {
-  color: #7ee787;
-}
-
-[data-theme='dark'] [data-pier-ui] .hljs-deletion,
-[data-pier-theme='dark'] .hljs-deletion {
-  color: #ffa198;
-}
-
-/* Loading & Error States */
-:where([data-pier-ui]) .pier-artifact-state {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 28px 20px;
-  color: var(--art-muted);
-  font-size: 13px;
-}
-
-:where([data-pier-ui]) .pier-artifact-spinner {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: 2px solid var(--art-border);
-  border-top-color: var(--art-ink);
-  animation: ai-pier-work-spin 0.8s linear infinite;
-}
-
-:where([data-pier-ui]) .pier-artifact-error {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px 20px;
-  overflow: auto;
-}
-
-:where([data-pier-ui]) .pier-artifact-error-card {
-  width: min(440px, 100%);
-  padding: 16px 18px;
-  border-radius: 12px;
-  background: var(--art-danger-bg);
-  border: 1px solid var(--art-danger-border);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-:where([data-pier-ui]) .pier-artifact-error-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  color: var(--art-danger);
-}
-
-:where([data-pier-ui]) .pier-artifact-error-head strong {
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-:where([data-pier-ui]) .pier-artifact-error-badge {
-  margin-left: auto;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-family: var(--pier-mono, ui-monospace, 'SFMono-Regular', Consolas, monospace);
-  font-size: 10.5px;
-  background: color-mix(in srgb, var(--art-danger) 12%, transparent);
-  color: var(--art-danger);
-}
-
-:where([data-pier-ui]) .pier-artifact-error-card p {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--art-ink);
-}
-
-:where([data-pier-ui]) .pier-artifact-error-path {
-  display: block;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--art-bg);
-  border: 1px solid var(--art-border-subtle);
-  font-size: 11px;
-  color: var(--art-muted);
-  overflow-wrap: anywhere;
-}
-
-:where([data-pier-ui]) .pier-artifact-error-actions {
-  display: flex;
-  justify-content: flex-end;
 }

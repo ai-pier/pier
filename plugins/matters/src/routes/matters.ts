@@ -1,0 +1,261 @@
+import type { FastifyInstance } from 'fastify';
+import { PierError } from '@ai-pier/core';
+import {
+  matterGrantModes,
+  matterLimits,
+  matterStatuses,
+  type IssueMatterGrantInput,
+  type Matter,
+  type CreateMatterInput,
+  type UpdateMatterInput,
+} from '../model.ts';
+import type { MatterRouteContext } from './context.ts';
+import {
+  uuidParam,
+  rosterQuerySchema,
+  rosterFilters,
+  createMatterProperties,
+  matterIdParams,
+  type RosterQuery,
+} from './schemas.ts';
+
+export function registerMatterRoutes(
+  api: FastifyInstance,
+  {
+    host,
+    store,
+    canAccessMatter,
+    assertMatterAccess,
+    assertNoMatterGrant,
+    buildMatterContext,
+    supportsServerEscalationResolve,
+    resolveCreationOwner,
+  }: MatterRouteContext,
+) {
+  api.get('/matters/workspace', async (req) => {
+    assertNoMatterGrant(req);
+    const snapshot = {
+      ...(await store.workspaceSnapshot()),
+      capabilities: {
+        serverEscalationResolve: supportsServerEscalationResolve,
+      },
+    };
+    const principal = host.getRequestPrincipal(req);
+    if (!principal || principal.role === 'admin') return snapshot;
+    const visibleMatters: Matter[] = [];
+    for (const matter of snapshot.matters) {
+      if (await canAccessMatter(req, 'read', matter)) visibleMatters.push(matter);
+    }
+    const visibleIds = new Set(visibleMatters.map((m) => m.id));
+    const memoryCounts: Record<string, number> = {};
+    for (const [id, count] of Object.entries(snapshot.memoryCounts)) {
+      if (visibleIds.has(id)) memoryCounts[id] = count;
+    }
+    return {
+      ...snapshot,
+      matters: visibleMatters,
+      bindings: snapshot.bindings.filter((b) => visibleIds.has(b.matterId)),
+      delegations: snapshot.delegations.filter((d) => visibleIds.has(d.matterId)),
+      memoryCounts,
+    };
+  });
+
+  api.get<{ Querystring: { parentId?: string; includeArchived?: string } }>(
+    '/matters',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            parentId: { type: 'string', maxLength: 128 },
+            includeArchived: { type: 'string', enum: ['0', '1', 'true', 'false'] },
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const parentId =
+        req.query.parentId === undefined
+          ? undefined
+          : req.query.parentId === '' || req.query.parentId === 'root'
+            ? null
+            : req.query.parentId;
+      const includeArchived =
+        req.query.includeArchived === '1' || req.query.includeArchived === 'true';
+      const listed = await store.listMatters({ parentId, includeArchived });
+      const principal = host.getRequestPrincipal(req);
+      if (!principal || principal.role === 'admin') return { matters: listed };
+      const visible: Matter[] = [];
+      for (const matter of listed) {
+        if (await canAccessMatter(req, 'read', matter)) visible.push(matter);
+      }
+      return { matters: visible };
+    },
+  );
+
+  api.post<{ Body: CreateMatterInput }>(
+    '/matters',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['title'],
+          properties: {
+            ...createMatterProperties,
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const { ownerId } = await resolveCreationOwner(req, req.body);
+      const matter = await store.createMatter({ ...req.body, ownerId });
+      host.notifyWorkspaceChange();
+      return matter;
+    },
+  );
+
+  api.get<{ Params: { matterId: string }; Querystring: RosterQuery }>(
+    '/matters/:matterId',
+    {
+      schema: {
+        params: matterIdParams,
+        querystring: rosterQuerySchema,
+      },
+    },
+    async (req) => {
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'read', matter);
+      return buildMatterContext(
+        req.params.matterId,
+        req.query.sessionId,
+        rosterFilters(req.query),
+        req,
+      );
+    },
+  );
+
+  api.patch<{ Params: { matterId: string }; Body: UpdateMatterInput }>(
+    '/matters/:matterId',
+    {
+      schema: {
+        params: matterIdParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: matterLimits.titleChars },
+            parentId: { anyOf: [{ type: 'null' }, uuidParam] },
+            summary: { type: 'string', maxLength: matterLimits.summaryChars },
+            status: { type: 'string', enum: [...matterStatuses] },
+            scopeKey: {
+              anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 128 }],
+            },
+            policy: createMatterProperties.policy,
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const existing = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'write', existing);
+      if (req.body.parentId && req.body.parentId !== existing.parentId) {
+        const parent = await store.requireMatter(req.body.parentId);
+        await assertMatterAccess(req, 'write', parent);
+      }
+      const matter = await store.updateMatter(req.params.matterId, req.body);
+      host.notifyWorkspaceChange();
+      return matter;
+    },
+  );
+
+  api.delete<{ Params: { matterId: string } }>(
+    '/matters/:matterId',
+    {
+      schema: {
+        params: matterIdParams,
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const existing = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'manage', existing);
+      const deleted = await store.deleteMatter(req.params.matterId);
+      if (!deleted) throw new PierError('matter_not_found', '未找到指定的事项分组。', 404);
+      host.notifyWorkspaceChange();
+      return { deleted: true, matterId: req.params.matterId };
+    },
+  );
+
+  api.get<{ Params: { matterId: string } }>(
+    '/matters/:matterId/grants',
+    {
+      schema: {
+        params: matterIdParams,
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'manage', matter);
+      return await store.listMatterGrants(req.params.matterId);
+    },
+  );
+
+  api.post<{ Params: { matterId: string }; Body: IssueMatterGrantInput }>(
+    '/matters/:matterId/grants',
+    {
+      schema: {
+        params: matterIdParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            mode: { type: 'string', enum: [...matterGrantModes] },
+            ttlSeconds: { type: 'integer', minimum: 1, maximum: 2_592_000 },
+            subject: { type: 'string', minLength: 1, maxLength: 256 },
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'manage', matter);
+      const principal = host.getRequestPrincipal(req);
+      return await store.issueMatterGrant(req.params.matterId, {
+        ...(req.body ?? {}),
+        issuedBy: principal?.id ?? 'admin',
+      });
+    },
+  );
+
+  api.delete<{ Params: { matterId: string; grantId: string } }>(
+    '/matters/:matterId/grants/:grantId',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['matterId', 'grantId'],
+          properties: {
+            matterId: uuidParam,
+            grantId: { type: 'string', format: 'uuid' },
+          },
+        },
+      },
+    },
+    async (req) => {
+      assertNoMatterGrant(req);
+      const matter = await store.requireMatter(req.params.matterId);
+      await assertMatterAccess(req, 'manage', matter);
+      if (!(await store.revokeMatterGrant(req.params.matterId, req.params.grantId))) {
+        throw new PierError('grant_not_found', '该事项授权凭证不存在。', 404);
+      }
+      return { ok: true };
+    },
+  );
+}

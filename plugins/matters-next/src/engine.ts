@@ -21,6 +21,7 @@ export class DelegationEngine {
   private readonly host: PierPluginServerHost;
   private readonly sending = new Set<string>();
   private readonly retries = new Map<string, NodeJS.Timeout>();
+  private readonly preDelegationSends = new Set<string>();
   private stopped = false;
   constructor(store: MattersStore, host: PierPluginServerHost) {
     this.store = store;
@@ -29,10 +30,23 @@ export class DelegationEngine {
   close() {
     this.stopped = true;
     for (const timer of this.retries.values()) clearTimeout(timer);
+    this.preDelegationSends.clear();
   }
-  private save(d: Delegation) {
-    this.store.save(d);
-    this.host.notifyWorkspaceChange();
+  private commit<T extends Delegation | undefined>(update: () => T): T {
+    const { d, escalated } = this.store.transaction(() => {
+      const d = update();
+      // Activity and human input can update a pending escalation without creating a new one.
+      const escalated =
+        d?.status === 'needs-human' &&
+        d.escalation?.escalationRevision !==
+          this.store.requireDelegation(d.id).escalation?.escalationRevision;
+      if (d) this.store.save(d);
+      return { d, escalated };
+    });
+    if (d) {
+      this.host.notifyWorkspaceChange();
+      if (escalated) emitDelegation(this.host, d, { type: 'delegation.escalated' });
+    }
     return d;
   }
   private observe(id: string, completedTurnId?: string) {
@@ -60,13 +74,24 @@ export class DelegationEngine {
       if (!d) return;
       if (d.reviewRev !== before.reviewRev || closed(d) || d.status !== 'active') throw error;
       intervene(d, '无法读取已绑定的子会话，请核对后恢复。');
-      this.save(d);
+      this.commit(() => d);
     }
   }
 
   handleHumanSend(event: HumanSendLifecycleEvent, recovering = false) {
     const { sessionId, requestId } = event;
-    const changed = this.store.transaction(() => {
+    if (!recovering) {
+      if (event.phase === 'dispatching') {
+        if (!this.store.forChild(sessionId)) {
+          this.preDelegationSends.add(requestId);
+          return;
+        }
+        this.preDelegationSends.delete(requestId);
+      } else if (this.preDelegationSends.delete(requestId)) {
+        return;
+      }
+    }
+    const changed = this.commit(() => {
       const d = this.store.forChild(sessionId);
       if (!d) return;
       const prev = this.store.inputs(d.id).find((i) => i.requestId === requestId);
@@ -84,7 +109,6 @@ export class DelegationEngine {
         });
         if (d.status === 'reviewing') invalidate(d);
       } else if (event.phase === 'delivered') {
-        if (!prev && event.delivery === undefined) return;
         this.delivered(
           d,
           requestId,
@@ -98,7 +122,7 @@ export class DelegationEngine {
         this.store.putInput(d.id, { ...prev, state: unknown ? 'unknown' : 'failed' });
         if (unknown) intervene(d, '投递结果未知，请核对原生会话后恢复托管。');
       }
-      return this.save(d);
+      return d;
     });
     if (changed && !recovering && event.phase !== 'dispatching') this.observe(changed.id);
   }
@@ -148,7 +172,7 @@ export class DelegationEngine {
             intervene(d, '子会话需要处理，状态 ' + state);
           }
         }
-        this.save(d);
+        this.commit(() => d);
       }
       if (state === 'idle' || !state)
         this.observe(d.id, event.type === 'turn.completed' ? event.turnId : undefined);
@@ -175,7 +199,7 @@ export class DelegationEngine {
       return;
     const detail = await this.host.readSession(start.childSessionId, historyLimits.maxTurns);
     if (this.stopped) return;
-    const wake = this.store.transaction(() => {
+    const changed = this.commit(() => {
       const d = this.store.getDelegation(id);
       if (
         !d ||
@@ -204,8 +228,7 @@ export class DelegationEngine {
             intervene(d, '子会话需要处理，状态 ' + state);
           else d.status = state === 'waiting-approval' ? 'waiting-approval' : 'active';
         }
-        this.save(d);
-        return;
+        return d;
       }
       if (d.status === 'waiting-approval') d.status = 'active';
       if (inputs.some((i) => i.state === 'dispatching')) return;
@@ -234,7 +257,7 @@ export class DelegationEngine {
             ))
         ) {
           intervene(d, '无法确认原生轮次或排队输入的消费情况。');
-          this.save(d);
+          return d;
         }
         return;
       }
@@ -258,17 +281,16 @@ export class DelegationEngine {
         d.reviewRev++;
         schedule(d, 'review');
       }
-      this.save(d);
-      return d.pendingCallback;
+      return d;
     });
-    if (wake) await this.flush(id);
+    if (changed?.pendingCallback) await this.flush(id);
   }
 
   async reviewDelegation(id: string, r: Review) {
     const before = this.store.requireDelegation(id);
     if (before.status !== 'reviewing' || r.reviewRev !== before.reviewRev) stale();
     const detail = await this.host.readSession(before.childSessionId, historyLimits.maxTurns);
-    const d = this.store.transaction(() => {
+    const d = this.commit(() => {
       const d = this.store.requireDelegation(id);
       if (
         d.status !== 'reviewing' ||
@@ -310,7 +332,7 @@ export class DelegationEngine {
         invalidate(d);
         schedule(d, 'revise');
       }
-      return this.save(d);
+      return d;
     });
     if (d.pendingCallback) await this.flush(id);
     if (closed(d)) this.observeParent(d);
@@ -349,7 +371,7 @@ export class DelegationEngine {
         if (action === 'cancel') this.store.clearInputs(id);
       }
     }
-    this.save(d);
+    this.commit(() => d);
     if (closed(d)) this.observeParent(d);
     return d;
   }
@@ -384,13 +406,13 @@ export class DelegationEngine {
   }
   private acknowledge(d: Delegation, receipt: Receipt) {
     const revise = d.callbackKind === 'revise';
-    this.store.transaction(() => {
+    this.commit(() => {
       d.pendingCallback = false;
       if (revise) {
         d.autoRounds++;
         this.delivered(d, d.callbackRequestId!, receipt);
       } else if (receipt.turnStatus === 'failed') intervene(d, '主控验收回调执行失败。');
-      this.save(d);
+      return d;
     });
     if (revise) emitDelegation(this.host, d, { type: 'delegation.followup' });
   }
@@ -421,7 +443,7 @@ export class DelegationEngine {
       if (!idle(detail)) {
         if (['failed', 'interrupted', 'unknown'].includes(detail.session.activity.state)) {
           intervene(d, '目标会话状态异常，请核对。');
-          this.save(d);
+          this.commit(() => d);
         }
         return;
       }
@@ -453,14 +475,18 @@ export class DelegationEngine {
             (error instanceof PierError ? error.code : 'unknown') +
             ')',
         );
-        this.save(d);
+        this.commit(() => d);
       }
     } finally {
       this.sending.delete(requestId);
     }
   }
   private async recoverOne(id: string) {
+    const initial = this.store.requireDelegation(id);
+    const pendingWakeupId = this.store.sessionIntake(initial.childSessionId)?.pendingWakeup
+      ?.requestId;
     for (const i of this.store.inputs(id).filter((i) => i.state === 'dispatching')) {
+      if (i.requestId === pendingWakeupId) continue;
       const d = this.store.requireDelegation(id);
       const op = await this.host.readOperation(i.requestId);
       if (this.stopped) return;
@@ -502,7 +528,7 @@ export class DelegationEngine {
         if (fresh.callbackKind === 'revise') await this.flush(id);
       } else if (fresh.pendingCallback || op) {
         intervene(fresh, '无法确认回调是否送达，请核对操作 ' + requestId);
-        this.save(fresh);
+        this.commit(() => fresh);
         return;
       }
     }
@@ -522,7 +548,7 @@ export class DelegationEngine {
           fresh.status !== 'needs-human'
         ) {
           intervene(fresh, '启动时无法核对原生状态，请人工确认。');
-          this.save(fresh);
+          this.commit(() => fresh);
         }
       }
     }

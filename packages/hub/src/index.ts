@@ -231,6 +231,7 @@ export interface HubDeviceSummary {
   nodeVersion?: string;
   lastSeen?: string;
   online: boolean;
+  maintenance?: import('@ai-pier/core').DeviceMaintenance;
 }
 
 export interface PierHubInstance {
@@ -382,6 +383,7 @@ export async function createPierHub(options: CreatePierHubOptions): Promise<Pier
         ...(device.nodeVersion && { nodeVersion: device.nodeVersion }),
         ...(device.lastSeen && { lastSeen: device.lastSeen }),
         online: hub.online(device.id),
+        ...(device.maintenance && { maintenance: device.maintenance }),
       }));
     },
     async pruneOfflineDevices(maxAgeMs) {

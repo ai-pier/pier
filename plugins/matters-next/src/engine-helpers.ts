@@ -19,7 +19,7 @@ export function intervene(
 ) {
   invalidate(d);
   d.status = 'needs-human';
-  d.escalation = { reason, options, remainingBlocking };
+  d.escalation = { escalationRevision: d.reviewRev, reason, options, remainingBlocking };
 }
 
 export function schedule(d: Delegation, kind: 'review' | 'revise') {
@@ -69,7 +69,7 @@ export function terminalFailedTurnIndex(
       (m) => m.role === 'user' && m.sourceMessageId === input.clientMessageId && !m.provisional,
     );
   if (queued && !source) return undefined;
-  const turnId = queued ? source && source.turnId : input.turnId || (source && source.turnId);
+  const turnId = queued ? source && source.turnId : (source && source.turnId) || input.turnId;
   if (!turnId || !detail.turns?.length) return undefined;
   const idx = detail.turns.findIndex((t) => t.id === turnId);
   if (idx === -1) return undefined;
@@ -85,7 +85,7 @@ export function consumed(input: DelegationInput, detail: Detail) {
       (m) => m.role === 'user' && m.sourceMessageId === input.clientMessageId && !m.provisional,
     );
   if (queued && !source) return false;
-  const turnId = queued ? source && source.turnId : input.turnId || (source && source.turnId);
+  const turnId = queued ? source && source.turnId : (source && source.turnId) || input.turnId;
   if (!turnId) return false;
   const turn = detail.turns?.find((t) => t.id === turnId);
   return turn

@@ -17,6 +17,8 @@ export interface PierUsageSessionPaneProps {
   sessionId?: string;
   locale?: UsageLocale;
   theme?: UsageTheme;
+  /** Set to false when the surrounding tab already labels the pane. */
+  showTitle?: boolean;
   onOpenDashboard?: () => void;
 }
 
@@ -25,6 +27,7 @@ export function PierUsageSessionPane({
   sessionId,
   locale = 'zh',
   theme = 'light',
+  showTitle = true,
   onOpenDashboard,
 }: PierUsageSessionPaneProps) {
   const isEn = locale === 'en';
@@ -76,15 +79,15 @@ export function PierUsageSessionPane({
       data-testid="pier-usage-sidepane"
     >
       <div className="pier-usage-sp-head">
-        <h3 className="pier-usage-sp-title">
-          {isEn ? 'Session Token Usage' : '当前会话 Token 用量'}
-          {sessionData?.deviceName && (
-            <span className="pier-usage-pill" style={{ marginLeft: 6 }}>
-              {sessionData.deviceName}
-            </span>
-          )}
-        </h3>
-        <div className="pier-usage-actions">
+        {showTitle && (
+          <h3 className="pier-usage-sp-title">
+            {isEn ? 'Session Token Usage' : '当前会话 Token 用量'}
+          </h3>
+        )}
+        {sessionData?.deviceName && (
+          <span className="pier-usage-pill">{sessionData.deviceName}</span>
+        )}
+        <div className="pier-usage-actions" style={{ marginInlineStart: 'auto' }}>
           <button
             type="button"
             className="pier-usage-btn"
