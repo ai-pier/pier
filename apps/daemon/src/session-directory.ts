@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { PierError } from '@ai-pier/core';
+import { PierError, normalizeSourceIssueSeverity } from '@ai-pier/core';
 import type { SessionList } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type {
@@ -71,7 +71,11 @@ export class SessionDirectory {
   }
 
   scoped(current: PublishedCatalog): PublishedCatalog {
-    const unavailable = new Set(current.list.issues.map(({ agent }) => agent));
+    const unavailable = new Set(
+      current.list.issues
+        .filter((issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error')
+        .map(({ agent }) => agent),
+    );
     const sessions = current.list.sessions
       .filter(({ id, cwd }) => this.service.visibleRecord(id, cwd))
       .map((session) =>

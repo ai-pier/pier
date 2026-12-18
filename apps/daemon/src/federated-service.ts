@@ -112,12 +112,15 @@ export class FederatedService extends PierService {
   private decorate(device: import('./storage/types.ts').PairedDevice, s: Session): Session {
     const online = this.hub.online(device.id);
     // A P2 warning (e.g. CLI not installed) still leaves historical sessions
-    // readable, so it must not mark the source unavailable for activity.
-    const sourceUnavailable = device.issues.some(
-      (issue) =>
-        issue.agent === s.agent &&
-        normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
-    );
+    // readable, and an offline device already reports its offline state rather
+    // than stale pre-disconnect source errors.
+    const sourceUnavailable =
+      online &&
+      device.issues.some(
+        (issue) =>
+          issue.agent === s.agent &&
+          normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+      );
     return {
       ...s,
       id: remoteSession(device.id, s.id),
@@ -143,13 +146,15 @@ export class FederatedService extends PierService {
     const sessions = [...local.sessions, ...remote].sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
     );
-    const issues = devices.flatMap((device) =>
-      device.issues.map((issue) => ({
-        ...issue,
-        deviceId: device.id,
-        message: `${device.name}: ${issue.message}`,
-      })),
-    );
+    const issues = devices
+      .filter((device) => this.hub.online(device.id))
+      .flatMap((device) =>
+        device.issues.map((issue) => ({
+          ...issue,
+          deviceId: device.id,
+          message: `${device.name}: ${issue.message}`,
+        })),
+      );
     return { ...local, sessions, issues: [...local.issues, ...issues] };
   }
   override mergeCatalog(_local: SessionList): SessionList {

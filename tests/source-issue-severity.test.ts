@@ -8,6 +8,7 @@ import {
   CLI_NOT_INSTALLED_CODE,
   normalizeSourceIssueSeverity,
   isWarningSourceIssue,
+  type Adapter,
   type Agent,
   type Session,
   type SourceIssue,
@@ -15,7 +16,12 @@ import {
 import { listSchema, catalogUpdateSchema } from '../apps/daemon/src/device-wire.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { FederatedService } from '../apps/daemon/src/federated-service.ts';
+import { SessionDirectory } from '../apps/daemon/src/session-directory.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { mergeDeviceSnapshot } from '../apps/daemon/src/storage/devices-logic.ts';
+import { PierService, runtimeSourcePrefix } from '../packages/core/src/service.ts';
 
 const warningIssue: SourceIssue = {
   agent: 'agy',
@@ -197,4 +203,98 @@ test('event store reconciles removed sessions for warning-only agents but blocks
   const kept = errorStore.catalogAfter(0);
   assert.equal(kept?.list.sessions.length, 1);
   assert.equal(kept?.list.sessions[0]?.id, 'error-session');
+});
+
+test('FederatedService.mergeCatalogAsync suppresses stale issues from offline devices while preserving online device issues', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-severity-federated-'));
+  const devicesStore = new DevicesStore(dir, 'Hub');
+  const journal = new SendJournal(dir);
+  const hub = new DeviceHub(devicesStore);
+  t.after(async () => {
+    devicesStore.close();
+    journal.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const offlineId = randomUUID();
+  const onlineId = randomUUID();
+  devicesStore.enroll(offlineId, 'OfflineMac', 'cred-1', 'owner-1');
+  devicesStore.enroll(onlineId, 'OnlineBox', 'cred-2', 'owner-1');
+  // Establish healthy snapshots first, then simulate source failures before offline disconnect.
+  devicesStore.snapshot(offlineId, [makeSession('codex', 'off-codex')], []);
+  devicesStore.snapshot(onlineId, [makeSession('codex', 'on-codex')], []);
+  devicesStore.snapshot(offlineId, [], [errorIssue, warningIssue]);
+  devicesStore.snapshot(onlineId, [], [errorIssue]);
+
+  const fakeHub = Object.create(hub) as DeviceHub;
+  fakeHub.online = (id: string) => id === onlineId;
+  const service = new FederatedService([], () => true, fakeHub, journal);
+
+  const merged = await service.mergeCatalogAsync({ sessions: [], issues: [] });
+  assert.equal(merged.issues.length, 1);
+  assert.equal(merged.issues[0]?.deviceId, onlineId);
+  assert.match(merged.issues[0]?.message ?? '', /^OnlineBox:/);
+
+  const offlineSession = merged.sessions.find((s) => s.id.endsWith('off-codex'));
+  const onlineSession = merged.sessions.find((s) => s.id.endsWith('on-codex'));
+  assert.equal(offlineSession?.device?.online, false);
+  assert.equal(offlineSession?.device?.sourceUnavailable, undefined);
+  assert.deepEqual(offlineSession?.activity, { state: 'unknown' });
+  assert.equal(onlineSession?.device?.online, true);
+  assert.equal(onlineSession?.device?.sourceUnavailable, true);
+  assert.deepEqual(onlineSession?.activity, { state: 'unknown' });
+});
+
+test('SessionDirectory.scoped keeps activity intact for warning-only issues and degrades error issues', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-severity-dir-'));
+  const events = new EventStore(dir);
+  const stubAdapter = (agent: Agent): Adapter => ({
+    agent,
+    list: async () => [],
+    lookup: async () => {
+      throw new Error('unused');
+    },
+    read: async () => {
+      throw new Error('unused');
+    },
+    send: async () => {
+      throw new Error('unused');
+    },
+  });
+  const service = new PierService(
+    [
+      { adapter: stubAdapter('agy'), source: 'src' },
+      { adapter: stubAdapter('codex'), source: 'src' },
+    ],
+    () => true,
+  );
+  const shutdown = new AbortController();
+  t.after(async () => {
+    shutdown.abort();
+    events.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const agyId = `${runtimeSourcePrefix('agy', 'src')}.agy-live`;
+  const codexId = `${runtimeSourcePrefix('codex', 'src')}.codex-broken`;
+  const directory = new SessionDirectory(events, service, shutdown.signal);
+  const scoped = directory.scoped({
+    completed: 1,
+    revision: 1,
+    directoryRevision: 1,
+    observedAt: '2026-12-18T00:00:00.000Z',
+    reconciledAt: '2026-12-18T00:00:00.000Z',
+    list: {
+      sessions: [
+        { ...makeSession('agy', agyId), activity: { state: 'running' } },
+        { ...makeSession('codex', codexId), activity: { state: 'running' } },
+      ],
+      issues: [warningIssue, errorIssue],
+    },
+  });
+
+  const agySession = scoped.list.sessions.find((s) => s.id === agyId);
+  const codexSession = scoped.list.sessions.find((s) => s.id === codexId);
+  assert.deepEqual(agySession?.activity, { state: 'running' });
+  assert.deepEqual(codexSession?.activity, { state: 'unknown' });
 });
