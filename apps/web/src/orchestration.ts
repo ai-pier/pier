@@ -77,6 +77,15 @@ export function useTheme() {
     document.documentElement.dataset.theme = theme;
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.setAttribute('content', theme);
+    // The workbench frame and top bar use --bg-canvas. Read the same CSS source
+    // after applying the theme rather than maintaining a second color palette.
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    if (themeColor) {
+      themeColor.setAttribute(
+        'content',
+        getComputedStyle(document.documentElement).getPropertyValue('--bg-canvas').trim(),
+      );
+    }
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch {

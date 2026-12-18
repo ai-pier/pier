@@ -84,6 +84,7 @@ export function eventRoutes(
       const signal = AbortSignal.any([closed.signal, shutdown]);
       let cursor = since == null ? (await store.bounds()).last : Number(since);
       let directoryRevision = await store.directoryRevision();
+      let lastHeartbeatAt = Date.now();
       let page = await store.replay(cursor, req.query.session);
       if (page.reset !== undefined) cursor = page.reset;
       await reply.sse.send({
@@ -101,6 +102,12 @@ export function eventRoutes(
         if (current) await announce(current);
         while (!signal.aborted && reply.sse.isConnected) {
           if (isAuthorized && !(await isAuthorized(req))) break;
+          // Named liveness frames are observable through the supported EventSource API;
+          // transport comments alone cannot establish browser-side connection health.
+          if (Date.now() - lastHeartbeatAt >= 15_000) {
+            await reply.sse.send({ event: 'heartbeat', data: {} });
+            lastHeartbeatAt = Date.now();
+          }
           if (!req.query.session) {
             const revision = await store.directoryRevision();
             if (revision !== directoryRevision) {

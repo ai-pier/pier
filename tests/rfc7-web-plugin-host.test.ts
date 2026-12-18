@@ -231,7 +231,7 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
         import {createPierWebPluginHost} from '@ai-pier/sdk/plugins';
         const client = new PierClient({baseUrl:'/pier-hub/', token:'test-only'});
         const options = {
-          allowPlugins:['invalid','throw','render','update','good','denied'],
+          allowPlugins:['invalid','throw','render','update','good','denied','foreign','query'],
           denyPlugins:['denied'],
         };
         window.run = async () => {
@@ -270,7 +270,7 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
   });
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const requested: string[] = [];
   const scripts: Record<string, string> = {
     invalid: 'throw new Error("import")',
@@ -288,10 +288,13 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
     }`,
     denied: 'throw new Error("denied")',
     omitted: 'throw new Error("omitted")',
+    foreign: 'export function register(){}',
+    query: 'export function register(){}',
   };
   const root = '/pier-hub/api/plugins';
   await page.route('**/*', async (route) => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
     if (path === '/')
       return route.fulfill({
         contentType: 'text/html',
@@ -299,14 +302,18 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
       });
     if (path === '/sdk.js')
       return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
-    requested.push(path);
+    requested.push(path + url.search);
     if (path === root) {
       assert.equal(route.request().headers().authorization, 'Bearer test-only');
       return route.fulfill({
         json: Object.keys(scripts).map((id) => ({
           id,
+          version: '0.2.0 +/?#',
           web: {
-            entryUrl: '/api/plugins/' + id + '/web/entry.js',
+            entryUrl:
+              id === 'foreign'
+                ? '/api/plugins/good/web/entry.js'
+                : '/api/plugins/' + id + '/web/entry.js' + (id === 'query' ? '?v=forged' : ''),
             cssUrl: '/api/plugins/' + id + '/web/style.css',
           },
         })),
@@ -325,6 +332,8 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
     failures: [
       ['invalid', 'import'],
       ['throw', 'register'],
+      ['foreign', 'import'],
+      ['query', 'import'],
       ['render', 'mount'],
       ['update', 'update'],
     ],
@@ -336,9 +345,11 @@ test('browser SDK inherits the prefix, excludes JS and CSS before loading, isola
     released: true,
     remaining: ['', '', ''],
   });
-  assert.ok(requested.every((path) => path.startsWith(root) && !/denied|omitted/.test(path)));
-  assert.ok(requested.includes(root + '/good/web/style.css'));
-  assert.ok(requested.includes(root + '/good/web/entry.js'));
+  assert.ok(
+    requested.every((path) => path.startsWith(root) && !/denied|omitted|foreign|forged/.test(path)),
+  );
+  assert.ok(requested.includes(root + '/good/web/style.css?v=0.2.0%20%2B%2F%3F%23'));
+  assert.ok(requested.includes(root + '/good/web/entry.js?v=0.2.0%20%2B%2F%3F%23'));
 });
 
 test('sidebar state and commands follow the attached sidebar across host restarts', async () => {
@@ -384,4 +395,96 @@ test('sidebar state and commands follow the attached sidebar across host restart
   second.dispose();
   assert.deepEqual(calls, ['c', 'workspace-d']);
   host.dispose();
+});
+
+test('mobile browser upgrades load a new module identity and stylesheet URL after host disposal', async (t) => {
+  const bundle = await build({
+    stdin: {
+      resolveDir: resolve('packages/react'),
+      contents: `
+        import {PierClient, createPierWebPluginHost} from '@ai-pier/sdk';
+        window.run = async () => {
+          const client = new PierClient({token:'test-only'});
+          const result = [];
+          for (let i = 0; i < 3; i++) {
+            const host = createPierWebPluginHost(client);
+            await host.ready;
+            result.push({title:host.commands[0].title, href:document.querySelector('link[data-pier-plugin]').getAttribute('href')});
+            host.dispose();
+          }
+          return {result, links:document.querySelectorAll('link[data-pier-plugin]').length};
+        };
+      `,
+    },
+    bundle: true,
+    write: false,
+    format: 'esm',
+  });
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  const versions = ['0.1.1', '0.2.0', undefined];
+  let discovery = 0;
+  const entries: string[] = [];
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/')
+      return route.fulfill({
+        contentType: 'text/html',
+        body: '<script type="module" src="/sdk.js"></script>',
+      });
+    if (url.pathname === '/sdk.js')
+      return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
+    if (url.pathname === '/api/plugins')
+      return route.fulfill({
+        json: [
+          {
+            id: 'telemetry',
+            version: versions[discovery++],
+            web: {
+              entryUrl: '/api/plugins/telemetry/web/entry.js',
+              cssUrl: '/api/plugins/telemetry/web/style.css',
+            },
+          },
+        ],
+      });
+    if (url.pathname.endsWith('/entry.js')) {
+      entries.push(url.pathname + url.search);
+      return route.fulfill({
+        contentType: 'text/javascript',
+        body: `export function register(host){host.registerCommand({id:'version', title:${JSON.stringify(url.searchParams.get('v') ?? 'unversioned')},run(){}})}`,
+      });
+    }
+    if (url.pathname.endsWith('/style.css'))
+      return route.fulfill({ contentType: 'text/css', body: '.telemetry {color: red}' });
+    assert.fail('Unexpected plugin request: ' + url.pathname);
+  });
+  await page.goto('http://plugin-version.test/');
+  const result = await page.evaluate(() =>
+    (window as unknown as { run(): Promise<unknown> }).run(),
+  );
+  assert.deepEqual(result, {
+    result: [
+      {
+        title: '0.1.1',
+        href: '/api/plugins/telemetry/web/style.css?v=0.1.1',
+      },
+      {
+        title: '0.2.0',
+        href: '/api/plugins/telemetry/web/style.css?v=0.2.0',
+      },
+      {
+        title: 'unversioned',
+        href: '/api/plugins/telemetry/web/style.css',
+      },
+    ],
+    links: 0,
+  });
+  assert.deepEqual(entries, [
+    '/api/plugins/telemetry/web/entry.js?v=0.1.1',
+    '/api/plugins/telemetry/web/entry.js?v=0.2.0',
+    '/api/plugins/telemetry/web/entry.js',
+  ]);
 });

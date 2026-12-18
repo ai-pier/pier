@@ -335,3 +335,160 @@ test('forwards onPluginEvent to subscribers respecting session filters', () => {
   unsubScoped();
   shared.close();
 });
+
+function browserLifecycle(t: import('node:test').TestContext) {
+  const win = new EventTarget();
+  const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc });
+  t.after(() => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  const addWindow = t.mock.method(win, 'addEventListener');
+  const removeWindow = t.mock.method(win, 'removeEventListener');
+  const addDocument = t.mock.method(doc, 'addEventListener');
+  const removeDocument = t.mock.method(doc, 'removeEventListener');
+  function pageshow(persisted: boolean) {
+    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted }));
+  }
+  function visibility(state: string) {
+    doc.visibilityState = state;
+    doc.dispatchEvent(new Event('visibilitychange'));
+  }
+  return { win, doc, pageshow, visibility, addWindow, removeWindow, addDocument, removeDocument };
+}
+
+test('foreground resume replaces a frozen open stream once and aligns on ready using its cursor', async (t) => {
+  const browser = browserLifecycle(t);
+  const source = createMockSource();
+  let now = 0;
+  const shared = createSharedEventStream(source, { now: () => now });
+  t.after(() => shared.close());
+  const alignments: number[] = [];
+  shared.subscribe(() => {}, { onReady: (cursor) => alignments.push(cursor) });
+  source.connections[0].ready(20);
+  browser.visibility('hidden');
+  now = 60_000;
+  await Promise.resolve();
+  assert.equal(source.connections.length, 1);
+  browser.visibility('visible');
+  browser.pageshow(true);
+  browser.win.dispatchEvent(new Event('online'));
+  await Promise.resolve();
+  assert.equal(source.connections.length, 2);
+  assert.equal(source.connections[0].closed, true);
+  assert.equal(source.connections[1].options.after, 20);
+  assert.deepEqual(alignments, [20]);
+  source.connections[0].emit(makeEvent(99, 's', 'turn.completed'));
+  source.connections[0].ready(99);
+  source.connections[0].options.onHeartbeat?.();
+  assert.equal(shared.lastCursor, 20);
+  source.connections[1].ready(22);
+  assert.deepEqual(alignments, [20, 22]);
+  browser.pageshow(true);
+  await Promise.resolve();
+  assert.equal(source.connections.length, 2);
+  now += 60_000;
+  browser.pageshow(false);
+  await Promise.resolve();
+  assert.equal(source.connections.length, 2);
+  browser.pageshow(true); // bfcache-only restoration, no online/visibility event
+  await Promise.resolve();
+  assert.equal(source.connections.length, 3);
+});
+
+test('valid frames and heartbeats keep a quiet connection healthy; in-flight connections are not churned', async (t) => {
+  const browser = browserLifecycle(t);
+  const source = createMockSource();
+  let now = 0;
+  const shared = createSharedEventStream(source, { now: () => now });
+  t.after(() => shared.close());
+  shared.subscribe(() => {});
+  browser.visibility('visible');
+  await Promise.resolve();
+  assert.equal(source.connections.length, 1);
+  source.connections[0].ready(1);
+  for (const frame of [
+    () => source.connections[0].options.onHeartbeat?.(),
+    () => source.connections[0].catalog(2),
+    () => source.connections[0].plugin(makeEvent(2, 's', 'plugin.changed')),
+    () => source.connections[0].options.onMaintenance?.(),
+    () => source.connections[0].emit(makeEvent(3, 's', 'turn.completed')),
+  ]) {
+    now += 60_000;
+    frame();
+    browser.pageshow(true);
+    await Promise.resolve();
+    assert.equal(source.connections.length, 1);
+  }
+  now += 60_000;
+  browser.pageshow(true);
+  await Promise.resolve();
+  browser.visibility('visible'); // separate turn while waiting for new ready
+  await Promise.resolve();
+  assert.equal(source.connections.length, 2);
+});
+
+test('wake cancels reconnect backoff, honors terminal auth failures and fully removes listeners', async (t) => {
+  const browser = browserLifecycle(t);
+  const timers = createFakeTimers();
+  const source = createMockSource();
+  const shared = createSharedEventStream(source, {
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  t.after(() => shared.close());
+  const off = shared.subscribe(() => {});
+  source.connections[0].fail('offline', true);
+  assert.equal(timers.tasks.size, 1);
+  browser.win.dispatchEvent(new Event('online'));
+  await Promise.resolve();
+  assert.equal(timers.tasks.size, 0);
+  assert.equal(source.connections.length, 2);
+  source.connections[1].fail('unauthorized', true, 401);
+  browser.visibility('visible');
+  await Promise.resolve();
+  assert.equal(source.connections.length, 2);
+  off();
+  browser.pageshow(true);
+  await Promise.resolve();
+  assert.equal(source.connections.length, 2);
+  browser.visibility('visible');
+  shared.close(); // cancels a queued wake as well as removing all three listeners
+  await Promise.resolve();
+  assert.equal(browser.addWindow.mock.calls.length, 2);
+  assert.equal(browser.addDocument.mock.calls.length, 1);
+  assert.deepEqual(
+    browser.removeWindow.mock.calls.map((call) => call.arguments),
+    browser.addWindow.mock.calls.map((call) => call.arguments),
+  );
+  assert.deepEqual(
+    browser.removeDocument.mock.calls.map((call) => call.arguments),
+    browser.addDocument.mock.calls.map((call) => call.arguments),
+  );
+});
+
+test('shared streams work without browser globals (Node/SSR)', () => {
+  assert.equal(typeof window, 'undefined');
+  assert.equal(typeof document, 'undefined');
+  const source = createMockSource();
+  const shared = createSharedEventStream(source);
+  shared.subscribe(() => {});
+  source.connections[0].ready(1);
+  shared.close();
+  assert.equal(source.connections[0].closed, true);
+});
+
+test('invalid foreground stale thresholds fail explicitly', () => {
+  for (const staleThresholdMs of [0, -1, NaN, Infinity]) {
+    assert.throws(
+      () => createSharedEventStream(createMockSource(), { staleThresholdMs }),
+      RangeError,
+    );
+  }
+});

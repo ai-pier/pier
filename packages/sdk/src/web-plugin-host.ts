@@ -218,7 +218,7 @@ export function createPierWebPluginHost(
       !options.denyPlugins?.includes(id);
     async function load(
       id: string,
-      source: BuiltinWebPlugin | { entryUrl: string; cssUrl?: string },
+      source: BuiltinWebPlugin | { entryUrl: string; cssUrl?: string; version?: string },
     ) {
       if (signal.aborted || !allowed(id)) return;
       if (registry.pluginIds().includes(id)) {
@@ -242,10 +242,12 @@ export function createPierWebPluginHost(
           ) {
             throw new Error('Invalid web plugin asset path');
           }
+          const versionQuery =
+            source.version !== undefined ? '?v=' + encodeURIComponent(source.version) : '';
           if (source.cssUrl) {
             const link = document.createElement('link');
             link.rel = 'stylesheet';
-            link.href = api.baseUrl + source.cssUrl;
+            link.href = api.baseUrl + source.cssUrl + versionQuery;
             link.dataset.pierPlugin = id;
             link.onerror = () => scope.fail('style');
             scope.own(() => {
@@ -254,7 +256,7 @@ export function createPierWebPluginHost(
             });
             document.head.append(link);
           }
-          const entryUrl = api.baseUrl + source.entryUrl;
+          const entryUrl = api.baseUrl + source.entryUrl + versionQuery;
           plugin = await import(/* @vite-ignore */ entryUrl);
         }
         if (!scope.active()) return;
@@ -269,9 +271,9 @@ export function createPierWebPluginHost(
     for (const plugin of options.builtinPlugins ?? []) await load(plugin.id, plugin);
     if (signal.aborted) return;
     const plugins = await api.plugins({ signal });
-    for (const { id, web } of plugins) {
+    for (const { id, web, version: pluginVersion } of plugins) {
       if (signal.aborted) return;
-      if (web) await load(id, web);
+      if (web) await load(id, { ...web, version: pluginVersion });
     }
   }
 

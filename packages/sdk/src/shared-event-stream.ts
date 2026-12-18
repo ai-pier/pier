@@ -1,5 +1,6 @@
 import type { EventKind, PierEvent } from '@ai-pier/core';
 import type { PierSubscriptionOptions } from './index.ts';
+import { listenForStreamWake } from './browser-stream-wake.ts';
 
 export type SharedEventStreamState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed';
 
@@ -37,6 +38,11 @@ export interface SharedEventStreamOptions {
   clearTimeout?: SharedStreamClearTimeout;
   /** Invoked when a subscriber callback throws so one consumer cannot break sibling listeners. */
   onSubscriberError?: (error: unknown) => void;
+  /** Maximum silence before a foreground wake replaces the stream (default: 45000ms,
+   * three daemon heartbeat intervals). No background watchdog or message resend is involved. */
+  staleThresholdMs?: number;
+  /** Clock override for deterministic health checks. */
+  now?: () => number;
 }
 
 export interface SharedEventSubscriptionOptions {
@@ -118,6 +124,12 @@ export class SharedEventStream {
   private readonly scheduleTimeout: SharedStreamSetTimeout;
   private readonly cancelTimeout: SharedStreamClearTimeout;
   private readonly onSubscriberError?: (error: unknown) => void;
+  private readonly staleThresholdMs: number;
+  private readonly now: () => number;
+  private readonly stopBrowserWake: () => void;
+  private lastFrameAt = 0;
+  private lastForegroundReconnectAt = -Infinity;
+  private reconnectAllowed = true;
 
   private readonly subscribers = new Set<SubscriberEntry>();
   private _state: SharedEventStreamState = 'idle';
@@ -149,6 +161,12 @@ export class SharedEventStream {
       options.setTimeout ?? ((fn: () => void, ms: number) => globalThis.setTimeout(fn, ms));
     this.cancelTimeout = options.clearTimeout ?? ((id: TimerHandle) => globalThis.clearTimeout(id));
     this.onSubscriberError = options.onSubscriberError;
+    this.staleThresholdMs = options.staleThresholdMs ?? 45_000;
+    if (!Number.isFinite(this.staleThresholdMs) || this.staleThresholdMs <= 0) {
+      throw new RangeError('Invalid shared stream stale threshold');
+    }
+    this.now = options.now ?? Date.now;
+    this.stopBrowserWake = listenForStreamWake(() => this.verifyForegroundHealth());
   }
 
   get state(): SharedEventStreamState {
@@ -255,6 +273,7 @@ export class SharedEventStream {
   close = (): void => {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopBrowserWake();
     this.clearTimers();
     this.stopCurrentUnderlying();
     this._reconnectAttempts = 0;
@@ -262,11 +281,25 @@ export class SharedEventStream {
     this.subscribers.clear();
   };
 
+  private verifyForegroundHealth(): void {
+    if (this.disposed || !this.subscribers.size || !this.reconnectAllowed) return;
+    const now = this.now();
+    const stale = now - this.lastFrameAt >= this.staleThresholdMs;
+    if (this.reconnectTimer === undefined && !stale) return;
+    if (now - this.lastForegroundReconnectAt < 1_000) return;
+    this.lastForegroundReconnectAt = now;
+    // connect owns cancellation, generation fencing and durable cursor replay. Its ready
+    // callback is the existing catalog/session incremental alignment boundary (lifecycle.resync).
+    this._reconnectAttempts = Math.max(1, this._reconnectAttempts);
+    this.connect();
+  }
+
   private invokeCallback(fn: () => void): void {
     try {
       fn();
     } catch (error) {
       this.onSubscriberError?.(error);
+      if (!this.onSubscriberError) console.error('pier.stream.subscriber_failed');
     }
   }
 
@@ -297,8 +330,9 @@ export class SharedEventStream {
     if (stop) {
       try {
         stop();
-      } catch {
-        // Ignore teardown errors from an already-closed EventSource/stream.
+      } catch (error) {
+        this.onSubscriberError?.(error);
+        if (!this.onSubscriberError) console.error('pier.stream.teardown_failed');
       }
     }
   }
@@ -316,6 +350,8 @@ export class SharedEventStream {
     this.stopCurrentUnderlying();
 
     const gen = this.generation;
+    this.lastFrameAt = this.now();
+    this.reconnectAllowed = true;
     this.setState(this._reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 
     const handleFailure = (message: string, closed: boolean, status?: number) => {
@@ -334,6 +370,7 @@ export class SharedEventStream {
       this.stopCurrentUnderlying();
 
       if (!this.shouldReconnect(status, closed)) {
+        this.reconnectAllowed = false;
         this._reconnectAttempts = 0;
         this.setState('closed');
         return;
@@ -361,6 +398,7 @@ export class SharedEventStream {
       const stop = this.source.subscribe(
         (event) => {
           if (gen !== this.generation || this.disposed) return;
+          this.lastFrameAt = this.now();
           if (Number.isSafeInteger(event.cursor)) {
             this._lastCursor =
               this._lastCursor === undefined
@@ -378,6 +416,7 @@ export class SharedEventStream {
           ...(this._lastCursor !== undefined && { after: this._lastCursor }),
           onReady: (cursor, reset) => {
             if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
             if (Number.isSafeInteger(cursor)) {
               this._lastCursor = cursor;
             }
@@ -390,11 +429,13 @@ export class SharedEventStream {
           },
           onMaintenance: (notice) => {
             if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
             for (const sub of this.subscribers)
               this.invokeCallback(() => sub.onMaintenance?.(notice));
           },
           onCatalog: (revision) => {
             if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
               this.invokeCallback(() => sub.onCatalog?.(revision));
@@ -402,6 +443,7 @@ export class SharedEventStream {
           },
           onPluginEvent: (event) => {
             if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
               if (sub.sessions && event.sessionId && !sub.sessions.has(event.sessionId)) continue;
@@ -411,6 +453,9 @@ export class SharedEventStream {
           },
           onError: (message, closed, status) => {
             handleFailure(message, closed, status);
+          },
+          onHeartbeat: () => {
+            if (gen === this.generation && !this.disposed) this.lastFrameAt = this.now();
           },
         },
       );

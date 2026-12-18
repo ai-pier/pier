@@ -105,6 +105,8 @@ export interface PierSubscriptionOptions {
   onCatalog?: (revision: number) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
+  /** A daemon liveness frame, independent of conversation events and replay cursors. */
+  onHeartbeat?: () => void;
 }
 
 export class WorkspaceClient extends PierTransport {
@@ -234,6 +236,7 @@ export class WorkspaceClient extends PierTransport {
       const { revision } = JSON.parse(e.data) as { revision: number };
       if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);
     });
+    stream.addEventListener('heartbeat', () => options.onHeartbeat?.());
     for (const type of ['ready', 'reset']) {
       stream.addEventListener(type, (e) =>
         options.onReady?.(Number(e.lastEventId), type === 'reset'),

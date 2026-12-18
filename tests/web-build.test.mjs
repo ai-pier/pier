@@ -53,6 +53,7 @@ test(
     const indexHtml = await readFile(join(output, 'index.html'), 'utf8');
     const fallbackHtml = await readFile(join(output, '404.html'), 'utf8');
     assert.ok(!indexHtml.includes('pier-docs-overlay'));
+    assert.ok(!indexHtml.includes('rel="manifest"'));
     assert.ok(!fallbackHtml.includes('pier-docs-overlay'));
     const bundle = JSON.parse(await readFile(join(output, 'docs-bundle.json'), 'utf8'));
     assert.ok(bundle['quick-start']?.zh);
@@ -536,12 +537,14 @@ test(
 
     const html = await readFile(join(output, 'index.html'), 'utf8');
     assert.ok(html.includes('href="/manifest.webmanifest"'));
+    assert.equal(html.match(/rel="manifest"/g)?.length, 1);
+    assert.ok(html.includes('<meta name="mobile-web-app-capable" content="yes"'));
     assert.ok(html.includes('href="/icons/icon.svg"'));
     assert.ok(html.includes('href="/icons/icon-192.png"'));
 
     const manifest = JSON.parse(await readFile(join(output, 'manifest.webmanifest'), 'utf8'));
-    assert.equal(manifest.start_url, '/');
-    assert.equal(manifest.scope, '/');
+    assert.equal(manifest.start_url, './');
+    assert.equal(manifest.scope, './');
     assert.equal(manifest.display, 'standalone');
     assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
     for (const icon of manifest.icons) {
@@ -558,5 +561,32 @@ test(
     assert.ok(sw.includes('#session='));
     assert.ok(!/addEventListener\s*\(\s*['"]fetch['"]/.test(sw));
     assert.ok(!/\bcaches\b/.test(sw));
+  },
+);
+
+test(
+  'subpath build keeps one manifest link and relative install resources inside its scope',
+  { timeout: 60000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'ai-pier-web-pwa-prefix-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const output = join(directory, 'dist');
+    const built = spawnSync(
+      process.execPath,
+      ['build.mjs', output, '--base', '/pier-hub/', '--no-sourcemaps'],
+      { cwd: webDir, encoding: 'utf8', timeout: 50000 },
+    );
+    assert.equal(built.status, 0, built.stderr);
+    const html = await readFile(join(output, 'index.html'), 'utf8');
+    assert.equal(html.match(/rel="manifest"/g)?.length, 1);
+    assert.ok(html.includes('href="/pier-hub/manifest.webmanifest"'));
+    const manifest = JSON.parse(await readFile(join(output, 'manifest.webmanifest'), 'utf8'));
+    const manifestUrl = new URL('https://example.test/pier-hub/manifest.webmanifest');
+    assert.equal(new URL(manifest.start_url, manifestUrl).pathname, '/pier-hub/');
+    assert.equal(new URL(manifest.scope, manifestUrl).pathname, '/pier-hub/');
+    for (const icon of manifest.icons) {
+      assert.ok(new URL(icon.src, manifestUrl).pathname.startsWith('/pier-hub/icons/'));
+      await access(join(output, icon.src));
+    }
   },
 );

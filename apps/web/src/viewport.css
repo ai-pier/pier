@@ -1,7 +1,20 @@
 body[data-pier-workbench] {
-  --pier-vv-height: 100dvh;
+  --pier-vv-height: 100vh;
   --pier-safe-bottom: env(safe-area-inset-bottom, 0px);
   --pier-editor-max-height: 220px;
+  overscroll-behavior-y: none;
+}
+
+@supports (height: 100dvh) {
+  body[data-pier-workbench] {
+    --pier-vv-height: 100dvh;
+  }
+}
+
+/* Keep this separate: browsers without :has() must still apply the body rule.
+   Embedded SDK hosts do not opt into data-pier-workbench. */
+html:has(body[data-pier-workbench]) {
+  overscroll-behavior-y: none;
 }
 
 /* Fixed coordinates are relative to the layout viewport. Keep the same
