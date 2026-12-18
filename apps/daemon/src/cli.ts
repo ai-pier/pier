@@ -19,6 +19,8 @@ import {
   type RuntimeLoadFailure,
 } from './runtime-load.ts';
 import { createRuntimeManagement } from './runtime-management.ts';
+import { doctorHasBlockingFailure } from './doctor-health.ts';
+import { resolveLiveCatalogIssues } from './catalog-live-issues.ts';
 import { splitRuntimeEntries } from './runtimes.ts';
 import { connectRuntimeBroker, type RuntimeBrokerClient } from './runtime-broker-client.ts';
 import { runtimeBrokerCommand } from './runtime-broker-protocol.ts';
@@ -216,6 +218,7 @@ program
         state: config.state,
         env: process.env,
         active: () => service.runtimeSources(),
+        liveIssues: () => resolveLiveCatalogIssues(service, storage.events),
       });
       const node = new DeviceNode(devices, service, journal, providers, { quota });
       const hasPolicyConfig = Boolean(
@@ -394,7 +397,9 @@ program
           hint: '尚未配置运行时扩展，可执行: pier runtime add codex claude agy-app（然后重启服务）',
         }),
     });
-    if (list.issues.length || pluginIssues.length || runtimeFailures.length) process.exitCode = 1;
+    if (doctorHasBlockingFailure(list.issues, pluginIssues, runtimeFailures)) {
+      process.exitCode = 1;
+    }
   });
 
 function formatPluginCliErrorPayload(err: {

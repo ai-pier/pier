@@ -21,7 +21,7 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
-import { waitingSignature } from '@ai-pier/core';
+import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
 import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
 import {
   buildPluginEventBody,
@@ -859,7 +859,12 @@ export class EventStore {
           .all()
           .map((r) => r.agent),
       );
-      const healthy = agents.filter((a) => !list.issues.some((i) => i.agent === a));
+      const healthy = agents.filter(
+        (a) =>
+          !list.issues.some(
+            (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
+          ),
+      );
       for (const s of list.sessions) {
         if (!visible(s.id, s.cwd)) continue;
         changed += Number(this.saveSummary(s));

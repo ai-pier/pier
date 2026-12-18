@@ -8,6 +8,7 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
+import { normalizeSourceIssueSeverity } from '@ai-pier/core';
 import {
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
@@ -176,7 +177,12 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         `SELECT agent FROM ${this.tables.sources}`,
       );
       const known = new Set(sourcesRes.rows.map((r) => r.agent));
-      const healthy = agents.filter((a) => !list.issues.some((i) => i.agent === a));
+      const healthy = agents.filter(
+        (a) =>
+          !list.issues.some(
+            (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
+          ),
+      );
 
       for (const s of list.sessions) {
         changed += await this.saveSummaryInTx(tx, s);

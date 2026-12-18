@@ -1,3 +1,5 @@
+import type { SourceIssueSeverity } from './issues.ts';
+
 const pierError = Symbol.for('ai-pier.error.v1');
 // Recognize RuntimeExtension v1 errors emitted by previously published @ai-pier/runtime-* packages.
 const v1RuntimeError = Symbol.for('agent-dialogue.error.v1');
@@ -12,10 +14,13 @@ export class PierError extends Error {
   }
   readonly code: string;
   readonly status: number;
-  constructor(code: string, message: string, status = 400) {
+  /** Optional source-issue severity carried into catalog `issues`. */
+  readonly severity?: SourceIssueSeverity;
+  constructor(code: string, message: string, status = 400, severity?: SourceIssueSeverity) {
     super(message);
     this.name = 'PierError';
     this.code = code;
     this.status = status;
+    if (severity) this.severity = severity;
   }
 }

@@ -171,6 +171,7 @@ export const listSchema = z
           agent: z.string().regex(agentIdPattern),
           code: z.string(),
           message: z.string(),
+          severity: z.enum(['error', 'warning']).optional(),
         }),
       )
       .max(100),

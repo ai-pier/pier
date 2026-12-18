@@ -132,6 +132,12 @@
   color: var(--tone-danger);
 }
 
+.plugin-badge.is-warning {
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  border: 1px solid var(--tone-attention-border);
+}
+
 .plugin-badge.is-conflict {
   background: var(--tone-attention-bg);
   color: var(--tone-attention);
@@ -166,6 +172,12 @@
 
 .plugin-issue small {
   color: var(--ink-secondary);
+}
+
+.plugin-issue.is-warning {
+  border-color: var(--tone-attention-border);
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
 }
 
 .plugin-sources {

@@ -5,7 +5,7 @@ import { connect as netConnect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { agentIdPattern } from '../packages/core/src/index.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
@@ -58,6 +58,39 @@ export default {
   label: 'Validate Bad',
   create() {
     return { source: 'validate-bad-source', adapter: { agent: 'validate-bad', async list() { return []; } } };
+  },
+};
+`;
+
+const doctorIssueModule = `
+export default {
+  protocolVersion: 1,
+  id: 'doctor-issue',
+  label: 'Doctor Issue',
+  create() {
+    return {
+      source: 'doctor-issue',
+      adapter: {
+        agent: 'doctor-issue',
+        async list(reportIssue) {
+          if (process.env.DOCTOR_SCENARIO === 'error') {
+            reportIssue({ code: 'source_timeout', message: 'doctor error issue', severity: 'error' });
+          } else {
+            reportIssue({ code: 'cli_not_installed', message: 'doctor warning issue', severity: 'warning' });
+          }
+          return [];
+        },
+        async lookup(id) {
+          throw Object.assign(new Error('missing'), { code: 'session_not_found' });
+        },
+        async read() {
+          return { session: null, access: { mode: 'reply' }, messages: [] };
+        },
+        async send(id) {
+          return { nativeId: id, clientMessageId: 'msg-1' };
+        },
+      },
+    };
   },
 };
 `;
@@ -387,3 +420,80 @@ test(
     });
   },
 );
+
+async function runDoctorScenario(
+  t: TestContext,
+  scenario: 'warning' | 'error',
+): Promise<{ code: number; stdout: string }> {
+  const root = await mkdtemp(join(tmpdir(), `pier-doctor-${scenario}-`));
+  const stateDir = join(root, 'state');
+  const modDir = join(root, 'mods');
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await mkdir(modDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const modulePath = await writeFixture(modDir, 'doctor-issue.mjs', doctorIssueModule);
+  await writeFile(join(stateDir, 'runtimes.json'), JSON.stringify([{ module: modulePath }]));
+
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PIER_STATE_DIR: stateDir,
+    PIER_PORT: String(port),
+    PIER_HOST: '127.0.0.1',
+    DOCTOR_SCENARIO: scenario,
+  };
+  delete env.PIER_LOG_FILE;
+  const serve = spawn(process.execPath, [cliPath, 'serve'], {
+    cwd: repoRoot,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    if (serve.exitCode === null) serve.kill('SIGTERM');
+  });
+  await waitForPort(port);
+
+  try {
+    const result = await execFileAsync(process.execPath, [cliPath, 'doctor'], {
+      env,
+      cwd: repoRoot,
+    });
+    return { code: 0, stdout: result.stdout as string };
+  } catch (error) {
+    const err = error as { code?: number; stdout?: string };
+    return { code: err.code ?? 1, stdout: err.stdout ?? '' };
+  } finally {
+    serve.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (serve.exitCode === null) serve.kill('SIGKILL');
+        resolve();
+      }, 5000);
+      serve.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
+
+test('pier doctor exits zero for warning-only catalog issues', { timeout: 60000 }, async (t) => {
+  const result = await runDoctorScenario(t, 'warning');
+  assert.equal(result.code, 0, result.stdout);
+  const payload = JSON.parse(result.stdout) as {
+    issues: Array<{ code: string; severity?: string }>;
+  };
+  assert.equal(payload.issues[0]?.code, 'cli_not_installed');
+  assert.equal(payload.issues[0]?.severity, 'warning');
+});
+
+test('pier doctor exits one for normalized error catalog issues', { timeout: 60000 }, async (t) => {
+  const result = await runDoctorScenario(t, 'error');
+  assert.equal(result.code, 1, result.stdout);
+  const payload = JSON.parse(result.stdout) as {
+    issues: Array<{ code: string; severity?: string }>;
+  };
+  assert.equal(payload.issues[0]?.code, 'source_timeout');
+  assert.equal(payload.issues[0]?.severity, 'error');
+});

@@ -55,6 +55,8 @@ export interface PierSessionSidebarProps {
   onClearForcedTriage?(): void;
   onCloseMobile?(): void;
   issues?: readonly SessionList['issues'][number][];
+  /** Deep-link target for the P1 source-degradation capsule guidance. */
+  onOpenSourceGuidance?(): void;
   loading?: boolean;
   failure?: string;
   /** Non-blocking degradation note (e.g. background refresh failed while cached sessions remain). */

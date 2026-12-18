@@ -62,8 +62,13 @@ export async function localSessionCatalog(
       const issues: SessionList['issues'] = [];
       const sessions = await listSourceWithTimeout(
         adapter,
-        ({ code, message }) => {
-          issues.push({ agent: adapter.agent, code, message });
+        ({ code, message, severity }) => {
+          issues.push({
+            agent: adapter.agent,
+            code,
+            message,
+            ...(severity ? { severity } : {}),
+          });
         },
         scan,
         sourceTimeoutMs,
@@ -92,11 +97,13 @@ export async function localSessionCatalog(
       list.issues.push(...issues);
     } else {
       const error: unknown = result.reason;
+      const severity = error instanceof PierError ? error.severity : undefined;
       list.issues.push({
         agent: sources[i][1].agent,
         code: error instanceof PierError ? error.code : 'source_unavailable',
         message:
           error instanceof PierError ? error.message : '无法读取此来源，请检查原生客户端和运行日志',
+        ...(severity ? { severity } : {}),
       });
     }
   });

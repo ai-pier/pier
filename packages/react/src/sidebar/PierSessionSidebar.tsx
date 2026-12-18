@@ -1,15 +1,16 @@
 import { memo, useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  agentName,
   isSessionAttentionDismissed,
   isDismissibleAttention,
+  normalizeSourceIssueSeverity,
   type Session,
 } from '@ai-pier/core';
 import type { SidebarSessionRowOptions, PierWebSlotContexts } from '@ai-pier/core/plugin';
 import { PierPluginSlot, usePluginRuntime } from '../PierPluginHost.tsx';
 import { Icon } from './Icon.tsx';
 import { SidebarTools } from './SidebarTools.tsx';
+import { SidebarSourceNotice } from './SidebarSourceNotice.tsx';
 import { SessionRow, type RowContext, type RowMenuApi } from './SessionRow.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
@@ -131,6 +132,9 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     restore: onRestoreAttention,
     archive: onArchiveSession,
   } = data;
+  const hasBlockingIssues = issues.some(
+    (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
+  );
   const model = useSidebarModel(props, data, host);
   const {
     triage,
@@ -304,29 +308,11 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
             {notice}
           </p>
         )}
-        {issues.length === 1 && (
-          <p className="problem" key={`${issues[0].agent}:${issues[0].code}`}>
-            {agentName(issues[0].agent)} · {issues[0].message}
-          </p>
-        )}
-        {issues.length > 1 && (
-          <details className="problem problem-group" data-testid="sidebar-issues-group">
-            <summary className="problem-group-summary">
-              <span>
-                {isEn
-                  ? `${issues.length} source issues (${[...new Set(issues.map((item) => agentName(item.agent)))].join(' · ')})`
-                  : `${issues.length} 个来源异常（${[...new Set(issues.map((item) => agentName(item.agent)))].join(' · ')}）`}
-              </span>
-            </summary>
-            <ul className="problem-group-list">
-              {issues.map((issue, idx) => (
-                <li key={`${issue.agent}:${issue.code}:${idx}`}>
-                  <strong>{agentName(issue.agent)}</strong> · {issue.message}
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
+        <SidebarSourceNotice
+          issues={issues}
+          locale={locale}
+          onOpenGuidance={props.onOpenSourceGuidance}
+        />
 
         {attentionError && (
           <p role="alert" className="problem" data-testid="attention-error">
@@ -374,7 +360,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
                     : isEn
                       ? 'No matching sessions.'
                       : '没有匹配的会话。'
-                : failure || issues.length
+                : failure || hasBlockingIssues
                   ? isEn
                     ? 'No sessions available.'
                     : '当前没有可展示的会话。'

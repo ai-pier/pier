@@ -2,7 +2,12 @@ import { freshNotice, maintenanceSchema } from '../upgrade-state.ts';
 import { duringMaintenance } from '@ai-pier/core';
 import { messageIdentity } from './message-identity.ts';
 import { createHash, randomBytes } from 'node:crypto';
-import { PierError, type Session, type SessionList } from '@ai-pier/core';
+import {
+  PierError,
+  normalizeSourceIssueSeverity,
+  type Session,
+  type SessionList,
+} from '@ai-pier/core';
 import type { JoinedHub, PairedDevice, PendingPair, RemoteOperationRoute } from './types.ts';
 
 export const deviceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -87,7 +92,11 @@ export function mergeDeviceSnapshot(
   incomingSessions: readonly Session[],
   issues: SessionList['issues'],
 ): Session[] {
-  const failed = new Set(issues.map((issue) => issue.agent));
+  const failed = new Set(
+    issues
+      .filter((issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error')
+      .map((issue) => issue.agent),
+  );
   return [
     ...incomingSessions.filter((session) => !failed.has(session.agent)),
     ...previousSessions.filter((session) => failed.has(session.agent)),
