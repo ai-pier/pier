@@ -217,7 +217,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       archivingIds,
     }),
     // hostVersion tracks explicit plugin host.invalidate() calls (plugin load,
-    // Matters workspace refresh) without changing on SSE session activity patches.
+    // plugin workspace refresh) without changing on SSE session activity patches.
     [
       rowProps,
       rowHost,
