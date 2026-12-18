@@ -120,7 +120,6 @@ export function registerDelegationRoutes(
               minimum: 0,
               maximum: matterLimits.maxAutoRounds,
             },
-            autoCallback: { type: 'boolean' },
           },
         },
       },
@@ -157,7 +156,6 @@ export function registerDelegationRoutes(
               minimum: 0,
               maximum: matterLimits.maxAutoRounds,
             },
-            autoCallback: { type: 'boolean' },
             lastSummary: { type: 'string', maxLength: 2000 },
             resetAutoRounds: { type: 'boolean' },
             escalation: {

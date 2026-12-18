@@ -5633,7 +5633,7 @@ test(
 );
 
 test(
-  'Retroactive promote batch organize: group/observe/auto modes, member quick-bind, guide and 390/1440 light-dark',
+  'Retroactive promote: default-on delegation checkbox, group-only opt-out, quick-bind, multi-lead picker and 390/1440 light-dark',
   { timeout: 180_000 },
   async (t) => {
     const shotDir = '/tmp/matters-retro-ux-shots';
@@ -5649,6 +5649,8 @@ test(
     const w5 = mock.addSession('Retro Worker Five');
     const w6 = mock.addSession('Retro Worker Six Running', { activity: 'running' });
     const w7 = mock.addSession('Retro Worker Seven');
+    const w8 = mock.addSession('Retro Worker Eight');
+    const w9 = mock.addSession('Retro Worker Nine');
 
     const journal = new SendJournal(dir);
     const service = new PierService(
@@ -5725,13 +5727,23 @@ test(
       await standalone.click();
     };
 
+    const openDrawerMembers = async () => {
+      await page.getByTestId('thread-matter-badge').first().waitFor();
+      await page.getByTestId('thread-matter-badge').first().click();
+      const drawer = page.getByTestId('matter-drawer');
+      await drawer.waitFor();
+      await drawer.getByRole('tab', { name: /成员会话/ }).click();
+      return drawer;
+    };
+
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
     await page.waitForSelector(`[data-session-id="${sid(leadA.nativeId)}"]`);
 
-    // ---- Phase A: group-only batch creates members with NO delegation; guide -> bind-all observe ----
+    // ---- Phase A: uncheck the default delegation checkbox -> group-only ----
     const modalA = await openPromote('Retro Lead Alpha');
     await modalA.getByTestId('matter-promote-title').fill('Group Guide Matter');
-    assert.equal(await modalA.getByTestId('matter-promote-mode-observe').isChecked(), true);
+    const delegationCheckboxA = modalA.getByTestId('matter-promote-with-delegation-input');
+    assert.equal(await delegationCheckboxA.isChecked(), true, 'delegation checkbox defaults on');
     await modalA
       .locator(
         '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w1.nativeId) + '"]',
@@ -5742,7 +5754,7 @@ test(
         '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w2.nativeId) + '"]',
       )
       .click();
-    await modalA.getByTestId('matter-promote-mode-group').click();
+    await delegationCheckboxA.uncheck();
     await modalA.getByTestId('matter-promote-submit').click();
     await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
 
@@ -5762,12 +5774,8 @@ test(
       contextMode: 'organize',
     });
 
-    // Open the matter drawer -> Members -> empty guide.
-    await page.getByTestId('thread-matter-badge').first().waitFor();
-    await page.getByTestId('thread-matter-badge').first().click();
-    const drawer = page.getByTestId('matter-drawer');
-    await drawer.waitFor();
-    await drawer.getByRole('tab', { name: /成员会话/ }).click();
+    // Empty-state guide with a single bind-all action to the unique coordinator.
+    let drawer = await openDrawerMembers();
     const guide = drawer.getByTestId('matter-bind-guide');
     await guide.waitFor();
     const guideTitle = await guide.getByText(/个成员会话/).textContent();
@@ -5778,22 +5786,18 @@ test(
     );
     await page.screenshot({ path: `${shotDir}/members-guide-1440-light.png` });
 
-    await drawer.getByTestId('matter-bind-all-observe').click();
+    await drawer.getByTestId('matter-bind-all').click();
     await drawer.getByTestId('matter-bind-notice').waitFor();
     await waitFor(async () => (await drawer.getByTestId('matter-member-bound').count()) >= 3);
     ws = await matters.mattersWorkspace();
-    const obsDelA = ws.delegations.filter((d) => d.matterId === matterA.id);
-    assert.equal(obsDelA.length, 3);
+    const delA = ws.delegations.filter((d) => d.matterId === matterA.id);
+    assert.equal(delA.length, 3);
     assert.ok(
-      obsDelA.every((d) => d.autoCallback === false),
-      'bind-all observe persists false',
-    );
-    assert.ok(
-      obsDelA.every((d) => d.supervisorSessionId === sid(leadA.nativeId)),
+      delA.every((d) => d.supervisorSessionId === sid(leadA.nativeId)),
       'unique lead auto-filled',
     );
 
-    // Add an approval member, reopen drawer, bind it per-row as AUTO.
+    // Add an approval member, reopen drawer, bind it per row with the single action.
     await drawer.getByRole('button', { name: '关闭' }).click();
     await waitFor(async () => (await drawer.count()) === 0);
     await matters.assignSessionMatter(matterA.id, {
@@ -5801,24 +5805,23 @@ test(
       role: 'member',
       contextMode: 'organize',
     });
-    await page.getByTestId('thread-matter-badge').first().click();
-    await drawer.waitFor();
-    await drawer.getByRole('tab', { name: /成员会话/ }).click();
+    drawer = await openDrawerMembers();
     const w4Row = drawer.locator('li.matter-member-item', { hasText: 'Retro Worker Approval' });
-    await w4Row.getByTestId('matter-member-bind-auto').click();
-    await w4Row.locator('[data-testid="matter-member-bound"][data-auto-callback="true"]').waitFor();
+    await w4Row.getByTestId('matter-member-bind').click();
+    await w4Row.getByTestId('matter-member-bound').waitFor();
     ws = await matters.mattersWorkspace();
-    const autoDelW4 = ws.delegations.find(
+    const delW4 = ws.delegations.find(
       (d) => d.matterId === matterA.id && d.childSessionId === sid(w4.nativeId),
     );
-    assert.equal(autoDelW4?.autoCallback, true);
+    assert.ok(delW4, 'per-row bind creates a standard delegation');
+    assert.equal(delW4?.supervisorSessionId, sid(leadA.nativeId));
     await drawer.getByRole('button', { name: '关闭' }).click();
     await waitFor(async () => (await drawer.count()) === 0);
 
-    // ---- Phase B: modal observe mode + active safety note + search + responsive themes ----
+    // ---- Phase B: default-on checkbox, search, responsive themes ----
     await resetToStandalone();
     const modalB = await openPromote('Retro Lead Beta');
-    await modalB.getByTestId('matter-promote-title').fill('Observe Safety Matter');
+    await modalB.getByTestId('matter-promote-title').fill('Default Delegation Matter');
     await modalB.getByTestId('matter-promote-search').fill('Six Running');
     await waitFor(async () => (await modalB.getByTestId('matter-promote-candidate').count()) === 1);
     await modalB.getByTestId('matter-promote-search').fill('');
@@ -5832,8 +5835,10 @@ test(
         '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w6.nativeId) + '"]',
       )
       .click();
-    await modalB.getByTestId('matter-promote-active-note').waitFor();
-    await modalB.getByTestId('matter-promote-mode-observe').click();
+    assert.equal(
+      await modalB.getByTestId('matter-promote-with-delegation-input').isChecked(),
+      true,
+    );
 
     await assertNoHorizontalOverflow('promote-1440-light', '[data-testid="matter-promote-modal"]');
     await page.screenshot({ path: `${shotDir}/promote-1440-light.png` });
@@ -5854,10 +5859,10 @@ test(
     await modalB.getByTestId('matter-promote-submit').click();
     await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
     ws = await matters.mattersWorkspace();
-    const matterB = ws.matters.find((m) => m.title === 'Observe Safety Matter')!;
+    const matterB = ws.matters.find((m) => m.title === 'Default Delegation Matter')!;
     const delB = ws.delegations.filter((d) => d.matterId === matterB.id);
     assert.equal(delB.length, 2);
-    assert.ok(delB.every((d) => d.autoCallback === false));
+    assert.ok(delB.every((d) => d.supervisorSessionId === sid(leadB.nativeId)));
 
     // At 390 the wide header label collapses to an icon-only trigger (container query).
     const threadMenu = page.getByTestId('thread-matter-menu').first();
@@ -5870,9 +5875,7 @@ test(
 
     // Drawer members at 390 light + dark must not overflow.
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
-    await page.getByTestId('thread-matter-badge').first().click();
-    await drawer.waitFor();
-    await drawer.getByRole('tab', { name: /成员会话/ }).click();
+    drawer = await openDrawerMembers();
     await assertNoHorizontalOverflow('drawer-members-390-light', '[data-testid="matter-drawer"]');
     await page.screenshot({ path: `${shotDir}/members-390-light.png` });
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
@@ -5881,26 +5884,78 @@ test(
     await drawer.getByRole('button', { name: '关闭' }).click();
     await waitFor(async () => (await drawer.count()) === 0);
 
-    // ---- Phase C: modal AUTO mode persists true; wide header label shows 事项 at 1440 ----
+    // ---- Multi-coordinator: per-row quick picker targets the chosen lead ----
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: sid(w5.nativeId),
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await matters.assignSessionMatter(matterB.id, {
+      sessionId: sid(w7.nativeId),
+      role: 'member',
+      contextMode: 'organize',
+    });
+    drawer = await openDrawerMembers();
+    const w7Row = drawer.locator('li.matter-member-item', { hasText: 'Retro Worker Seven' });
+    const leadPicker = w7Row.getByTestId('matter-member-lead-picker');
+    await leadPicker.waitFor();
+    assert.equal(await leadPicker.locator('option').count(), 2);
+    await leadPicker.selectOption(sid(w5.nativeId));
+    await w7Row.getByTestId('matter-member-bind').click();
+    await w7Row.getByTestId('matter-member-bound').waitFor();
+    ws = await matters.mattersWorkspace();
+    const delW7 = ws.delegations.find(
+      (d) => d.matterId === matterB.id && d.childSessionId === sid(w7.nativeId),
+    );
+    assert.equal(delW7?.supervisorSessionId, sid(w5.nativeId), 'picker chooses the second lead');
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
+
+    // ---- Phase C: group-only modal, then guide multi-lead picker -> bind-all ----
     await resetToStandalone();
     const modalC = await openPromote('Retro Lead Gamma');
-    await modalC.getByTestId('matter-promote-title').fill('Auto Modal Matter');
+    await modalC.getByTestId('matter-promote-title').fill('Guide Multi Lead Matter');
     await modalC
       .locator(
-        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w7.nativeId) + '"]',
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w8.nativeId) + '"]',
       )
       .click();
-    await modalC.getByTestId('matter-promote-mode-auto').click();
+    await modalC
+      .locator(
+        '[data-testid="matter-promote-candidate"][data-session-id="' + sid(w9.nativeId) + '"]',
+      )
+      .click();
+    await modalC.getByTestId('matter-promote-with-delegation-input').uncheck();
     await modalC.getByTestId('matter-promote-submit').click();
     await waitFor(async () => (await page.getByTestId('matter-promote-modal').count()) === 0);
     ws = await matters.mattersWorkspace();
-    const matterC = ws.matters.find((m) => m.title === 'Auto Modal Matter')!;
-    const delC = ws.delegations.find(
-      (d) => d.matterId === matterC.id && d.childSessionId === sid(w7.nativeId),
+    const matterC = ws.matters.find((m) => m.title === 'Guide Multi Lead Matter')!;
+    assert.equal(ws.delegations.filter((d) => d.matterId === matterC.id).length, 0);
+
+    await matters.assignSessionMatter(matterC.id, {
+      sessionId: sid(w8.nativeId),
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    drawer = await openDrawerMembers();
+    const guideC = drawer.getByTestId('matter-bind-guide');
+    await guideC.waitFor();
+    const guidePicker = guideC.getByTestId('matter-bind-all-lead-picker');
+    await guidePicker.waitFor();
+    await guidePicker.selectOption(sid(w8.nativeId));
+    await guideC.getByTestId('matter-bind-all').click();
+    await drawer.getByTestId('matter-bind-notice').waitFor();
+    await waitFor(async () => (await drawer.getByTestId('matter-member-bound').count()) >= 1);
+    ws = await matters.mattersWorkspace();
+    const delW9 = ws.delegations.find(
+      (d) => d.matterId === matterC.id && d.childSessionId === sid(w9.nativeId),
     );
-    assert.equal(delC?.autoCallback, true);
+    assert.equal(delW9?.supervisorSessionId, sid(w8.nativeId), 'guide picker chooses lead');
+    await page.screenshot({ path: `${shotDir}/guide-multi-lead-1440-light.png` });
+    await drawer.getByRole('button', { name: '关闭' }).click();
+    await waitFor(async () => (await drawer.count()) === 0);
 
     const headerLabel = page.locator('.matter-entry-label').first();
     await headerLabel.waitFor({ state: 'visible' });

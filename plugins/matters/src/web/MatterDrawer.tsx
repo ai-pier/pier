@@ -26,8 +26,8 @@ import { mc, formatCopy } from './i18n.ts';
 import {
   MemberBindActions,
   MemberDelegationGuide,
+  coordinatorsOf,
   openDelegationForChild,
-  resolveUniqueCoordinator,
 } from './member-delegation.tsx';
 function problem(error: unknown) {
   return error instanceof Error ? error.message : '操作失败';
@@ -175,7 +175,7 @@ export function MatterDrawer({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [quickBindKey, setQuickBindKey] = useState('');
-  const [bindAllMode, setBindAllMode] = useState<'observe' | 'auto' | null>(null);
+  const [bindAllBusy, setBindAllBusy] = useState(false);
 
   const currentSession = useMemo(
     () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0],
@@ -267,7 +267,6 @@ export function MatterDrawer({
   const [delChildId, setDelChildId] = useState('');
   const [delGoal, setDelGoal] = useState('');
   const [delAcceptance, setDelAcceptance] = useState('');
-  const [delAutoCallback, setDelAutoCallback] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['matter-detail', matterId],
@@ -478,14 +477,12 @@ export function MatterDrawer({
         childSessionId: delChildId,
         goal: delGoal.trim(),
         ...(delAcceptance.trim() && { acceptanceCriteria: delAcceptance.trim() }),
-        autoCallback: delAutoCallback,
       }),
     onSuccess: () => {
       setError('');
       setDelGoal('');
       setDelAcceptance('');
       setDelChildId('');
-      setDelAutoCallback(false);
       invalidate();
     },
     onError: (err) => setError(problem(err)),
@@ -543,7 +540,7 @@ export function MatterDrawer({
 
   const detailMembers = detailQuery.data?.members ?? [];
   const detailDelegations = detailQuery.data?.delegations ?? [];
-  const uniqueLeadId = useMemo(() => resolveUniqueCoordinator(detailMembers), [detailMembers]);
+  const coordinators = useMemo(() => coordinatorsOf(detailMembers), [detailMembers]);
   const bindableMembers = useMemo(
     () =>
       detailMembers.filter(
@@ -555,21 +552,20 @@ export function MatterDrawer({
     [detailMembers, detailDelegations],
   );
 
-  async function quickBind(childSessionId: string, autoCallback: boolean) {
-    if (!uniqueLeadId || quickBindKey) return;
+  async function quickBind(childSessionId: string, supervisorSessionId: string) {
+    if (!supervisorSessionId || quickBindKey) return;
     const membersCopy = mc(isEn).members;
-    setQuickBindKey(`${childSessionId}:${autoCallback ? 'auto' : 'observe'}`);
+    setQuickBindKey(childSessionId);
     setError('');
     setNotice('');
     try {
       await client.createDelegation({
         matterId,
-        supervisorSessionId: uniqueLeadId,
+        supervisorSessionId,
         childSessionId,
         goal: membersCopy.defaultGoal,
-        autoCallback,
       });
-      setNotice(autoCallback ? membersCopy.boundAuto : membersCopy.boundObserve);
+      setNotice(membersCopy.bound);
       invalidate();
     } catch (err) {
       setError(problem(err) || membersCopy.bindFailed);
@@ -578,10 +574,10 @@ export function MatterDrawer({
     }
   }
 
-  async function bindAll(autoCallback: boolean) {
-    if (!uniqueLeadId || bindAllMode || bindableMembers.length === 0) return;
+  async function bindAll(supervisorSessionId: string) {
+    if (!supervisorSessionId || bindAllBusy || bindableMembers.length === 0) return;
     const membersCopy = mc(isEn).members;
-    setBindAllMode(autoCallback ? 'auto' : 'observe');
+    setBindAllBusy(true);
     setError('');
     setNotice('');
     let failed = 0;
@@ -589,17 +585,16 @@ export function MatterDrawer({
       try {
         await client.createDelegation({
           matterId,
-          supervisorSessionId: uniqueLeadId,
+          supervisorSessionId,
           childSessionId: member.sessionId,
           goal: membersCopy.defaultGoal,
-          autoCallback,
         });
       } catch {
         failed += 1;
       }
     }
     invalidate();
-    setBindAllMode(null);
+    setBindAllBusy(false);
     if (failed > 0) {
       setError(membersCopy.bindAllFailed);
     } else {
@@ -1132,22 +1127,6 @@ export function MatterDrawer({
                                 <span className={'matter-status-pill is-' + d.status}>
                                   {delegationLabels[d.status]}
                                 </span>
-                                <span
-                                  className={
-                                    'matter-delegation-mode-pill ' +
-                                    (d.autoCallback === false ? 'is-observe' : 'is-auto')
-                                  }
-                                  data-testid="matter-delegation-mode"
-                                  title={
-                                    d.autoCallback === false
-                                      ? mc(isEn).members.bindObserveTitle
-                                      : mc(isEn).members.bindAutoTitle
-                                  }
-                                >
-                                  {d.autoCallback === false
-                                    ? mc(isEn).members.statusObserve
-                                    : mc(isEn).members.statusAuto}
-                                </span>
                                 <span className="matter-rounds">
                                   自动 {d.autoRounds}/{d.maxAutoRounds} 轮
                                 </span>
@@ -1320,23 +1299,6 @@ export function MatterDrawer({
                         value={delAcceptance}
                         onChange={(e) => setDelAcceptance(e.target.value)}
                       />
-                      <select
-                        value={delAutoCallback ? 'auto' : 'observe'}
-                        onChange={(e) => setDelAutoCallback(e.target.value === 'auto')}
-                        aria-label={isEn ? 'Delegation mode' : '托管方式'}
-                        data-testid="matter-manual-mode"
-                      >
-                        <option value="observe">
-                          {isEn
-                            ? 'Observe-only: progress only, no auto-callback'
-                            : '观察型：只同步进度，不自动回调'}
-                        </option>
-                        <option value="auto">
-                          {isEn
-                            ? 'Auto-callback: wake lead when done/needs input'
-                            : '自动回调：完成或需介入时唤醒主控'}
-                        </option>
-                      </select>
                       <button
                         type="submit"
                         className="btn"
@@ -1496,10 +1458,10 @@ export function MatterDrawer({
                       <MemberDelegationGuide
                         memberCount={detailMembers.length}
                         bindableCount={bindableMembers.length}
-                        supervisorId={uniqueLeadId}
-                        busyMode={bindAllMode}
+                        coordinators={coordinators}
+                        busy={bindAllBusy}
                         isEn={isEn}
-                        onBindAll={(autoCallback) => void bindAll(autoCallback)}
+                        onBindAll={(supervisorId) => void bindAll(supervisorId)}
                         onGoManual={goManualDelegation}
                       />
                     )}
@@ -1584,15 +1546,15 @@ export function MatterDrawer({
                               {member.role === 'member' && (
                                 <MemberBindActions
                                   member={member}
-                                  supervisorId={uniqueLeadId}
+                                  coordinators={coordinators}
                                   existing={openDelegationForChild(
                                     detailDelegations,
                                     member.sessionId,
                                   )}
-                                  busy={quickBindKey.startsWith(member.sessionId + ':')}
+                                  busy={quickBindKey === member.sessionId}
                                   isEn={isEn}
-                                  onBind={(childId, autoCallback) =>
-                                    void quickBind(childId, autoCallback)
+                                  onBind={(childId, supervisorId) =>
+                                    void quickBind(childId, supervisorId)
                                   }
                                   onGoManual={goManualDelegation}
                                 />

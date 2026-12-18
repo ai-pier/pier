@@ -460,7 +460,7 @@
 }
 
 /* ==========================================================================
-   Zero-friction member -> delegation binding (observe-only / auto-callback)
+   Zero-friction member -> delegation binding
    ========================================================================== */
 .matter-bind-guide {
   display: flex;
@@ -541,16 +541,29 @@
   flex-shrink: 0;
 }
 
-.matter-bind-status.is-observe {
-  color: var(--pier-text-secondary, var(--ink-secondary));
-  background: var(--pier-subtle-fill, var(--bg-subtle));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--border-default)));
-}
-
-.matter-bind-status.is-auto {
+.matter-bind-status.is-bound {
   color: var(--pier-focus-text, var(--accent));
   background: var(--pier-focus-fill, var(--bg-selected, var(--bg-subtle)));
   border: 1px solid var(--pier-focus, var(--accent));
+}
+
+.matter-bind-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.matter-lead-picker {
+  max-width: 160px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
+  border: 1px solid var(--pier-border, var(--border-default));
+  background: var(--pier-preset-canvas, var(--bg-canvas));
+  color: var(--pier-text, var(--ink-primary));
 }
 
 .matter-bind-btn {
@@ -574,27 +587,4 @@
   align-items: flex-start;
   gap: 10px;
   padding: 12px 0 4px;
-}
-
-.matter-delegation-mode-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
-  font-size: 10.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.matter-delegation-mode-pill.is-observe {
-  color: var(--pier-text-secondary, var(--ink-secondary));
-  background: var(--pier-subtle-fill, var(--bg-subtle));
-  border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--border-default)));
-}
-
-.matter-delegation-mode-pill.is-auto {
-  color: var(--pier-focus-text, var(--accent));
-  background: var(--pier-focus-fill, var(--bg-selected, var(--bg-subtle)));
-  border: 1px solid var(--pier-focus, var(--accent));
 }

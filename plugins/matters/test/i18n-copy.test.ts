@@ -34,7 +34,7 @@ test('zh and en matter copy share the exact same key tree and have no empty stri
   }
 });
 
-test('observe-only copy never leaks internal identifiers into user-facing strings', () => {
+test('matter copy never leaks internal identifiers into user-facing strings', () => {
   const all = [...leafPaths(mc(false)), ...leafPaths(mc(true))];
   const needles = ['autoCallback', 'pendingCallback', 'autoWakeSupervisors', 'delegationId'];
   for (const key of all) {

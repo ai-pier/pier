@@ -633,48 +633,11 @@
   border: 1px solid var(--pier-border-subtle, var(--border-subtle, var(--pier-border)));
 }
 
-.matter-promote-active-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: var(--pier-radius-sm, var(--radius-sm, 7px));
-  border: 1px solid var(--pier-warning-border, var(--tone-warning-border));
-  background: var(--pier-warning-bg, var(--tone-warning-bg));
-  color: var(--pier-warning-text, var(--tone-warning));
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-
-.matter-promote-active-note svg {
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.matter-promote-modes {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  min-width: 0;
-}
-
-.matter-promote-modes legend {
-  padding: 0;
-  margin-bottom: 2px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pier-muted, var(--ink-secondary));
-}
-
-.matter-promote-mode {
+.matter-promote-delegation-option {
   display: flex;
   align-items: flex-start;
   gap: 9px;
-  padding: 9px 10px;
+  padding: 10px 12px;
   border-radius: var(--pier-radius-md, var(--radius-md, 10px));
   border: 1px solid var(--pier-border, var(--border-default));
   background: var(--pier-preset-canvas, var(--bg-canvas));
@@ -682,35 +645,30 @@
   min-width: 0;
 }
 
-.matter-promote-mode:hover {
+.matter-promote-delegation-option:hover {
   background: var(--pier-hover-fill, var(--bg-hover));
 }
 
-.matter-promote-mode.is-active {
-  border-color: var(--pier-focus, var(--accent));
-  background: var(--pier-focus-fill, var(--bg-selected, var(--pier-subtle-fill)));
-}
-
-.matter-promote-mode input {
+.matter-promote-delegation-option input {
   margin-top: 2px;
   accent-color: var(--pier-focus, var(--accent));
   flex-shrink: 0;
 }
 
-.matter-promote-mode-body {
+.matter-promote-delegation-body {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
 
-.matter-promote-mode-title {
+.matter-promote-delegation-title {
   font-size: 12.5px;
   font-weight: 650;
   color: var(--pier-text, var(--ink-primary));
 }
 
-.matter-promote-mode-desc {
+.matter-promote-delegation-desc {
   font-size: 11px;
   line-height: 1.45;
   color: var(--pier-muted, var(--ink-muted));

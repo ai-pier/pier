@@ -250,7 +250,6 @@ export class MattersClient {
       settings?: ReplySettings;
       pierMcp?: PierMcpAccess;
       maxAutoRounds?: number;
-      autoCallback?: boolean;
       requestId?: string;
     },
     options: { signal?: AbortSignal } = {},

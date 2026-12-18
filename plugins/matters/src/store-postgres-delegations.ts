@@ -293,26 +293,14 @@ export abstract class PostgresMattersDelegationsBase {
       );
     }
     const maxAutoRounds = clampRounds(input.maxAutoRounds, matter.policy.defaultMaxAutoRounds);
-    const autoCallback = input.autoCallback !== false;
     const now = new Date().toISOString();
     const id = randomUUID();
     await this.db.query(
       `INSERT INTO ${this.tables.delegations} (
         id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
-        status, auto_rounds, max_auto_rounds, pending_callback, auto_callback, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9, $10)`,
-      [
-        id,
-        matter.id,
-        supervisor,
-        child,
-        goal,
-        acceptanceCriteria || null,
-        maxAutoRounds,
-        autoCallback,
-        now,
-        now,
-      ],
+        status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 0, $7, FALSE, $8, $9)`,
+      [id, matter.id, supervisor, child, goal, acceptanceCriteria || null, maxAutoRounds, now, now],
     );
     const supBinding = await this.getBinding(supervisor);
     if (!supBinding) {
@@ -462,12 +450,8 @@ export abstract class PostgresMattersDelegationsBase {
       const now = new Date().toISOString();
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
-      const autoCallback =
-        input.autoCallback === undefined ? current.autoCallback : input.autoCallback;
       const pendingCallback =
-        isTerminal || status === 'paused-by-human' || !autoCallback
-          ? false
-          : current.pendingCallback;
+        isTerminal || status === 'paused-by-human' ? false : current.pendingCallback;
 
       await tx.query(
         `UPDATE ${this.tables.delegations}
@@ -475,8 +459,8 @@ export abstract class PostgresMattersDelegationsBase {
                 auto_rounds = $5, max_auto_rounds = $6, last_summary = $7, escalation_json = $8,
                 escalation_revision = $9,
                 escalation_claim_request_id = CASE WHEN $10 THEN NULL ELSE escalation_claim_request_id END,
-                pending_callback = $11, auto_callback = $12, updated_at = $13, completed_at = $14
-          WHERE id = $15`,
+                pending_callback = $11, updated_at = $12, completed_at = $13
+          WHERE id = $14`,
         [
           supervisor,
           goal,
@@ -489,7 +473,6 @@ export abstract class PostgresMattersDelegationsBase {
           escalationRevision,
           clearClaim,
           pendingCallback,
-          autoCallback,
           now,
           completedAt,
           id,

@@ -132,7 +132,6 @@ interface DelegationRow {
   escalation_revision: number;
   escalation_claim_request_id: string | null;
   pending_callback: number;
-  auto_callback?: number;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -339,7 +338,6 @@ function mapDelegation(row: DelegationRow): MatterDelegation {
     escalationRevision,
     ...(pendingEscalationClaim && { pendingEscalationClaim }),
     pendingCallback: row.pending_callback === 1,
-    autoCallback: row.auto_callback === undefined ? true : row.auto_callback === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.completed_at && { completedAt: row.completed_at }),
@@ -490,7 +488,6 @@ export class MattersStore {
         escalation_revision INTEGER NOT NULL DEFAULT 0,
         escalation_claim_request_id TEXT,
         pending_callback INTEGER NOT NULL DEFAULT 0,
-        auto_callback INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -559,11 +556,6 @@ export class MattersStore {
     }
     if (!delegationCols.has('escalation_claim_request_id')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN escalation_claim_request_id TEXT');
-    }
-    if (!delegationCols.has('auto_callback')) {
-      this.db.exec(
-        'ALTER TABLE matter_delegations ADD COLUMN auto_callback INTEGER NOT NULL DEFAULT 1',
-      );
     }
     this.memory = customMemoryStore ?? new SqliteMatterMemoryStore(this.db);
   }
@@ -1283,15 +1275,14 @@ export class MattersStore {
       );
     }
     const maxAutoRounds = clampRounds(input.maxAutoRounds, matter.policy.defaultMaxAutoRounds);
-    const autoCallback = input.autoCallback === false ? 0 : 1;
     const now = new Date().toISOString();
     const id = randomUUID();
     this.db
       .prepare(
         `INSERT INTO matter_delegations(
           id, matter_id, supervisor_session_id, child_session_id, goal, acceptance_criteria,
-          status, auto_rounds, max_auto_rounds, pending_callback, auto_callback, created_at, updated_at
-        ) VALUES(?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?, ?)`,
+          status, auto_rounds, max_auto_rounds, pending_callback, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, 'active', 0, ?, 0, ?, ?)`,
       )
       .run(
         id,
@@ -1301,7 +1292,6 @@ export class MattersStore {
         goal,
         acceptanceCriteria || null,
         maxAutoRounds,
-        autoCallback,
         now,
         now,
       );
@@ -1448,21 +1438,15 @@ export class MattersStore {
       const now = new Date().toISOString();
       const isTerminal = status === 'completed' || status === 'cancelled';
       const completedAt = isTerminal ? (current.completedAt ?? now) : null;
-      const autoCallback =
-        input.autoCallback === undefined ? current.autoCallback : input.autoCallback;
       const pendingCallback =
-        isTerminal || status === 'paused-by-human' || !autoCallback
-          ? 0
-          : current.pendingCallback
-            ? 1
-            : 0;
+        isTerminal || status === 'paused-by-human' ? 0 : current.pendingCallback ? 1 : 0;
       this.db
         .prepare(
           `UPDATE matter_delegations
          SET supervisor_session_id = ?, goal = ?, acceptance_criteria = ?, status = ?,
              auto_rounds = ?, max_auto_rounds = ?, last_summary = ?, escalation_json = ?,
              escalation_revision = ?, escalation_claim_request_id = CASE WHEN ? = 1 THEN NULL ELSE escalation_claim_request_id END,
-             pending_callback = ?, auto_callback = ?, updated_at = ?, completed_at = ?
+             pending_callback = ?, updated_at = ?, completed_at = ?
          WHERE id = ?`,
         )
         .run(
@@ -1477,7 +1461,6 @@ export class MattersStore {
           escalationRevision,
           clearClaim ? 1 : 0,
           pendingCallback,
-          autoCallback ? 1 : 0,
           now,
           completedAt,
           id,

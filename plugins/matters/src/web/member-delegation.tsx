@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { MatterDelegation, MatterMemberSummary } from '../model.ts';
 import { mc } from './i18n.ts';
 import { Icon } from './Icon.tsx';
@@ -10,9 +11,14 @@ const OPEN_STATUSES = new Set([
   'paused-by-human',
 ]);
 
+/** The non-archived coordinators of a matter. */
+export function coordinatorsOf(members: readonly MatterMemberSummary[]): MatterMemberSummary[] {
+  return members.filter((m) => m.role === 'coordinator' && m.workState !== 'archived');
+}
+
 /** The unique non-archived coordinator of a matter; null when zero or multiple leads exist. */
 export function resolveUniqueCoordinator(members: readonly MatterMemberSummary[]): string | null {
-  const leads = members.filter((m) => m.role === 'coordinator' && m.workState !== 'archived');
+  const leads = coordinatorsOf(members);
   return leads.length === 1 ? leads[0].sessionId : null;
 }
 
@@ -26,9 +32,40 @@ export function openDelegationForChild(
   );
 }
 
+function LeadPicker({
+  coordinators,
+  value,
+  onChange,
+  isEn,
+  testid,
+}: {
+  coordinators: readonly MatterMemberSummary[];
+  value: string;
+  onChange: (id: string) => void;
+  isEn: boolean;
+  testid: string;
+}) {
+  const copy = mc(isEn).members;
+  return (
+    <select
+      className="matter-lead-picker"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      aria-label={copy.leadPickerLabel}
+      data-testid={testid}
+    >
+      {coordinators.map((lead) => (
+        <option key={lead.sessionId} value={lead.sessionId}>
+          {lead.title || lead.sessionId.slice(-12)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 export function MemberBindActions({
   member,
-  supervisorId,
+  coordinators,
   existing,
   busy,
   isEn,
@@ -36,30 +73,28 @@ export function MemberBindActions({
   onGoManual,
 }: {
   member: MatterMemberSummary;
-  supervisorId: string | null;
+  coordinators: readonly MatterMemberSummary[];
   existing?: MatterDelegation;
   busy: boolean;
   isEn: boolean;
-  onBind: (childSessionId: string, autoCallback: boolean) => void;
+  onBind: (childSessionId: string, supervisorSessionId: string) => void;
   onGoManual: () => void;
 }) {
   const copy = mc(isEn).members;
+  const [leadId, setLeadId] = useState(coordinators[0]?.sessionId ?? '');
   if (existing) {
     return (
       <span
-        className={
-          'matter-bind-status ' + (existing.autoCallback === false ? 'is-observe' : 'is-auto')
-        }
+        className="matter-bind-status is-bound"
         data-testid="matter-member-bound"
-        data-auto-callback={existing.autoCallback !== false ? 'true' : 'false'}
-        title={existing.autoCallback === false ? copy.bindObserveTitle : copy.bindAutoTitle}
+        title={copy.bindTitle}
       >
         <Icon name="check" size={11} />
-        {existing.autoCallback === false ? copy.statusObserve : copy.statusAuto}
+        {copy.statusDelegated}
       </span>
     );
   }
-  if (!supervisorId) {
+  if (coordinators.length === 0) {
     return (
       <button
         type="button"
@@ -72,50 +107,56 @@ export function MemberBindActions({
       </button>
     );
   }
+  const effectiveLeadId = coordinators.some((c) => c.sessionId === leadId)
+    ? leadId
+    : coordinators[0].sessionId;
   return (
-    <>
+    <span className="matter-bind-actions">
+      {coordinators.length > 1 && (
+        <LeadPicker
+          coordinators={coordinators}
+          value={effectiveLeadId}
+          onChange={setLeadId}
+          isEn={isEn}
+          testid="matter-member-lead-picker"
+        />
+      )}
       <button
         type="button"
-        className="quiet-link-btn matter-bind-btn is-observe"
-        data-testid="matter-member-bind-observe"
+        className="quiet-link-btn matter-bind-btn"
+        data-testid="matter-member-bind"
         disabled={busy}
-        title={copy.bindObserveTitle}
-        onClick={() => onBind(member.sessionId, false)}
+        title={copy.bindTitle}
+        onClick={() => onBind(member.sessionId, effectiveLeadId)}
       >
-        {busy ? copy.binding : copy.bindObserve}
+        {busy ? copy.binding : copy.bind}
       </button>
-      <button
-        type="button"
-        className="quiet-link-btn matter-bind-btn is-auto"
-        data-testid="matter-member-bind-auto"
-        disabled={busy}
-        title={copy.bindAutoTitle}
-        onClick={() => onBind(member.sessionId, true)}
-      >
-        {busy ? copy.binding : copy.bindAuto}
-      </button>
-    </>
+    </span>
   );
 }
 
 export function MemberDelegationGuide({
   memberCount,
   bindableCount,
-  supervisorId,
-  busyMode,
+  coordinators,
+  busy,
   isEn,
   onBindAll,
   onGoManual,
 }: {
   memberCount: number;
   bindableCount: number;
-  supervisorId: string | null;
-  busyMode: 'observe' | 'auto' | null;
+  coordinators: readonly MatterMemberSummary[];
+  busy: boolean;
   isEn: boolean;
-  onBindAll: (autoCallback: boolean) => void;
+  onBindAll: (supervisorSessionId: string) => void;
   onGoManual: () => void;
 }) {
   const copy = mc(isEn).members;
+  const [leadId, setLeadId] = useState(coordinators[0]?.sessionId ?? '');
+  const effectiveLeadId = coordinators.some((c) => c.sessionId === leadId)
+    ? leadId
+    : (coordinators[0]?.sessionId ?? '');
   return (
     <div className="matter-bind-guide" data-testid="matter-bind-guide">
       <div className="matter-bind-guide-head">
@@ -123,25 +164,25 @@ export function MemberDelegationGuide({
         <strong>{copy.emptyGuideTitle.replace('{n}', String(memberCount))}</strong>
       </div>
       <p>{copy.emptyGuideBody}</p>
-      {supervisorId ? (
+      {coordinators.length > 0 ? (
         <div className="matter-bind-guide-actions">
+          {coordinators.length > 1 && (
+            <LeadPicker
+              coordinators={coordinators}
+              value={effectiveLeadId}
+              onChange={setLeadId}
+              isEn={isEn}
+              testid="matter-bind-all-lead-picker"
+            />
+          )}
           <button
             type="button"
             className="btn btn-primary"
-            data-testid="matter-bind-all-observe"
-            disabled={busyMode !== null || bindableCount === 0}
-            onClick={() => onBindAll(false)}
+            data-testid="matter-bind-all"
+            disabled={busy || bindableCount === 0 || !effectiveLeadId}
+            onClick={() => onBindAll(effectiveLeadId)}
           >
-            {busyMode === 'observe' ? copy.binding : copy.bindAllObserve}
-          </button>
-          <button
-            type="button"
-            className="btn"
-            data-testid="matter-bind-all-auto"
-            disabled={busyMode !== null || bindableCount === 0}
-            onClick={() => onBindAll(true)}
-          >
-            {busyMode === 'auto' ? copy.binding : copy.bindAllAuto}
+            {busy ? copy.binding : copy.bindAll}
           </button>
         </div>
       ) : (

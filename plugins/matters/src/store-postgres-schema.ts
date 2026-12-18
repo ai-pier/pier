@@ -164,7 +164,6 @@ export async function migrateMattersPostgresSchema(
           last_summary TEXT,
           escalation_json TEXT,
           pending_callback BOOLEAN NOT NULL DEFAULT FALSE,
-          auto_callback BOOLEAN NOT NULL DEFAULT TRUE,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           completed_at TEXT
@@ -205,20 +204,6 @@ export async function migrateMattersPostgresSchema(
       await tx.query(
         `INSERT INTO ${tables.migrations} (plugin_id, version, name)
          VALUES ('matters', 2, '002_matters_escalation_resolve')
-         ON CONFLICT (plugin_id, version) DO NOTHING`,
-      );
-    }
-    const appliedV3 = await tx.query<{ version: number | string }>(
-      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'matters' AND version = 3`,
-    );
-    if (appliedV3.rows.length === 0) {
-      await tx.query(
-        `ALTER TABLE ${tables.delegations}
-           ADD COLUMN IF NOT EXISTS auto_callback BOOLEAN NOT NULL DEFAULT TRUE`,
-      );
-      await tx.query(
-        `INSERT INTO ${tables.migrations} (plugin_id, version, name)
-         VALUES ('matters', 3, '003_matters_auto_callback')
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }

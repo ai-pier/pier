@@ -13,7 +13,6 @@ import { selectExchanges } from '@ai-pier/core/timeline';
 import {
   formatMatterCallbackEnvelope,
   matterLimits,
-  type Matter,
   type MatterCallbackEventItem,
   type MatterDelegation,
 } from './model.ts';
@@ -225,8 +224,8 @@ export class RecursiveDelegationEngine {
 
     if (!terminalState && observedDuringSend) {
       if (cachedState === 'waiting-approval') {
-        const matter = await this.store.getMatter(delegation.matterId);
-        const autoWake = this.canAutoWake(delegation, matter);
+        const autoWake =
+          (await this.store.getMatter(delegation.matterId))?.policy.autoWakeSupervisors ?? true;
         const updated =
           (await this.store.transitionDelegation(delegation.id, {
             status: 'waiting-approval',
@@ -251,8 +250,8 @@ export class RecursiveDelegationEngine {
           })) ?? delegation
         );
       }
-      const matter = await this.store.getMatter(delegation.matterId);
-      const autoWake = this.canAutoWake(delegation, matter);
+      const autoWake =
+        (await this.store.getMatter(delegation.matterId))?.policy.autoWakeSupervisors ?? true;
       if (autoWake && delegation.autoRounds < delegation.maxAutoRounds) {
         const updated =
           (await this.store.transitionDelegation(delegation.id, {
@@ -364,7 +363,7 @@ export class RecursiveDelegationEngine {
       }
 
       const matter = await this.store.getMatter(latest.matterId);
-      const autoWake = this.canAutoWake(latest, matter);
+      const autoWake = matter?.policy.autoWakeSupervisors ?? true;
       if (autoWake && latest.autoRounds < latest.maxAutoRounds) {
         const updated = await this.store.transitionDelegation(latest.id, {
           status: 'reviewing',
@@ -462,8 +461,8 @@ export class RecursiveDelegationEngine {
       let changed = false;
       for (const delegation of incoming) {
         if (delegation.status === 'active' || delegation.status === 'reviewing') {
-          const matter = await this.store.getMatter(delegation.matterId);
-          const pendingCallback = this.canAutoWake(delegation, matter);
+          const pendingCallback = (await this.store.requireMatter(delegation.matterId)).policy
+            .autoWakeSupervisors;
           await this.store.transitionDelegation(delegation.id, {
             status: 'waiting-approval',
             lastChildActivity: 'waiting-approval',
@@ -620,7 +619,7 @@ export class RecursiveDelegationEngine {
         if (!sawWork && delegation.lastChildActivity !== 'running') continue;
 
         const matter = await this.store.getMatter(delegation.matterId);
-        const autoWake = this.canAutoWake(delegation, matter);
+        const autoWake = matter?.policy.autoWakeSupervisors ?? true;
 
         if (delegation.autoRounds >= delegation.maxAutoRounds) {
           const escalated = await this.store.transitionDelegation(delegation.id, {
@@ -703,7 +702,7 @@ export class RecursiveDelegationEngine {
     const matter = await this.store.getMatter(delegation.matterId);
     const canWakeSupervisor =
       !toHuman &&
-      this.canAutoWake(delegation, matter) &&
+      (matter?.policy.autoWakeSupervisors ?? true) &&
       delegation.autoRounds < delegation.maxAutoRounds;
 
     const updated = (await this.store.transitionDelegation(delegation.id, {
@@ -721,15 +720,6 @@ export class RecursiveDelegationEngine {
     await emitTransition(this.host, this.store, 'delegation.escalated', updated);
     this.host.notifyWorkspaceChange();
     return updated;
-  }
-
-  /**
-   * Single source of truth for whether a delegation may wake its supervisor.
-   * A delegation-level `autoCallback: false` (observe-only) always wins over the
-   * matter-level `autoWakeSupervisors` policy and must never arm/flush a callback.
-   */
-  private canAutoWake(delegation: MatterDelegation, matter: Matter | null | undefined): boolean {
-    return delegation.autoCallback !== false && (matter?.policy.autoWakeSupervisors ?? true);
   }
 
   scheduleFlush(supervisorSessionId: string, delayMs = this.coalesceMs) {
@@ -866,13 +856,6 @@ export class RecursiveDelegationEngine {
         const delegation = await this.store.getDelegation(original.id);
         if (!delegation?.pendingCallback || delegation.supervisorSessionId !== supervisorSessionId)
           continue;
-        // Defense in depth: observe-only delegations must never be delivered, even if a
-        // legacy/Direct-transition row still carries a stale pending flag. Clear it so it
-        // is not re-selected by onlyPendingCallbacks.
-        if (delegation.autoCallback === false) {
-          await this.store.transitionDelegation(delegation.id, { pendingCallback: false });
-          continue;
-        }
         const { childSessionId, matterId } = delegation;
         const digest = digests[index];
         if (digest) await this.store.recordSessionDigest(childSessionId, digest);
@@ -927,7 +910,6 @@ export class RecursiveDelegationEngine {
               if (
                 !latest ||
                 latest.supervisorSessionId !== supervisorSessionId ||
-                latest.autoCallback === false ||
                 !isCallbackPendingStatus(latest.status)
               ) {
                 continue;

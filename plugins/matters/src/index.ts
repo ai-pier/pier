@@ -268,9 +268,6 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
                 goal,
                 acceptanceCriteria: matterContext.acceptanceCriteria,
                 maxAutoRounds: matterContext.maxAutoRounds,
-                ...(matterContext.autoCallback !== undefined && {
-                  autoCallback: matterContext.autoCallback,
-                }),
               });
               emitDispatched(host, delegation, agent, createdSession?.provider);
               await engine.markChildRunning(delegation.id, sessionId);

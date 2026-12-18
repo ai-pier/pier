@@ -9,11 +9,9 @@ import {
 import { MattersClient } from '../client.ts';
 import { Icon } from './Icon.tsx';
 import { sanitizeErrorReason } from './web-errors.ts';
-import { mc, formatCopy, type MatterCopyMode } from './i18n.ts';
+import { mc, formatCopy } from './i18n.ts';
 import { buildCandidates } from './promote-candidates.ts';
 import { PromoteCandidateList } from './PromoteCandidateList.tsx';
-
-const MODES: readonly MatterCopyMode[] = ['group', 'observe', 'auto'];
 
 export function PromoteSessionModal({
   session,
@@ -44,7 +42,7 @@ export function PromoteSessionModal({
   const [summary, setSummary] = useState('');
   const [parentId, setParentId] = useState('');
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [mode, setMode] = useState<MatterCopyMode>('observe');
+  const [withDelegation, setWithDelegation] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [modalError, setModalError] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -54,10 +52,6 @@ export function PromoteSessionModal({
     [ws.matters],
   );
   const candidates = useMemo(() => buildCandidates(sessions, session, ws), [sessions, session, ws]);
-  const activeSelectedCount = useMemo(
-    () => candidates.filter((c) => selected.has(c.id) && c.active).length,
-    [candidates, selected],
-  );
   const matterTitlePath = (m: Matter) => {
     const byId = new Map(ws.matters.map((x) => [x.id, x]));
     const parts = [m.title];
@@ -134,14 +128,13 @@ export function PromoteSessionModal({
         failures += 1;
         continue;
       }
-      if (mode === 'group') continue;
+      if (!withDelegation) continue;
       try {
         await client.createDelegation({
           matterId,
           supervisorSessionId: session.id,
           childSessionId,
           goal: copy.defaultGoal,
-          autoCallback: mode === 'auto',
         });
       } catch {
         failures += 1;
@@ -264,56 +257,22 @@ export function PromoteSessionModal({
             disabled={submitting}
           />
 
-          {activeSelectedCount > 0 && (
-            <p
-              className="matter-promote-active-note"
-              data-testid="matter-promote-active-note"
-              role="note"
-            >
-              <Icon name="alert" size={13} />
-              {copy.activeSafetyNote}
-            </p>
-          )}
-
-          <fieldset className="matter-promote-modes" data-testid="matter-promote-modes">
-            <legend>{copy.modeLabel}</legend>
-            {MODES.map((m) => (
-              <label
-                key={m}
-                className={
-                  'matter-promote-mode' +
-                  (mode === m ? ' is-active' : '') +
-                  (m === 'observe' ? ' is-recommended' : '')
-                }
-              >
-                <input
-                  type="radio"
-                  name="matter-promote-mode"
-                  value={m}
-                  checked={mode === m}
-                  disabled={submitting}
-                  data-testid={`matter-promote-mode-${m}`}
-                  onChange={() => setMode(m)}
-                />
-                <span className="matter-promote-mode-body">
-                  <span className="matter-promote-mode-title">
-                    {m === 'group'
-                      ? copy.modeGroup
-                      : m === 'observe'
-                        ? copy.modeObserve
-                        : copy.modeAuto}
-                  </span>
-                  <span className="matter-promote-mode-desc">
-                    {m === 'group'
-                      ? copy.modeGroupDesc
-                      : m === 'observe'
-                        ? copy.modeObserveDesc
-                        : copy.modeAutoDesc}
-                  </span>
-                </span>
-              </label>
-            ))}
-          </fieldset>
+          <label
+            className="matter-promote-delegation-option"
+            data-testid="matter-promote-with-delegation"
+          >
+            <input
+              type="checkbox"
+              checked={withDelegation}
+              disabled={submitting}
+              data-testid="matter-promote-with-delegation-input"
+              onChange={(e) => setWithDelegation(e.target.checked)}
+            />
+            <span className="matter-promote-delegation-body">
+              <span className="matter-promote-delegation-title">{copy.withDelegationLabel}</span>
+              <span className="matter-promote-delegation-desc">{copy.withDelegationHint}</span>
+            </span>
+          </label>
 
           <div className="matter-promote-actions">
             <button type="button" className="btn" disabled={submitting} onClick={onClose}>
