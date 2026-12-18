@@ -7,6 +7,8 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
 import fastifySSE from '@fastify/sse';
+import { installAccessLogging } from './access-log.ts';
+import { createServerLogger } from './server-logger.ts';
 import { EventStore } from './event-store.ts';
 import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
@@ -80,6 +82,8 @@ export interface ServerDependencies {
   providers?: ProviderStore;
   webRoot?: string;
   logLevel?: string;
+  /** When set and stdout is not a TTY, structured logs rotate through this file instead of the inherited fd. */
+  logFile?: string;
   hub?: DeviceHub;
   node?: DeviceNode;
   tls?: { key: Buffer; cert: Buffer };
@@ -135,6 +139,7 @@ function createRuntime({
   providers,
   webRoot,
   logLevel,
+  logFile,
   hub,
   node,
   tls,
@@ -161,28 +166,19 @@ function createRuntime({
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
   const serviceTokens = prepareServiceTokens(policy?.serviceTokens);
   const providerStore = providers ?? new ProviderStore(journal.directory, process.env);
+  const loggerConfig = createServerLogger(logLevel, logFile);
   const app = Fastify({
     genReqId: () => randomUUID(),
     ...(tls && { https: tls }),
-    logger: logLevel
-      ? {
-          level: logLevel,
-          redact: ['req.headers.authorization', 'req.headers["x-pier-mcp-session-credential"]'],
-          serializers: {
-            // The search string can contain a user's topic. Keep routing and timing in access logs.
-            req: (req) => ({
-              method: req.method,
-              url: req.url?.split('?', 1)[0],
-              host: req.host,
-              remoteAddress: req.ip,
-            }),
-          },
-        }
-      : false,
+    ...loggerConfig,
+    // Emit one combined access line (method/route/status/responseTime) instead of
+    // Fastify's default "incoming request" + "request completed" pair.
+    disableRequestLogging: true,
     bodyLimit: 512 * 1024,
     routerOptions: { maxParamLength: 256 },
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
+  if (logLevel) installAccessLogging(app);
   const startupPluginFailures: PluginLoadFailure[] = pluginFailures.map((failure) => {
     const target = failure.id ?? failure.module;
     return {

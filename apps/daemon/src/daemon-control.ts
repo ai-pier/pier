@@ -4,11 +4,13 @@ import { once } from 'node:events';
 import {
   chmodSync,
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
@@ -16,6 +18,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requestWindowsShutdown, windowsDaemon } from './windows-shutdown.ts';
+import { DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, rotateLogFiles } from './rotating-log.ts';
 
 export interface BackgroundDaemonPaths {
   pidFile: string;
@@ -34,6 +37,20 @@ export function daemonPaths(stateDir: string): BackgroundDaemonPaths {
     pidFile: join(stateDir, 'daemon.pid'),
     logFile: join(stateDir, 'daemon.log'),
   };
+}
+
+/** Rotate a pre-existing oversized daemon log before handing the fd to a new process. */
+export function rotateOversizedLog(
+  logFile: string,
+  maxBytes: number = DEFAULT_MAX_LOG_BYTES,
+  maxFiles: number = DEFAULT_MAX_LOG_FILES,
+): void {
+  try {
+    if (!existsSync(logFile) || statSync(logFile).size < maxBytes) return;
+    rotateLogFiles(logFile, maxFiles);
+  } catch {
+    // Rotation must never block daemon startup; the in-process sink retries size bounds.
+  }
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -258,6 +275,7 @@ async function waitForPort({ port, host = '127.0.0.1' }: DaemonOptions, releasin
 async function launchDaemon(entryScript: string, options: DaemonOptions) {
   const { stateDir, port } = options;
   const { pidFile, logFile } = daemonPaths(stateDir);
+  rotateOversizedLog(logFile);
   const logFd = openSync(logFile, 'a', 0o600);
   let child: ChildProcess;
   try {
