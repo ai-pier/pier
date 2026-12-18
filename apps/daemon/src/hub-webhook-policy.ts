@@ -180,6 +180,7 @@ export function createWebhookHubPolicy(options: WebhookHubPolicyOptions): HubAut
   const forwardAllowlist = new Set(normalizeWebhookForwardHeaders(options.webhookForwardHeaders));
 
   return {
+    webhookForwardHeaders: [...forwardAllowlist],
     ...(options.allowedOrigins?.length && { allowedOrigins: options.allowedOrigins }),
     ...(options.serviceTokens?.length && { serviceTokens: options.serviceTokens }),
     ...(authResolveUrl && {

@@ -3,6 +3,7 @@ import type {
   NativeDetail,
   NativeOwnershipCandidate,
   NativeSession,
+  NativeSessionRef,
   SessionOwnershipStore,
   SessionOwnerTarget,
 } from './index.ts';
@@ -10,11 +11,20 @@ import { SessionOwnershipRegistry } from './session-ownership-registry.ts';
 import { PierError } from './error.ts';
 import { validateNativeSessionRef } from './session-ownership.ts';
 
+/** Safety cap on per-adapter memoized native session refs to bound long-running daemon memory. */
+export const MAX_REF_CACHE_PER_ADAPTER = 4096;
+
 /** Host orchestration only. Protocol identity interpretation belongs to each adapter. */
 export class ServiceOwnership {
   readonly registry: SessionOwnershipRegistry;
   private readonly enabled: boolean;
   private readonly bindings: ReadonlyMap<string, Adapter>;
+  // `nativeSessionRef` is a pure derivation of the adapter's configured canonical
+  // profile plus the native id (for example a canonical realpath of the profile home).
+  // The catalog inventory reaches it once per session every scan, so memoize per
+  // adapter instance: a replaced runtime binding gets a fresh adapter object and
+  // therefore a fresh cache, while a stable binding never repeats the fan-out.
+  private readonly refCache = new WeakMap<Adapter, Map<string, NativeSessionRef>>();
   constructor(bindings: ReadonlyMap<string, Adapter>, store?: SessionOwnershipStore) {
     this.bindings = bindings;
     this.registry = new SessionOwnershipRegistry(
@@ -43,14 +53,27 @@ export class ServiceOwnership {
     session: Pick<NativeSession, 'cwd'>,
   ): Promise<NativeOwnershipCandidate | undefined> {
     if (!adapter.nativeSessionRef) return;
-    const ref = await adapter.nativeSessionRef(target.nativeId);
-    validateNativeSessionRef(ref);
-    if (ref.nativeId !== target.nativeId)
-      throw new PierError(
-        'source_identity_mismatch',
-        'Native reference does not identify the requested session.',
-        502,
-      );
+    let ref = this.refCache.get(adapter)?.get(target.nativeId);
+    if (!ref) {
+      ref = await adapter.nativeSessionRef(target.nativeId);
+      validateNativeSessionRef(ref);
+      if (ref.nativeId !== target.nativeId)
+        throw new PierError(
+          'source_identity_mismatch',
+          'Native reference does not identify the requested session.',
+          502,
+        );
+      let byNativeId = this.refCache.get(adapter);
+      if (!byNativeId) {
+        byNativeId = new Map();
+        this.refCache.set(adapter, byNativeId);
+      }
+      if (!byNativeId.has(target.nativeId) && byNativeId.size >= MAX_REF_CACHE_PER_ADAPTER) {
+        const oldest = byNativeId.keys().next().value;
+        if (oldest !== undefined) byNativeId.delete(oldest);
+      }
+      byNativeId.set(target.nativeId, ref);
+    }
     const candidate = { ref, cwd: session.cwd, known: this.registry.known(ref) };
     this.registry.remember(target, candidate);
     return candidate;

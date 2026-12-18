@@ -12,6 +12,7 @@ import {
   type NativeSession,
 } from '../src/index.ts';
 import { PierService } from '../src/service.ts';
+import { MAX_REF_CACHE_PER_ADAPTER, ServiceOwnership } from '../src/session-ownership-service.ts';
 import { SqliteSessionOwnershipStore } from '../../../apps/daemon/src/session-ownership-store.ts';
 
 const storage = '/isolated/native';
@@ -317,6 +318,68 @@ test('a native reference identity mismatch fails at the producer boundary before
     code: 'source_identity_mismatch',
   });
   assert.deepEqual(f.calls, []);
+});
+
+test('catalog scans derive each native reference once per adapter and native id', async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  let refCalls = 0;
+  const originalRef = f.native.nativeSessionRef;
+  assert.ok(originalRef);
+  f.native.nativeSessionRef = (nativeId) => {
+    refCalls += 1;
+    return originalRef(nativeId);
+  };
+
+  await f.service.list();
+  assert.equal(refCalls, 1);
+  await f.service.list();
+  assert.equal(refCalls, 1, 'steady scans must not re-derive an unchanged identity ref');
+
+  const second: NativeSession = { ...nativeSession, nativeId: 'native-two' };
+  f.native.list = async () => [nativeSession, second];
+  await f.service.list();
+  assert.equal(refCalls, 2, 'a newly seen native id derives its ref once');
+  await f.service.list();
+  assert.equal(refCalls, 2);
+});
+
+test('per-adapter nativeSessionRef cache evicts the oldest entry once capped', async () => {
+  let refCalls = 0;
+  const adapter: Adapter = {
+    agent: 'sample',
+    nativeSessionRef: (id) => {
+      refCalls += 1;
+      return { family: 'sample', storage, nativeId: id };
+    },
+    list: async () => [],
+    lookup: async () => nativeSession,
+    read: async () => ({ session: nativeSession, access: { mode: 'reply' }, messages: [] }),
+    send: async (id) => ({ nativeId: id }),
+  };
+  const source = 'sample.cap';
+  const ownership = new ServiceOwnership(new Map([[source, adapter]]));
+
+  for (let i = 0; i < MAX_REF_CACHE_PER_ADAPTER; i += 1) {
+    await ownership.candidate({ source, nativeId: `native-${i}` }, adapter, { cwd: '/project' });
+  }
+  assert.equal(refCalls, MAX_REF_CACHE_PER_ADAPTER);
+
+  // Entry 0 is still cached before overflow.
+  await ownership.candidate({ source, nativeId: 'native-0' }, adapter, { cwd: '/project' });
+  assert.equal(refCalls, MAX_REF_CACHE_PER_ADAPTER);
+
+  // Inserting one more entry exceeds the cap and evicts the oldest key ('native-0').
+  await ownership.candidate({ source, nativeId: `native-${MAX_REF_CACHE_PER_ADAPTER}` }, adapter, {
+    cwd: '/project',
+  });
+  assert.equal(refCalls, MAX_REF_CACHE_PER_ADAPTER + 1);
+
+  // Entry 1 remains cached, while entry 0 must be re-derived.
+  await ownership.candidate({ source, nativeId: 'native-1' }, adapter, { cwd: '/project' });
+  assert.equal(refCalls, MAX_REF_CACHE_PER_ADAPTER + 1);
+  await ownership.candidate({ source, nativeId: 'native-0' }, adapter, { cwd: '/project' });
+  assert.equal(refCalls, MAX_REF_CACHE_PER_ADAPTER + 2);
 });
 
 test('cold claimant inventory with no scope facts fails before catalog or observation is exposed and recovers on retry', async (t) => {

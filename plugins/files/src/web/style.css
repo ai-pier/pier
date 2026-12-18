@@ -163,6 +163,29 @@
   color: var(--pf-link);
 }
 
+.pf-device-badge.is-error {
+  border-color: var(--pf-error-border);
+  color: var(--pf-error);
+}
+
+.pf-device-badge.is-error i {
+  background: var(--pf-error);
+}
+
+.pf-device-badge.is-loading i {
+  animation: pf-badge-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes pf-badge-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
 .pf-ro-pill {
   display: inline-flex;
   align-items: center;
