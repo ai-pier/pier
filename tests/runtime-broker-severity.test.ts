@@ -84,3 +84,61 @@ test('broker list result keeps a custom warning through the socket boundary', as
   assert.equal(issues[0]?.code, 'custom_optional_source');
   assert.equal(issues[0]?.severity, 'warning');
 });
+
+test('B02 RuntimeBrokerClient isolates a failing notification so inbox never stays poisoned', async (t) => {
+  const { RuntimeBrokerClient } = await import('../apps/daemon/src/runtime-broker-client.ts');
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  let serverPeer: BrokerPeer | undefined;
+  let ackCount = 0;
+  server.on('connection', (socket) => {
+    serverPeer = new BrokerPeer(socket, async (message) => {
+      if (message.method === 'broker.ack') ackCount += 1;
+      return {};
+    });
+  });
+
+  const socket = createConnection(address.port, '127.0.0.1');
+  await once(socket, 'connect');
+  let bindingCalls = 0;
+  const fakeJournal = {
+    applyRuntimeBinding: async () => {
+      bindingCalls += 1;
+      if (bindingCalls === 1) throw new Error('simulated single notification failure');
+    },
+  };
+  const client = new RuntimeBrokerClient(socket, {
+    stateDir: '/tmp/pier-broker-test',
+    journal: fakeJournal as unknown as ConstructorParameters<
+      typeof RuntimeBrokerClient
+    >[1]['journal'],
+    events: {} as ConstructorParameters<typeof RuntimeBrokerClient>[1]['events'],
+    providers: {} as ConstructorParameters<typeof RuntimeBrokerClient>[1]['providers'],
+    servers: () => ({}),
+  });
+  // Transition client out of attaching state cleanly for direct notification delivery.
+  (client as unknown as { attaching: undefined }).attaching = undefined;
+  t.after(() => {
+    serverPeer?.disconnect();
+    socket.destroy();
+  });
+
+  const enqueue = (client as unknown as { enqueue(msg: unknown): Promise<void> }).enqueue.bind(
+    client,
+  );
+  await enqueue({
+    method: 'broker.binding',
+    mutation: { seq: 1, kind: 'bind', sessionId: 's1', binding: {} },
+  });
+  await enqueue({
+    method: 'broker.binding',
+    mutation: { seq: 2, kind: 'bind', sessionId: 's2', binding: {} },
+  });
+  assert.equal(bindingCalls, 2);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(ackCount, 1);
+});

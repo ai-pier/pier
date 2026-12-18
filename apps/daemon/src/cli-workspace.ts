@@ -384,7 +384,7 @@ export function registerWorkspaceCommands(cli: CliContext) {
     )
     .argument('[mode]', '默认权限档位；省略时仅查看当前值')
     .action(async (mode?: string) => {
-      if (!(await reportOfflineMaintenance(cli))) return;
+      if (await reportOfflineMaintenance(cli)) return;
       if (mode === undefined) {
         output(await client().getWorkspacePermissionDefault());
         return;

@@ -194,9 +194,15 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
         [void][IO.Directory]::CreateDirectory($bin)
         $shim = Join-Path $bin 'pier.cmd'
         $nodePath = $nodeBin.Replace('%', '%%')
-        if ($nodeDir -eq $portable) { $nodePath = '%~dp0..\node\node.exe' }
+        $pathLine = $null
+        if ($nodeDir -eq $portable) {
+            $nodePath = '%~dp0..\node\node.exe'
+            $pathLine = 'set "PATH=%~dp0..\node;%PATH%"'
+        }
         $command = '"{0}" "%~dp0..\{1}\{2}" %*' -f $nodePath, $releaseName, $entry
-        $lines = @('@echo off', 'setlocal DisableDelayedExpansion', $command, 'exit /b %errorlevel%')
+        $lines = @('@echo off', 'rem ai-pier-managed-shim', 'setlocal DisableDelayedExpansion')
+        if ($pathLine) { $lines += $pathLine }
+        $lines += @($command, 'exit /b %errorlevel%')
         $temp = Join-Path $stage 'pier.cmd'
         [IO.File]::WriteAllLines($temp, $lines, $utf8)
         if ([IO.File]::Exists($shim)) { [IO.File]::Replace($temp, $shim, (Join-Path $stage 'old.cmd')) }

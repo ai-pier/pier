@@ -669,7 +669,7 @@ test('@ai-pier/setup CLI --help, --version, --dry-run --json, and invalid flags'
   assert.match(sshReport.access.ideAutoForwardHint, /Remote-SSH/);
 });
 
-test('POSIX setup shell syntax and options', { skip: process.platform === 'win32' }, () => {
+test('POSIX setup shell syntax and options', { skip: process.platform === 'win32' }, async () => {
   const bashCheck = spawnSync('bash', ['-n', installerPath], { encoding: 'utf8' });
   assert.equal(bashCheck.status, 0, bashCheck.stderr);
 
@@ -678,6 +678,23 @@ test('POSIX setup shell syntax and options', { skip: process.platform === 'win32
   assert.match(shHelp.stdout, /--hub <origin>/);
   assert.match(shHelp.stdout, /--pair <code>/);
   assert.match(shHelp.stdout, /--install-only/);
+
+  // Piping install.sh into bash (`curl ... | bash -s -- --help`) leaves BASH_SOURCE unset.
+  const shStdin = spawnSync('bash', ['-s', '--', '--help'], {
+    input: await readFile(installerPath, 'utf8'),
+    encoding: 'utf8',
+  });
+  assert.equal(shStdin.status, 0, shStdin.stderr);
+  assert.match(shStdin.stdout, /--install-only/);
+
+  const shSource = await readFile(installerPath, 'utf8');
+  assert.match(shSource, /package-lock\.json/);
+  assert.match(shSource, /# ai-pier-managed-shim/);
+
+  const ps1Path = fileURLToPath(new URL('../packages/setup/install.ps1', import.meta.url));
+  const ps1Source = await readFile(ps1Path, 'utf8');
+  assert.match(ps1Source, /rem ai-pier-managed-shim/);
+  assert.match(ps1Source, /set "PATH=%~dp0\.\.\\node;%PATH%"/);
 
   const shBad = spawnSync('bash', [installerPath, '--pair', 'ONLY-CODE'], { encoding: 'utf8' });
   assert.notEqual(shBad.status, 0);

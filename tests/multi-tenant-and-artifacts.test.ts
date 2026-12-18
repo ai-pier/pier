@@ -1272,6 +1272,36 @@ test('Task 5: secure file:// artifact preview (local + federated RPC, whitelist,
   }
 });
 
+test('B01 artifact hardening: ignore user-role file:// references and block Pier/agent credential paths', async () => {
+  const { extractSessionArtifactReferences, isSensitiveArtifactPath } =
+    await import('../packages/core/src/artifact.ts');
+  const refs = extractSessionArtifactReferences([
+    {
+      id: 'u1',
+      role: 'user',
+      text: 'please read file:///etc/passwd and file:///tmp/user-injected.txt',
+    },
+    {
+      id: 'a1',
+      role: 'assistant',
+      text: 'output saved to file:///tmp/assistant-report.md',
+    },
+  ]);
+  assert.deepEqual(refs, ['/tmp/assistant-report.md']);
+  for (const sensitive of [
+    '/etc/passwd',
+    '/home/dev/.ai-pier/providers.json',
+    '/home/dev/.local/state/ai-pier/token',
+    '/home/dev/.codex/auth.json',
+    '/home/dev/.claude/settings.json',
+    '/home/dev/.gemini/oauth_creds.json',
+    '/home/dev/.config/gh/hosts.yml',
+  ]) {
+    assert.equal(isSensitiveArtifactPath(sensitive), true, `expected blocked: ${sensitive}`);
+  }
+  assert.equal(isSensitiveArtifactPath('/home/dev/.gemini/antigravity/brain/abc/plan.md'), false);
+});
+
 test('Task 6: role-scoped plugin discovery & signed pier_assets cookie isolation for user/admin/share/grant', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-t2-plugin-assets-'));
   const hubDir = join(root, 'hub');

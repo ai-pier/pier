@@ -73,9 +73,15 @@
   --pier-mono: var(--font-mono);
   --pier-text: var(--ink-primary);
   --pier-muted: var(--ink-muted);
+  --pier-work-ink: var(--ink-secondary);
+  --pier-thinking-ink: var(--ink-muted);
+  --pier-work-rail: var(--border-strong);
   --pier-border: var(--border-default);
   --pier-focus: var(--accent);
   --pier-subtle-fill: var(--bg-subtle);
+  --pier-detail-fill: var(--bg-subtle);
+  --pier-tool-hover: var(--bg-hover);
+  --pier-tool-control-hover: var(--bg-active);
   --pier-code-fill: var(--bg-code);
   --pier-error: var(--tone-danger);
   --pier-preset-canvas: var(--bg-canvas);
@@ -132,9 +138,15 @@
 
   --pier-text: var(--ink-primary);
   --pier-muted: var(--ink-muted);
+  --pier-work-ink: var(--ink-secondary);
+  --pier-thinking-ink: var(--ink-muted);
+  --pier-work-rail: var(--border-strong);
   --pier-border: var(--border-default);
   --pier-focus: var(--accent);
   --pier-subtle-fill: var(--bg-subtle);
+  --pier-detail-fill: #1b202b;
+  --pier-tool-hover: var(--bg-hover);
+  --pier-tool-control-hover: var(--bg-active);
   --pier-code-fill: var(--bg-code);
   --pier-error: var(--tone-danger);
   --pier-preset-canvas: var(--bg-canvas);

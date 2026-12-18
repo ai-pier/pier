@@ -219,11 +219,25 @@ export function registerWorkspaceRoutes(
       supervisorSessionId: bodySupervisorSessionId,
       ...creation
     } = parsed.data;
+    const principal = principals.get(req);
+    if (principal?.role === 'user') {
+      const target = await hub?.store.get(deviceId);
+      if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
+      if (target.ownerId !== principal.id)
+        throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
+    }
     const trustedCaller = trustedCallers.get(req as object);
     const chainCallerSessionId =
       normalizeSessionReference(bodyCallerSessionId) ??
       normalizeSessionReference(trustedCaller?.sessionId);
     const chainSupervisorSessionId = normalizeSessionReference(bodySupervisorSessionId);
+    if (principal?.role === 'user') {
+      for (const refId of new Set(
+        [chainCallerSessionId, chainSupervisorSessionId].filter((id): id is string => Boolean(id)),
+      )) {
+        await authorizePrincipalSession(principal, 'read', refId, req);
+      }
+    }
     const resolvedSettings = await applyCreatePermissionChain(permissionDeps, {
       agent: creation.agent,
       cwd: creation.cwd,
@@ -234,13 +248,6 @@ export function registerWorkspaceRoutes(
       ...(chainSupervisorSessionId && { supervisorSessionId: chainSupervisorSessionId }),
       ...(pluginData && { pluginData }),
     });
-    const principal = principals.get(req);
-    if (principal?.role === 'user') {
-      const target = await hub?.store.get(deviceId);
-      if (!target) throw new PierError('device_not_found', '设备不存在。', 404);
-      if (target.ownerId !== principal.id)
-        throw new PierError('device_access_denied', '无权在该设备新建会话。', 403);
-    }
     const localDeviceId = hub?.store.id ?? hostname();
     const isTargetRemote = deviceId !== localDeviceId;
     const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>

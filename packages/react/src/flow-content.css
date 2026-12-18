@@ -146,15 +146,15 @@
   line-height: 1.5;
 }
 :where([data-pier-ui]) .flow-diff .added {
-  background: #e0eee1;
-  color: #265639;
+  background: var(--pier-diff-add-bg, #e0eee1);
+  color: var(--pier-diff-add-fg, #265639);
 }
 :where([data-pier-ui]) .flow-diff .removed {
-  background: #f5e3df;
-  color: #844737;
+  background: var(--pier-diff-del-bg, #f5e3df);
+  color: var(--pier-diff-del-fg, #844737);
 }
 :where([data-pier-ui]) .flow-diff .hunk {
-  color: #416781;
+  color: var(--pier-diff-hunk, #416781);
 }
 :where([data-pier-ui]) .flow-lines {
   white-space: pre-wrap;

@@ -223,26 +223,26 @@
   display: inline-block;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #e6ece8;
+  background: var(--pier-tag-bg, #e6ece8);
 }
 :where([data-pier-ui]) .flow-tag[data-tone='positive'] {
-  color: #24553a;
-  background: #dff2e4;
+  color: var(--pier-tag-positive-fg, #24553a);
+  background: var(--pier-tag-positive-bg, #dff2e4);
 }
 :where([data-pier-ui]) .flow-tag[data-tone='caution'],
 :where([data-pier-ui]) .flow-tag[data-tone='warning'] {
-  color: #6a4a12;
-  background: #fff0c8;
+  color: var(--pier-tag-warning-fg, #6a4a12);
+  background: var(--pier-tag-warning-bg, #fff0c8);
 }
 :where([data-pier-ui]) .flow-tag[data-tone='negative'],
 :where([data-pier-ui]) .flow-tag[data-tone='danger'] {
-  color: #832e36;
-  background: #ffe3e5;
+  color: var(--pier-tag-danger-fg, #832e36);
+  background: var(--pier-tag-danger-bg, #ffe3e5);
 }
 :where([data-pier-ui]) .flow-tag[data-tone='accent'],
 :where([data-pier-ui]) .flow-tag[data-tone='info'] {
-  color: #285777;
-  background: #deeffa;
+  color: var(--pier-tag-info-fg, #285777);
+  background: var(--pier-tag-info-bg, #deeffa);
 }
 
 :where([data-pier-ui]) .flow-visualization {

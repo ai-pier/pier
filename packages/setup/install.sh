@@ -207,8 +207,14 @@ case "$(uname -s)/$(uname -m)" in
   *) fail '当前安装包适用于 macOS 和 Linux 的 Intel 或 ARM 64 位电脑。' ;;
 esac
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+script_source="${BASH_SOURCE[0]:-}"
+if [[ -n "$script_source" && -e "$script_source" ]]; then
+  script_dir=$(cd -- "$(dirname -- "$script_source")" && pwd -P)
+else
+  script_dir="$PWD"
+fi
 cli_package=''
+cli_from_registry=0
 if [[ -n "${PIER_CLI_PACKAGE:-}" ]]; then
   [[ -f "$PIER_CLI_PACKAGE" ]] || fail '找不到 PIER_CLI_PACKAGE 指定的 Pier CLI 安装包。'
   cli_package=$(cd -- "$(dirname -- "$PIER_CLI_PACKAGE")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$PIER_CLI_PACKAGE")")
@@ -225,6 +231,7 @@ fi
 
 if [[ -z "$cli_package" ]]; then
   cli_package="@ai-pier/cli@${cli_version}"
+  cli_from_registry=1
   cli_digest=$(printf '%s|%s' "$cli_package" "$registry" | checksum256 -)
 fi
 
@@ -268,7 +275,7 @@ if [[ "$package_digests" == "$cli_digest" ]]; then
 else
   release_digest=$(printf '%s' "$package_digests" | checksum256 -)
 fi
-readonly release="$install_root_path/pier-$release_digest-$target"
+release="$install_root_path/pier-$release_digest-$target"
 readonly bin_path='node_modules/@ai-pier/cli/apps/daemon/src/cli.js'
 
 compatible_node() {
@@ -307,8 +314,12 @@ prepare_runtime() {
 
 node_bin=$(type -P node || true)
 npm_bin=$(type -P npm || true)
+need_install=0
+if [[ "$cli_from_registry" -eq 1 || ! -f "$release/$bin_path" ]]; then
+  need_install=1
+fi
 if ! compatible_node "$node_bin" || {
-  [[ ! -f "$release/$bin_path" ]] && { [[ -z "$npm_bin" || ! -x "$npm_bin" ]] || ! "$npm_bin" --version >/dev/null 2>&1; }
+  [[ "$need_install" -eq 1 ]] && { [[ -z "$npm_bin" || ! -x "$npm_bin" ]] || ! "$npm_bin" --version >/dev/null 2>&1; }
 }; then
   prepare_runtime
   node_bin="$runtime/bin/node"
@@ -316,21 +327,35 @@ if ! compatible_node "$node_bin" || {
 fi
 export PATH="$(dirname -- "$node_bin"):$PATH"
 
-if [[ ! -f "$release/$bin_path" ]]; then
-  if [[ -e "$release" || -L "$release" ]]; then fail 'Pier 安装不完整，无法启动。'; fi
+if [[ "$need_install" -eq 1 ]]; then
+  if [[ "$cli_from_registry" -eq 0 && ( -e "$release" || -L "$release" ) ]]; then
+    fail 'Pier 安装不完整，无法启动。'
+  fi
   printf '%s\n' '正在安装 Pier…'
   cli_stage=$(mktemp -d "$install_root_path/.pier.XXXXXXXX")
   install_log=$(mktemp "$install_root_path/install.XXXXXXXX.log")
   # npm searches ancestor directories for a project even after cd. Pin the
   # install so a parent package.json cannot receive Pier's dependencies.
+  printf '%s\n' '{"private":true}' >"$cli_stage/package.json"
   if ! (cd -- "$cli_stage" && "$npm_bin" install --prefix "$cli_stage" --cache "$install_root_path/cache" \
-      --registry "$registry" --omit=dev --no-audit --no-fund --no-progress --loglevel=error \
+      --registry "$registry" --package-lock=true --omit=dev --no-audit --no-fund --no-progress --loglevel=error \
       "$cli_package" ${module_packages[@]+"${module_packages[@]}"}) </dev/null >"$install_log" 2>&1; then
     fail "安装未完成。请检查网络连接和安装包。诊断日志 $install_log"
   fi
   [[ -f "$cli_stage/$bin_path" ]] || fail '安装包缺少 Pier 启动文件。'
-  if [[ "$package_digests" != "$cli_digest" ]]; then
-    "$node_bin" --input-type=module - "$cli_stage" "$release" "${#module_packages[@]}" <<'NODE'
+  if [[ "$cli_from_registry" -eq 1 && -f "$cli_stage/package-lock.json" ]]; then
+    lock_digest=$(checksum256 "$cli_stage/package-lock.json") || fail '无法校验 Pier 安装锁文件。'
+    if [[ "$package_digests" == "$cli_digest" ]]; then
+      release_digest=$lock_digest
+    else
+      release_digest=$(printf '%s %s' "$lock_digest" "${package_digests#"$cli_digest"}" | checksum256 -)
+    fi
+    release="$install_root_path/pier-$release_digest-$target"
+  fi
+  if [[ ! -f "$release/$bin_path" ]]; then
+    if [[ -e "$release" || -L "$release" ]]; then fail 'Pier 安装不完整，无法启动。'; fi
+    if [[ "$package_digests" != "$cli_digest" ]]; then
+      "$node_bin" --input-type=module - "$cli_stage" "$release" "${#module_packages[@]}" <<'NODE'
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const [, , stage, release, expected] = process.argv;
@@ -356,11 +381,27 @@ const config = runtimes.map(({ namespace, name }) => ({
 }));
 writeFileSync(join(stage, 'runtimes.json'), JSON.stringify(config, null, 2));
 NODE
+    fi
+    if publish "$cli_stage" "$release"; then cli_stage=''; fi
   fi
-  if publish "$cli_stage" "$release"; then cli_stage=''; fi
   [[ -f "$release/$bin_path" ]] || fail '无法保存 Pier 安装结果。'
   rm -- "$install_log"
 fi
+
+# Publish a managed `pier` shim under $install_root_path/bin/pier so subsequent
+# CLI commands (`pier status`, `pier doctor`, `pier upgrade`) work out of the box.
+shim_dir="$install_root_path/bin"
+mkdir -p -- "$shim_dir"
+shim_tmp=$(mktemp "$shim_dir/.pier.XXXXXXXX")
+cat >"$shim_tmp" <<SHIM
+#!/usr/bin/env bash
+# ai-pier-managed-shim
+set -euo pipefail
+export PATH="$(dirname -- "$node_bin"):\$PATH"
+exec "$node_bin" "$release/$bin_path" "\$@"
+SHIM
+chmod 0755 "$shim_tmp"
+mv -f "$shim_tmp" "$shim_dir/pier"
 
 cleanup
 trap - EXIT

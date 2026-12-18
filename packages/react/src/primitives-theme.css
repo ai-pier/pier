@@ -34,6 +34,67 @@
   --pier-link: #2563eb;
   --pier-preset-canvas: #f7f7f9;
   --pier-preset-user-fill: #dceaff;
+  --pier-work-ink: #525252;
+  --pier-thinking-ink: #737373;
+  --pier-work-rail: #ddd6cb;
+  --pier-detail-fill: #e8e8ed;
+  --pier-tool-hover: #ececec;
+  --pier-tool-control-hover: #e2e2e7;
+  --pier-tag-bg: #e6ece8;
+  --pier-tag-positive-fg: #24553a;
+  --pier-tag-positive-bg: #dff2e4;
+  --pier-tag-warning-fg: #6a4a12;
+  --pier-tag-warning-bg: #fff0c8;
+  --pier-tag-danger-fg: #832e36;
+  --pier-tag-danger-bg: #ffe3e5;
+  --pier-tag-info-fg: #285777;
+  --pier-tag-info-bg: #deeffa;
+  --pier-diff-add-bg: #e0eee1;
+  --pier-diff-add-fg: #265639;
+  --pier-diff-del-bg: #f5e3df;
+  --pier-diff-del-fg: #844737;
+  --pier-diff-hunk: #416781;
+  --pier-hljs-comment: #5b6d62;
+  --pier-hljs-keyword: #7a467b;
+  --pier-hljs-title: #285a77;
+  --pier-hljs-number: #854d2c;
+  --pier-hljs-string: #286343;
+  --pier-hljs-deletion: #913f36;
+}
+
+/* Dark theme tokens for expanded tool details, tags, diffs, and syntax highlighting */
+:where(
+  [data-theme='dark'] [data-pier-ui],
+  [data-pier-theme='dark'] [data-pier-ui],
+  [data-theme='dark'][data-pier-ui],
+  [data-pier-theme='dark'][data-pier-ui]
+) {
+  --pier-work-ink: #cbd5e1;
+  --pier-thinking-ink: #9ca3af;
+  --pier-work-rail: rgba(255, 255, 255, 0.18);
+  --pier-detail-fill: #1b202b;
+  --pier-tool-hover: #242a37;
+  --pier-tool-control-hover: #2c3445;
+  --pier-tag-bg: #262e3d;
+  --pier-tag-positive-fg: #6ee7b7;
+  --pier-tag-positive-bg: rgba(16, 185, 129, 0.16);
+  --pier-tag-warning-fg: #fcd34d;
+  --pier-tag-warning-bg: rgba(245, 158, 11, 0.18);
+  --pier-tag-danger-fg: #fca5a5;
+  --pier-tag-danger-bg: rgba(239, 68, 68, 0.18);
+  --pier-tag-info-fg: #93c5fd;
+  --pier-tag-info-bg: rgba(59, 130, 246, 0.18);
+  --pier-diff-add-bg: rgba(16, 185, 129, 0.16);
+  --pier-diff-add-fg: #86efac;
+  --pier-diff-del-bg: rgba(239, 68, 68, 0.18);
+  --pier-diff-del-fg: #fca5a5;
+  --pier-diff-hunk: #93c5fd;
+  --pier-hljs-comment: #8b949e;
+  --pier-hljs-keyword: #d2a8ff;
+  --pier-hljs-title: #79c0ff;
+  --pier-hljs-number: #ffa657;
+  --pier-hljs-string: #7ee787;
+  --pier-hljs-deletion: #ffa198;
 }
 
 /* Dark theme polish for SessionPicker / SessionEmbed controls */

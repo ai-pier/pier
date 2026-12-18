@@ -257,27 +257,37 @@ export class RuntimeBrokerClient {
   }
 
   private enqueue(message: BrokerNotification) {
-    this.inbox = this.inbox.then(async () => {
+    const next = this.inbox.then(async () => {
       if (this.detaching) return;
       const epoch = this.epoch;
-      switch (message.method) {
-        case 'broker.binding':
-          await this.options.journal.applyRuntimeBinding(message.mutation);
-          this.peer.send({ method: 'broker.ack', epoch, bindingSeq: message.mutation.seq });
-          break;
-        case 'broker.event':
-          await this.event(message.event);
-          this.peer.send({ method: 'broker.ack', epoch, seq: message.event.seq });
-          break;
-        case 'broker.operation':
-          // Live dispatch ACKs only after its journal transaction commits.
-          if (this.local.has(message.operation.requestId)) break;
-          await this.reconcile(message.operation);
-          this.acknowledge(message.operation.requestId);
-          break;
+      try {
+        switch (message.method) {
+          case 'broker.binding':
+            await this.options.journal.applyRuntimeBinding(message.mutation);
+            this.peer.send({ method: 'broker.ack', epoch, bindingSeq: message.mutation.seq });
+            break;
+          case 'broker.event':
+            await this.event(message.event);
+            this.peer.send({ method: 'broker.ack', epoch, seq: message.event.seq });
+            break;
+          case 'broker.operation':
+            // Live dispatch ACKs only after its journal transaction commits.
+            if (this.local.has(message.operation.requestId)) break;
+            await this.reconcile(message.operation);
+            this.acknowledge(message.operation.requestId);
+            break;
+        }
+      } catch (error) {
+        // Isolate a single malformed or transiently failing notification so
+        // this.inbox never becomes permanently rejected and wedges future calls.
+        console.error(
+          `[ai-pier] broker notification failed (${message.method}):`,
+          error instanceof Error ? error.message : String(error),
+        );
       }
     });
-    return this.inbox;
+    this.inbox = next;
+    return next;
   }
 
   async attach() {

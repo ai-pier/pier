@@ -146,11 +146,11 @@ export function extractFileUrlsFromText(text: string): string[] {
   return [...found];
 }
 
-/** Extract all `file://` absolute paths referenced across persisted session messages. */
+/** Extract all `file://` absolute paths referenced across persisted non-user session messages. */
 export function extractSessionArtifactReferences(messages: readonly Message[]): string[] {
   const refs = new Set<string>();
   for (const message of messages) {
-    if (message.provisional) continue;
+    if (message.provisional || message.role === 'user') continue;
     if (message.text) {
       for (const path of extractFileUrlsFromText(message.text)) refs.add(path);
     }
@@ -166,12 +166,20 @@ export function extractSessionArtifactReferences(messages: readonly Message[]): 
   return [...refs];
 }
 
-const sensitiveDirSegments = new Set(['.ssh', '.aws', '.gnupg', '.kube']);
+const sensitiveDirSegments = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.codex', '.claude']);
 const sensitiveExactFiles = new Set([
+  '/etc/passwd',
   '/etc/shadow',
   '/etc/gshadow',
   '/etc/sudoers',
   '/etc/master.passwd',
+]);
+const sensitiveConfigDirFiles: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['.docker', new Set(['config.json'])],
+  ['ai-pier', new Set(['providers.json', 'token', 'devices.db', 'events.db', 'journal.db'])],
+  ['.ai-pier', new Set(['providers.json', 'token', 'devices.db', 'events.db', 'journal.db'])],
+  ['.gemini', new Set(['oauth_creds.json', 'google_accounts.json', 'settings.json'])],
+  ['gh', new Set(['hosts.yml'])],
 ]);
 
 /** Hard blacklist for credentials, keys, env files, and sensitive system paths. */
@@ -185,7 +193,9 @@ export function isSensitiveArtifactPath(filePath: string): boolean {
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     if (sensitiveDirSegments.has(seg)) return true;
-    if (seg === '.docker' && segments[i + 1] === 'config.json') return true;
+    const restrictedFiles = sensitiveConfigDirFiles.get(seg);
+    const next = segments[i + 1];
+    if (restrictedFiles && next && restrictedFiles.has(next)) return true;
     if (seg.includes('secret') || seg.includes('credential')) return true;
   }
 
@@ -199,7 +209,8 @@ export function isSensitiveArtifactPath(filePath: string): boolean {
     name === '.git-credentials' ||
     name === '.pgpass' ||
     name === '.my.cnf' ||
-    name === '.htpasswd'
+    name === '.htpasswd' ||
+    name === 'auth.json'
   ) {
     return true;
   }

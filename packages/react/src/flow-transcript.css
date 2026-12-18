@@ -338,31 +338,31 @@
 }
 :where([data-pier-ui]) .hljs-comment,
 :where([data-pier-ui]) .hljs-quote {
-  color: #5b6d62;
+  color: var(--pier-hljs-comment, #5b6d62);
 }
 :where([data-pier-ui]) .hljs-keyword,
 :where([data-pier-ui]) .hljs-selector-tag,
 :where([data-pier-ui]) .hljs-literal {
-  color: #7a467b;
+  color: var(--pier-hljs-keyword, #7a467b);
 }
 :where([data-pier-ui]) .hljs-title,
 :where([data-pier-ui]) .hljs-function,
 :where([data-pier-ui]) .hljs-section,
 :where([data-pier-ui]) .hljs-name {
-  color: #285a77;
+  color: var(--pier-hljs-title, #285a77);
 }
 :where([data-pier-ui]) .hljs-number,
 :where([data-pier-ui]) .hljs-built_in,
 :where([data-pier-ui]) .hljs-attr {
-  color: #854d2c;
+  color: var(--pier-hljs-number, #854d2c);
 }
 :where([data-pier-ui]) .hljs-string,
 :where([data-pier-ui]) .hljs-regexp,
 :where([data-pier-ui]) .hljs-addition {
-  color: #286343;
+  color: var(--pier-hljs-string, #286343);
 }
 :where([data-pier-ui]) .hljs-deletion {
-  color: #913f36;
+  color: var(--pier-hljs-deletion, #913f36);
 }
 
 :where([data-pier-ui]) .flow-peer {
