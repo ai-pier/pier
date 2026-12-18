@@ -28,6 +28,9 @@ import {
   type PierHubStorage,
 } from '../packages/hub/src/index.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { PostgresJournalStorage } from '../apps/daemon/src/storage/postgres-journal.ts';
+import { postgresTables } from '../apps/daemon/src/storage/postgres-schema.ts';
+import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
 import { pairWithCode } from '../apps/daemon/src/device-pairing.ts';
 
 const execFileAsync = promisify(execFile);
@@ -631,8 +634,59 @@ async function runSymmetricStorageContract(
     mcp.remember('native-1', 'read-write');
     assert.equal(mcp.access('native-1'), 'read-write');
     const prov = storage.journal.sessionProviders('codex:default');
-    prov.remember('native-1', 'proxy-a');
+    await prov.remember('native-1', 'proxy-a');
     assert.equal(prov.assigned('native-1'), 'proxy-a');
+    const launchScope = { quotaScopeId: 'launch-scope', accountGeneration: 'launch-generation' };
+    await prov.remember('explicit-native', 'native', launchScope);
+    await prov.remember('scoped-proxy', 'proxy-a', launchScope);
+    await prov.remember('cleared-scope', 'native', launchScope);
+    await prov.remember('cleared-scope', 'native');
+    await assert.rejects(async () => {
+      await prov.remember('explicit-native', 'proxy-a', {
+        quotaScopeId: '',
+        accountGeneration: 'invalid-scope',
+      });
+    });
+    assert.deepEqual(prov.scope?.('explicit-native'), launchScope);
+    assert.equal(prov.scope?.('native-1'), undefined);
+    assert.equal(prov.scope?.('cleared-scope'), undefined);
+    assert.equal(prov.assigned('explicit-native'), 'native');
+    assert.equal(prov.assigned('legacy-absent'), undefined);
+    // Awaited producer completion is durable even while the original journal remains live.
+    const simultaneous = await reopen();
+    try {
+      await simultaneous.init();
+      assert.deepEqual(
+        simultaneous.journal.sessionProviders('codex:default').scope?.('explicit-native'),
+        launchScope,
+      );
+      assert.deepEqual(
+        simultaneous.journal.sessionProviders('codex:default').scope?.('scoped-proxy'),
+        launchScope,
+      );
+      assert.equal(
+        simultaneous.journal.sessionProviders('codex:default').scope?.('cleared-scope'),
+        undefined,
+      );
+      assert.equal(
+        simultaneous.journal.sessionProviders('codex:default').scope?.('native-1'),
+        undefined,
+      );
+      assert.equal(
+        simultaneous.journal.sessionProviders('codex:default').assigned('explicit-native'),
+        'native',
+      );
+      assert.equal(
+        simultaneous.journal.sessionProviders('codex:default').assigned('native-1'),
+        'proxy-a',
+      );
+      assert.equal(
+        simultaneous.journal.sessionProviders('codex:default').assigned('legacy-absent'),
+        undefined,
+      );
+    } finally {
+      await simultaneous.close();
+    }
 
     // Close and reopen a brand-new storage instance against the same durable store!
     await storage.close();
@@ -643,6 +697,22 @@ async function runSymmetricStorageContract(
       await reopened.init();
       assert.equal(reopened.devices.id, hubId);
       assert.equal(reopened.journal.token, masterToken);
+      assert.deepEqual(
+        reopened.journal.sessionProviders('codex:default').scope?.('explicit-native'),
+        launchScope,
+      );
+      assert.deepEqual(
+        reopened.journal.sessionProviders('codex:default').scope?.('scoped-proxy'),
+        launchScope,
+      );
+      assert.equal(
+        reopened.journal.sessionProviders('codex:default').scope?.('cleared-scope'),
+        undefined,
+      );
+      assert.equal(
+        reopened.journal.sessionProviders('codex:default').scope?.('native-1'),
+        undefined,
+      );
       assert.equal(await reopened.devices.authorized(aliceDeviceId, aliceDeviceToken), true);
       assert.equal((await reopened.devices.get(aliceDeviceId))?.name, 'Alice Workstation');
       assert.equal(
@@ -676,6 +746,14 @@ async function runSymmetricStorageContract(
       assert.equal(
         reopened.journal.sessionProviders('codex:default').assigned('native-1'),
         'proxy-a',
+      );
+      assert.equal(
+        reopened.journal.sessionProviders('codex:default').assigned('explicit-native'),
+        'native',
+      );
+      assert.equal(
+        reopened.journal.sessionProviders('codex:default').assigned('legacy-absent'),
+        undefined,
       );
     } finally {
       await reopened.close();
@@ -728,7 +806,7 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded versions 1 through 4 in the custom schema.
+    // Verify migration ledger recorded versions 1 through 5 in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -739,6 +817,7 @@ test(
         { version: 2, name: '002_phase2_events' },
         { version: 3, name: '003_session_titles' },
         { version: 4, name: '004_device_maintenance' },
+        { version: 5, name: '005_session_provider_quota_scope' },
       ],
     );
 
@@ -1239,3 +1318,46 @@ test(
     }
   },
 );
+
+test('PG awaited session provenance exposes a durable write failure to the launch producer', async () => {
+  const failure = new Error('provenance persistence rejected');
+  const writes: { sql: string; params?: readonly unknown[] }[] = [];
+  const runner: PgRunner = {
+    async query(sql, params) {
+      writes.push({ sql, params });
+      throw failure;
+    },
+    async transaction() {
+      throw new Error('Unused transaction in provenance fixture');
+    },
+    async ping() {
+      return false;
+    },
+    async close() {},
+  };
+  const journal = new PostgresJournalStorage(
+    runner,
+    postgresTables('quota_provenance_failure'),
+    '/tmp/pier-quota-provenance-fixture',
+  );
+  await assert.rejects(
+    async () => {
+      await journal.sessionProviders('source').remember('existing', 'native', {
+        quotaScopeId: 'launch-scope',
+        accountGeneration: 'launch-generation',
+      });
+    },
+    (error) => error === failure,
+  );
+  assert.equal(writes.length, 1);
+  assert.match(writes[0].sql, /provider_id, quota_scope/);
+  assert.equal(writes[0].params?.[2], 'native');
+  assert.deepEqual(JSON.parse(String(writes[0].params?.[3])), {
+    quotaScopeId: 'launch-scope',
+    accountGeneration: 'launch-generation',
+  });
+  await assert.rejects(
+    journal.flushPendingWrites(),
+    (error) => error instanceof AggregateError && error.errors[0] === failure,
+  );
+});

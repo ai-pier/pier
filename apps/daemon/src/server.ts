@@ -1,3 +1,6 @@
+import { QuotaStore } from './quota-store.ts';
+import { DeviceQuotaService } from './quota-service.ts';
+import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
@@ -9,7 +12,7 @@ import { SessionDirectory } from './session-directory.ts';
 import { NativeObserver } from './observer.ts';
 import { createAgentToolExecutor } from './agent-tools.ts';
 import serveStatic from '@fastify/static';
-import type { SessionList } from '@ai-pier/core';
+import type { SessionList, LocalQuotaService } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { normalizePublicBasePath } from './config.ts';
@@ -60,6 +63,7 @@ import { registerTurnRoutes } from './server/turns.ts';
 import { registerShareRoutes } from './server/shares.ts';
 import { registerPluginRoutes } from './server/plugins.ts';
 export interface ServerDependencies {
+  quota?: LocalQuotaService;
   service: PierService;
   journal: JournalStoreInput;
   /** Optional Hub storage container owned by this server (checked by `/readyz` and closed on shutdown). */
@@ -108,6 +112,7 @@ function readDefaultServerVersion(): string {
 }
 
 function createRuntime({
+  quota: quotaInput,
   service,
   journal: journalInput,
   storage,
@@ -232,7 +237,24 @@ function createRuntime({
   );
   const localDeviceId = hub?.store.id ?? hostname();
   const localDeviceName = hub?.store.name ?? hostname();
+  const quotaStore = quotaInput ? undefined : new QuotaStore(journal.directory);
+  const quota =
+    quotaInput ??
+    new DeviceQuotaService({
+      deviceId: localDeviceId,
+      service,
+      store: quotaStore!,
+      providers: providerStore.quotaReader(),
+      diagnostic(fields) {
+        app.log.warn(fields, 'pier.quota.read_failed');
+      },
+    });
+  if (quotaStore)
+    app.addHook('onClose', async () => {
+      quotaStore.close();
+    });
   const localNodeRuntime = new NodePluginRuntime({
+    quota,
     deviceId: localDeviceId,
     deviceName: localDeviceName,
     stateDir: journal.directory,
@@ -251,6 +273,7 @@ function createRuntime({
   }
   hub?.bindEvents(events);
   node?.bindEvents(events, directory);
+  node?.bindQuota(quota);
   node?.bindNodePlugins(localNodeRuntime);
   const publishBusMessage = (message: Parameters<HubEventBus['publish']>[0]) => {
     void eventBus.publish(message).catch((error) => {
@@ -339,6 +362,7 @@ function createRuntime({
     : undefined;
 
   return {
+    quota,
     service,
     storage,
     webRoot,
@@ -436,6 +460,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerDeviceRoutes(api, context);
       registerWorkspaceRoutes(api, context);
       registerCatalogRoutes(api, context);
+      registerQuotaAttributionRoutes(api, context);
       registerCreateRoutes(api, context);
       registerMessageRoutes(api, context);
       registerForkRoutes(api, context);

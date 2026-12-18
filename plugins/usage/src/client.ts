@@ -119,6 +119,11 @@ export class UsageClient {
     this.api = api;
   }
 
+  /** Reuse the same authenticated transport for independent plugin resources. */
+  requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    return this.api.requestJson<T>(path, init);
+  }
+
   summary(
     query: UsageSummaryQuery = {},
     options: { signal?: AbortSignal } = {},

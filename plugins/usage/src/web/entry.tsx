@@ -1,3 +1,4 @@
+import { PierSessionQuotaBadge } from '../ui/PierSessionQuotaBadge.tsx';
 import { createRoot } from 'react-dom/client';
 import type {
   PierSidePaneContext,
@@ -27,7 +28,7 @@ export function register(host: PierWebPluginHost) {
   // 1. Primary navigation full-screen workspace dashboard view (grouped in secondary "More" menu)
   const unregisterView = host.registerWorkspaceView({
     id: 'dashboard',
-    title: { zh: '用量', en: 'Usage' },
+    title: { zh: '用量 & 额度', en: 'Usage & quota' },
     description: { zh: '多通道 Token 用量看板', en: 'Multi-channel token usage dashboard' },
     icon: 'barChart',
     order: 30,
@@ -104,13 +105,21 @@ export function register(host: PierWebPluginHost) {
     const render = (ctx: PierWebSlotContexts['session.header.actions']) => {
       const state = host.getState();
       root.render(
-        <PierUsageBadge
-          client={hostClient}
-          sessionId={ctx.session.id}
-          locale={ctx.isEn ? 'en' : 'zh'}
-          refreshKey={`${ctx.session.updatedAt}:${state.catalogRevision ?? 0}`}
-          onClick={() => host.openSidePaneTab('usage')}
-        />,
+        <>
+          <PierSessionQuotaBadge
+            client={hostClient}
+            sessionId={ctx.session.id}
+            locale={ctx.isEn ? 'en' : 'zh'}
+            refreshKey={`${ctx.session.updatedAt}:${state.catalogRevision ?? 0}`}
+          />
+          <PierUsageBadge
+            client={hostClient}
+            sessionId={ctx.session.id}
+            locale={ctx.isEn ? 'en' : 'zh'}
+            refreshKey={`${ctx.session.updatedAt}:${state.catalogRevision ?? 0}`}
+            onClick={() => host.openSidePaneTab('usage')}
+          />
+        </>,
       );
     };
     render(initialCtx);

@@ -22,6 +22,7 @@ import {
   scanRuntimeRootsIntoStore,
 } from './scanner.ts';
 import { UsageStore } from './store.ts';
+import { registerQuotaNode } from './quota-node.ts';
 
 const statusParamsSchema = z
   .strictObject({
@@ -330,6 +331,7 @@ export function registerUsageNode(
   collector: UsageNodeCollector;
   close(): Promise<void>;
 } {
+  registerQuotaNode(host);
   const options = resolveNodeOptions(host, directOptions);
   const collector = new UsageNodeCollector(host, options);
 

@@ -21,6 +21,7 @@ function createRequestAsRoutes() {
   }
   allow('GET', '/api/workspace/devices');
   allow('GET', '/api/sessions/:id');
+  allow('GET', '/api/sessions/:id/quota-attribution');
   allow('POST', '/api/sessions/:id/approvals/inspect');
   allow('POST', '/api/sessions/:id/approvals/decision');
   allow('POST', '/api/sessions/:id/questions/answer');

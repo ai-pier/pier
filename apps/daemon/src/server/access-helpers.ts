@@ -27,6 +27,7 @@ export async function verifyPasswordHash(password: string, verifier: string) {
 }
 const readOnlyShareRoutes = new Set([
   '/api/sessions/:id',
+  '/api/sessions/:id/quota-attribution',
   '/api/sessions/:id/conversation',
   '/api/sessions/:id/history',
   '/api/sessions/:id/tool-body',
@@ -72,6 +73,7 @@ export function assertShareScope(
 
 const sessionReadRoutes = new Set([
   '/api/sessions/:id',
+  '/api/sessions/:id/quota-attribution',
   '/api/sessions/:id/conversation',
   '/api/sessions/:id/history',
   '/api/sessions/:id/tool-body',

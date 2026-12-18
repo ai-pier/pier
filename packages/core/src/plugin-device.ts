@@ -1,3 +1,4 @@
+import type { LocalQuotaService } from './quota-binding.ts';
 import type { Agent } from './index.ts';
 
 export interface PluginRuntimeRoot {
@@ -121,6 +122,8 @@ export interface PierLocalPathInfo {
   realPath?: string;
 }
 export interface PierNodePluginHost {
+  /** Explicit host-owned persistent quota dependency. */
+  readonly quota: LocalQuotaService;
   readonly deviceId: string;
   readonly deviceName: string;
   readonly stateDir: string;

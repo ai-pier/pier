@@ -1,3 +1,5 @@
+export { PierSessionQuotaBadge } from './quota.ts';
+export type { PierSessionQuotaBadgeProps } from '../ui/PierSessionQuotaBadge.tsx';
 import { createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {

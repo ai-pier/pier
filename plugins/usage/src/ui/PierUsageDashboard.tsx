@@ -1,3 +1,4 @@
+import { PierQuotaOverview } from './PierQuotaOverview.tsx';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { formatSummaryCsv } from '../export-format.ts';
 import type {
@@ -338,6 +339,15 @@ export function PierUsageDashboard({
             </button>
           </div>
         </header>
+
+        <PierQuotaOverview
+          client={client}
+          hubOrigin={hubOrigin}
+          token={token}
+          fetch={customFetch}
+          locale={locale}
+          theme={theme}
+        />
 
         <section className="pier-usage-controls" aria-label={isEn ? 'Filters' : '筛选器'}>
           <div

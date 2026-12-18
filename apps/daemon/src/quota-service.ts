@@ -1,0 +1,420 @@
+import {
+  quotaFlightKey,
+  sameTarget,
+  snapshotFresh,
+  mergeSnapshot,
+  readPassiveQuotaObservation,
+} from './quota-observations.ts';
+import { randomUUID } from 'node:crypto';
+import {
+  PierError,
+  type LocalQuotaService,
+  type LocalQuotaScope,
+  type QuotaOwner,
+  type QuotaReadOptions,
+  type QuotaReadResult,
+  type QuotaTarget,
+  type QuotaView,
+  type SessionQuotaAttribution,
+} from '@ai-pier/core';
+import type { PierService } from '@ai-pier/core/service';
+import { localQuotaReadSchema, quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
+import { QuotaStore, quotaRecordKey } from './quota-store.ts';
+import { resolveQuotaAttribution } from './quota-attribution.ts';
+import type { ProviderQuotaReader } from './provider-quota.ts';
+
+export interface QuotaServiceOptions {
+  deviceId: string;
+  service: PierService;
+  store: QuotaStore;
+  providers: ProviderQuotaReader;
+  clock?: () => number;
+  ttlMs?: number;
+  cooldownMs?: number;
+  timeoutMs?: number;
+  diagnostic?: (fields: { source: string; operationId: string; code: string }) => void;
+}
+async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let listener: () => void = () => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    listener = () => reject(signal.reason);
+    signal.addEventListener('abort', listener, { once: true });
+  });
+  try {
+    return await Promise.race([operation, aborted]);
+  } finally {
+    signal.removeEventListener('abort', listener);
+  }
+}
+/** The only committing owner for this device; plugins consume it through the read-only Core facade. */
+export class DeviceQuotaService implements LocalQuotaService {
+  private readonly inFlight = new Map<string, Promise<QuotaView>>();
+  private readonly now: () => number;
+  private readonly ttl: number;
+  private readonly cooldown: number;
+  private readonly timeout: number;
+  private readonly options: QuotaServiceOptions;
+  constructor(options: QuotaServiceOptions) {
+    this.options = options;
+    if (!options.service || !options.store || !options.providers || !options.deviceId)
+      throw new Error('LocalQuotaService requires explicit dependencies');
+    this.now = options.clock ?? Date.now;
+    this.ttl = options.ttlMs ?? 60_000;
+    this.cooldown = options.cooldownMs ?? 60_000;
+    this.timeout = options.timeoutMs ?? 10_000;
+    for (const value of [this.ttl, this.cooldown, this.timeout])
+      if (!Number.isSafeInteger(value) || value <= 0)
+        throw new Error('Invalid quota scheduling policy');
+  }
+  private binding(source: string, owner: QuotaOwner) {
+    const binding = this.options.service.quotaBindings().find((b) => b.sourceBindingId === source);
+    if (!binding || (owner.kind === 'runtime' && binding.agent !== owner.agent))
+      throw new PierError('quota_target_not_found', 'Unknown quota owner on this source', 404);
+    if (
+      owner.kind === 'provider' &&
+      !this.options.providers.list().some((p) => p.id === owner.providerId && p.mode === 'proxy')
+    )
+      throw new PierError('quota_target_not_found', 'Unknown provider quota owner', 404);
+    return binding;
+  }
+  private capabilities(target: QuotaTarget) {
+    return target.owner.kind === 'runtime'
+      ? this.binding(target.sourceBindingId, target.owner).quotaCapabilities
+      : this.options.providers.capabilities(target.owner.providerId);
+  }
+  private async target(source: string, owner: QuotaOwner): Promise<QuotaTarget> {
+    const binding = this.binding(source, owner);
+    const live =
+      owner.kind === 'runtime'
+        ? await binding.quotaScope()
+        : await this.options.providers.scope(owner.providerId, source);
+    const persisted = this.options.store.read(quotaRecordKey(source, owner))?.target;
+    const prior =
+      persisted &&
+      persisted.deviceId === this.options.deviceId &&
+      persisted.sourceBindingId === source &&
+      quotaRecordKey(source, persisted.owner) === quotaRecordKey(source, owner)
+        ? { quotaScopeId: persisted.quotaScopeId, accountGeneration: persisted.accountGeneration }
+        : undefined;
+    // A cold source may not prove the current account yet. Keep the historical scope only for
+    // its persisted cooldown and explicitly unassociated stale observation, never session binding.
+    const scope: LocalQuotaScope =
+      live ??
+      prior ??
+      this.options.store.scope(
+        source + ':' + (owner.kind === 'runtime' ? owner.agent : owner.providerId) + ':unverified',
+      );
+    quotaScopeSchema.parse(scope);
+    return { deviceId: this.options.deviceId, sourceBindingId: source, owner, ...scope };
+  }
+  private async cached(target: QuotaTarget): Promise<QuotaView> {
+    const key = quotaRecordKey(target.sourceBindingId, target.owner);
+    const previous = this.options.store.read(key);
+    const valid = previous && sameTarget(previous.target, target) ? previous : undefined;
+    const current: QuotaReadResult = valid?.current ?? {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    };
+    const snapshot = current.kind === 'available' ? current.snapshot : valid?.lastSnapshot;
+    const live =
+      target.owner.kind === 'runtime'
+        ? await this.binding(target.sourceBindingId, target.owner).quotaScope()
+        : await this.options.providers.scope(target.owner.providerId, target.sourceBindingId);
+    const verified =
+      live &&
+      live.quotaScopeId === target.quotaScopeId &&
+      live.accountGeneration === target.accountGeneration;
+    const displayedCurrent: QuotaReadResult =
+      !verified &&
+      (current.kind === 'available' ||
+        (current.kind === 'unavailable' && current.reason === 'not-observed'))
+        ? { kind: 'unavailable', reason: 'scope-unverified' }
+        : current;
+    return {
+      target,
+      capabilities: this.capabilities(target),
+      current: displayedCurrent,
+      ...(snapshot && { lastSnapshot: snapshot }),
+      freshness:
+        displayedCurrent.kind === 'available' &&
+        snapshotFresh(displayedCurrent.snapshot, this.now(), this.ttl)
+          ? 'fresh'
+          : 'stale',
+      connectivity: 'online',
+      ...(valid?.fetchedAt && { fetchedAt: valid.fetchedAt }),
+      ...(this.options.store.nextAllowed(quotaFlightKey(target)) && {
+        nextRefreshAt: this.options.store.nextAllowed(quotaFlightKey(target)),
+      }),
+    };
+  }
+  async list(): Promise<QuotaView[]> {
+    const results: QuotaView[] = [];
+    for (const binding of this.options.service.quotaBindings()) {
+      const owners: QuotaOwner[] = [
+        { kind: 'runtime', agent: binding.agent },
+        ...this.options.providers
+          .list()
+          .filter((p) => p.mode === 'proxy' && (!p.agents || p.agents.includes(binding.agent)))
+          .map((p) => ({ kind: 'provider' as const, providerId: p.id })),
+      ];
+      for (const owner of owners) {
+        const view = await this.read(binding.sourceBindingId, owner, { mode: 'cached' });
+        results.push(view);
+      }
+    }
+    return results;
+  }
+  private fencedView(view: QuotaView, expected: LocalQuotaScope | undefined): QuotaView {
+    if (
+      !expected ||
+      (expected.quotaScopeId === view.target.quotaScopeId &&
+        expected.accountGeneration === view.target.accountGeneration)
+    )
+      return view;
+    return {
+      target: { ...view.target, ...expected },
+      capabilities: view.capabilities,
+      current: { kind: 'unavailable', reason: 'scope-unverified' },
+      freshness: 'stale',
+      connectivity: view.connectivity,
+    };
+  }
+  private async commitPassive(
+    source: string,
+    owner: QuotaOwner,
+    view: QuotaView,
+  ): Promise<QuotaView> {
+    const current = await this.target(source, owner);
+    if (!sameTarget(current, view.target)) return this.cached(current);
+    return this.options.store.writePassive(
+      quotaRecordKey(source, owner),
+      view,
+      quotaFlightKey(view.target),
+      this.now(),
+      this.ttl,
+    );
+  }
+  async read(source: string, owner: QuotaOwner, readOptions: QuotaReadOptions): Promise<QuotaView> {
+    readOptions.signal?.throwIfAborted();
+    const target = await this.target(source, owner);
+    if (readOptions.mode === 'cached') {
+      let view = await this.cached(target);
+      const binding = this.binding(source, owner);
+      const capabilities =
+        owner.kind === 'runtime'
+          ? binding.quotaCapabilities
+          : this.options.providers.capabilities(owner.providerId);
+      if (capabilities.passive) {
+        const signal = readOptions.signal
+          ? AbortSignal.any([readOptions.signal, AbortSignal.timeout(this.timeout)])
+          : AbortSignal.timeout(this.timeout);
+        try {
+          view = await readPassiveQuotaObservation(
+            view,
+            () =>
+              abortable(
+                owner.kind === 'runtime'
+                  ? binding.readQuota({ mode: 'cached', signal })
+                  : this.options.providers.read(owner.providerId, source, {
+                      mode: 'cached',
+                      signal,
+                    }),
+                signal,
+              ),
+            () =>
+              owner.kind === 'runtime'
+                ? binding.quotaScope()
+                : this.options.providers.scope(owner.providerId, source),
+            this.now(),
+            this.ttl,
+            (target) => this.options.store.activeFailure(quotaFlightKey(target)),
+            () => this.target(source, owner).then((target) => this.cached(target)),
+          );
+          view = await this.commitPassive(source, owner, view);
+        } catch (error) {
+          const code =
+            error instanceof PierError && error.code === 'quota_protocol_error'
+              ? 'protocol-error'
+              : signal.aborted
+                ? 'timeout'
+                : 'upstream-error';
+          this.options.diagnostic?.({ source, operationId: randomUUID(), code });
+          view = {
+            ...view,
+            current:
+              this.options.store.activeFailure(quotaFlightKey(view.target)) &&
+              view.current.kind === 'failed'
+                ? view.current
+                : { kind: 'failed', code },
+            freshness: 'stale',
+          };
+          view = await this.commitPassive(source, owner, view);
+          readOptions.signal?.throwIfAborted();
+        }
+      }
+      if (
+        view.current.kind === 'unavailable' &&
+        (view.current.reason === 'not-observed' || view.current.reason === 'scope-unverified') &&
+        !capabilities.passive &&
+        capabilities.active === 'unsupported'
+      )
+        view.current = { kind: 'unavailable', reason: 'unsupported' };
+      return view;
+    }
+    if (readOptions.expectedScope) {
+      quotaScopeSchema.parse(readOptions.expectedScope);
+      if (
+        readOptions.expectedScope.quotaScopeId !== target.quotaScopeId ||
+        readOptions.expectedScope.accountGeneration !== target.accountGeneration
+      )
+        return this.fencedView(
+          {
+            target,
+            capabilities: this.capabilities(target),
+            current: { kind: 'unavailable', reason: 'scope-unverified' },
+            freshness: 'stale',
+            connectivity: 'online',
+          },
+          readOptions.expectedScope,
+        );
+    }
+    const flightKey = quotaFlightKey(target);
+    const existing = this.inFlight.get(flightKey);
+    if (existing) return this.fencedView(await existing, readOptions.expectedScope);
+    const work = this.refresh(target, readOptions);
+    this.inFlight.set(flightKey, work);
+    try {
+      return this.fencedView(await work, readOptions.expectedScope);
+    } finally {
+      this.inFlight.delete(flightKey);
+    }
+  }
+  private async refresh(target: QuotaTarget, readOptions: QuotaReadOptions): Promise<QuotaView> {
+    const key = quotaRecordKey(target.sourceBindingId, target.owner);
+    const flightKey = quotaFlightKey(target);
+    if (!this.options.store.reserve(flightKey, this.now(), this.cooldown))
+      return this.cached(target);
+    const previous = await this.cached(target);
+    const binding = this.binding(target.sourceBindingId, target.owner);
+    const timeoutSignal = AbortSignal.timeout(this.timeout);
+    const signal = readOptions.signal
+      ? AbortSignal.any([readOptions.signal, timeoutSignal])
+      : timeoutSignal;
+    const operationId = randomUUID();
+    let current: QuotaReadResult;
+    let effectiveTarget = target;
+    try {
+      const operation =
+        target.owner.kind === 'runtime'
+          ? binding.readQuota({ mode: 'refresh', signal })
+          : this.options.providers.read(target.owner.providerId, target.sourceBindingId, {
+              mode: 'refresh',
+              signal,
+            });
+      const raw = await abortable(operation, signal);
+      if (Buffer.byteLength(JSON.stringify(raw)) > 64 * 1024)
+        throw new PierError('quota_protocol_error', 'Quota response too large', 502);
+      const result = localQuotaReadSchema.safeParse(raw);
+      if (!result.success) current = { kind: 'failed', code: 'protocol-error' };
+      else if (result.data.kind === 'available') {
+        const { scope, ...snapshot } = result.data.snapshot;
+        const liveScope =
+          target.owner.kind === 'runtime'
+            ? await binding.quotaScope()
+            : await this.options.providers.scope(target.owner.providerId, target.sourceBindingId);
+        if (
+          (readOptions.expectedScope !== undefined &&
+            (readOptions.expectedScope.quotaScopeId !== scope.quotaScopeId ||
+              readOptions.expectedScope.accountGeneration !== scope.accountGeneration)) ||
+          !liveScope ||
+          scope.quotaScopeId !== liveScope.quotaScopeId ||
+          scope.accountGeneration !== liveScope.accountGeneration
+        )
+          current = { kind: 'unavailable', reason: 'scope-unverified' };
+        else {
+          effectiveTarget = { ...target, ...scope };
+          current = {
+            kind: 'available',
+            snapshot: mergeSnapshot(previous.lastSnapshot, {
+              ...snapshot,
+              target: effectiveTarget,
+            }),
+          };
+        }
+      } else current = result.data;
+    } catch (error) {
+      current = {
+        kind: 'failed',
+        code: timeoutSignal.aborted
+          ? 'timeout'
+          : error instanceof PierError && error.code === 'quota_protocol_error'
+            ? 'protocol-error'
+            : 'upstream-error',
+      };
+    }
+    if (current.kind === 'failed') {
+      this.options.diagnostic?.({
+        source: target.sourceBindingId,
+        operationId,
+        code: current.code,
+      });
+      if (current.retryAt) this.options.store.defer(flightKey, current.retryAt);
+    }
+    const effectiveFlightKey = quotaFlightKey(effectiveTarget);
+    if (effectiveFlightKey !== flightKey)
+      this.options.store.reserve(effectiveFlightKey, this.now(), this.cooldown);
+    const lastSnapshot =
+      current.kind === 'available'
+        ? current.snapshot
+        : sameTarget(effectiveTarget, previous.target)
+          ? previous.lastSnapshot
+          : undefined;
+    const view: QuotaView = {
+      target: effectiveTarget,
+      capabilities: this.capabilities(effectiveTarget),
+      current,
+      ...(lastSnapshot && { lastSnapshot }),
+      freshness:
+        current.kind === 'available' && snapshotFresh(current.snapshot, this.now(), this.ttl)
+          ? 'fresh'
+          : 'stale',
+      connectivity: 'online',
+      fetchedAt: new Date(this.now()).toISOString(),
+      nextRefreshAt: this.options.store.nextAllowed(effectiveFlightKey),
+    };
+    quotaViewSchema.parse(view);
+    this.options.store.writeActive(key, view, effectiveFlightKey);
+    readOptions.signal?.throwIfAborted();
+    return view;
+  }
+  async attribution(sessionId: string): Promise<SessionQuotaAttribution> {
+    const resolved = await this.options.service.quotaBindingFor(sessionId);
+    let value: SessionQuotaAttribution;
+    try {
+      value = await resolveQuotaAttribution(
+        sessionId,
+        this.options.deviceId,
+        resolved,
+        this.options.providers,
+      );
+    } catch (_error) {
+      this.options.diagnostic?.({
+        source: resolved.binding.sourceBindingId,
+        operationId: randomUUID(),
+        code: 'attribution-source-unavailable',
+      });
+      value = {
+        sessionId,
+        deviceId: this.options.deviceId,
+        sourceBindingId: resolved.binding.sourceBindingId,
+        agent: resolved.binding.agent,
+        observedAt: new Date(this.now()).toISOString(),
+        channel: 'unknown',
+        reason: 'source-unavailable',
+      };
+    }
+    this.options.store.rememberProvenance(sessionId, value);
+    return value;
+  }
+}

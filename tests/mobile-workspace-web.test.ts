@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { chromium, devices, type Page } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import type {
+  Adapter,
+  Message,
+  NativeSession,
+  ProviderProfile,
+} from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { createCronPlugin } from '../plugins/cron/src/index.ts';
@@ -18,6 +23,14 @@ import {
   emptyMetrics,
   type UsageSessionResponse,
 } from '../plugins/usage/src/index.ts';
+import type { QuotaSessionResponse } from '../plugins/usage/src/quota-model.ts';
+
+const quotaProvider: ProviderProfile = {
+  id: 'custom-gateway',
+  label: 'Gateway',
+  mode: 'proxy',
+  hasCredentials: false,
+};
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-layout-'));
@@ -44,6 +57,7 @@ async function fixture(t: TestContext) {
   const adapter: Adapter = {
     agent: 'codex',
     supportsPierMcp: true,
+    sessionProvider: () => quotaProvider.id,
     async list() {
       return sessions;
     },
@@ -171,7 +185,7 @@ async function checkRail(page: Page, name: string, views = 4) {
   });
   assert.ok(inset >= 4, 'Status dot touches the tab edge');
   await page.getByTestId('nav-more-views-trigger').click();
-  await page.getByTestId('nav-more-views-menu').getByText('用量', { exact: true }).waitFor();
+  await page.getByTestId('nav-more-views-menu').getByText('用量 & 额度', { exact: true }).waitFor();
   await checkBounds(page, name + 'more');
   await page.getByTestId('nav-more-views-trigger').click();
 }
@@ -340,11 +354,22 @@ async function checkMessages(page: Page, mobile: boolean, atStart: boolean) {
 async function checkSession(page: Page, mobile: boolean, name: string) {
   await page.getByTestId('reply-input').waitFor();
   await page.getByTestId('pier-usage-badge').getByText('1.24B').waitFor();
+  await page
+    .getByTestId('pier-session-quota-badge')
+    .getByText(quotaProvider.label, { exact: true })
+    .waitFor();
   await page.getByTestId('plugin-sidepane-tools-trigger').waitFor();
   await page.getByTestId('thread-matter-badge').waitFor();
   await page.locator('[data-message-id]').last().waitFor();
   const head = page.locator('.thread-head');
   assert.equal(await head.locator('.pier-usage-badge').count(), 1);
+  assert.equal(await head.getByTestId('pier-session-quota-badge').count(), 1);
+  assert.equal(
+    await head.getByTestId('thread-provider-badge').count(),
+    0,
+    'quota badge owns the single channel capsule',
+  );
+  assert.equal(await head.getByTestId('pier-session-quota-badge').innerText(), quotaProvider.label);
   assert.equal(await head.locator('.head-menu').count(), 3);
   assert.equal(await head.locator('.pier-usage-badge-hit').isVisible(), !mobile);
   const layout = await head
@@ -355,7 +380,7 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
         return { y: (top + bottom) / 2, left, right };
       }),
     );
-  assert.equal(layout.length, 7);
+  assert.equal(layout.length, 8);
   assert.ok(
     layout.every(
       (r, i) => Math.abs(r.y - layout[0].y) <= 1 && (i === 0 || r.left > layout[i - 1].right),
@@ -374,6 +399,8 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
   }
   await checkMessages(page, mobile, false);
   await checkBounds(page, name + 'session');
+  await mkdir(resolve('dist/quota-visual'), { recursive: true });
+  await page.screenshot({ path: resolve('dist/quota-visual', `workspace-${name}header.png`) });
   for (const trigger of await head.locator('.pier-sp-tools-trigger, .head-menu > summary').all()) {
     await trigger.click();
     const popover = head.locator('.pier-sp-tools-popover, .head-menu[open] > :is(nav,dl)');
@@ -448,6 +475,24 @@ test(
             byModel: [],
             calls: [],
           };
+          const quota: QuotaSessionResponse = {
+            version: 1,
+            attribution: {
+              sessionId: lead,
+              deviceId: 'layout-device',
+              sourceBindingId: lead.slice(0, lead.lastIndexOf('.')),
+              agent: 'codex',
+              observedAt: new Date().toISOString(),
+              channel: 'provider',
+              providerId: quotaProvider.id,
+              providerLabel: quotaProvider.label,
+            },
+            quotaVisibility: 'unavailable',
+            canRefresh: false,
+          };
+          await page.route('**/api/plugins/usage/sessions/*/quota', (route) =>
+            route.fulfill({ json: quota }),
+          );
           await page.route('**/api/plugins/usage/sessions/*', (route) =>
             route.fulfill({ json: usage }),
           );

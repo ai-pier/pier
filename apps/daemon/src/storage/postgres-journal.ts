@@ -1,5 +1,16 @@
+import {
+  explicitSessionProvider,
+  encodeSessionQuotaScope,
+  decodeSessionQuotaScope,
+} from './session-provider-provenance.ts';
 import { SessionMcpCredentials } from './session-mcp-credentials.ts';
-import type { Operation, PierMcpAccess, Receipt, SessionMcpProvider } from '@ai-pier/core';
+import type {
+  Operation,
+  PierMcpAccess,
+  Receipt,
+  SessionMcpProvider,
+  LocalQuotaScope,
+} from '@ai-pier/core';
 import { PierError } from '@ai-pier/core';
 import { accessTokenKey } from '@ai-pier/core/local';
 import {
@@ -38,7 +49,10 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
   private readonly providerCache = new Map<string, string>();
+  private readonly providerScopeCache = new Map<string, LocalQuotaScope>();
+  private readonly providerWriteQueues = new Map<string, Promise<void>>();
   private readonly pendingWriteThrough = new Set<Promise<void>>();
+  private readonly writeThroughErrors: unknown[] = [];
 
   constructor(runner: PgRunner, tables: PostgresTableNames, directory: string) {
     super(runner, tables);
@@ -79,7 +93,8 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
       source: string;
       native_id: string;
       provider_id: string;
-    }>(`SELECT source, native_id, provider_id FROM ${this.tables.sessionProviders}`);
+      quota_scope: string | null;
+    }>(`SELECT source, native_id, provider_id, quota_scope FROM ${this.tables.sessionProviders}`);
     const restricted = await this.runner.query<{ value: string }>(
       `SELECT value FROM ${this.tables.journalSettings} WHERE key LIKE 'mcp-session:%'`,
     );
@@ -99,15 +114,20 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
       this.mcpCache.set(`${row.source}\0${row.native_id}`, row.access);
     }
     this.providerCache.clear();
+    this.providerScopeCache.clear();
     for (const row of providerRes.rows) {
       this.providerCache.set(`${row.source}\0${row.native_id}`, row.provider_id);
+      const scope = decodeSessionQuotaScope(row.quota_scope);
+      if (scope) this.providerScopeCache.set(`${row.source}\0${row.native_id}`, scope);
     }
   }
 
   private trackWriteThrough(work: Promise<unknown>): void {
     const tracked = work.then(
       () => undefined,
-      () => undefined,
+      (error: unknown) => {
+        this.writeThroughErrors.push(error);
+      },
     );
     this.pendingWriteThrough.add(tracked);
     void tracked.finally(() => {
@@ -116,8 +136,12 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   }
 
   async flushPendingWrites(): Promise<void> {
-    if (this.pendingWriteThrough.size === 0) return;
-    await Promise.allSettled([...this.pendingWriteThrough]);
+    await Promise.all([...this.pendingWriteThrough]);
+    if (this.writeThroughErrors.length)
+      throw new AggregateError(
+        this.writeThroughErrors.splice(0),
+        'Failed to persist runtime provenance',
+      );
   }
 
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
@@ -141,27 +165,36 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   sessionProviders(source: string): SessionProvidersHandle {
     return {
       assigned: (nativeId) => this.providerCache.get(`${source}\0${nativeId}`),
-      remember: (nativeId, providerId) => {
+      scope: (nativeId) => {
+        const scope = this.providerScopeCache.get(`${source}\0${nativeId}`);
+        return scope ? { ...scope } : undefined;
+      },
+      remember: (nativeId, providerId, scope) => {
         const key = `${source}\0${nativeId}`;
-        if (!providerId || providerId === 'native') {
-          this.providerCache.delete(key);
-          this.trackWriteThrough(
-            this.runner.query(
-              `DELETE FROM ${this.tables.sessionProviders} WHERE source = $1 AND native_id = $2`,
-              [source, nativeId],
-            ),
+        const explicit = explicitSessionProvider(providerId);
+        const encodedScope = encodeSessionQuotaScope(scope);
+        const storedScope = decodeSessionQuotaScope(encodedScope);
+        if (storedScope) this.providerScopeCache.set(key, storedScope);
+        else this.providerScopeCache.delete(key);
+        this.providerCache.set(key, explicit);
+        // The synchronous runtime facade updates memory immediately, but durable facts must
+        // retain producer order even when the PG driver uses multiple connections.
+        const previous = this.providerWriteQueues.get(key) ?? Promise.resolve();
+        const write = previous.then(async () => {
+          await this.runner.query(
+            `INSERT INTO ${this.tables.sessionProviders} (source, native_id, provider_id, quota_scope)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (source, native_id) DO UPDATE SET provider_id = EXCLUDED.provider_id, quota_scope = EXCLUDED.quota_scope`,
+            [source, nativeId, explicit, encodedScope],
           );
-        } else {
-          this.providerCache.set(key, providerId);
-          this.trackWriteThrough(
-            this.runner.query(
-              `INSERT INTO ${this.tables.sessionProviders} (source, native_id, provider_id)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (source, native_id) DO UPDATE SET provider_id = EXCLUDED.provider_id`,
-              [source, nativeId, providerId],
-            ),
-          );
-        }
+        });
+        this.providerWriteQueues.set(key, write);
+        this.trackWriteThrough(write);
+        const removeQueue = () => {
+          if (this.providerWriteQueues.get(key) === write) this.providerWriteQueues.delete(key);
+        };
+        void write.then(removeQueue, removeQueue);
+        return write;
       },
     };
   }

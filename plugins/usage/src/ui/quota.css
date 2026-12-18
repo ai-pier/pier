@@ -1,0 +1,199 @@
+.pier-quota-root {
+  --pq-bg: var(--pier-surface, light-dark(#fff, #18181b));
+  --pq-text: var(--pier-text, light-dark(#18181b, #f4f4f5));
+  --pq-muted: var(--pier-muted, light-dark(#52525b, #a1a1aa));
+  --pq-border: var(--pier-border, light-dark(#d4d4d8, #3f3f46));
+  color: var(--pq-text);
+  font-family: var(--pier-font, system-ui, sans-serif);
+  font-size: 14px;
+  box-sizing: border-box;
+}
+.pier-quota-root[data-pier-theme='light'] {
+  color-scheme: light;
+}
+.pier-quota-root[data-pier-theme='dark'] {
+  color-scheme: dark;
+}
+.pier-quota-root *,
+.pier-quota-root *::before,
+.pier-quota-root *::after {
+  box-sizing: border-box;
+}
+.pier-quota-overview {
+  padding: 18px;
+  border: 1px solid var(--pq-border);
+  border-radius: 12px;
+  background: var(--pq-bg);
+  margin-block: 18px;
+}
+.pier-quota-overview h2,
+.pier-quota-overview h3,
+.pier-quota-popover h3 {
+  margin: 0 0 8px;
+  font-size: 17px;
+}
+.pier-quota-root p {
+  margin: 8px 0;
+}
+.pier-quota-root small {
+  color: var(--pq-muted);
+  overflow-wrap: anywhere;
+}
+.pier-quota-overview-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+.pier-quota-overview-header > div {
+  flex: 1 1 260px;
+}
+.pier-quota-overview-header > label {
+  display: grid;
+  gap: 4px;
+}
+.pier-quota-root select {
+  min-height: 44px;
+  color: var(--pq-text);
+  background: var(--pq-bg);
+  border: 1px solid var(--pq-border);
+  padding: 8px;
+  border-radius: 6px;
+  max-width: 100%;
+}
+.pier-quota-device {
+  margin-top: 20px;
+}
+.pier-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+}
+.pier-quota-card {
+  min-width: 0;
+  border: 1px solid var(--pq-border);
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pier-quota-card header {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.pier-quota-card strong {
+  font-size: 15px;
+}
+.pier-quota-root summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding-block: 12px;
+}
+.pier-quota-state {
+  color: var(--pq-muted);
+}
+.pier-quota-refresh,
+.pier-quota-badge {
+  min-height: 44px;
+  border: 1px solid var(--pq-border);
+  border-radius: 8px;
+  color: var(--pq-text);
+  background: var(--pq-bg);
+  padding: 9px 12px;
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pier-quota-refresh:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+.pier-quota-root button:focus-visible,
+.pier-quota-root summary:focus-visible,
+.pier-quota-root select:focus-visible {
+  outline: 2px solid light-dark(#2563eb, #93c5fd);
+  outline-offset: 3px;
+}
+.pier-quota-badge {
+  border-radius: 24px;
+  font-size: 12px;
+  max-width: 440px;
+}
+.pier-session-quota {
+  display: inline-flex;
+  flex-shrink: 1;
+  min-width: 0;
+}
+.pier-quota-windows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pier-quota-windows > li {
+  border-bottom: 1px solid var(--pq-border);
+  padding: 12px 0;
+}
+.pier-quota-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pier-quota-row > span {
+  font-variant-numeric: tabular-nums;
+}
+.pier-quota-progress {
+  height: 8px;
+  border-radius: 4px;
+  background: light-dark(#e4e4e7, #3f3f46);
+  overflow: hidden;
+  margin-top: 10px;
+}
+.pier-quota-progress > span {
+  display: block;
+  height: 100%;
+  background: light-dark(#15803d, #4ade80);
+}
+.pier-quota-progress[data-tone='warning'] > span {
+  background: light-dark(#b45309, #fbbf24);
+}
+.pier-quota-progress[data-tone='critical'] > span {
+  background: light-dark(#b91c1c, #f87171);
+}
+.pier-quota-popover {
+  background: var(--pq-bg);
+  color: var(--pq-text);
+  border: 1px solid var(--pq-border);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px #0003;
+  padding: 20px;
+  width: min(480px, calc(100vw - 24px));
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
+}
+.pier-quota-popover::backdrop {
+  background: #0002;
+}
+.pier-quota-popover .pier-quota-refresh {
+  margin-top: 12px;
+  margin-right: 8px;
+}
+@media (max-width: 450px) {
+  .pier-quota-overview {
+    padding: 12px;
+  }
+  .pier-quota-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pier-quota-overview-header > label {
+    flex: 1 1 100%;
+  }
+  .pier-quota-badge {
+    max-width: 100%;
+  }
+}

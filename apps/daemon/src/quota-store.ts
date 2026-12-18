@@ -1,0 +1,192 @@
+import { randomUUID, createHash } from 'node:crypto';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { LocalQuotaScope, QuotaOwner, QuotaView } from '@ai-pier/core';
+import { sameTarget, mergeSnapshot, snapshotFresh } from './quota-observations.ts';
+import { quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
+
+export function quotaOwnerKey(owner: QuotaOwner): string {
+  return owner.kind === 'runtime' ? 'runtime:' + owner.agent : 'provider:' + owner.providerId;
+}
+export function quotaRecordKey(sourceBindingId: string, owner: QuotaOwner): string {
+  return JSON.stringify([sourceBindingId, quotaOwnerKey(owner)]);
+}
+/** Device-private quota facts. No vendor credentials or personal account identity are stored. */
+export class QuotaStore {
+  private readonly db: DatabaseSync;
+  constructor(directory: string) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const file = join(directory, 'provider-quota.sqlite');
+    this.db = new DatabaseSync(file);
+    chmodSync(file, 0o600);
+    this.db.exec(`PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT);
+      CREATE TABLE IF NOT EXISTS quota_views (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS quota_attempts (key TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, allowed_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS quota_provenance (session_id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS quota_active_outcomes (scope_key TEXT PRIMARY KEY, failed INTEGER NOT NULL CHECK(failed IN (0,1)));`);
+  }
+  scope(source: string, accountIdentity?: string): LocalQuotaScope {
+    const digest =
+      accountIdentity === undefined
+        ? undefined
+        : createHash('sha256').update(accountIdentity).digest('hex');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare('SELECT scope,identity_digest FROM quota_scopes WHERE source=?')
+        .get(source);
+      const previous = row ? quotaScopeSchema.parse(JSON.parse(String(row.scope))) : undefined;
+      // A safe official account identifier changes only the opaque generation; no identity leaves this boundary.
+      const scope =
+        previous && (digest === undefined || row?.identity_digest === digest)
+          ? previous
+          : {
+              quotaScopeId: previous?.quotaScopeId ?? randomUUID(),
+              accountGeneration: randomUUID(),
+            };
+      this.db
+        .prepare(
+          'INSERT INTO quota_scopes(source,scope,identity_digest) VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET scope=excluded.scope,identity_digest=excluded.identity_digest',
+        )
+        .run(source, JSON.stringify(scope), digest ?? row?.identity_digest ?? null);
+      this.db.exec('COMMIT');
+      return scope;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  read(key: string): QuotaView | undefined {
+    const row = this.db.prepare('SELECT value FROM quota_views WHERE key=?').get(key);
+    return row ? quotaViewSchema.parse(JSON.parse(String(row.value))) : undefined;
+  }
+  write(key: string, view: QuotaView): void {
+    quotaViewSchema.parse(view);
+    this.db
+      .prepare(
+        'INSERT INTO quota_views(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      )
+      .run(key, JSON.stringify(view));
+  }
+  activeFailure(flightKey: string): boolean {
+    return (
+      this.db.prepare('SELECT failed FROM quota_active_outcomes WHERE scope_key=?').get(flightKey)
+        ?.failed === 1
+    );
+  }
+  /** Active outcome and its view are one durable fact; passive writes never alter that outcome. */
+  writeActive(key: string, view: QuotaView, flightKey: string): void {
+    quotaViewSchema.parse(view);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.write(key, view);
+      this.db
+        .prepare(
+          'INSERT INTO quota_active_outcomes(scope_key,failed) VALUES(?,?) ON CONFLICT(scope_key) DO UPDATE SET failed=excluded.failed',
+        )
+        .run(flightKey, view.current.kind === 'failed' ? 1 : 0);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  /** Serialize passive commits with active outcomes, including other live device processes. */
+  writePassive(
+    key: string,
+    view: QuotaView,
+    flightKey: string,
+    now = Date.now(),
+    ttl = 60_000,
+  ): QuotaView {
+    quotaViewSchema.parse(view);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const latest = this.read(key);
+      let committed = view;
+      if (latest && sameTarget(latest.target, view.target)) {
+        const priorSnapshot =
+          latest.current.kind === 'available' ? latest.current.snapshot : latest.lastSnapshot;
+        const incomingSnapshot =
+          view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
+        const snapshot = incomingSnapshot
+          ? mergeSnapshot(priorSnapshot, incomingSnapshot)
+          : priorSnapshot;
+        const current =
+          this.activeFailure(flightKey) && latest.current.kind === 'failed'
+            ? latest.current
+            : view.current.kind === 'available' && snapshot
+              ? { kind: 'available' as const, snapshot }
+              : view.current;
+        const latestSyncNewer = Boolean(
+          latest.fetchedAt &&
+          (!view.fetchedAt || Date.parse(latest.fetchedAt) > Date.parse(view.fetchedAt)),
+        );
+        committed = {
+          ...view,
+          current,
+          ...(snapshot && { lastSnapshot: snapshot }),
+          capabilities: latestSyncNewer
+            ? (latest.capabilities ?? view.capabilities)
+            : (view.capabilities ?? latest.capabilities),
+          freshness:
+            current.kind === 'available' && snapshotFresh(current.snapshot, now, ttl)
+              ? 'fresh'
+              : 'stale',
+          nextRefreshAt: this.nextAllowed(flightKey) ?? latest.nextRefreshAt ?? view.nextRefreshAt,
+          fetchedAt:
+            latest.fetchedAt &&
+            (!view.fetchedAt || Date.parse(latest.fetchedAt) > Date.parse(view.fetchedAt))
+              ? latest.fetchedAt
+              : view.fetchedAt,
+        };
+      }
+      this.write(key, committed);
+      this.db.exec('COMMIT');
+      return committed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  nextAllowed(key: string): string | undefined {
+    const row = this.db.prepare('SELECT allowed_at FROM quota_attempts WHERE key=?').get(key);
+    return row ? String(row.allowed_at) : undefined;
+  }
+  /** An atomic persisted cooldown lease also excludes refreshes from another live process. */
+  reserve(key: string, now: number, cooldownMs: number): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const next = this.nextAllowed(key);
+      const allowed = !next || Date.parse(next) <= now;
+      if (allowed)
+        this.db
+          .prepare(
+            'INSERT INTO quota_attempts(key,attempted_at,allowed_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET attempted_at=excluded.attempted_at,allowed_at=excluded.allowed_at',
+          )
+          .run(key, new Date(now).toISOString(), new Date(now + cooldownMs).toISOString());
+      this.db.exec('COMMIT');
+      return allowed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  defer(key: string, retryAt: string): void {
+    const next = this.nextAllowed(key);
+    if (!next || Date.parse(retryAt) > Date.parse(next))
+      this.db.prepare('UPDATE quota_attempts SET allowed_at=? WHERE key=?').run(retryAt, key);
+  }
+  rememberProvenance(sessionId: string, value: unknown): void {
+    this.db
+      .prepare(
+        'INSERT INTO quota_provenance(session_id,value) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET value=excluded.value',
+      )
+      .run(sessionId, JSON.stringify(value));
+  }
+  close(): void {
+    this.db.close();
+  }
+}

@@ -1,4 +1,11 @@
 import type {
+  LocalQuotaReadResult,
+  LocalQuotaScope,
+  QuotaCapabilities,
+  QuotaReadOptions,
+} from './quota.ts';
+import type { LocalSessionQuotaAttribution } from './quota-attribution.ts';
+import type {
   TurnSummary,
   Agent,
   Message,
@@ -170,6 +177,10 @@ export interface ForkAdapterOptions {
   onStream?: (nativeId: string, update: NativeStreamUpdate) => void;
 }
 export interface Adapter {
+  readonly quotaCapabilities?: QuotaCapabilities;
+  quotaScope?(): Promise<LocalQuotaScope | undefined>;
+  readQuota?(options: QuotaReadOptions): Promise<LocalQuotaReadResult>;
+  readQuotaAttribution?(nativeId: string): Promise<LocalSessionQuotaAttribution>;
   readonly supportsTurnDelivery?: boolean;
   readonly supportsPierMcp?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];

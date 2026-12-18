@@ -9,6 +9,7 @@ import {
   agentIdPattern,
   PierError,
   type SessionMcpProvider,
+  type LocalQuotaScope,
   type SessionProviderResolver,
 } from '@ai-pier/core';
 import { runtimeProtocolVersion, type RuntimeExtension } from '@ai-pier/core/runtime';
@@ -609,6 +610,7 @@ export async function loadRuntimes(
   env: NodeJS.ProcessEnv,
   sessionMcp: (identity: string) => SessionMcpProvider,
   sessionProviders?: (identity: string) => SessionProviderResolver,
+  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
 ): Promise<Binding[]> {
   const file = runtimesFile(state, env);
   const config = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
@@ -631,6 +633,10 @@ export async function loadRuntimes(
         stateDir: runtimeStateDir,
         options: Object.freeze(entry.options ?? {}),
         sessionMcp: (source) => sessionMcp(identity.id + ':' + source),
+        ...(quotaScope && {
+          quotaScope: (source: string, accountIdentity?: string) =>
+            quotaScope(identity.id + ':' + source, accountIdentity),
+        }),
         ...(sessionProviders && {
           providers: (source) => sessionProviders(identity.id + ':' + source),
         }),

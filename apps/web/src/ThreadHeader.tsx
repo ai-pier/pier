@@ -1,3 +1,4 @@
+import { usePierPluginHost } from '@ai-pier/react';
 import { PluginSlot } from './plugin-host.ts';
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { type Detail, type Session } from '@ai-pier/core';
@@ -38,6 +39,8 @@ export function ThreadHeader({
   onOpenSidebar?(): void;
 }) {
   const { locale, isEn } = useLocale();
+  const plugins = usePierPluginHost(true);
+  const quotaBadgeInstalled = plugins?.getSnapshot().pluginIds.includes('usage') === true;
   const directory = useRef<HTMLDetailsElement>(null);
   const header = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState(false);
@@ -107,7 +110,7 @@ export function ThreadHeader({
                   </button>
                 )}
                 {session.pierMcp && <CollaborationBadge access={session.pierMcp} />}
-                {proxyProviderLabel && (
+                {proxyProviderLabel && !quotaBadgeInstalled && (
                   <span
                     className="provider-pill"
                     data-testid="thread-provider-badge"

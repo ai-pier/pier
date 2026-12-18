@@ -1,3 +1,9 @@
+import type {
+  LocalQuotaReadResult,
+  LocalQuotaScope,
+  QuotaCapabilities,
+  QuotaReadOptions,
+} from './quota.ts';
 import type { Agent } from './index.ts';
 import type { ReplyModels } from './replies.ts';
 export const providerWireApis = ['anthropic-messages', 'openai-responses', 'openai-chat'] as const;
@@ -82,6 +88,15 @@ export interface ProviderTranslator {
   prepare(resolved: ResolvedProvider): Promise<ProviderTranslationTarget>;
 }
 
+/** Read-only per-definition quota owner; launch credentials are deliberately absent. */
+export interface ProviderQuotaReader {
+  readonly providerId: string;
+  readonly label: string;
+  readonly quotaCapabilities: QuotaCapabilities;
+  quotaScope(sourceBindingId: string): Promise<LocalQuotaScope | undefined>;
+  readQuota(options: QuotaReadOptions & { sourceBindingId: string }): Promise<LocalQuotaReadResult>;
+}
+
 /** Host-owned provider registry and per-session provider persistence. */
 export interface SessionProviderResolver {
   list(filter?: { agent?: Agent; wireApis?: readonly ProviderWireApi[] }): ProviderProfile[];
@@ -93,6 +108,9 @@ export interface SessionProviderResolver {
     providerId: string,
     options?: { refresh?: boolean; currentModel?: string },
   ): Promise<ReplyModels>;
-  remember(nativeId: string, providerId: string): void;
+  /** Await before returning a successful launch receipt; durable backends may be asynchronous. */
+  remember(nativeId: string, providerId: string, scope?: LocalQuotaScope): void | Promise<void>;
+  /** Scope proven at launch, not inferred from the currently logged-in profile account. */
+  scope?(nativeId: string): LocalQuotaScope | undefined;
   assigned(nativeId: string): string | undefined;
 }

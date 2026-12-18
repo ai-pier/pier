@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict';
+import { mkdir, readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import { build } from 'esbuild';
+import { chromium } from 'playwright';
+
+const root = resolve(import.meta.dirname, '..');
+const browserSource = `
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { createApp, h } from 'vue';
+import { PierQuotaOverview } from './plugins/usage/src/ui/PierQuotaOverview.tsx';
+import { PierSessionQuotaBadge } from './plugins/usage/src/ui/PierSessionQuotaBadge.tsx';
+import { PierSessionQuotaBadge as VueBadge } from './plugins/usage/src/vue/quota.ts';
+import { register } from './plugins/usage/src/web/entry.tsx';
+const now=Date.now(), observedAt=new Date(now).toISOString();
+const target={deviceId:'device-a',sourceBindingId:'runtime.aaaaaaaaaaaaaaaaaaaaaaaa',owner:{kind:'runtime',agent:'test-runtime'},quotaScopeId:'profile-a',accountGeneration:'generation-a'};
+const snapshot={version:1,target,label:'Profile A',observedAt,completeness:'complete',windows:[
+{id:'short',label:'5h窗',metric:{kind:'percent',usedPercent:20,remainingPercent:80},modelMatch:{kind:'all'},source:'active',observedAt,windowSeconds:18000,resetsAt:new Date(now+3600000).toISOString()},
+{id:'long',label:'7d窗',metric:{kind:'percent',usedPercent:25,remainingPercent:75},modelMatch:{kind:'all'},source:'active',observedAt,windowSeconds:604800,resetsAt:new Date(now+86400000).toISOString()}]};
+const view={target,current:{kind:'available',snapshot},freshness:'fresh',connectivity:'online',nextRefreshAt:new Date(now+60000).toISOString()};
+const native={version:1,attribution:{sessionId:'native',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'native',nativeMode:'subscription',quotaTarget:target,observedAt,model:{id:'model-a',basis:'selected',observedAt}},quotaVisibility:'visible',view,canRefresh:true};
+const proxy={version:1,attribution:{sessionId:'proxy',deviceId:target.deviceId,sourceBindingId:target.sourceBindingId,agent:'test-runtime',channel:'provider',providerId:'custom-gateway',providerLabel:'Custom gateway',observedAt},quotaVisibility:'unavailable',canRefresh:false};
+const client={requestJson:async(path,init)=>{
+window.calls.push(path);
+if(path.includes('/sessions/proxy/quota'))return proxy;
+if(path.includes('/sessions/')&&path.endsWith('/quota'))return native;
+if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'device-a',deviceName:'Device A',online:true,status:'ready',views:[view]},{deviceId:'device-b',deviceName:'Device B',online:false,status:'offline',views:[]}]};
+if(path.includes('/sessions/'))return {totals:{totalTokens:0,cacheHitRate:0,callCount:0}};
+throw new Error('Unexpected path');}};
+window.calls=[];
+window.revisionMount=()=>{
+let resolveOld; window.revisionCalls=[];
+const revisionClient={requestJson:async(path)=>{window.revisionCalls.push(path);if(path.includes('/old/'))return new Promise(resolve=>{resolveOld=resolve});return proxy;}};
+const r=createRoot(document.getElementById('badge'));
+const render=id=>r.render(React.createElement(React.Fragment,null,React.createElement(PierSessionQuotaBadge,{client:revisionClient,sessionId:id}),React.createElement(PierSessionQuotaBadge,{client:revisionClient,sessionId:id})));
+render('old');window.changeRevision=()=>render('new');window.resolveOld=()=>resolveOld(native);window.dispose=()=>r.unmount();
+};
+window.mount=(mode,theme)=>{
+window.theme=theme;
+if(mode==='react'){const r=createRoot(document.getElementById('badge'));r.render(React.createElement(PierSessionQuotaBadge,{client,sessionId:'native',theme}));window.change=id=>r.render(React.createElement(PierSessionQuotaBadge,{client,sessionId:id,theme}));window.dispose=()=>r.unmount();}
+if(mode==='vue'){let app;const render=id=>{if(app)app.unmount();app=createApp({render:()=>h(VueBadge,{client,sessionId:id,theme})});app.mount('#badge');};render('native');window.change=render;window.dispose=()=>app.unmount();}
+if(mode==='web'){let registration;const host={request:(...args)=>client.requestJson(...args),getState:()=>({catalogRevision:1}),registerWorkspaceView:()=>()=>{},registerSidePaneTab:()=>()=>{},registerSlot:(_slot,mount)=>{registration=mount(document.getElementById('badge'),{session:{id:'native',updatedAt:observedAt},isEn:false});return()=>registration.dispose();},openWorkspaceView:()=>{},openSidePaneTab:()=>{}};const dispose=register(host);window.change=id=>registration.update({session:{id,updatedAt:observedAt},isEn:false});window.dispose=dispose;}
+const overview=createRoot(document.getElementById('overview'));overview.render(React.createElement(PierQuotaOverview,{client,theme}));
+};
+`;
+
+test(
+  'quota UI: Web/React/Vue light/dark desktop and 390px touch, keyboard and lifecycle',
+  { timeout: 120_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const browser = await chromium.launch({ headless: true });
+    await mkdir(resolve(root, 'dist/quota-visual'), { recursive: true });
+    try {
+      for (const mode of ['web', 'react', 'vue'])
+        for (const theme of ['light', 'dark'])
+          for (const width of [1000, 390]) {
+            const context = await browser.newContext({
+              viewport: { width, height: 900 },
+              hasTouch: width === 390,
+            });
+            const page = await context.newPage();
+            const errors: string[] = [];
+            page.on('pageerror', (error) => errors.push(error.message));
+            try {
+              await page.setContent(
+                `<html style="color-scheme:${theme}"><head><style>${css}</style></head><body style="margin:12px;background:${theme === 'dark' ? '#18181b' : '#fff'}"><div id="badge"></div><div id="overview"></div></body></html>`,
+              );
+              await page.addScriptTag({ content: bundle.outputFiles[0].text });
+              await page.evaluate(
+                ({ mode, theme }) => {
+                  (window as unknown as { mount(mode: string, theme: string): void }).mount(
+                    mode,
+                    theme,
+                  );
+                },
+                { mode, theme },
+              );
+              const badge = page.getByTestId('pier-session-quota-badge');
+              await badge.waitFor();
+              await page.waitForFunction(() =>
+                document
+                  .querySelector('[data-testid="pier-session-quota-badge"]')
+                  ?.textContent?.includes('剩75%'),
+              );
+              assert.match(await badge.innerText(), /原生 · 剩75% · 7d窗/);
+              if (width === 390) await badge.tap();
+              else {
+                await badge.focus();
+                await badge.press('Enter');
+              }
+              const popover = page.locator('.pier-quota-popover:popover-open');
+              await popover.waitFor();
+              assert.equal(await popover.getByRole('progressbar').count(), 2);
+              assert.equal(
+                await popover.getByRole('button', { name: '手动刷新额度' }).isDisabled(),
+                true,
+              );
+              assert.match(await popover.innerText(), /UTC:/);
+              await page.screenshot({
+                path: resolve(root, `dist/quota-visual/${mode}-${theme}-${width}-open.png`),
+                fullPage: true,
+              });
+              await page.keyboard.press('Escape');
+              assert.equal(await popover.count(), 0);
+              assert.equal(
+                await badge.evaluate((element) => document.activeElement === element),
+                true,
+                'Escape restores trigger focus',
+              );
+              await badge.focus();
+              await badge.press('Space');
+              await page.locator('.pier-quota-popover:popover-open').waitFor();
+              await page
+                .locator('.pier-quota-popover:popover-open')
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+              assert.equal(await page.locator('.pier-quota-popover:popover-open').count(), 0);
+              await page.getByRole('heading', { name: 'Device A', exact: true }).waitFor();
+              await page.locator('.pier-quota-card summary').click();
+              const bounds = await page.getByTestId('pier-quota-overview').boundingBox();
+              assert.ok(bounds && bounds.width <= width - 24, 'overview fits viewport');
+              const buttonBounds = await badge.boundingBox();
+              assert.ok(buttonBounds && buttonBounds.height >= 44, 'touch target at least 44px');
+              await page.screenshot({
+                path: resolve(root, `dist/quota-visual/${mode}-${theme}-${width}.png`),
+                fullPage: true,
+              });
+              await page.evaluate(() =>
+                (window as unknown as { change(id: string): void }).change('proxy'),
+              );
+              await page.waitForFunction(
+                () =>
+                  document.querySelector('[data-testid="pier-session-quota-badge"]')
+                    ?.textContent === 'Custom gateway',
+              );
+              assert.equal(await badge.innerText(), 'Custom gateway');
+              await page.evaluate(() => (window as unknown as { dispose(): void }).dispose());
+              await page.waitForFunction(
+                () => !document.querySelector('[data-testid="pier-session-quota-badge"]'),
+              );
+              assert.deepEqual(errors, []);
+            } finally {
+              await context.close();
+            }
+          }
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'quota hook deduplicates concurrent badges and ignores aborted older session results',
+  { timeout: 30_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '\"production\"' },
+    });
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<div id="badge"></div>');
+      await page.addScriptTag({ content: bundle.outputFiles[0].text });
+      await page.evaluate(() => (window as unknown as { revisionMount(): void }).revisionMount());
+      await page.waitForFunction(
+        () => (window as unknown as { revisionCalls: string[] }).revisionCalls.length === 1,
+      );
+      await page.evaluate(() => (window as unknown as { changeRevision(): void }).changeRevision());
+      await page.waitForFunction(() =>
+        [...document.querySelectorAll('[data-testid="pier-session-quota-badge"]')].every(
+          (element) => element.textContent === 'Custom gateway',
+        ),
+      );
+      assert.equal(await page.getByTestId('pier-session-quota-badge').count(), 2);
+      assert.equal(
+        await page.evaluate(
+          () => (window as unknown as { revisionCalls: string[] }).revisionCalls.length,
+        ),
+        2,
+      );
+      await page.evaluate(async () => {
+        (window as unknown as { resolveOld(): void }).resolveOld();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      assert.deepEqual(await page.getByTestId('pier-session-quota-badge').allTextContents(), [
+        'Custom gateway',
+        'Custom gateway',
+      ]);
+      await page.evaluate(() => (window as unknown as { dispose(): void }).dispose());
+    } finally {
+      await browser.close();
+    }
+  },
+);

@@ -1,3 +1,4 @@
+import { migrateSessionProviderQuotaScope } from './session-provider-provenance.ts';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -85,7 +86,7 @@ export abstract class SqliteJournalAccess {
         PRIMARY KEY(source,native_id)
       );
       CREATE TABLE IF NOT EXISTS session_providers (
-        source TEXT NOT NULL, native_id TEXT NOT NULL, provider_id TEXT NOT NULL,
+        source TEXT NOT NULL, native_id TEXT NOT NULL, provider_id TEXT NOT NULL, quota_scope TEXT,
         PRIMARY KEY(source,native_id)
       );
       CREATE TABLE IF NOT EXISTS session_permissions (
@@ -111,6 +112,7 @@ export abstract class SqliteJournalAccess {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
+    migrateSessionProviderQuotaScope(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());

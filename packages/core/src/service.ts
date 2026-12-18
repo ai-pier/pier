@@ -1,3 +1,8 @@
+import {
+  createQuotaBinding,
+  type QuotaBinding,
+  type SessionQuotaBinding,
+} from './quota-binding.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
@@ -132,6 +137,34 @@ export class PierService {
 
   get agents(): Agent[] {
     return [...new Set([...this.bindings.values()].map((a) => a.agent))];
+  }
+
+  /** Public quota-only capability projection, without mutable adapters or profile paths. */
+  quotaBindings(): readonly QuotaBinding[] {
+    return [...this.bindings].map(([sourceBindingId, adapter]) =>
+      createQuotaBinding(sourceBindingId, adapter, this.roots.get(sourceBindingId)!.label),
+    );
+  }
+
+  /** Resolve an existing public ID directly, including source visibility, without listing history. */
+  async quotaBindingFor(sessionId: string): Promise<SessionQuotaBinding> {
+    let target: Awaited<ReturnType<PierService['authorize']>>;
+    try {
+      target = await this.authorize(sessionId);
+    } catch (error) {
+      if (
+        error instanceof PierError &&
+        ['session_not_found', 'source_identity_mismatch'].includes(error.code)
+      )
+        throw new PierError(error.code, 'Quota source identity is unavailable', error.status);
+      throw new PierError('source_unavailable', 'Quota attribution source is unavailable', 502);
+    }
+    const { adapter, nativeId } = target;
+    const sourceBindingId = sessionId.slice(0, sessionId.lastIndexOf('.'));
+    return {
+      binding: createQuotaBinding(sourceBindingId, adapter, this.roots.get(sourceBindingId)!.label),
+      nativeId,
+    };
   }
 
   runtimeRoots() {

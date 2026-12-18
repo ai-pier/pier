@@ -1,3 +1,4 @@
+import { createProviderQuotaReader } from './provider-quota.ts';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { validateHeaderName, validateHeaderValue } from 'node:http';
@@ -10,6 +11,7 @@ import {
   providerIdPattern,
   providerWireApis,
   type Agent,
+  type LocalQuotaScope,
   type ProbeProviderDraftInput,
   type ProviderDefaults,
   type ProviderProbeResult,
@@ -42,7 +44,9 @@ interface StoredProvider {
 
 export interface SessionProviderBindings {
   assigned(nativeId: string): string | undefined;
-  remember(nativeId: string, providerId: string): void;
+  /** Await before returning a successful launch receipt; durable backends may be asynchronous. */
+  remember(nativeId: string, providerId: string, scope?: LocalQuotaScope): void | Promise<void>;
+  scope?(nativeId: string): LocalQuotaScope | undefined;
 }
 
 const nativeProfile: ProviderProfile = Object.freeze({
@@ -884,13 +888,21 @@ export class ProviderStore {
     };
   }
 
+  quotaReader() {
+    return createProviderQuotaReader(
+      () => this.list(),
+      (id) => this.extensionProviders.get(id)?.definition,
+    );
+  }
+
   forSource(bindings: SessionProviderBindings): SessionProviderResolver {
     return {
       list: (filter) => this.list(filter),
       resolve: (providerId, expectedWireApis) => this.resolve(providerId, expectedWireApis),
       models: (providerId, options) => this.replyModels(providerId, options),
       assigned: (nativeId) => bindings.assigned(nativeId),
-      remember: (nativeId, providerId) => bindings.remember(nativeId, providerId),
+      remember: (nativeId, providerId, scope) => bindings.remember(nativeId, providerId, scope),
+      scope: (nativeId) => bindings.scope?.(nativeId),
     };
   }
 }

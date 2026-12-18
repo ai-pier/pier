@@ -1,0 +1,199 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { QuotaView } from '@ai-pier/core';
+import { resolveQuotaClient } from './quota-client.ts';
+import type { QuotaOverviewResponse } from '../quota-model.ts';
+import { quotaTargetKey } from '../quota-model.ts';
+import { type UsageClientLike, type UsageLocale, type UsageTheme } from './format.ts';
+import { useQuotaClock, useQuotaSnapshot } from './useQuotaSnapshot.ts';
+import { PierQuotaCard } from './PierQuotaCard.tsx';
+
+export interface PierQuotaOverviewProps {
+  client?: UsageClientLike;
+  hubOrigin?: string;
+  token?: string;
+  fetch?: typeof fetch;
+  locale?: UsageLocale;
+  theme?: UsageTheme;
+}
+export function PierQuotaOverview({
+  client,
+  hubOrigin,
+  token,
+  fetch: transport,
+  locale = 'zh',
+  theme,
+}: PierQuotaOverviewProps) {
+  const api = useMemo(
+    () => resolveQuotaClient({ client, hubOrigin, token, fetch: transport }),
+    [client, hubOrigin, token, transport],
+  );
+  const { data, error, loading, replace } = useQuotaSnapshot<QuotaOverviewResponse>(
+    (signal) => api.list({ signal }),
+    `overview:${hubOrigin ?? ''}:${token ?? ''}`,
+    api,
+  );
+  const refreshControllers = useRef(new Set<AbortController>());
+  useEffect(
+    () => () => {
+      for (const controller of refreshControllers.current) controller.abort();
+      refreshControllers.current.clear();
+    },
+    [api],
+  );
+  const [device, setDevice] = useState('');
+  const [owner, setOwner] = useState('');
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const [refreshError, setRefreshError] = useState<string>();
+  const now = useQuotaClock(Boolean(data));
+  const en = locale === 'en';
+  const owners = [
+    ...new Set(data?.devices.flatMap((entry) => entry.views.map((view) => ownerLabel(view))) ?? []),
+  ];
+  function ownerLabel(view: QuotaView) {
+    return view.target.owner.kind === 'runtime'
+      ? view.target.owner.agent
+      : view.target.owner.providerId;
+  }
+  async function refresh(view: QuotaView) {
+    if (!data) return;
+    const key = quotaTargetKey(view.target);
+    if (pending.has(key)) return;
+    setPending((old) => new Set([...old, key]));
+    setRefreshError(undefined);
+    const controller = new AbortController();
+    refreshControllers.current.add(controller);
+    try {
+      const updated = await api.refresh(
+        {
+          version: 1,
+          deviceId: view.target.deviceId,
+          sourceBindingId: view.target.sourceBindingId,
+          owner: view.target.owner,
+        },
+        controller.signal,
+      );
+      replace((previous) => ({
+        ...(previous ?? data),
+        devices: (previous ?? data).devices.map((entry) => ({
+          ...entry,
+          views: entry.views.map((old) => (quotaTargetKey(old.target) === key ? updated : old)),
+        })),
+      }));
+    } catch (failure: unknown) {
+      if (!controller.signal.aborted)
+        setRefreshError(
+          failure instanceof Error ? failure.message : en ? 'Refresh failed' : '额度刷新失败',
+        );
+    } finally {
+      refreshControllers.current.delete(controller);
+      setPending((old) => {
+        const next = new Set(old);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+  return (
+    <section
+      className="pier-quota-root pier-quota-overview"
+      data-pier-theme={theme}
+      aria-label={en ? 'Model quota' : '模型额度'}
+      data-testid="pier-quota-overview"
+    >
+      <header className="pier-quota-overview-header">
+        <div>
+          <h2>{en ? 'Model quota' : '模型额度'}</h2>
+          <p>
+            {en
+              ? 'Current observations by device and profile — never added across devices.'
+              : '按设备与 Profile 显示当前观测，跨设备额度不相加。'}
+          </p>
+        </div>
+        <label>
+          {en ? 'Device' : '设备'}
+          <select value={device} onChange={(event) => setDevice(event.target.value)}>
+            <option value="">{en ? 'All devices' : '全部设备'}</option>
+            {data?.devices.map((entry) => (
+              <option key={entry.deviceId} value={entry.deviceId}>
+                {entry.deviceName}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {en ? 'Runtime / Provider' : 'Runtime / Provider'}
+          <select value={owner} onChange={(event) => setOwner(event.target.value)}>
+            <option value="">{en ? 'All owners' : '全部通道'}</option>
+            {owners.map((value) => (
+              <option key={value}>{value}</option>
+            ))}
+          </select>
+        </label>
+      </header>
+      {loading && <p role="status">{en ? 'Reading cached quota…' : '读取额度缓存…'}</p>}
+      {(error || refreshError) && <p role="alert">{error ?? refreshError}</p>}
+      {data?.devices
+        .filter((entry) => !device || device === entry.deviceId)
+        .map((entry) => (
+          <section className="pier-quota-device" key={entry.deviceId}>
+            <h3>
+              {entry.deviceName} <small>{entry.status === 'ready' ? '' : entry.status}</small>
+            </h3>
+            {entry.lastSeen && (
+              <small>
+                {en ? 'Last seen' : '设备最后在线'}: {entry.lastSeen}
+              </small>
+            )}
+            {[...new Set(entry.views.map(ownerLabel))]
+              .filter((label) => !owner || label === owner)
+              .map((label) => (
+                <section key={label} className="pier-quota-owner">
+                  <h4>{label}</h4>
+                  <div className="pier-quota-grid">
+                    {entry.views
+                      .filter((view) => ownerLabel(view) === label)
+                      .map((view) => (
+                        <PierQuotaCard
+                          key={quotaTargetKey(view.target)}
+                          view={view}
+                          locale={locale}
+                          now={now}
+                          pending={pending.has(quotaTargetKey(view.target))}
+                          canRefresh={
+                            entry.refreshableTargets?.includes(quotaTargetKey(view.target)) ?? false
+                          }
+                          onRefresh={() => {
+                            void refresh(view);
+                          }}
+                        />
+                      ))}
+                  </div>
+                </section>
+              ))}
+            {entry.views.length === 0 && (
+              <p>
+                {entry.status === 'hidden'
+                  ? en
+                    ? 'Account quota hidden'
+                    : '账户额度已隐藏'
+                  : entry.status === 'unsupported'
+                    ? en
+                      ? 'Node needs quota support'
+                      : '节点尚不支持额度查询'
+                    : entry.status === 'offline'
+                      ? en
+                        ? 'Device offline'
+                        : '设备离线'
+                      : en
+                        ? 'No account quota observed'
+                        : '尚无账户额度观测'}
+              </p>
+            )}
+          </section>
+        ))}
+      {data?.devices.length === 0 && (
+        <p>{en ? 'No authorized quota devices' : '暂无已授权的额度设备'}</p>
+      )}
+    </section>
+  );
+}

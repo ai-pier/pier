@@ -1,3 +1,4 @@
+import { readQuotaAttribution } from './quota-attribution.ts';
 import type { Conversation } from '@ai-pier/core/agent-view';
 import type { Agent, ReplyImage } from '@ai-pier/core';
 import type {
@@ -71,6 +72,11 @@ export interface ForkSessionOptions {
 }
 
 export class PierClient extends WorkspaceClient {
+  /** Lightweight source attribution, with no transcript or quota account data required. */
+  quotaAttribution(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return readQuotaAttribution(this, sessionId, options);
+  }
+
   /** Reuse this transport and authorization only within the configured origin. */
   withBaseUrl(baseUrl: string): PierClient {
     const origin = globalThis.location?.href ?? 'http://localhost/';
