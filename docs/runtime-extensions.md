@@ -70,6 +70,10 @@ pier runtime remove codex
 | `@ai-pier/runtime-acp`     | 通用 stdio ACP 适配器，支持 `gemini` / `opencode` 简称一键接入（`pier runtime add gemini opencode`）及自定义 ACP Agent 多实例挂载 |
 
 - **官方运行时统一时间线语义**：所有官方适配器统一按 `@ai-pier/core` 时间线契约输出消息——支持**图文同气泡**连贯展示，并精准区分 `phase: 'commentary'`（过程思考/旁白，折叠归入「已工作」过程步骤）与 `phase: 'final_answer'`（顶层正式回复；同一 `turnId` 下包含多段 `final_answer` 或后台任务唤醒回复时，自动按段独立顶层直显，不再被折叠吞没）。
+- **缺省可选 CLI 与三级异常分级（零预设原则）**：
+  - 用户本机即使只安装了某一个 Agent CLI（但按教程注册了多个官方或三方运行时），缺失可选 CLI 统一返回规范码 `cli_not_installed`（`severity: 'warning'`），**绝不阻断守护进程启动、不在主侧边栏弹出红框、`pier doctor` 仍返回退出码 `0`**，仅在「插件 → 运行时」面板展示温和的「未检测到本机 CLI」引导。
+  - 仅真实故障（如已安装 CLI 崩溃、目录超时、扩展加载失败）归类为 `severity: 'error'`，在侧边栏展示可折叠紧凑告警胶囊并让 `pier doctor` 返回 `1`。
+  - 已配对但当前**离线**的远端设备，其离线前缓存的历史 `device.issues` 不再污染主侧边栏告警（仍保留在设备详情页供排障）。
 
 ## 编写扩展
 

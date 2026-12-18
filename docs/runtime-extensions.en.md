@@ -67,6 +67,10 @@ All five official runtime packages (`@ai-pier/runtime-codex`, `@ai-pier/runtime-
 | `@ai-pier/runtime-acp`     | Generic stdio ACP adapter with `gemini` / `opencode` shorthands (`pier runtime add gemini opencode`) and multi-instance custom ACP agents       |
 
 - **Unified Runtime Timeline Semantics**: All official adapters normalize messages to the same `@ai-pier/core` contract — rendering **text + images together inside the same bubble** and distinguishing `phase: 'commentary'` (folded into collapsible work steps) from `phase: 'final_answer'` (surfaced as top-level formal replies; multiple `final_answer` wakeups under the same `turnId` are split into independent top-level exchanges rather than folded under "Worked").
+- **Zero-Assumption Partial-CLI & 3-Tier Source Alert Hierarchy**:
+  - Registering multiple runtimes when only a subset of CLIs are installed never blocks startup: missing optional CLIs emit the canonical `cli_not_installed` code (`severity: 'warning'`), keep the main sidebar noise-free, leave `pier doctor` exiting `0`, and surface a calm installation hint inside **Plugins → Runtimes**.
+  - Genuine failures (crashed installed CLI, scan timeout, broken extension module) remain `severity: 'error'`, render a compact collapsible sidebar notice, and exit `pier doctor` with `1`.
+  - Paired devices that are currently **offline** suppress their stale cached `device.issues` from the global sidebar catalog while retaining durable history on the Devices inventory.
 
 ## Authoring a Custom `RuntimeExtension`
 

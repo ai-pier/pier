@@ -73,6 +73,8 @@ flowchart LR
 - **向上滚动无感加载历史与多段正式回复直显**：向上滚至顶部自动分页加载更早历史并保持零跳动锚定；底层 `@ai-pier/core/timeline`（`selectExchanges`）会自动把同一 `turnId` 下的多段 `phase: 'final_answer'` 正式回复切分为独立顶层对话分段，而 `enableReplyControls` 同步展示标准 `read-only` 权限模式标签。
 
 - **正文与工作折叠边界**：`phase` 表示原生回复阶段，不表示文字是否重要。简短旁白、阶段汇报以及无 phase 的历史正文均按原生顺序直接显示一次。`Exchange.content` 将这些回复与可独立折叠的结构化工作段交错排列，`WorkDisclosure` 只容纳工具、思考等过程项；混合步骤标题同时计入命名工具与命令/文件操作。
+- **只读恢复动作、Flex 高度自适应与顶部插件插槽**：`<PierSessionEmbed />` 在 React 与 Vue 均已内建只读恢复条（支持「切换通道（Fork）」「切换 Runtime」及「上次使用模型」展示，可通过 `onForkSession`、`onSwitchRuntime`、`onSessionChange` 接管或监听导航）；Vue 桥接层（`.pier-vue-embed-bridge`）原生采用 `flex: 1 1 0%; min-height: 0;` 约束，在窄屏或上方挂载 `<PierPluginSlot name="thread.top" />` 卡片时底部输入框不再被推出视口。
+- **多泳道 / 网关 Webhook 透传头一致性**：当宿主配置了 `HubAuthPolicy.webhookForwardHeaders`（如 `PIER_WEBHOOK_FORWARD_HEADERS`）时，`host.captureSubject(req)` 会按同一白名单捕获入站标量路由/链路头并在 `host.requestAs(...)` 内部子请求中自动透传（优先级低于内部鉴权头，防头注入），确保需要二次鉴权的插件路由在多环境/泳道网关下路由一致。
 
 ### 嵌入式原语矩阵（React 19 & Vue 3 对称导出，Wave 3）
 
