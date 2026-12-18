@@ -1223,6 +1223,9 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
         async sendCard() {
           return { messageId: 'msg-1' };
         },
+        async replyCard() {
+          return { messageId: 'msg-4' };
+        },
         async patchCard() {},
         async replyText() {
           return { messageId: 'msg-2' };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,6 +27,8 @@ import type {
   PluginWorkspaceInfo,
 } from '@ai-pier/core/plugin';
 import {
+  NotifyStore,
+  assertLarkApiSuccess,
   buildQuestionCard,
   extractTurnFinalText,
   notifyDatabase,
@@ -36,6 +38,8 @@ import {
   type FeishuCardActionEvent,
   type FeishuCardJson,
   type FeishuInboundMessageEvent,
+  type FeishuReplyOptions,
+  type FeishuSentMessage,
   type FeishuTransport,
   type FeishuTransportHandlers,
   type NotifyPluginOptions,
@@ -54,9 +58,20 @@ class MockFeishuTransport implements FeishuTransport {
   startedCount = 0;
   stoppedCount = 0;
   connected = false;
-  sentCards: Array<{ openId: string; card: FeishuCardJson; messageId: string }> = [];
+  sentCards: Array<{
+    openId?: string;
+    rootId?: string;
+    options?: FeishuReplyOptions;
+    card: FeishuCardJson;
+    messageId: string;
+  }> = [];
   patchedCards: Array<{ messageId: string; card: FeishuCardJson }> = [];
-  repliedTexts: Array<{ messageId: string; text: string; replyId: string }> = [];
+  repliedTexts: Array<{
+    messageId: string;
+    text: string;
+    replyId: string;
+    options?: FeishuReplyOptions;
+  }> = [];
   sentTexts: Array<{ openId: string; text: string; messageId: string }> = [];
   private seq = 0;
 
@@ -75,23 +90,40 @@ class MockFeishuTransport implements FeishuTransport {
     return this.connected;
   }
 
-  async sendCard(openId: string, card: FeishuCardJson): Promise<{ messageId?: string }> {
+  async sendCard(openId: string, card: FeishuCardJson): Promise<FeishuSentMessage> {
     const messageId = `om_card_${++this.seq}`;
     this.sentCards.push({ openId, card, messageId });
     return { messageId };
+  }
+
+  async replyCard(
+    rootId: string,
+    card: FeishuCardJson,
+    options?: FeishuReplyOptions,
+  ): Promise<FeishuSentMessage> {
+    const messageId = `om_card_${++this.seq}`;
+    this.sentCards.push({ rootId, card, messageId, options });
+    return { messageId, rootId, threadId: `omt_${rootId}` };
   }
 
   async patchCard(messageId: string, card: FeishuCardJson): Promise<void> {
     this.patchedCards.push({ messageId, card });
   }
 
-  async replyText(messageId: string, text: string): Promise<{ messageId?: string }> {
+  async replyText(
+    messageId: string,
+    text: string,
+    options?: FeishuReplyOptions,
+  ): Promise<FeishuSentMessage> {
     const replyId = `om_reply_${++this.seq}`;
-    this.repliedTexts.push({ messageId, text, replyId });
-    return { messageId: replyId };
+    this.repliedTexts.push({ messageId, text, replyId, options });
+    return {
+      messageId: replyId,
+      ...(options?.replyInThread && { rootId: messageId, threadId: `omt_${messageId}` }),
+    };
   }
 
-  async sendText(openId: string, text: string): Promise<{ messageId?: string }> {
+  async sendText(openId: string, text: string): Promise<FeishuSentMessage> {
     const messageId = `om_text_${++this.seq}`;
     this.sentTexts.push({ openId, text, messageId });
     return { messageId };
@@ -483,15 +515,38 @@ test('extractTurnFinalText selects only persisted, visible answer fragments of o
   assert.equal(extractTurnFinalText(wakeupCommentaryOnly, 't-wake'), undefined);
 });
 
-function bindFeishu(store: NotifyRuntimeHandle['store'], id = 'admin') {
+function bindFeishu(store: NotifyRuntimeHandle['store'], id = 'admin', appId = 'cli') {
   const subject: PluginSubject = { id, role: id === 'admin' ? 'admin' : 'user' };
   const { code } = store.createFeishuPairCode(notifyPrincipalKey(subject), subject);
   const result = store.redeemFeishuPairCode(code, {
-    appId: 'cli',
+    appId,
     tenantKey: 'tenant',
     openId: id,
   });
   assert.ok(result.ok);
+}
+
+function feishuDM(
+  transport: MockFeishuTransport,
+  messageId: string,
+  text: string,
+  refs: Pick<
+    NonNullable<FeishuInboundMessageEvent['message']>,
+    'root_id' | 'parent_id' | 'thread_id'
+  > = {},
+) {
+  return transport.handlers!.onInboundMessage({
+    app_id: 'cli',
+    tenant_key: 'tenant',
+    sender: { sender_type: 'user', sender_id: { open_id: 'admin' } },
+    message: {
+      message_id: messageId,
+      ...refs,
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text }),
+    },
+  });
 }
 
 async function checkCardReply(
@@ -499,23 +554,1127 @@ async function checkCardReply(
   messageId: string,
   sessionId: string,
 ) {
-  await h.transports[0]!.handlers!.onInboundMessage({
-    app_id: 'cli',
-    tenant_key: 'tenant',
-    sender: { sender_type: 'user', sender_id: { open_id: 'admin' } },
-    message: {
-      message_id: 'reply-' + messageId,
-      parent_id: messageId,
-      chat_type: 'p2p',
-      message_type: 'text',
-      content: JSON.stringify({ text: 'continue' }),
-    },
-  });
+  await feishuDM(h.transports[0]!, 'reply-' + messageId, 'continue', { parent_id: messageId });
   const { input } = h.requestAsCalls.at(-1)!;
   assert.equal(input.origin, 'human');
   assert.equal(input.method, 'POST');
   assert.equal(input.url, `/api/sessions/${encodeURIComponent(sessionId)}/messages`);
 }
+
+function adminAnchorKey(sessionId: string, appId = 'cli', openId = 'admin') {
+  return { principalId: 'local:admin', appId, tenantKey: 'tenant', openId, sessionId };
+}
+
+test('Feishu migrates legacy threads and preserves anchors and snapshots across restarts', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-notify-legacy-'));
+  const dir = join(stateDir, 'plugins', 'notify');
+  await mkdir(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, notifyDatabase));
+  db.exec(`
+    CREATE TABLE feishu_threads (
+      message_id TEXT PRIMARY KEY, root_id TEXT, principal_id TEXT NOT NULL,
+      session_id TEXT NOT NULL, category TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    INSERT INTO feishu_threads VALUES ('old', 'old', 'p', 's', 'approval', '2026-01-01');
+  `);
+  db.close();
+  let store = new NotifyStore(stateDir);
+  t.after(async () => {
+    store.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  assert.equal(store.resolveFeishuThread({ rootId: 'old' })?.sessionId, 's');
+  const anchor = {
+    principalId: 'p',
+    appId: 'cli',
+    tenantKey: 'tenant',
+    openId: 'ou_1',
+    sessionId: 's',
+    rootMessageId: 'old',
+  };
+  store.upsertFeishuSessionAnchor({ ...anchor, threadId: 'omt_1' });
+  store.recordFeishuThread({
+    principalId: 'p',
+    sessionId: 's',
+    messageId: 'new',
+    rootId: 'old',
+    threadId: 'omt_1',
+    category: 'reply',
+  });
+  const items = [{ index: 1, sessionId: 's', title: 'Session' }];
+  store.saveFeishuSessionSnapshot('p', items);
+  store.close();
+  store = new NotifyStore(stateDir);
+  assert.deepEqual(store.getFeishuSessionSnapshot('p'), items);
+  assert.equal(store.resolveFeishuThread({ threadId: 'omt_1' })?.rootId, 'old');
+  assert.equal(store.resolveFeishuThread({ rootId: 'old' })?.messageId, 'old');
+  assert.equal(store.upsertFeishuSessionAnchor(anchor).threadId, 'omt_1');
+  assert.equal(
+    store.upsertFeishuSessionAnchor({ ...anchor, rootMessageId: 'other' }).threadId,
+    undefined,
+  );
+});
+
+test('concurrent Feishu notifications share one coordinator root across card types', async (t) => {
+  const h = await createHarness({ feishuAppId: 'cli', feishuAppSecret: 'test' });
+  t.after(() => h.cleanup());
+  const { store, feishu } = h.handle;
+  bindFeishu(store);
+  const sessionId = 'main';
+  const base = {
+    principalId: 'local:admin',
+    subject: { id: 'admin', role: 'admin' },
+    sessionId,
+    title: 'Coordinator',
+    summary: '',
+  } as const;
+  const terminal = (turnId: string) =>
+    feishu.send({
+      ...base,
+      category: 'turn_terminal',
+      dedupeKey: turnId,
+      turnTerminal: { sessionId, turnId, status: 'completed', role: 'coordinator' },
+    });
+  const results = await Promise.all([
+    terminal('first'),
+    feishu.send({
+      ...base,
+      category: 'approval',
+      dedupeKey: 'approval',
+      approval: { sessionId, key: 'k', title: 'Run', description: 'Check', choices: ['decline'] },
+    }),
+    terminal('last'),
+  ]);
+  assert.ok(results.every((result) => result.delivered));
+  const cards = h.transports[0]!.sentCards;
+  const root = cards[0]!.messageId;
+  assert.deepEqual(
+    cards.map((c) => c.openId ?? c.rootId),
+    ['admin', root, root],
+  );
+  for (const card of cards.slice(1)) {
+    assert.deepEqual(card.options, { replyInThread: true });
+    const mapped = store.resolveFeishuThread({ parentId: card.messageId });
+    assert.equal(mapped?.rootId, root);
+    assert.equal(mapped.threadId, `omt_${root}`);
+  }
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey(sessionId))?.threadId, `omt_${root}`);
+});
+
+test('Feishu quote and thread replies forward slash text verbatim and acknowledge only the root', async (t) => {
+  const h = await createHarness({ feishuAppId: 'cli', feishuAppSecret: 'test' });
+  t.after(() => h.cleanup());
+  const { store, feishu } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+  await feishu.sendTest('local:admin', { id: 'admin', role: 'admin' }, 'main');
+  const root = tr.sentCards[0]!.messageId;
+  const threadId = `omt_${root}`;
+  await feishuDM(tr, 'quote', '/s', { root_id: root });
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey('main'))?.threadId, threadId);
+  await feishuDM(tr, 'follow', '/to other continue', { thread_id: threadId });
+  const posts = h.requestAsCalls.filter(({ input }) => input.method === 'POST');
+  assert.deepEqual(
+    posts.map(({ input }) => [input.url, (input.payload as { text: string }).text]),
+    [
+      ['/api/sessions/main/messages', '/s'],
+      ['/api/sessions/main/messages', '/to other continue'],
+    ],
+  );
+  assert.equal(tr.repliedTexts.length, 2);
+  for (const ack of tr.repliedTexts) {
+    assert.equal(ack.messageId, root);
+    assert.deepEqual(ack.options, { replyInThread: true });
+  }
+  for (const parentId of ['quote', 'follow', ...tr.repliedTexts.map((ack) => ack.replyId)]) {
+    const thread = store.resolveFeishuThread({ parentId });
+    assert.equal(thread?.rootId, root);
+    assert.equal(thread.threadId, threadId);
+  }
+});
+
+test('Feishu replaces only stale roots and does not resend failed replies for other API errors', async (t) => {
+  const h = await createHarness({ feishuAppId: 'cli', feishuAppSecret: 'test' });
+  t.after(() => h.cleanup());
+  const { store, feishu } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+  const push = () => feishu.sendTest('local:admin', { id: 'admin', role: 'admin' }, 's');
+  const anchor = () => store.getFeishuSessionAnchor(adminAnchorKey('s'))!;
+  await push();
+  for (const code of [230011, 230019, 230050, 230020, 230025]) {
+    const previous = anchor();
+    const count = tr.sentCards.length;
+    let attemptedRoot: string | undefined;
+    tr.replyCard = async (rootId) => {
+      attemptedRoot = rootId;
+      if (code === 230011) throw { response: { data: { code } } };
+      if (code === 230019) throw { code };
+      return assertLarkApiSuccess('im.v1.message.reply', { code }, true);
+    };
+    const result = await push();
+    assert.equal(attemptedRoot, previous.rootMessageId);
+    if (code === 230020 || code === 230025) {
+      assert.equal(result.delivered, false);
+      assert.equal(tr.sentCards.length, count);
+      assert.deepEqual(anchor(), previous);
+    } else {
+      assert.equal(result.delivered, true);
+      assert.equal(tr.sentCards.length, count + 1);
+      assert.equal(tr.sentCards.at(-1)!.openId, 'admin');
+      assert.equal(anchor().rootMessageId, tr.sentCards.at(-1)!.messageId);
+      assert.equal(store.resolveFeishuThread({ rootId: anchor().rootMessageId })?.sessionId, 's');
+    }
+  }
+});
+
+test('Feishu escalation anchors belong to the child and never cross app IDs', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.cleanup());
+  const { store, feishu } = h.handle;
+  await feishu.updateAppConfig({ appId: 'cli', appSecret: 'test' });
+  bindFeishu(store);
+  const subject = { id: 'admin', role: 'admin' } as const;
+  const principalId = notifyPrincipalKey(subject);
+  await feishu.sendTest(principalId, subject, 'main');
+  await feishu.send({
+    principalId,
+    subject,
+    sessionId: 'main',
+    category: 'escalation',
+    dedupeKey: 'escalation:d:1',
+    title: 'Choose',
+    summary: '',
+    escalation: {
+      matterId: 'm',
+      delegationId: 'd',
+      supervisorSessionId: 'main',
+      childSessionId: 'child',
+      escalationRevision: 1,
+      goal: 'Choose',
+      reason: 'Review',
+      options: ['Yes', 'No'],
+    },
+  });
+  await feishu.sendTest(principalId, subject, 'child');
+  await feishu.sendTest(principalId, subject, 'main');
+  const cards = h.transports[0]!.sentCards;
+  assert.deepEqual(
+    cards.map((c) => c.openId ?? c.rootId),
+    ['admin', 'admin', cards[1]!.messageId, cards[0]!.messageId],
+  );
+  await checkCardReply(h, cards[1]!.messageId, 'child');
+  await feishu.updateAppConfig({ appId: 'cli2', appSecret: 'test' });
+  bindFeishu(store, 'admin', 'cli2');
+  await feishu.sendTest(principalId, subject, 'child');
+  assert.equal(h.transports[1]!.sentCards[0]!.openId, 'admin');
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey('child', 'cli')), undefined);
+  assert.equal(
+    store.getFeishuSessionAnchor(adminAnchorKey('child', 'cli2'))?.rootMessageId,
+    h.transports[1]!.sentCards[0]!.messageId,
+  );
+});
+
+test('Feishu rebind or unbind under the same app clears old anchors and snapshots to prevent cross-account delivery', async (t) => {
+  const h = await createHarness({ feishuAppId: 'cli', feishuAppSecret: 'test' });
+  t.after(() => h.cleanup());
+  const { store, feishu } = h.handle;
+  const subject: PluginSubject = { id: 'admin', role: 'admin' };
+  const principalId = notifyPrincipalKey(subject);
+  const pairAs = (openId: string, tenantKey = 'tenant') => {
+    const { code } = store.createFeishuPairCode(principalId, subject);
+    assert.ok(store.redeemFeishuPairCode(code, { appId: 'cli', tenantKey, openId }).ok);
+  };
+  pairAs('ou_old_account');
+  await feishu.sendTest(principalId, subject, 'main');
+  const oldRoot = h.transports[0]!.sentCards[0]!.messageId;
+  store.saveFeishuSessionSnapshot(principalId, [{ index: 1, sessionId: 'main', title: 'Main' }]);
+  assert.equal(
+    store.getFeishuSessionAnchor(adminAnchorKey('main', 'cli', 'ou_old_account'))?.rootMessageId,
+    oldRoot,
+  );
+
+  // Rebind same principal to a new Feishu open_id under the SAME appId:
+  // must wipe old anchor & snapshot and never replyCard into ou_old_account's DM.
+  pairAs('ou_new_account');
+  assert.equal(
+    store.getFeishuSessionAnchor(adminAnchorKey('main', 'cli', 'ou_old_account')),
+    undefined,
+  );
+  assert.equal(store.getFeishuSessionSnapshot(principalId), undefined);
+  await feishu.sendTest(principalId, subject, 'main');
+  const secondCard = h.transports[0]!.sentCards[1]!;
+  assert.equal(secondCard.openId, 'ou_new_account');
+  assert.equal(secondCard.rootId, undefined);
+  assert.equal(
+    store.getFeishuSessionAnchor(adminAnchorKey('main', 'cli', 'ou_new_account'))?.rootMessageId,
+    secondCard.messageId,
+  );
+
+  // Unbinding also clears anchors and snapshots.
+  store.saveFeishuSessionSnapshot(principalId, [{ index: 1, sessionId: 'main', title: 'Main' }]);
+  assert.equal(store.deleteFeishuBinding(principalId), true);
+  assert.equal(
+    store.getFeishuSessionAnchor(adminAnchorKey('main', 'cli', 'ou_new_account')),
+    undefined,
+  );
+  assert.equal(store.getFeishuSessionSnapshot(principalId), undefined);
+});
+
+async function createCommandHarness() {
+  const logs: unknown[] = [];
+  let now = Date.now();
+  const sessions: Session[] = [
+    { ...makeDetail('s:b', 'idle').session, title: 'Build tools', cwd: '/tmp/compiler' },
+    {
+      ...makeDetail('s:a', 'running').session,
+      customTitle: 'Build',
+      updatedAt: '2026-12-17T00:00:00Z',
+      device: { id: 'remote', name: 'Cloud password=hiddenKey', online: true },
+    },
+    { ...makeDetail('archived', 'idle').session, archived: true },
+    { ...makeDetail('ephemeral', 'idle').session, ephemeral: true },
+    { ...makeDetail('hidden', 'idle').session, visibility: 'hidden' },
+    makeDetail('delegated', 'idle').session,
+  ];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    now: () => now,
+    log: (...args) => logs.push(args),
+    async requestAsHandler(_subject, { url, payload }) {
+      if (url === '/api/sessions') {
+        return { sessions: sessions.filter((s) => s.visibility !== 'hidden'), issues: [] };
+      }
+      if (url === '/api/sessions?includeHidden=true') return { sessions, issues: [] };
+      if (url.endsWith('/delegated/role')) return { role: 'member', delegated: true };
+      if (url.endsWith('/s%3Aa/role')) return { role: 'coordinator' };
+      if (url.endsWith('/s%3Ab/role')) throw new Error('Role unavailable');
+      if (url.endsWith('/messages')) {
+        const { text } = payload as { text: string };
+        if (text.startsWith('PRIVATE_FAILURE')) throw new Error(`request failed: ${text}`);
+      }
+      return {};
+    },
+  });
+  h.setGroupingPlugin('matters');
+  const { store, feishu } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+  const posts = () => h.requestAsCalls.filter(({ input }) => input.method === 'POST');
+  const click = (action: FeishuCardActionEvent['action'], openId = 'admin') =>
+    tr.handlers!.onCardAction({
+      header: { app_id: 'cli', tenant_key: 'tenant' },
+      context: { open_message_id: tr.sentCards.at(-1)!.messageId },
+      operator: { open_id: openId },
+      action,
+    });
+  return {
+    h,
+    store,
+    feishu,
+    tr,
+    posts,
+    sessions,
+    click,
+    logs,
+    expire: () => {
+      now += 30 * 60 * 1000;
+    },
+  };
+}
+
+type SessionButton = { value: { actionId: string; optionIndex: number } };
+
+function pickerForm(card: FeishuCardJson) {
+  const elements = card.elements as Array<{
+    name: string;
+    elements: Array<SessionButton & { tag: string; options: Array<{ value: string }> }>;
+  }>;
+  const form = elements.find((el) => el.name === 'pier_session_send_form')!;
+  return {
+    value: form.elements.find((el) => el.tag === 'button')!.value,
+    options: form.elements.find((el) => el.tag === 'select_static')!.options,
+  };
+}
+
+function disambiguationButtons(card: FeishuCardJson) {
+  const elements = card.elements as Array<{ tag: string; actions: SessionButton[] }>;
+  return elements.find((el) => el.tag === 'action')!.actions;
+}
+
+test('Feishu /s filters sessions and validates the picker before claiming the selected target', async (t) => {
+  const { h, tr, store, feishu, posts, click } = await createCommandHarness();
+  t.after(() => h.cleanup());
+  const snapshot = () => store.getFeishuSessionSnapshot('local:admin')!.map((s) => s.sessionId);
+  await feishuDM(tr, 'list', '/s');
+  assert.deepEqual(snapshot(), ['s:a', 's:b']);
+  assert.ok(h.requestAsCalls.some(({ input }) => input.url === '/api/matters/sessions/s%3Aa/role'));
+  assert.ok(
+    h.requestAsCalls
+      .filter(({ input }) => input.url.includes('/sessions'))
+      .every(({ input }) => input.origin === 'human' && input.method === 'GET'),
+  );
+  const { card, messageId } = tr.sentCards[0]!;
+  assert.equal(store.resolveFeishuThread({ parentId: messageId }), undefined);
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey('s:a')), undefined);
+  assert.match(JSON.stringify(card), /主控/);
+  assert.doesNotMatch(JSON.stringify(card), /hiddenKey/);
+  assert.doesNotMatch(JSON.stringify(store.getFeishuSessionSnapshot('local:admin')), /hiddenKey/);
+  const { value, options } = pickerForm(card);
+  assert.deepEqual(
+    options.map((item) => item.value),
+    ['s:0', 's:1'],
+  );
+  const action = () => store.getFeishuAction(value.actionId)!;
+  assert.equal(action().kind, 'session_picker');
+  const submit = (session_idx: string, message: string, user?: string) =>
+    click({ value, form_value: { session_idx, message } }, user);
+  for (const args of [
+    ['s:1', '   '],
+    ['s:b', 'text'],
+    ['s:2', 'text'],
+    ['s:0', 'text', 'other'],
+  ]) {
+    assert.equal((await submit(args[0], args[1], args[2])).toast?.type, 'error');
+    assert.equal(action().status, 'pending');
+  }
+  assert.equal(posts().length, 0);
+  assert.ok((await submit(options[1]!.value, 'PRIVATE_SUCCESS')).card);
+  await feishu.flushPendingActions();
+  assert.equal(posts().length, 1);
+  const { input } = posts()[0]!;
+  assert.equal(input.url, '/api/sessions/s%3Ab/messages');
+  assert.equal(input.origin, 'human');
+  assert.equal((input.payload as { text: string }).text, 'PRIVATE_SUCCESS');
+  assert.equal(action().status, 'succeeded');
+  assert.doesNotMatch(action().resultSummary!, /PRIVATE_SUCCESS/);
+  assert.match(JSON.stringify(tr.patchedCards[0]!.card), /Build tools/);
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey('s:b')), undefined);
+  h.setGroupingPlugin('matters');
+  await feishuDM(tr, 'alias', '/sessions cLOud');
+  assert.deepEqual(snapshot(), ['s:a']);
+  assert.ok(h.requestAsCalls.some(({ input }) => input.url === '/api/matters/sessions/s%3Aa/role'));
+});
+
+test('Feishu numeric sends pin the last /s order and fail closed without a valid snapshot entry', async (t) => {
+  const { h, tr, store, sessions, posts, expire } = await createCommandHarness();
+  t.after(() => h.cleanup());
+  for (const command of ['/to', '/to 1', '/1']) {
+    await feishuDM(tr, randomUUID(), command);
+    assert.match(tr.repliedTexts.at(-1)!.text, /\/to/);
+  }
+  await feishuDM(tr, 'missing', '/1 no snapshot');
+  assert.match(tr.repliedTexts.at(-1)!.text, /\/s/);
+  await feishuDM(tr, 'list', '/s');
+  sessions[0]!.updatedAt = '2026-12-18T00:00:00Z';
+  await feishuDM(tr, 'range', '/to 3 outside');
+  assert.match(tr.repliedTexts.at(-1)!.text, /2|范围/);
+  assert.equal(posts().length, 0);
+  await feishuDM(tr, 'first', '/to 1 hello\nagain');
+  await feishuDM(tr, 'second', '/1 continue');
+  assert.deepEqual(
+    posts().map(({ input }) => [input.url, (input.payload as { text: string }).text]),
+    [
+      ['/api/sessions/s%3Aa/messages', 'hello\nagain'],
+      ['/api/sessions/s%3Aa/messages', 'continue'],
+    ],
+  );
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey('s:a'))?.rootMessageId, 'first');
+  expire();
+  await feishuDM(tr, 'expired', '/to 1 expired');
+  assert.equal(posts().length, 2);
+  assert.match(tr.repliedTexts.at(-1)!.text, /\/s/);
+});
+
+test('a failed Feishu picker delivery cannot change the numbers in the last visible list', async (t) => {
+  const { h, tr, posts } = await createCommandHarness();
+  t.after(() => h.cleanup());
+  await feishuDM(tr, 'visible', '/s');
+  tr.sendCard = async () => {
+    throw new Error('delivery failed');
+  };
+  await feishuDM(tr, 'failed', '/s compiler');
+  await feishuDM(tr, 'send', '/1 continue');
+  assert.equal(posts()[0]!.input.url, '/api/sessions/s%3Aa/messages');
+});
+
+test('Feishu /to prefers exact titles, acknowledges inside active roots, preserves active roots against legacy replies, and purges pending message text', async (t) => {
+  const { h, tr, store, feishu, posts, click } = await createCommandHarness();
+  t.after(() => h.cleanup());
+  const anchor = () => store.getFeishuSessionAnchor(adminAnchorKey('s:a'))!;
+  await feishuDM(tr, 'missing', '/to absent ignore');
+  assert.equal(posts().length, 0);
+  await feishuDM(tr, 'root', '/to BUILD first');
+  assert.equal(posts()[0]!.input.url, '/api/sessions/s%3Aa/messages');
+  assert.equal(anchor().rootMessageId, 'root');
+  assert.equal(anchor().threadId, 'omt_root');
+  assert.equal(store.resolveFeishuThread({ threadId: 'omt_root' })?.sessionId, 's:a');
+  assert.deepEqual(tr.repliedTexts.at(-1)!.options, { replyInThread: true });
+  await feishuDM(tr, 'again', '/to s:a second');
+  assert.equal(anchor().rootMessageId, 'root');
+  const directAck = tr.repliedTexts.at(-1)!;
+  assert.equal(directAck.messageId, 'root');
+  assert.deepEqual(directAck.options, { replyInThread: true });
+  assert.equal(store.resolveFeishuThread({ parentId: directAck.replyId })?.rootId, 'root');
+
+  // Legacy thread mapping for the same session routes to s:a without overwriting active anchor `root`.
+  store.recordFeishuThread({
+    messageId: 'legacy_card',
+    rootId: 'legacy_card',
+    principalId: 'local:admin',
+    sessionId: 's:a',
+    category: 'turn_terminal',
+  });
+  await feishuDM(tr, 'reply-legacy', 'from legacy card', { parent_id: 'legacy_card' });
+  assert.equal(anchor().rootMessageId, 'root');
+  assert.equal(tr.repliedTexts.at(-1)!.messageId, 'root');
+  assert.deepEqual(tr.repliedTexts.at(-1)!.options, { replyInThread: true });
+
+  const message = 'password=syntheticCredential\n' + 'x'.repeat(210) + 'PRIVATE_TAIL';
+  await feishuDM(tr, 'ambiguous', '/to buil ' + message);
+  assert.equal(posts().length, 3);
+  const { card, messageId } = tr.sentCards.at(-1)!;
+  assert.equal(store.resolveFeishuThread({ parentId: messageId }), undefined);
+  assert.doesNotMatch(JSON.stringify(card), /syntheticCredential|PRIVATE_TAIL|hiddenKey/);
+  const buttons = disambiguationButtons(card);
+  assert.equal(buttons.length, 2);
+  const { value } = buttons[1]!;
+  assert.equal((await click({ value: { ...value, optionIndex: 2 } })).toast?.type, 'error');
+  assert.equal(posts().length, 3);
+  assert.ok((await click({ value })).card);
+  await feishu.flushPendingActions();
+  assert.equal(posts().length, 4);
+  const { input } = posts()[3]!;
+  assert.equal(input.origin, 'human');
+  assert.equal(input.url, '/api/sessions/s%3Ab/messages');
+  assert.equal((input.payload as { text: string }).text, message);
+  const action = store.getFeishuAction(value.actionId)!;
+  assert.equal(action.kind, 'session_disambiguate');
+  assert.equal(action.sessionId, 's:b');
+  assert.equal(action.status, 'succeeded');
+  assert.equal('message' in action.payload, false);
+  assert.doesNotMatch(JSON.stringify(action.payload), /syntheticCredential|PRIVATE_TAIL|hiddenKey/);
+  assert.doesNotMatch(action.resultSummary!, /syntheticCredential|PRIVATE_TAIL/);
+  assert.match(JSON.stringify(tr.patchedCards.at(-1)!.card), /Build tools/);
+  assert.equal(store.getFeishuSessionAnchor(adminAnchorKey('s:b')), undefined);
+});
+
+test('Feishu /to rejects invalid numbers, finds exact title past 100 candidates, and never falls back from archived exact ID', async (t) => {
+  const sessions: Session[] = [
+    {
+      ...makeDetail('s-release', 'idle').session,
+      title: 'Pier release',
+      cwd: '/tmp/pier',
+      updatedAt: '2026-12-18T12:00:00Z',
+    },
+    ...Array.from({ length: 99 }, (_, i) => ({
+      ...makeDetail(`s-dir-${i}`, 'idle').session,
+      title: `Task ${i}`,
+      cwd: '/tmp/pier',
+      updatedAt: new Date(Date.parse('2026-12-18T11:00:00Z') - i * 1000).toISOString(),
+    })),
+    {
+      ...makeDetail('s-exact', 'idle').session,
+      title: 'Pier',
+      cwd: '/tmp/pier',
+      updatedAt: '2026-12-17T00:00:00Z',
+    },
+    {
+      ...makeDetail('s-zero', 'idle').session,
+      title: '2026-10',
+      cwd: '/tmp/other',
+      updatedAt: '2026-12-16T00:00:00Z',
+    },
+    {
+      ...makeDetail('codex.src.first', 'idle').session,
+      title: 'Archived first',
+      archived: true,
+    },
+    {
+      ...makeDetail('codex.src.first-2', 'idle').session,
+      title: 'Active sibling',
+    },
+    {
+      ...makeDetail('codex.src.secret-hidden', 'idle').session,
+      title: 'Hidden session',
+      visibility: 'hidden',
+    },
+    {
+      ...makeDetail('codex.src.decoy', 'idle').session,
+      title: 'Mentions codex.src.secret-hidden in title',
+    },
+  ];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    async requestAsHandler(_subject, { url }) {
+      if (url === '/api/sessions') {
+        return { sessions: sessions.filter((s) => s.visibility !== 'hidden'), issues: [] };
+      }
+      if (url === '/api/sessions?includeHidden=true') return { sessions, issues: [] };
+      if (url.endsWith('/role')) return { role: 'standalone' };
+      return {};
+    },
+  });
+  t.after(() => h.cleanup());
+  h.setGroupingPlugin('matters');
+  const { store } = h.handle;
+  bindFeishu(store);
+  store.updateFeishuDefaultTarget('local:admin', {
+    mode: 'session',
+    deviceId: 'dev-1',
+    agent: 'codex',
+    cwd: '/tmp/default',
+  });
+  const tr = h.transports[0]!;
+  const posts = () => h.requestAsCalls.filter(({ input }) => input.method === 'POST');
+
+  // 1. Invalid numeric targets must NEVER match title "2026-10" or trigger default dispatch.
+  for (const cmd of ['/to 0 hi', '/to 01 hi', '/0 hi', '/01 hi']) {
+    await feishuDM(tr, randomUUID(), cmd);
+    assert.match(tr.repliedTexts.at(-1)!.text, /从 1 开始/);
+  }
+  assert.equal(posts().length, 0);
+
+  // 2. Exact archived or hidden session ID must fail closed instead of matching another session.
+  await feishuDM(tr, 'archived-exact', '/to codex.src.first hello');
+  assert.equal(posts().length, 0);
+  assert.match(tr.repliedTexts.at(-1)!.text, /没找到/);
+
+  await feishuDM(tr, 'hidden-exact', '/to codex.src.secret-hidden hello');
+  assert.equal(posts().length, 0);
+  assert.match(tr.repliedTexts.at(-1)!.text, /没找到/);
+
+  // 3. Exact title at position #101 must still beat "Pier release" at #1 under Matters grouping.
+  await feishuDM(tr, 'exact-101', '/to pier continue');
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0]!.input.url, '/api/sessions/s-exact/messages');
+});
+
+test('in-flight Feishu /s aborts card delivery and snapshot write when principal rebinds mid-query', async (t) => {
+  let releaseSessions!: () => void;
+  let markSessionsEntered!: () => void;
+  const sessionsReady = new Promise<void>((resolve) => {
+    releaseSessions = resolve;
+  });
+  const sessionsEntered = new Promise<void>((resolve) => {
+    markSessionsEntered = resolve;
+  });
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    async requestAsHandler(_subject, { url }) {
+      if (url === '/api/sessions') {
+        markSessionsEntered();
+        await sessionsReady;
+        return { sessions: [makeDetail('s-1', 'idle').session], issues: [] };
+      }
+      return {};
+    },
+  });
+  t.after(() => h.cleanup());
+  const { store } = h.handle;
+  const subject: PluginSubject = { id: 'admin', role: 'admin' };
+  const principalId = notifyPrincipalKey(subject);
+  const pairAs = (openId: string) => {
+    const { code } = store.createFeishuPairCode(principalId, subject);
+    assert.ok(store.redeemFeishuPairCode(code, { appId: 'cli', tenantKey: 'tenant', openId }).ok);
+  };
+  pairAs('ou_old');
+  const tr = h.transports[0]!;
+  const pending = tr.handlers!.onInboundMessage({
+    app_id: 'cli',
+    tenant_key: 'tenant',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_old' } },
+    message: {
+      message_id: 'om_inflight_s',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: '/s' }),
+    },
+  });
+  // Wait until GET /api/sessions is actually in flight, then rebind to ou_new.
+  await sessionsEntered;
+  pairAs('ou_new');
+  releaseSessions();
+  await pending;
+  assert.equal(tr.sentCards.length, 0);
+  assert.equal(store.getFeishuSessionSnapshot(principalId), undefined);
+
+  // Switching Feishu app or deactivating Hub while /to is in flight must also abort sending.
+  let releaseSecond!: () => void;
+  const secondReady = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  const h2 = await createHarness({
+    async requestAsHandler(_subject, { url }) {
+      if (url.startsWith('/api/sessions')) {
+        await secondReady;
+        return {
+          sessions: [{ ...makeDetail('s-target', 'idle').session, title: 'Target' }],
+          issues: [],
+        };
+      }
+      return {};
+    },
+  });
+  t.after(() => h2.cleanup());
+  await h2.handle.feishu.updateAppConfig({ appId: 'cli_a', appSecret: 'sec_a' });
+  bindFeishu(h2.handle.store, 'admin', 'cli_a');
+  const trA = h2.transports[0]!;
+  const pendingTo = trA.handlers!.onInboundMessage({
+    app_id: 'cli_a',
+    tenant_key: 'tenant',
+    sender: { sender_type: 'user', sender_id: { open_id: 'admin' } },
+    message: {
+      message_id: 'om_inflight_to',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: '/to Target hello' }),
+    },
+  });
+  await h2.handle.feishu.updateAppConfig({ appId: 'cli_b', appSecret: 'sec_b' });
+  releaseSecond();
+  await pendingTo;
+  assert.equal(
+    h2.requestAsCalls.filter(({ input }) => input.method === 'POST').length,
+    0,
+    'app switch mid-query must prevent stale transport from posting to Pier session',
+  );
+  assert.equal(trA.sentCards.length, 0);
+});
+
+test('Feishu session callbacks never log or persist echoed message bodies in outcomes', async (t) => {
+  const { h, tr, store, feishu, click, logs } = await createCommandHarness();
+  t.after(() => h.cleanup());
+  const message = 'PRIVATE_FAILURE';
+  for (const command of ['/s', '/to buil ' + message]) {
+    await feishuDM(tr, randomUUID(), command);
+    const { card } = tr.sentCards.at(-1)!;
+    const picker = command === '/s';
+    const { value } = picker ? pickerForm(card) : disambiguationButtons(card)[0]!;
+    await click({ value, ...(picker && { form_value: { session_idx: 's:0', message } }) });
+    await feishu.flushPendingActions();
+    const action = store.getFeishuAction(value.actionId)!;
+    assert.equal(action.status, 'failed');
+    assert.doesNotMatch(
+      JSON.stringify([logs, action.resultSummary, tr.patchedCards]),
+      /PRIVATE_FAILURE/,
+    );
+  }
+});
+
+test('Feishu /to merges fuzzy matches across title and directory, disambiguates duplicate titles, and purges expired/unbound disambiguation payloads', async (t) => {
+  let now = Date.parse('2026-12-18T12:00:00Z');
+  const sessions: Session[] = [
+    {
+      ...makeDetail('s-title-sub', 'idle').session,
+      title: 'fix build scripts',
+      cwd: '/repo/scripts',
+      updatedAt: '2026-12-18T12:00:00Z',
+    },
+    {
+      ...makeDetail('s-dir-hit', 'idle').session,
+      title: 'release',
+      cwd: '/repo/build',
+      updatedAt: '2026-12-18T11:59:00Z',
+    },
+    {
+      ...makeDetail('dup-111111', 'idle').session,
+      title: 'Deploy',
+      cwd: '/repo/frontend',
+      updatedAt: '2026-12-18T11:58:00Z',
+    },
+    {
+      ...makeDetail('dup-222222', 'idle').session,
+      title: 'Deploy',
+      cwd: '/repo/backend',
+      updatedAt: '2026-12-18T11:57:00Z',
+    },
+    {
+      ...makeDetail('dup-333333', 'idle').session,
+      title: 'Deploy',
+      cwd: '/repo/backend',
+      updatedAt: '2026-12-18T11:56:00Z',
+    },
+  ];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    now: () => now,
+    async requestAsHandler(_subject, { url }) {
+      if (url === '/api/sessions' || url === '/api/sessions?includeHidden=true') {
+        return { sessions, issues: [] };
+      }
+      return {};
+    },
+  });
+  t.after(() => h.cleanup());
+  const { store } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+  const posts = () => h.requestAsCalls.filter(({ input }) => input.method === 'POST');
+
+  // 1. Title substring ("fix build scripts") must NOT shadow directory match ("/repo/build").
+  await feishuDM(tr, 'fuzzy-build', '/to build SECRET_PENDING_EXPIRED');
+  assert.equal(posts().length, 0, 'fuzzy title + directory hits must require disambiguation');
+  const buildCard = tr.sentCards.at(-1)!.card;
+  const buildButtons = disambiguationButtons(buildCard);
+  assert.equal(buildButtons.length, 2);
+  const expiredActionId = buildButtons[0]!.value.actionId;
+  assert.equal(store.getFeishuAction(expiredActionId)?.payload.message, 'SECRET_PENDING_EXPIRED');
+
+  // 2. Duplicate titles on same device show directory names, and short ID only where dirs collide.
+  await feishuDM(tr, 'dup-deploy', '/to Deploy SECRET_PENDING_UNBIND');
+  assert.equal(posts().length, 0);
+  const dupCard = tr.sentCards.at(-1)!.card;
+  const dupCardJson = JSON.stringify(dupCard);
+  assert.match(dupCardJson, /frontend/);
+  assert.match(dupCardJson, /backend/);
+  assert.match(dupCardJson, /222222/);
+  assert.match(dupCardJson, /333333/);
+  assert.doesNotMatch(dupCardJson, /111111/);
+  const unbindActionId = disambiguationButtons(dupCard)[0]!.value.actionId;
+
+  // 3. Advancing past TTL purges unclicked expired disambiguation text on store reopen or thread activity,
+  //    and re-clicking expired or already-handled disambiguation buttons returns the proper status toast.
+  now += 25 * 60 * 60 * 1000;
+  const reopened = new NotifyStore(h.stateDir, { now: () => now });
+  const expiredOnStartup = reopened.getFeishuAction(expiredActionId)!;
+  reopened.close();
+  assert.equal(expiredOnStartup.status, 'expired');
+  assert.equal('message' in expiredOnStartup.payload, false);
+
+  const expiredClick = await tr.handlers!.onCardAction({
+    header: { app_id: 'cli', tenant_key: 'tenant' },
+    operator: { open_id: 'admin', tenant_key: 'tenant' },
+    context: { open_message_id: tr.sentCards[0]!.messageId },
+    action: { value: buildButtons[0]!.value },
+  });
+  assert.equal(expiredClick.toast?.type, 'warning');
+  assert.match(expiredClick.toast?.content ?? '', /过期/);
+
+  // Clicking a valid disambiguation card twice reports "已经处理过了" (never "请输入要发送的内容").
+  await feishuDM(tr, 'dup-deploy-claim', '/to Deploy CLAIM_TWICE');
+  const claimBtn = disambiguationButtons(tr.sentCards.at(-1)!.card)[0]!;
+  const firstClaim = await tr.handlers!.onCardAction({
+    header: { app_id: 'cli', tenant_key: 'tenant' },
+    operator: { open_id: 'admin', tenant_key: 'tenant' },
+    context: { open_message_id: tr.sentCards.at(-1)!.messageId },
+    action: { value: claimBtn.value },
+  });
+  assert.ok(firstClaim.card);
+  await h.handle.feishu.flushPendingActions();
+  const secondClaim = await tr.handlers!.onCardAction({
+    header: { app_id: 'cli', tenant_key: 'tenant' },
+    operator: { open_id: 'admin', tenant_key: 'tenant' },
+    context: { open_message_id: tr.sentCards.at(-1)!.messageId },
+    action: { value: claimBtn.value },
+  });
+  assert.equal(secondClaim.toast?.type, 'info');
+  assert.match(secondClaim.toast?.content ?? '', /已经处理过了/);
+
+  // 4. Unbinding immediately purges and expires still-pending disambiguation cards so rebinding the
+  //    same account cannot hit a "请输入要发送的内容" error on an old button card.
+  await feishuDM(tr, 'dup-deploy-2', '/to Deploy SECRET_UNBIND_NOW');
+  const unbindBtn = disambiguationButtons(tr.sentCards.at(-1)!.card)[0]!;
+  const unbindCardMsgId = tr.sentCards.at(-1)!.messageId;
+  const pendingUnbindId = unbindBtn.value.actionId;
+  assert.equal(store.getFeishuAction(pendingUnbindId)?.payload.message, 'SECRET_UNBIND_NOW');
+  store.deleteFeishuBinding('local:admin');
+  const clearedAfterUnbind = store.getFeishuAction(pendingUnbindId)!;
+  assert.equal(clearedAfterUnbind.status, 'expired');
+  assert.equal('message' in clearedAfterUnbind.payload, false);
+  assert.equal('message' in store.getFeishuAction(unbindActionId)!.payload, false);
+  bindFeishu(store);
+  const rebindOldClick = await tr.handlers!.onCardAction({
+    header: { app_id: 'cli', tenant_key: 'tenant' },
+    operator: { open_id: 'admin', tenant_key: 'tenant' },
+    context: { open_message_id: unbindCardMsgId },
+    action: { value: unbindBtn.value },
+  });
+  assert.equal(rebindOldClick.toast?.type, 'warning');
+  assert.match(rebindOldClick.toast?.content ?? '', /过期/);
+});
+
+test('Feishu session picker strips <pier-intake> tags, collapses multi-line titles to single lines, and omits idle noise', async (t) => {
+  const sessions: Session[] = [
+    {
+      ...makeDetail('s-intake', 'running').session,
+      title:
+        'ad govern 策略工作台分支\n\n<pier-intake>\n纯问答和调研直接回答，不调归组工具。首次明确转入实干时',
+      cwd: '/repo/audit_fe',
+      updatedAt: '2026-12-18T12:00:00Z',
+    },
+    {
+      ...makeDetail('s-multiline', 'idle').session,
+      title: '修复两处体验细节（严禁过度设计）：\n\n### 修复项\n1. xxx',
+      cwd: '/repo/pier',
+      updatedAt: '2026-12-18T11:59:00Z',
+    },
+  ];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    async requestAsHandler(_subject, { url }) {
+      if (url === '/api/sessions' || url === '/api/sessions?includeHidden=true') {
+        return { sessions, issues: [] };
+      }
+      return {};
+    },
+  });
+  t.after(() => h.cleanup());
+  const { store } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+
+  await feishuDM(tr, 'clean-list', '/s');
+  const card = tr.sentCards.at(-1)!.card as {
+    elements: Array<{ tag: string; text?: { tag: string; content: string } }>;
+  };
+  const listContent = card.elements[0]!.text!.content;
+  assert.equal(listContent.split('\n').length, 2, 'each session must occupy exactly one line');
+  assert.doesNotMatch(listContent, /pier-intake|纯问答|修复项|空闲/);
+  assert.match(listContent, /ad govern 策略工作台分支/);
+  assert.match(listContent, /运行中/);
+  assert.ok(card.elements.some((el) => el.tag === 'hr'));
+
+  // Stripping <pier-intake> also prevents false /to keyword hits on injected prompt instructions.
+  await feishuDM(tr, 'no-intake-hit', '/to pier-intake hello');
+  assert.match(tr.repliedTexts.at(-1)!.text, /没找到/);
+});
+
+test('Feishu /1 waits for an in-flight /s card send so delayed card acks never misroute to a stale snapshot', async (t) => {
+  const sessions: Session[] = [
+    { ...makeDetail('s-alpha', 'idle').session, title: 'Alpha', cwd: '/repo/alpha' },
+    { ...makeDetail('s-beta', 'idle').session, title: 'Beta', cwd: '/repo/beta' },
+  ];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    async requestAsHandler(_subject, { method, url }) {
+      if (url === '/api/sessions' || url === '/api/sessions?includeHidden=true') {
+        return { sessions, issues: [] };
+      }
+      if (method === 'POST' && url.endsWith('/messages')) return {};
+      return {};
+    },
+  });
+  t.after(() => h.cleanup());
+  const { store } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+  const posts = () => h.requestAsCalls.filter(({ input }) => input.method === 'POST');
+
+  // Establish initial snapshot: 1 = Alpha.
+  await feishuDM(tr, 'list-alpha', '/s Alpha');
+
+  // Start /s Beta and pause its sendCard response after the card is visible to the user.
+  let releaseBetaCard!: () => void;
+  const betaCardSent = new Promise<void>((resolve) => {
+    const origSendCard = tr.sendCard.bind(tr);
+    tr.sendCard = async (openId, card) => {
+      const res = await origSendCard(openId, card);
+      if (JSON.stringify(card).includes('Beta')) {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseBetaCard = r;
+        });
+      }
+      return res;
+    };
+  });
+  const pendingBetaList = feishuDM(tr, 'list-beta', '/s Beta');
+  await betaCardSent;
+
+  // User immediately sees the Beta card and sends "/1 continue" before sendCard's HTTP response returns.
+  const pendingNumeric = feishuDM(tr, 'send-beta', '/1 continue');
+  await Promise.resolve();
+  assert.equal(posts().length, 0, '/1 must wait while /s Beta sendCard is still in flight');
+  releaseBetaCard();
+  await Promise.all([pendingBetaList, pendingNumeric]);
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0]!.input.url, '/api/sessions/s-beta/messages');
+});
+
+test('Feishu delivery errors avoid retry prompts on uncertain outcomes, guard stale card patches/errors, and persist first anchor before ack finishes', async (t) => {
+  let sendError: Error | undefined;
+  let sendGate: Promise<void> | undefined;
+  let onSendEntered: (() => void) | undefined;
+  let queryError: Error | undefined;
+  let queryGate: Promise<void> | undefined;
+  let onQueryEntered: (() => void) | undefined;
+  const sessions: Session[] = [
+    { ...makeDetail('s-main', 'idle').session, title: 'Alpha', cwd: '/repo/alpha' },
+  ];
+  const h = await createHarness({
+    feishuAppId: 'cli',
+    feishuAppSecret: 'test',
+    async requestAsHandler(_subject, { method, url }) {
+      if (url === '/api/sessions' || url === '/api/sessions?includeHidden=true') {
+        if (queryGate) {
+          onQueryEntered?.();
+          await queryGate;
+        }
+        if (queryError) throw queryError;
+        return { sessions, issues: [] };
+      }
+      if (method === 'POST' && url === '/api/workspace/sessions') {
+        throw new PierError('plugin_binding_failed', '原生会话已创建，插件写入失败', 500);
+      }
+      if (method === 'POST' && url.endsWith('/messages')) {
+        if (sendGate) {
+          onSendEntered?.();
+          await sendGate;
+        }
+        if (sendError) throw sendError;
+        return { sessionId: 's-main', messageId: 'm-1' };
+      }
+      return {};
+    },
+  });
+  t.after(() => h.cleanup());
+  const { store, feishu } = h.handle;
+  bindFeishu(store);
+  const tr = h.transports[0]!;
+
+  // 1. plugin_delivery_hook_failed & delivery_unknown on /to must never suggest retrying.
+  sendError = new PierError('plugin_delivery_hook_failed', 'hook failed', 500);
+  await feishuDM(tr, 'to-hook-fail', '/to Alpha hello');
+  assert.match(tr.repliedTexts.at(-1)!.text, /已发出.*不要重复发送/);
+  assert.doesNotMatch(tr.repliedTexts.at(-1)!.text, /重试/);
+
+  sendError = new PierError('delivery_unknown', 'disconnected', 502);
+  await feishuDM(tr, 'to-unknown', '/to Alpha hello2');
+  assert.match(tr.repliedTexts.at(-1)!.text, /暂不确定.*避免重复发送/);
+  assert.doesNotMatch(tr.repliedTexts.at(-1)!.text, /重试/);
+
+  // 2. Thread reply inherits the same uncertain-delivery warning, and default dispatch handles plugin_binding_failed.
+  store.updateFeishuDefaultTarget('local:admin', {
+    mode: 'session',
+    deviceId: 'dev-1',
+    agent: 'codex',
+    cwd: '/repo/alpha',
+  });
+  await feishuDM(tr, 'dispatch-binding-failed', 'start a new session');
+  assert.match(tr.repliedTexts.at(-1)!.text, /对话已创建.*不要重复发送/);
+  assert.doesNotMatch(tr.repliedTexts.at(-1)!.text, /发起任务失败/);
+
+  store.recordFeishuThread({
+    messageId: 'root-msg',
+    rootId: 'root-msg',
+    principalId: 'local:admin',
+    sessionId: 's-main',
+    category: 'turn_terminal',
+  });
+  await feishuDM(tr, 'reply-unknown', 'follow up', { parent_id: 'root-msg' });
+  assert.match(tr.repliedTexts.at(-1)!.text, /暂不确定.*避免重复发送/);
+  assert.doesNotMatch(tr.repliedTexts.at(-1)!.text, /重试/);
+
+  // 3. Picker card action renders orange "请核对" card on uncertain delivery error.
+  sendError = undefined;
+  await feishuDM(tr, 'open-picker', '/s');
+  const picker = tr.sentCards.at(-1)!;
+  const { value } = pickerForm(picker.card);
+  sendError = new PierError('plugin_delivery_hook_failed', 'hook failed', 500);
+  await tr.handlers!.onCardAction({
+    header: { app_id: 'cli', tenant_key: 'tenant' },
+    operator: { open_id: 'admin', tenant_key: 'tenant' },
+    context: { open_message_id: picker.messageId },
+    action: { value, form_value: { session_idx: 's:0', message: 'hi' } },
+  });
+  await feishu.flushPendingActions();
+  const patched = tr.patchedCards.at(-1)!.card as {
+    header: { template: string; title: { content: string } };
+  };
+  assert.equal(patched.header.template, 'orange');
+  assert.match(patched.header.title.content, /请核对/);
+  assert.match(JSON.stringify(patched), /已发出.*不要重复发送/);
+
+  // 4. First successful send persists the session anchor BEFORE replyText settles (survives Hub stop mid-ack).
+  sendError = undefined;
+  let releaseAck!: () => void;
+  const ackStarted = new Promise<void>((resolve) => {
+    const origReplyText = tr.replyText.bind(tr);
+    tr.replyText = async (messageId, text, options) => {
+      if (messageId === 'first-direct') {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseAck = r;
+        });
+      }
+      return origReplyText(messageId, text, options);
+    };
+  });
+  const pendingFirst = feishuDM(tr, 'first-direct', '/to Alpha create-anchor');
+  await ackStarted;
+  await h.setWorkspaceRole('node');
+  releaseAck();
+  await pendingFirst;
+  assert.equal(
+    store.getFeishuSessionAnchor(adminAnchorKey('s-main'))?.rootMessageId,
+    'first-direct',
+    'initial anchor must already be persisted before ack completes',
+  );
+
+  // 5. Mid-action unbind suppresses stale async patchCard, and mid-query unbind suppresses stale error reply.
+  await h.setWorkspaceRole('hub');
+  const tr2 = h.transports.at(-1)!;
+  await feishuDM(tr2, 'picker-unbind', '/s');
+  const picker2 = tr2.sentCards.at(-1)!;
+  const p2 = pickerForm(picker2.card).value;
+  const patchedBefore = tr2.patchedCards.length;
+  let releaseSendGate!: () => void;
+  sendGate = new Promise<void>((resolve) => {
+    releaseSendGate = resolve;
+  });
+  const sendEntered = new Promise<void>((resolve) => {
+    onSendEntered = resolve;
+  });
+  const actionResp = await tr2.handlers!.onCardAction({
+    header: { app_id: 'cli', tenant_key: 'tenant' },
+    operator: { open_id: 'admin', tenant_key: 'tenant' },
+    context: { open_message_id: picker2.messageId },
+    action: { value: p2, form_value: { session_idx: 's:0', message: 'after-unbind' } },
+  });
+  assert.ok(actionResp.card);
+  await sendEntered;
+  store.deleteFeishuBinding('local:admin');
+  releaseSendGate();
+  sendGate = undefined;
+  onSendEntered = undefined;
+  await feishu.flushPendingActions();
+  assert.equal(
+    tr2.patchedCards.length,
+    patchedBefore,
+    'unbound principal must not receive stale patchCard',
+  );
+
+  // Rebind, start failing /s query, unbind mid-query -> no stale error reply.
+  bindFeishu(store);
+  const repliesBefore = tr2.repliedTexts.length;
+  queryError = new Error('temporary backend failure');
+  let releaseQueryGate!: () => void;
+  queryGate = new Promise<void>((resolve) => {
+    releaseQueryGate = resolve;
+  });
+  const queryEntered = new Promise<void>((resolve) => {
+    onQueryEntered = resolve;
+  });
+  const failingS = feishuDM(tr2, 's-fail-unbind', '/s');
+  await queryEntered;
+  store.deleteFeishuBinding('local:admin');
+  releaseQueryGate();
+  queryGate = undefined;
+  onQueryEntered = undefined;
+  await failingS;
+  assert.equal(
+    tr2.repliedTexts.length,
+    repliesBefore,
+    'unbound principal must not receive stale error reply',
+  );
+});
 
 test('terminal cards use the active Matters role per principal and batch, failing closed', async (t) => {
   const h = await createHarness({
@@ -582,15 +1741,17 @@ test('terminal cards use the active Matters role per principal and batch, failin
     assert.ok(calls.some(({ input }) => input.url.endsWith(`/${status}/role`)));
   }
   assert.deepEqual(
-    cards.map((c) => c.openId),
+    cards.map((c) => c.openId ?? cards.find((root) => root.messageId === c.rootId)?.openId),
     ['admin', 'admin', 'admin'],
   );
-  assert.match(JSON.stringify(cards[0]!.card), /主控会话已回复/);
+  assert.match(JSON.stringify(cards[0]!.card), /已回复/);
+  assert.match(JSON.stringify(cards[0]!.card), /主控/);
   assert.match(JSON.stringify(cards[0]!.card), /FIRST_ANSWER/);
-  assert.match(JSON.stringify(cards[1]!.card), /会话已回复/);
+  assert.match(JSON.stringify(cards[1]!.card), /已回复/);
   assert.match(JSON.stringify(cards[1]!.card), /FIRST_ANSWER/);
   assert.doesNotMatch(JSON.stringify(cards[1]!.card), /主控/);
-  assert.match(JSON.stringify(cards[2]!.card), /主控任务执行失败/);
+  assert.match(JSON.stringify(cards[2]!.card), /执行失败/);
+  assert.match(JSON.stringify(cards[2]!.card), /主控/);
   assert.doesNotMatch(JSON.stringify(cards[2]!.card), /_ANSWER/);
   await checkCardReply(h, cards[0]!.messageId, 'main:id');
 
@@ -638,7 +1799,7 @@ test('terminal answers stay out of SQLite and logs even when the transport echoe
   await h.emitBatch([{ ...event, turnId: 'ok' }]);
   const transport = h.transports[0]!;
   assert.match(JSON.stringify(transport.sentCards), /PRIVATE_ANSWER_1/);
-  transport.sendCard = async (_openId, card) => {
+  transport.replyCard = async (_rootId, card) => {
     throw new Error(JSON.stringify(card));
   };
   await h.emitBatch([{ ...event, turnId: 'error' }]);
@@ -673,7 +1834,14 @@ test('Matters escalations offer decisions, bind replies to the child and dedupli
   await h.emitBatch([{ ...event, type: 'plugin.matters.delegation.escalated' }]);
   assert.equal(cards.length, 1);
   const json = JSON.stringify(cards[0]!.card);
-  for (const text of ['Project', 'Choose release', 'Check rollout', 'Ship', 'Hold']) {
+  for (const text of [
+    'Project',
+    'Choose release',
+    'Check rollout',
+    'Ship',
+    'Hold',
+    '直接回复即可指导该任务',
+  ]) {
     assert.ok(json.includes(text));
   }
   assert.match(json, /"button"/);
@@ -1083,7 +2251,7 @@ test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, 
       content: JSON.stringify({ text: code }),
     },
   });
-  assert.match(transport.repliedTexts.at(-1)!.text, /已被使用/);
+  assert.match(transport.repliedTexts.at(-1)!.text, /已经用过了/);
 
   // 2) Approval card safety: empty description MUST suppress Accept button.
   h.detailsBySession.set('s-ap-nodesc', makeDetail('s-ap-nodesc', 'waiting-approval'));
@@ -1159,7 +2327,7 @@ test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, 
   const dupOnly = [click1, click2].filter((r) => !r.card);
   assert.equal(withCard.length, 1);
   assert.equal(dupOnly.length, 1);
-  assert.match(dupOnly[0]!.toast?.content ?? '', /已提交或已被处理/);
+  assert.match(dupOnly[0]!.toast?.content ?? '', /已经处理过了/);
 
   // Unblock slow downstream and await completion -> card patched to final state, exactly 1 downstream decision call.
   resolveSlowDecision();
@@ -1242,7 +2410,7 @@ test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, 
     0,
     'unmapped thread reply must NEVER silently create a new session',
   );
-  assert.match(transport.repliedTexts.at(-1)!.text, /未找到该话题对应的 Pier 会话映射/);
+  assert.match(transport.repliedTexts.at(-1)!.text, /没有关联的对话/);
 
   // 6) Configure default DM dispatch target & send DM text -> creates session and registers thread mapping.
   const targetRes = await h.app.inject({
@@ -1274,6 +2442,24 @@ test('Feishu pair binding, 3s atomic claim dedupe, unauthorized user rejection, 
   });
   assert.equal(createCalls.length, 1);
   assert.equal(createCalls[0]!.origin, 'human');
+  const dmAck = transport.repliedTexts.at(-1)!;
+  assert.equal(dmAck.messageId, 'om_dm_1');
+  assert.deepEqual(dmAck.options, { replyInThread: true });
+  const user = { id: 'user-a', role: 'user' } as const;
+  const created = 'codex.src.dm-session-1';
+  const anchor = h.handle.store.getFeishuSessionAnchor({
+    principalId: notifyPrincipalKey(user),
+    appId: 'cli_test_app',
+    tenantKey: 'tenant-1',
+    openId: 'ou_user_a_123456',
+    sessionId: created,
+  });
+  assert.equal(anchor?.rootMessageId, 'om_dm_1');
+  assert.equal(anchor.threadId, 'omt_om_dm_1');
+  assert.equal(h.handle.store.resolveFeishuThread({ parentId: dmAck.replyId })?.sessionId, created);
+  await h.handle.feishu.sendTest(notifyPrincipalKey(user), user, created);
+  assert.equal(transport.sentCards.at(-1)!.rootId, 'om_dm_1');
+  assert.deepEqual(transport.sentCards.at(-1)!.options, { replyInThread: true });
   // Replying to the DM thread continues the newly created session!
   await sendInbound({
     app_id: 'cli_test_app',
@@ -2207,7 +3393,6 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
   const {
     APPROVAL_DESCRIPTION_MAX_CHARS,
     DEFAULT_WEB_PUSH_TIMEOUT_MS,
-    assertLarkApiSuccess,
     buildApprovalCard,
     createSanitizedLarkLogger,
   } = await import('../src/index.ts');
@@ -2507,9 +3692,9 @@ test('security & concurrency regression guards: logger redaction, endpoint takeo
     'thread mapping must be persisted BEFORE Feishu ack',
   );
   assert.equal(
-    attemptedReplies.some((txt) => txt.includes('派单失败')),
+    attemptedReplies.some((txt) => txt.includes('发起任务失败')),
     false,
-    'ack failure must NEVER reply 派单失败 after native creation succeeded',
+    'ack failure must NEVER reply 发起任务失败 after native creation succeeded',
   );
   tr.replyText = origReplyText;
 
@@ -3446,7 +4631,7 @@ test('escalation v2 without options never backfills v1 options, and Feishu dupli
   const patchedRace = tr.patchedCards.at(-1)!;
   const patchedText = JSON.stringify(patchedRace.card);
   assert.ok(patchedText.includes('Keep Old Path'), 'card must show actual settled option');
-  assert.ok(patchedText.includes('主控会话'), 'card must show actual settled target');
+  assert.ok(patchedText.includes('主控'), 'card must show actual settled target');
   assert.ok(
     !patchedText.includes('Switch New Path'),
     'card must NOT claim un-sent option was sent',
@@ -3554,10 +4739,10 @@ test('Feishu terminal cards fold long Markdown and truncate by serialized UTF-8 
 
   const short = '**OK**\n'.repeat(11).padEnd(600, '文');
   const direct = render(short);
-  assert.equal(direct.length, 3);
-  assert.deepEqual(direct[1], { tag: 'markdown', content: short });
+  assert.equal(direct.length, 2);
+  assert.deepEqual(direct[0], { tag: 'markdown', content: short });
   for (const long of ['文'.repeat(601), '行\n'.repeat(12) + '结束']) {
-    const [, preview, panel] = render(long);
+    const [preview, panel] = render(long);
     assert.equal(preview.tag, 'markdown');
     assert.ok(preview.content.length < long.length);
     assert.equal(panel.tag, 'collapsible_panel');
@@ -3565,16 +4750,16 @@ test('Feishu terminal cards fold long Markdown and truncate by serialized UTF-8 
     assert.deepEqual(panel.elements, [{ tag: 'markdown', content: long }]);
   }
 
-  const notice = '\n\n> 回复内容较长，余下内容请在 Pier 查看。';
+  const notice = '\n\n> 内容较长，其余部分请到 Pier 查看。';
   const line = JSON.stringify({ text: '中文🙂 and "quotes" and a backslash \\' }) + '\n';
   const fenced = '```json\n' + line.repeat(1_000) + '```';
-  const clipped = render(fenced)[2].elements![0].content;
+  const clipped = render(fenced)[1].elements![0].content;
   assert.ok(clipped.startsWith('```json\n' + line));
   assert.ok(clipped.endsWith(line + '```' + notice));
   assert.equal(clipped.match(/```/g)?.length, 2);
 
   const singleLine = '中文"\\🙂'.repeat(6_000);
-  const unbroken = render(singleLine)[2].elements![0].content;
+  const unbroken = render(singleLine)[1].elements![0].content;
   assert.ok(unbroken.endsWith(notice));
   const prefix = unbroken.slice(0, -notice.length);
   assert.ok(prefix.length > 600 && singleLine.startsWith(prefix));

@@ -49,6 +49,13 @@ When a user asks you to set up or adjust notifications in natural language:
 - Feishu displays the current turn's Markdown answer with common credentials redacted. Expand long answers in the card or open Pier for truncated text. Reply to the card to continue the same session. Web Push never carries the answer.
 - The `matters` plugin reports escalations that need human input and offers decision buttons for preset options. A human can reply in the card thread to instruct the child session or handle the escalation in Pier Web.
 
+### Feishu direct messages
+
+- After pairing, send `/s` or `/sessions` in the top-level bot chat to list up to 8 active sessions. Add a keyword to filter by title, ID, device or working directory name. Select a session and enter a message on the card to send it.
+- Send `/to 1 continue` or `/1 continue` using the latest delivered non-empty `/s` list. Numbers expire after 30 minutes and are replaced by each new delivered list (invalid numbers such as `/0` or `/to 0` are rejected).
+- Send `/to build continue` to target an existing session by keyword (exact session ID or exact title wins first; otherwise title substring, ID prefix, and directory name matches are combined). Keywords cannot contain spaces; for titles with spaces, use `/s` first and send via the card or `/<number>`. If multiple sessions match, the human must choose one on the confirmation card. Use `/help` for examples.
+- Notifications and replies share one persistent thread per session and bound Feishu identity (`principalId`, `appId`, `tenantKey`, `openId`). Rebinding or unbinding clears previous anchors and snapshots. A coordinator and its escalated child have separate threads. Direct sends acknowledge inside an existing thread root or start one if none exists; replying to an older card never overwrites an active root. Picker and confirmation cards never become session threads. Inside a thread, slash commands go to the original session as ordinary text.
+
 ### Security & MCP Rules
 
 - Only the read-only, sanitized `notify_status` MCP tool is exposed to agents; approval, question-answering, escalation resolution, and account binding remain human-only actions.

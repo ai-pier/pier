@@ -5,6 +5,7 @@ import type {
   NotifyQuestionDetail,
   NotifyTurnTerminalDetail,
 } from '../model.ts';
+import type { StoredFeishuSessionSnapshotItem } from '../store.ts';
 
 export type FeishuCardJson = Record<string, unknown>;
 
@@ -35,6 +36,35 @@ function truncate(text: string, maxLen: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxLen) return trimmed;
   return trimmed.slice(0, Math.max(1, maxLen - 1)) + '…';
+}
+
+export function stripPierSystemTags(text: string): string {
+  return text
+    .replace(
+      /<pier-(?:intake|intake-wakeup|matter)\b[^>]*>[\s\S]*?<\/pier-(?:intake|intake-wakeup|matter)>/gi,
+      '',
+    )
+    .replace(/<pier-(?:intake|intake-wakeup|matter)\b[\s\S]*$/gi, '');
+}
+
+export function cleanSessionTitle(text: string): string {
+  const stripped = stripPierSystemTags(text);
+  const firstLine =
+    stripped
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) ?? '';
+  const cleaned = firstLine
+    .replace(/^(?:#+\s+|>\s+|[-*+]\s+)/, '')
+    .replace(/`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned) return scrubSensitiveTokens(cleaned);
+  return scrubSensitiveTokens(text.replace(/\s+/g, ' ').trim());
+}
+
+function escapeLarkMd(text: string): string {
+  return text.replace(/([\\*_~`[\]])/g, '\\$1').replace(/<(?=[a-zA-Z/])/g, '＜');
 }
 
 export interface ApprovalCardRenderResult {
@@ -91,14 +121,14 @@ export function buildApprovalCard(input: {
   } = safety;
 
   const safeTitle = scrubSensitiveTokens(input.approval.title || '待确认操作');
-  const safeSessionTitle = scrubSensitiveTokens(input.sessionTitle || input.approval.sessionId);
+  const safeSessionTitle = cleanSessionTitle(input.sessionTitle || input.approval.sessionId);
 
   const elements: Record<string, unknown>[] = [
     {
       tag: 'div',
       text: {
         tag: 'lark_md',
-        content: `**会话**：${truncate(safeSessionTitle, 100)}\n**审批项**：${truncate(safeTitle, 160)}`,
+        content: `**审批项**：${truncate(safeTitle, 160)}`,
       },
     },
   ];
@@ -118,8 +148,7 @@ export function buildApprovalCard(input: {
         elements: [
           {
             tag: 'plain_text',
-            content:
-              '审批说明过长已截断，无法完整展示审批依据，已禁用一键批准，请在 Pier Web 核实完整内容后再决定。',
+            content: '内容过长无法完整展示，暂不支持一键批准，请到 Pier 查看完整内容后再决定。',
           },
         ],
       });
@@ -130,7 +159,7 @@ export function buildApprovalCard(input: {
       elements: [
         {
           tag: 'plain_text',
-          content: '该审批缺少足够描述依据，已禁用一键批准，请在 Pier Web 核实详情后再处理。',
+          content: '缺少足够说明，暂不支持一键批准，请到 Pier 查看详情后再处理。',
         },
       ],
     });
@@ -157,7 +186,7 @@ export function buildApprovalCard(input: {
     elements: [
       {
         tag: 'plain_text',
-        content: `会话 ID：${input.approval.sessionId} · 直接回复此卡片话题可追问原会话`,
+        content: '直接回复即可追问',
       },
     ],
   });
@@ -167,7 +196,7 @@ export function buildApprovalCard(input: {
       config: { wide_screen_mode: true, update_multi: true },
       header: {
         template: 'orange',
-        title: { tag: 'plain_text', content: 'AI Pier · 需要审批' },
+        title: { tag: 'plain_text', content: `${truncate(safeSessionTitle, 60)} · 待审批` },
       },
       elements,
     },
@@ -193,16 +222,8 @@ export function buildQuestionCard(input: {
   question: NotifyQuestionDetail;
 }): FeishuCardJson {
   const { pending, sessionId } = input.question;
-  const safeSessionTitle = scrubSensitiveTokens(input.sessionTitle || sessionId);
-  const elements: Record<string, unknown>[] = [
-    {
-      tag: 'div',
-      text: {
-        tag: 'lark_md',
-        content: `**会话**：${truncate(safeSessionTitle, 100)}`,
-      },
-    },
-  ];
+  const safeSessionTitle = cleanSessionTitle(input.sessionTitle || sessionId);
+  const elements: Record<string, unknown>[] = [];
 
   if (isSimpleSingleSelectQuestion(pending)) {
     const q = pending.questions[0]!;
@@ -303,7 +324,7 @@ export function buildQuestionCard(input: {
     elements: [
       {
         tag: 'plain_text',
-        content: `会话 ID：${sessionId} · 直接回复此卡片话题可继续沟通`,
+        content: '直接回复即可补充说明',
       },
     ],
   });
@@ -312,7 +333,7 @@ export function buildQuestionCard(input: {
     config: { wide_screen_mode: true, update_multi: true },
     header: {
       template: 'blue',
-      title: { tag: 'plain_text', content: 'AI Pier · 需要回答问题' },
+      title: { tag: 'plain_text', content: `${truncate(safeSessionTitle, 60)} · 待回答` },
     },
     elements,
   };
@@ -323,15 +344,18 @@ export function buildEscalationCard(input: {
   escalation: NotifyEscalationDetail;
 }): FeishuCardJson {
   const { escalation } = input;
+  const matterHeading = truncate(
+    scrubSensitiveTokens(escalation.matterTitle || escalation.goal || '事项'),
+    60,
+  );
   const elements: Record<string, unknown>[] = [
     {
       tag: 'div',
       text: {
         tag: 'lark_md',
         content:
-          `**事项**：${truncate(scrubSensitiveTokens(escalation.matterTitle || escalation.matterId), 100)}\n` +
           `**任务目标**：${truncate(scrubSensitiveTokens(escalation.goal), 200)}\n` +
-          `**升级原因**：${truncate(scrubSensitiveTokens(escalation.reason), 600)}`,
+          `**需要你定**：${truncate(scrubSensitiveTokens(escalation.reason), 600)}`,
       },
     },
   ];
@@ -345,17 +369,6 @@ export function buildEscalationCard(input: {
       value: { actionId: input.actionId, optionIndex },
     }));
     elements.push({ tag: 'action', actions });
-  } else {
-    elements.push({
-      tag: 'note',
-      elements: [
-        {
-          tag: 'plain_text',
-          content:
-            '该升级项未提供预设选项，可直接回复此卡片话题向子会话发指令，或在 Pier Web 处理。',
-        },
-      ],
-    });
   }
 
   elements.push({
@@ -363,7 +376,9 @@ export function buildEscalationCard(input: {
     elements: [
       {
         tag: 'plain_text',
-        content: `子会话：${escalation.childSessionId} · 升级版本 v${escalation.escalationRevision}`,
+        content: escalation.options.length
+          ? '直接回复即可指导该任务，或前往 Pier 处理'
+          : '没有预设选项，直接回复即可指导该任务，或前往 Pier 处理。',
       },
     ],
   });
@@ -372,7 +387,7 @@ export function buildEscalationCard(input: {
     config: { wide_screen_mode: true, update_multi: true },
     header: {
       template: 'red',
-      title: { tag: 'plain_text', content: 'AI Pier · 事项需要拍板' },
+      title: { tag: 'plain_text', content: `${matterHeading} · 待拍板` },
     },
     elements,
   };
@@ -392,13 +407,13 @@ export function buildTurnTerminalCard(input: {
   const { turnTerminal, deviceName } = input;
   const failed = turnTerminal.status === 'failed';
   const role = turnTerminal.role === 'coordinator' ? '主控' : '';
-  const title = truncate(scrubSensitiveTokens(input.sessionTitle || turnTerminal.sessionId), 120);
-  const device = deviceName ? ` · ${truncate(scrubSensitiveTokens(deviceName), 80)}` : '';
+  const title = truncate(cleanSessionTitle(input.sessionTitle || turnTerminal.sessionId), 60);
+  const device = deviceName ? truncate(scrubSensitiveTokens(deviceName), 40) : '';
   const text = scrubSensitiveTokens(
-    turnTerminal.finalText || (failed ? '任务执行失败，请在 Pier 查看详情。' : ''),
+    turnTerminal.finalText || (failed ? '任务执行失败，请到 Pier 查看详情。' : ''),
   );
   const reply = { tag: 'markdown', content: text };
-  const elements: FeishuCardJson[] = [{ tag: 'markdown', content: `**会话**：${title}${device}` }];
+  const elements: FeishuCardJson[] = [];
   // Only the first card's worth of code points can fit, even for a single unbroken line.
   const chars = Array.from(text.slice(0, TURN_CARD_MAX_BYTES));
   if (chars.length > 600 || text.split('\n', 13).length > 12) {
@@ -415,9 +430,10 @@ export function buildTurnTerminalCard(input: {
   } else {
     elements.push(reply);
   }
+  const footer = [role, device, '回复此话题继续对话'].filter(Boolean).join(' · ');
   elements.push({
     tag: 'markdown',
-    content: `会话 ID：${turnTerminal.sessionId} · 直接回复此卡片即可继续对话`,
+    content: footer,
   });
 
   const card = {
@@ -427,14 +443,14 @@ export function buildTurnTerminalCard(input: {
       template: failed ? 'red' : 'green',
       title: {
         tag: 'plain_text',
-        content: `AI Pier · ${role}${failed ? '任务执行失败' : '会话已回复'}`,
+        content: `${title} · ${failed ? '执行失败' : '已回复'}`,
       },
     },
     body: { elements },
   };
   const cardBytes = () => Buffer.byteLength(JSON.stringify(card), 'utf8');
   if (cardBytes() > TURN_CARD_MAX_BYTES) {
-    const notice = '\n\n> 回复内容较长，余下内容请在 Pier 查看。';
+    const notice = '\n\n> 内容较长，其余部分请到 Pier 查看。';
     // Reserve space for a closing fence while finding the largest JSON-safe prefix.
     let low = 0;
     let high = chars.length;
@@ -453,16 +469,220 @@ export function buildTurnTerminalCard(input: {
   return card;
 }
 
+const activeStateTags: Record<string, { label: string; color: 'green' | 'red' }> = {
+  running: { label: '运行中', color: 'green' },
+  'waiting-approval': { label: '待审批', color: 'red' },
+  'waiting-input': { label: '待回答', color: 'red' },
+  failed: { label: '异常', color: 'red' },
+  interrupted: { label: '异常', color: 'red' },
+};
+
+function baseSessionKey(item: StoredFeishuSessionSnapshotItem): string {
+  const title = truncate(cleanSessionTitle(item.title || item.sessionId), 26);
+  const role = item.role === 'coordinator' ? '主控' : '';
+  const state = activeStateTags[item.activityState ?? '']?.label ?? '';
+  const device = item.deviceName ? truncate(scrubSensitiveTokens(item.deviceName), 20) : '';
+  return [title, role, state, device].join('\0');
+}
+
+function formatSessionLabels(
+  items: readonly StoredFeishuSessionSnapshotItem[],
+  getIndex: (item: StoredFeishuSessionSnapshotItem, idx: number) => number,
+): Array<{ line: string; option: string; button: string }> {
+  const keys = items.map(baseSessionKey);
+  const keyCounts = new Map<string, number>();
+  for (const key of keys) keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
+
+  const withDir = items.map((item, idx) => {
+    const key = keys[idx]!;
+    if ((keyCounts.get(key) ?? 0) <= 1) {
+      return { key, disambiguator: undefined as string | undefined };
+    }
+    const dir = item.directoryName
+      ? truncate(scrubSensitiveTokens(item.directoryName), 20)
+      : undefined;
+    return { key: dir ? `${key}\0${dir}` : key, disambiguator: dir };
+  });
+  const dirCounts = new Map<string, number>();
+  for (const entry of withDir) dirCounts.set(entry.key, (dirCounts.get(entry.key) ?? 0) + 1);
+
+  return items.map((item, idx) => {
+    const num = getIndex(item, idx);
+    const entry = withDir[idx]!;
+    const stillDuplicate = (dirCounts.get(entry.key) ?? 0) > 1;
+    const shortId = item.sessionId.slice(-6);
+    const title = cleanSessionTitle(item.title || item.sessionId);
+    const shortTitle = truncate(title, 26);
+
+    const tags: string[] = [];
+    if (item.role === 'coordinator') tags.push("<font color='grey'>主控</font>");
+    const stateTag = activeStateTags[item.activityState ?? ''];
+    if (stateTag) tags.push(`<font color='${stateTag.color}'>${stateTag.label}</font>`);
+    if (item.deviceName) {
+      tags.push(
+        `<font color='grey'>${escapeLarkMd(truncate(scrubSensitiveTokens(item.deviceName), 20))}</font>`,
+      );
+    }
+    if (entry.disambiguator) {
+      tags.push(`<font color='grey'>${escapeLarkMd(entry.disambiguator)}</font>`);
+    }
+    if (stillDuplicate) {
+      tags.push(`<font color='grey'>${escapeLarkMd(shortId)}</font>`);
+    }
+
+    const suffix = stillDuplicate
+      ? entry.disambiguator
+        ? `（${entry.disambiguator}/${shortId}）`
+        : `（${shortId}）`
+      : entry.disambiguator
+        ? `（${entry.disambiguator}）`
+        : '';
+
+    return {
+      line:
+        `**${num}.** ${escapeLarkMd(shortTitle)}` +
+        (tags.length ? `  ${tags.join("<font color='grey'> · </font>")}` : ''),
+      option: truncate(`${num}. ${truncate(title, 24)}${suffix}`, 40),
+      button: truncate(`${num}. ${truncate(title, 20)}${suffix}`, 36),
+    };
+  });
+}
+
+export function buildSessionPickerCard(input: {
+  actionId: string;
+  sessions: readonly StoredFeishuSessionSnapshotItem[];
+  query?: string;
+}): FeishuCardJson {
+  const formatted = formatSessionLabels(input.sessions.slice(0, 10), (item) => item.index);
+  const query = input.query
+    ? `<font color='grey'>搜索：${escapeLarkMd(truncate(scrubSensitiveTokens(input.query), 40))}</font>\n`
+    : '';
+  return {
+    config: { wide_screen_mode: true, update_multi: true, enable_forward: false },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: '选择要聊的对话' },
+    },
+    elements: [
+      {
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: query + formatted.map((entry) => entry.line).join('\n'),
+        },
+      },
+      { tag: 'hr' },
+      {
+        tag: 'form',
+        name: 'pier_session_send_form',
+        elements: [
+          {
+            tag: 'select_static',
+            name: 'session_idx',
+            placeholder: { tag: 'plain_text', content: '选一个对话' },
+            options: formatted.map((entry, idx) => ({
+              text: { tag: 'plain_text', content: entry.option },
+              value: `s:${idx}`,
+            })),
+          },
+          {
+            tag: 'input',
+            name: 'message',
+            placeholder: { tag: 'plain_text', content: '想说什么…' },
+          },
+          {
+            tag: 'button',
+            name: 'send_message',
+            action_type: 'form_submit',
+            type: 'primary',
+            text: { tag: 'plain_text', content: '发送' },
+            value: { actionId: input.actionId, optionIndex: 0 },
+          },
+        ],
+      },
+      {
+        tag: 'note',
+        elements: [
+          {
+            tag: 'plain_text',
+            content: '也可直接发 /1 消息 或 /to 关键词 消息',
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function buildSessionDisambiguateCard(input: {
+  actionId: string;
+  keyword: string;
+  messagePreview: string;
+  candidates: readonly StoredFeishuSessionSnapshotItem[];
+}): FeishuCardJson {
+  const keyword = truncate(scrubSensitiveTokens(input.keyword), 40);
+  const preview = truncate(scrubSensitiveTokens(input.messagePreview).replace(/\s+/g, ' '), 120);
+  const candidates = input.candidates.slice(0, 6);
+  const formatted = formatSessionLabels(candidates, (_item, idx) => idx + 1);
+  return {
+    config: { wide_screen_mode: true, update_multi: true, enable_forward: false },
+    header: {
+      template: 'orange',
+      title: { tag: 'plain_text', content: '你想发给哪一个？' },
+    },
+    elements: [
+      {
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: `<font color='grey'>与“${escapeLarkMd(keyword)}”相关的对话 · 待发：${escapeLarkMd(preview)}</font>`,
+        },
+      },
+      {
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: formatted.map((entry) => entry.line).join('\n'),
+        },
+      },
+      { tag: 'hr' },
+      {
+        tag: 'action',
+        actions: candidates.map((_item, optionIndex) => ({
+          tag: 'button',
+          type: 'default',
+          text: {
+            tag: 'plain_text',
+            content: formatted[optionIndex]!.button,
+          },
+          value: { actionId: input.actionId, optionIndex },
+        })),
+      },
+    ],
+  };
+}
+
 export function buildActionStatusCard(input: {
   title: string;
   sessionId: string;
-  status: 'processing' | 'succeeded' | 'failed';
+  status: 'processing' | 'succeeded' | 'uncertain' | 'failed';
   detail: string;
 }): FeishuCardJson {
   const template =
-    input.status === 'succeeded' ? 'green' : input.status === 'failed' ? 'red' : 'wathet';
+    input.status === 'succeeded'
+      ? 'green'
+      : input.status === 'uncertain'
+        ? 'orange'
+        : input.status === 'failed'
+          ? 'red'
+          : 'wathet';
   const badge =
-    input.status === 'succeeded' ? '已完成' : input.status === 'failed' ? '处理失败' : '处理中…';
+    input.status === 'succeeded'
+      ? '已完成'
+      : input.status === 'uncertain'
+        ? '请核对'
+        : input.status === 'failed'
+          ? '未成功'
+          : '处理中…';
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: {
@@ -477,15 +697,19 @@ export function buildActionStatusCard(input: {
           content: truncate(scrubSensitiveTokens(input.detail), 1000),
         },
       },
-      {
-        tag: 'note',
-        elements: [
-          {
-            tag: 'plain_text',
-            content: `会话 ID：${input.sessionId} · 直接回复此卡片话题可继续向原会话发消息`,
-          },
-        ],
-      },
+      ...(input.sessionId
+        ? [
+            {
+              tag: 'note',
+              elements: [
+                {
+                  tag: 'plain_text',
+                  content: '回复此话题即可继续对话',
+                },
+              ],
+            },
+          ]
+        : []),
     ],
   };
 }

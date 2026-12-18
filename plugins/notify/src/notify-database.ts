@@ -137,12 +137,33 @@ export abstract class NotifyDatabase {
       CREATE TABLE IF NOT EXISTS feishu_threads (
         message_id TEXT PRIMARY KEY,
         root_id TEXT,
+        thread_id TEXT,
         principal_id TEXT NOT NULL,
         session_id TEXT NOT NULL,
         category TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_feishu_threads_root ON feishu_threads(root_id);
+
+      CREATE TABLE IF NOT EXISTS feishu_session_anchors (
+        principal_id TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        tenant_key TEXT NOT NULL DEFAULT '',
+        open_id TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL,
+        root_message_id TEXT NOT NULL,
+        thread_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (principal_id, app_id, session_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS feishu_session_snapshots (
+        principal_id TEXT PRIMARY KEY,
+        items_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS feishu_inbound_messages (
         message_id TEXT PRIMARY KEY,
@@ -168,6 +189,29 @@ export abstract class NotifyDatabase {
         updated_at TEXT NOT NULL
       );
     `);
+    const threadColumns = this.db.prepare('PRAGMA table_info(feishu_threads)').all();
+    if (!threadColumns.some((column) => column.name === 'thread_id')) {
+      this.db.exec('ALTER TABLE feishu_threads ADD COLUMN thread_id TEXT');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_feishu_threads_thread ON feishu_threads(thread_id)',
+    );
+    const anchorColumns = this.db.prepare('PRAGMA table_info(feishu_session_anchors)').all();
+    if (!anchorColumns.some((column) => column.name === 'tenant_key')) {
+      this.db.exec(
+        "ALTER TABLE feishu_session_anchors ADD COLUMN tenant_key TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!anchorColumns.some((column) => column.name === 'open_id')) {
+      this.db.exec(
+        "ALTER TABLE feishu_session_anchors ADD COLUMN open_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_feishu_actions_pending_disambiguate
+       ON feishu_actions(expires_at)
+       WHERE kind='session_disambiguate' AND status='pending'`,
+    );
   }
 
   protected nowIso(): string {

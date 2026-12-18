@@ -45,10 +45,36 @@ export interface StoredFeishuBinding {
 export interface StoredFeishuThread {
   messageId: string;
   rootId?: string;
+  threadId?: string;
   principalId: string;
   sessionId: string;
   category: string;
   createdAt: string;
+}
+
+export interface FeishuSessionAnchorKey {
+  principalId: string;
+  appId: string;
+  tenantKey: string;
+  openId: string;
+  sessionId: string;
+}
+
+export interface StoredFeishuSessionAnchor extends FeishuSessionAnchorKey {
+  rootMessageId: string;
+  threadId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredFeishuSessionSnapshotItem {
+  index: number;
+  sessionId: string;
+  title: string;
+  deviceName?: string;
+  directoryName?: string;
+  role?: 'coordinator' | 'member' | 'standalone';
+  activityState?: string;
 }
 
 export interface StoredFeishuAction {
@@ -57,7 +83,7 @@ export interface StoredFeishuAction {
   appId: string;
   tenantKey: string;
   openId: string;
-  kind: 'approval' | 'question' | 'escalation';
+  kind: 'approval' | 'question' | 'escalation' | 'session_picker' | 'session_disambiguate';
   sessionId: string;
   payload: Record<string, unknown>;
   status: 'pending' | 'claimed' | 'succeeded' | 'failed' | 'expired';
@@ -87,6 +113,24 @@ function generatePairCode(): string {
 }
 
 export class NotifyStore extends NotifyDatabase {
+  constructor(stateDir: string, options: { now?: () => number } = {}) {
+    super(stateDir, options);
+    this.purgeExpiredDisambiguateMessages();
+  }
+
+  nowMs(): number {
+    return this.now();
+  }
+
+  purgeExpiredDisambiguateMessages(): void {
+    const nowMs = this.now();
+    this.purgePendingDisambiguateMessages(
+      'expires_at <= ?',
+      [nowMs],
+      new Date(nowMs).toISOString(),
+    );
+  }
+
   private toPublicSub(row: Record<string, unknown>): WebPushSubscriptionPublic {
     const endpoint = String(row.endpoint);
     const host = String(row.endpoint_host);
@@ -292,15 +336,46 @@ export class NotifyStore extends NotifyDatabase {
         .prepare('UPDATE feishu_pair_codes SET used_at=? WHERE code=? AND used_at IS NULL')
         .run(nowIso, code);
       if (Number(marked.changes) !== 1) return { ok: false, reason: 'used' };
-      // If this Feishu user was previously bound to another principal, remove that stale mapping first.
+      // If this Feishu user was previously bound to another principal, remove that stale mapping
+      // along with its thread anchors and session number snapshots.
+      const displaced = this.db
+        .prepare(
+          'SELECT principal_id FROM feishu_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND principal_id<>?',
+        )
+        .all(identity.appId, identity.tenantKey, identity.openId, ownerKey) as Array<{
+        principal_id: string;
+      }>;
       this.db
         .prepare(
           'DELETE FROM feishu_bindings WHERE app_id=? AND tenant_key=? AND open_id=? AND principal_id<>?',
         )
         .run(identity.appId, identity.tenantKey, identity.openId, ownerKey);
+      for (const item of displaced) {
+        this.db
+          .prepare('DELETE FROM feishu_session_anchors WHERE principal_id=?')
+          .run(item.principal_id);
+        this.db
+          .prepare('DELETE FROM feishu_session_snapshots WHERE principal_id=?')
+          .run(item.principal_id);
+        this.purgePendingDisambiguateMessages('principal_id=?', [item.principal_id], nowIso);
+      }
       const existing = this.db
-        .prepare('SELECT default_target_json FROM feishu_bindings WHERE principal_id=?')
-        .get(ownerKey) as { default_target_json?: string | null } | undefined;
+        .prepare(
+          'SELECT app_id, tenant_key, open_id, default_target_json FROM feishu_bindings WHERE principal_id=?',
+        )
+        .get(ownerKey) as
+        | {
+            app_id?: string;
+            tenant_key?: string;
+            open_id?: string;
+            default_target_json?: string | null;
+          }
+        | undefined;
+      const identityChanged =
+        !existing ||
+        existing.app_id !== identity.appId ||
+        existing.tenant_key !== identity.tenantKey ||
+        existing.open_id !== identity.openId;
       this.db
         .prepare(
           `INSERT INTO feishu_bindings(
@@ -323,6 +398,21 @@ export class NotifyStore extends NotifyDatabase {
           nowIso,
           nowIso,
         );
+      // Drop anchors from any previous Feishu identity (including same-app rebind to another open_id).
+      this.db
+        .prepare(
+          `DELETE FROM feishu_session_anchors
+           WHERE principal_id=? AND NOT (app_id=? AND tenant_key=? AND open_id=?)`,
+        )
+        .run(ownerKey, identity.appId, identity.tenantKey, identity.openId);
+      if (identityChanged) {
+        this.db.prepare('DELETE FROM feishu_session_snapshots WHERE principal_id=?').run(ownerKey);
+        this.purgePendingDisambiguateMessages(
+          'principal_id=? AND NOT (app_id=? AND tenant_key=? AND open_id=?)',
+          [ownerKey, identity.appId, identity.tenantKey, identity.openId],
+          nowIso,
+        );
+      }
       this.touchSubject(subject);
       return { ok: true, principalId: ownerKey, subject };
     });
@@ -400,27 +490,36 @@ export class NotifyStore extends NotifyDatabase {
   }
 
   deleteFeishuBinding(principalId: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM feishu_bindings WHERE principal_id=?')
-      .run(principalId);
-    return Number(res.changes) > 0;
+    const nowIso = this.nowIso();
+    return this.transaction(() => {
+      const res = this.db
+        .prepare('DELETE FROM feishu_bindings WHERE principal_id=?')
+        .run(principalId);
+      this.db.prepare('DELETE FROM feishu_session_anchors WHERE principal_id=?').run(principalId);
+      this.db.prepare('DELETE FROM feishu_session_snapshots WHERE principal_id=?').run(principalId);
+      this.purgePendingDisambiguateMessages('principal_id=?', [principalId], nowIso);
+      return Number(res.changes) > 0;
+    });
   }
 
   recordFeishuThread(input: {
     messageId: string;
     rootId?: string;
+    threadId?: string;
     principalId: string;
     sessionId: string;
     category: string;
   }): void {
+    this.purgeExpiredDisambiguateMessages();
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO feishu_threads(message_id, root_id, principal_id, session_id, category, created_at)
-         VALUES(?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO feishu_threads(message_id, root_id, thread_id, principal_id, session_id, category, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.messageId,
         input.rootId ?? input.messageId,
+        input.threadId ?? null,
         input.principalId,
         input.sessionId,
         input.category,
@@ -428,33 +527,162 @@ export class NotifyStore extends NotifyDatabase {
       );
   }
 
-  resolveFeishuThread(ids: { rootId?: string; parentId?: string }): StoredFeishuThread | undefined {
-    const candidates = [ids.rootId, ids.parentId].filter(
-      (id): id is string => typeof id === 'string' && id.trim().length > 0,
-    );
-    for (const id of candidates) {
-      const row = this.db
-        .prepare('SELECT * FROM feishu_threads WHERE message_id=? OR root_id=? LIMIT 1')
-        .get(id, id) as Record<string, unknown> | undefined;
-      if (row) {
-        return {
-          messageId: String(row.message_id),
-          ...(typeof row.root_id === 'string' && row.root_id ? { rootId: row.root_id } : {}),
-          principalId: String(row.principal_id),
-          sessionId: String(row.session_id),
-          category: String(row.category),
-          createdAt: String(row.created_at),
-        };
-      }
-    }
-    return undefined;
+  resolveFeishuThread(ids: {
+    rootId?: string;
+    parentId?: string;
+    threadId?: string;
+  }): StoredFeishuThread | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM feishu_threads
+         WHERE thread_id=:thread OR message_id IN (:root, :parent) OR root_id IN (:root, :parent)
+         ORDER BY COALESCE(thread_id=:thread, 0) DESC, message_id=:root DESC,
+                  message_id=:parent DESC, root_id=:root DESC
+         LIMIT 1`,
+      )
+      .get({
+        thread: ids.threadId?.trim() || null,
+        root: ids.rootId?.trim() || null,
+        parent: ids.parentId?.trim() || null,
+      });
+    if (!row) return undefined;
+    return {
+      messageId: String(row.message_id),
+      ...(typeof row.root_id === 'string' && row.root_id && { rootId: row.root_id }),
+      ...(typeof row.thread_id === 'string' && row.thread_id && { threadId: row.thread_id }),
+      principalId: String(row.principal_id),
+      sessionId: String(row.session_id),
+      category: String(row.category),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  getFeishuSessionAnchor(key: FeishuSessionAnchorKey): StoredFeishuSessionAnchor | undefined {
+    const { principalId, appId, tenantKey, openId, sessionId } = key;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM feishu_session_anchors
+         WHERE principal_id=? AND app_id=? AND tenant_key=? AND open_id=? AND session_id=?`,
+      )
+      .get(principalId, appId, tenantKey, openId, sessionId);
+    if (!row) return undefined;
+    return {
+      principalId,
+      appId,
+      tenantKey,
+      openId,
+      sessionId,
+      rootMessageId: String(row.root_message_id),
+      ...(typeof row.thread_id === 'string' && row.thread_id && { threadId: row.thread_id }),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertFeishuSessionAnchor(
+    input: FeishuSessionAnchorKey & {
+      rootMessageId: string;
+      threadId?: string;
+    },
+  ): StoredFeishuSessionAnchor {
+    const { principalId, appId, tenantKey, openId, sessionId, rootMessageId, threadId } = input;
+    const now = this.nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO feishu_session_anchors(
+           principal_id, app_id, tenant_key, open_id, session_id, root_message_id, thread_id, created_at, updated_at
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(principal_id, app_id, session_id) DO UPDATE SET
+           tenant_key=excluded.tenant_key,
+           open_id=excluded.open_id,
+           root_message_id=excluded.root_message_id,
+           thread_id=CASE
+             WHEN root_message_id=excluded.root_message_id
+              AND tenant_key=excluded.tenant_key
+              AND open_id=excluded.open_id
+             THEN COALESCE(excluded.thread_id, thread_id)
+             ELSE excluded.thread_id
+           END,
+           updated_at=excluded.updated_at`,
+      )
+      .run(
+        principalId,
+        appId,
+        tenantKey,
+        openId,
+        sessionId,
+        rootMessageId,
+        threadId || null,
+        now,
+        now,
+      );
+    return this.getFeishuSessionAnchor({ principalId, appId, tenantKey, openId, sessionId })!;
+  }
+
+  deleteFeishuSessionAnchor(key: FeishuSessionAnchorKey): boolean {
+    const { principalId, appId, tenantKey, openId, sessionId } = key;
+    const res = this.db
+      .prepare(
+        `DELETE FROM feishu_session_anchors
+         WHERE principal_id=? AND app_id=? AND tenant_key=? AND open_id=? AND session_id=?`,
+      )
+      .run(principalId, appId, tenantKey, openId, sessionId);
+    return Number(res.changes) > 0;
+  }
+
+  saveFeishuSessionSnapshot(
+    principalId: string,
+    items: readonly StoredFeishuSessionSnapshotItem[],
+    ttlMs = 30 * 60 * 1000,
+  ): void {
+    const now = this.now();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO feishu_session_snapshots(principal_id, items_json, expires_at, updated_at)
+         VALUES(?, ?, ?, ?)`,
+      )
+      .run(principalId, JSON.stringify(items), now + ttlMs, new Date(now).toISOString());
+  }
+
+  getFeishuSessionSnapshot(principalId: string): StoredFeishuSessionSnapshotItem[] | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT items_json FROM feishu_session_snapshots WHERE principal_id=? AND expires_at>?',
+      )
+      .get(principalId, this.now());
+    return row
+      ? (JSON.parse(String(row.items_json)) as StoredFeishuSessionSnapshotItem[])
+      : undefined;
   }
 
   tryClaimInboundMessage(messageId: string): boolean {
+    this.purgeExpiredDisambiguateMessages();
     const res = this.db
       .prepare('INSERT OR IGNORE INTO feishu_inbound_messages(message_id, created_at) VALUES(?, ?)')
       .run(messageId, this.nowIso());
     return Number(res.changes) > 0;
+  }
+
+  private purgePendingDisambiguateMessages(
+    whereClause: string,
+    params: Array<string | number>,
+    nowIso: string,
+  ): void {
+    const rows = this.db
+      .prepare(
+        `SELECT action_id, payload_json FROM feishu_actions
+         WHERE kind='session_disambiguate' AND status='pending' AND (${whereClause})`,
+      )
+      .all(...params) as Array<{ action_id: string; payload_json: string }>;
+    for (const row of rows) {
+      const payload = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+      const { message: _dropped, ...rest } = payload;
+      this.db
+        .prepare(
+          `UPDATE feishu_actions SET status='expired', payload_json=?, updated_at=? WHERE action_id=?`,
+        )
+        .run(JSON.stringify(rest), nowIso, row.action_id);
+    }
   }
 
   createFeishuAction(input: {
@@ -462,7 +690,7 @@ export class NotifyStore extends NotifyDatabase {
     appId: string;
     tenantKey: string;
     openId: string;
-    kind: 'approval' | 'question' | 'escalation';
+    kind: StoredFeishuAction['kind'];
     sessionId: string;
     payload: Record<string, unknown>;
     ttlMs?: number;
@@ -471,6 +699,7 @@ export class NotifyStore extends NotifyDatabase {
     const nowMs = this.now();
     const expiresAt = nowMs + (input.ttlMs ?? DEFAULT_ACTION_TTL_MS);
     const nowIso = new Date(nowMs).toISOString();
+    this.purgeExpiredDisambiguateMessages();
     this.db
       .prepare(
         `INSERT INTO feishu_actions(
@@ -526,7 +755,12 @@ export class NotifyStore extends NotifyDatabase {
 
   claimFeishuAction(
     actionId: string,
-    claim: { requestId: string; selectedIndex?: number; selectedValue?: string },
+    claim: {
+      requestId: string;
+      sessionId?: string;
+      selectedIndex?: number;
+      selectedValue?: string;
+    },
   ):
     | { claimed: true; action: StoredFeishuAction }
     | {
@@ -543,25 +777,61 @@ export class NotifyStore extends NotifyDatabase {
         return { claimed: false, reason: 'already_claimed', action: existing };
       }
       if (existing.expiresAt <= nowMs) {
-        this.db
-          .prepare(`UPDATE feishu_actions SET status='expired', updated_at=? WHERE action_id=?`)
-          .run(nowIso, actionId);
+        if (existing.kind === 'session_disambiguate' && 'message' in existing.payload) {
+          const { message: _dropped, ...rest } = existing.payload;
+          this.db
+            .prepare(
+              `UPDATE feishu_actions SET status='expired', payload_json=?, updated_at=? WHERE action_id=?`,
+            )
+            .run(JSON.stringify(rest), nowIso, actionId);
+        } else {
+          this.db
+            .prepare(`UPDATE feishu_actions SET status='expired', updated_at=? WHERE action_id=?`)
+            .run(nowIso, actionId);
+        }
         return { claimed: false, reason: 'expired', action: this.getFeishuAction(actionId) };
       }
-      const res = this.db
-        .prepare(
-          `UPDATE feishu_actions
-           SET status='claimed', selected_index=?, selected_value=?, request_id=?, updated_at=?
-           WHERE action_id=? AND status='pending' AND expires_at > ?`,
-        )
-        .run(
-          claim.selectedIndex ?? null,
-          claim.selectedValue ?? null,
-          claim.requestId,
-          nowIso,
-          actionId,
-          nowMs,
-        );
+      const nextPayloadJson =
+        existing.kind === 'session_disambiguate' && 'message' in existing.payload
+          ? (() => {
+              const { message: _dropped, ...rest } = existing.payload;
+              return JSON.stringify(rest);
+            })()
+          : undefined;
+      const nextSessionId = claim.sessionId ?? existing.sessionId;
+      const res =
+        nextPayloadJson !== undefined
+          ? this.db
+              .prepare(
+                `UPDATE feishu_actions
+                 SET status='claimed', session_id=?, payload_json=?, selected_index=?, selected_value=?, request_id=?, updated_at=?
+                 WHERE action_id=? AND status='pending' AND expires_at > ?`,
+              )
+              .run(
+                nextSessionId,
+                nextPayloadJson,
+                claim.selectedIndex ?? null,
+                claim.selectedValue ?? null,
+                claim.requestId,
+                nowIso,
+                actionId,
+                nowMs,
+              )
+          : this.db
+              .prepare(
+                `UPDATE feishu_actions
+                 SET status='claimed', session_id=?, selected_index=?, selected_value=?, request_id=?, updated_at=?
+                 WHERE action_id=? AND status='pending' AND expires_at > ?`,
+              )
+              .run(
+                nextSessionId,
+                claim.selectedIndex ?? null,
+                claim.selectedValue ?? null,
+                claim.requestId,
+                nowIso,
+                actionId,
+                nowMs,
+              );
       if (Number(res.changes) !== 1) {
         return {
           claimed: false,
@@ -571,6 +841,11 @@ export class NotifyStore extends NotifyDatabase {
       }
       return { claimed: true, action: this.getFeishuAction(actionId)! };
     });
+  }
+
+  discardFeishuAction(actionId: string): boolean {
+    const res = this.db.prepare('DELETE FROM feishu_actions WHERE action_id=?').run(actionId);
+    return Number(res.changes) > 0;
   }
 
   settleFeishuAction(

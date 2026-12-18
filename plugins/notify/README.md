@@ -23,6 +23,22 @@ Feishu Card JSON 2.0 shows the current turn's final Markdown answer with common 
 
 For escalations, `matters` cards offer decision buttons when options are available. Reply in the card thread to instruct the child session, or handle the escalation in Pier Web.
 
+## Feishu direct messages
+
+Each session keeps one thread per bound Feishu identity (`principalId`, `appId`, `tenantKey`, `openId`). Rebinding or unbinding clears stale thread anchors and numbered snapshots so notifications never go to a previous Feishu account. Coordinator, standalone and escalated child sessions each have their own root message. The first notification starts the thread. When a direct message creates a session, that message becomes its root. Later cards and acknowledgements stay in the active thread root, even after a Hub restart, and replying to an older card never overwrites an active root. Replying in a thread sends the text, including slash commands, to the original session.
+
+After pairing, send commands as new messages in the bot chat.
+
+| Command                           | What it does                                                                                                                                                                                                                                                                                                  |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/s` or `/sessions`               | Shows up to 8 recently updated active sessions. Select one and enter a message in the card.                                                                                                                                                                                                                   |
+| `/s build`                        | Filters by title, session ID, device name or working directory name.                                                                                                                                                                                                                                          |
+| `/to 1 continue` or `/1 continue` | Sends to number 1 in your latest delivered non-empty `/s` list (valid for 30 minutes; a new list replaces old numbers; 0/01 rejected).                                                                                                                                                                        |
+| `/to build continue`              | Prefers an exact session ID or exact title match; otherwise combines title substring, ID prefix and directory name matches and shows a confirmation card whenever more than one session matches. Keywords cannot contain spaces; for titles with spaces, run `/s` first and send via the card or `/<number>`. |
+| `/help`                           | Shows a short command guide.                                                                                                                                                                                                                                                                                  |
+
+A direct `/to` or numbered message starts a thread if the target has none, or acknowledges inside the target's existing thread root. Selection and confirmation cards never become session threads; historical picker cards remain usable via their own form. Other top-level text uses your configured default dispatch target.
+
 ## CLI Commands
 
 ```bash

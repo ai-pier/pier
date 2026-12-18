@@ -17,8 +17,11 @@ import {
 import type { ChannelDeliveryResult, NotifyChannel } from './types.ts';
 import {
   createLarkSdkTransport,
+  extractFeishuErrorCode,
+  FEISHU_STALE_ANCHOR_ERROR_CODES,
   redactKnownSecrets,
   type FeishuCredentials,
+  type FeishuSentMessage,
   type FeishuTransport,
   type FeishuTransportFactory,
 } from './feishu-transport.ts';
@@ -28,11 +31,15 @@ export {
   assertLarkApiSuccess,
   createFeishuHttpInstance,
   createSanitizedLarkLogger,
+  extractFeishuErrorCode,
+  FEISHU_STALE_ANCHOR_ERROR_CODES,
   resolveUnsupportedEnvProxy,
   type FeishuCardActionEvent,
   type FeishuCardCallbackResponse,
   type FeishuCredentials,
   type FeishuInboundMessageEvent,
+  type FeishuReplyOptions,
+  type FeishuSentMessage,
   type FeishuTransport,
   type FeishuTransportFactory,
   type FeishuTransportHandlers,
@@ -265,7 +272,7 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
     const settled = task
       .catch((err) => {
         this.host.log('warn', 'pier.notify.feishu.background_failed', {
-          error: err instanceof Error ? err.message : String(err),
+          code: extractFeishuErrorCode(err),
         });
       })
       .then(() => {
@@ -291,6 +298,68 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
     return this.transport;
   }
 
+  private sendCardToSessionThread(input: {
+    transport: FeishuTransport;
+    principalId: string;
+    appId: string;
+    tenantKey: string;
+    openId: string;
+    sessionId: string;
+    category: string;
+    card: FeishuCardJson;
+  }): Promise<ChannelDeliveryResult> {
+    const { transport, principalId, appId, tenantKey, openId, sessionId, category, card } = input;
+    const anchorKey = { principalId, appId, tenantKey, openId, sessionId };
+    return this.inSessionThread(input, async () => {
+      if (!this.isCurrentBinding(anchorKey, transport)) return { delivered: false, skipped: true };
+      let anchor = this.store.getFeishuSessionAnchor(anchorKey);
+      let sent: FeishuSentMessage;
+      if (anchor) {
+        try {
+          sent = await transport.replyCard(anchor.rootMessageId, card, { replyInThread: true });
+        } catch (err) {
+          const code = extractFeishuErrorCode(err);
+          if (code === undefined || !FEISHU_STALE_ANCHOR_ERROR_CODES.has(code)) throw err;
+          this.store.deleteFeishuSessionAnchor(anchorKey);
+          if (!this.isCurrentBinding(anchorKey, transport)) {
+            return { delivered: false, skipped: true };
+          }
+          anchor = undefined;
+          sent = await transport.sendCard(openId, card);
+        }
+      } else {
+        sent = await transport.sendCard(openId, card);
+      }
+      if (!sent.messageId) return { delivered: false, error: '飞书发送卡片未返回消息 ID。' };
+      if (!this.isCurrentBinding(anchorKey, transport)) return { delivered: false, skipped: true };
+      const rootId = anchor?.rootMessageId ?? sent.messageId;
+      const threadId = sent.threadId ?? anchor?.threadId;
+      if (!anchor || threadId !== anchor.threadId) {
+        this.store.upsertFeishuSessionAnchor({
+          ...anchorKey,
+          rootMessageId: rootId,
+          threadId,
+        });
+      }
+      this.store.recordFeishuThread({
+        messageId: sent.messageId,
+        rootId,
+        threadId,
+        principalId,
+        sessionId,
+        category,
+      });
+      return { delivered: true, externalMessageId: sent.messageId };
+    }).catch((err) => {
+      // Transport errors can quote the submitted card.
+      const code = extractFeishuErrorCode(err);
+      return {
+        delivered: false,
+        error: code ? `飞书发送卡片失败（code=${code}）。` : '飞书发送卡片失败。',
+      };
+    });
+  }
+
   async send(notification: NotifyEventPayload): Promise<ChannelDeliveryResult> {
     // Strictly never send or recreate transport once Hub mode is deactivated (Node switch / shutdown).
     const transport = this.getActiveTransport();
@@ -300,6 +369,7 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
     const binding = this.store.getFeishuBinding(notification.principalId);
     if (!binding || binding.appId !== creds.appId) return { delivered: false, skipped: true };
 
+    const targetSessionId = notification.escalation?.childSessionId ?? notification.sessionId;
     let card: FeishuCardJson;
     if (notification.category === 'approval' && notification.approval) {
       const safety = evaluateApprovalCardSafety(notification.approval);
@@ -343,7 +413,7 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
         tenantKey: binding.tenantKey,
         openId: binding.openId,
         kind: 'escalation',
-        sessionId: notification.sessionId,
+        sessionId: targetSessionId,
         payload: { escalation },
       });
       card = buildEscalationCard({ actionId: action.actionId, escalation });
@@ -357,23 +427,16 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
       return { delivered: false, skipped: true };
     }
 
-    try {
-      const sent = await transport.sendCard(binding.openId, card);
-      if (!sent.messageId) {
-        return { delivered: false, error: '飞书发送卡片未返回消息 ID。' };
-      }
-      this.store.recordFeishuThread({
-        messageId: sent.messageId,
-        rootId: sent.messageId,
-        principalId: notification.principalId,
-        sessionId: notification.escalation?.childSessionId ?? notification.sessionId,
-        category: notification.category,
-      });
-      return { delivered: true, externalMessageId: sent.messageId };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { delivered: false, error: msg };
-    }
+    return this.sendCardToSessionThread({
+      transport,
+      principalId: notification.principalId,
+      appId: binding.appId,
+      tenantKey: binding.tenantKey,
+      openId: binding.openId,
+      sessionId: targetSessionId,
+      category: notification.category,
+      card,
+    });
   }
 
   async sendTest(
@@ -404,15 +467,14 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
         config: { wide_screen_mode: true },
         header: {
           template: 'blue',
-          title: { tag: 'plain_text', content: 'AI Pier · 飞书通道测试' },
+          title: { tag: 'plain_text', content: '通知测试' },
         },
         elements: [
           {
             tag: 'div',
             text: {
               tag: 'lark_md',
-              content:
-                '飞书长连接与交互卡片通道已连通。后续审批、多选题、事项升级与主控/独立会话最终回复将直达此处。',
+              content: '飞书通知已连通，后续任务回复、审批、提问和拍板都会直接发到这里。',
             },
           },
           ...(sessionId
@@ -422,7 +484,7 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
                   elements: [
                     {
                       tag: 'plain_text',
-                      content: `会话 ID：${sessionId} · 直接回复此卡片话题可向该会话发消息`,
+                      content: '直接回复此话题即可继续对话',
                     },
                   ],
                 },
@@ -430,18 +492,21 @@ export class FeishuChannel extends FeishuCallbacks implements NotifyChannel {
             : []),
         ],
       };
+      if (sessionId) {
+        return this.sendCardToSessionThread({
+          transport,
+          principalId,
+          appId: binding.appId,
+          tenantKey: binding.tenantKey,
+          openId: binding.openId,
+          sessionId,
+          category: 'test',
+          card,
+        });
+      }
       const sent = await transport.sendCard(binding.openId, card);
       if (!sent.messageId) {
         return { delivered: false, error: '飞书发送测试卡片未返回消息 ID。' };
-      }
-      if (sessionId) {
-        this.store.recordFeishuThread({
-          messageId: sent.messageId,
-          rootId: sent.messageId,
-          principalId,
-          sessionId,
-          category: 'test',
-        });
       }
       return { delivered: true, externalMessageId: sent.messageId };
     } catch (err) {

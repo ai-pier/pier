@@ -15,6 +15,7 @@ import {
   type NativeSession,
   type PendingQuestion,
   type PierEvent,
+  type SessionList,
 } from '../packages/core/src/index.ts';
 import {
   pluginProtocolVersion,
@@ -628,6 +629,15 @@ test('host.captureSubject and host.requestAs enforce allowlist, multi-tenant ACL
   assert.deepEqual(
     aliceDevices.devices.map((d) => d.id),
     [aliceNode.deviceId],
+  );
+  const aliceSessions = await hostRef.requestAs<SessionList>(aliceSub, {
+    origin: 'human',
+    method: 'GET',
+    url: '/api/sessions',
+  });
+  assert.deepEqual(
+    aliceSessions.sessions.map((session) => session.id),
+    [aliceSessionId],
   );
 
   await assert.rejects(
