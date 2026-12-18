@@ -31,8 +31,13 @@ function feed() {
         stopped = true;
       };
     },
-    send(sessionId: string, type: PierObservation['type'], cursor?: number) {
-      receiver({ source: 'native', sessionId, type, cursor });
+    send(
+      sessionId: string,
+      type: PierObservation['type'],
+      cursor?: number,
+      extra?: Partial<PierObservation>,
+    ) {
+      receiver({ source: 'native', sessionId, type, cursor, ...extra });
     },
     get settings() {
       return settings;
@@ -233,6 +238,75 @@ test('a slow catalog refresh cannot block subsequent session updates', async (t)
   await until(() => detail.getCurrentResult().data === 3);
   assert.equal(catalogReads, 2, 'catalog is still held while the active conversation advances');
   releaseCatalog();
+});
+
+test('session.activity patches the cached catalog without a full refetch', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let catalogReads = 0;
+  const list = async () => {
+    catalogReads += 1;
+    return {
+      sessions: [{ id: 'one', title: 'One', activity: { state: 'idle' } }],
+      issues: [],
+    };
+  };
+  const lifecycle = createPierLifecycle(
+    { subscribe: stream.subscribe, list, read: async () => 1 },
+    cache,
+    { scope: 'activity-patch', batchMs: 0 },
+  );
+  const catalog = new QueryObserver(cache, lifecycle.catalogOptions());
+  const stopCatalog = catalog.subscribe(() => {});
+  const stop = lifecycle.watch();
+  t.after(() => {
+    stop();
+    stopCatalog();
+    cache.clear();
+  });
+  await until(() => catalog.getCurrentResult().isSuccess);
+  assert.equal(catalogReads, 1);
+
+  stream.send('one', 'session.activity', 2, { activity: { state: 'running' } });
+  await delay(15);
+  assert.equal(catalogReads, 1, 'activity must patch the cache instead of refetching the catalog');
+  const data = cache.getQueryData<{ sessions: Array<{ id: string; activity: { state: string } }> }>(
+    lifecycle.keys.catalog,
+  );
+  assert.equal(data?.sessions[0]?.activity.state, 'running');
+
+  // A structural/title event still forces one full catalog refetch.
+  stream.send('one', 'session.updated', 3);
+  await until(() => catalogReads === 2);
+});
+
+test('session.activity for an unknown row falls back to a catalog refetch', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let catalogReads = 0;
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: stream.subscribe,
+      list: async () => {
+        catalogReads += 1;
+        return { sessions: [], issues: [] };
+      },
+      read: async () => 1,
+    },
+    cache,
+    { scope: 'activity-fallback', batchMs: 0 },
+  );
+  const catalog = new QueryObserver(cache, lifecycle.catalogOptions());
+  const stopCatalog = catalog.subscribe(() => {});
+  const stop = lifecycle.watch();
+  t.after(() => {
+    stop();
+    stopCatalog();
+    cache.clear();
+  });
+  await until(() => catalog.getCurrentResult().isSuccess);
+  stream.send('ghost', 'session.activity', 2, { activity: { state: 'running' } });
+  await until(() => catalogReads === 2);
 });
 
 test('a streamed delta updates the live query while a canonical history read is still pending', async (t) => {

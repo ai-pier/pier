@@ -13,6 +13,7 @@ import type {
   ToolBodyRef,
 } from '@ai-pier/core';
 import type { Conversation, ConversationRead, PierSubscriptionOptions } from './index.ts';
+import { patchCatalogActivity } from './catalog-activity-patch.ts';
 
 export { createPierHistoryView, type PierHistorySnapshot } from './history-view.ts';
 
@@ -331,7 +332,21 @@ export function createPierLifecycle<Snapshot, Catalog>(
             hookFailed('refreshTransient');
           }
         }
-        if (source.list && sessionChanged && event.type !== 'session.capabilities') catalog = true;
+        if (source.list && sessionChanged && event.type !== 'session.capabilities') {
+          // Activity transitions are high-frequency and carry the full activity
+          // projection. Patch the cached catalog row in place instead of refetching
+          // the whole directory; fall back to a full invalidation when the cache
+          // shape cannot be patched (missing row, custom catalog shape, no payload).
+          if (event.type === 'session.activity') {
+            const current = cache.getQueryData<Catalog>(keys.catalog);
+            const patched = patchCatalogActivity(current, event);
+            if (patched === undefined) catalog = true;
+            else if (patched !== current) cache.setQueryData(keys.catalog, patched);
+          } else {
+            // discovered/removed/updated change identity, title or directory membership.
+            catalog = true;
+          }
+        }
         const id = event.sessionId;
         const liveQuery =
           event.type === 'message.delta' && source.readLive
