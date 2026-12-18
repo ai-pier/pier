@@ -400,7 +400,10 @@ export class PierService {
         adapter.supportsImageInput === true &&
         (detail.access.mode === 'reply' || !!detail.steerableTurnId || !!detail.queueableTurnId),
       ...(session.provider && { provider: session.provider }),
-      ...(adapter.fork && detail.access.mode === 'reply' && { canFork: true }),
+      canFork:
+        !!adapter.fork &&
+        detail.canFork !== false &&
+        (detail.access.mode === 'reply' || detail.canFork === true),
       ...(adapter.forkRequiresPrompt && { forkRequiresPrompt: true }),
     };
   }
@@ -623,6 +626,10 @@ export class PierService {
   ) {
     const { adapter, nativeId, session } = await this.authorize(id, true);
     if (!adapter.fork) throw new PierError('fork_unavailable', '当前来源暂不支持 Fork 会话。', 409);
+    const forkableDetail = await this.read(id);
+    if (forkableDetail.canFork !== true)
+      throw new PierError('fork_unavailable', '当前会话暂不支持 Fork。', 409);
+    this.authorizeDirectory(forkableDetail.session.cwd);
     const source = id.slice(0, id.lastIndexOf('.'));
     const { text, images, settings, pierMcp, requestId } = options;
     if (images?.length && !adapter.supportsImageInput)
