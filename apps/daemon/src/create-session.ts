@@ -44,7 +44,7 @@ export async function createNativeSession(
   let effectiveSettings = settings;
   if (effectiveSettings?.provider === undefined && providers) {
     const runtime = service.runtimeSources().find((rt) => rt.id === agent && rt.canCreate);
-    const defaultProvider = providers.defaultForWireApis(runtime?.supportedWireApis);
+    const defaultProvider = providers.defaultForWireApis(runtime?.supportedWireApis, agent);
     if (defaultProvider) {
       effectiveSettings = { ...effectiveSettings, provider: defaultProvider };
     }

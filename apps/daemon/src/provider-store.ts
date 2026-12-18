@@ -7,6 +7,7 @@ import {
   agentIdPattern,
   PierError,
   nativeProviderId,
+  providerAllowsAgent,
   providerIdPattern,
   providerWireApis,
   type Agent,
@@ -412,12 +413,21 @@ export class ProviderStore {
     return next;
   }
 
-  defaultForWireApis(supportedWireApis?: readonly ProviderWireApi[]): string | undefined {
+  defaultForWireApis(
+    supportedWireApis?: readonly ProviderWireApi[],
+    agent?: Agent,
+  ): string | undefined {
     if (!supportedWireApis?.length) return undefined;
     const defaults = this.getDefaults();
+    const active = this.activeProxyMap();
     for (const wireApi of supportedWireApis) {
       const id = defaults[wireApi];
-      if (id) return id;
+      if (!id) continue;
+      const entry = active.get(id);
+      // A default gateway restricted by an agents whitelist must not hijack
+      // another runtime sharing the same wireApi.
+      if (!entry || !providerAllowsAgent(entry, agent)) continue;
+      return id;
     }
     return undefined;
   }
@@ -460,7 +470,7 @@ export class ProviderStore {
     entry: StoredProvider,
     filter?: { agent?: Agent; wireApis?: readonly ProviderWireApi[] },
   ) {
-    if (filter?.agent && entry.agents?.length && !entry.agents.includes(filter.agent)) return false;
+    if (!providerAllowsAgent(entry, filter?.agent)) return false;
     if (!this.canServe(entry.wireApi, filter?.wireApis)) return false;
     return true;
   }

@@ -3,6 +3,7 @@ import {
   findReplyModel,
   isPermissionModeWithinCeiling,
   nativeProviderId,
+  providerAllowsAgent,
   resolveInheritedPermissionMode,
   type Agent,
   type PermissionMode,
@@ -285,9 +286,11 @@ export function PierNewSessionDialog({
     if (!supportedWireApis?.length) return [];
     return providers.filter(
       (p) =>
-        p.mode === 'native' || (p.wireApi !== undefined && supportedWireApis.includes(p.wireApi)),
+        (p.mode === 'native' ||
+          (p.wireApi !== undefined && supportedWireApis.includes(p.wireApi))) &&
+        providerAllowsAgent(p, agent || undefined),
     );
-  }, [providers, selectedRuntime?.supportedWireApis]);
+  }, [providers, selectedRuntime?.supportedWireApis, agent]);
 
   const defaultCompatibleProvider = useMemo(() => {
     const supportedWireApis = selectedRuntime?.supportedWireApis;

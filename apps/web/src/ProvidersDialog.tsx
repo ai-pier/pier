@@ -171,7 +171,7 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
   const [dualAuthMode, setDualAuthMode] = useState<'inline' | 'env' | 'none'>('inline');
   const [dualApiKey, setDualApiKey] = useState('');
   const [dualApiKeyEnv, setDualApiKeyEnv] = useState('');
-  const [dualSetDefault, setDualSetDefault] = useState(true);
+  const [dualSetDefault, setDualSetDefault] = useState(false);
   const [dualProbe, setDualProbe] = useState<{
     codex: ProviderProbeResult;
     claude: ProviderProbeResult;
@@ -1219,6 +1219,12 @@ export function ProvidersDialog({ client, close }: { client: PierClient; close()
                   '同时设为默认网关（Codex + Claude Code）',
                   'Set both as default gateways (Codex + Claude Code)',
                 )}
+                <small className="provider-default-check-hint">
+                  {pick(
+                    '可选：仅当你希望新建会话默认走这两个通道时勾选；不勾选则保持原生，之后可随时在通道列表点星标设置。',
+                    'Optional: only check if new sessions should use these gateways by default. Otherwise Native stays default; star any channel later.',
+                  )}
+                </small>
               </span>
             </label>
 

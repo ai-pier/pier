@@ -8,6 +8,21 @@ export const nativeProviderId = 'native';
 /** Mapping from protocol wireApi to default proxy provider ID (absent means native). */
 export type ProviderDefaults = Partial<Record<ProviderWireApi, string>>;
 
+/**
+ * Agent whitelist gate shared by daemon resolution and every UI filter.
+ * A proxy declaring a non-empty `agents` whitelist only serves the listed agents;
+ * a provider without a whitelist (including native) serves every agent.
+ */
+export function providerAllowsAgent(
+  provider: Pick<ProviderProfile, 'agents'> | undefined,
+  agent: Agent | undefined,
+): boolean {
+  if (!agent) return true;
+  const allowed = provider?.agents;
+  if (!allowed || allowed.length === 0) return true;
+  return allowed.includes(agent);
+}
+
 /** Public model gateway profile metadata (never exposes secret API keys). */
 export interface ProviderProfile {
   id: string;

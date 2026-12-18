@@ -1590,6 +1590,28 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
       assert.match((await page.getByTestId('dual-probe-codex').textContent()) ?? '', /正常/);
       assert.match((await page.getByTestId('dual-probe-claude').textContent()) ?? '', /正常/);
 
+      // The set-default checkbox is opt-in and starts unchecked.
+      const dualDefaultCheckbox = page.getByTestId('dual-set-default-checkbox');
+      assert.equal(await dualDefaultCheckbox.isChecked(), false);
+
+      // Saving without checking must create the profiles but leave defaults untouched.
+      await page.getByTestId('dual-save-btn').click();
+      await page.getByTestId('provider-item-magpie-codex').waitFor();
+      await page.getByTestId('provider-item-magpie-claude').waitFor();
+      await page.waitForTimeout(200);
+      assert.equal(await page.getByTestId('provider-default-badge-magpie-codex').count(), 0);
+      assert.equal(await page.getByTestId('provider-default-badge-magpie-claude').count(), 0);
+      const afterPlainSave = await owner.providerDefaults();
+      assert.deepEqual(afterPlainSave.defaults, {});
+      const plainProfiles = await owner.providers();
+      const plainCodex = plainProfiles.find((p) => p.id === 'magpie-codex');
+      const plainClaude = plainProfiles.find((p) => p.id === 'magpie-claude');
+      assert.equal(plainCodex?.isDefault, false);
+      assert.equal(plainClaude?.isDefault, false);
+
+      // Explicitly checking and saving again sets both gateways as defaults.
+      await dualDefaultCheckbox.check();
+      assert.equal(await dualDefaultCheckbox.isChecked(), true);
       await page.getByTestId('dual-save-btn').click();
       await page.getByTestId('provider-default-badge-magpie-codex').waitFor();
       await page.getByTestId('provider-default-badge-magpie-claude').waitFor();

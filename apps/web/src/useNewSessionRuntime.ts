@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   nativeProviderId,
+  providerAllowsAgent,
   resolveInheritedPermissionMode,
   type Agent,
   type Session,
@@ -89,8 +90,9 @@ export function useNewSessionRuntime({
   const compatibleProviders = supportedWireApis?.length
     ? (providersQuery.data ?? []).filter(
         (profile) =>
-          profile.mode === 'native' ||
-          (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi)),
+          (profile.mode === 'native' ||
+            (profile.wireApi !== undefined && supportedWireApis.includes(profile.wireApi))) &&
+          providerAllowsAgent(profile, agent || undefined),
       )
     : [];
   const defaultCompatibleProvider = useMemo(() => {
