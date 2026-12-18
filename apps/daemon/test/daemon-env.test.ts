@@ -219,6 +219,15 @@ test('buildDaemonLaunchEnv honours PIER_RUNTIME_CONFIG pointing elsewhere', () =
   assert.equal(env.CLAUDE_CONFIG_DIR, undefined);
 });
 
+test('buildDaemonLaunchEnv tolerates a corrupt runtimes.json so interrupted-upgrade recovery can spawn', () => {
+  const state = tempDir();
+  const parentProfile = tempDir();
+  writeFileSync(join(state, 'runtimes.json'), 'broken');
+  const env = buildDaemonLaunchEnv(baseEnv({ CLAUDE_CONFIG_DIR: parentProfile }), state);
+  assert.equal(env.CLAUDE_CONFIG_DIR, undefined);
+  assert.equal(env.CLAUDE_CODE_SESSION_ID, undefined);
+});
+
 function stubBinding(
   source: string,
   agent: Binding['adapter']['agent'],

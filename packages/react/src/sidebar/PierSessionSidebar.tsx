@@ -198,7 +198,9 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     [locale, providerLabels, selected, handleSelectSession, renderSessionExtra, sessionMenuItems],
   );
 
-  const rowHost = host?.getSnapshot().pluginIds.length ? host : undefined;
+  const hostSnapshot = host?.getSnapshot();
+  const rowHost = hostSnapshot?.pluginIds.length ? host : undefined;
+  const hostVersion = hostSnapshot?.version;
   const canDismissAttention = Boolean(onDismissAttention);
   const canArchive = allowArchive && Boolean(onArchiveSession);
   const rows: RowContext = useMemo<RowContext>(
@@ -214,9 +216,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       onArchiveSession: canArchive ? handleArchiveSession : undefined,
       archivingIds,
     }),
+    // hostVersion tracks explicit plugin host.invalidate() calls (plugin load,
+    // Matters workspace refresh) without changing on SSE session activity patches.
     [
       rowProps,
       rowHost,
+      hostVersion,
       rowMenuApi,
       attentionSet,
       triage,

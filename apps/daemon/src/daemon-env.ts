@@ -166,9 +166,10 @@ export function runtimeConfigPathForState(stateDir: string, env: NodeJS.ProcessE
 }
 
 /**
- * Read runtimes.json for collision analysis. A missing manifest is the common
- * default and yields no explicit dirs; an unreadable/invalid manifest is
- * propagated because `pier serve` treats it as a loud startup error too.
+ * Read runtimes.json for collision analysis. A missing or syntactically
+ * corrupt manifest yields no explicit dirs here: `daemon-handoff` sanitizes
+ * env before interrupted-upgrade rollback restores a torn `runtimes.json`, and
+ * `pier serve` remains the single authoritative validator of `runtimes.json`.
  */
 export function readManifestEntriesForEnv(stateDir: string, env: NodeJS.ProcessEnv): unknown[] {
   const file = runtimeConfigPathForState(stateDir, env);
@@ -179,8 +180,13 @@ export function readManifestEntriesForEnv(stateDir: string, env: NodeJS.ProcessE
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
-  const parsed: unknown = JSON.parse(raw);
-  return Array.isArray(parsed) ? parsed : [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    if (error instanceof SyntaxError) return [];
+    throw error;
+  }
 }
 
 /** Convenience wrapper: sanitize the full parent environment for one launch. */
