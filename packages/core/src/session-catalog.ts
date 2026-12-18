@@ -1,5 +1,6 @@
 import {
   PierError,
+  normalizeSourceIssueSeverity,
   type Adapter,
   type CatalogScan,
   type NativeSession,
@@ -63,11 +64,13 @@ export async function localSessionCatalog(
       const sessions = await listSourceWithTimeout(
         adapter,
         ({ code, message, severity }) => {
+          const resolvedSeverity =
+            severity ?? (normalizeSourceIssueSeverity(code) === 'warning' ? 'warning' : undefined);
           issues.push({
             agent: adapter.agent,
             code,
             message,
-            ...(severity ? { severity } : {}),
+            ...(resolvedSeverity ? { severity: resolvedSeverity } : {}),
           });
         },
         scan,
@@ -97,13 +100,17 @@ export async function localSessionCatalog(
       list.issues.push(...issues);
     } else {
       const error: unknown = result.reason;
-      const severity = error instanceof PierError ? error.severity : undefined;
+      const code = error instanceof PierError ? error.code : 'source_unavailable';
+      const explicitSeverity = error instanceof PierError ? error.severity : undefined;
+      const resolvedSeverity =
+        explicitSeverity ??
+        (normalizeSourceIssueSeverity(code) === 'warning' ? 'warning' : undefined);
       list.issues.push({
         agent: sources[i][1].agent,
-        code: error instanceof PierError ? error.code : 'source_unavailable',
+        code,
         message:
           error instanceof PierError ? error.message : '无法读取此来源，请检查原生客户端和运行日志',
-        ...(severity ? { severity } : {}),
+        ...(resolvedSeverity ? { severity: resolvedSeverity } : {}),
       });
     }
   });
