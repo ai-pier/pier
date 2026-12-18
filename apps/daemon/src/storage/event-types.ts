@@ -81,6 +81,15 @@ export interface EventStorage {
     rows: { cwd: string; event: PierEvent }[],
   ): Promise<number>;
   stream(session: EventSessionScope, request: string, update: NativeStreamUpdate): Promise<void>;
+  brokerCursor(epoch: string): Promise<number>;
+  advanceBrokerCursor(epoch: string, seq: number): Promise<boolean>;
+  applyBrokerStream(
+    epoch: string,
+    seq: number,
+    session: EventSessionScope,
+    request: string,
+    update: NativeStreamUpdate,
+  ): Promise<boolean>;
   trackedScope(id: string): Promise<EventSessionScope | undefined>;
   requestCatalog(): Promise<number>;
   catalogWork(): Promise<CatalogWorkState>;
@@ -146,6 +155,15 @@ export type EventStoreInput =
         request: string,
         update: NativeStreamUpdate,
       ): MaybePromise<void>;
+      brokerCursor(epoch: string): MaybePromise<number>;
+      advanceBrokerCursor(epoch: string, seq: number): MaybePromise<boolean>;
+      applyBrokerStream(
+        epoch: string,
+        seq: number,
+        session: EventSessionScope,
+        request: string,
+        update: NativeStreamUpdate,
+      ): MaybePromise<boolean>;
       trackedScope(id: string): MaybePromise<EventSessionScope | undefined>;
       requestCatalog(): MaybePromise<number>;
       catalogWork(): MaybePromise<CatalogWorkState>;

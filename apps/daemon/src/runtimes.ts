@@ -2,7 +2,7 @@ import { runNpm } from './npm-command.ts';
 import { randomBytes } from 'node:crypto';
 import type { ExecFileOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { access, chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -55,6 +55,11 @@ export const builtinRuntimeAliases: Readonly<Record<string, string>> = {
 export interface RuntimeConfigEntry {
   module: string;
   options?: Record<string, unknown>;
+}
+
+export interface ResolvedRuntimeEntry extends RuntimeConfigEntry {
+  extension: RuntimeExtension;
+  identity: { id: string; label: string };
 }
 
 export interface RuntimeEntrySummary extends RuntimeConfigEntry {
@@ -115,15 +120,23 @@ async function writeRuntimeEntries(file: string, entries: readonly RuntimeConfig
   await rename(temp, file);
 }
 
-export async function importRuntimeExtension(modulePath: string): Promise<RuntimeExtension> {
+export async function importRuntimeExtension(
+  modulePath: string,
+  cacheBust?: string,
+): Promise<RuntimeExtension> {
   if (!isAbsolute(modulePath)) {
     throw new PierError('invalid_request', '运行时扩展模块路径必须是绝对路径。', 400);
   }
-  const { default: extension } = (await import(pathToFileURL(modulePath).href)) as {
+  const baseUrl = pathToFileURL(modulePath).href;
+  const url = cacheBust ? `${baseUrl}?v=${encodeURIComponent(cacheBust)}` : baseUrl;
+  const { default: extension } = (await import(url)) as {
     default?: RuntimeExtension;
   };
   if (
     extension?.protocolVersion !== runtimeProtocolVersion ||
+    (extension.hosting !== undefined &&
+      extension.hosting !== 'broker' &&
+      extension.hosting !== 'in-process') ||
     typeof extension.id !== 'string' ||
     !agentIdPattern.test(extension.id) ||
     typeof extension.label !== 'string' ||
@@ -622,33 +635,59 @@ export async function removeRuntimeEntry(
   return { file, removed: target, remaining: kept.length, restartRequired: true };
 }
 
-export async function loadRuntimes(
+export async function resolveRuntimeEntries(
   state: string,
   env: NodeJS.ProcessEnv,
-  sessionMcp: (identity: string) => SessionMcpProvider,
-  sessionProviders?: (identity: string) => SessionProviderResolver,
-  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
-): Promise<Binding[]> {
+  options?: { bypassModuleCache?: boolean },
+): Promise<ResolvedRuntimeEntry[]> {
   const file = runtimesFile(state, env);
   const config = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (!env.PIER_RUNTIME_CONFIG && error.code === 'ENOENT') return '[]';
     throw error;
   });
   const entries = configSchema.parse(JSON.parse(config));
-  const bindings: Binding[] = [];
+  const resolved: ResolvedRuntimeEntry[] = [];
   const agentIds = new Set<string>();
+  for (const entry of entries) {
+    let cacheBust: string | undefined;
+    if (options?.bypassModuleCache) {
+      const info = await stat(entry.module);
+      cacheBust = `${info.mtimeMs}-${info.size}`;
+    }
+    const extension = await importRuntimeExtension(entry.module, cacheBust);
+    const identity = resolveRuntimeIdentity(extension, entry.options);
+    if (agentIds.has(identity.id)) throw new Error('Duplicate runtime extension: ' + identity.id);
+    agentIds.add(identity.id);
+    resolved.push({ ...entry, extension, identity });
+  }
+  return resolved;
+}
+
+export function splitRuntimeEntries(entries: readonly ResolvedRuntimeEntry[]) {
+  return {
+    broker: entries.filter(({ extension }) => extension.hosting === 'broker'),
+    inProcess: entries.filter(({ extension }) => extension.hosting !== 'broker'),
+  };
+}
+
+export async function loadRuntimeBindings(
+  entries: readonly ResolvedRuntimeEntry[],
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+): Promise<Binding[]> {
+  const bindings: Binding[] = [];
   try {
-    for (const entry of entries) {
-      const extension = await importRuntimeExtension(entry.module);
-      const identity = resolveRuntimeIdentity(extension, entry.options);
-      if (agentIds.has(identity.id)) throw new Error('Duplicate runtime extension: ' + identity.id);
+    for (const { identity, extension, options } of entries) {
       const runtimeStateDir = join(state, 'runtimes', identity.id);
       await mkdir(runtimeStateDir, { recursive: true, mode: 0o700 });
       await chmod(runtimeStateDir, 0o700).catch(() => {});
       const binding = await extension.create({
         env: Object.freeze({ ...env }),
         stateDir: runtimeStateDir,
-        options: Object.freeze(entry.options ?? {}),
+        options: Object.freeze(options ?? {}),
         sessionMcp: (source) => sessionMcp(identity.id + ':' + source),
         ...(quotaScope && {
           quotaScope: (source: string, accountIdentity?: string) =>
@@ -667,7 +706,6 @@ export async function loadRuntimes(
         )
       )
         throw new Error('Runtime adapter does not match its registration: ' + identity.id);
-      agentIds.add(identity.id);
     }
     return bindings;
   } catch (error) {
@@ -677,9 +715,27 @@ export async function loadRuntimes(
 }
 
 export {
+  loadRuntimeBindingsResilient,
   loadRuntimesResilient,
+  resolveRuntimeEntriesResilient,
   runtimeFailuresToIssues,
   formatRuntimeRemediationHint,
   syntheticRuntimeAgent,
 } from './runtime-load.ts';
-export type { RuntimeLoadFailure, RuntimeLoadStage, ResilientRuntimeLoad } from './runtime-load.ts';
+export type {
+  RuntimeLoadFailure,
+  RuntimeLoadStage,
+  ResilientRuntimeLoad,
+  ResilientRuntimeResolution,
+} from './runtime-load.ts';
+
+export async function loadRuntimes(
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+): Promise<Binding[]> {
+  const { inProcess } = splitRuntimeEntries(await resolveRuntimeEntries(state, env));
+  return loadRuntimeBindings(inProcess, state, env, sessionMcp, sessionProviders, quotaScope);
+}

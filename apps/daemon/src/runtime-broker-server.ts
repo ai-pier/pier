@@ -1,0 +1,852 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  fstatSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
+import { text } from 'node:stream/consumers';
+import {
+  nativeIdPattern,
+  PierError,
+  type Adapter,
+  type LocalQuotaScope,
+  type NativeSession,
+  type NativeStreamUpdate,
+  type Receipt,
+  type ResolvedProvider,
+  type SessionMcpProvider,
+  type SessionProviderResolver,
+} from '@ai-pier/core';
+import { runtimeSourcePrefix, type Binding } from '@ai-pier/core/service';
+import { prepareDaemonDirectory } from './daemon-control.ts';
+import { QuotaStore } from './quota-store.ts';
+import {
+  loadRuntimeBindings,
+  resolveRuntimeEntriesResilient,
+  splitRuntimeEntries,
+  type ResolvedRuntimeEntry,
+} from './runtimes.ts';
+import { normalizeSendFailure } from './storage/journal-logic.ts';
+import { explicitSessionProvider } from './storage/session-provider-provenance.ts';
+import {
+  adapterMethods,
+  BrokerPeer,
+  brokerRuntimeEnv,
+  brokerRuntimeEnvDigest,
+  brokerRuntimeEnvKeys,
+  encodeBrokerImage,
+  runtimeBrokerCommand,
+  runtimeBrokerPaths,
+  runtimeBrokerProtocolVersion,
+  serializePierError,
+  writeMethods,
+  type BrokerAttachment,
+  type BrokerBinding,
+  type BrokerBindingMutation,
+  type BrokerCall,
+  type BrokerCallResult,
+  type BrokerEventEnvelope,
+  type BrokerExpectedRuntime,
+  type BrokerHost,
+  type BrokerOperationRecord,
+  type BrokerStatus,
+} from './runtime-broker-protocol.ts';
+
+type Options = { stateDir: string; env?: NodeJS.ProcessEnv };
+type Hosted = {
+  binding: Binding;
+  descriptor: BrokerBinding;
+  syncedCapabilities?: string;
+  prefix: string;
+  fingerprint: ReturnType<typeof fingerprint>;
+  touched: boolean;
+  reachable: boolean;
+  createBlocked: boolean;
+  unobserve?: () => void;
+  observing?: Promise<void>;
+};
+
+function fingerprint(
+  entry: ResolvedRuntimeEntry,
+  runtimeEnv: Record<string, string>,
+  runtimeEnvDigest: string,
+) {
+  const { mtimeMs, size } = statSync(entry.module);
+  return {
+    module: entry.module,
+    mtimeMs,
+    size,
+    optionsJson: JSON.stringify(entry.options ?? {}),
+    runtimeEnvJson: JSON.stringify(runtimeEnv),
+    runtimeEnvDigest,
+  };
+}
+
+function capabilitiesKey(descriptor: BrokerBinding) {
+  return JSON.stringify({ adapter: descriptor.adapter, methods: descriptor.methods });
+}
+
+function describe(
+  { source, label, identityNamespace, adapter }: Binding,
+  mcpSources: string[],
+): BrokerBinding {
+  const {
+    agent,
+    quotaCapabilities,
+    supportsTurnDelivery,
+    supportedWireApis,
+    forkRequiresPrompt,
+    supportsImageInput,
+  } = adapter;
+  const legacy = adapter as Adapter & { supportsDialogueMcp?: boolean };
+  return {
+    source,
+    label,
+    identityNamespace,
+    mcpSources,
+    adapter: {
+      agent,
+      quotaCapabilities,
+      supportsTurnDelivery,
+      supportedWireApis,
+      forkRequiresPrompt,
+      supportsImageInput,
+      supportsPierMcp: adapter.supportsPierMcp ?? legacy.supportsDialogueMcp,
+    },
+    methods: adapterMethods.filter((name) => typeof adapter[name] === 'function'),
+  };
+}
+
+function isExpendableEvent(event: BrokerEventEnvelope) {
+  return event.type === 'stream_update'
+    ? event.update.type === 'delta'
+    : !!event.change.liveText && !event.change.transition;
+}
+
+function isDurableEvent(event: BrokerEventEnvelope) {
+  return event.type === 'stream_update' ? event.update.type !== 'delta' : !!event.change.transition;
+}
+
+// Only text deltas are expendable. Receipts and binding changes have independent ACKs.
+function eventBuffer() {
+  const frames: { event: BrokerEventEnvelope; bytes: number }[] = [];
+  let bytes = 0;
+  function remove(index: number) {
+    bytes -= frames.splice(index, 1)[0].bytes;
+  }
+  return {
+    push(event: BrokerEventEnvelope) {
+      const size = Buffer.byteLength(JSON.stringify(event));
+      frames.push({ event, bytes: size });
+      bytes += size;
+      while (frames.length > 8000 || bytes > 32 * 1024 * 1024) {
+        const index = frames.findIndex(({ event }) => isExpendableEvent(event));
+        if (index < 0) break;
+        remove(index);
+      }
+    },
+    acknowledge(seq: number) {
+      while (frames.length && frames[0].event.seq <= seq) remove(0);
+    },
+    durableCount: () => frames.filter(({ event }) => isDurableEvent(event)).length,
+    replay: () => frames.map(({ event }) => event),
+  };
+}
+
+async function startBroker({ stateDir, env = process.env }: Options) {
+  prepareDaemonDirectory(stateDir);
+  const paths = runtimeBrokerPaths(stateDir);
+  const control = new DatabaseSync(paths.lockFile, { timeout: 0 });
+  try {
+    control.exec('BEGIN IMMEDIATE');
+  } catch (error) {
+    control.close();
+    throw error;
+  }
+
+  const epoch = randomUUID();
+  const meta = {
+    pid: process.pid,
+    epoch,
+    socketPath: paths.socketPath,
+    startedAt: new Date().toISOString(),
+  };
+  const log = (event: string) =>
+    appendFileSync(paths.logFile, JSON.stringify({ ...meta, event }) + '\n', { mode: 0o600 });
+  const hosted = new Map<string, Hosted>();
+  const peers = new Set<BrokerPeer>();
+  let client: BrokerPeer | undefined;
+  let attaching: BrokerPeer | undefined;
+  let closing = false;
+  let changed = false;
+  let idleTimer: NodeJS.Timeout | undefined;
+  const idleMs = Number(env.PIER_RUNTIME_BROKER_IDLE_MS ?? 300000);
+  const calls = new AsyncLocalStorage<
+    Pick<BrokerCall, 'scope' | 'mcpServers' | 'scopedMcpServers' | 'mcpCeiling'>
+  >();
+  const events = eventBuffer();
+  let seq = 0;
+  let bindingSeq = 0;
+  const mutations: BrokerBindingMutation[] = [];
+  const operations = new Map<string, BrokerOperationRecord>();
+  const acknowledged = new Set<string>();
+  const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
+  let currentRuntimeEnv = brokerRuntimeEnv(env);
+  let currentRuntimeEnvDigest = brokerRuntimeEnvDigest(env);
+  function effectiveEnv(override: Record<string, string>): NodeJS.ProcessEnv {
+    const merged: NodeJS.ProcessEnv = { ...env };
+    for (const key of brokerRuntimeEnvKeys) {
+      if (Object.hasOwn(override, key)) merged[key] = override[key];
+      else delete merged[key];
+    }
+    return merged;
+  }
+  const quotaStore = new QuotaStore(stateDir);
+  let host: BrokerHost;
+  let mcpAccess: Map<string, 'read' | 'read-write'>;
+  let sessionProviders: Map<string, string>;
+  let sessionProviderScopes: Map<string, LocalQuotaScope>;
+
+  function emit(event: BrokerEventEnvelope) {
+    events.push(event);
+    client?.send({ method: 'broker.event', event });
+    if (!client && event.type === 'native_change' && !event.change.liveText) void scheduleIdle();
+  }
+
+  function mirror(mutation: BrokerBindingMutation) {
+    const key = mutation.source + '\0' + mutation.nativeId;
+    if (mutation.type === 'mcp.remember') mcpAccess.set(key, mutation.access);
+    else {
+      sessionProviders.set(key, explicitSessionProvider(mutation.providerId));
+      if (mutation.scope) sessionProviderScopes.set(key, { ...mutation.scope });
+      else sessionProviderScopes.delete(key);
+    }
+  }
+  function syncHost(snapshot: BrokerHost) {
+    host = snapshot;
+    mcpAccess = new Map(host.mcpAccess);
+    sessionProviders = new Map(host.sessionProviders);
+    sessionProviderScopes = new Map(
+      (host.sessionProviderScopes ?? []).map(([k, v]) => [k, { ...v }]),
+    );
+    for (const mutation of mutations) mirror(mutation);
+  }
+  function remember(mutation: BrokerBindingMutation) {
+    mirror(mutation);
+    mutations.push(mutation);
+    client?.send({ method: 'broker.binding', mutation });
+  }
+
+  function mcp(source: string): SessionMcpProvider {
+    return {
+      access: (id) => mcpAccess.get(source + '\0' + id),
+      servers(access, provided) {
+        const call = calls.getStore();
+        const targetNativeId = provided?.nativeId ?? call?.scope?.nativeId;
+        if (targetNativeId) {
+          const scoped = call?.scopedMcpServers?.[source]?.[targetNativeId]?.[access];
+          if (scoped) return scoped;
+        }
+        const servers = call?.mcpServers?.[source]?.[access];
+        if (!servers) throw new PierError('pier_mcp_unavailable', '缺少本次调用的 MCP 授权。', 409);
+        return servers;
+      },
+      remember(nativeId, access, scope) {
+        const call = calls.getStore();
+        remember({
+          seq: ++bindingSeq,
+          type: 'mcp.remember',
+          source,
+          nativeId,
+          access: call?.mcpCeiling === 'read' ? 'read' : access,
+          scope: call?.scope ?? scope,
+        });
+      },
+    };
+  }
+
+  const hostWaiters = new Set<{
+    resolve(peer: BrokerPeer): void;
+    reject(error: Error): void;
+    timer: NodeJS.Timeout;
+  }>();
+  async function providerHost() {
+    // A new host call may start during the handoff. Never retry a call already sent.
+    if (closing) throw new PierError('provider_unavailable', '提供商服务已断开。', 503);
+    const active = client ?? attaching;
+    if (active) return active;
+    return new Promise<BrokerPeer>((resolve, reject) => {
+      const waiter = {
+        resolve(peer: BrokerPeer) {
+          clearTimeout(waiter.timer);
+          hostWaiters.delete(waiter);
+          resolve(peer);
+        },
+        reject(error: Error) {
+          clearTimeout(waiter.timer);
+          hostWaiters.delete(waiter);
+          reject(error);
+        },
+        timer: setTimeout(() => {
+          hostWaiters.delete(waiter);
+          reject(new PierError('provider_unavailable', '等待宿主重连超时。', 503));
+        }, 15_000),
+      };
+      waiter.timer.unref();
+      hostWaiters.add(waiter);
+    });
+  }
+  function providers(source: string): SessionProviderResolver {
+    return {
+      assigned: (id) => sessionProviders.get(source + '\0' + id),
+      scope: (id) => {
+        const found = sessionProviderScopes.get(source + '\0' + id);
+        return found ? { ...found } : undefined;
+      },
+      remember(nativeId, providerId, scope) {
+        remember({
+          seq: ++bindingSeq,
+          type: 'provider.remember',
+          source,
+          nativeId,
+          providerId,
+          ...(scope && { scope }),
+        });
+      },
+      list(filter) {
+        return host.providerProfiles.filter(
+          (p) =>
+            p.mode === 'native' ||
+            ((!filter?.agent || !p.agents?.length || p.agents.includes(filter.agent)) &&
+              (!filter?.wireApis?.length ||
+                filter.wireApis.some((api) => host.compatibleProviders[api].includes(p.id)))),
+        );
+      },
+      models: async (providerId, options) =>
+        (await providerHost()).request({ method: 'host.providers.models', providerId, options }),
+      async resolve(providerId, wireApis) {
+        const peer = await providerHost();
+        const { releaseId, ...resolved } = await peer.request<
+          ResolvedProvider & { releaseId?: string }
+        >({ method: 'host.providers.resolve', providerId, wireApis });
+        if (releaseId)
+          resolved.release = async () => {
+            if (client === peer || attaching === peer)
+              await peer.request({ method: 'host.providers.release', releaseId });
+          };
+        return resolved;
+      },
+    };
+  }
+
+  function startObserving(agent: string, runtime: Hosted) {
+    const observe = runtime.binding.adapter.observe;
+    if (!observe || runtime.unobserve || runtime.observing || closing) return;
+    runtime.observing = Promise.resolve()
+      .then(() =>
+        observe.call(runtime.binding.adapter, (change) => {
+          runtime.touched = true;
+          if (nativeIdPattern.test(change.nativeId))
+            emit({
+              type: 'native_change',
+              epoch,
+              seq: ++seq,
+              agent,
+              sessionId: runtime.prefix + '.' + change.nativeId,
+              change,
+            });
+        }),
+      )
+      .then(
+        (stop) => {
+          if (closing) stop?.();
+          else runtime.unobserve = stop;
+        },
+        () => {
+          log('observe_failed');
+        },
+      )
+      .finally(() => {
+        runtime.observing = undefined;
+      });
+  }
+
+  async function load(
+    attachRuntimeEnv?: Record<string, string>,
+    expectedRuntimes?: BrokerExpectedRuntime[],
+    attachRuntimeEnvDigest?: string,
+  ) {
+    if (attachRuntimeEnv !== undefined) currentRuntimeEnv = { ...attachRuntimeEnv };
+    if (attachRuntimeEnvDigest !== undefined) currentRuntimeEnvDigest = attachRuntimeEnvDigest;
+    const loadEnv = effectiveEnv(currentRuntimeEnv);
+    const { broker } = splitRuntimeEntries(
+      (await resolveRuntimeEntriesResilient(stateDir, loadEnv, { bypassModuleCache: true }))
+        .entries,
+    );
+    changed = false;
+    const descriptors: BrokerBinding[] = [];
+    for (const [id, loaded] of hosted) {
+      if (!broker.some((entry) => entry.identity.id === id)) {
+        changed = true;
+        loaded.createBlocked = true;
+      }
+    }
+    for (const entry of broker) {
+      const agent = entry.identity.id;
+      const current = fingerprint(entry, currentRuntimeEnv, currentRuntimeEnvDigest);
+      const loaded = hosted.get(agent);
+      if (loaded) {
+        const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
+        if (!same) changed = true;
+        loaded.createBlocked =
+          loaded.fingerprint.module !== current.module ||
+          loaded.fingerprint.optionsJson !== current.optionsJson ||
+          loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson ||
+          loaded.fingerprint.runtimeEnvDigest !== current.runtimeEnvDigest;
+        loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
+        loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
+        startObserving(agent, loaded);
+        descriptors.push(loaded.descriptor);
+        continue;
+      }
+      const sources = new Set<string>();
+      const [binding] = await loadRuntimeBindings(
+        [entry],
+        stateDir,
+        loadEnv,
+        (source) => {
+          sources.add(source);
+          return mcp(source);
+        },
+        providers,
+        (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
+      );
+      const descriptor = describe(binding, [...sources]);
+      const prefix = runtimeSourcePrefix(binding.identityNamespace ?? agent, binding.source);
+      const runtime: Hosted = {
+        binding,
+        descriptor,
+        syncedCapabilities: capabilitiesKey(descriptor),
+        prefix,
+        fingerprint: current,
+        touched: false,
+        reachable: false,
+        createBlocked: false,
+      };
+      hosted.set(agent, runtime);
+      startObserving(agent, runtime);
+      descriptors.push(descriptor);
+    }
+    if (expectedRuntimes) {
+      for (const expected of expectedRuntimes) {
+        const loaded = hosted.get(expected.id);
+        if (
+          !loaded ||
+          loaded.fingerprint.module !== expected.module ||
+          loaded.fingerprint.mtimeMs !== expected.mtimeMs ||
+          loaded.fingerprint.size !== expected.size ||
+          loaded.fingerprint.optionsJson !== expected.optionsJson
+        ) {
+          changed = true;
+        }
+      }
+      for (const id of hosted.keys()) {
+        if (!expectedRuntimes.some((expected) => expected.id === id)) changed = true;
+      }
+    }
+    return descriptors;
+  }
+
+  async function invoke(runtime: Hosted, call: BrokerCall): Promise<BrokerCallResult> {
+    const { method, agent, operationId } = call;
+    const { adapter } = runtime.binding;
+    const args = call.args.map((value) => (value === null ? undefined : value));
+    const issues: NonNullable<BrokerCallResult['issues']> = [];
+    if (method === 'list' && call.reportIssues)
+      args[0] = (error: PierError) => issues.push(serializePierError(error));
+    if (operationId && (method === 'send' || method === 'create' || method === 'fork')) {
+      const cwd =
+        call.cwd ??
+        (method === 'create' ? String(args[0]) : (await adapter.lookup(String(args[0]))).cwd);
+      const onStream = (nativeId: string, update: NativeStreamUpdate) => {
+        if (!nativeIdPattern.test(nativeId))
+          throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+        const session = { id: runtime.prefix + '.' + nativeId, cwd, agent };
+        emit({ type: 'stream_update', epoch, seq: ++seq, session, request: operationId, update });
+      };
+      const index = method === 'fork' ? 1 : 4;
+      args[index] = {
+        ...(args[index] as object),
+        requestId: operationId,
+        onStream:
+          method === 'send'
+            ? (update: NativeStreamUpdate) => onStream(String(args[0]), update)
+            : onStream,
+      };
+    }
+    const value = await Reflect.apply(adapter[method]!, adapter, args);
+    const result: BrokerCallResult = {
+      value: method === 'readImage' ? encodeBrokerImage(value) : value,
+    };
+    if (issues.length) result.issues = issues;
+
+    // Synchronous v1 accessors may use the runtime's own store or a different profile name.
+    const sessions: NativeSession[] =
+      method === 'list'
+        ? value
+        : method === 'lookup' || method === 'locate'
+          ? [value]
+          : method === 'read'
+            ? [value.session]
+            : method === 'readObserved'
+              ? [value.detail.session]
+              : [];
+    const legacy = adapter as Adapter & { dialogueMcpAccess?: Adapter['pierMcpAccess'] };
+    if (
+      sessions.length &&
+      (adapter.pierMcpAccess || legacy.dialogueMcpAccess || adapter.sessionProvider)
+    ) {
+      result.bindings = sessions.map(({ nativeId }) => ({
+        nativeId,
+        access: adapter.pierMcpAccess?.(nativeId) ?? legacy.dialogueMcpAccess?.(nativeId),
+        provider: adapter.sessionProvider?.(nativeId),
+      }));
+    }
+    const latest = describe(runtime.binding, runtime.descriptor.mcpSources);
+    runtime.descriptor = latest;
+    const latestKey = capabilitiesKey(latest);
+    if (latestKey !== runtime.syncedCapabilities) {
+      runtime.syncedCapabilities = latestKey;
+      result.capabilities = { adapter: latest.adapter, methods: latest.methods };
+    }
+    return result;
+  }
+
+  async function execute(call: BrokerCall) {
+    const runtime = hosted.get(call.agent);
+    if (!runtime || typeof runtime.binding.adapter[call.method] !== 'function')
+      throw new PierError('runtime_unavailable', '此运行时不支持该操作。', 409);
+    const { method, operationId } = call;
+    if ((method === 'create' || method === 'fork') && runtime.createBlocked)
+      throw new PierError(
+        'runtime_reload_required',
+        '该运行时的环境或配置已变更，需等待活跃会话结束并重载后再新建或派生会话。',
+        409,
+      );
+    if (writeMethods.has(method)) runtime.touched = true;
+    const { scope, mcpServers, scopedMcpServers, mcpCeiling } = call;
+    const invokeAdapter = () =>
+      calls.run({ scope, mcpServers, scopedMcpServers, mcpCeiling }, () => invoke(runtime, call));
+    if (!operationId || !writeMethods.has(method)) return invokeAdapter();
+    const prior = operations.get(operationId);
+    if (prior || acknowledged.has(operationId)) {
+      if (prior?.state === 'completed') return { value: prior.receipt };
+      if (prior && prior.state !== 'in_flight')
+        throw new PierError(prior.error.code, prior.error.message, prior.error.status);
+      throw new PierError('delivery_unknown', '此操作已经登记，请查询原回执。', 409);
+    }
+    operations.set(operationId, { requestId: operationId, state: 'in_flight' });
+    function settle(operation: BrokerOperationRecord) {
+      operations.set(operation.requestId, operation);
+      client?.send({ method: 'broker.operation', operation });
+    }
+    try {
+      const result = await invokeAdapter();
+      const nativeId = String(call.args[0]);
+      let receipt: Receipt;
+      if (method === 'create' || method === 'fork' || method === 'send') {
+        const raw = result.value as Receipt;
+        if (
+          !raw?.nativeId ||
+          !nativeIdPattern.test(raw.nativeId) ||
+          (method === 'send' && raw.nativeId !== nativeId)
+        )
+          throw new PierError('delivery_unknown', '原生回执未对应有效会话。', 502);
+        receipt =
+          method === 'send' ? raw : { ...raw, sessionId: runtime.prefix + '.' + raw.nativeId };
+      } else {
+        receipt =
+          method === 'interrupt' ? { nativeId, turnId: String(call.args[1]) } : { nativeId };
+      }
+      settle({ requestId: operationId, state: 'completed', receipt });
+      return result;
+    } catch (cause) {
+      const error = normalizeSendFailure(cause);
+      settle({
+        requestId: operationId,
+        state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',
+        error: serializePierError(error),
+      });
+      throw error;
+    }
+  }
+
+  async function status(onlyTouched = false): Promise<BrokerStatus> {
+    const targets = [...hosted.values()].filter((runtime) => !onlyTouched || runtime.touched);
+    const settled = await Promise.allSettled(
+      targets.map(async (runtime) => {
+        let hadIssue = false;
+        const list = await runtime.binding.adapter.list((error) => {
+          if (error.code !== 'source_identity_conflict') hadIssue = true;
+        }, 'indexed');
+        return { list, hadIssue };
+      }),
+    );
+    const sessions: NativeSession[] = [];
+    let unknownRuntimes = 0;
+    for (const [index, outcome] of settled.entries()) {
+      const runtime = targets[index];
+      if (outcome.status === 'fulfilled') {
+        runtime.reachable = true;
+        sessions.push(...outcome.value.list);
+        if (outcome.value.hadIssue && runtime.touched) unknownRuntimes++;
+      } else {
+        log('status_list_failed');
+        if (runtime.touched || runtime.reachable) unknownRuntimes++;
+      }
+    }
+    const states = sessions.map((s) => s.activity?.state);
+    const pendingApprovals = states.filter((s) => s === 'waiting-approval').length;
+    const pendingQuestions = states.filter((s) => s === 'waiting-input').length;
+    const activeSessions =
+      states.filter((s) => s === 'running').length + pendingApprovals + pendingQuestions;
+    const activeOperations = [...operations.values()].filter(
+      (op) => op.state === 'in_flight',
+    ).length;
+    const unackedDurableEvents = events.durableCount();
+    const busy = activeSessions > 0 || unknownRuntimes > 0 || pending();
+    return {
+      ...meta,
+      running: true,
+      agents: [...hosted.keys()],
+      activeOperations,
+      unsettledReceipts: operations.size - activeOperations,
+      activeSessions,
+      unknownRuntimes,
+      unackedDurableEvents,
+      pendingApprovals,
+      pendingQuestions,
+      pendingUpgrade: changed && busy,
+      reloadRecommended: changed && !busy,
+    };
+  }
+
+  async function probeStatus(timeoutMs: number): Promise<BrokerStatus | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        status().catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let checkingActivity = false;
+  async function scheduleIdle(expired = false) {
+    clearTimeout(idleTimer);
+    if (closing || peers.size || pending() || checkingActivity) return;
+    checkingActivity = true;
+    let idle = false;
+    try {
+      const current = await status(true);
+      idle = current.activeSessions === 0 && current.unknownRuntimes === 0;
+    } catch {
+      log('idle_check_failed');
+    } finally {
+      checkingActivity = false;
+    }
+    if (closing || peers.size || pending()) return;
+    if (idle && expired) return close();
+    // A source without observe() also needs a later activity check. Only a full
+    // interval following an idle observation can authorize shutdown.
+    idleTimer = setTimeout(() => void scheduleIdle(idle), idleMs);
+  }
+
+  const server = createServer((socket) => {
+    clearTimeout(idleTimer);
+    const peer = new BrokerPeer(socket, async (request) => {
+      if (closing) throw new PierError('runtime_unavailable', '运行时托管进程正在退出。', 503);
+      switch (request.method) {
+        case 'broker.status':
+          return status();
+        case 'broker.shutdown': {
+          if (!request.force) {
+            if (attaching || pending()) {
+              throw new PierError(
+                'runtime_busy',
+                '运行时仍有活跃会话、未确认事件或未完成操作，请先完成或使用 --force。',
+                409,
+              );
+            }
+            const current =
+              request.timeoutMs && request.timeoutMs > 0
+                ? await probeStatus(request.timeoutMs)
+                : await status();
+            if (!current || current.activeSessions || current.unknownRuntimes || pending()) {
+              throw new PierError(
+                'runtime_busy',
+                !current || current.unknownRuntimes
+                  ? '部分运行时状态暂不可确认，无法安全停止，请稍后重试或使用 --force。'
+                  : '运行时仍有活跃会话或未确认操作，请先完成或使用 --force。',
+                409,
+              );
+            }
+          }
+          await close(peer);
+          return { stopped: true, pid: process.pid };
+        }
+        case 'broker.attach': {
+          if (request.version !== runtimeBrokerProtocolVersion)
+            throw new PierError('broker_version', '运行时托管协议版本不兼容。', 409);
+          if (client || attaching)
+            throw new PierError('broker_busy', '运行时已由其他 Pier 服务连接。', 409);
+          attaching = peer;
+          try {
+            syncHost(request.host);
+            const bindings = await load(
+              request.host.runtimeEnv,
+              request.host.expectedRuntimes,
+              request.host.runtimeEnvDigest,
+            );
+            if (socket.destroyed || closing) return;
+            client = peer;
+            for (const waiter of [...hostWaiters]) waiter.resolve(peer);
+            return {
+              epoch,
+              bindings,
+              bindingMutations: [...mutations],
+              activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),
+              settledOperations: [...operations.values()].filter((op) => op.state !== 'in_flight'),
+              replayEvents: events.replay(),
+              pendingUpgrade: changed,
+              reloadRecommended: false,
+            } satisfies BrokerAttachment;
+          } finally {
+            attaching = undefined;
+          }
+        }
+      }
+      if (client !== peer) throw new PierError('broker_detached', '未连接运行时托管进程。', 409);
+      switch (request.method) {
+        case 'broker.call':
+          return execute(request.call);
+        case 'broker.syncHost':
+          return syncHost(request.host);
+        case 'broker.detach':
+          client = undefined;
+          return;
+        case 'broker.ack': {
+          if (request.epoch !== epoch) throw new PierError('broker_epoch', '托管进程已变化。', 409);
+          if (request.seq) events.acknowledge(request.seq);
+          if (request.bindingSeq)
+            while (mutations.length && mutations[0].seq <= request.bindingSeq) mutations.shift();
+          for (const id of request.operations ?? []) {
+            const op = operations.get(id);
+            if (op && op.state !== 'in_flight') {
+              operations.delete(id);
+              acknowledged.add(id);
+            }
+          }
+          return;
+        }
+        default:
+          throw new PierError('invalid_request', '无效的托管请求。', 400);
+      }
+    });
+    peers.add(peer);
+    socket.on('close', () => {
+      if (client === peer) client = undefined;
+      peers.delete(peer);
+      void scheduleIdle();
+    });
+  });
+
+  async function close(caller?: BrokerPeer) {
+    if (closing) return;
+    closing = true;
+    clearTimeout(idleTimer);
+    for (const waiter of [...hostWaiters])
+      waiter.reject(new PierError('provider_unavailable', '运行时托管进程正在退出。', 503));
+    server.close();
+    for (const peer of peers) if (peer !== caller) peer.disconnect();
+    const closed = await Promise.allSettled(
+      [...hosted.values()].map(async ({ binding, unobserve }) => {
+        unobserve?.();
+        await binding.adapter.close?.();
+      }),
+    );
+    log(closed.some((result) => result.status === 'rejected') ? 'close_failed' : 'stopped');
+    for (const path of [paths.pidFile, paths.metaFile, paths.socketPath])
+      rmSync(path, { force: true });
+    quotaStore.close();
+    control.close();
+    if (caller) setImmediate(() => caller.disconnect());
+  }
+
+  try {
+    rmSync(paths.socketPath, { force: true });
+    server.listen(paths.socketPath);
+    await once(server, 'listening');
+    chmodSync(paths.socketPath, 0o600);
+    writeFileSync(paths.pidFile, String(process.pid) + '\n', { mode: 0o600 });
+    writeFileSync(paths.metaFile, JSON.stringify(meta), { mode: 0o600 });
+    log('started');
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => void close());
+    void scheduleIdle();
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+export async function runRuntimeBrokerHandoff(
+  entryScript: string,
+  options: Options,
+  execute: boolean,
+) {
+  const channel = fstatSync(3);
+  if (!channel.isSocket() && !channel.isFIFO()) throw new Error('缺少运行时托管结果通道。');
+  if (!execute) {
+    const executor = spawn(process.execPath, [entryScript, runtimeBrokerCommand, '--execute'], {
+      detached: true,
+      stdio: [4, 'ignore', 'ignore', 3],
+    });
+    await once(executor, 'spawn');
+    executor.unref();
+    return;
+  }
+  if (process.stdin.isTTY || (await text(process.stdin)) !== 'start')
+    throw new Error('未收到运行时托管交接确认。');
+  let result: { pid: number } | { error: string };
+  try {
+    await startBroker(options);
+    result = { pid: process.pid };
+  } catch (error) {
+    result = {
+      error:
+        error instanceof Error && 'errcode' in error && error.errcode === 5
+          ? '运行时托管进程已启动。'
+          : '启动运行时托管进程失败。',
+    };
+    process.exitCode = 1;
+  }
+  try {
+    writeFileSync(3, JSON.stringify(result));
+  } finally {
+    closeSync(3);
+  }
+}

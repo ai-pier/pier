@@ -1,9 +1,11 @@
+import { deliverClaimedOperation } from '../journal.ts';
+import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import {
   explicitSessionProvider,
   encodeSessionQuotaScope,
   decodeSessionQuotaScope,
 } from './session-provider-provenance.ts';
-import { SessionMcpCredentials } from './session-mcp-credentials.ts';
+import { SessionMcpCredentials, type SessionCredentialRecord } from './session-mcp-credentials.ts';
 import type {
   Operation,
   PierMcpAccess,
@@ -21,7 +23,6 @@ import {
   generateOpaqueToken,
   journalOperationChannel,
   mergeAttentionDismissals,
-  normalizeSendFailure,
   parseAttentionDismissals,
   removeAttentionDismissals,
   resolveRecalledEntry,
@@ -34,6 +35,11 @@ import type {
   JournalDispatchScope,
   JournalStorage,
   MaybePromise,
+  OperationOutcome,
+  PendingOperationSecurity,
+  PendingSessionCreated,
+  ReconciledOperationEvent,
+  RuntimeBindings,
   SessionProvidersHandle,
   SqlExecutor,
 } from './types.ts';
@@ -46,6 +52,11 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     return this.credentials;
   }
   private _token?: string;
+  private isActive?: (requestId: string) => boolean;
+  private readonly pendingCreatedListeners = new Set<() => void>();
+  private readonly operationReconciledListeners = new Set<
+    (event: ReconciledOperationEvent) => void
+  >();
   private readonly activeSessionLocks = new Set<string>();
   private readonly mcpCache = new Map<string, PierMcpAccess>();
   private readonly providerCache = new Map<string, string>();
@@ -144,20 +155,39 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
       );
   }
 
+  async runtimeBindings(): Promise<RuntimeBindings> {
+    return this.sessionCredentials.runtimeBindings(
+      this.mcpCache,
+      this.providerCache,
+      this.providerScopeCache,
+    );
+  }
+
+  async applyRuntimeBinding(mutation: BrokerBindingMutation): Promise<void> {
+    const { source, nativeId } = mutation;
+    if (mutation.type === 'provider.remember') {
+      await this.sessionProviders(source).remember(nativeId, mutation.providerId, mutation.scope);
+    } else if (!(await this.sessionCredentials.rememberBroker(mutation))) {
+      await this.rememberMcp(source, nativeId, mutation.access);
+    }
+  }
+
+  private rememberMcp(source: string, nativeId: string, access: PierMcpAccess) {
+    this.mcpCache.set(`${source}\0${nativeId}`, access);
+    return this.runner.query(
+      `INSERT INTO ${this.tables.sessionMcp} (source, native_id, access)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (source, native_id) DO UPDATE SET access = EXCLUDED.access`,
+      [source, nativeId, access],
+    );
+  }
+
   sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider {
     return this.sessionCredentials.wrap(source, {
       servers,
       access: (nativeId) => this.mcpCache.get(`${source}\0${nativeId}`),
       remember: (nativeId, access) => {
-        this.mcpCache.set(`${source}\0${nativeId}`, access);
-        this.trackWriteThrough(
-          this.runner.query(
-            `INSERT INTO ${this.tables.sessionMcp} (source, native_id, access)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (source, native_id) DO UPDATE SET access = EXCLUDED.access`,
-            [source, nativeId, access],
-          ),
-        );
+        this.trackWriteThrough(this.rememberMcp(source, nativeId, access));
       },
     });
   }
@@ -212,15 +242,160 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
   }
 
-  private async settleUnowned(session: string, executor: SqlExecutor = this.runner): Promise<void> {
-    const res = await executor.query<{ id: string }>(
-      `UPDATE ${this.tables.sends}
-          SET state = 'unknown', result = $1
-        WHERE session = $2 AND state = 'submitted'
-       RETURNING id`,
-      [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), session],
+  setActiveOperationProbe(probe: (requestId: string) => boolean) {
+    this.isActive = probe;
+  }
+
+  async savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity) {
+    const key = 'op-meta:' + requestId;
+    await this.runner.transaction(async (tx) => {
+      const existing = await tx.query<{ value: string }>(
+        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
+        [key],
+      );
+      const merged: PendingOperationSecurity = existing.rows.length
+        ? { ...(JSON.parse(existing.rows[0].value) as PendingOperationSecurity), ...meta }
+        : meta;
+      await tx.query(
+        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [key, JSON.stringify(merged)],
+      );
+    });
+  }
+
+  onPendingSessionCreated(listener: () => void): () => void {
+    this.pendingCreatedListeners.add(listener);
+    return () => {
+      this.pendingCreatedListeners.delete(listener);
+    };
+  }
+
+  onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
+    this.operationReconciledListeners.add(listener);
+    return () => {
+      this.operationReconciledListeners.delete(listener);
+    };
+  }
+
+  async listPendingSessionCreated(): Promise<PendingSessionCreated[]> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key LIKE 'op-created:%'`,
     );
-    for (const { id } of res.rows) {
+    const items: PendingSessionCreated[] = [];
+    for (const row of res.rows) {
+      try {
+        items.push(JSON.parse(row.value) as PendingSessionCreated);
+      } catch {
+        /* Ignore malformed leftover entry. */
+      }
+    }
+    return items;
+  }
+
+  async clearPendingSessionCreated(requestId: string): Promise<void> {
+    await this.runner.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+      'op-created:' + requestId,
+    ]);
+  }
+
+  async reconcileOperation(
+    requestId: string,
+    outcome: OperationOutcome,
+    options?: { notifyPendingCreated?: boolean },
+  ): Promise<boolean> {
+    let credential: SessionCredentialRecord | undefined;
+    let queuedCreated = false;
+    let reconciled:
+      | {
+          sessionId: string;
+          kind: Operation['kind'];
+          humanSend?: PendingOperationSecurity['humanSend'];
+        }
+      | undefined;
+    const changed = await this.runner.transaction(async (tx) => {
+      const result = outcome.state === 'completed' ? outcome.receipt : outcome.error;
+      const send = await tx.query<{ session: string; kind: Operation['kind'] }>(
+        `UPDATE ${this.tables.sends} SET state = $1, result = $2
+         WHERE id = $3 AND state IN ('submitted', 'unknown') AND state <> $1
+         RETURNING session, kind`,
+        [outcome.state, JSON.stringify(result), requestId],
+      );
+      if (!send.rows.length) return false;
+      reconciled = { sessionId: send.rows[0].session, kind: send.rows[0].kind };
+      const session = outcome.state === 'completed' ? outcome.receipt.sessionId : undefined;
+      credential = this.sessionCredentials.settlement(requestId, session);
+      if (credential) {
+        await tx.query(`UPDATE ${this.tables.journalSettings} SET value = $1 WHERE key = $2`, [
+          JSON.stringify(credential),
+          'mcp-session:' + requestId,
+        ]);
+      }
+      const pending =
+        outcome.state !== 'unknown'
+          ? await tx.query<{ value: string }>(
+              `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
+              ['op-meta:' + requestId],
+            )
+          : await tx.query<{ value: string }>(
+              `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
+              ['op-meta:' + requestId],
+            );
+      if (pending.rows.length) {
+        const meta: PendingOperationSecurity = JSON.parse(pending.rows[0].value);
+        reconciled.humanSend = meta.humanSend;
+        if (outcome.state === 'completed') {
+          if (session && meta.maxPermissionMode)
+            await this.lockPermission(tx, session, meta.maxPermissionMode);
+          if (meta.permissionMode)
+            await this.rememberPermission(tx, session ?? send.rows[0].session, meta.permissionMode);
+          if (session && meta.isolation)
+            await this.setSessionIsolation(session, meta.isolation, tx);
+          if (session && meta.sessionCreated) {
+            await tx.query(
+              `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
+               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+              [
+                'op-created:' + requestId,
+                JSON.stringify({ ...meta.sessionCreated, sessionId: session }),
+              ],
+            );
+            queuedCreated = true;
+          }
+        }
+      }
+      return true;
+    });
+    if (credential) this.sessionCredentials.index(credential);
+    if (queuedCreated && options?.notifyPendingCreated) {
+      for (const listener of [...this.pendingCreatedListeners]) listener();
+    }
+    if (changed && reconciled && options?.notifyPendingCreated) {
+      const event: ReconciledOperationEvent = {
+        requestId,
+        sessionId: reconciled.sessionId,
+        kind: reconciled.kind,
+        outcome,
+        ...(reconciled.humanSend && { humanSend: reconciled.humanSend }),
+      };
+      for (const listener of [...this.operationReconciledListeners]) listener(event);
+    }
+    return changed;
+  }
+
+  private async settleUnowned(session: string, executor: SqlExecutor): Promise<void> {
+    const pending = await executor.query<{ id: string }>(
+      `SELECT id FROM ${this.tables.sends} WHERE session = $1 AND state = 'submitted'`,
+      [session],
+    );
+    for (const { id } of pending.rows) {
+      if (this.isActive?.(id)) continue;
+      const update = await executor.query(
+        `UPDATE ${this.tables.sends} SET state = 'unknown', result = $1
+         WHERE id = $2 AND state = 'submitted' RETURNING id`,
+        [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id],
+      );
+      if (!update.rows.length) continue;
       journalOperationChannel.publish({
         session,
         operationId: id,
@@ -262,11 +437,19 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     }
 
     this.activeSessionLocks.add(session);
-    let receipt: Receipt;
     try {
       const claimed = await this.runner.transaction(async (tx) => {
         await this.lockSendSessionInTx(session, tx);
         await this.settleUnowned(session, tx);
+        const activeOther = await tx.query<{ id: string }>(
+          `SELECT id FROM ${this.tables.sends}
+            WHERE session = $1 AND state = 'submitted' AND id <> $2
+            LIMIT 1`,
+          [session, id],
+        );
+        if (activeOther.rows.length > 0) {
+          throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
+        }
         const claim = await tx.query<{ id: string }>(
           `INSERT INTO ${this.tables.sends} (id, session, cwd, kind, digest, state, created)
            VALUES ($1, $2, $3, $4, $5, 'submitted', $6)
@@ -282,35 +465,10 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
       // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
       // never starve the PostgreSQL connection pool.
-      try {
-        receipt = scope.creation
-          ? await this.sessionCredentials.create(id, scope, send)
-          : await send();
-      } catch (cause) {
-        const error = normalizeSendFailure(cause);
-        await this.runner.query(
-          `UPDATE ${this.tables.sends} SET state = $1, result = $2 WHERE id = $3`,
-          [
-            error.code === 'delivery_unknown' ? 'unknown' : 'failed',
-            JSON.stringify({ code: error.code, message: error.message, status: error.status }),
-            id,
-          ],
-        );
-        throw error;
-      }
-      await this.runner.query(
-        `UPDATE ${this.tables.sends} SET state = 'completed', result = $1 WHERE id = $2`,
-        [JSON.stringify(receipt), id],
-      );
+      return await deliverClaimedOperation(this, id, send, scope);
     } finally {
       this.activeSessionLocks.delete(session);
     }
-
-    const targetSessionId = scope.creation ? receipt.sessionId : (receipt.sessionId ?? session);
-    if (targetSessionId && scope.settings?.permissionMode) {
-      await this.rememberSessionPermissionMode(targetSessionId, scope.settings.permissionMode);
-    }
-    return receipt;
   }
 
   async hasOperation(requestId: string): Promise<boolean> {

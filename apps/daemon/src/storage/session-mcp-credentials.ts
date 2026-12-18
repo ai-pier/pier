@@ -1,12 +1,19 @@
 import { createHmac } from 'node:crypto';
 import { currentSessionMcpScope } from '@ai-pier/core/service';
 import type { TrustedCallerSession } from '@ai-pier/core/plugin';
-import type { PierMcpAccess, Receipt, SessionMcpProvider } from '@ai-pier/core';
+import type {
+  LocalQuotaScope,
+  PierMcpAccess,
+  Receipt,
+  SessionMcpProvider,
+  SessionMcpScope,
+} from '@ai-pier/core';
 import { isReadOnlyPermissionMode, PierError } from '@ai-pier/core';
+import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import { hashSecret, TOKEN_43_REGEX } from './journal-logic.ts';
-import type { JournalDispatchScope, MaybePromise } from './types.ts';
+import type { JournalDispatchScope, MaybePromise, RuntimeBindings } from './types.ts';
 
-type SessionCredentialRecord = TrustedCallerSession & {
+export type SessionCredentialRecord = TrustedCallerSession & {
   source?: string;
   nativeId?: string;
   access?: PierMcpAccess;
@@ -38,7 +45,7 @@ export class SessionMcpCredentials {
       .digest('base64url');
   }
 
-  private index(entry: SessionCredentialRecord) {
+  index(entry: SessionCredentialRecord) {
     const { requestId, sessionId, source, nativeId } = entry;
     this.requests.set(requestId, entry);
     this.digests.set(hashSecret(this.credential(requestId)), entry);
@@ -79,16 +86,72 @@ export class SessionMcpCredentials {
     const entry: SessionCredentialRecord = { requestId, restrictedPluginId, access };
     await this.write(key, JSON.stringify(entry));
     this.index(entry);
-    try {
-      const receipt = await send();
-      if (receipt.sessionId && this.sessions.has(receipt.sessionId))
-        throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
-      entry.sessionId = receipt.sessionId;
-      return receipt;
-    } finally {
-      await this.write(key, JSON.stringify(entry));
-      this.index(entry);
+    const receipt = await send();
+    if (receipt.sessionId && this.sessions.has(receipt.sessionId))
+      throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
+    entry.sessionId = receipt.sessionId;
+    await this.write(key, JSON.stringify(entry));
+    this.index(entry);
+    return receipt;
+  }
+
+  settlement(requestId: string, sessionId?: string) {
+    const entry = this.requests.get(requestId);
+    if (!entry) return;
+    if (sessionId && this.sessions.has(sessionId) && this.sessions.get(sessionId) !== entry)
+      throw new PierError('source_identity_mismatch', 'MCP 会话身份冲突。', 403);
+    return { ...entry, sessionId };
+  }
+
+  restrictedNativeIds(source: string): string[] {
+    const prefix = source + '\0';
+    const ids: string[] = [];
+    for (const key of this.native.keys()) {
+      if (key.startsWith(prefix)) ids.push(key.slice(prefix.length));
     }
+    return ids;
+  }
+
+  runtimeBindings(
+    mcp: Map<string, PierMcpAccess>,
+    providers: Map<string, string>,
+    providerScopes?: Map<string, LocalQuotaScope>,
+  ): RuntimeBindings {
+    const access = new Map(mcp);
+    for (const [key, entry] of this.native) access.set(key, entry.access!);
+    return {
+      mcpAccess: [...access],
+      sessionProviders: [...providers],
+      ...(providerScopes && {
+        sessionProviderScopes: [...providerScopes.entries()].map(([k, v]) => [k, { ...v }]),
+      }),
+    };
+  }
+
+  private remember(
+    source: string,
+    nativeId: string,
+    access: PierMcpAccess,
+    scope?: SessionMcpScope,
+  ) {
+    const entry = scope?.requestId ? this.requests.get(scope.requestId) : undefined;
+    const existing = this.native.get(source + '\0' + nativeId);
+    if ((existing && existing !== entry) || (entry?.source && existing !== entry))
+      throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
+    if (!entry) return;
+    // Never retain a generic workspace grant or widen a restricted session's read-only ceiling.
+    const effectiveAccess = entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
+    Object.assign(entry, { source, nativeId, access: effectiveAccess });
+    this.index(entry);
+    return entry;
+  }
+
+  async rememberBroker(mutation: Extract<BrokerBindingMutation, { type: 'mcp.remember' }>) {
+    const { source, nativeId, access, scope } = mutation;
+    const entry = this.remember(source, nativeId, access, scope);
+    if (!entry) return false;
+    await this.write('mcp-session:' + entry.requestId, JSON.stringify(entry));
+    return true;
   }
 
   wrap(source: string, provider: SessionMcpProvider): SessionMcpProvider {
@@ -128,16 +191,8 @@ export class SessionMcpCredentials {
       },
       remember: (nativeId, access, provided) => {
         const scope = currentSessionMcpScope() ?? provided;
-        const entry = scope?.requestId ? this.requests.get(scope.requestId) : undefined;
-        const existing = native(nativeId);
-        if ((existing && existing !== entry) || (entry?.source && existing !== entry))
-          throw new PierError('source_identity_mismatch', 'MCP 会话来源不一致。', 403);
-        if (!entry) return provider.remember(nativeId, access, scope);
-        // Never retain a generic workspace grant or widen a read-only ceiling for a restricted session.
-        const effectiveAccess: PierMcpAccess =
-          entry.access === 'read' || access === 'read' ? 'read' : 'read-write';
-        Object.assign(entry, { source, nativeId, access: effectiveAccess });
-        this.index(entry);
+        if (!this.remember(source, nativeId, access, scope))
+          provider.remember(nativeId, access, scope);
       },
     };
   }

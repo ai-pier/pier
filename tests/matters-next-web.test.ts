@@ -606,18 +606,22 @@ test(
     await blockingList.getByText('空目录提交触发未捕获异常').waitFor();
     await blockingList.getByText(/清空工作目录后直接按 Enter 提交/).waitFor();
 
+    await page.getByTestId('mn-header-matter').getByText('托管中', { exact: true }).waitFor();
     await banner.getByTestId('mn-btn-takeover').click();
     await banner
       .getByTestId('mn-delegation-status')
       .getByText('已人工接管', { exact: true })
       .waitFor();
+    await page.getByTestId('mn-header-matter').getByText('已接管', { exact: true }).waitFor();
     await banner.getByTestId('mn-btn-resume').click();
     await banner.getByTestId('mn-btn-takeover').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('托管中', { exact: true }).waitFor();
 
     // 4. Completed worktree session: collapsed optional suggestion + worktree cleanup rejection -> merge -> cleanup success
     await page.getByTestId(`mn-history-toggle-${matter.id}`).click();
     await page.getByTestId('session-row').filter({ hasText: '完成工作副本隔离功能' }).click();
     await banner.getByTestId('mn-delegation-status').getByText('已验收', { exact: true }).waitFor();
+    await page.getByTestId('mn-header-matter').getByText('已验收', { exact: true }).waitFor();
     assert.equal(await banner.getByTestId('mn-suggestions-list').count(), 0);
     await banner.getByTestId('mn-suggestions-toggle').getByText('查看 1 条可选优化建议').waitFor();
     await banner.getByTestId('mn-suggestions-toggle').click();
@@ -694,7 +698,7 @@ test(
 );
 
 test(
-  'matters-next settings.plugin persists auto-group toggle, granularity, and dispatchProfiles, and drawer supports bootstrap',
+  'matters-next settings.plugin persists auto-group toggle, granularity, and cascading dispatchProfiles, and drawer supports bootstrap',
   { timeout: 45_000 },
   async (t) => {
     const state = await mkdtemp(join(tmpdir(), 'pier-mn-settings-'));
@@ -705,8 +709,144 @@ test(
     const fake = createFakeWorkspace(projectDir);
     fake.addSession({ title: '种子会话', cwd: projectDir });
 
+    let codexCatalogCalls = 0;
+    const codexAdapter: Adapter = {
+      ...fake.adapter,
+      async createModels() {
+        codexCatalogCalls += 1;
+        return {
+          controls: { model: true, effort: true },
+          models: [
+            {
+              id: 'gpt-5-codex',
+              name: 'GPT-5 Codex',
+              efforts: [
+                { id: 'low', description: '' },
+                { id: 'medium', description: '' },
+                { id: 'high', description: '' },
+                { id: 'xhigh', description: '' },
+              ],
+              defaultEffort: 'medium',
+            },
+            {
+              id: 'gpt-5-mini',
+              name: 'GPT-5 Mini',
+              efforts: [
+                { id: 'low', description: '' },
+                { id: 'medium', description: '' },
+              ],
+              defaultEffort: 'low',
+            },
+          ],
+        };
+      },
+    };
+
+    const claudeAdapter: Adapter = {
+      agent: 'claude',
+      async createModels() {
+        return {
+          controls: { model: true, effort: true },
+          current: { model: 'claude-opus' },
+          models: [
+            {
+              id: 'claude-opus',
+              name: 'Claude Opus',
+              isDefault: true,
+              efforts: [
+                { id: 'medium', description: '' },
+                { id: 'high', description: '' },
+                { id: 'max', description: '' },
+              ],
+              defaultEffort: 'high',
+            },
+            {
+              id: 'claude-haiku',
+              name: 'Claude Haiku',
+              efforts: [],
+            },
+          ],
+        };
+      },
+      async create() {
+        return { nativeId: randomUUID() };
+      },
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async read() {
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async send() {
+        return { nativeId: 'x' };
+      },
+    };
+
+    const fallbackAdapter: Adapter = {
+      agent: 'acp-custom',
+      async create() {
+        return { nativeId: randomUUID() };
+      },
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async read() {
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async send() {
+        return { nativeId: 'x' };
+      },
+    };
+
+    let flakyCalls = 0;
+    const flakyAdapter: Adapter = {
+      agent: 'flaky-rt',
+      async createModels() {
+        flakyCalls += 1;
+        if (flakyCalls === 1) {
+          throw new PierError('model_catalog_unavailable', '临时探测超时', 502);
+        }
+        return {
+          controls: { model: true, effort: true },
+          models: [
+            {
+              id: 'flaky-pro',
+              name: 'Flaky Pro',
+              efforts: [{ id: 'high', description: '' }],
+            },
+          ],
+        };
+      },
+      async create() {
+        return { nativeId: randomUUID() };
+      },
+      async list() {
+        return [];
+      },
+      async lookup() {
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async read() {
+        throw new PierError('session_not_found', 'missing', 404);
+      },
+      async send() {
+        return { nativeId: 'x' };
+      },
+    };
+
     const service = new PierService(
-      [{ adapter: fake.adapter, source: 'mn-settings-fixture' }],
+      [
+        { adapter: codexAdapter, source: 'mn-settings-codex', label: 'Codex' },
+        { adapter: claudeAdapter, source: 'mn-settings-claude', label: 'Claude Code' },
+        { adapter: fallbackAdapter, source: 'mn-settings-acp', label: 'Custom ACP' },
+        { adapter: flakyAdapter, source: 'mn-settings-flaky', label: 'Flaky Runtime' },
+      ],
       () => true,
     );
     const journal = new SendJournal(state);
@@ -762,24 +902,118 @@ test(
     const autoSwitch = panel.getByTestId('mn-setting-auto-group');
     assert.equal(await autoSwitch.getAttribute('aria-checked'), 'true');
 
-    // Toggle OFF, switch to requirement granularity, set heterogeneous dispatchProfiles
+    // Toggle OFF, switch to requirement granularity
     await autoSwitch.click();
     assert.equal(await autoSwitch.getAttribute('aria-checked'), 'false');
     await panel.getByText('按独立需求拆分').click();
-    await panel.getByTestId('mn-profile-review-agent').selectOption('codex');
-    await panel.getByTestId('mn-profile-review-model').fill('gpt-5-codex');
-    await panel.getByTestId('mn-profile-review-effort').fill('high');
-    await panel.getByTestId('mn-profile-plan-model').fill('o3-pro');
+
+    // Initially with runtime = "" (inherit lead), model & effort selects are disabled
+    const reviewAgent = panel.getByTestId('mn-profile-review-agent');
+    const reviewModel = panel.getByTestId('mn-profile-review-model');
+    const reviewEffort = panel.getByTestId('mn-profile-review-effort');
+    assert.equal(await reviewModel.isDisabled(), true);
+    assert.equal(await reviewEffort.isDisabled(), true);
+
+    // Select Codex -> model dropdown populates, effort stays disabled until a model is picked
+    await reviewAgent.selectOption('codex');
+    await page.waitForFunction(
+      () =>
+        !document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-review-model"]')
+          ?.disabled,
+    );
+    assert.equal(await reviewEffort.isDisabled(), true);
+
+    // Select gpt-5-codex -> effort enables with low/medium/high/xhigh
+    await reviewModel.selectOption('gpt-5-codex');
+    assert.equal(await reviewEffort.isDisabled(), false);
+    await reviewEffort.selectOption('xhigh');
+    assert.equal(await reviewEffort.inputValue(), 'xhigh');
+
+    // Switching to gpt-5-mini clears unsupported effort ('xhigh')
+    await reviewModel.selectOption('gpt-5-mini');
+    assert.equal(await reviewEffort.inputValue(), '');
+
+    // Picking a shared effort ('medium') preserves it when switching back to gpt-5-codex
+    await reviewEffort.selectOption('medium');
+    await reviewModel.selectOption('gpt-5-codex');
+    assert.equal(await reviewEffort.inputValue(), 'medium');
+    await reviewEffort.selectOption('high');
+
+    // Plan mode -> Claude Code: distinct models & haiku disables effort, opus enables max
+    const planAgent = panel.getByTestId('mn-profile-plan-agent');
+    const planModel = panel.getByTestId('mn-profile-plan-model');
+    const planEffort = panel.getByTestId('mn-profile-plan-effort');
+    await planAgent.selectOption('claude');
+    await page.waitForFunction(() => {
+      const el = document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-plan-model"]');
+      return Boolean(el && !el.disabled && el.options.length > 2);
+    });
+    await planModel.selectOption('claude-haiku');
+    assert.equal(await planEffort.isDisabled(), true);
+    await planModel.selectOption('claude-opus');
+    assert.equal(await planEffort.isDisabled(), false);
+    await planEffort.selectOption('max');
+
+    // Work mode:
+    // (a) Select Codex -> reuses cached catalog (no second fetch)
+    // (b) Select Custom ACP (409 reply_settings_unavailable) -> disabled selects + managed hint
+    // (c) Select Flaky Runtime (502 -> manual fallback + Retry -> recovers cascading dropdown)
+    // (d) Select Codex -> Custom model ID entry (for proxy-only models) -> Save & persist
+    const workAgent = panel.getByTestId('mn-profile-work-agent');
+    const workModel = panel.getByTestId('mn-profile-work-model');
+    const workEffort = panel.getByTestId('mn-profile-work-effort');
+    const callsBeforeShared = codexCatalogCalls;
+    await workAgent.selectOption('codex');
+    assert.equal(await workModel.isDisabled(), false);
+    assert.equal(codexCatalogCalls, callsBeforeShared, 'reuses cached codex model catalog');
+
+    await workAgent.selectOption('acp-custom');
+    await panel.getByTestId('mn-profile-work-hint').waitFor();
+    assert.equal(await workModel.evaluate((el) => el.tagName), 'SELECT');
+    assert.equal(await workModel.isDisabled(), true);
+    assert.equal(await workEffort.isDisabled(), true);
+    assert.equal(await panel.getByTestId('mn-profile-work-retry').count(), 0);
+
+    await workAgent.selectOption('flaky-rt');
+    await panel.getByTestId('mn-profile-work-retry').waitFor();
+    assert.equal(await workModel.evaluate((el) => el.tagName), 'INPUT');
+    await panel.getByTestId('mn-profile-work-retry').click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="mn-profile-work-model"]');
+      return el?.tagName === 'SELECT' && !(el as HTMLSelectElement).disabled;
+    });
+    await workModel.selectOption('flaky-pro');
+    assert.equal(await workEffort.isDisabled(), false);
+
+    // Custom/proxy model ID entry on a runtime that returns native models
+    await workAgent.selectOption('codex');
+    await workModel.selectOption('__custom_model__');
+    assert.equal(await workModel.evaluate((el) => el.tagName), 'INPUT');
+    await workModel.fill('proxy-gpt-5.4');
+    await workEffort.fill('xhigh');
+    // Switching back to the dropdown preserves the custom value as a visible option
+    await panel.getByTestId('mn-profile-work-use-list').click();
+    assert.equal(await workModel.evaluate((el) => el.tagName), 'SELECT');
+    assert.equal(await workModel.inputValue(), 'proxy-gpt-5.4');
+
     await panel.getByTestId('mn-settings-save').click();
     await panel.getByTestId('mn-settings-saved').waitFor();
 
-    // Reload and verify persistence
+    // Reload and verify cascading dropdown + custom model persistence
     await page.reload();
     await page
       .getByTestId('plugin-matters-next')
       .getByRole('button', { name: '配置', exact: true })
       .click();
     await panel.waitFor();
+    await page.waitForFunction(() => {
+      const w = document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-work-model"]');
+      const m = document.querySelector<HTMLSelectElement>(
+        '[data-testid="mn-profile-review-model"]',
+      );
+      const p = document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-plan-model"]');
+      return Boolean(w && !w.disabled && m && !m.disabled && p && !p.disabled);
+    });
     assert.equal(
       await panel.getByTestId('mn-setting-auto-group').getAttribute('aria-checked'),
       'false',
@@ -788,10 +1022,30 @@ test(
       await panel.locator('input[name="mn-granularity"][value="requirement"]').isChecked(),
       true,
     );
+    assert.equal(await panel.getByTestId('mn-profile-work-agent').inputValue(), 'codex');
+    assert.equal(await panel.getByTestId('mn-profile-work-model').inputValue(), 'proxy-gpt-5.4');
+    assert.equal(await panel.getByTestId('mn-profile-work-effort').inputValue(), 'xhigh');
     assert.equal(await panel.getByTestId('mn-profile-review-agent').inputValue(), 'codex');
     assert.equal(await panel.getByTestId('mn-profile-review-model').inputValue(), 'gpt-5-codex');
     assert.equal(await panel.getByTestId('mn-profile-review-effort').inputValue(), 'high');
-    assert.equal(await panel.getByTestId('mn-profile-plan-model').inputValue(), 'o3-pro');
+    assert.equal(await panel.getByTestId('mn-profile-plan-agent').inputValue(), 'claude');
+    assert.equal(await panel.getByTestId('mn-profile-plan-model').inputValue(), 'claude-opus');
+    assert.equal(await panel.getByTestId('mn-profile-plan-effort').inputValue(), 'max');
+
+    // Verify true dark mode (via workspace theme switch) & 390px mobile layout produce zero overflow
+    await page.getByRole('button', { name: '切换到深色模式' }).click();
+    assert.equal(
+      await page.evaluate(() => document.documentElement.dataset.theme),
+      'dark',
+      'dark theme switch applies data-theme="dark"',
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    assert.ok(overflow <= 1, `expected zero horizontal overflow on 390px mobile, got ${overflow}`);
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.getByRole('button', { name: '切换到浅色模式' }).click();
 
     // 2. Test one-shot bootstrap creation via MatterDrawer
     await page.getByRole('tab', { name: '会话工作台' }).click();
@@ -804,8 +1058,9 @@ test(
     await drawer.getByTestId('mn-bootstrap-prompt').fill('启动新项目主控目标');
     await drawer.getByTestId('mn-create-submit').click();
     await drawer.waitFor({ state: 'detached' });
-    await page.getByTestId('mn-thread-banner').getByText('新项目事项').waitFor();
-    await page.getByTestId('mn-thread-banner').getByText('主控').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('新项目事项').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('主控').waitFor();
+    assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
 
     assert.deepEqual(pageErrors, [], 'zero uncaught page errors');
   },
@@ -976,10 +1231,8 @@ test(
 
     // 4. Manual supervisor selection in MatterDrawer stays on B when defaultSupervisorId is A
     await page.getByTestId('session-row').filter({ hasText: '主控 A' }).click();
-    await page
-      .getByTestId('mn-thread-banner')
-      .getByRole('button', { name: '新建干活对话' })
-      .click();
+    await page.getByTestId('mn-header-matter').click();
+    await page.getByTestId('mn-header-new-chat').click();
     await drawer.waitFor();
     const supSelect = drawer.getByTestId('mn-supervisor-select');
     assert.equal(await supSelect.inputValue(), leadAId);
@@ -1095,10 +1348,43 @@ test(
     await page.locator('[title="预览「Claude 只读方案会话」"]').click();
     const sidePane = page.getByTestId('pier-side-pane');
     await sidePane.getByTestId('composer-exec-trigger').waitFor();
-    await sidePane
-      .getByTestId('mn-thread-banner')
-      .getByRole('button', { name: '新建干活对话' })
-      .click();
+    // Ultra-narrow 340px SidePane collapses matter pill to icon-only so native header buttons never clip.
+    const narrowBounds = await sidePane.evaluate((el) => {
+      const prevWidth = el.style.width;
+      const prevTransition = el.style.transition;
+      el.style.transition = 'none';
+      el.style.width = '340px';
+      const head = el.querySelector<HTMLElement>('.thread-head');
+      const actions = el.querySelector<HTMLElement>('.thread-head-actions');
+      const title = el.querySelector<HTMLElement>('.mn-head-pill-title');
+      const role = el.querySelector<HTMLElement>('.mn-head-pill-role');
+      const res = {
+        headRight: head ? head.getBoundingClientRect().right : 0,
+        actionsRight: actions ? actions.getBoundingClientRect().right : 0,
+        titleHidden: title ? getComputedStyle(title).display === 'none' : false,
+        roleHidden: role ? getComputedStyle(role).display === 'none' : false,
+      };
+      el.style.width = prevWidth;
+      el.style.transition = prevTransition;
+      return res;
+    });
+    assert.equal(narrowBounds.titleHidden, true);
+    assert.equal(narrowBounds.roleHidden, true);
+    assert.ok(
+      narrowBounds.actionsRight <= narrowBounds.headRight + 1,
+      `expected actions (${narrowBounds.actionsRight}) to stay inside 340px header (${narrowBounds.headRight})`,
+    );
+    // Below 1024px overlay SidePane: Escape closes only the open matter menu, leaving the SidePane open.
+    await page.setViewportSize({ width: 900, height: 860 });
+    await sidePane.getByTestId('mn-header-matter').click();
+    await sidePane.getByTestId('mn-header-matter-menu').waitFor();
+    await page.keyboard.press('Escape');
+    await sidePane.getByTestId('mn-header-matter-menu').waitFor({ state: 'hidden' });
+    await sidePane.getByTestId('mn-header-matter').waitFor({ state: 'visible' });
+    await page.setViewportSize({ width: 1280, height: 860 });
+
+    await sidePane.getByTestId('mn-header-matter').click();
+    await sidePane.getByTestId('mn-header-new-chat').click();
     await drawer.waitFor();
     await drawer.getByTestId('mn-start-session-btn').click();
     await home.waitFor();
@@ -1169,11 +1455,12 @@ test(
     assert.equal(reassignRes.statusCode, 200);
     await page.goto(`${base}/#session=${encodeURIComponent(leadCId)}`);
     await page.reload();
-    const banner = page.getByTestId('mn-thread-banner');
-    await banner.waitFor();
-    assert.match((await banner.textContent()) ?? '', /Isolated Matter B/);
-    assert.match((await banner.textContent()) ?? '', /仅归类/);
-    assert.doesNotMatch((await banner.textContent()) ?? '', /已验收/);
+    const headerMatter = page.getByTestId('mn-header-matter');
+    await headerMatter.waitFor();
+    assert.match((await headerMatter.textContent()) ?? '', /Isolated Matter B/);
+    assert.match((await headerMatter.textContent()) ?? '', /仅归类/);
+    assert.doesNotMatch((await headerMatter.textContent()) ?? '', /已验收/);
+    assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
 
     // 9. Unsent Home Composer draft (text + @mention + image) survives navigating to another session and returning,
     //    editing after a failed submit invalidates the stale snapshot, and submitting clears the draft cleanly

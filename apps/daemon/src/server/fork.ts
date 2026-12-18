@@ -251,31 +251,19 @@ export function registerForkRoutes(
         text = resolved.text;
       }
 
-      const persistForkSecurity = async (forkedSessionId: string | undefined) => {
-        if (!forkedSessionId) return;
-        if (effectiveMaxPermissionMode) {
-          await journal.lockSessionPermissionMode(forkedSessionId, effectiveMaxPermissionMode);
-        }
-        if (effectiveSettings?.permissionMode) {
-          await journal.rememberSessionPermissionMode(
-            forkedSessionId,
-            effectiveSettings.permissionMode,
-          );
-        }
-        if (
-          visibility !== undefined ||
-          ephemeral !== undefined ||
-          effectiveDelegatedOwnerId !== undefined
-        ) {
-          await journal.setSessionIsolation(forkedSessionId, {
-            ...(visibility !== undefined && { visibility }),
-            ...(ephemeral !== undefined && { ephemeral }),
-            ...(effectiveDelegatedOwnerId !== undefined && {
-              delegatedOwnerId: effectiveDelegatedOwnerId,
-            }),
-          });
-        }
-      };
+      const isolation =
+        visibility !== undefined ||
+        ephemeral !== undefined ||
+        effectiveDelegatedOwnerId !== undefined
+          ? {
+              ...(visibility !== undefined && { visibility }),
+              ...(ephemeral !== undefined && { ephemeral }),
+              ...(effectiveDelegatedOwnerId !== undefined && {
+                delegatedOwnerId: effectiveDelegatedOwnerId,
+              }),
+            }
+          : undefined;
+      const permissionMode = effectiveSettings?.permissionMode;
 
       if (service instanceof FederatedService && parseRemote(sourceId)) {
         const remoteReceipt = await service.remoteFork(sourceId, {
@@ -285,7 +273,14 @@ export function registerForkRoutes(
           pierMcp,
           requestId,
         });
-        await persistForkSecurity(remoteReceipt.sessionId);
+        const { sessionId } = remoteReceipt;
+        if (sessionId) {
+          if (effectiveMaxPermissionMode)
+            await journal.lockSessionPermissionMode(sessionId, effectiveMaxPermissionMode);
+          if (permissionMode)
+            await journal.rememberSessionPermissionMode(sessionId, permissionMode);
+          if (isolation) await journal.setSessionIsolation(sessionId, isolation);
+        }
         return remoteReceipt;
       }
       if (await hub?.store.operationRoute(requestId))
@@ -302,7 +297,13 @@ export function registerForkRoutes(
         prepared.session,
         text ?? '',
         requestId,
-        () => {
+        async () => {
+          if (permissionMode || effectiveMaxPermissionMode || isolation)
+            await journal.savePendingOperationSecurity(requestId, {
+              permissionMode,
+              maxPermissionMode: effectiveMaxPermissionMode,
+              isolation,
+            });
           req.log.info(
             {
               sourceSession: sourceId,
@@ -325,7 +326,6 @@ export function registerForkRoutes(
           pierMcp,
         },
       );
-      await persistForkSecurity(receipt.sessionId);
       observer.wake();
       req.log.info(
         {

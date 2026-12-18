@@ -1,5 +1,6 @@
 import { open, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -158,9 +159,46 @@ function result(data: object, isError = false): CallToolResult {
     ...(isError && { isError: true }),
   };
 }
+const MCP_CONNECT_RETRY_DELAYS_MS = [150, 300, 500, 800, 1000] as const;
+
+/** True only when the local TCP connect was refused before any HTTP bytes could reach pier serve. */
+export function isLocalConnectionRefused(error: unknown, depth = 0): boolean {
+  if (
+    depth > 4 ||
+    !error ||
+    typeof error !== 'object' ||
+    error instanceof PierClientError ||
+    error instanceof PierError
+  ) {
+    return false;
+  }
+  const record = error as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (record.code === 'ECONNREFUSED') return true;
+  if (Array.isArray(record.errors) && record.errors.length > 0) {
+    return record.errors.every((item) => isLocalConnectionRefused(item, depth + 1));
+  }
+  return record.cause !== undefined && isLocalConnectionRefused(record.cause, depth + 1);
+}
+
+export async function callWithRestartBackoff<T>(
+  call: () => Promise<T>,
+  delaysMs: readonly number[] = MCP_CONNECT_RETRY_DELAYS_MS,
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (cause) {
+      if (attempt >= delaysMs.length || !isLocalConnectionRefused(cause)) {
+        throw cause;
+      }
+      await delay(delaysMs[attempt]);
+    }
+  }
+}
+
 async function invoke(call: () => Promise<object>, operationId?: string): Promise<CallToolResult> {
   try {
-    return result(await call());
+    return result(await callWithRestartBackoff(call));
   } catch (cause) {
     const error =
       cause instanceof PierClientError
@@ -476,7 +514,9 @@ export async function serveAgentMcp(
     (args) => invoke(() => client.callAgentTool('operation_get', args), args.requestId),
   );
 
-  for (const { access: required, ...descriptor } of await client.listPluginAgentTools(access)) {
+  for (const { access: required, ...descriptor } of await callWithRestartBackoff(() =>
+    client.listPluginAgentTools(access),
+  )) {
     const { name } = descriptor;
     if (
       Object.hasOwn(agentToolInputs, name) ||

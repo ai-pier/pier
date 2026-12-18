@@ -143,7 +143,10 @@ export function createPluginBindings({
             service,
             journal,
             events,
-            creationPayload,
+            {
+              ...creationPayload,
+              ...(input.pluginData && { pluginData: input.pluginData }),
+            },
             undefined,
             providerStore,
           );

@@ -1,3 +1,142 @@
+/* Session Header Matter Pill & Menu */
+.mn-head-menu {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.mn-head-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 196px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+
+.mn-head-pill:hover,
+.mn-head-menu[open] > .mn-head-pill {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.mn-head-pill > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+
+.mn-head-pill-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mn-head-pill-role {
+  flex-shrink: 0;
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+}
+
+.mn-head-pill-role.is-lead {
+  color: var(--accent, var(--ink-primary));
+}
+
+.mn-head-pill-count {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.mn-head-menu-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.mn-head-menu-meta strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.mn-head-menu-meta span {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+@container thread-head (max-width: 720px) {
+  .mn-head-pill {
+    max-width: 156px;
+  }
+}
+
+@container thread-head (max-width: 560px) {
+  .mn-head-pill {
+    max-width: 132px;
+    padding: 0 6px;
+  }
+}
+
+@container thread-head (max-width: 440px) {
+  .mn-head-pill {
+    max-width: 96px;
+    padding: 0 6px;
+  }
+  .mn-head-pill-role {
+    display: none;
+  }
+}
+
+@container thread-head (max-width: 380px) {
+  .mn-head-pill {
+    max-width: none;
+    padding: 0 6px;
+    gap: 3px;
+  }
+  .mn-head-pill-title,
+  .mn-head-pill-role {
+    display: none;
+  }
+}
+
+/* Mobile wraps .thread-head-actions onto its own full-width row, so keep the compact pill readable. */
+@media (max-width: 760px) {
+  .mn-head-pill {
+    max-width: 172px;
+    padding: 0 8px;
+    gap: 5px;
+  }
+  .mn-head-pill-title,
+  .mn-head-pill-role {
+    display: inline;
+  }
+}
+
 /* Thread Top Banner */
 .mn-thread-wrap {
   padding: 10px 18px 0;

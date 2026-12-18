@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type {
   Adapter,
@@ -53,6 +54,7 @@ import type { SessionOwnershipStore } from './session-ownership.ts';
 export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
   startupIssues?: readonly SourceIssue[];
+  roots?: readonly string[] | null;
 }
 
 export interface Binding {
@@ -103,6 +105,10 @@ function checkHistoryTurns(turns: number) {
     throw new PierError('invalid_request', '历史页的轮次数量无效。', 400);
 }
 
+export function runtimeSourcePrefix(identityNamespace: Agent, source: string) {
+  return identityNamespace + '.' + createHash('sha256').update(source).digest('hex').slice(0, 24);
+}
+
 // The ID encodes the configured data source, not a row position in a prior list.
 export class PierService {
   private readonly bindings = new Map<string, Adapter>();
@@ -118,10 +124,12 @@ export class PierService {
   // Facts that failed before any adapter binding existed (e.g. a broken
   // runtime extension). They stay observable in every catalog response.
   private readonly startupIssues: readonly SourceIssue[];
+  private readonly discoveryRoots: readonly string[];
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
     this.startupIssues = [...(options.startupIssues ?? [])];
+    this.discoveryRoots = options.roots ? [...options.roots] : [];
     for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
       if (!source) throw new Error('a stable source identity is required');
       if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
@@ -132,8 +140,7 @@ export class PierService {
           throw new Error('conflicting runtime labels: ' + adapter.agent);
         this.labels.set(adapter.agent, label);
       }
-      const key =
-        identityNamespace + '.' + createHash('sha256').update(source).digest('hex').slice(0, 24);
+      const key = runtimeSourcePrefix(identityNamespace, source);
       const existing = this.bindings.get(key);
       if (existing) {
         throw new Error(
@@ -493,7 +500,22 @@ export class PierService {
     return directory;
   }
 
-  async createModels(agent: Agent, cwd: string) {
+  private async defaultModelDiscoveryDirectory() {
+    const candidates = [...new Set([...this.discoveryRoots, homedir(), process.cwd()])];
+    for (const candidate of candidates) {
+      if (!candidate || !isAbsolute(candidate)) continue;
+      try {
+        const directory = await realpath(candidate);
+        if ((await stat(directory)).isDirectory() && this.visible({ cwd: directory }))
+          return directory;
+      } catch {
+        /* Try next fallback directory. */
+      }
+    }
+    throw new PierError('invalid_directory', '请提供可访问的工作目录以查询可用模型。', 400);
+  }
+
+  async createModels(agent: Agent, cwd?: string) {
     const sources = [...this.bindings.values()].filter(
       (adapter) => adapter.agent === agent && adapter.create,
     );
@@ -501,7 +523,11 @@ export class PierService {
       throw new PierError('create_unavailable', '当前来源无法确定新会话的创建位置。', 409);
     if (!sources[0].createModels)
       throw new PierError('reply_settings_unavailable', '此来源由原生客户端管理模型设置。', 409);
-    return sources[0].createModels(await this.creationDirectory(cwd));
+    const directory =
+      cwd !== undefined
+        ? await this.creationDirectory(cwd)
+        : await this.defaultModelDiscoveryDirectory();
+    return sources[0].createModels(directory);
   }
 
   async prepareCreate(

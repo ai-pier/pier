@@ -1,0 +1,415 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import type { Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import {
+  type LocalQuotaScope,
+  PierError,
+  type Adapter,
+  type NativeChange,
+  type NativeStreamUpdate,
+  type PierMcpAccess,
+  type ProviderProfile,
+  type ProviderWireApi,
+  type SessionMcpScope,
+  type StdioMcpServer,
+} from '@ai-pier/core';
+import type { Binding } from '@ai-pier/core/service';
+import type { EventSessionScope } from './storage/event-types.ts';
+import type { OperationOutcome } from './storage/types.ts';
+
+export const runtimeBrokerCommand = '__runtime-broker';
+export const runtimeBrokerProtocolVersion = 1;
+
+export const brokerRuntimeEnvKeys = [
+  'HOME',
+  'PIER_RUNTIME_CONFIG',
+  'CODEX_HOME',
+  'PIER_CODEX_ENDPOINT',
+  'PIER_CLAUDE_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'PIER_AGY_HOME',
+  'PIER_ACP_PROFILE',
+  'GEMINI_CLI_HOME',
+  'OPENCODE_CONFIG_DIR',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+] as const;
+
+const daemonOnlyPierEnv = new Set([
+  'PIER_PORT',
+  'PIER_HOST',
+  'PIER_LOG_LEVEL',
+  'PIER_STATE_DIR',
+  'PIER_RUNTIME_BROKER_IDLE_MS',
+  'PIER_PUBLIC_ORIGIN',
+  'PIER_PUBLIC_CERT',
+  'PIER_PROJECTS',
+]);
+
+const runtimeEnvExactKeys = new Set<string>([
+  ...brokerRuntimeEnvKeys,
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+]);
+
+const runtimeEnvPrefixes = [
+  'ANTHROPIC_',
+  'CLAUDE_',
+  'OPENAI_',
+  'CODEX_',
+  'GEMINI_',
+  'GOOGLE_',
+  'OPENCODE_',
+  'AGY_',
+  'PIER_',
+] as const;
+
+export function brokerRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const selected: Record<string, string> = {};
+  for (const key of brokerRuntimeEnvKeys) {
+    if (env[key] !== undefined) selected[key] = env[key]!;
+  }
+  return selected;
+}
+
+/** One-way digest of env vars that can affect native runtime endpoints, auth, proxies, or profiles. */
+export function brokerRuntimeEnvDigest(env: NodeJS.ProcessEnv = process.env): string {
+  const pairs: [string, string][] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || daemonOnlyPierEnv.has(key)) continue;
+    if (
+      runtimeEnvExactKeys.has(key) ||
+      runtimeEnvPrefixes.some((prefix) => key.startsWith(prefix))
+    ) {
+      pairs.push([key, value]);
+    }
+  }
+  pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash('sha256').update(JSON.stringify(pairs)).digest('hex');
+}
+
+export function runtimeBrokerPaths(stateDir: string) {
+  let socketPath = join(stateDir, 'runtime-broker.sock');
+  if (Buffer.byteLength(socketPath) > 96) {
+    const name =
+      'pier-rb-' + createHash('sha256').update(stateDir).digest('hex').slice(0, 16) + '.sock';
+    socketPath = join(tmpdir(), name);
+    if (Buffer.byteLength(socketPath) > 96) socketPath = join('/tmp', name);
+  }
+  return {
+    pidFile: join(stateDir, 'runtime-broker.pid'),
+    metaFile: join(stateDir, 'runtime-broker.json'),
+    logFile: join(stateDir, 'runtime-broker.log'),
+    lockFile: join(stateDir, 'runtime-broker-control.sqlite'),
+    socketPath,
+  };
+}
+
+export interface BrokerDispatchContext {
+  requestId: string;
+  cwd: string;
+  onSettled?: () => void;
+}
+export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
+
+const BROKER_DETACHED_TAG = Symbol.for('ai-pier.broker_detached');
+
+export class BrokerDetachedError extends PierError {
+  readonly [BROKER_DETACHED_TAG] = true;
+  static override [Symbol.hasInstance](value: unknown) {
+    return (
+      value instanceof PierError &&
+      Boolean((value as { [BROKER_DETACHED_TAG]?: boolean })[BROKER_DETACHED_TAG])
+    );
+  }
+  constructor() {
+    super('delivery_unknown', '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。', 502);
+    this.name = 'BrokerDetachedError';
+  }
+}
+
+export function serializePierError(error: unknown) {
+  return error instanceof PierError
+    ? { code: error.code, message: error.message, status: error.status }
+    : { code: 'runtime_unavailable', message: '运行时调用失败。', status: 502 };
+}
+type WireError = ReturnType<typeof serializePierError>;
+export function deserializePierError(error: WireError) {
+  return new PierError(error.code, error.message, error.status);
+}
+
+export const encodeBrokerImage = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+export const decodeBrokerImage = (encoded: string): Uint8Array => Buffer.from(encoded, 'base64');
+
+export type BrokerEventEnvelope = { epoch: string; seq: number } & (
+  | { type: 'native_change'; agent: string; sessionId: string; change: NativeChange }
+  | {
+      type: 'stream_update';
+      session: EventSessionScope;
+      request: string;
+      update: NativeStreamUpdate;
+    }
+);
+export type BrokerBindingMutation = { seq: number; source: string; nativeId: string } & (
+  | { type: 'mcp.remember'; access: PierMcpAccess; scope?: SessionMcpScope }
+  | { type: 'provider.remember'; providerId: string; scope?: LocalQuotaScope }
+);
+export type BrokerOperationRecord = { requestId: string } & (
+  | { state: 'in_flight' }
+  | OperationOutcome
+);
+
+export interface BrokerExpectedRuntime {
+  id: string;
+  module: string;
+  mtimeMs: number;
+  size: number;
+  optionsJson: string;
+}
+
+export interface BrokerHost {
+  mcpAccess: [string, PierMcpAccess][];
+  sessionProviders: [string, string][];
+  sessionProviderScopes?: [string, LocalQuotaScope][];
+  providerProfiles: ProviderProfile[];
+  compatibleProviders: Record<ProviderWireApi, string[]>;
+  runtimeEnv?: Record<string, string>;
+  runtimeEnvDigest?: string;
+  expectedRuntimes?: BrokerExpectedRuntime[];
+}
+
+export const adapterMethods = [
+  'list',
+  'lookup',
+  'locate',
+  'nativeSessionRef',
+  'externalSessionOwnership',
+  'quotaScope',
+  'readQuota',
+  'readQuotaAttribution',
+  'read',
+  'readObserved',
+  'readHistory',
+  'readToolBody',
+  'readHtml',
+  'readImage',
+  'replyModels',
+  'permissionModes',
+  'createModels',
+  'inspectApprovals',
+  'create',
+  'fork',
+  'send',
+  'interrupt',
+  'decideApproval',
+  'answerQuestion',
+] as const satisfies readonly (keyof Adapter)[];
+export type BrokerMethod = (typeof adapterMethods)[number];
+export const writeMethods = new Set<BrokerMethod>([
+  'create',
+  'fork',
+  'send',
+  'interrupt',
+  'decideApproval',
+  'answerQuestion',
+]);
+
+export interface BrokerBinding extends Omit<Binding, 'adapter'> {
+  adapter: Pick<
+    Adapter,
+    | 'agent'
+    | 'quotaCapabilities'
+    | 'supportsTurnDelivery'
+    | 'supportsPierMcp'
+    | 'supportedWireApis'
+    | 'forkRequiresPrompt'
+    | 'supportsImageInput'
+  >;
+  methods: BrokerMethod[];
+  mcpSources: string[];
+}
+export interface BrokerCall {
+  agent: string;
+  method: BrokerMethod;
+  args: unknown[];
+  operationId?: string;
+  cwd?: string;
+  scope?: SessionMcpScope;
+  mcpCeiling?: PierMcpAccess;
+  mcpServers?: Record<string, Record<PierMcpAccess, Record<string, StdioMcpServer>>>;
+  scopedMcpServers?: Record<
+    string,
+    Record<string, Record<PierMcpAccess, Record<string, StdioMcpServer>>>
+  >;
+  reportIssues?: boolean;
+}
+export interface BrokerCallResult {
+  value: unknown;
+  issues?: WireError[];
+  bindings?: { nativeId: string; access?: PierMcpAccess; provider?: string }[];
+  capabilities?: Pick<BrokerBinding, 'adapter' | 'methods'>;
+}
+
+export interface BrokerStatus {
+  running: true;
+  pid: number;
+  epoch: string;
+  startedAt: string;
+  socketPath: string;
+  agents: string[];
+  activeOperations: number;
+  unsettledReceipts: number;
+  activeSessions: number;
+  unknownRuntimes: number;
+  unackedDurableEvents: number;
+  pendingApprovals: number;
+  pendingQuestions: number;
+  pendingUpgrade: boolean;
+  reloadRecommended: boolean;
+}
+export interface BrokerAttachment {
+  epoch: string;
+  bindings: BrokerBinding[];
+  bindingMutations: BrokerBindingMutation[];
+  activeOperations: BrokerOperationRecord[];
+  settledOperations: BrokerOperationRecord[];
+  replayEvents: BrokerEventEnvelope[];
+  reloadRecommended: boolean;
+  pendingUpgrade: boolean;
+}
+export type BrokerRequest =
+  | { method: 'broker.attach'; version: number; host: BrokerHost }
+  | { method: 'broker.syncHost'; host: BrokerHost }
+  | { method: 'broker.call'; call: BrokerCall }
+  | {
+      method: 'broker.ack';
+      epoch: string;
+      seq?: number;
+      bindingSeq?: number;
+      operations?: string[];
+    }
+  | { method: 'broker.status' }
+  | { method: 'broker.detach' }
+  | { method: 'broker.shutdown'; force?: boolean; timeoutMs?: number };
+export type BrokerNotification =
+  | { method: 'broker.event'; event: BrokerEventEnvelope }
+  | { method: 'broker.binding'; mutation: BrokerBindingMutation }
+  | { method: 'broker.operation'; operation: BrokerOperationRecord };
+export type BrokerHostRequest =
+  | { method: 'host.providers.resolve'; providerId?: string; wireApis?: readonly ProviderWireApi[] }
+  | {
+      method: 'host.providers.models';
+      providerId: string;
+      options?: { refresh?: boolean; currentModel?: string };
+    }
+  | { method: 'host.providers.release'; releaseId: string };
+
+// Requests in either direction have local IDs. Notifications never wait for a reply.
+type Message = BrokerRequest | BrokerNotification | BrokerHostRequest;
+type Frame = (Message & { id?: number }) | { id: number; result?: unknown; error?: WireError };
+export class BrokerPeer {
+  private nextId = 0;
+  private readonly pending = new Map<
+    number,
+    { resolve(value: unknown): void; reject(error: unknown): void }
+  >();
+  private closed?: Error;
+  readonly socket: Socket;
+
+  constructor(socket: Socket, receive: (message: Message) => Promise<unknown>) {
+    this.socket = socket;
+    const decoder = new StringDecoder('utf8');
+    let buffered = '';
+    const handleLine = (line: string) => {
+      if (!line) return;
+      let frame: Frame;
+      try {
+        frame = JSON.parse(line);
+        if (!frame || typeof frame !== 'object') throw new Error('Invalid frame');
+      } catch {
+        socket.destroy();
+        return;
+      }
+      if ('method' in frame) {
+        const { id } = frame;
+        void receive(frame).then(
+          (result) => {
+            if (id !== undefined) this.send({ id, result });
+          },
+          (error) => {
+            if (id === undefined) socket.destroy();
+            else this.send({ id, error: serializePierError(error) });
+          },
+        );
+      } else {
+        const waiter = this.pending.get(frame.id);
+        this.pending.delete(frame.id);
+        if (frame.error) waiter?.reject(deserializePierError(frame.error));
+        else waiter?.resolve(frame.result);
+      }
+    };
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => this.disconnect());
+    // Frame strictly on LF (ignoring optional CR) so legal Unicode U+2028/U+2029 never split frames.
+    socket.on('data', (chunk: Buffer) => {
+      buffered += decoder.write(chunk);
+      for (;;) {
+        const nl = buffered.indexOf('\n');
+        if (nl < 0) break;
+        const raw = buffered.slice(0, nl);
+        buffered = buffered.slice(nl + 1);
+        handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+      }
+    });
+    socket.on('end', () => {
+      buffered += decoder.end();
+      if (buffered) {
+        const raw = buffered;
+        buffered = '';
+        handleLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+      }
+    });
+  }
+
+  send(frame: Frame) {
+    if (!this.closed && this.socket.writable) {
+      const encoded = JSON.stringify(frame)
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+      this.socket.write(encoded + '\n');
+    }
+  }
+
+  request<T>(request: BrokerRequest | BrokerHostRequest): Promise<T> {
+    if (this.closed) return Promise.reject(this.closed);
+    const id = ++this.nextId;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
+      this.send({ ...request, id });
+    });
+  }
+
+  disconnect(
+    error: Error = new PierError('delivery_unknown', '运行时托管连接已中断，请核对原会话。', 502),
+  ) {
+    if (this.closed) return;
+    this.closed = error;
+    for (const waiter of this.pending.values()) waiter.reject(error);
+    this.pending.clear();
+    this.socket.destroySoon();
+  }
+}

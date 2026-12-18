@@ -501,6 +501,7 @@ export class DelegationEngine {
           },
           true,
         );
+      else if (op?.sessionId === d.childSessionId && op.state === 'submitted') continue;
       else
         this.handleHumanSend(
           {

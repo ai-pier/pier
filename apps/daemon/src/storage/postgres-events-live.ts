@@ -121,15 +121,22 @@ export abstract class PostgresEventLiveStorage {
     session: EventSessionScope,
     event: EventEmission,
     source: 'snapshot' | 'native' = 'snapshot',
-  ): Promise<PierEvent> {
+    ignoreDuplicate = false,
+  ): Promise<PierEvent | undefined> {
     const at = new Date().toISOString();
     const payload = { ...event, source };
     const res = await tx.query<{ id: number | string }>(
-      `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
-       VALUES ($1, $2, $3, $4, $5::jsonb)
-       RETURNING id`,
+      ignoreDuplicate
+        ? `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           ON CONFLICT DO NOTHING
+           RETURNING id`
+        : `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           RETURNING id`,
       [session.id, session.agent, session.cwd, at, JSON.stringify(payload)],
     );
+    if (!res.rows.length) return undefined;
     const cursor = Number(res.rows[0].id);
     await this.recordLastEventCursor(tx, cursor);
     const full = {
@@ -210,13 +217,56 @@ export abstract class PostgresEventLiveStorage {
     });
   }
 
+  async brokerCursor(epoch: string): Promise<number> {
+    const res = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key = $1`,
+      ['broker_cursor:' + epoch],
+    );
+    return Number(res.rows[0]?.value ?? 0);
+  }
+
+  private async advanceCursor(tx: SqlExecutor, epoch: string, seq: number): Promise<boolean> {
+    if (seq <= 0) return false;
+    const res = await tx.query(
+      `INSERT INTO ${this.tables.settings} AS s (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+       WHERE s.value::bigint < EXCLUDED.value::bigint RETURNING value`,
+      ['broker_cursor:' + epoch, String(seq)],
+    );
+    return res.rows.length > 0;
+  }
+
+  advanceBrokerCursor(epoch: string, seq: number): Promise<boolean> {
+    return this.advanceCursor(this.runner, epoch, seq);
+  }
+
+  applyBrokerStream(
+    epoch: string,
+    seq: number,
+    session: EventSessionScope,
+    request: string,
+    update: NativeStreamUpdate,
+  ): Promise<boolean> {
+    return this.writeStream(session, request, update, { epoch, seq });
+  }
+
   async stream(
     session: EventSessionScope,
     request: string,
     update: NativeStreamUpdate,
   ): Promise<void> {
-    if (this.streamsStopped || this.closed) return;
-    await this.txWithNotifications(async (tx, batch) => {
+    await this.writeStream(session, request, update);
+  }
+
+  private async writeStream(
+    session: EventSessionScope,
+    request: string,
+    update: NativeStreamUpdate,
+    cursor?: { epoch: string; seq: number },
+  ): Promise<boolean> {
+    if (this.streamsStopped || this.closed) return false;
+    return this.txWithNotifications(async (tx, batch) => {
+      if (cursor && !(await this.advanceCursor(tx, cursor.epoch, cursor.seq))) return false;
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
         await tx.query(
           `UPDATE ${this.tables.liveMessages} SET interrupted = TRUE WHERE session = $1 AND request = $2`,
@@ -229,17 +279,24 @@ export abstract class PostgresEventLiveStorage {
             session,
             { type: 'turn.failed', turnId: update.turnId },
             'native',
+            true,
           );
         } else {
           await this.emitInTx(tx, batch, session, { type: 'message.failed' });
         }
-        return;
+        return true;
       }
       if (update.type === 'start') {
         await tx.query(
           `INSERT INTO ${this.tables.liveMessages} (session, request, message, text, at)
            VALUES ($1, $2, $3, $4, $5)`,
-          [session.id, request, update.messageId, update.text ?? '', new Date().toISOString()],
+          [
+            session.id,
+            request,
+            update.messageId,
+            (update.text ?? '').slice(0, MAX_LIVE_MESSAGE_BYTES),
+            new Date().toISOString(),
+          ],
         );
       } else if (update.type === 'delta') {
         const res = await tx.query(
@@ -250,7 +307,15 @@ export abstract class PostgresEventLiveStorage {
               AND char_length(text) + char_length($1) <= $5`,
           [update.text, session.id, request, update.messageId, MAX_LIVE_MESSAGE_BYTES],
         );
-        if (!res.rowCount) throw new Error('Stream delta has no open message');
+        if (!res.rowCount) {
+          const open = await tx.query(
+            `SELECT 1 FROM ${this.tables.liveMessages}
+              WHERE session = $1 AND request = $2 AND message = $3 AND source IS NULL`,
+            [session.id, request, update.messageId],
+          );
+          if (open.rows.length > 0) return true;
+          throw new Error('Stream delta has no open message');
+        }
       } else {
         const res = await tx.query(
           `UPDATE ${this.tables.liveMessages}
@@ -276,6 +341,7 @@ export abstract class PostgresEventLiveStorage {
         },
         'native',
       );
+      return true;
     });
   }
 

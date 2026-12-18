@@ -133,7 +133,7 @@ export function registerDeviceSessionHandlers(
     z
       .object({
         agent: z.string().regex(agentIdPattern),
-        cwd: z.string().min(1).max(4096),
+        cwd: z.string().min(1).max(4096).optional(),
         provider: z.string().regex(providerIdPattern).optional(),
       })
       .strict(),
@@ -235,18 +235,24 @@ export function registerDeviceSessionHandlers(
         requestId: p.requestId,
       });
       const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
-      const receipt = await node.journal.dispatch(
+      return node.journal.dispatch(
         prepared.session,
         p.text ?? '',
         p.requestId,
-        () =>
-          prepared.deliver((forkedId, update) => {
+        async () => {
+          if (parentLock || effectiveSettings?.permissionMode)
+            await node.journal.savePendingOperationSecurity(p.requestId, {
+              permissionMode: effectiveSettings?.permissionMode,
+              maxPermissionMode: parentLock?.maxPermissionMode,
+            });
+          return prepared.deliver((forkedId, update) => {
             void node.events?.stream(
               { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },
               p.requestId,
               update,
             );
-          }),
+          });
+        },
         {
           cwd: prepared.cwd,
           kind: 'fork',
@@ -257,13 +263,6 @@ export function registerDeviceSessionHandlers(
           pierMcp: p.pierMcp,
         },
       );
-      if (parentLock && receipt.sessionId) {
-        await node.journal.lockSessionPermissionMode(
-          receipt.sessionId,
-          parentLock.maxPermissionMode,
-        );
-      }
-      return receipt;
     },
   );
   serve('html', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => ({

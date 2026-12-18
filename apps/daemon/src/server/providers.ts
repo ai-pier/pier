@@ -251,7 +251,7 @@ export function registerProviderRoutes(
   );
   api.get<{
     Params: { agent: Agent };
-    Querystring: { cwd: string; provider?: string; deviceId?: string };
+    Querystring: { cwd?: string; provider?: string; deviceId?: string };
   }>(
     '/sources/:agent/create-models',
     {
@@ -263,7 +263,6 @@ export function registerProviderRoutes(
         },
         querystring: {
           type: 'object',
-          required: ['cwd'],
           additionalProperties: false,
           properties: {
             cwd: { type: 'string', minLength: 1, maxLength: 4096 },

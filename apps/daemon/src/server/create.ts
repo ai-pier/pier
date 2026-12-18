@@ -197,6 +197,16 @@ export function registerCreateRoutes(
         );
         finalText = restrictedContributed + suffix;
       }
+      const isolation =
+        visibility !== undefined || ephemeral !== undefined || delegatedOwnerId !== undefined
+          ? {
+              ...(visibility !== undefined && { visibility }),
+              ...(ephemeral !== undefined && { ephemeral }),
+              ...(delegatedOwnerId !== undefined && {
+                delegatedOwnerId: delegatedOwnerId.trim(),
+              }),
+            }
+          : undefined;
       const receipt = await createNativeSession(
         service,
         journal,
@@ -206,23 +216,14 @@ export function registerCreateRoutes(
           ...(effectiveSettings && { settings: effectiveSettings }),
           ...restricted,
           text: finalText,
+          maxPermissionMode: effectiveMaxMode,
+          isolation,
+          ...(pluginData && { pluginData }),
         },
         undefined,
         providerStore,
       );
       if (receipt.sessionId) {
-        if (effectiveMaxMode) {
-          await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
-        }
-        if (visibility !== undefined || ephemeral !== undefined || delegatedOwnerId !== undefined) {
-          await journal.setSessionIsolation(receipt.sessionId, {
-            ...(visibility !== undefined && { visibility }),
-            ...(ephemeral !== undefined && { ephemeral }),
-            ...(delegatedOwnerId !== undefined && {
-              delegatedOwnerId: delegatedOwnerId.trim(),
-            }),
-          });
-        }
         await notifySessionCreated({
           sessionId: receipt.sessionId,
           agent: rest.agent,

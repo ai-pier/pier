@@ -13,11 +13,16 @@ import { Command } from 'commander';
 import { isPierPluginCliError, PierPluginCliError, type PierPlugin } from '@ai-pier/core/plugin';
 import { type SessionMcpProvider } from '@ai-pier/core';
 import {
-  loadRuntimesResilient,
+  loadRuntimeBindingsResilient,
+  resolveRuntimeEntriesResilient,
   runtimeFailuresToIssues,
   type RuntimeLoadFailure,
 } from './runtime-load.ts';
 import { createRuntimeManagement } from './runtime-management.ts';
+import { splitRuntimeEntries } from './runtimes.ts';
+import { connectRuntimeBroker, type RuntimeBrokerClient } from './runtime-broker-client.ts';
+import { runtimeBrokerCommand } from './runtime-broker-protocol.ts';
+import { runRuntimeBrokerHandoff } from './runtime-broker-server.ts';
 import { pierMcpServers, PierClientError } from '@ai-pier/sdk';
 import { openLocalPier } from '@ai-pier/sdk/local';
 import { buildServer } from './server.ts';
@@ -31,7 +36,7 @@ import { DeviceNode } from './device-node.ts';
 import { FederatedService } from './federated-service.ts';
 import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
 import { certificatePin } from './device-tls.ts';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
 import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import { restartCommand, restartBackgroundDaemon, runRestartHandoff } from './daemon-restart.ts';
@@ -104,12 +109,19 @@ program
     runRestartHandoff(process.argv[1], daemonOptions, !!opts.execute, cliVersion),
   );
 program
+  .command(runtimeBrokerCommand, { hidden: true })
+  .option('--execute')
+  .action((opts: { execute?: boolean }) =>
+    runRuntimeBrokerHandoff(process.argv[1], { stateDir: config.state }, !!opts.execute),
+  );
+program
   .command('serve')
   .description('启动本地 HTTP 与 Web 服务')
   .action(async () => {
     const storage = createHubStorage({ stateDir: config.state, env: process.env });
     await storage.init();
     let ownership: SqliteSessionOwnershipStore | undefined;
+    let brokerClient: RuntimeBrokerClient | undefined;
     try {
       const journal = storage.journal;
       const devices = storage.devices;
@@ -128,15 +140,49 @@ program
           env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
         });
       const quotaStore = new QuotaStore(config.state);
-      const loadedRuntimes = await loadRuntimesResilient(
+      const resolvedRuntimes = await resolveRuntimeEntriesResilient(config.state, process.env);
+      const { broker, inProcess } = splitRuntimeEntries(resolvedRuntimes.entries);
+      if (broker.length) {
+        const expectedRuntimes = broker.map((entry) => {
+          const info = statSync(entry.module);
+          return {
+            id: entry.identity.id,
+            module: entry.module,
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+            optionsJson: JSON.stringify(entry.options ?? {}),
+          };
+        });
+        brokerClient = await connectRuntimeBroker(process.argv[1], {
+          stateDir: config.state,
+          env: process.env,
+          journal,
+          events: storage.events,
+          providers,
+          servers,
+          expectedRuntimes,
+        });
+      }
+      const loadedInProcess = await loadRuntimeBindingsResilient(
+        inProcess,
         config.state,
         process.env,
         (identity) => journal.sessionMcp(identity, servers),
         (identity) => providers.forSource(journal.sessionProviders(identity)),
         (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
       );
-      const runtimeBindings = loadedRuntimes.bindings;
-      const runtimeFailures: RuntimeLoadFailure[] = loadedRuntimes.failures;
+      const runtimeBindings = [...loadedInProcess.bindings];
+      if (brokerClient) {
+        runtimeBindings.push(...brokerClient.bindings);
+        const order = resolvedRuntimes.entries.map(({ identity }) => identity.id);
+        runtimeBindings.sort(
+          (a, b) => order.indexOf(a.adapter.agent) - order.indexOf(b.adapter.agent),
+        );
+      }
+      const runtimeFailures: RuntimeLoadFailure[] = [
+        ...resolvedRuntimes.failures,
+        ...loadedInProcess.failures,
+      ];
       for (const failure of runtimeFailures) {
         console.error(
           `[pier] 运行时扩展加载失败（${failure.stage}）${failure.id ? ' ' + failure.id : ''}：${failure.error}\n` +
@@ -156,7 +202,7 @@ program
         projectPolicy(config.roots),
         hub,
         journal,
-        { ownership, startupIssues: runtimeIssues },
+        { ownership, startupIssues: runtimeIssues, roots: config.roots },
       );
       const quota = new DeviceQuotaService({
         deviceId: devices.id,
@@ -220,6 +266,7 @@ program
         node,
         version: cliVersion,
         isShuttingDown: () => shuttingDown,
+        onPreClose: () => brokerClient?.detachForShutdown(),
         publicBasePath: config.publicBasePath,
         trustForwardedPrefix: config.trustForwardedPrefix,
         localBrowserApproval: platformBrowserApproval(),
@@ -291,9 +338,10 @@ program
       }
     } catch (error) {
       try {
+        await brokerClient?.detachForShutdown();
         await ownership?.close();
       } finally {
-        await storage.close();
+        await storage.close().catch(() => {});
       }
       throw error;
     }
@@ -383,6 +431,7 @@ try {
   const firstArg = process.argv[2];
   const skipPluginInit =
     firstArg === restartCommand ||
+    firstArg === runtimeBrokerCommand ||
     firstArg === 'upgrade' ||
     firstArg === 'connect' ||
     firstArg === 'devices' ||

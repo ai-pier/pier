@@ -14,31 +14,34 @@ import type {
   SessionIsolationMetadata,
   SessionPermissionLock,
   SetSessionIsolationInput,
+  SqlExecutor,
 } from './types.ts';
 
 export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   async rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
+    return this.runner.transaction((tx) => this.rememberPermission(tx, sessionId, mode));
+  }
+
+  protected async rememberPermission(tx: SqlExecutor, sessionId: string, mode: string) {
     const id = sessionId.trim();
     const permissionMode = mode.trim();
     if (!id || !permissionMode) return;
-    await this.runner.transaction(async (tx) => {
-      const lockRes = await tx.query<{ max_permission_mode: string }>(
-        `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
-        [id],
-      );
-      const lock = lockRes.rows[0];
-      if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.max_permission_mode)) {
-        return;
-      }
-      await tx.query(
-        `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (session_id) DO UPDATE
-           SET permission_mode = EXCLUDED.permission_mode,
-               updated_at = EXCLUDED.updated_at`,
-        [id, permissionMode, new Date().toISOString()],
-      );
-    });
+    const lockRes = await tx.query<{ max_permission_mode: string }>(
+      `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
+      [id],
+    );
+    const lock = lockRes.rows[0];
+    if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.max_permission_mode)) {
+      return;
+    }
+    await tx.query(
+      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id) DO UPDATE
+         SET permission_mode = EXCLUDED.permission_mode,
+             updated_at = EXCLUDED.updated_at`,
+      [id, permissionMode, new Date().toISOString()],
+    );
   }
 
   async sessionPermissionMode(sessionId: string): Promise<string | undefined> {
@@ -55,46 +58,48 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     sessionId: string,
     maxPermissionMode: string,
   ): Promise<SessionPermissionLock> {
+    return this.runner.transaction((tx) => this.lockPermission(tx, sessionId, maxPermissionMode));
+  }
+
+  protected async lockPermission(tx: SqlExecutor, sessionId: string, maxPermissionMode: string) {
     const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
-    return this.runner.transaction(async (tx) => {
-      const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
-        `SELECT max_permission_mode, locked_at
-           FROM ${this.tables.sessionPermissionLocks}
-          WHERE session_id = $1
-          FOR UPDATE`,
-        [id],
-      );
-      const existingRow = existingRes.rows[0];
-      const existing = existingRow
-        ? { maxPermissionMode: existingRow.max_permission_mode, lockedAt: existingRow.locked_at }
-        : undefined;
-      const now = new Date().toISOString();
-      const transition = evaluatePermissionLockTransition(id, existing, mode, now);
-      if (transition.action === 'unchanged') return transition.lock;
-      if (transition.action === 'insert') {
-        await tx.query(
-          `INSERT INTO ${this.tables.sessionPermissionLocks} (session_id, max_permission_mode, locked_at)
-           VALUES ($1, $2, $3)`,
-          [id, mode, now],
-        );
-        return transition.lock;
-      }
+    const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
+      `SELECT max_permission_mode, locked_at
+         FROM ${this.tables.sessionPermissionLocks}
+        WHERE session_id = $1
+        FOR UPDATE`,
+      [id],
+    );
+    const existingRow = existingRes.rows[0];
+    const existing = existingRow
+      ? { maxPermissionMode: existingRow.max_permission_mode, lockedAt: existingRow.locked_at }
+      : undefined;
+    const now = new Date().toISOString();
+    const transition = evaluatePermissionLockTransition(id, existing, mode, now);
+    if (transition.action === 'unchanged') return transition.lock;
+    if (transition.action === 'insert') {
       await tx.query(
-        `UPDATE ${this.tables.sessionPermissionLocks}
-            SET max_permission_mode = $1, locked_at = $2
-          WHERE session_id = $3`,
-        [mode, now, id],
-      );
-      await tx.query(
-        `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (session_id) DO UPDATE
-           SET permission_mode = EXCLUDED.permission_mode,
-               updated_at = EXCLUDED.updated_at`,
+        `INSERT INTO ${this.tables.sessionPermissionLocks} (session_id, max_permission_mode, locked_at)
+         VALUES ($1, $2, $3)`,
         [id, mode, now],
       );
       return transition.lock;
-    });
+    }
+    await tx.query(
+      `UPDATE ${this.tables.sessionPermissionLocks}
+          SET max_permission_mode = $1, locked_at = $2
+        WHERE session_id = $3`,
+      [mode, now, id],
+    );
+    await tx.query(
+      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id) DO UPDATE
+         SET permission_mode = EXCLUDED.permission_mode,
+             updated_at = EXCLUDED.updated_at`,
+      [id, mode, now],
+    );
+    return transition.lock;
   }
 
   async sessionPermissionLock(sessionId: string): Promise<SessionPermissionLock | undefined> {
@@ -142,9 +147,10 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   async setSessionIsolation(
     sessionId: string,
     input: SetSessionIsolationInput,
+    executor: SqlExecutor = this.runner,
   ): Promise<SessionIsolationMetadata> {
     const meta = normalizeSessionIsolationInput(sessionId, input, new Date().toISOString());
-    await this.runner.query(
+    await executor.query(
       `INSERT INTO ${this.tables.sessionIsolation}
          (session_id, visibility, ephemeral, delegated_owner_id, updated_at)
        VALUES ($1, $2, $3, $4, $5)

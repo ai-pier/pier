@@ -300,7 +300,10 @@ export function registerWorkspaceRoutes(
             service,
             journal,
             events,
-            effectiveCreation,
+            {
+              ...effectiveCreation,
+              ...(pluginData && { pluginData }),
+            },
             undefined,
             providerStore,
           );

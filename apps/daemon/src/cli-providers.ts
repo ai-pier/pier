@@ -13,6 +13,7 @@ import {
   listRuntimeEntries,
   removeRuntimeEntry,
 } from './runtimes.ts';
+import { inspectRuntimeBroker, stopRuntimeBroker } from './runtime-broker-client.ts';
 import {
   addProviderExtensionEntries,
   listProviderExtensionEntries,
@@ -327,6 +328,17 @@ export function registerProvidersCommands(cli: CliContext) {
     .command('runtime')
     .description(
       '安装与管理本机运行时扩展（runtimes.json），零手改 JSON 即可接入 Codex/Claude/Agy',
+    );
+  runtimeCommand
+    .command('status')
+    .description('查看本机运行时托管进程和活跃会话统计')
+    .action(async () => output(await inspectRuntimeBroker(config.state)));
+  runtimeCommand
+    .command('stop')
+    .description('停止空闲的本机运行时托管进程')
+    .option('--force', '强制停止，包括活跃会话', false)
+    .action(async (opts: { force: boolean }) =>
+      output(await stopRuntimeBroker(config.state, { force: opts.force })),
     );
   runtimeCommand
     .command('list')

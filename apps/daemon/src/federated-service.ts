@@ -263,7 +263,7 @@ export class FederatedService extends PierService {
   async remoteCreateModels(
     deviceId: string,
     agent: Agent,
-    cwd: string,
+    cwd?: string,
     provider?: string,
   ): Promise<ReplyModels> {
     const info = await this.hub.store.get(deviceId);
@@ -273,7 +273,7 @@ export class FederatedService extends PierService {
     if (this.hub.supportsCreationControls(deviceId)) {
       return this.hub.call<ReplyModels>(deviceId, 'createModels', {
         agent,
-        cwd,
+        ...(cwd !== undefined && { cwd }),
         ...(provider && { provider }),
       });
     }

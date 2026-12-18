@@ -33,6 +33,8 @@ export interface RuntimeContext {
 /** An explicitly installed local runtime module exports this contract as its default export. */
 export interface RuntimeExtension {
   protocolVersion: typeof runtimeProtocolVersion;
+  /** Defaults to running in the daemon process. */
+  readonly hosting?: 'broker' | 'in-process';
   id: Agent;
   label: string;
   /** Optional pure identity resolver for multi-instance runtime packages (e.g. generic ACP presets). */

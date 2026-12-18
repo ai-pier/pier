@@ -3,7 +3,7 @@
 // RuntimeLoadFailure instead of aborting the whole daemon. The manifest itself
 // is still parsed strictly: an invalid runtimes.json is a loud startup error.
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, readFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   agentIdPattern,
@@ -19,6 +19,7 @@ import {
   importRuntimeExtension,
   resolveRuntimeIdentity,
   runtimesFile,
+  type ResolvedRuntimeEntry,
   type RuntimeConfigEntry,
 } from './runtimes.ts';
 
@@ -36,6 +37,11 @@ export interface RuntimeLoadFailure {
 
 export interface ResilientRuntimeLoad {
   bindings: Binding[];
+  failures: RuntimeLoadFailure[];
+}
+
+export interface ResilientRuntimeResolution {
+  entries: ResolvedRuntimeEntry[];
   failures: RuntimeLoadFailure[];
 }
 
@@ -102,22 +108,25 @@ function adapterMatches(binding: Binding, identityId: string): boolean {
   return adapterMethodNames.every((name) => typeof binding.adapter?.[name] === 'function');
 }
 
-export async function loadRuntimesResilient(
+export async function resolveRuntimeEntriesResilient(
   state: string,
   env: NodeJS.ProcessEnv,
-  sessionMcp: (identity: string) => SessionMcpProvider,
-  sessionProviders?: (identity: string) => SessionProviderResolver,
-  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
-): Promise<ResilientRuntimeLoad> {
-  const entries = await readRuntimeConfig(state, env);
-  const bindings: Binding[] = [];
+  options?: { bypassModuleCache?: boolean },
+): Promise<ResilientRuntimeResolution> {
+  const rawEntries = await readRuntimeConfig(state, env);
+  const entries: ResolvedRuntimeEntry[] = [];
   const failures: RuntimeLoadFailure[] = [];
   const agentIds = new Set<string>();
 
-  for (const entry of entries) {
+  for (const entry of rawEntries) {
     let extension;
     try {
-      extension = await importRuntimeExtension(entry.module);
+      let cacheBust: string | undefined;
+      if (options?.bypassModuleCache) {
+        const info = await stat(entry.module);
+        cacheBust = `${info.mtimeMs}-${info.size}`;
+      }
+      extension = await importRuntimeExtension(entry.module, cacheBust);
     } catch (error) {
       failures.push(failure(entry.module, 'import', error));
       continue;
@@ -144,13 +153,32 @@ export async function loadRuntimesResilient(
       continue;
     }
 
+    entries.push({ ...entry, extension, identity });
+    agentIds.add(identity.id);
+  }
+
+  return { entries, failures };
+}
+
+export async function loadRuntimeBindingsResilient(
+  entries: readonly ResolvedRuntimeEntry[],
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+): Promise<ResilientRuntimeLoad> {
+  const bindings: Binding[] = [];
+  const failures: RuntimeLoadFailure[] = [];
+
+  for (const { module, identity, extension, options } of entries) {
     const runtimeStateDir = join(state, 'runtimes', identity.id);
     try {
       await mkdir(runtimeStateDir, { recursive: true, mode: 0o700 });
       await chmod(runtimeStateDir, 0o700).catch(() => {});
     } catch (error) {
       failures.push({
-        ...failure(entry.module, 'create', error, identity),
+        ...failure(module, 'create', error, identity),
         code: 'runtime_state_unavailable',
       });
       continue;
@@ -161,7 +189,7 @@ export async function loadRuntimesResilient(
       binding = await extension.create({
         env: Object.freeze({ ...env }),
         stateDir: runtimeStateDir,
-        options: Object.freeze(entry.options ?? {}),
+        options: Object.freeze(options ?? {}),
         sessionMcp: (source) => sessionMcp(identity.id + ':' + source),
         ...(quotaScope && {
           quotaScope: (source: string, accountIdentity?: string) =>
@@ -172,7 +200,7 @@ export async function loadRuntimesResilient(
         }),
       });
     } catch (error) {
-      failures.push(failure(entry.module, 'create', error, identity));
+      failures.push(failure(module, 'create', error, identity));
       continue;
     }
 
@@ -181,17 +209,38 @@ export async function loadRuntimesResilient(
       await binding.adapter?.close?.().catch(() => {});
       const error = new Error('Runtime adapter does not match its registration: ' + identity.id);
       failures.push({
-        ...failure(entry.module, 'validate', error, identity),
+        ...failure(module, 'validate', error, identity),
         code: 'runtime_adapter_invalid',
       });
       continue;
     }
 
     bindings.push(labelled);
-    agentIds.add(identity.id);
   }
 
   return { bindings, failures };
+}
+
+export async function loadRuntimesResilient(
+  state: string,
+  env: NodeJS.ProcessEnv,
+  sessionMcp: (identity: string) => SessionMcpProvider,
+  sessionProviders?: (identity: string) => SessionProviderResolver,
+  quotaScope?: (identity: string, accountIdentity?: string) => LocalQuotaScope,
+): Promise<ResilientRuntimeLoad> {
+  const resolved = await resolveRuntimeEntriesResilient(state, env);
+  const loaded = await loadRuntimeBindingsResilient(
+    resolved.entries,
+    state,
+    env,
+    sessionMcp,
+    sessionProviders,
+    quotaScope,
+  );
+  return {
+    bindings: loaded.bindings,
+    failures: [...resolved.failures, ...loaded.failures],
+  };
 }
 
 export function runtimeFailuresToIssues(failures: readonly RuntimeLoadFailure[]): SourceIssue[] {

@@ -1,4 +1,5 @@
 import { localNotice, interruptedUpgrade, readUpgrade } from './upgrade-state.ts';
+import { stopRuntimeBroker } from './runtime-broker-client.ts';
 import { type PluginLoadFailure } from './plugins.ts';
 import { execSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -216,7 +217,8 @@ export function registerWorkspaceCommands(cli: CliContext) {
     .command('disconnect')
     .description('解除本机与汇总中心的连接（可选同时停止后台守护进程）')
     .option('--stop', '同时停止本机后台 Pier 守护进程')
-    .action(async (opts: { stop?: boolean }) => {
+    .option('--stop-runtimes', '强制停止本机托管运行时，包括活跃会话', false)
+    .action(async (opts: { stop?: boolean; stopRuntimes?: boolean }) => {
       let left = false;
       const disconnect = async () => {
         if (await isLocalDaemonReachable(config.port)) {
@@ -229,10 +231,14 @@ export function registerWorkspaceCommands(cli: CliContext) {
       };
       const stopped = opts.stop ? await stopBackgroundDaemon(config.state, disconnect) : undefined;
       if (!opts.stop) await disconnect();
+      const runtimes = opts.stopRuntimes
+        ? await stopRuntimeBroker(config.state, { force: true })
+        : undefined;
       output({
         ok: true,
         disconnected: left,
         ...(stopped && { daemonStopped: stopped.stopped, pid: stopped.pid }),
+        ...(runtimes && { runtimesStopped: runtimes.stopped }),
       });
     });
   program

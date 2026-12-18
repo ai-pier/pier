@@ -12,12 +12,14 @@ import type {
   SessionCreationHook,
 } from '@ai-pier/core/plugin';
 import { WorkspacePermissionSettingsStore } from '../permission-defaults.ts';
+import type { ReconciledOperationEvent } from '../storage/types.ts';
 import type { StreamContext } from '../server.ts';
 export function createSessionHooks({
   service,
+  journal,
+  shutdown,
   app,
   principals,
-  journal,
   isInternalAgentToolRequest,
 }: StreamContext) {
   const workspacePermissionSettings = new WorkspacePermissionSettingsStore(journal.directory);
@@ -162,6 +164,11 @@ export function createSessionHooks({
     return { text: next, onDelivered };
   }
 
+  const inFlightSessionCreated = new Map<string, Promise<void>>();
+  let pluginsReady = false;
+  let drainingSessionCreated: Promise<void> | undefined;
+  let drainPendingAgain = false;
+
   async function notifySessionCreated(info: {
     sessionId: string;
     agent: Agent;
@@ -171,26 +178,103 @@ export function createSessionHooks({
     pierMcp?: PierMcpAccess;
     pluginData?: Record<string, unknown>;
   }) {
-    for (const listener of [...sessionCreatedListeners]) {
-      try {
-        await listener(info);
-      } catch (err) {
-        app.log.warn(
-          {
-            code: err instanceof PierError ? err.code : 'session_created_failed',
-            sessionId: info.sessionId,
-            requestId: info.requestId,
-          },
-          'pier.plugin.session_created_failed',
-        );
-        throw new PierError(
-          'plugin_binding_failed',
-          '原生会话已创建，插件写入失败。请按操作标识核对回执。',
-          500,
-        );
+    const existing = inFlightSessionCreated.get(info.requestId);
+    if (existing) return existing;
+    const run = (async () => {
+      for (const listener of [...sessionCreatedListeners]) {
+        try {
+          await listener(info);
+        } catch (err) {
+          app.log.warn(
+            {
+              code: err instanceof PierError ? err.code : 'session_created_failed',
+              sessionId: info.sessionId,
+              requestId: info.requestId,
+            },
+            'pier.plugin.session_created_failed',
+          );
+          throw new PierError(
+            'plugin_binding_failed',
+            '原生会话已创建，插件写入失败。请按操作标识核对回执。',
+            500,
+          );
+        }
+      }
+      await journal.clearPendingSessionCreated?.(info.requestId);
+    })();
+    inFlightSessionCreated.set(info.requestId, run);
+    try {
+      await run;
+    } finally {
+      if (inFlightSessionCreated.get(info.requestId) === run) {
+        inFlightSessionCreated.delete(info.requestId);
       }
     }
   }
+
+  const drainPendingSessionCreated = () => {
+    if (!pluginsReady || shutdown.signal.aborted) return;
+    if (drainingSessionCreated) {
+      drainPendingAgain = true;
+      return;
+    }
+    drainingSessionCreated = (async () => {
+      try {
+        do {
+          drainPendingAgain = false;
+          const pending = (await journal.listPendingSessionCreated?.()) ?? [];
+          for (const info of pending) {
+            if (shutdown.signal.aborted) break;
+            try {
+              await notifySessionCreated(info);
+            } catch (error) {
+              app.log.warn(
+                {
+                  requestId: info.requestId,
+                  sessionId: info.sessionId,
+                  code: error instanceof PierError ? error.code : 'session_created_failed',
+                },
+                'pier.plugin.pending_session_created_failed',
+              );
+            }
+          }
+        } while (drainPendingAgain && !shutdown.signal.aborted);
+      } finally {
+        drainingSessionCreated = undefined;
+      }
+    })();
+  };
+  const unsubscribePendingCreated = journal.onPendingSessionCreated?.(() =>
+    drainPendingSessionCreated(),
+  );
+  const pendingReconciledOps: ReconciledOperationEvent[] = [];
+  const emitReconciledOperation = (event: ReconciledOperationEvent) => {
+    if (event.kind !== 'message' || !event.humanSend) return;
+    if (!pluginsReady) {
+      pendingReconciledOps.push(event);
+      return;
+    }
+    if (shutdown.signal.aborted) return;
+    if (event.outcome.state === 'completed') {
+      emitHumanSend({
+        sessionId: event.sessionId,
+        requestId: event.requestId,
+        phase: 'delivered',
+        delivery: event.humanSend.delivery,
+        receipt: event.outcome.receipt,
+      });
+    } else {
+      emitHumanSend({
+        sessionId: event.sessionId,
+        requestId: event.requestId,
+        phase: 'failed',
+        code: event.outcome.error.code,
+        deliveryUnknown:
+          event.outcome.state === 'unknown' || event.outcome.error.code === 'delivery_unknown',
+      });
+    }
+  };
+  const unsubscribeReconciledOp = journal.onOperationReconciled?.(emitReconciledOperation);
 
   return {
     humanSendListeners,
@@ -206,5 +290,15 @@ export function createSessionHooks({
     applyCreatePromptContributors,
     applySendPromptContributors,
     notifySessionCreated,
+    async onPluginsReady() {
+      pluginsReady = true;
+      for (const event of pendingReconciledOps.splice(0)) emitReconciledOperation(event);
+      drainPendingSessionCreated();
+      await drainingSessionCreated;
+    },
+    closeSessionHooks() {
+      unsubscribePendingCreated?.();
+      unsubscribeReconciledOp?.();
+    },
   };
 }

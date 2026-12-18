@@ -216,37 +216,79 @@ export class EventStore {
       return cursor;
     });
   }
-  /** Persist the native producer's partial text and its invalidation in one transaction. */
-  stream(
-    session: Pick<Session, 'id' | 'cwd' | 'agent'>,
+  brokerCursor(epoch: string) {
+    return this.settingNumber('broker_cursor:' + epoch);
+  }
+  advanceBrokerCursor(epoch: string, seq: number) {
+    if (seq <= 0) return false;
+    const result = this.db
+      .prepare(
+        `INSERT INTO event_settings VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value
+         WHERE CAST(value AS INTEGER)<CAST(excluded.value AS INTEGER)`,
+      )
+      .run('broker_cursor:' + epoch, String(seq));
+    return result.changes > 0;
+  }
+  applyBrokerStream(
+    epoch: string,
+    seq: number,
+    session: Scope,
     request: string,
     update: NativeStreamUpdate,
   ) {
-    if (this.streamsStopped || this.closed || !this.db.isOpen) return;
-    this.transaction(() => {
+    return this.writeStream(session, request, update, { epoch, seq });
+  }
+  stream(session: Scope, request: string, update: NativeStreamUpdate) {
+    this.writeStream(session, request, update);
+  }
+  /** Commit the cursor and the corresponding projection before delivering notifications. */
+  private writeStream(
+    session: Scope,
+    request: string,
+    update: NativeStreamUpdate,
+    cursor?: { epoch: string; seq: number },
+  ) {
+    if (this.streamsStopped || this.closed || !this.db.isOpen) return false;
+    return this.transaction(() => {
       this.publicationGate?.assert(session.id);
+      if (cursor && !this.advanceBrokerCursor(cursor.epoch, cursor.seq)) return false;
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
         this.db
           .prepare('UPDATE live_messages SET interrupted=1 WHERE session=? AND request=?')
           .run(session.id, request);
         if (update.type === 'turnFailed') {
-          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native');
+          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native', true);
         } else {
           this.emit(session, { type: 'message.failed' });
         }
-        return;
+        return true;
       }
       if (update.type === 'start') {
         this.db
           .prepare('INSERT INTO live_messages(session,request,message,text,at) VALUES(?,?,?,?,?)')
-          .run(session.id, request, update.messageId, update.text ?? '', new Date().toISOString());
+          .run(
+            session.id,
+            request,
+            update.messageId,
+            (update.text ?? '').slice(0, 4000000),
+            new Date().toISOString(),
+          );
       } else if (update.type === 'delta') {
         const changed = this.db
           .prepare(
             'UPDATE live_messages SET text=text || ? WHERE session=? AND request=? AND message=? AND source IS NULL AND length(text)+length(?)<=4000000',
           )
           .run(update.text, session.id, request, update.messageId, update.text);
-        if (!changed.changes) throw new Error('Stream delta has no open message');
+        if (!changed.changes) {
+          const open = this.db
+            .prepare(
+              'SELECT 1 FROM live_messages WHERE session=? AND request=? AND message=? AND source IS NULL',
+            )
+            .get(session.id, request, update.messageId);
+          if (open) return true;
+          throw new Error('Stream delta has no open message');
+        }
       } else {
         const changed = this.db
           .prepare(
@@ -269,6 +311,7 @@ export class EventStore {
         },
         'native',
       );
+      return true;
     });
   }
   trackedScope(id: string): Scope | undefined {
@@ -595,14 +638,20 @@ export class EventStore {
     session: Pick<Session, 'id' | 'agent' | 'cwd'>,
     event: Emission,
     source: 'snapshot' | 'native' = 'snapshot',
+    ignoreDuplicate = false,
   ) {
     this.publicationGate?.assert(session.id);
     if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return;
     const at = new Date().toISOString();
     const payload = { ...event, source };
     const result = this.db
-      .prepare('INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)')
+      .prepare(
+        ignoreDuplicate
+          ? 'INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING'
+          : 'INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)',
+      )
       .run(session.id, session.agent, session.cwd, at, JSON.stringify(payload));
+    if (ignoreDuplicate && !result.changes) return;
     this.enqueueNotification({
       cwd: session.cwd,
       event: {

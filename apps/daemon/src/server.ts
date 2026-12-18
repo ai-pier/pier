@@ -105,6 +105,7 @@ export interface ServerDependencies {
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
   isShuttingDown?: () => boolean;
+  onPreClose?: () => Promise<void> | void;
   /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
   publicBasePath?: string;
   /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */
@@ -150,6 +151,7 @@ function createRuntime({
   triggerRestart,
   version,
   isShuttingDown,
+  onPreClose,
   publicBasePath,
   trustForwardedPrefix,
 }: ServerDependencies) {
@@ -352,6 +354,17 @@ function createRuntime({
   app.addHook('preClose', async () => {
     events.stopStreams?.();
     shutdown.abort();
+    // Terminate long-lived WebSocket upgrades and detach broker RPCs immediately,
+    // while sweeping only idle keep-alive sockets so in-process writes can settle.
+    for (const socket of app.websocketServer.clients) socket.terminate();
+    await onPreClose?.();
+    if (app.server.listening) {
+      app.server.closeIdleConnections();
+      const closeIdle = setInterval(() => {
+        app.server.closeIdleConnections();
+      }, 50).unref();
+      app.server.once('close', () => clearInterval(closeIdle));
+    }
   });
   const expected = Buffer.from('Bearer ' + journal.token);
   const workspaceRestart = createWorkspaceRestart({
@@ -493,7 +506,12 @@ export function buildServer(dependencies: ServerDependencies) {
     pluginStreamTickets,
     unsubscribeDeviceDisconnect,
     closePluginSubscriptions,
+    onPluginsReady,
+    closeSessionHooks,
   } = context;
+  app.addHook('onReady', async () => {
+    await onPluginsReady();
+  });
   app.register(
     async (api) => {
       registerAuthentication(api, context);
@@ -539,6 +557,7 @@ export function buildServer(dependencies: ServerDependencies) {
       await providerStore.close();
     } finally {
       unsubscribeOnEvent?.();
+      closeSessionHooks();
       unsubscribeBusEvents();
       unsubscribeBusDirectory?.();
       unsubscribeBusDeviceStatus?.();

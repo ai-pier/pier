@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { PierWebSlotContexts } from '@ai-pier/core/plugin';
-import { formatError, isOpenDelegation, type ReviewFinding } from './api.ts';
+import { formatError, type ReviewFinding } from './api.ts';
 import { Icon } from './Icon.tsx';
 import type { MattersWebStore } from './store.ts';
 import { dispatchModeLabel, FindingsList } from './ThreadBannerParts.tsx';
@@ -39,11 +39,6 @@ export function ThreadTopSlot({
       ? latestAnyMatterDelegation
       : undefined;
   const trackedDelegation = delegation ?? historicalWorktreeDelegation;
-  const childDelegations = useMemo(
-    () =>
-      snap.delegations.filter((d) => d.supervisorSessionId === session.id && isOpenDelegation(d)),
-    [snap.delegations, session.id],
-  );
 
   const matterId = binding?.matterId ?? delegation?.matterId;
   const matter = matterId ? snap.matters.find((m) => m.id === matterId) : undefined;
@@ -127,36 +122,23 @@ export function ThreadTopSlot({
     }
   }
 
-  // Non-delegated matter session (Lead or Filed-only)
+  // Non-delegated matter sessions keep their regular entry in session.header.actions.
+  // Only render a compact top banner when a promoted/historical session still has a managed worktree to clean up.
   if (!delegation && binding && matter) {
-    const isLead = binding.role === 'coordinator';
+    if (!historicalWorktreeDelegation && !worktreeError) return null;
     return (
       <div className="mn-thread-wrap">
-        <div className="mn-thread-banner is-quiet" data-testid="mn-thread-banner">
-          <div className="mn-thread-main">
-            <span className="mn-chip">
-              <Icon name="folder" size={12} />
-              <span>{matter.title}</span>
-            </span>
-            <span className={'mn-status-pill' + (isLead ? ' is-lead' : ' is-muted')}>
-              {isLead ? (isEn ? 'Lead' : '主控') : isEn ? 'Filed only' : '仅归类'}
-            </span>
-            {isLead && childDelegations.length > 0 && (
-              <span className="mn-muted">
-                {isEn
-                  ? `${childDelegations.length} delegated task${childDelegations.length > 1 ? 's' : ''}`
-                  : `正在托管 ${childDelegations.length} 个干活对话`}
-              </span>
-            )}
-            {historicalWorktreeDelegation?.worktreeBranch && (
-              <span className="mn-worktree-badge" data-testid="mn-worktree-badge">
-                <Icon name="gitBranch" size={12} />
-                <code className="mn-mono">{historicalWorktreeDelegation.worktreeBranch}</code>
-              </span>
-            )}
-          </div>
-          <div className="mn-thread-actions">
-            {historicalWorktreeDelegation && (
+        {historicalWorktreeDelegation && (
+          <div className="mn-thread-banner is-quiet" data-testid="mn-thread-banner">
+            <div className="mn-thread-main">
+              {historicalWorktreeDelegation.worktreeBranch && (
+                <span className="mn-worktree-badge" data-testid="mn-worktree-badge">
+                  <Icon name="gitBranch" size={12} />
+                  <code className="mn-mono">{historicalWorktreeDelegation.worktreeBranch}</code>
+                </span>
+              )}
+            </div>
+            <div className="mn-thread-actions">
               <button
                 type="button"
                 className="mn-btn-sm"
@@ -167,35 +149,9 @@ export function ThreadTopSlot({
                 <Icon name="trash" size={12} />
                 <span>{isEn ? 'Clean up worktree' : '清理工作副本'}</span>
               </button>
-            )}
-            {isLead && (
-              <button
-                type="button"
-                className="mn-btn-sm"
-                onClick={() =>
-                  store.openMatterDetail(matter.id, 'new-session', session.id, session.id)
-                }
-              >
-                <Icon name="plus" size={12} />
-                <span>{isEn ? 'New chat' : '新建干活对话'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="mn-btn-sm"
-              onClick={() =>
-                store.openMatterDetail(
-                  matter.id,
-                  'memory',
-                  isLead ? session.id : undefined,
-                  session.id,
-                )
-              }
-            >
-              {isEn ? 'Matter' : '事项详情'}
-            </button>
+            </div>
           </div>
-        </div>
+        )}
         {worktreeError && (
           <p className="mn-alert" role="alert" data-testid="mn-worktree-error">
             {worktreeError}

@@ -708,8 +708,9 @@ test(
 
     await drawer.getByTestId('mn-create-submit').click();
     await drawer.waitFor({ state: 'detached' });
-    await page.getByTestId('mn-thread-banner').getByText('Next 留空冷启动').waitFor();
-    await page.getByTestId('mn-thread-banner').getByText('主控').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('Next 留空冷启动').waitFor();
+    await page.getByTestId('mn-header-matter').getByText('主控').waitFor();
+    assert.equal(await page.getByTestId('mn-thread-banner').count(), 0);
 
     const launchedRec = [...fake.records.values()].find((r) =>
       r.received[0]?.startsWith(

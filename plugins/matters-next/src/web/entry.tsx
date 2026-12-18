@@ -12,6 +12,7 @@ import { extractCreationPayload, isOpenDelegation, isUrgentDelegation } from './
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { MatterDrawer } from './MatterDrawer.tsx';
+import { SessionHeaderActions } from './SessionHeaderActions.tsx';
 import { PluginSettingsSlot } from './SettingsPanel.tsx';
 import { buildSessionMenuItems, SidebarMattersSlot } from './SidebarTree.tsx';
 import { MattersWebStore } from './store.ts';
@@ -189,6 +190,7 @@ export function register(host: PierWebPluginHost) {
   slot('home.attention', (ctx) => <HomeAttentionSlot store={store} context={ctx} />);
   slot('home.context-pills', (ctx) => <HomeContextPillSlot store={store} context={ctx} />);
   slot('sidebar.top', (ctx) => <SidebarMattersSlot store={store} context={ctx} />);
+  slot('session.header.actions', (ctx) => <SessionHeaderActions store={store} context={ctx} />);
   slot('thread.top', (ctx) => <ThreadTopSlot store={store} context={ctx} />);
   slot('composer.top', (ctx) => <ComposerIntakeDock store={store} context={ctx} />);
   slot('settings.plugin', (ctx) => <PluginSettingsSlot store={store} isEn={ctx.isEn} />);

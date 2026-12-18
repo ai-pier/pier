@@ -1,4 +1,5 @@
 import { validateReplyImages } from '../reply-images.ts';
+import { BrokerDetachedError } from '../runtime-broker-protocol.ts';
 import {
   PierError,
   formatPeerMessageEnvelope,
@@ -215,7 +216,7 @@ export function registerMessageRoutes(
           if (started) emitHumanSend({ ...target, phase: 'delivered', delivery: mode, receipt });
           return receipt;
         } catch (error) {
-          if (!started) throw error;
+          if (!started || error instanceof BrokerDetachedError) throw error;
           const code = error instanceof PierError ? error.code : 'delivery_unknown';
           emitHumanSend({
             ...target,
@@ -264,9 +265,14 @@ export function registerMessageRoutes(
           req.params.id,
           text,
           requestId,
-          () => {
+          async () => {
             // Only the journal claim owner dispatches. Replays cannot invalidate a live send.
             begin();
+            if (isHumanSend && humanSendLifecycleListeners.size) {
+              await journal.savePendingOperationSecurity(requestId, {
+                humanSend: { delivery: delivery?.mode ?? 'start' },
+              });
+            }
             req.log.info({ session: req.params.id, operationId: requestId }, 'pier.send.dispatch');
             return deliver((update) => {
               void events.stream({ id: req.params.id, cwd, agent }, requestId, update);

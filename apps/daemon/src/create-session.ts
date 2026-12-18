@@ -4,7 +4,7 @@ import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
-import type { JournalStoreInput } from './storage/types.ts';
+import type { JournalStoreInput, SetSessionIsolationInput } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
 import { settingsSchema } from './device-wire.ts';
@@ -27,6 +27,9 @@ type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
   restrictedPluginId?: string;
   images?: ReplyImage[];
   settings?: ReplySettings;
+  maxPermissionMode?: string;
+  isolation?: SetSessionIsolationInput;
+  pluginData?: Record<string, unknown>;
 };
 
 export async function createNativeSession(
@@ -64,10 +67,30 @@ export async function createNativeSession(
     prepared.session,
     text,
     requestId,
-    () =>
-      prepared.deliver((id, update) => {
+    async () => {
+      // Only the dispatch owner may bind permissions and plugin metadata to this request ID.
+      const { maxPermissionMode, isolation, pluginData } = request;
+      const permissionMode = effectiveSettings?.permissionMode;
+      const sessionCreated = pluginData
+        ? {
+            agent,
+            cwd: prepared.cwd,
+            requestId,
+            ...(pierMcp && { pierMcp }),
+            pluginData,
+          }
+        : undefined;
+      if (permissionMode || maxPermissionMode || isolation || sessionCreated)
+        await journal.savePendingOperationSecurity(requestId, {
+          permissionMode,
+          maxPermissionMode,
+          isolation,
+          sessionCreated,
+        });
+      return prepared.deliver((id, update) => {
         void events.stream({ id, cwd: prepared.cwd, agent }, requestId, update);
-      }),
+      });
+    },
     {
       cwd: prepared.cwd,
       kind: 'message',

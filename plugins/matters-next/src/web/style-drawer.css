@@ -152,6 +152,7 @@
 .mn-field select,
 .mn-field textarea {
   width: 100%;
+  min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
   border: 1px solid var(--border-default);
@@ -160,6 +161,19 @@
   color: var(--ink-primary);
   padding: 7px 9px;
   font-size: 12.5px;
+}
+
+.mn-field select {
+  text-overflow: ellipsis;
+}
+
+.mn-field input:disabled,
+.mn-field select:disabled,
+.mn-field textarea:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
 }
 
 .mn-field input:focus,
@@ -394,8 +408,46 @@
 
 .mn-profile-fields {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.35fr) auto minmax(0, 1fr);
+  align-items: end;
+  gap: 8px;
+}
+
+.mn-cascade-arrow {
+  align-self: end;
+  height: 33px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-faint);
+  font-size: 14px;
+  line-height: 1;
+  user-select: none;
+}
+
+.mn-profile-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.mn-inline-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mn-inline-link:hover {
+  text-decoration: underline;
 }
 
 .mn-settings-footer {
@@ -435,5 +487,9 @@
   }
   .mn-profile-fields {
     grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .mn-cascade-arrow {
+    display: none;
   }
 }
