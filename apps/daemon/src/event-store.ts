@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { SessionOwnershipPublicationGate } from './session-ownership-publication.ts';
 import type {
   CatalogScan,
   Activity,
@@ -71,6 +72,15 @@ const toolEvent = TOOL_STATUS_EVENTS;
 /** The native transcript owns history. Partial native output is retained until its transcript row is observed. */
 export class EventStore {
   private readonly db: DatabaseSync;
+  private publicationPolicy?: (id: string, cwd: string) => boolean;
+  private publicationGate?: SessionOwnershipPublicationGate;
+  configureSessionPublicationPolicy(
+    visible: (id: string, cwd: string) => boolean,
+    expectedGeneration?: () => number | undefined,
+  ) {
+    this.publicationPolicy = visible;
+    this.publicationGate = new SessionOwnershipPublicationGate(this.db, expectedGeneration);
+  }
   private readonly listeners = new Set<EventStoreListener>();
   private readonly directoryListeners = new Set<(revision: number) => void>();
   private pendingNotifications: StoredEventRow[] | null = null;
@@ -206,6 +216,7 @@ export class EventStore {
   ) {
     if (this.streamsStopped || this.closed || !this.db.isOpen) return;
     this.transaction(() => {
+      this.publicationGate?.assert(session.id);
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
         this.db
           .prepare('UPDATE live_messages SET interrupted=1 WHERE session=? AND request=?')
@@ -322,6 +333,8 @@ export class EventStore {
     };
   }
   private saveSummary(session: Session) {
+    this.publicationGate?.assert(session.id);
+    if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return 0;
     return this.db
       .prepare(
         `INSERT INTO local_catalog VALUES(?,?)
@@ -351,6 +364,8 @@ export class EventStore {
   }
   nativeText(session: Scope, sample: NativeLiveText) {
     this.transaction(() => {
+      this.publicationGate?.assert(session.id);
+      if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return;
       const { turnId, itemId, observerId, text, fromStart, phase } = sample;
       const args = [session.id, turnId, itemId] as const;
       const previous = this.db
@@ -495,6 +510,7 @@ export class EventStore {
   }
   private transaction<T>(work: () => T, write = true): T {
     this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    this.publicationGate?.reset();
     const batch = write ? ([] as StoredEventRow[]) : null;
     if (batch) {
       this.pendingNotifications = batch;
@@ -518,6 +534,8 @@ export class EventStore {
       }
       this.db.exec('ROLLBACK');
       throw err;
+    } finally {
+      this.publicationGate?.reset();
     }
   }
   alignSourceAgents(sources: ReadonlyArray<{ prefix: string; agent: Agent }>) {
@@ -570,6 +588,8 @@ export class EventStore {
     event: Emission,
     source: 'snapshot' | 'native' = 'snapshot',
   ) {
+    this.publicationGate?.assert(session.id);
+    if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return;
     const at = new Date().toISOString();
     const payload = { ...event, source };
     const result = this.db
@@ -617,13 +637,18 @@ export class EventStore {
   /** An observed source change invalidates a snapshot immediately, even during a catalog scan. */
   publishHints(hints: ReadonlyMap<string, 'session' | 'messages'>) {
     this.transaction(() => {
+      this.publicationGate?.assert();
       const find = this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?');
       const insert = this.db.prepare(
         'INSERT INTO events(session,agent,cwd,at,payload) VALUES(?,?,?,?,?)',
       );
       for (const [id, scope] of hints) {
         const session = find.get(id);
-        if (!session) continue;
+        if (
+          !session ||
+          (this.publicationPolicy && !this.publicationPolicy(id, String(session.cwd)))
+        )
+          continue;
         const at = new Date().toISOString();
         const payload = {
           type: (scope === 'session' ? 'session.updated' : 'transcript.changed') as EventKind,
@@ -703,15 +728,29 @@ export class EventStore {
     // Two daemon readers can hear the same native frame. Only the owning session scope
     // can publish it, and its native turn/item identity deduplicates the transition.
     this.transaction(() => {
-      const inserted = this.db
+      this.publicationGate?.assert();
+      const queued = this.db
         .prepare(
-          `INSERT OR IGNORE INTO events(session,agent,cwd,at,payload)
-        SELECT q.session,s.agent,s.cwd,q.at,q.payload FROM native_queue q JOIN observed s ON s.id=q.session
-        ORDER BY q.rowid
-        RETURNING id,session,agent,cwd,at,payload`,
+          `SELECT q.session,s.agent,s.cwd,q.at,q.payload
+        FROM native_queue q JOIN observed s ON s.id=q.session ORDER BY q.rowid`,
         )
         .all();
-      for (const row of inserted) {
+      const insert = this.db.prepare(`INSERT OR IGNORE INTO events(session,agent,cwd,at,payload)
+        VALUES(?,?,?,?,?) RETURNING id,session,agent,cwd,at,payload`);
+      for (const queuedRow of queued) {
+        if (
+          this.publicationPolicy &&
+          !this.publicationPolicy(String(queuedRow.session), String(queuedRow.cwd))
+        )
+          continue;
+        const row = insert.get(
+          queuedRow.session,
+          queuedRow.agent,
+          queuedRow.cwd,
+          queuedRow.at,
+          queuedRow.payload,
+        );
+        if (!row) continue;
         this.enqueueNotification({
           cwd: String(row.cwd),
           event: {
@@ -734,6 +773,7 @@ export class EventStore {
     scan?: { mode: CatalogScan; request: number },
   ) {
     this.transaction(() => {
+      this.publicationGate?.assert();
       let changed = Number(
         this.db
           .prepare(
@@ -757,6 +797,7 @@ export class EventStore {
       );
       const healthy = agents.filter((a) => !list.issues.some((i) => i.agent === a));
       for (const s of list.sessions) {
+        if (!visible(s.id, s.cwd)) continue;
         changed += Number(this.saveSummary(s));
         const old = previous.get(s.id);
         previous.delete(s.id);
@@ -782,7 +823,18 @@ export class EventStore {
           changed += Number(
             this.db.prepare('DELETE FROM local_catalog WHERE id=?').run(s.id).changes,
           );
-          this.db.prepare('DELETE FROM history_work WHERE session=?').run(s.id);
+          for (const table of [
+            'marks',
+            'history_checkpoints',
+            'history_work',
+            'capabilities',
+            'live_items',
+            'live_messages',
+            'live_versions',
+            'native_queue',
+          ])
+            this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(s.id);
+          this.db.prepare('DELETE FROM observed WHERE id=?').run(s.id);
           continue;
         }
         if (!healthy.includes(s.agent)) continue;
@@ -859,6 +911,7 @@ export class EventStore {
     work?: ObservationWork,
   ) {
     this.transaction(() => {
+      this.publicationGate?.assert(session.id);
       const observed = this.db
         .prepare('SELECT * FROM observed WHERE id=?')
         .get(session.id) as unknown as StoredSession | undefined;

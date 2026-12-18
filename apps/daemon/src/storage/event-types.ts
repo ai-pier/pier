@@ -67,6 +67,10 @@ export interface EventReplayResult {
 }
 
 export interface EventStorage {
+  configureSessionPublicationPolicy?(
+    visible: (id: string, cwd: string) => boolean,
+    expectedGeneration?: () => number | undefined,
+  ): void;
   stopStreams?(): void;
   readonly epoch: string;
   subscribe(listener: EventStoreListener): () => void;
@@ -125,6 +129,10 @@ export interface EventStorage {
 export type EventStoreInput =
   | EventStorage
   | {
+      configureSessionPublicationPolicy?(
+        visible: (id: string, cwd: string) => boolean,
+        expectedGeneration?: () => number | undefined,
+      ): void;
       readonly epoch: string;
       subscribe(listener: EventStoreListener): () => void;
       subscribeDirectoryChanges?(listener: (revision: number) => void): () => void;

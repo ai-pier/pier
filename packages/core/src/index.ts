@@ -6,6 +6,7 @@ export * from './peer-message.ts';
 export * from './replies.ts';
 export * from './adapter.ts';
 export * from './providers.ts';
+export type * from './session-ownership.ts';
 export type Agent = string;
 export const agentIdPattern = /^[a-z][a-z0-9-]{0,23}$/;
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
@@ -39,7 +40,16 @@ export interface DirectoryListing {
 }
 export type Access =
   | { mode: 'reply' }
-  | { mode: 'read-only'; reason: string; reasonCode?: 'session_in_use' };
+  | {
+      mode: 'read-only';
+      reason: string;
+      reasonCode?:
+        | 'session_in_use'
+        | 'native_context_unavailable'
+        | 'ownership_unavailable'
+        | 'ownership_conflict'
+        | 'identity_pending';
+    };
 
 /** Current execution as observed by the native source. Access to send is a separate capability. */
 export interface Activity {

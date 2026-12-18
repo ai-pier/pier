@@ -22,6 +22,7 @@ import { loadCliExtensions } from './cli-extensions.ts';
 import { DeviceHub } from './device-hub.ts';
 import { DeviceNode } from './device-node.ts';
 import { FederatedService } from './federated-service.ts';
+import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
 import { certificatePin } from './device-tls.ts';
 import { readFileSync } from 'node:fs';
 import { platformBrowserApproval } from './local-browser-approval.ts';
@@ -100,6 +101,7 @@ program
   .action(async () => {
     const storage = createHubStorage({ stateDir: config.state, env: process.env });
     await storage.init();
+    let ownership: SqliteSessionOwnershipStore | undefined;
     try {
       const journal = storage.journal;
       const devices = storage.devices;
@@ -123,11 +125,19 @@ program
         (identity) => journal.sessionMcp(identity, servers),
         (identity) => providers.forSource(journal.sessionProviders(identity)),
       );
+      if (
+        storage.driver !== 'sqlite' &&
+        runtimeBindings.some(({ adapter }) => adapter.externalSessionOwnership)
+      )
+        throw new Error('Session ownership requires the SQLite EventStore storage driver.');
+      ownership =
+        storage.driver === 'sqlite' ? new SqliteSessionOwnershipStore(config.state) : undefined;
       const service = new FederatedService(
         runtimeBindings,
         projectPolicy(config.roots),
         hub,
         journal,
+        { ownership },
       );
       const node = new DeviceNode(devices, service, journal, providers);
       const hasPolicyConfig = Boolean(
@@ -175,6 +185,9 @@ program
         ...(policy && { policy }),
         ...(onEvent && { onEvent }),
         webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
+      });
+      app.addHook('onClose', async () => {
+        await ownership?.close();
       });
       let control: Awaited<ReturnType<typeof listenForWindowsShutdown>> | undefined;
       const gracefulShutdown = (signal: NodeJS.Signals | 'shutdown') => {
@@ -234,7 +247,11 @@ program
         );
       }
     } catch (error) {
-      await storage.close().catch(() => {});
+      try {
+        await ownership?.close();
+      } finally {
+        await storage.close();
+      }
       throw error;
     }
   });
