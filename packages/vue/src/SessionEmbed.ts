@@ -149,7 +149,15 @@ export const PierSessionEmbed = defineComponent({
     };
     // Stable for the wrapper lifetime; the React side reads the latest host
     // callback through a ref, so detail notifications never trigger a refetch.
-    const handleDetailChange = (detail: Detail | null) => emit('detailChange', detail);
+    // Prefer the explicit `onDetailChange` prop (the `:on-detail-change` binding
+    // is normalized as a plain prop and is NOT reached by `emit` lookup), and
+    // only fall back to the `detailChange` event for `@detail-change` listeners.
+    // The branch is exclusive so the two binding styles never fire twice.
+    const handleDetailChange = (detail: Detail | null) => {
+      if (typeof props.onDetailChange === 'function') return props.onDetailChange(detail);
+      emit('detailChange', detail);
+      return undefined;
+    };
 
     return () => {
       const hasOpenFile = Boolean(
