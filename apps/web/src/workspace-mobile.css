@@ -214,9 +214,8 @@
   .thread-head-actions .pier-sp-tools-label {
     display: inline;
   }
-  .thread-head-actions .icon-button {
-    width: 28px;
-    height: 28px;
+  .thread-head-actions {
+    --pier-header-control-height: 28px;
   }
   .thread-head .head-menu {
     position: static;

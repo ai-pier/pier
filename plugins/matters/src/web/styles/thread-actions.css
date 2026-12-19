@@ -3,7 +3,7 @@
    labeled trigger must opt out of the layered 28px square width on its own. */
 .matter-entry-trigger.icon-button {
   width: auto;
-  min-width: 28px;
+  min-width: var(--pier-header-control-height, 28px);
   gap: 5px;
   white-space: nowrap;
 }
@@ -22,8 +22,8 @@
 
 @container thread-head (max-width: 640px) {
   .thread-head-actions .matter-entry-trigger.icon-button {
-    width: 28px;
-    min-width: 28px;
+    width: var(--pier-header-control-height, 28px);
+    min-width: var(--pier-header-control-height, 28px);
     padding: 4px;
     gap: 0;
   }
@@ -34,9 +34,14 @@
 
 .thread-head-actions .matter-thread-pill {
   max-width: 148px;
-  height: 26px;
   flex-shrink: 1;
   min-width: 0;
+}
+
+/* Header pills share the slot-wide control height with the other triggers. */
+[data-pier-slot='session.header.actions'] .matter-thread-pill {
+  box-sizing: border-box;
+  height: var(--pier-header-control-height, 28px);
 }
 
 @container thread-head (max-width: 720px) {

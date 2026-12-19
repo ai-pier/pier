@@ -41,6 +41,14 @@
   opacity: 0.45;
 }
 
+/* Inside a session header the badge follows the shared header control height
+   so it lines up with the neighbouring triggers; standalone badges keep the
+   compact size above. */
+[data-pier-slot='session.header.actions'] .pier-usage-badge {
+  height: var(--pier-header-control-height, 28px);
+  flex-shrink: 0;
+}
+
 /* Side Pane Compact View */
 .pier-usage-sidepane {
   padding: 14px 16px 24px;

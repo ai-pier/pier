@@ -273,109 +273,113 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
         </div>
       )}
 
-      <div
-        ref={bodyRef}
-        className="dlg-embed-body"
-        data-testid="pier-embed-body"
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          const result = scrollGuardRef.current!.handleScroll(el, {
-            hasEarlier,
-            loading: loadingEarlier,
-            hasError: Boolean(historyError),
-            hasMessages: projectedMessages.length > 0,
-          });
-          setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
-          if (result.shouldLoad) void loadEarlier(false);
-        }}
-        onWheel={(event) => {
-          const el = event.currentTarget;
-          if (
-            scrollGuardRef.current!.handleWheel(el, event.deltaY, {
+      {/* Fills the leftover height of a definite-height host so the body is not
+          capped there; in auto-height hosts it stays content-sized (see embed.css). */}
+      <div className="dlg-embed-main">
+        <div
+          ref={bodyRef}
+          className="dlg-embed-body"
+          data-testid="pier-embed-body"
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            const result = scrollGuardRef.current!.handleScroll(el, {
               hasEarlier,
               loading: loadingEarlier,
               hasError: Boolean(historyError),
               hasMessages: projectedMessages.length > 0,
-            })
-          ) {
-            void loadEarlier(false);
-          }
-        }}
-      >
-        {loading && !detail ? (
-          <div className="dlg-embed-loading">
-            {isEn ? 'Loading session transcript…' : '正在加载会话内容…'}
-          </div>
-        ) : detail ? (
-          <div ref={readingRef} className="dlg-embed-reading">
-            {hasEarlier && (
-              <div
-                className="dlg-embed-history"
-                data-testid="pier-embed-history"
-                data-state={
-                  loadingEarlier
-                    ? 'loading'
-                    : historyError
-                      ? 'error'
-                      : scrollable
-                        ? 'auto'
-                        : 'manual'
-                }
-              >
-                {loadingEarlier ? (
-                  <div className="dlg-embed-history-status" role="status" aria-live="polite">
-                    <span className="dlg-embed-history-spinner" aria-hidden="true" />
-                    <span>{isEn ? 'Loading earlier messages…' : '正在读取更早的消息…'}</span>
-                  </div>
-                ) : historyError ? (
-                  <div className="dlg-embed-history-error" role="alert">
-                    <span className="dlg-embed-history-error-text">{historyError}</span>
+            });
+            setScrollable((prev) => (prev === result.scrollable ? prev : result.scrollable));
+            if (result.shouldLoad) void loadEarlier(false);
+          }}
+          onWheel={(event) => {
+            const el = event.currentTarget;
+            if (
+              scrollGuardRef.current!.handleWheel(el, event.deltaY, {
+                hasEarlier,
+                loading: loadingEarlier,
+                hasError: Boolean(historyError),
+                hasMessages: projectedMessages.length > 0,
+              })
+            ) {
+              void loadEarlier(false);
+            }
+          }}
+        >
+          {loading && !detail ? (
+            <div className="dlg-embed-loading">
+              {isEn ? 'Loading session transcript…' : '正在加载会话内容…'}
+            </div>
+          ) : detail ? (
+            <div ref={readingRef} className="dlg-embed-reading">
+              {hasEarlier && (
+                <div
+                  className="dlg-embed-history"
+                  data-testid="pier-embed-history"
+                  data-state={
+                    loadingEarlier
+                      ? 'loading'
+                      : historyError
+                        ? 'error'
+                        : scrollable
+                          ? 'auto'
+                          : 'manual'
+                  }
+                >
+                  {loadingEarlier ? (
+                    <div className="dlg-embed-history-status" role="status" aria-live="polite">
+                      <span className="dlg-embed-history-spinner" aria-hidden="true" />
+                      <span>{isEn ? 'Loading earlier messages…' : '正在读取更早的消息…'}</span>
+                    </div>
+                  ) : historyError ? (
+                    <div className="dlg-embed-history-error" role="alert">
+                      <span className="dlg-embed-history-error-text">{historyError}</span>
+                      <button
+                        type="button"
+                        className="dlg-embed-history-retry"
+                        data-testid="pier-embed-history-retry"
+                        onClick={() => void loadEarlier(true)}
+                      >
+                        {isEn ? 'Retry' : '重试'}
+                      </button>
+                    </div>
+                  ) : !scrollable ? (
                     <button
                       type="button"
-                      className="dlg-embed-history-retry"
-                      data-testid="pier-embed-history-retry"
+                      className="dlg-embed-history-btn is-fallback"
+                      data-testid="pier-embed-history-trigger"
                       onClick={() => void loadEarlier(true)}
                     >
-                      {isEn ? 'Retry' : '重试'}
+                      {isEn ? 'Load earlier messages' : '查看更早的消息'}
                     </button>
-                  </div>
-                ) : !scrollable ? (
-                  <button
-                    type="button"
-                    className="dlg-embed-history-btn is-fallback"
-                    data-testid="pier-embed-history-trigger"
-                    onClick={() => void loadEarlier(true)}
-                  >
-                    {isEn ? 'Load earlier messages' : '查看更早的消息'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="dlg-embed-history-btn is-subtle"
-                    data-testid="pier-embed-history-trigger"
-                    onClick={() => void loadEarlier(true)}
-                  >
-                    {isEn ? 'Scroll up for earlier messages' : '向上滚动加载更早消息'}
-                  </button>
-                )}
-              </div>
-            )}
-            <MessageFlow
-              sessionId={detail.session.id}
-              agent={detail.session.agent}
-              messages={projectedMessages}
-              turns={projectedTurns}
-              active={isRunning}
-              client={client}
-              toolBodyLoader={client}
-              htmlRuntimeAssets={htmlRuntimeAssets}
-              renderers={renderers}
-              onOpenMention={onOpenMention}
-              onPreviewSession={onPreviewSession}
-              onOpenFile={onOpenFile}
-            />
-          </div>
-        ) : null}
+                  ) : (
+                    <button
+                      type="button"
+                      className="dlg-embed-history-btn is-subtle"
+                      data-testid="pier-embed-history-trigger"
+                      onClick={() => void loadEarlier(true)}
+                    >
+                      {isEn ? 'Scroll up for earlier messages' : '向上滚动加载更早消息'}
+                    </button>
+                  )}
+                </div>
+              )}
+              <MessageFlow
+                sessionId={detail.session.id}
+                agent={detail.session.agent}
+                messages={projectedMessages}
+                turns={projectedTurns}
+                active={isRunning}
+                client={client}
+                toolBodyLoader={client}
+                htmlRuntimeAssets={htmlRuntimeAssets}
+                renderers={renderers}
+                onOpenMention={onOpenMention}
+                onPreviewSession={onPreviewSession}
+                onOpenFile={onOpenFile}
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
 
       {detail && (

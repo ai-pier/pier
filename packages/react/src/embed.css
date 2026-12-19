@@ -117,10 +117,25 @@
   font-size: 12px;
 }
 
-:where([data-pier-embed]) .dlg-embed-body {
-  flex: 1 1 auto;
+/* The transcript region takes the leftover height of the card. In a
+   definite-height host (flex workbench, fixed card) .dlg-embed-main is
+   definite, so the body's `min-height: 100%` outranks the max-height cap and
+   the transcript fills the card, keeping the composer or read-only bar flush
+   with the bottom. In an auto-height host the percentage is unresolvable and
+   the cap (overridable via --pier-embed-body-max-height) bounds the body so a
+   long transcript scrolls internally instead of growing the page. */
+:where([data-pier-embed]) .dlg-embed-main {
+  flex: 1 1 0%;
   min-height: 0;
-  max-height: 560px;
+  display: flex;
+  flex-direction: column;
+}
+
+:where([data-pier-embed]) .dlg-embed-body {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-height: 100%;
+  max-height: var(--pier-embed-body-max-height, 560px);
   overflow-y: auto;
   overflow-anchor: none;
   overscroll-behavior-y: contain;

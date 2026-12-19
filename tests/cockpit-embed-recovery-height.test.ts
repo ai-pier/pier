@@ -26,6 +26,7 @@ const SHELL_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
   body.auto-flex-layout #phone { height: auto; overflow: visible; }
   body.auto-flex-layout #embed-slot { flex: 0 0 auto; display: flex; flex-direction: column; padding: 10px; }
   body.tall-top #thread-top { height: 210px; }
+  body.cockpit-top #thread-top { height: 88px; }
 </style></head>
 <body>
 <div id="phone"><div id="thread-top">thread.top 宿主槽位（72px）</div><div id="embed-slot"></div></div>
@@ -63,6 +64,11 @@ const layout = params.get('layout') || 'fixed';
 if (layout === 'auto') document.body.classList.add('auto-layout');
 if (layout === 'auto-flex') document.body.classList.add('auto-flex-layout');
 if (params.get('top') === 'tall') document.body.classList.add('tall-top');
+// 1440x900 cockpit workbench: 88px thread.top + 10px slot padding => 792px card.
+if (params.get('top') === 'cockpit') document.body.classList.add('cockpit-top');
+if (params.get('cap')) {
+  document.documentElement.style.setProperty('--pier-embed-body-max-height', params.get('cap'));
+}
 window.__calls = { readIds: [], fork: [], create: [], hostFork: null, hostRuntime: null, nav: [] };
 
 function manyMessages() {
@@ -86,6 +92,15 @@ const recoveryMessages = [
 ];
 
 function detailFor(id) {
+  if (scenario === 'short') {
+    return {
+      session: { id, nativeId: id, agent: 'codex', cwd: '/repo/demo', title: '可写短会话', updatedAt: '2026-12-18T00:00:00Z', activity: { state: 'idle' } },
+      access: { mode: 'reply', reason: '' },
+      acceptsImages: false,
+      messages: recoveryMessages,
+      turns: [{ id: 't1', status: 'completed' }],
+    };
+  }
   if (scenario === 'write') {
     return {
       session: { id, nativeId: id, agent: 'codex', cwd: '/repo/demo', title: '可写长会话', updatedAt: '2026-12-18T00:00:00Z', activity: { state: 'idle' } },
@@ -598,5 +613,129 @@ test(
     }
 
     assert.deepEqual(errors, [], errors.join('\n'));
+  },
+);
+
+interface FlushMetrics {
+  cardHeight: number;
+  footerGap: number;
+  footerTop: number;
+  footerBottom: number;
+  bodyClient: number;
+  bodyScroll: number;
+  bodyMaxHeight: string;
+  docOverflowPx: number;
+  docOverflowX: number;
+}
+
+// Gap between the bottom footer (composer or read-only recovery bar) and the
+// card's inner content edge (border + padding excluded).
+async function readFlush(page: Page, footer: string): Promise<FlushMetrics> {
+  return page.evaluate((selector) => {
+    const embed = document.querySelector("[data-pier-embed='session']") as HTMLElement;
+    const foot = embed.querySelector(selector) as HTMLElement;
+    const body = embed.querySelector('.dlg-embed-body') as HTMLElement;
+    const css = getComputedStyle(embed);
+    const er = embed.getBoundingClientRect();
+    const fr = foot.getBoundingClientRect();
+    const innerBottom =
+      er.bottom - parseFloat(css.borderBottomWidth) - parseFloat(css.paddingBottom);
+    const doc = document.documentElement;
+    return {
+      cardHeight: Math.round(er.height * 100) / 100,
+      footerGap: Math.round((innerBottom - fr.bottom) * 100) / 100,
+      footerTop: fr.top,
+      footerBottom: fr.bottom,
+      bodyClient: body.clientHeight,
+      bodyScroll: body.scrollHeight,
+      bodyMaxHeight: getComputedStyle(body).maxHeight,
+      docOverflowPx: Math.max(0, doc.scrollHeight - window.innerHeight),
+      docOverflowX: Math.max(0, doc.scrollWidth - window.innerWidth),
+    };
+  }, footer);
+}
+
+async function assertWorkbenchFlush(
+  framework: 'react' | 'vue',
+  t: { after: (fn: () => void) => void; diagnostic: (message: string) => void },
+): Promise<void> {
+  const harness = await serveBundle(framework, t);
+  const browser = await launchBrowser(t);
+  const errors: string[] = [];
+  const combos = [
+    { scenario: 'recovery', footer: '.dlg-embed-readonly', viewport: DESKTOP, theme: 'light' },
+    { scenario: 'recovery', footer: '.dlg-embed-readonly', viewport: DESKTOP, theme: 'dark' },
+    { scenario: 'short', footer: '.dlg-embed-composer', viewport: DESKTOP, theme: 'light' },
+    { scenario: 'short', footer: '.dlg-embed-composer', viewport: DESKTOP, theme: 'dark' },
+    { scenario: 'write', footer: '.dlg-embed-composer', viewport: DESKTOP, theme: 'light' },
+    { scenario: 'write', footer: '.dlg-embed-composer', viewport: DESKTOP, theme: 'dark' },
+    { scenario: 'write', footer: '.dlg-embed-composer', viewport: PHONE, theme: 'light' },
+    { scenario: 'write', footer: '.dlg-embed-composer', viewport: PHONE, theme: 'dark' },
+  ];
+  for (const combo of combos) {
+    const name = `${framework}-${combo.scenario}-${combo.viewport.width}-${combo.theme}`;
+    const page = await setupPage(browser, combo.viewport);
+    page.on('pageerror', (e) => errors.push(name + ' pageerror: ' + e.message));
+    page.on('console', (m) => m.type() === 'error' && errors.push(name + ' console: ' + m.text()));
+    await page.goto(
+      `${harness.origin}/?scenario=${combo.scenario}&theme=${combo.theme}&top=cockpit`,
+    );
+    await page.locator(combo.footer).waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(150);
+    const m = await readFlush(page, combo.footer);
+    t.diagnostic(`${name} ${JSON.stringify(m)}`);
+    if (combo.viewport === DESKTOP) {
+      // 900 - 88 (thread.top) - 2 * 10 (slot padding) = 792px workbench card.
+      assert.equal(m.cardHeight, 792, `${name}: card height ${m.cardHeight}`);
+    }
+    assert.ok(
+      m.footerGap >= -0.5 && m.footerGap <= 2,
+      `${name}: footer floats ${m.footerGap}px above the card bottom`,
+    );
+    assert.equal(m.docOverflowPx, 0, `${name}: page overflows by ${m.docOverflowPx}px`);
+    assert.equal(m.docOverflowX, 0, `${name}: page overflows horizontally`);
+    assert.ok(m.footerTop >= 0 && m.footerBottom <= combo.viewport.height + 1, `${name}: clipped`);
+    if (combo.scenario === 'write') {
+      assert.ok(m.bodyScroll > m.bodyClient + 20, `${name}: transcript must scroll internally`);
+      if (combo.viewport === DESKTOP) {
+        assert.ok(m.bodyClient > 560, `${name}: body still capped at ${m.bodyClient}px`);
+      }
+    }
+    await page.screenshot({ path: join(SHOT_DIR, `flush-${name}.png`) });
+    await page.close();
+  }
+
+  // Auto-height document flow keeps the bounded default and honours the override.
+  for (const [cap, limit] of [
+    ['', 560],
+    ['320px', 320],
+  ] as const) {
+    const page = await setupPage(browser, DESKTOP);
+    await page.goto(`${harness.origin}/?scenario=write&theme=light&layout=auto&cap=${cap}`);
+    await page.getByTestId('pier-embed-send-btn').waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(150);
+    const m = await readFlush(page, '.dlg-embed-composer');
+    t.diagnostic(`${framework}-auto-cap${cap || '-default'} ${JSON.stringify(m)}`);
+    assert.ok(m.bodyClient <= limit, `${framework} auto body ${m.bodyClient} > ${limit}`);
+    assert.ok(m.bodyClient >= limit - 10, `${framework} auto body collapsed: ${m.bodyClient}`);
+    assert.ok(m.bodyScroll > m.bodyClient + 20, `${framework} auto body must scroll`);
+    await page.close();
+  }
+  assert.deepEqual(errors, [], errors.join('\n'));
+}
+
+test(
+  'React embed fills a 1440x900 full-height workbench card so composer and read-only bar sit flush',
+  { timeout: 120_000 },
+  async (t) => {
+    await assertWorkbenchFlush('react', t);
+  },
+);
+
+test(
+  'Vue embed fills a 1440x900 full-height workbench card so composer and read-only bar sit flush',
+  { timeout: 120_000 },
+  async (t) => {
+    await assertWorkbenchFlush('vue', t);
   },
 );

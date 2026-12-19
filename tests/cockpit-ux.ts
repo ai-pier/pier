@@ -46,10 +46,49 @@ async function checkBadge(badge: Locator, theme: string) {
   assert.notEqual(initial.border, hover.border);
 }
 
+/** The three native header controls share one rendered height and one row. */
+export async function checkControlHeights(page: Page, standalone: boolean) {
+  const slot = page.locator('[data-pier-slot="session.header.actions"]');
+  const controls = [
+    slot.locator('.matter-entry-trigger'),
+    slot.locator('.pier-usage-badge'),
+    ...(standalone ? [] : [page.getByTestId('plugin-sidepane-tools-trigger')]),
+  ];
+  const boxes = [];
+  for (const control of controls) {
+    await control.waitFor();
+    boxes.push(
+      await control.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          name: el.className,
+          top: rect.top,
+          height: rect.height,
+          right: rect.right,
+          clipped: el.scrollWidth > el.clientWidth + 1,
+          wrap: getComputedStyle(el).whiteSpace,
+        };
+      }),
+    );
+  }
+  const detail = JSON.stringify(boxes);
+  const heights = boxes.map((box) => box.height);
+  const centers = boxes.map((box) => box.top + box.height / 2);
+  assert.ok(Math.max(...heights) - Math.min(...heights) <= 1, `header heights differ: ${detail}`);
+  for (const height of heights) assert.ok(Math.abs(height - 28) <= 0.5, detail);
+  assert.ok(Math.max(...centers) - Math.min(...centers) <= 1, `header row wraps: ${detail}`);
+  const viewport = page.viewportSize()!;
+  for (const box of boxes) {
+    assert.ok(!box.clipped && box.right <= viewport.width + 1, `header control clipped: ${detail}`);
+    assert.equal(box.wrap, 'nowrap', detail);
+  }
+}
+
 export async function checkHeaderActions(page: Page, theme: string, standalone = false) {
   const tools = page.getByTestId('plugin-sidepane-tools-trigger');
   if (!standalone) {
     await tools.waitFor();
+    await checkControlHeights(page, false);
     assert.equal(
       await tools.evaluate((el) =>
         el.closest('[data-pier-theme]')?.getAttribute('data-pier-theme'),
@@ -142,6 +181,7 @@ export async function checkStandalone(page: Page, theme: string) {
   );
   const badge = page.locator('#direct-badge .pier-usage-badge');
   await badge.waitFor();
+  await checkControlHeights(page, true);
   assert.equal(await badge.getAttribute('data-pier-theme'), theme);
   assert.equal(await page.locator('.pier-sp-header-actions').count(), 0);
   await checkBadge(badge, theme);

@@ -191,6 +191,8 @@
 }
 
 .thread-head-actions {
+  /* Shared with plugin header controls so the whole action row stays aligned. */
+  --pier-header-control-height: 28px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -200,8 +202,8 @@
 }
 
 .thread-head-actions .icon-button {
-  width: 28px;
-  height: 28px;
+  width: var(--pier-header-control-height);
+  height: var(--pier-header-control-height);
   flex-shrink: 0;
 }
 
@@ -221,11 +223,8 @@
     display: none;
   }
   .thread-head-actions {
+    --pier-header-control-height: 26px;
     gap: 2px;
-  }
-  .thread-head-actions .icon-button {
-    width: 26px;
-    height: 26px;
   }
   .thread-head-actions .thread-action-mesh {
     display: none;

@@ -1,6 +1,6 @@
 import { Icon } from './Icon.tsx';
 import { EscalationCustomReply } from './EscalationCustomReply.tsx';
-import { isLongEscalationReason } from './escalation-format.ts';
+import { escalationReasonText, isLongEscalationReason } from './escalation-format.ts';
 import type { MatterDelegation } from '../model.ts';
 import type { PendingCardEntry } from './pending-escalation-resolves.ts';
 
@@ -56,8 +56,7 @@ export function EscalationCard({
   onStatusAction,
 }: EscalationCardProps) {
   const reason =
-    d.escalation?.reason ||
-    d.lastSummary ||
+    escalationReasonText(d.escalation?.reason, d.lastSummary) ||
     (isEn
       ? 'This delegated task needs your decision to continue.'
       : '该托管子任务已触发人工升级，请拍板决定下一步。');

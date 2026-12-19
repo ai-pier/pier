@@ -52,6 +52,12 @@ import {
   type MatterMemoryStore,
 } from '../plugins/matters/src/index.ts';
 
+import {
+  escalationReasonText,
+  stripMarkdownInline,
+  stripMarkdownMultiline,
+} from '../plugins/matters/src/web/escalation-format.ts';
+
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
 const webDistDir = fileURLToPath(new URL('../apps/web/dist', import.meta.url));
@@ -333,6 +339,26 @@ test('Old binding table migrates in place and a fresh store consumes the index d
   } finally {
     second.close();
   }
+});
+
+test('Escalation card text strips inline Markdown from reason and lastSummary fallback', () => {
+  const reason = '请拍板 **PPE 0.15.3** 原生样式：`pnpm test` 已全部通过';
+  assert.equal(
+    escalationReasonText(reason, undefined),
+    '请拍板 PPE 0.15.3 原生样式：pnpm test 已全部通过',
+  );
+  // Same rules as the sidebar/drawer single-line cleaner.
+  assert.equal(escalationReasonText(reason, undefined), stripMarkdownInline(reason));
+  assert.equal(
+    escalationReasonText(undefined, '已完成 [详情](https://example.com) ~~旧方案~~ __待定__'),
+    '已完成 详情 旧方案 待定',
+  );
+  assert.equal(escalationReasonText('  ** ``  ', '**回退摘要**'), '回退摘要');
+  assert.equal(escalationReasonText(null, '  '), '');
+  assert.equal(
+    stripMarkdownMultiline('**第一行**  说明\r\n\n\n\n2）`命令`\n3）收尾'),
+    '第一行 说明\n\n2）命令\n3）收尾',
+  );
 });
 
 test('Dispatch inherits device-local model settings only when compatible', () => {
@@ -5479,9 +5505,10 @@ test(
     assert.match(mock.sessions.get(launchedSession.nativeId)!.received[0], /<pier-matter>/);
 
     // 4. Upgraded ThreadTopEscalations: long multi-line reason with long URL + 3 Chinese decision options
+    // Reason carries raw inline Markdown (bold + backticks) that thread.top must clean (U19).
     const longReason = [
-      '本次发布前联调发现两个网关兼容差异，需要确认上线策略：',
-      '1）旧版客户端仍在请求 /v1/legacy/sync 接口，完整回放日志见 https://example.com/releases/v0.11/verification/long-report-path/gateway-compatibility-diff-summary-20261216.html',
+      '本次发布前联调发现两个网关兼容差异，需要确认 **上线策略**：',
+      '1）旧版客户端仍在请求 `/v1/legacy/sync` 接口，完整回放日志见 https://example.com/releases/v0.11/verification/long-report-path/gateway-compatibility-diff-summary-20261216.html',
       '2）移动端 390px 弱网环境下如果直接移除旧接口，存量客户端会出现 404 重试风暴；',
       '3）保留兼容路由 1 个小版本仅增加约 40 行适配代码，零核心耦合且可在下个窗口平滑下线；',
       '4）请从下方三个方案中选择拍板，确认后子会话将立即按选定方案完成收尾并补齐回归测试。',
@@ -5532,6 +5559,9 @@ test(
     // Long reason is clamped by default & zero bottom clipping on desktop 1440px (light + dark)
     const reasonEl = escCard.getByTestId('escalation-reason');
     assert.match((await reasonEl.getAttribute('class')) ?? '', /\bis-clamped\b/);
+    const reasonText = (await reasonEl.textContent()) ?? '';
+    assert.doesNotMatch(reasonText, /\*\*|`/, 'thread.top reason must not leak raw Markdown');
+    assert.match(reasonText, /需要确认 上线策略：\n1）旧版客户端仍在请求 \/v1\/legacy\/sync 接口/);
     // Collapse toggle exposes the distinct full label while expanded (not a duplicate bare「收起」)
     await escCard
       .getByTestId('escalation-collapse-btn')

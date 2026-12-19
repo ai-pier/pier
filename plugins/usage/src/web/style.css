@@ -1,10 +1,5 @@
 @import '../ui/usage.css';
 
-.thread-head-actions .pier-usage-badge {
-  height: 26px;
-  flex-shrink: 0;
-}
-
 @container thread-head (max-width: 720px) {
   .thread-head-actions .pier-usage-badge-sep,
   .thread-head-actions .pier-usage-badge-hit {

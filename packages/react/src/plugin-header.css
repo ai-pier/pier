@@ -36,7 +36,9 @@
 }
 
 /* The native thread and PierToolsMenu mount the same slot. Leave plugin badges
-   and menu items with their own classes in control of their presentation. */
+   and menu items with their own classes in control of their presentation.
+   Every header control shares one height token so the row stays aligned; a
+   host may set --pier-header-control-height on any ancestor to resize it. */
 .pier-sp-plugin-launch,
 .pier-sp-tools-trigger,
 :where([data-pier-slot='session.header.actions']) > button:where(:not([class])),
@@ -48,7 +50,7 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 26px;
+  height: var(--pier-header-control-height, 28px);
   padding: 0 8px;
   border-radius: var(--radius-sm, var(--pier-radius-sm));
   border: 1px solid var(--border-default, var(--pier-border));
@@ -73,8 +75,8 @@
 }
 
 :where([data-pier-slot='session.header.actions']) .icon-button {
-  width: 28px;
-  height: 28px;
+  width: var(--pier-header-control-height, 28px);
+  height: var(--pier-header-control-height, 28px);
   padding: 4px;
   list-style: none;
 }
