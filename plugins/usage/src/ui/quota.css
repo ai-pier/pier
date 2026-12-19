@@ -94,6 +94,11 @@
 .pier-quota-state {
   color: var(--pq-muted);
 }
+.pier-quota-scope-id {
+  font-size: 12px;
+  line-height: 1.4;
+  min-width: 0;
+}
 .pier-quota-refresh,
 .pier-quota-badge {
   min-height: 44px;

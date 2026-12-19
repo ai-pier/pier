@@ -1,5 +1,6 @@
 import type { QuotaView } from '@ai-pier/core';
 import type { UsageLocale } from './format.ts';
+import { quotaResultLabel } from './quota-format.ts';
 import { QuotaExtraUsage, QuotaRefreshButton, QuotaWindowDetails } from './QuotaWindowDetails.tsx';
 
 export function PierQuotaCard({
@@ -19,8 +20,13 @@ export function PierQuotaCard({
 }) {
   const snapshot = view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
   const en = locale === 'en';
+  const stateText = quotaResultLabel(view.current, locale);
   return (
-    <article className="pier-quota-card" data-testid="pier-quota-card">
+    <article
+      className="pier-quota-card"
+      data-testid="pier-quota-card"
+      data-state={view.current.kind}
+    >
       <header>
         <strong>
           {snapshot?.label ??
@@ -28,25 +34,20 @@ export function PierQuotaCard({
               ? view.target.owner.agent
               : view.target.owner.providerId)}
         </strong>
-        <small>
-          {en ? 'Profile scope' : 'Profile 归属'} · {view.target.sourceBindingId} ·{' '}
-          {view.target.quotaScopeId}
+        <small
+          className="pier-quota-scope-id"
+          title={`${view.target.sourceBindingId} · ${view.target.quotaScopeId}`}
+        >
+          {en ? 'Profile source' : 'Profile 来源'} · {view.target.sourceBindingId}
         </small>
       </header>
-      <p className="pier-quota-state">
+      <p
+        className="pier-quota-state"
+        data-reason={view.current.kind === 'unavailable' ? view.current.reason : undefined}
+      >
         {view.connectivity === 'offline' ? (en ? 'Offline · ' : '离线 · ') : ''}
         {view.freshness === 'stale' ? (en ? 'Stale · ' : '陈旧观测 · ') : ''}
-        {view.current.kind === 'failed'
-          ? `${en ? 'Observation failed' : '本次观测失败'}: ${view.current.code}`
-          : view.current.kind === 'unavailable'
-            ? view.current.reason
-            : snapshot?.completeness === 'partial'
-              ? en
-                ? 'Partial observation'
-                : '部分额度未知'
-              : en
-                ? 'Observed'
-                : '已观测'}
+        {stateText}
       </p>
       {snapshot?.plan && (
         <p>

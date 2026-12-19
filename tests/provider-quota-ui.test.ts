@@ -14,6 +14,7 @@ import { PierQuotaOverview } from './plugins/usage/src/ui/PierQuotaOverview.tsx'
 import { PierSessionQuotaBadge } from './plugins/usage/src/ui/PierSessionQuotaBadge.tsx';
 import { PierSessionQuotaBadge as VueBadge } from './plugins/usage/src/vue/quota.ts';
 import { register } from './plugins/usage/src/web/entry.tsx';
+import { quotaTargetKey } from './plugins/usage/src/quota-model.ts';
 const now=Date.now(), observedAt=new Date(now).toISOString();
 const target={deviceId:'device-a',sourceBindingId:'runtime.aaaaaaaaaaaaaaaaaaaaaaaa',owner:{kind:'runtime',agent:'test-runtime'},quotaScopeId:'profile-a',accountGeneration:'generation-a'};
 const snapshot={version:1,target,label:'Profile A',observedAt,completeness:'complete',windows:[
@@ -66,6 +67,40 @@ if(mode==='vue'){let app;const render=id=>{if(app)app.unmount();app=createApp({r
 if(mode==='web'){let registration;const host={request:(...args)=>client.requestJson(...args),getState:()=>({catalogRevision:1}),registerWorkspaceView:()=>()=>{},registerSidePaneTab:()=>()=>{},registerSlot:(_slot,mount)=>{registration=mount(document.getElementById('badge'),{session:{id:'native',updatedAt:observedAt},isEn:false});return()=>registration.dispose();},openWorkspaceView:()=>{},openSidePaneTab:()=>{}};const dispose=register(host);window.change=id=>registration.update({session:{id,updatedAt:observedAt},isEn:false});window.dispose=dispose;}
 const overview=createRoot(document.getElementById('overview'));overview.render(React.createElement(PierQuotaOverview,{client,theme}));
 };
+window.mountAuto=()=>{
+window.autoCalls=[];
+window.autoRequests=[];
+let autoOpen=false;
+const nowIso=new Date().toISOString();
+const autoTargets=[1,2,3,4].map(n=>({deviceId:'dev-auto',sourceBindingId:'runtime.auto000000000000000000a'+n,owner:{kind:'runtime',agent:'agy'},quotaScopeId:'synth-auto-'+n,accountGeneration:'gen-auto-'+n}));
+const lockedTarget={deviceId:'dev-auto',sourceBindingId:'runtime.locked00000000000000000bb',owner:{kind:'runtime',agent:'agy'},quotaScopeId:'synth-locked',accountGeneration:'gen-locked'};
+const coolingTarget={deviceId:'dev-auto',sourceBindingId:'runtime.cool000000000000000000cc',owner:{kind:'runtime',agent:'agy'},quotaScopeId:'synth-cool',accountGeneration:'gen-cool'};
+const makeEstablished=body=>{
+const request=JSON.parse(body||'{}');
+const target={deviceId:request.deviceId,sourceBindingId:request.sourceBindingId,owner:request.owner,quotaScopeId:'real-'+request.sourceBindingId.slice(-2),accountGeneration:'gen-real'};
+return {target,current:{kind:'available',snapshot:{version:1,target,label:'Agy',observedAt:nowIso,completeness:'complete',windows:[{id:'w1',label:'5h窗',metric:{kind:'percent',usedPercent:10,remainingPercent:90},modelMatch:{kind:'all'},source:'active',observedAt:nowIso,windowSeconds:18000}]}},freshness:'fresh',connectivity:'online'};
+};
+const initialView=target=>({target,current:{kind:'unavailable',reason:'scope-unverified'},capabilities:{active:'supported',passive:false},freshness:'stale',connectivity:'online'});
+const coolingView=Object.assign(initialView(coolingTarget),{nextRefreshAt:new Date(Date.now()+60000).toISOString()});
+const autoClient={requestJson:async(path,init)=>{
+window.autoCalls.push({path,method:init&&init.method,body:init&&init.body});
+if(path==='/api/plugins/usage/quota')return {version:1,devices:[{deviceId:'dev-auto',deviceName:'Auto',online:true,status:'ready',views:[...autoTargets.map(initialView),initialView(lockedTarget),coolingView],refreshableTargets:autoTargets.map(quotaTargetKey)}]};
+if(path==='/api/plugins/usage/quota/refresh'){
+const body=init&&init.body;
+if(autoOpen)return Promise.resolve(makeEstablished(body));
+return new Promise(resolve=>window.autoRequests.push({body,resolve}));
+}
+throw new Error('Unexpected auto path '+path);
+}};
+const root=createRoot(document.getElementById('overview'));
+root.render(React.createElement(PierQuotaOverview,{client:autoClient}));
+window.resolveAuto=()=>{
+autoOpen=true;
+const pending=window.autoRequests.splice(0);
+for(const request of pending)request.resolve(makeEstablished(request.body));
+};
+window.disposeAuto=()=>root.unmount();
+};
 `;
 
 test(
@@ -82,12 +117,15 @@ test(
       define: { 'process.env.NODE_ENV': '"production"' },
     });
     const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
     await mkdir(resolve(root, 'dist/quota-visual'), { recursive: true });
     try {
       for (const mode of ['web', 'react', 'vue'])
         for (const theme of ['light', 'dark'])
-          for (const width of [1000, 390]) {
+          for (const width of [1440, 390]) {
             const context = await browser.newContext({
               viewport: { width, height: 900 },
               hasTouch: width === 390,
@@ -196,7 +234,10 @@ test(
       nodePaths: [resolve(root, 'plugins/usage/node_modules')],
       define: { 'process.env.NODE_ENV': '\"production\"' },
     });
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
     try {
       const page = await browser.newPage();
       await page.setContent('<div id="badge"></div>');
@@ -253,7 +294,10 @@ test(
       define: { 'process.env.NODE_ENV': '"production"' },
     });
     const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
     try {
       const page = await browser.newPage({ viewport: { width: 390, height: 900 }, hasTouch: true });
       const errors: string[] = [];
@@ -325,6 +369,144 @@ test(
         (window as unknown as { disposeVisibility(): void }).disposeVisibility(),
       );
       assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'quota UI: authorized cold scopes drain a bounded two-worker queue once; locked and cooling targets are never probed',
+  { timeout: 60_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      await page.setContent(
+        `<html><head><style>${css}</style></head><body style="margin:12px;background:#fff"><div id="overview"></div></body></html>`,
+      );
+      await page.addScriptTag({ content: bundle.outputFiles[0].text });
+      await page.evaluate(() => (window as unknown as { mountAuto(): void }).mountAuto());
+      const cards = page.getByTestId('pier-quota-card');
+      await cards.first().getByText('账户归属待确认，首次读取后显示额度').waitFor();
+      const refreshSources = async (): Promise<string[]> =>
+        page.evaluate(() =>
+          (
+            window as unknown as {
+              autoCalls: Array<{ path: string; method?: string; body?: string }>;
+            }
+          ).autoCalls
+            .filter((call) => call.path.includes('/quota/refresh'))
+            .map((call) => {
+              try {
+                return JSON.parse(call.body ?? '{}').sourceBindingId as string;
+              } catch {
+                return '';
+              }
+            }),
+        );
+      // Concurrency is bounded to two: only the first two authorized targets
+      // are in flight while their responses are held open.
+      await page.waitForFunction(
+        () =>
+          (
+            window as unknown as {
+              autoCalls: Array<{ path: string }>;
+            }
+          ).autoCalls.filter((call) => call.path.includes('/quota/refresh')).length === 2,
+      );
+      const inFlight = await refreshSources();
+      assert.deepEqual(
+        [...inFlight].sort(),
+        [
+          'runtime.auto000000000000000000a1',
+          'runtime.auto000000000000000000a2',
+          'runtime.auto000000000000000000a3',
+          'runtime.auto000000000000000000a4',
+        ].slice(0, 2),
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                autoCalls: Array<{ path: string; method?: string }>;
+              }
+            ).autoCalls.filter(
+              (call) => call.path.includes('/quota/refresh') && call.method === 'POST',
+            ).length,
+        ),
+        2,
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            (window as unknown as { autoCalls: Array<{ path: string }> }).autoCalls.filter(
+              (call) => call.path === '/api/plugins/usage/quota',
+            ).length,
+        ),
+        1,
+      );
+
+      // Release the first pair; the mount-scoped queue must drain the remaining
+      // two even though each replacement updates the overview data.
+      await page.evaluate(() => (window as unknown as { resolveAuto(): void }).resolveAuto());
+      await page.waitForFunction(
+        () =>
+          (
+            window as unknown as {
+              autoCalls: Array<{ path: string }>;
+            }
+          ).autoCalls.filter((call) => call.path.includes('/quota/refresh')).length === 4,
+      );
+      const sources = await refreshSources();
+      assert.deepEqual([...sources].sort(), [
+        'runtime.auto000000000000000000a1',
+        'runtime.auto000000000000000000a2',
+        'runtime.auto000000000000000000a3',
+        'runtime.auto000000000000000000a4',
+      ]);
+      assert.ok(
+        !sources.some((id) => id.includes('locked') || id.includes('cool')),
+        'locked and cooling targets are never probed',
+      );
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid="pier-quota-card"][data-state="available"]')
+            .length === 4,
+      );
+      const availableLabels = await page
+        .locator('[data-testid="pier-quota-card"][data-state="available"] header strong')
+        .allTextContents();
+      assert.deepEqual(availableLabels, ['Agy', 'Agy', 'Agy', 'Agy']);
+      assert.equal(await cards.first().getAttribute('data-state'), 'available');
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const refreshCountAfter = await page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              autoCalls: Array<{ path: string }>;
+            }
+          ).autoCalls.filter((call) => call.path.includes('/quota/refresh')).length,
+      );
+      assert.equal(refreshCountAfter, 4, 'the auto path must not loop after establishment');
+      assert.deepEqual(errors, []);
+      await page.evaluate(() => (window as unknown as { disposeAuto(): void }).disposeAuto());
     } finally {
       await browser.close();
     }

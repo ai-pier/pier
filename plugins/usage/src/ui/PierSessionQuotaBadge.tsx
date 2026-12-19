@@ -6,7 +6,9 @@ import {
   quotaBottleneck,
   quotaChannelLabel,
   quotaCountdown,
+  quotaFailureLabel,
   quotaMetricLabel,
+  quotaUnavailableLabel,
   relevantQuotaWindows,
 } from './quota-format.ts';
 import { QuotaExtraUsage, QuotaRefreshButton, QuotaWindowDetails } from './QuotaWindowDetails.tsx';
@@ -190,11 +192,11 @@ export function PierSessionQuotaBadge({
           <p>{en ? 'Model quota match unknown' : '模型额度未知，选择模型或查看账户窗口'}</p>
         )}
         {view?.current.kind === 'failed' && (
-          <p role="alert">
-            {en ? 'Observation failed' : '本次观测失败'}: {view.current.code}
-          </p>
+          <p role="alert">{quotaFailureLabel(view.current.code, locale)}</p>
         )}
-        {view?.current.kind === 'unavailable' && <p>{view.current.reason}</p>}
+        {view?.current.kind === 'unavailable' && (
+          <p>{quotaUnavailableLabel(view.current.reason, locale)}</p>
+        )}
         {snapshot && <QuotaWindowDetails windows={snapshot.windows} now={now} locale={locale} />}
         {snapshot?.extraUsage && (
           <QuotaExtraUsage usage={snapshot.extraUsage} locale={locale} now={now} />

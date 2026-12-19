@@ -4,6 +4,7 @@ import { resolveQuotaClient } from './quota-client.ts';
 import type { QuotaOverviewResponse } from '../quota-model.ts';
 import { quotaTargetKey } from '../quota-model.ts';
 import { type UsageClientLike, type UsageLocale, type UsageTheme } from './format.ts';
+import { quotaAutoEstablishable } from './quota-format.ts';
 import { useQuotaClock, useQuotaSnapshot } from './useQuotaSnapshot.ts';
 import { PierQuotaCard } from './PierQuotaCard.tsx';
 
@@ -44,6 +45,21 @@ export function PierQuotaOverview({
   const [owner, setOwner] = useState('');
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [refreshError, setRefreshError] = useState<string>();
+  // Cold runtimes only have a synthetic unverified scope and need one active
+  // read to prove the account. When the server already authorized that
+  // establishment, perform it once per mount, bounded to two concurrent probes
+  // and never for cooling/established targets. The queue is mount-scoped so
+  // the data replacement from each probe cannot strand later candidates.
+  const autoTried = useRef(new Set<string>());
+  const autoQueue = useRef<QuotaView[]>([]);
+  const autoActive = useRef(0);
+  const autoStopped = useRef(false);
+  useEffect(() => {
+    autoStopped.current = false;
+    return () => {
+      autoStopped.current = true;
+    };
+  }, []);
   const now = useQuotaClock(Boolean(data));
   const en = locale === 'en';
   const owners = [
@@ -93,6 +109,44 @@ export function PierQuotaOverview({
       });
     }
   }
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    if (!data) return;
+    const nowMs = Date.now();
+    let added = false;
+    for (const entry of data.devices) {
+      const refreshable = new Set(entry.refreshableTargets ?? []);
+      for (const view of entry.views) {
+        const key = quotaTargetKey(view.target);
+        if (autoTried.current.has(key)) continue;
+        if (quotaAutoEstablishable(view, refreshable.has(key), nowMs)) {
+          autoTried.current.add(key);
+          autoQueue.current.push(view);
+          added = true;
+        }
+      }
+    }
+    if (!added) return;
+    const pump = async () => {
+      while (!autoStopped.current) {
+        const view = autoQueue.current.shift();
+        if (!view) break;
+        try {
+          await refreshRef.current(view);
+        } catch {
+          // refresh() surfaces a visible error; keep draining the queue.
+        }
+      }
+      autoActive.current -= 1;
+    };
+    while (autoActive.current < 2 && autoQueue.current.length > 0) {
+      autoActive.current += 1;
+      void pump();
+    }
+    // Re-run only for a new overview snapshot; clock ticks must not probe.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
   return (
     <section
       className="pier-quota-root pier-quota-overview"

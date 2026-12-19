@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
+  QuotaView,
   QuotaWindow,
   RuntimeQuotaSnapshot,
   SessionQuotaAttribution,
 } from '../packages/core/src/index.ts';
 import {
+  isInitialQuotaView,
+  quotaAutoEstablishable,
   quotaBottleneck,
   quotaChannelLabel,
   quotaCountdown,
+  quotaFailureLabel,
   quotaMetricLabel,
+  quotaResultLabel,
+  quotaUnavailableLabel,
   relevantQuotaWindows,
 } from '../plugins/usage/src/ui/quota-format.ts';
 const observedAt = '2026-12-18T00:00:00.000Z';
@@ -117,5 +123,83 @@ test('channel badges use actual provider label and fail closed on unknown or con
       'zh',
     ),
     '原生 · API计费',
+  );
+});
+
+function initialView(overrides: Partial<QuotaView> = {}): QuotaView {
+  return {
+    target: {
+      deviceId: 'device',
+      sourceBindingId: 'runtime.abc',
+      owner: { kind: 'runtime', agent: 'agy' },
+      quotaScopeId: 'synthetic',
+      accountGeneration: 'gen',
+    },
+    current: { kind: 'unavailable', reason: 'scope-unverified' },
+    capabilities: { active: 'supported', passive: false },
+    freshness: 'stale',
+    connectivity: 'online',
+    ...overrides,
+  };
+}
+
+test('quota status reasons and failure codes are localized instead of raw codes', () => {
+  assert.equal(
+    quotaUnavailableLabel('scope-unverified', 'zh'),
+    '账户归属待确认，首次读取后显示额度',
+  );
+  assert.equal(quotaUnavailableLabel('auth-required', 'en'), 'Sign in to the account first');
+  assert.equal(quotaFailureLabel('rate-limited', 'zh'), '读取过于频繁，请稍后重试');
+  assert.equal(quotaFailureLabel('timeout', 'en'), 'Quota read timed out');
+  assert.equal(
+    quotaResultLabel({ kind: 'unavailable', reason: 'not-subscription' }, 'zh'),
+    '当前账号不是订阅套餐',
+  );
+  assert.equal(
+    quotaResultLabel({ kind: 'failed', code: 'protocol-error' }, 'en'),
+    'Quota protocol error',
+  );
+});
+
+test('only cold supported unverified views without a snapshot are auto-establishable', () => {
+  const now = Date.parse('2026-12-19T00:00:00.000Z');
+  const initial = initialView();
+  assert.equal(isInitialQuotaView(initial), true);
+  assert.equal(quotaAutoEstablishable(initial, true, now), true);
+  // Server authorization is mandatory.
+  assert.equal(quotaAutoEstablishable(initial, false, now), false);
+  // Unsupported runtimes must never be probed by the auto path.
+  assert.equal(
+    quotaAutoEstablishable(
+      initialView({ capabilities: { active: 'unsupported', passive: false } }),
+      true,
+      now,
+    ),
+    false,
+  );
+  // A prior snapshot means it is no longer a cold establishment.
+  assert.equal(quotaAutoEstablishable(initialView({ lastSnapshot: snapshot }), true, now), false);
+  // A future cooldown blocks the automatic attempt.
+  assert.equal(
+    quotaAutoEstablishable(
+      initialView({ nextRefreshAt: new Date(now + 60_000).toISOString() }),
+      true,
+      now,
+    ),
+    false,
+  );
+  // An elapsed cooldown is allowed.
+  assert.equal(
+    quotaAutoEstablishable(
+      initialView({ nextRefreshAt: new Date(now - 1_000).toISOString() }),
+      true,
+      now,
+    ),
+    true,
+  );
+  // Established/available views are never auto-refreshed by the mount path.
+  assert.equal(
+    quotaAutoEstablishable(initialView({ current: { kind: 'available', snapshot } }), true, now),
+    false,
   );
 });

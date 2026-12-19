@@ -1,5 +1,8 @@
 import type {
   QuotaMetric,
+  QuotaReadResult,
+  QuotaUnavailableReason,
+  QuotaView,
   QuotaWindow,
   RuntimeQuotaSnapshot,
   SessionQuotaAttribution,
@@ -95,4 +98,83 @@ export function quotaChannelLabel(
   if (attribution.nativeMode === 'unknown')
     return en ? 'Native · Quota unverified' : '原生 · 额度未确认';
   return en ? 'Native' : '原生';
+}
+
+const UNAVAILABLE_LABELS: Record<QuotaUnavailableReason, { zh: string; en: string }> = {
+  'scope-unverified': {
+    zh: '账户归属待确认，首次读取后显示额度',
+    en: 'Account not verified yet — read once to show quota',
+  },
+  'not-observed': { zh: '尚未读取额度', en: 'Quota has not been read yet' },
+  'auth-required': { zh: '未登录，请先登录对应账号', en: 'Sign in to the account first' },
+  'not-subscription': {
+    zh: '当前账号不是订阅套餐',
+    en: 'This account is not on a subscription plan',
+  },
+  unsupported: { zh: '该通道不支持额度查询', en: 'Quota reads are unsupported' },
+  'schema-unverified': { zh: '额度数据格式待确认', en: 'Quota schema could not be verified' },
+  'source-unavailable': { zh: '额度来源暂不可用', en: 'Quota source is unavailable' },
+};
+
+export function quotaUnavailableLabel(
+  reason: QuotaUnavailableReason,
+  locale: UsageLocale = 'zh',
+): string {
+  const entry = UNAVAILABLE_LABELS[reason];
+  return entry ? (locale === 'en' ? entry.en : entry.zh) : reason;
+}
+
+const FAILURE_LABELS = {
+  'rate-limited': { zh: '读取过于频繁，请稍后重试', en: 'Rate limited — try again later' },
+  timeout: { zh: '读取超时', en: 'Quota read timed out' },
+  'protocol-error': { zh: '额度协议解析失败', en: 'Quota protocol error' },
+  'upstream-error': { zh: '上游额度服务异常', en: 'Upstream quota service error' },
+} as const;
+
+export function quotaFailureLabel(
+  code: keyof typeof FAILURE_LABELS,
+  locale: UsageLocale = 'zh',
+): string {
+  return locale === 'en' ? FAILURE_LABELS[code].en : FAILURE_LABELS[code].zh;
+}
+
+/** Friendly, localized headline for a raw quota read result. */
+export function quotaResultLabel(current: QuotaReadResult, locale: UsageLocale = 'zh'): string {
+  if (current.kind === 'unavailable') return quotaUnavailableLabel(current.reason, locale);
+  if (current.kind === 'failed') return quotaFailureLabel(current.code, locale);
+  return current.snapshot.completeness === 'partial'
+    ? locale === 'en'
+      ? 'Partial observation'
+      : '部分额度未知'
+    : locale === 'en'
+      ? 'Observed'
+      : '已观测';
+}
+
+/**
+ * A cold runtime has only a synthetic `:unverified` scope and no snapshot.
+ * Such a view can be established once through the authorized refresh fence.
+ */
+export function isInitialQuotaView(view: QuotaView): boolean {
+  return (
+    view.current.kind === 'unavailable' &&
+    view.current.reason === 'scope-unverified' &&
+    !view.lastSnapshot &&
+    view.capabilities?.active === 'supported'
+  );
+}
+
+/**
+ * Select an initial scope for the bounded mount-time establishment. The caller
+ * must only pass `authorized=true` for keys the server listed in
+ * `refreshableTargets` (it re-checks source read + write authorization).
+ */
+export function quotaAutoEstablishable(
+  view: QuotaView,
+  authorized: boolean,
+  nowMs: number,
+): boolean {
+  if (!authorized || !isInitialQuotaView(view)) return false;
+  const nextAllowed = view.nextRefreshAt ? Date.parse(view.nextRefreshAt) : Number.NaN;
+  return !Number.isFinite(nextAllowed) || nextAllowed <= nowMs;
 }
