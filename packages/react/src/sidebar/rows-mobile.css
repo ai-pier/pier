@@ -1,0 +1,29 @@
+/* Mobile (<=760px) session row actions: always-visible row menu and dismiss
+   controls with reserved row padding. Imported right after rows.css so the
+   cascade order is unchanged. */
+:where([data-pier-sidebar]) {
+  @media (max-width: 760px) {
+    .session-item.has-dismiss.is-attention-mode .session-row,
+    .session-item.has-row-menu .session-row {
+      padding-right: 40px;
+    }
+    .session-item.has-dismiss.has-row-menu .session-row {
+      padding-right: 70px;
+    }
+    .session-item.has-row-menu .session-row-actions,
+    .session-item.has-dismiss.is-attention-mode .session-row-actions {
+      top: 50%;
+      transform: translateY(-50%);
+      opacity: 0.78;
+      pointer-events: auto;
+    }
+    .session-item.has-row-menu .session-quick-action-btn {
+      display: none;
+    }
+    .session-item.is-attention-mode .session-dismiss-btn,
+    .session-item.has-row-menu .session-menu-btn {
+      width: 28px;
+      height: 28px;
+    }
+  }
+}

@@ -1,6 +1,5 @@
-import { PluginSlot, PluginWorkspaceViewMount, usePlugins, PluginProvider } from './plugin-host.ts';
-import { Activity, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ComponentProps } from 'react';
+import { PluginProvider } from './plugin-host.ts';
+import { Activity, useEffect, useMemo, useState, type ComponentProps } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown } from '@ai-pier/react';
@@ -14,10 +13,6 @@ import { PluginManager, type ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { NewSession } from './NewSession.tsx';
 import { Sidebar } from './Sidebar.tsx';
-import { Devices } from './Devices.tsx';
-import { ProvidersDialog } from './ProvidersDialog.tsx';
-import { ProtocolDrawer } from './ProtocolDrawer.tsx';
-import { ShareDialog } from './ShareDialog.tsx';
 import { ShowcaseGuide } from './ShowcaseGuide.tsx';
 import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
 import { PluginSidePaneTriggers, SidePaneHost } from './SidePaneHost.tsx';
@@ -28,60 +23,18 @@ import {
   useSendMode,
   type ThemeMode,
 } from './orchestration.ts';
-import {
-  navigate,
-  problem,
-  isStaleNetworkFailure,
-  readToken,
-  forgetPasswordSession,
-} from './environment.ts';
-import { ConnectionBanner, type ConnectionBannerKind } from './ConnectionBanner.tsx';
+import { navigate, readToken, forgetPasswordSession } from './environment.ts';
+import { ConnectionBanner } from './ConnectionBanner.tsx';
 import { SessionThreadPane, type DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
 import { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
-
-function PluginWorkspaceViewOutlet({
-  viewKey,
-  locale,
-  theme,
-  onSelectSession,
-  onOpenSidePaneTab,
-  onNavigateView,
-  sidePaneElement,
-}: {
-  viewKey: string;
-  locale: 'zh' | 'en';
-  theme: ThemeMode;
-  onSelectSession(id: string): void;
-  onOpenSidePaneTab(tabId: string): void;
-  onNavigateView(next: string): void;
-  sidePaneElement: ReactNode;
-}) {
-  const plugins = usePlugins();
-  const entry = plugins.getWorkspaceView(viewKey);
-  if (!entry) return null;
-  return (
-    <div className="shell-workspace">
-      <PluginWorkspaceViewMount
-        key={entry.key}
-        entry={entry}
-        context={{
-          client: plugins.getSidePaneClient(),
-          locale,
-          isEn: locale === 'en',
-          theme,
-          isActive: true,
-          selectSession: onSelectSession,
-          openSidePaneTab: onOpenSidePaneTab,
-          navigateView: onNavigateView,
-        }}
-      />
-      {sidePaneElement}
-    </div>
-  );
-}
+import { catalogNotices, connectionBannerKind } from './workspace/catalog-notices.ts';
+import { DemoControls } from './workspace/DemoControls.tsx';
+import { useCatalogRevisionDeviceRefresh } from './workspace/device-queries.ts';
+import { PluginWorkspaceViewOutlet } from './workspace/PluginWorkspaceViewOutlet.tsx';
+import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
 
 export function Workspace({
   api,
@@ -98,7 +51,6 @@ export function Workspace({
 }) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
-  const toggleTheme = onToggleTheme;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
   const workspacePermission = useWorkspacePermissionDefault(api);
@@ -122,14 +74,7 @@ export function Workspace({
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
 
-  const catalogRevision = catalogData?.catalog?.revision;
-  const prevCatalogRevisionRef = useRef(catalogRevision);
-  useEffect(() => {
-    if (catalogRevision === undefined || prevCatalogRevisionRef.current === catalogRevision) return;
-    prevCatalogRevisionRef.current = catalogRevision;
-    void cache.invalidateQueries({ queryKey: ['new-session-devices'] });
-    void cache.invalidateQueries({ queryKey: ['devices'] });
-  }, [cache, catalogRevision]);
+  useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision);
 
   const [showDevices, setShowDevices] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
@@ -165,7 +110,6 @@ export function Workspace({
   } = useSidePaneTabs(sessions);
   const [forcedTriage, setForcedTriage] = useState<'attention' | 'running' | undefined>();
   const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
-  const [demoResult, setDemoResult] = useState('');
 
   const {
     view,
@@ -223,37 +167,15 @@ export function Workspace({
     refresh();
   };
 
-  const bannerKind: ConnectionBannerKind | undefined =
-    maintenance && (duringMaintenance(maintenance) || status === 'online')
-      ? 'maintenance'
-      : status === 'online'
-        ? undefined
-        : status;
-
-  const catalogFailure = catalog.error ?? refreshCatalog.error;
-  const hasCatalogData = Boolean(catalogData);
-  // Connectivity outages while cached sessions are on screen are owned by the
-  // global connection banner. Other background failures (e.g. a 503 from one
-  // slow runtime) must stay visible but must not replace a usable catalog with a
-  // blocking red alert; only a first load with no snapshot is a hard failure.
-  const staleNetworkFailure = isStaleNetworkFailure(
+  const bannerKind = connectionBannerKind(status, maintenance);
+  const { sidebarFailure, sidebarNotice } = catalogNotices({
+    failure: catalog.error ?? refreshCatalog.error,
+    hasCatalogData: Boolean(catalogData),
+    hasSessions: sessions.length > 0,
     disconnected,
-    sessions.length > 0,
-    catalogFailure,
-  );
-  const sidebarFailure =
-    catalogFailure && !hasCatalogData && !staleNetworkFailure
-      ? problem(catalogFailure, isEn ? 'en' : 'zh')
-      : '';
-  const sidebarNotice = catalogFailure
-    ? hasCatalogData && !staleNetworkFailure
-      ? problem(catalogFailure, isEn ? 'en' : 'zh')
-      : ''
-    : catalogData?.catalog?.refreshState === 'stale'
-      ? isEn
-        ? 'Catalog refresh is taking longer than expected; showing the last published sessions.'
-        : '目录刷新超时，当前显示上次采集的会话，稍后将自动更新。'
-      : '';
+    refreshState: catalogData?.catalog?.refreshState,
+    isEn,
+  });
 
   function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
     if (step.targetView === 'console') {
@@ -271,46 +193,12 @@ export function Workspace({
   }
 
   const demoControls = demo && (
-    <details className="demo-controls">
-      <summary>{isEn ? 'Demo Data · Stream & Cache' : '演示数据 · 连接与缓存'}</summary>
-      <div className="demo-controls-buttons">
-        <button
-          type="button"
-          className="text-button"
-          onClick={disconnected ? () => demo.reconnect() : demo.disconnect}
-        >
-          {disconnected
-            ? isEn
-              ? 'Reconnect & Resync'
-              : '重连并补读'
-            : isEn
-              ? 'Disconnect SSE'
-              : '断开事件'}
-        </button>
-        <button
-          type="button"
-          className="text-button"
-          disabled={!selected}
-          onClick={async () => {
-            const options = lifecycle.conversationOptions(selected, 2);
-            const previous = cache.getQueryData(options.queryKey);
-            const result = await cache.fetchQuery({ ...options, staleTime: 0 });
-            setDemoResult(
-              previous === result
-                ? isEn
-                  ? 'Revision unchanged — ETag cache reused.'
-                  : '版本未变，已复用缓存。'
-                : isEn
-                  ? `Fetched last ${result.conversation.exchanges.length} turns.`
-                  : `取到最近 ${result.conversation.exchanges.length} 轮。`,
-            );
-          }}
-        >
-          {isEn ? 'Read Last 2 Turns' : '读最近 2 轮'}
-        </button>
-      </div>
-      {demoResult && <p role="status">{demoResult}</p>}
-    </details>
+    <DemoControls
+      demo={demo}
+      disconnected={disconnected}
+      selected={selected}
+      lifecycle={lifecycle}
+    />
   );
 
   const workspaceVisible = view === 'console' && !(isMobileViewport && mobileSidebarOpen);
@@ -406,7 +294,7 @@ export function Workspace({
               dismissals={dismissals}
               demo={!!demo}
               theme={theme}
-              onToggleTheme={toggleTheme}
+              onToggleTheme={onToggleTheme}
               onOpenDevices={() => setShowDevices(true)}
               onOpenProviders={() => setShowProviders(true)}
               onJumpAttention={jumpToAttention}
@@ -443,7 +331,7 @@ export function Workspace({
                 sendMode={sendMode}
                 editorMarkdown={editorMarkdown}
                 theme={theme}
-                onToggleTheme={toggleTheme}
+                onToggleTheme={onToggleTheme}
                 onBack={() =>
                   history.state?.fromWorkspace ? history.back() : selectView('console')
                 }
@@ -572,26 +460,17 @@ export function Workspace({
             )}
           </div>
 
-          {shareTarget && (
-            <ShareDialog client={api} session={shareTarget} close={() => setShareTarget(null)} />
-          )}
-
-          {showProtocol && <ProtocolDrawer onClose={() => setShowProtocol(false)} />}
-
-          {showDevices && (
-            <Devices
-              client={api}
-              close={() => {
-                setShowDevices(false);
-                void cache.invalidateQueries({ queryKey: ['new-session-devices'] });
-                void cache.invalidateQueries({ queryKey: ['devices'] });
-              }}
-            />
-          )}
-
-          {showProviders && <ProvidersDialog client={api} close={() => setShowProviders(false)} />}
-
-          <PluginSlot name="overlay" context={{}} />
+          <WorkspaceDialogs
+            api={api}
+            shareTarget={shareTarget}
+            onCloseShare={() => setShareTarget(null)}
+            showProtocol={showProtocol}
+            onCloseProtocol={() => setShowProtocol(false)}
+            showDevices={showDevices}
+            onCloseDevices={() => setShowDevices(false)}
+            showProviders={showProviders}
+            onCloseProviders={() => setShowProviders(false)}
+          />
         </div>
       </PluginProvider>
     </UserBubbleMarkdown.Provider>

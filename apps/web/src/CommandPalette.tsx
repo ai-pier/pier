@@ -1,0 +1,209 @@
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+} from 'react';
+import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
+import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
+import { useLocale } from './i18n.tsx';
+import { Icon } from './Icon.tsx';
+import { usePlugins } from './plugin-host.ts';
+import { localizedText } from './useWorkspaceViewPartition.ts';
+
+/** Imperative open control so any navigation surface can launch the palette. */
+export interface CommandPaletteHandle {
+  open(): void;
+}
+
+/** Registered plugin commands plus "open view" commands for secondary views. */
+export function usePaletteCommands(
+  secondaryPluginViews: readonly RegisteredWorkspaceView[],
+  onChangeView: (view: string) => void,
+): readonly PierRegisteredCommand[] {
+  const { isEn } = useLocale();
+  const registeredCommands = usePlugins().getRegisteredCommands();
+  return useMemo<readonly PierRegisteredCommand[]>(() => {
+    if (!secondaryPluginViews.length) return registeredCommands;
+    const existingKeys = new Set(registeredCommands.map((cmd) => cmd.key));
+    const viewCommands: PierRegisteredCommand[] = [];
+    for (const entry of secondaryPluginViews) {
+      const key = `${entry.pluginId}:open-workspace-view:${entry.view.id}`;
+      if (existingKeys.has(key)) continue;
+      const title = localizedText(entry.view.title, isEn);
+      const desc = entry.view.description ? localizedText(entry.view.description, isEn) : undefined;
+      viewCommands.push({
+        id: `open-workspace-view:${entry.view.id}`,
+        key,
+        pluginId: entry.pluginId,
+        title,
+        subtitle: desc && desc !== title ? desc : undefined,
+        group: isEn ? 'Views' : '工作区',
+        run: () => onChangeView(entry.key),
+      });
+    }
+    return [...registeredCommands, ...viewCommands];
+  }, [registeredCommands, secondaryPluginViews, isEn, onChangeView]);
+}
+
+export function CommandPalette({
+  ref,
+  commands,
+  onBeforeOpen,
+}: {
+  ref?: Ref<CommandPaletteHandle>;
+  commands: readonly PierRegisteredCommand[];
+  /** Called before the palette opens, e.g. to dismiss competing popovers. */
+  onBeforeOpen?(): void;
+}) {
+  const { isEn } = useLocale();
+  const palette = useRef<HTMLDialogElement>(null);
+  const paletteInput = useRef<HTMLInputElement>(null);
+  const [paletteQuery, setPaletteQuery] = useState('');
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const hasCommands = commands.length > 0;
+  const beforeOpen = useRef(onBeforeOpen);
+  useLayoutEffect(() => {
+    beforeOpen.current = onBeforeOpen;
+  }, [onBeforeOpen]);
+
+  const filteredCommands = useMemo(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    if (!q) return commands;
+    return commands.filter(
+      (cmd) =>
+        cmd.title.toLowerCase().includes(q) ||
+        (cmd.subtitle?.toLowerCase().includes(q) ?? false) ||
+        (cmd.group?.toLowerCase().includes(q) ?? false) ||
+        cmd.id.toLowerCase().includes(q) ||
+        cmd.pluginId.toLowerCase().includes(q),
+    );
+  }, [commands, paletteQuery]);
+
+  const openPalette = useCallback(() => {
+    beforeOpen.current?.();
+    setPaletteQuery('');
+    setPaletteIndex(0);
+    if (palette.current && !palette.current.open) {
+      palette.current.showModal();
+    }
+    requestAnimationFrame(() => paletteInput.current?.focus());
+  }, []);
+  useImperativeHandle(ref, () => ({ open: openPalette }), [openPalette]);
+
+  const runCommand = (cmd: PierRegisteredCommand) => {
+    palette.current?.close();
+    setPaletteQuery('');
+    void cmd.run();
+  };
+
+  useEffect(() => {
+    if (!hasCommands) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const isPaletteShortcut =
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        ((event.shiftKey && event.key.toLowerCase() === 'p') ||
+          (!event.shiftKey && event.key.toLowerCase() === 'k'));
+      if (isPaletteShortcut) {
+        event.preventDefault();
+        if (palette.current?.open) {
+          palette.current.close();
+        } else {
+          openPalette();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hasCommands, openPalette]);
+
+  if (!hasCommands) return null;
+  return (
+    <dialog
+      className="modal-card command-palette-dialog"
+      aria-label={isEn ? 'Workspace Commands' : '工作区命令面板'}
+      data-testid="command-palette-dialog"
+      ref={palette}
+      onClick={(e) => {
+        if (e.target === palette.current) palette.current.close();
+      }}
+    >
+      <header>
+        <h2>{isEn ? 'Commands' : '命令面板'}</h2>
+        <button
+          type="button"
+          aria-label={isEn ? 'Close commands' : '关闭命令面板'}
+          onClick={() => palette.current?.close()}
+        >
+          <Icon name="close" size={16} />
+        </button>
+      </header>
+      <div className="command-palette-search">
+        <Icon name="search" size={14} />
+        <input
+          ref={paletteInput}
+          type="search"
+          data-testid="command-palette-search"
+          value={paletteQuery}
+          placeholder={isEn ? 'Filter commands…' : '筛选已注册命令…'}
+          onChange={(e) => {
+            setPaletteQuery(e.target.value);
+            setPaletteIndex(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' && filteredCommands.length) {
+              e.preventDefault();
+              setPaletteIndex((prev) => (prev + 1) % filteredCommands.length);
+            } else if (e.key === 'ArrowUp' && filteredCommands.length) {
+              e.preventDefault();
+              setPaletteIndex(
+                (prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length,
+              );
+            } else if (e.key === 'Enter' && filteredCommands.length) {
+              e.preventDefault();
+              const picked = filteredCommands[Math.min(paletteIndex, filteredCommands.length - 1)];
+              if (picked) runCommand(picked);
+            }
+          }}
+        />
+      </div>
+      <div className="command-palette-list" role="listbox">
+        {filteredCommands.length === 0 ? (
+          <p className="command-palette-empty">
+            {isEn ? 'No matching commands' : '没有匹配的命令'}
+          </p>
+        ) : (
+          filteredCommands.map((cmd, idx) => (
+            <button
+              key={cmd.key}
+              type="button"
+              role="option"
+              aria-selected={idx === paletteIndex}
+              className={'command-palette-item' + (idx === paletteIndex ? ' is-highlighted' : '')}
+              data-testid="plugin-command-item"
+              data-command-id={cmd.id}
+              data-plugin={cmd.pluginId}
+              onMouseEnter={() => setPaletteIndex(idx)}
+              onClick={() => runCommand(cmd)}
+            >
+              <span className="command-palette-copy">
+                <span className="command-palette-title">
+                  {cmd.group && <span className="command-palette-group">{cmd.group}</span>}
+                  <span>{cmd.title}</span>
+                </span>
+                {cmd.subtitle && <span className="command-palette-subtitle">{cmd.subtitle}</span>}
+              </span>
+              {cmd.shortcut && <kbd className="command-palette-kbd">{cmd.shortcut}</kbd>}
+            </button>
+          ))
+        )}
+      </div>
+    </dialog>
+  );
+}

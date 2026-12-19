@@ -1,0 +1,39 @@
+/* Mobile (<=760px) new-session home stage. */
+@media (max-width: 760px) {
+  .home-stage {
+    justify-content: flex-start;
+    padding: 14px 14px max(28px, var(--pier-safe-bottom));
+  }
+
+  .home-mobile-bar {
+    display: flex;
+    position: absolute;
+    top: 14px;
+    left: 10px;
+  }
+
+  .home-title {
+    padding-inline: 32px;
+    line-height: 30px;
+    margin-bottom: 14px;
+  }
+
+  .home-composer-box {
+    padding: 12px 12px 9px;
+    border-radius: var(--radius-lg);
+  }
+
+  .home-composer-box .md-editor-placeholder {
+    text-wrap: balance;
+  }
+
+  .home-context-dir {
+    flex: 1 1 136px;
+    max-width: none;
+  }
+
+  .home-context-dir .dir-picker-field,
+  .home-mcp-pill {
+    height: 34px;
+  }
+}
