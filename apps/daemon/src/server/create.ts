@@ -64,6 +64,8 @@ export function registerCreateRoutes(
       delegatedOwnerId?: string;
       callerSessionId?: string;
       supervisorSessionId?: string;
+      sourceSessionId?: string;
+      lineageKind?: 'fork' | 'switch-runtime';
     };
   }>(
     '/sessions',
@@ -89,6 +91,8 @@ export function registerCreateRoutes(
             delegatedOwnerId: { type: 'string', minLength: 1, maxLength: 256, pattern: '\\S' },
             callerSessionId: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
             supervisorSessionId: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
+            sourceSessionId: { type: 'string', minLength: 1, maxLength: 200, pattern: '\\S' },
+            lineageKind: { type: 'string', enum: ['fork', 'switch-runtime'] },
             pluginData: { type: 'object', additionalProperties: true },
           },
         },
@@ -107,6 +111,8 @@ export function registerCreateRoutes(
         delegatedOwnerId,
         callerSessionId,
         supervisorSessionId,
+        sourceSessionId,
+        lineageKind,
         ...rest
       } = req.body as typeof req.body & {
         pluginData?: Record<string, unknown>;
@@ -213,6 +219,8 @@ export function registerCreateRoutes(
         events,
         {
           ...rest,
+          ...(sourceSessionId && { sourceSessionId }),
+          ...(lineageKind && { lineageKind }),
           ...(effectiveSettings && { settings: effectiveSettings }),
           ...restricted,
           text: finalText,
@@ -231,6 +239,8 @@ export function registerCreateRoutes(
           requestId: rest.requestId,
           pierMcp: restricted?.pierMcp ?? rest.pierMcp,
           pluginData,
+          ...(sourceSessionId && { sourceSessionId }),
+          ...(lineageKind && { lineageKind }),
         });
       }
       return receipt;

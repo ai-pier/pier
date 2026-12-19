@@ -102,6 +102,8 @@ export interface PendingSessionCreated {
   requestId: string;
   pierMcp?: PierMcpAccess;
   pluginData?: Record<string, unknown>;
+  sourceSessionId?: string;
+  lineageKind?: 'fork' | 'switch-runtime' | 'create';
 }
 
 export interface PendingOperationSecurity {

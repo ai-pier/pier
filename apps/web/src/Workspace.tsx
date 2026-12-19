@@ -1,5 +1,6 @@
 import { PluginSlot, PluginWorkspaceViewMount, usePlugins, PluginProvider } from './plugin-host.ts';
 import { Activity, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { ComponentProps } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown } from '@ai-pier/react';
@@ -188,6 +189,18 @@ export function Workspace({
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
   };
+  const handleSwitchRuntimeSeed = (
+    seed: Parameters<NonNullable<ComponentProps<typeof SessionThreadPane>['onSwitchRuntime']>>[0],
+  ) =>
+    openNewSessionHome({
+      sourceSessionId: seed.sourceSessionId,
+      lineageKind: 'switch-runtime',
+      deviceId: seed.deviceId,
+      agent: seed.agent,
+      cwd: seed.cwd,
+      text: seed.text,
+      preferredPermissionMode: seed.permissionMode,
+    });
   useEffect(() => {
     if (catalog.error instanceof PierClientError && catalog.error.status === 401) {
       const token = readToken();
@@ -347,15 +360,7 @@ export function Workspace({
           shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
-          onSwitchRuntime={(seed) => {
-            openNewSessionHome({
-              deviceId: seed.deviceId,
-              agent: seed.agent,
-              cwd: seed.cwd,
-              text: seed.text,
-              preferredPermissionMode: seed.permissionMode,
-            });
-          }}
+          onSwitchRuntime={handleSwitchRuntimeSeed}
         />
       )}
     />
@@ -386,6 +391,7 @@ export function Workspace({
               pluginData: opts?.pluginData,
               text: opts?.titleHint,
               enableMcp: opts?.enableMcp,
+              ...(opts?.sourceSessionId && { sourceSessionId: opts.sourceSessionId }),
               preserveForm,
             });
           },
@@ -522,15 +528,7 @@ export function Workspace({
                           onOpenPluginTab={openPluginSideTab}
                         />
                       }
-                      onSwitchRuntime={(seed) =>
-                        openNewSessionHome({
-                          deviceId: seed.deviceId,
-                          agent: seed.agent,
-                          cwd: seed.cwd,
-                          text: seed.text,
-                          preferredPermissionMode: seed.permissionMode,
-                        })
-                      }
+                      onSwitchRuntime={handleSwitchRuntimeSeed}
                     />
                   ) : (
                     <NewSession
@@ -548,6 +546,8 @@ export function Workspace({
                       initialText={creationSeed?.text}
                       initialPluginData={creationSeed?.pluginData}
                       initialCwd={creationSeed?.cwd}
+                      sourceSessionId={creationSeed?.sourceSessionId}
+                      lineageKind={creationSeed?.lineageKind}
                       preserveForm={creationSeed?.preserveForm}
                       onManageProviders={() => setShowProviders(true)}
                       onOpenSidebar={() => setMobileSidebarOpen(true)}

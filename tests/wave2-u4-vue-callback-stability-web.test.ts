@@ -44,6 +44,7 @@ window.__u4vue = {
   readFetches: [],
   hostErrors: [],
   sent: [],
+  detailChanges: [],
   loadingAppearances: [],
 };
 
@@ -103,6 +104,12 @@ const App = defineComponent({
             // Fresh inline closures on every parent render: the real P0 shape.
             onSent: (receipt) => { window.__u4vue.sent.push(receipt && receipt.nativeId); },
             onError: (error) => { window.__u4vue.hostErrors.push(String(error && error.message ? error.message : error)); },
+            // Inline detail callback recreated on every render; the wrapper must
+            // hand the React boundary a stable ref-indirect handler so this never
+            // triggers a duplicate GET /api/sessions/:id.
+            onDetailChange: (detail) => {
+              window.__u4vue.detailChanges.push(detail && detail.session ? detail.session.id : null);
+            },
           }),
         ]),
       ]);
@@ -330,6 +337,20 @@ test(
     );
     assert.deepEqual(readFetches, [SESSION_ID], 'client.read must run exactly once');
 
+    // The inline onDetailChange closure must still receive the loaded detail
+    // (wired through the stable wrapper handler) while never causing a refetch.
+    const detailChanges = await page.evaluate(
+      () =>
+        (window as unknown as { __u4vue: { detailChanges: Array<string | null> } }).__u4vue
+          .detailChanges,
+    );
+    assert.ok(
+      detailChanges.includes(SESSION_ID),
+      `onDetailChange must fire with the loaded session, got ${JSON.stringify(detailChanges)}`,
+    );
+    assert.equal(harness.reads.count, 1, 'onDetailChange identity churn must not refetch');
+    assert.equal(sessionGetCount, 1, 'onDetailChange churn must not issue a browser GET');
+
     const hostErrors = await page.evaluate(
       () => (window as unknown as { __u4vue: { hostErrors: string[] } }).__u4vue.hostErrors,
     );
@@ -405,7 +426,7 @@ async function serveIdentityHarness(t: { after: (fn: () => void) => void }): Pro
       '    return null;',
       '  };',
       '}',
-      "export const PierSessionEmbed = makeSpy('embed', ['onSent', 'onError', 'onTokenExpired']);",
+      "export const PierSessionEmbed = makeSpy('embed', ['onSent', 'onError', 'onTokenExpired', 'onDetailChange']);",
       "export const PierSessionPicker = makeSpy('picker', ['onSelect', 'onError']);",
       "export const PierDevicesPanel = makeSpy('devices', ['onPairCodeCreated', 'onRevoked', 'onSelectDevice', 'onError']);",
       '',

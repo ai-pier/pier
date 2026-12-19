@@ -563,6 +563,8 @@ export class WorkspaceClient extends PierTransport {
     pluginData?: Record<string, unknown>;
     callerSessionId?: string;
     supervisorSessionId?: string;
+    sourceSessionId?: string;
+    lineageKind?: 'fork' | 'switch-runtime';
   }) {
     return this.workspaceTool<Receipt>('workspace_session_create', {
       ...input,

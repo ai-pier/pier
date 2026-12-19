@@ -384,6 +384,33 @@ export type SessionCreationHook = (input: {
   text: string;
   pluginData?: Record<string, unknown>;
 }) => { text: string; restrictedMcp: true } | undefined;
+
+/**
+ * How a newly created session relates to an existing session.
+ * - `fork`: same-runtime native fork of the source session.
+ * - `switch-runtime`: cross-runtime continuation (e.g. quota-exhausted child
+ *   recreated on another provider/runtime) carrying handoff context.
+ * - `create`: ordinary creation with no lineage (also the implicit default).
+ */
+export type SessionLineageKind = 'fork' | 'switch-runtime' | 'create';
+
+/**
+ * Generic, plugin-independent fact emitted when a native session is created
+ * (locally or on a paired device). `sourceSessionId` is the durable public ID
+ * of the session a fork/runtime-switch was derived from. Plugins may use it to
+ * inherit grouping/ownership; core never interprets it itself.
+ */
+export interface SessionCreatedInfo {
+  sessionId: string;
+  agent: Agent;
+  cwd: string;
+  deviceId?: string;
+  requestId: string;
+  pierMcp?: PierMcpAccess;
+  pluginData?: Record<string, unknown>;
+  sourceSessionId?: string;
+  lineageKind?: SessionLineageKind;
+}
 /**
  * Generic, read-only contribution of the default permission mode for a session
  * being created. Plugins return a source/canonical mode id; the host maps it to
@@ -509,17 +536,7 @@ export interface PierPluginServerHost {
   /** Undefined only when no operation was recorded. Lookup and authorization failures propagate. */
   readOperation(requestId: string): Promise<PluginOperationRecord | undefined>;
   /** Notified after a new native session is created (local or remote). */
-  onSessionCreated(
-    listener: (info: {
-      sessionId: string;
-      agent: Agent;
-      cwd: string;
-      deviceId?: string;
-      requestId: string;
-      pierMcp?: PierMcpAccess;
-      pluginData?: Record<string, unknown>;
-    }) => void | Promise<void>,
-  ): () => void;
+  onSessionCreated(listener: (info: SessionCreatedInfo) => void | Promise<void>): () => void;
   /** Opt a local web creation into only this plugin's tools on MCP-capable runtimes. */
   registerSessionCreationHook?(hook: SessionCreationHook): void;
   /**

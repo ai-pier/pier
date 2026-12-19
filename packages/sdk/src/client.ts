@@ -56,6 +56,10 @@ export interface CreateSessionOptions {
   callerSessionId?: string;
   /** Supervising coordinator session for delegated children. */
   supervisorSessionId?: string;
+  /** Durable public ID of the source session this creation is derived from (lineage). */
+  sourceSessionId?: string;
+  /** How the new session relates to the source: runtime switch or ordinary creation. */
+  lineageKind?: 'fork' | 'switch-runtime';
 }
 
 export interface ForkSessionOptions {
@@ -64,6 +68,8 @@ export interface ForkSessionOptions {
   settings?: ReplySettings;
   mentions?: readonly SessionMention[];
   pierMcp?: PierMcpAccess;
+  /** Target runtime/agent; when it differs from the source, the fork becomes a cross-runtime switch. */
+  agent?: Agent;
   /** Optional immutable server-enforced permission mode ceiling for the forked session. */
   maxPermissionMode?: string;
   /** Optional visibility in default catalog listings (`'hidden'` is omitted unless `includeHidden: true`). */
@@ -331,6 +337,8 @@ export class PierClient extends WorkspaceClient {
       delegatedOwnerId,
       callerSessionId,
       supervisorSessionId,
+      sourceSessionId,
+      lineageKind,
     } = creation;
     return this.request<Receipt>('/api/sessions', {
       method: 'POST',
@@ -350,6 +358,8 @@ export class PierClient extends WorkspaceClient {
         ...(delegatedOwnerId !== undefined && { delegatedOwnerId }),
         ...(callerSessionId && { callerSessionId }),
         ...(supervisorSessionId && { supervisorSessionId }),
+        ...(sourceSessionId && { sourceSessionId }),
+        ...(lineageKind && { lineageKind }),
         pluginData,
       }),
     });
@@ -366,6 +376,7 @@ export class PierClient extends WorkspaceClient {
         ...(options.settings && { settings: options.settings }),
         ...(options.mentions?.length && { mentions: options.mentions }),
         ...(options.pierMcp && { pierMcp: options.pierMcp }),
+        ...(options.agent && { agent: options.agent }),
         ...(options.maxPermissionMode !== undefined && {
           maxPermissionMode: options.maxPermissionMode,
         }),

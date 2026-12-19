@@ -216,6 +216,15 @@ export interface MattersStoreLike {
   hasOpenChildDelegations(supervisorSessionId: string): MaybePromise<boolean>;
   createDelegation(input: CreateDelegationInput): MaybePromise<MatterDelegation>;
   updateDelegation(id: string, input: UpdateDelegationInput): MaybePromise<MatterDelegation>;
+  /**
+   * Atomically rebind open delegations from a predecessor session to its
+   * fork/runtime-switch successor. Closed/cancelled rows keep provenance.
+   * Conditional updates make repeated sync+replay calls idempotent.
+   */
+  reassignSessionLineage(
+    oldSessionId: string,
+    newSessionId: string,
+  ): MaybePromise<{ supervisorDelegations: number; childDelegations: number }>;
   transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,

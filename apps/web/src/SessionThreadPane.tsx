@@ -88,6 +88,7 @@ export function SessionThreadPane({
   onShare?(session: Session): void;
   onManageProviders?(): void;
   onSwitchRuntime?(seed: {
+    sourceSessionId?: string;
     deviceId?: string;
     agent: Agent;
     cwd?: string;

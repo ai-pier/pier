@@ -504,6 +504,34 @@ export abstract class PostgresMattersDelegationsBase {
     return this.requireDelegation(id);
   }
 
+  async reassignSessionLineage(
+    oldSessionId: string,
+    newSessionId: string,
+  ): Promise<{ supervisorDelegations: number; childDelegations: number }> {
+    if (!oldSessionId || !newSessionId || oldSessionId === newSessionId)
+      return { supervisorDelegations: 0, childDelegations: 0 };
+    const now = new Date().toISOString();
+    return this.db.transaction(async (tx) => {
+      const supervisor = await tx.query(
+        `UPDATE ${this.tables.delegations}
+            SET supervisor_session_id = $1, updated_at = $2
+          WHERE supervisor_session_id = $3 AND status NOT IN ('completed', 'cancelled')`,
+        [newSessionId, now, oldSessionId],
+      );
+      const child = await tx.query(
+        `UPDATE ${this.tables.delegations}
+            SET child_session_id = $1, updated_at = $2
+          WHERE child_session_id = $3 AND status NOT IN ('completed', 'cancelled')`,
+        [newSessionId, now, oldSessionId],
+      );
+      this.touch();
+      return {
+        supervisorDelegations: supervisor.rowCount ?? 0,
+        childDelegations: child.rowCount ?? 0,
+      };
+    });
+  }
+
   async transitionDelegation(
     id: string,
     patch: DelegationTransitionPatch,

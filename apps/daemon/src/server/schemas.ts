@@ -132,6 +132,7 @@ export const forkBodySchema = {
     settings: replySettingsSchema,
     mentions: sessionMentionsSchema,
     pierMcp: { type: 'string', enum: [...pierMcpAccessModes] },
+    agent: { type: 'string', pattern: agentIdPattern.source, maxLength: 64 },
     maxPermissionMode: {
       anyOf: [{ type: 'null' }, { type: 'string', minLength: 1, maxLength: 64, pattern: '\\S' }],
     },

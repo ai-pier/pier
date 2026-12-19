@@ -130,6 +130,12 @@ export interface PierSessionEmbedProps {
   onSwitchRuntime?: (request: PierEmbedSwitchRuntimeRequest) => void | Promise<void>;
   /** Fired whenever built-in recovery navigates the embed to another session. */
   onSessionChange?: (sessionId: string, reason: 'fork' | 'runtime') => void;
+  /**
+   * Fired whenever the loaded detail changes (including null on session reset).
+   * The callback is invoked through a ref, so an inline closure identity change
+   * never refetches the session.
+   */
+  onDetailChange?: (detail: Detail | null) => void;
   /** Fired on read/send/SSE errors. */
   onError?: (error: Error) => void;
   className?: string;

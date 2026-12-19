@@ -235,6 +235,8 @@ export function registerWorkspaceRoutes(
       pluginData,
       callerSessionId: bodyCallerSessionId,
       supervisorSessionId: bodySupervisorSessionId,
+      sourceSessionId: bodySourceSessionId,
+      lineageKind: bodyLineageKind,
       maxPermissionMode: rawMaxPermissionMode,
       visibility,
       ephemeral,
@@ -253,9 +255,12 @@ export function registerWorkspaceRoutes(
       normalizeSessionReference(bodyCallerSessionId) ??
       normalizeSessionReference(trustedCaller?.sessionId);
     const chainSupervisorSessionId = normalizeSessionReference(bodySupervisorSessionId);
+    const sourceSessionId = normalizeSessionReference(bodySourceSessionId);
     if (principal?.role === 'user') {
       for (const refId of new Set(
-        [chainCallerSessionId, chainSupervisorSessionId].filter((id): id is string => Boolean(id)),
+        [chainCallerSessionId, chainSupervisorSessionId, sourceSessionId].filter(
+          (id): id is string => Boolean(id),
+        ),
       )) {
         await authorizePrincipalSession(principal, 'read', refId, req);
       }
@@ -372,8 +377,23 @@ export function registerWorkspaceRoutes(
       );
       finalText = restrictedContributed + suffix;
     }
+    const effectiveLineageKind =
+      bodyLineageKind ?? (sourceSessionId ? 'switch-runtime' : undefined);
+    const lineageSessionCreated = sourceSessionId
+      ? {
+          agent: creation.agent,
+          cwd: creation.cwd,
+          requestId: creation.requestId,
+          ...(creation.pierMcp && { pierMcp: creation.pierMcp }),
+          ...(pluginData && { pluginData }),
+          sourceSessionId,
+          ...(effectiveLineageKind && { lineageKind: effectiveLineageKind }),
+        }
+      : undefined;
     const effectiveCreation = {
       ...creation,
+      ...(sourceSessionId && { sourceSessionId }),
+      ...(effectiveLineageKind && { lineageKind: effectiveLineageKind }),
       ...(effectiveSettings && { settings: effectiveSettings }),
       ...(effectiveMaxMode && { maxPermissionMode: effectiveMaxMode }),
       ...(isolation && { isolation }),
@@ -386,11 +406,12 @@ export function registerWorkspaceRoutes(
             throw new PierError('device_not_found', '设备不存在。', 404);
           // Persist the security intent before the RPC: a timeout/delivery_unknown after
           // the node succeeds must still be reconciled from the operation poll.
-          if (permissionMode || effectiveMaxMode || isolation)
+          if (permissionMode || effectiveMaxMode || isolation || lineageSessionCreated)
             await journal.savePendingOperationSecurity(effectiveCreation.requestId, {
               permissionMode,
               maxPermissionMode: effectiveMaxMode,
               isolation,
+              ...(lineageSessionCreated && { sessionCreated: lineageSessionCreated }),
             });
           return service.createRemoteSession(deviceId, effectiveCreation);
         })()
@@ -425,6 +446,8 @@ export function registerWorkspaceRoutes(
         requestId: effectiveCreation.requestId,
         pierMcp: effectiveCreation.pierMcp,
         pluginData,
+        ...(sourceSessionId && { sourceSessionId }),
+        ...(effectiveLineageKind && { lineageKind: effectiveLineageKind }),
       });
     }
     return receipt;

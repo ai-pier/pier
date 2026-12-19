@@ -17,6 +17,7 @@ export function useEmbedSession({
   enableMentions = false,
   locale = 'zh',
   onTokenExpired,
+  onDetailChange,
   onError,
 }: PierSessionEmbedProps) {
   const isEn = locale === 'en';
@@ -78,6 +79,11 @@ export function useEmbedSession({
   // unrelated parent re-renders do not reset detail and reconnect the stream.
   const onTokenExpiredRef = useRef(onTokenExpired);
   onTokenExpiredRef.current = onTokenExpired;
+  // Keep the latest detail callback without subscribing the load effects to its
+  // identity: hosts often pass inline closures, and re-running loadDetail would
+  // issue a duplicate read. The effect below depends only on `detail`.
+  const onDetailChangeRef = useRef(onDetailChange);
+  onDetailChangeRef.current = onDetailChange;
 
   const [workspaceSessions, setWorkspaceSessions] = useState<Session[]>([]);
   const [mentionsLoading, setMentionsLoading] = useState(false);
@@ -291,6 +297,10 @@ export function useEmbedSession({
     setApprovals([]);
     void loadDetail(false);
   }, [loadDetail]);
+
+  useEffect(() => {
+    onDetailChangeRef.current?.(detail);
+  }, [detail]);
 
   useEffect(() => {
     if (!enableMentions) return;

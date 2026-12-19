@@ -17,8 +17,10 @@ export const collaborativeCreationSchema = z.strictObject({
     .max(64_000)
     .refine((text) => text.trim().length > 0),
   requestId: z.uuid(),
-  pierMcp: z.enum(pierMcpAccessModes),
+  pierMcp: z.enum(pierMcpAccessModes).optional(),
   settings: settingsSchema.optional(),
+  sourceSessionId: z.string().min(1).max(200).optional(),
+  lineageKind: z.enum(['fork', 'switch-runtime']).optional(),
 });
 
 export type CollaborativeCreation = z.infer<typeof collaborativeCreationSchema>;
@@ -37,6 +39,8 @@ type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
   pluginData?: Record<string, unknown>;
+  sourceSessionId?: string;
+  lineageKind?: 'fork' | 'switch-runtime' | 'create';
 };
 
 export async function createNativeSession(
@@ -76,17 +80,22 @@ export async function createNativeSession(
     requestId,
     async () => {
       // Only the dispatch owner may bind permissions and plugin metadata to this request ID.
-      const { maxPermissionMode, isolation, pluginData } = request;
+      const { maxPermissionMode, isolation, pluginData, sourceSessionId, lineageKind } = request;
       const permissionMode = effectiveSettings?.permissionMode;
-      const sessionCreated = pluginData
-        ? {
-            agent,
-            cwd: prepared.cwd,
-            requestId,
-            ...(pierMcp && { pierMcp }),
-            pluginData,
-          }
-        : undefined;
+      // Lineage must survive delivery_unknown reconciliation even without pluginData,
+      // so the sessionCreated record exists whenever either plugin data or lineage is present.
+      const sessionCreated =
+        pluginData || sourceSessionId
+          ? {
+              agent,
+              cwd: prepared.cwd,
+              requestId,
+              ...(pierMcp && { pierMcp }),
+              ...(pluginData && { pluginData }),
+              ...(sourceSessionId && { sourceSessionId }),
+              ...(lineageKind && { lineageKind }),
+            }
+          : undefined;
       if (permissionMode || maxPermissionMode || isolation || sessionCreated)
         await journal.savePendingOperationSecurity(requestId, {
           permissionMode,

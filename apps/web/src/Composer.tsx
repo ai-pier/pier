@@ -445,6 +445,7 @@ export function Composer(props: ComposerProps) {
                       onSwitchRuntime && (!detail.session.device || !offline)
                         ? (runtimeId) =>
                             onSwitchRuntime({
+                              sourceSessionId: id,
                               ...(detail.session.device && { deviceId: detail.session.device.id }),
                               agent: runtimeId,
                               cwd: detail.session.cwd,

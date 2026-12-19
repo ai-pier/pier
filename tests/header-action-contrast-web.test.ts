@@ -71,6 +71,17 @@ function pageHtml(theme: 'dark' | 'light', css: string): string {
         </summary>
       </details>
     </div>
+    <!-- Standalone mounts (plugin launchers rendered outside the header slot)
+         must resolve the same high-contrast resting ink via the light-dark
+         fallback and the theme-scoped color-scheme rules. -->
+    <div class="standalone-row">
+      <button type="button" class="pier-sp-tools-trigger" data-testid="standalone-tools-trigger">
+        工具
+      </button>
+      <button type="button" class="pier-sp-plugin-launch" data-testid="standalone-plugin-launch">
+        插件
+      </button>
+    </div>
   </div>
 </body></html>`;
 }
@@ -106,6 +117,21 @@ test(
           colors.ink,
           EXPECTED_INK[theme],
           `${theme} ${testId} resting ink must use the shared header-action token, got ${colors.ink}`,
+        );
+        const ratio = contrastRatio(colors.background, colors.ink);
+        assert.ok(
+          ratio >= 4.5,
+          `${theme} ${testId} contrast ${ratio.toFixed(2)} against ${colors.background}`,
+        );
+      }
+
+      // Out-of-slot standalone triggers must not fall back to muted ink.
+      for (const testId of ['standalone-tools-trigger', 'standalone-plugin-launch']) {
+        const colors = await readColors(page, testId);
+        assert.equal(
+          colors.ink,
+          EXPECTED_INK[theme],
+          `${theme} ${testId} standalone ink must use the high-contrast fallback, got ${colors.ink}`,
         );
         const ratio = contrastRatio(colors.background, colors.ink);
         assert.ok(

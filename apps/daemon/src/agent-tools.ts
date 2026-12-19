@@ -59,6 +59,13 @@ export const agentToolInputs = {
     mentions: mentionsSchema,
     callerSessionId: z.string().min(1).max(200).optional(),
     supervisorSessionId: z.string().min(1).max(200).optional(),
+    sourceSessionId: z
+      .string()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('被 Fork 或跨 Runtime 接续的原会话 ID，用于通用血缘继承。'),
+    lineageKind: z.enum(['fork', 'switch-runtime']).optional(),
     pluginData: z.record(z.string(), z.unknown()).optional(),
   }),
   sessions_find: z.strictObject({
@@ -147,6 +154,11 @@ export const agentToolInputs = {
     settings: settingsSchema.optional(),
     mentions: mentionsSchema,
     pierMcp: z.enum(pierMcpAccessModes).optional(),
+    agent: z
+      .string()
+      .regex(agentIdPattern)
+      .optional()
+      .describe('目标 Runtime/Agent ID；与源会话不同时按跨 Runtime 切换接续并继承血缘。'),
   }),
   providers_list: z.strictObject({
     agent: z.string().regex(agentIdPattern).optional(),
@@ -465,6 +477,7 @@ export function createAgentToolExecutor(
             settings,
             mentions,
             pierMcp,
+            agent: targetAgent,
             requestId: reqId,
           } = call.args;
           request = {
@@ -477,6 +490,7 @@ export function createAgentToolExecutor(
               ...(settings && { settings }),
               ...(mentions?.length && { mentions }),
               ...(pierMcp && { pierMcp }),
+              ...(targetAgent && { agent: targetAgent }),
             },
           };
           break;
