@@ -12,6 +12,15 @@ export function quotaOwnerKey(owner: QuotaOwner): string {
 export function quotaRecordKey(sourceBindingId: string, owner: QuotaOwner): string {
   return JSON.stringify([sourceBindingId, quotaOwnerKey(owner)]);
 }
+/**
+ * The canonical placeholder source for a channel that has never proven its
+ * account. The key shape is durable: existing rows and persisted views predate
+ * the `runtime:`/`provider:` owner prefix, so it must stay `source:ownerId:unverified`.
+ */
+export function unverifiedScopeSource(sourceBindingId: string, owner: QuotaOwner): string {
+  const ownerId = owner.kind === 'runtime' ? owner.agent : owner.providerId;
+  return sourceBindingId + ':' + ownerId + ':unverified';
+}
 /** Device-private quota facts. No vendor credentials or personal account identity are stored. */
 export class QuotaStore {
   private readonly db: DatabaseSync;
@@ -57,6 +66,11 @@ export class QuotaStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+  /** Read-only lookup; never creates a placeholder while classifying a target. */
+  peekScope(source: string): LocalQuotaScope | undefined {
+    const row = this.db.prepare('SELECT scope FROM quota_scopes WHERE source=?').get(source);
+    return row ? quotaScopeSchema.parse(JSON.parse(String(row.scope))) : undefined;
   }
   read(key: string): QuotaView | undefined {
     const row = this.db.prepare('SELECT value FROM quota_views WHERE key=?').get(key);

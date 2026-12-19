@@ -19,7 +19,7 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { localQuotaReadSchema, quotaScopeSchema, quotaViewSchema } from './quota-schema.ts';
-import { QuotaStore, quotaRecordKey } from './quota-store.ts';
+import { QuotaStore, quotaRecordKey, unverifiedScopeSource } from './quota-store.ts';
 import { resolveQuotaAttribution } from './quota-attribution.ts';
 import type { ProviderQuotaReader } from './provider-quota.ts';
 
@@ -100,13 +100,22 @@ export class DeviceQuotaService implements LocalQuotaService {
     // A cold source may not prove the current account yet. Keep the historical scope only for
     // its persisted cooldown and explicitly unassociated stale observation, never session binding.
     const scope: LocalQuotaScope =
-      live ??
-      prior ??
-      this.options.store.scope(
-        source + ':' + (owner.kind === 'runtime' ? owner.agent : owner.providerId) + ':unverified',
-      );
+      live ?? prior ?? this.options.store.scope(unverifiedScopeSource(source, owner));
     quotaScopeSchema.parse(scope);
     return { deviceId: this.options.deviceId, sourceBindingId: source, owner, ...scope };
+  }
+  /**
+   * Whether `scope` is this owner's canonical never-established placeholder.
+   * The daemon owns that synthetic identity; plugins and the Hub only observe
+   * the canonical `scope-unverified` projection, never the key convention.
+   */
+  private isUnverifiedScope(source: string, owner: QuotaOwner, scope: LocalQuotaScope): boolean {
+    const canonical = this.options.store.peekScope(unverifiedScopeSource(source, owner));
+    return (
+      canonical !== undefined &&
+      canonical.quotaScopeId === scope.quotaScopeId &&
+      canonical.accountGeneration === scope.accountGeneration
+    );
   }
   private async cached(target: QuotaTarget): Promise<QuotaView> {
     const key = quotaRecordKey(target.sourceBindingId, target.owner);
@@ -125,10 +134,16 @@ export class DeviceQuotaService implements LocalQuotaService {
       live &&
       live.quotaScopeId === target.quotaScopeId &&
       live.accountGeneration === target.accountGeneration;
+    // A canonical placeholder has never proven an account, so every outcome
+    // recorded against it (including a historical failed probe) is an
+    // establishment state, not a verified-account fact. Project the single
+    // scope-unverified semantics the federation/UI establishment flow keys on.
+    const placeholder = this.isUnverifiedScope(target.sourceBindingId, target.owner, target);
     const displayedCurrent: QuotaReadResult =
       !verified &&
       (current.kind === 'available' ||
-        (current.kind === 'unavailable' && current.reason === 'not-observed'))
+        (current.kind === 'unavailable' && current.reason === 'not-observed') ||
+        (current.kind === 'failed' && placeholder))
         ? { kind: 'unavailable', reason: 'scope-unverified' }
         : current;
     return {
@@ -147,6 +162,24 @@ export class DeviceQuotaService implements LocalQuotaService {
         nextRefreshAt: this.options.store.nextAllowed(quotaFlightKey(target)),
       }),
     };
+  }
+  /**
+   * Passive merges preserve the durable active-failure outcome and can reattach
+   * a historical `failed` to the synthetic placeholder. The read boundary must
+   * still present the canonical establishment state; real scopes are untouched.
+   */
+  private canonicalizePlaceholderFailure(
+    source: string,
+    owner: QuotaOwner,
+    view: QuotaView,
+  ): QuotaView {
+    if (view.current.kind === 'failed' && this.isUnverifiedScope(source, owner, view.target))
+      return {
+        ...view,
+        current: { kind: 'unavailable', reason: 'scope-unverified' },
+        freshness: 'stale',
+      };
+    return view;
   }
   async list(): Promise<QuotaView[]> {
     const results: QuotaView[] = [];
@@ -168,8 +201,14 @@ export class DeviceQuotaService implements LocalQuotaService {
   private fencedView(view: QuotaView, expected: LocalQuotaScope | undefined): QuotaView {
     if (
       !expected ||
-      (expected.quotaScopeId === view.target.quotaScopeId &&
-        expected.accountGeneration === view.target.accountGeneration)
+      // The canonical placeholder is establishment intent, not an account
+      // authorization: a successful read is allowed to replace it.
+      this.isUnverifiedScope(view.target.sourceBindingId, view.target.owner, expected)
+    )
+      return view;
+    if (
+      expected.quotaScopeId === view.target.quotaScopeId &&
+      expected.accountGeneration === view.target.accountGeneration
     )
       return view;
     return {
@@ -253,6 +292,7 @@ export class DeviceQuotaService implements LocalQuotaService {
           readOptions.signal?.throwIfAborted();
         }
       }
+      view = this.canonicalizePlaceholderFailure(source, owner, view);
       if (
         view.current.kind === 'unavailable' &&
         (view.current.reason === 'not-observed' || view.current.reason === 'scope-unverified') &&
@@ -264,9 +304,14 @@ export class DeviceQuotaService implements LocalQuotaService {
     }
     if (readOptions.expectedScope) {
       quotaScopeSchema.parse(readOptions.expectedScope);
+      // The canonical placeholder carries no account identity; a stale mirror
+      // may still send it as expectedScope. Treat it as establishment intent,
+      // not as an authorization fence, and let the live-scope proof decide.
+      const placeholderExpected = this.isUnverifiedScope(source, owner, readOptions.expectedScope);
       if (
-        readOptions.expectedScope.quotaScopeId !== target.quotaScopeId ||
-        readOptions.expectedScope.accountGeneration !== target.accountGeneration
+        !placeholderExpected &&
+        (readOptions.expectedScope.quotaScopeId !== target.quotaScopeId ||
+          readOptions.expectedScope.accountGeneration !== target.accountGeneration)
       )
         return this.fencedView(
           {
@@ -323,10 +368,16 @@ export class DeviceQuotaService implements LocalQuotaService {
           target.owner.kind === 'runtime'
             ? await binding.quotaScope()
             : await this.options.providers.scope(target.owner.providerId, target.sourceBindingId);
+        const expectedIsPlaceholder =
+          readOptions.expectedScope !== undefined &&
+          this.isUnverifiedScope(target.sourceBindingId, target.owner, readOptions.expectedScope);
+        const expectedMismatch =
+          readOptions.expectedScope !== undefined &&
+          !expectedIsPlaceholder &&
+          (readOptions.expectedScope.quotaScopeId !== scope.quotaScopeId ||
+            readOptions.expectedScope.accountGeneration !== scope.accountGeneration);
         if (
-          (readOptions.expectedScope !== undefined &&
-            (readOptions.expectedScope.quotaScopeId !== scope.quotaScopeId ||
-              readOptions.expectedScope.accountGeneration !== scope.accountGeneration)) ||
+          expectedMismatch ||
           !liveScope ||
           scope.quotaScopeId !== liveScope.quotaScopeId ||
           scope.accountGeneration !== liveScope.accountGeneration

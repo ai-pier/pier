@@ -18,7 +18,11 @@ import type {
 } from '../packages/core/src/index.ts';
 import { DeviceQuotaService } from '../apps/daemon/src/quota-service.ts';
 import { quotaFlightKey } from '../apps/daemon/src/quota-observations.ts';
-import { QuotaStore, quotaRecordKey } from '../apps/daemon/src/quota-store.ts';
+import {
+  QuotaStore,
+  quotaRecordKey,
+  unverifiedScopeSource,
+} from '../apps/daemon/src/quota-store.ts';
 import { DeviceHub, remoteSession } from '../apps/daemon/src/device-hub.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { readFederatedQuotaAttribution } from '../apps/daemon/src/federated-quota.ts';
@@ -1289,6 +1293,218 @@ test('offline attribution gets actual runtime identity from durable paired metad
   } finally {
     await hub.close();
     devices.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('historical failed probe on the synthetic placeholder is established on the first refresh', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-synthetic-failed-'));
+  const store = new QuotaStore(dir);
+  let now = initial;
+  let live: LocalQuotaScope | undefined;
+  let activeAttempts = 0;
+  const service = fixture(
+    () => live,
+    async (options) => {
+      if (options.mode === 'cached') return { kind: 'unavailable', reason: 'not-observed' };
+      activeAttempts++;
+      if (activeAttempts === 1) return { kind: 'failed', code: 'upstream-error' };
+      live = store.scope('official-runtime-account');
+      return available(live, now);
+    },
+    undefined,
+    undefined,
+    true,
+  );
+  const source = service.quotaBindings()[0].sourceBindingId;
+  const owner = { kind: 'runtime', agent: 'codex' } as const;
+  const quota = new DeviceQuotaService({
+    deviceId: 'device',
+    service,
+    store,
+    providers: providerReader,
+    clock: () => now,
+  });
+  try {
+    const failed = await quota.read(source, owner, { mode: 'refresh' });
+    assert.equal(failed.current.kind, 'failed');
+    const placeholder = store.peekScope(unverifiedScopeSource(source, owner));
+    assert.ok(placeholder, 'the canonical synthetic scope is persisted');
+    assert.equal(failed.target.quotaScopeId, placeholder?.quotaScopeId);
+
+    // The cached projection (including the passive merge) must expose the
+    // canonical establishment state so the federation routes establishScope.
+    const cached = await quota.read(source, owner, { mode: 'cached' });
+    assert.deepEqual(cached.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(cached.lastSnapshot, undefined);
+
+    // Cooldown elapsed; the establish path (no expectedScope, as the node sends
+    // for establishScope:true) performs the read once and binds the real scope.
+    now += 60_001;
+    const established = await quota.read(source, owner, { mode: 'refresh' });
+    assert.equal(established.current.kind, 'available');
+    assert.equal(established.freshness, 'fresh');
+    assert.equal(established.target.quotaScopeId, live?.quotaScopeId);
+    assert.notEqual(established.target.quotaScopeId, placeholder?.quotaScopeId);
+    assert.equal(activeAttempts, 2);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale synthetic expectedScope is accepted as establishment instead of fenced', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-placeholder-fence-'));
+  const store = new QuotaStore(dir);
+  let now = initial;
+  let live: LocalQuotaScope | undefined;
+  let activeAttempts = 0;
+  const service = fixture(
+    () => live,
+    async () => {
+      activeAttempts++;
+      if (activeAttempts === 1) return { kind: 'failed', code: 'upstream-error' };
+      live = store.scope('official-runtime-account');
+      return available(live, now);
+    },
+  );
+  const source = service.quotaBindings()[0].sourceBindingId;
+  const owner = { kind: 'runtime', agent: 'codex' } as const;
+  const quota = new DeviceQuotaService({
+    deviceId: 'device',
+    service,
+    store,
+    providers: providerReader,
+    clock: () => now,
+  });
+  try {
+    await quota.read(source, owner, { mode: 'refresh' });
+    const placeholder = store.peekScope(unverifiedScopeSource(source, owner));
+    assert.ok(placeholder);
+    now += 60_001;
+    const result = await quota.read(source, owner, {
+      mode: 'refresh',
+      expectedScope: placeholder,
+    });
+    assert.equal(result.current.kind, 'available');
+    assert.equal(result.target.quotaScopeId, live?.quotaScopeId);
+    assert.equal(activeAttempts, 2);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('restart keeps the persisted real scope and the first refresh proves it fresh', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-restart-scope-'));
+  let now = initial;
+  let store = new QuotaStore(dir);
+  const real = store.scope('runtime', 'account-one');
+  let reads = 0;
+  let live: LocalQuotaScope | undefined = real;
+  const buildService = () =>
+    fixture(
+      () => live,
+      async () => {
+        reads++;
+        // A restarted runtime re-resolves the account during the first read.
+        live = real;
+        return available(real, now);
+      },
+    );
+  const owner = { kind: 'runtime', agent: 'codex' } as const;
+  const firstService = buildService();
+  const bindingSource = firstService.quotaBindings()[0].sourceBindingId;
+  let quota = new DeviceQuotaService({
+    deviceId: 'device',
+    service: firstService,
+    store,
+    providers: providerReader,
+    clock: () => now,
+  });
+  try {
+    const first = await quota.read(bindingSource, owner, { mode: 'refresh' });
+    assert.equal(first.current.kind, 'available');
+    assert.equal(first.freshness, 'fresh');
+    assert.equal(first.target.quotaScopeId, real.quotaScopeId);
+    assert.equal(reads, 1);
+
+    store.close();
+    store = new QuotaStore(dir);
+    live = undefined;
+    quota = new DeviceQuotaService({
+      deviceId: 'device',
+      service: buildService(),
+      store,
+      providers: providerReader,
+      clock: () => now,
+    });
+
+    // In-memory snapshots are gone; the durable record still names the real scope.
+    const cached = await quota.read(bindingSource, owner, { mode: 'cached' });
+    assert.equal(cached.target.quotaScopeId, real.quotaScopeId);
+    assert.ok(cached.lastSnapshot, 'persisted snapshot survives restart');
+
+    now += 60_001;
+    const refreshed = await quota.read(bindingSource, owner, {
+      mode: 'refresh',
+      expectedScope: real,
+    });
+    assert.equal(refreshed.current.kind, 'available');
+    assert.equal(refreshed.freshness, 'fresh');
+    assert.equal(refreshed.target.quotaScopeId, real.quotaScopeId);
+    assert.equal(reads, 2);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('established real scope A is fail-closed when the read proves a different scope B', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-reverse-fence-'));
+  const store = new QuotaStore(dir);
+  let now = initial;
+  const scopeA = store.scope('runtime', 'first-account');
+  const scopeB = store.scope('runtime', 'second-account');
+  let live: LocalQuotaScope = scopeA;
+  let switchDuringRead = false;
+  const service = fixture(
+    () => live,
+    async () => {
+      if (switchDuringRead) live = scopeB;
+      return available(live, now);
+    },
+  );
+  const source = service.quotaBindings()[0].sourceBindingId;
+  const owner = { kind: 'runtime', agent: 'codex' } as const;
+  const quota = new DeviceQuotaService({
+    deviceId: 'device',
+    service,
+    store,
+    providers: providerReader,
+    clock: () => now,
+  });
+  try {
+    const established = await quota.read(source, owner, { mode: 'refresh' });
+    assert.equal(established.current.kind, 'available');
+    assert.equal(established.target.quotaScopeId, scopeA.quotaScopeId);
+
+    now += 60_001;
+    switchDuringRead = true;
+    const rejected = await quota.read(source, owner, {
+      mode: 'refresh',
+      expectedScope: scopeA,
+    });
+    assert.deepEqual(rejected.current, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(rejected.target.quotaScopeId, scopeA.quotaScopeId);
+    // The retained snapshot is still A's; B's observation is never accepted.
+    assert.equal(rejected.lastSnapshot?.target.quotaScopeId, scopeA.quotaScopeId);
+
+    const cached = await quota.read(source, owner, { mode: 'cached' });
+    assert.notEqual(cached.current.kind, 'available');
+    assert.equal(cached.lastSnapshot, undefined, 'B has no persisted snapshot');
+  } finally {
+    store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
