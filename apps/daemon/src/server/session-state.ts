@@ -94,7 +94,13 @@ export function createSessionState({ service, hub, journal, events, directory }:
   async function readRecordedOperation(requestId: string) {
     if (service instanceof FederatedService) {
       const remote = await service.remoteOperation(requestId);
-      if (remote) return remote;
+      if (remote) {
+        // Remote operations have no Hub-local sends row; bind durable security meta
+        // to the real created/forked session once the node confirms completion.
+        if (remote.state === 'completed' && remote.receipt?.sessionId)
+          await journal.applyPendingOperationSecurity(requestId, remote.receipt.sessionId);
+        return remote;
+      }
     }
     return journal.operation(requestId, (id, cwd) =>
       service instanceof FederatedService

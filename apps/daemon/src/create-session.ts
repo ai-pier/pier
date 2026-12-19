@@ -22,6 +22,13 @@ export const collaborativeCreationSchema = z.strictObject({
 });
 
 export type CollaborativeCreation = z.infer<typeof collaborativeCreationSchema>;
+
+/** Security intent carried on the hub-to-node create wire, validated at the node boundary. */
+export type RemoteCreationSecurity = {
+  maxPermissionMode?: string;
+  isolation?: SetSessionIsolationInput;
+};
+
 type CreateSession = Omit<CollaborativeCreation, 'pierMcp'> & {
   pierMcp?: PierMcpAccess;
   restrictedPluginId?: string;

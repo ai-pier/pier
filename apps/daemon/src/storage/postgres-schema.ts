@@ -262,6 +262,17 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    version: 7,
+    name: '007_journal_instance_leases',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `ALTER TABLE ${t.sends} ADD COLUMN IF NOT EXISTS owner_instance_id TEXT`,
+        `ALTER TABLE ${t.sends} ADD COLUMN IF NOT EXISTS lease_expires_at BIGINT`,
+      ];
+    },
+  },
 ];
 
 /**

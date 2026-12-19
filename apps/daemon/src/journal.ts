@@ -557,6 +557,26 @@ export class SendJournal extends SqliteJournalAccess {
     return changed;
   }
 
+  /**
+   * Remote fork/create operations have no Hub-local `sends` row, so reconcileOperation
+   * cannot bind their security meta. Apply it to the settled real remote session once.
+   */
+  applyPendingOperationSecurity(requestId: string, sessionId: string): boolean {
+    return this.transaction(() => {
+      const key = 'op-meta:' + requestId;
+      const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as
+        | { value: string }
+        | undefined;
+      if (!row) return false;
+      const meta: PendingOperationSecurity = JSON.parse(String(row.value));
+      if (meta.maxPermissionMode) this.lockPermission(sessionId, meta.maxPermissionMode);
+      if (meta.permissionMode) this.rememberSessionPermissionMode(sessionId, meta.permissionMode);
+      if (meta.isolation) this.setSessionIsolation(sessionId, meta.isolation);
+      this.db.prepare('DELETE FROM settings WHERE key=?').run(key);
+      return true;
+    });
+  }
+
   /** A released session lock does not end operations still owned by the broker. */
   private settleUnowned(session: string) {
     const rows = this.db

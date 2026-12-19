@@ -213,6 +213,11 @@ export interface JournalStorage {
   applyRuntimeBinding(mutation: BrokerBindingMutation): Promise<void>;
   setActiveOperationProbe?(probe: (requestId: string) => boolean): void;
   savePendingOperationSecurity(requestId: string, meta: PendingOperationSecurity): Promise<void>;
+  /**
+   * Apply durable security meta to a settled remote operation's real session and consume it.
+   * Remote operations have no local `sends` row, so `reconcileOperation` cannot bind their meta.
+   */
+  applyPendingOperationSecurity(requestId: string, sessionId: string): Promise<boolean>;
   reconcileOperation(
     requestId: string,
     outcome: OperationOutcome,
@@ -404,6 +409,11 @@ export interface PostgresStorageOptions {
   eventBusChannel?: string;
   /** Optional unique Hub replica/instance ID used for cross-replica echo suppression. */
   instanceId?: string;
+  /**
+   * Journal send-claim lease duration in milliseconds for multi-replica deployments.
+   * Defaults to 30s; the owner renews roughly every third of the duration while a send runs.
+   */
+  journalLeaseDurationMs?: number;
 }
 
 /** Database options passed via `createPierHub({ database })` without duplicating `stateDir` / `name`. */
@@ -478,6 +488,7 @@ export type JournalStoreInput =
         requestId: string,
         meta: PendingOperationSecurity,
       ): MaybePromise<void>;
+      applyPendingOperationSecurity(requestId: string, sessionId: string): MaybePromise<boolean>;
       reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
       rememberSessionPermissionMode(sessionId: string, mode: string): MaybePromise<void>;

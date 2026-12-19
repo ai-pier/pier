@@ -774,23 +774,35 @@ export class EventStore {
   removeDevice(deviceId: string, sessions: Session[]) {
     const prefix = 'device.' + deviceId + '.';
     this.transaction(() => {
-      const rows = this.db
-        .prepare('SELECT id,cwd,agent FROM observed WHERE substr(id,1,?)=?')
-        .all(prefix.length, prefix) as unknown as StoredSession[];
-      for (const row of rows) {
-        this.db.prepare('DELETE FROM events WHERE session=?').run(row.id);
-        this.db.prepare('DELETE FROM marks WHERE session=?').run(row.id);
-        this.markBaselines.delete(row.id);
-        this.db.prepare('DELETE FROM capabilities WHERE session=?').run(row.id);
-        this.db.prepare('DELETE FROM observed WHERE id=?').run(row.id);
-        this.db.prepare('DELETE FROM native_queue WHERE session=?').run(row.id);
+      // Remote device sessions are never written to `observed`, so the previous
+      // observed-driven cleanup missed every remote table. Sweep each session-keyed
+      // table directly by the stable device prefix.
+      this.markBaselines.deletePrefix(prefix);
+      const deleteBySessionPrefix = (table: string) =>
+        this.db
+          .prepare(`DELETE FROM ${table} WHERE substr(session,1,?)=?`)
+          .run(prefix.length, prefix);
+      for (const table of [
+        'events',
+        'marks',
+        'history_checkpoints',
+        'history_work',
+        'capabilities',
+        'live_items',
+        'live_messages',
+        'live_versions',
+        'native_queue',
+      ]) {
+        deleteBySessionPrefix(table);
       }
+      this.db.prepare('DELETE FROM observed WHERE substr(id,1,?)=?').run(prefix.length, prefix);
+      this.db
+        .prepare('DELETE FROM local_catalog WHERE substr(id,1,?)=?')
+        .run(prefix.length, prefix);
+      this.db.prepare('DELETE FROM remote_cursors WHERE device=?').run(deviceId);
       for (const session of sessions)
         this.emit({ ...session, id: prefix + session.id }, { type: 'session.removed' });
       this.bumpDirectory();
-      this.db
-        .prepare('DELETE FROM live_messages WHERE substr(session,1,?)=?')
-        .run(prefix.length, prefix);
     });
   }
   publishNative() {

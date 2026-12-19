@@ -18,6 +18,7 @@ import {
   type StoredLiveSubmission,
 } from './event-logic.ts';
 import type { EventSessionScope, EventStoreListener, StoredEventRow } from './event-types.ts';
+import { advisoryLockKey } from './postgres-schema.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
@@ -105,6 +106,18 @@ export abstract class PostgresEventLiveStorage {
     return result;
   }
 
+  /**
+   * Serialize events-sequence allocation with the commit that advances `events_last_id`.
+   * Without this, concurrent BIGSERIAL inserts can allocate ids out of commit order and a
+   * higher id can become the replay head before a lower id commits, skipping that event for
+   * cursors that already advanced. The xact lock is reentrant and released at commit/rollback.
+   */
+  protected async lockEventSequenceInTx(tx: SqlExecutor): Promise<void> {
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
+      advisoryLockKey('ai-pier:event-sequence', this.tables.schema),
+    ]);
+  }
+
   protected async recordLastEventCursor(tx: SqlExecutor, cursor: number): Promise<void> {
     if (cursor <= 0) return;
     await tx.query(
@@ -123,6 +136,7 @@ export abstract class PostgresEventLiveStorage {
     source: 'snapshot' | 'native' = 'snapshot',
     ignoreDuplicate = false,
   ): Promise<PierEvent | undefined> {
+    await this.lockEventSequenceInTx(tx);
     const at = new Date().toISOString();
     const payload = { ...event, source };
     const res = await tx.query<{ id: number | string }>(

@@ -266,12 +266,21 @@ export function registerForkRoutes(
       const permissionMode = effectiveSettings?.permissionMode;
 
       if (service instanceof FederatedService && parseRemote(sourceId)) {
+        // Persist the security intent before the RPC: a timeout/delivery_unknown after
+        // the node succeeds must still be reconcilable when the operation is polled.
+        if (permissionMode || effectiveMaxPermissionMode || isolation)
+          await journal.savePendingOperationSecurity(requestId, {
+            permissionMode,
+            maxPermissionMode: effectiveMaxPermissionMode,
+            isolation,
+          });
         const remoteReceipt = await service.remoteFork(sourceId, {
           text,
           images,
           settings: effectiveSettings,
           pierMcp,
           requestId,
+          ...(effectiveMaxPermissionMode && { maxPermissionMode: effectiveMaxPermissionMode }),
         });
         const { sessionId } = remoteReceipt;
         if (sessionId) {

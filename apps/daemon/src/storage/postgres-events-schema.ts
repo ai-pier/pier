@@ -160,3 +160,15 @@ export const POSTGRES_EVENT_MIGRATION_V2: PostgresMigration = {
     ];
   },
 };
+
+export const POSTGRES_EVENT_MIGRATION_V6: PostgresMigration = {
+  version: 6,
+  name: '006_event_wait_signature',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [
+      // Stable signature of activity.waiting, mirroring the SQLite observed column.
+      `ALTER TABLE ${t.observed} ADD COLUMN IF NOT EXISTS wait_signature TEXT`,
+    ];
+  },
+};

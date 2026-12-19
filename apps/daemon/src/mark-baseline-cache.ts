@@ -32,6 +32,12 @@ export class MarkBaselineCache {
     this.sessions.delete(sessionId);
   }
 
+  deletePrefix(prefix: string): void {
+    for (const sessionId of this.sessions.keys()) {
+      if (sessionId.startsWith(prefix)) this.sessions.delete(sessionId);
+    }
+  }
+
   clear(): void {
     this.sessions.clear();
   }

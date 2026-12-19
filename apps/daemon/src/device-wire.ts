@@ -21,6 +21,23 @@ export { maintenanceSchema } from './upgrade-state.ts';
 export const uuid = z.string().uuid();
 export const localSessionId = z.string().regex(localSessionIdPattern).max(146);
 export const requestId = uuid;
+export const maxPermissionModeSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((value) => value.trim().length > 0);
+export const isolationInputSchema = z
+  .strictObject({
+    visibility: z.enum(sessionVisibilities).optional(),
+    ephemeral: z.boolean().optional(),
+    delegatedOwnerId: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine((value) => value.trim().length > 0)
+      .optional(),
+  })
+  .optional();
 export const pierCreationSource = z.strictObject({
   agent: z.string().regex(agentIdPattern),
   source: z.string().regex(sourceIdPattern),

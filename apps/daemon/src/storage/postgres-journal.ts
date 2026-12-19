@@ -31,6 +31,11 @@ import {
 } from './journal-logic.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
+import {
+  JournalLeaseOwner,
+  renewJournalSendLease,
+  type JournalLeaseOptions,
+} from './postgres-journal-lease.ts';
 import type {
   JournalDispatchScope,
   JournalStorage,
@@ -64,10 +69,18 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   private readonly providerWriteQueues = new Map<string, Promise<void>>();
   private readonly pendingWriteThrough = new Set<Promise<void>>();
   private readonly writeThroughErrors: unknown[] = [];
+  private readonly leaseOwner: JournalLeaseOwner;
+  private readonly leaseErrors: unknown[] = [];
 
-  constructor(runner: PgRunner, tables: PostgresTableNames, directory: string) {
+  constructor(
+    runner: PgRunner,
+    tables: PostgresTableNames,
+    directory: string,
+    leaseOptions?: JournalLeaseOptions,
+  ) {
     super(runner, tables);
     this.directory = directory;
+    this.leaseOwner = new JournalLeaseOwner(leaseOptions);
   }
 
   get token(): string {
@@ -148,11 +161,9 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
   async flushPendingWrites(): Promise<void> {
     await Promise.all([...this.pendingWriteThrough]);
-    if (this.writeThroughErrors.length)
-      throw new AggregateError(
-        this.writeThroughErrors.splice(0),
-        'Failed to persist runtime provenance',
-      );
+    const errors = [...this.writeThroughErrors.splice(0), ...this.leaseErrors.splice(0)];
+    if (errors.length)
+      throw new AggregateError(errors, 'Failed to persist PostgreSQL journal state');
   }
 
   async runtimeBindings(): Promise<RuntimeBindings> {
@@ -271,6 +282,22 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     };
   }
 
+  async applyPendingOperationSecurity(requestId: string, sessionId: string): Promise<boolean> {
+    const key = 'op-meta:' + requestId;
+    return this.runner.transaction(async (tx) => {
+      const pending = await tx.query<{ value: string }>(
+        `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
+        [key],
+      );
+      if (!pending.rows.length) return false;
+      const meta: PendingOperationSecurity = JSON.parse(pending.rows[0].value);
+      if (meta.maxPermissionMode) await this.lockPermission(tx, sessionId, meta.maxPermissionMode);
+      if (meta.permissionMode) await this.rememberPermission(tx, sessionId, meta.permissionMode);
+      if (meta.isolation) await this.setSessionIsolation(sessionId, meta.isolation, tx);
+      return true;
+    });
+  }
+
   onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
     this.operationReconciledListeners.add(listener);
     return () => {
@@ -384,16 +411,23 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   }
 
   private async settleUnowned(session: string, executor: SqlExecutor): Promise<void> {
+    // Only lease-less legacy rows or rows whose owner lease has expired are reclaimable.
+    // A live peer keeps renewing its lease, so its in-flight operation is never stolen.
+    const now = Date.now();
     const pending = await executor.query<{ id: string }>(
-      `SELECT id FROM ${this.tables.sends} WHERE session = $1 AND state = 'submitted'`,
-      [session],
+      `SELECT id FROM ${this.tables.sends}
+        WHERE session = $1 AND state = 'submitted'
+          AND (owner_instance_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < $2)`,
+      [session, now],
     );
     for (const { id } of pending.rows) {
       if (this.isActive?.(id)) continue;
       const update = await executor.query(
         `UPDATE ${this.tables.sends} SET state = 'unknown', result = $1
-         WHERE id = $2 AND state = 'submitted' RETURNING id`,
-        [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id],
+         WHERE id = $2 AND state = 'submitted'
+           AND (owner_instance_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < $3)
+         RETURNING id`,
+        [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id, now],
       );
       if (!update.rows.length) continue;
       journalOperationChannel.publish({
@@ -437,6 +471,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     }
 
     this.activeSessionLocks.add(session);
+    let heartbeat: { stop(): void } | undefined;
     try {
       const claimed = await this.runner.transaction(async (tx) => {
         await this.lockSendSessionInTx(session, tx);
@@ -451,11 +486,21 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
           throw new PierError('send_in_progress', '这段会话正在处理另一次操作', 409);
         }
         const claim = await tx.query<{ id: string }>(
-          `INSERT INTO ${this.tables.sends} (id, session, cwd, kind, digest, state, created)
-           VALUES ($1, $2, $3, $4, $5, 'submitted', $6)
+          `INSERT INTO ${this.tables.sends}
+             (id, session, cwd, kind, digest, state, created, owner_instance_id, lease_expires_at)
+           VALUES ($1, $2, $3, $4, $5, 'submitted', $6, $7, $8)
            ON CONFLICT (id) DO NOTHING
            RETURNING id`,
-          [id, session, scope.cwd, scope.kind, digest, new Date().toISOString()],
+          [
+            id,
+            session,
+            scope.cwd,
+            scope.kind,
+            digest,
+            new Date().toISOString(),
+            this.leaseOwner.instanceId,
+            this.leaseOwner.expiresAt(),
+          ],
         );
         return claim.rows.length > 0;
       });
@@ -463,10 +508,15 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         return (await this.recall(id, session, digest))!;
       }
 
+      heartbeat = this.leaseOwner.startHeartbeat(
+        () => renewJournalSendLease(this.runner, this.tables.sends, this.leaseOwner, id),
+        (error) => this.leaseErrors.push(error),
+      );
       // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
       // never starve the PostgreSQL connection pool.
       return await deliverClaimedOperation(this, id, send, scope);
     } finally {
+      heartbeat?.stop();
       this.activeSessionLocks.delete(session);
     }
   }
