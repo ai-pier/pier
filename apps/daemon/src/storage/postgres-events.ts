@@ -13,8 +13,10 @@ import type {
   StoredEventRow,
 } from './event-types.ts';
 import { PostgresEventObserverStorage } from './postgres-events-observe.ts';
+import { prunePostgresMarks } from './postgres-events-maintenance.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import { advisoryLockKey } from './postgres-schema.ts';
+import { MARK_MAINTENANCE_INTERVAL_MS, type MarkPruneResult } from '../mark-baseline-cache.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -30,6 +32,8 @@ type EventRow = {
 export class PostgresEventStorage extends PostgresEventObserverStorage implements EventStorage {
   private _epoch?: string;
   private collectorRunning = false;
+  private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
+  private markMaintenanceTimer?: ReturnType<typeof setInterval>;
 
   constructor(runner: PgRunner, tables: PostgresEventTableNames) {
     super(runner, tables);
@@ -54,6 +58,46 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     const epoch = res.rows[0]?.value;
     if (!epoch) throw new Error('Failed to load event epoch from PostgreSQL');
     this._epoch = epoch;
+    this.markInitialPruneTimer = setTimeout(() => {
+      void this.maintainMarks();
+    }, 10_000);
+    this.markInitialPruneTimer.unref?.();
+    this.markMaintenanceTimer = setInterval(() => {
+      void this.maintainMarks();
+    }, MARK_MAINTENANCE_INTERVAL_MS);
+    this.markMaintenanceTimer.unref?.();
+  }
+
+  /**
+   * Bounded retention sweep for the reconstructible marks baseline. Best-effort
+   * background maintenance; never throws into the timer caller.
+   */
+  async maintainMarks(): Promise<MarkPruneResult | undefined> {
+    if (this.closed) return undefined;
+    try {
+      const result = await prunePostgresMarks(this.runner, this.tables);
+      if (result.deletedMarks > 0) {
+        console.warn(
+          'pier.marks.prune',
+          JSON.stringify({
+            backend: 'postgres',
+            deletedMarks: result.deletedMarks,
+            sessions: result.prunedSessions.length,
+            orphanSessions: result.orphanSessions,
+          }),
+        );
+      }
+      return result;
+    } catch (error) {
+      console.warn(
+        'pier.marks.prune.failed',
+        JSON.stringify({
+          backend: 'postgres',
+          error: error instanceof Error ? error.name : 'unknown',
+        }),
+      );
+      return undefined;
+    }
   }
 
   subscribe(listener: EventStoreListener): () => void {
@@ -459,6 +503,10 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
 
   async close(): Promise<void> {
     this.closed = true;
+    if (this.markInitialPruneTimer) clearTimeout(this.markInitialPruneTimer);
+    if (this.markMaintenanceTimer) clearInterval(this.markMaintenanceTimer);
+    this.markInitialPruneTimer = undefined;
+    this.markMaintenanceTimer = undefined;
     this.listeners.clear();
     this.directoryListeners.clear();
   }

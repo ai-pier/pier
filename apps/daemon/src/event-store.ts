@@ -27,14 +27,19 @@ import {
   buildPluginEventBody,
   detailCapabilitiesHash,
   evaluateNativeTextUpdate,
-  eventHash,
   isWorkingActivityState,
   sessionSummaryHash,
   TOOL_STATUS_EVENTS,
   validateHistoryCoverage,
 } from './storage/event-logic.ts';
-import { MarkBaselineCache, markInHistoryScope } from './mark-baseline-cache.ts';
-import type { StoredMarkRow } from './mark-baseline-cache.ts';
+import {
+  digestMessage,
+  MARK_MAINTENANCE_INTERVAL_MS,
+  MarkBaselineCache,
+  markInHistoryScope,
+  pruneMarksChunked,
+} from './mark-baseline-cache.ts';
+import type { MarkPruneResult, StoredMarkRow } from './mark-baseline-cache.ts';
 
 type StoredSession = {
   id: string;
@@ -46,6 +51,7 @@ type StoredSession = {
   seen: number;
   pending: number;
   fresh: number;
+  marks_resync?: number;
 };
 type Emission = Omit<PierEvent, 'cursor' | 'observedAt' | 'sessionId' | 'agent' | 'source'>;
 type Scope = Pick<Session, 'id' | 'agent' | 'cwd'>;
@@ -68,7 +74,6 @@ export interface StoredEventRow {
   event: PierEvent;
 }
 export type EventStoreListener = (row: StoredEventRow) => void;
-const hash = eventHash;
 const summaryHash = sessionSummaryHash;
 const working = isWorkingActivityState;
 const toolEvent = TOOL_STATUS_EVENTS;
@@ -99,6 +104,8 @@ export class EventStore {
     this.streamsStopped = true;
   }
   private closed = false;
+  private markMaintenanceTimer?: ReturnType<typeof setInterval>;
+  private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
   readonly collectorLock: DatabaseSync;
   readonly epoch: string;
   constructor(dir: string) {
@@ -135,11 +142,56 @@ export class EventStore {
           .get()
       )
         this.db.exec('ALTER TABLE observed ADD COLUMN wait_signature TEXT');
+      if (
+        !this.db
+          .prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='marks_resync'")
+          .get()
+      )
+        this.db.exec('ALTER TABLE observed ADD COLUMN marks_resync INTEGER NOT NULL DEFAULT 0');
     });
     this.db.prepare('INSERT OR IGNORE INTO event_settings VALUES(?,?)').run('epoch', randomUUID());
     this.epoch = String(
       this.db.prepare('SELECT value FROM event_settings WHERE key=?').get('epoch')!.value,
     );
+    // Reap stale mark baselines shortly after startup (so a long-lived library
+    // converges once) and then on a fixed cadence. Both timers are unref'd so
+    // test/short-lived stores never keep the process alive.
+    this.markInitialPruneTimer = setTimeout(() => {
+      void this.maintainMarks();
+    }, 10_000);
+    this.markInitialPruneTimer.unref?.();
+    this.markMaintenanceTimer = setInterval(() => {
+      void this.maintainMarks();
+    }, MARK_MAINTENANCE_INTERVAL_MS);
+    this.markMaintenanceTimer.unref?.();
+  }
+
+  /**
+   * Bounded retention sweep for the reconstructible marks baseline. Safe to call
+   * directly from tests and the catalog reconcile path. Never throws into the
+   * caller: retention is best-effort background maintenance.
+   */
+  async maintainMarks(): Promise<MarkPruneResult | undefined> {
+    if (this.closed) return undefined;
+    try {
+      const result = await pruneMarksChunked(this.db, {
+        onSessionPruned: (sessionId) => this.markBaselines.delete(sessionId),
+      });
+      if (result.deletedMarks > 0) {
+        console.warn(
+          'pier.marks.prune',
+          JSON.stringify({
+            deletedMarks: result.deletedMarks,
+            sessions: result.prunedSessions.length,
+            orphanSessions: result.orphanSessions,
+          }),
+        );
+      }
+      return result;
+    } catch (error) {
+      console.warn('pier.marks.prune.failed', error instanceof Error ? error.name : 'unknown');
+      return undefined;
+    }
   }
   private deviceCursor(device: string, epoch: string) {
     return Number(
@@ -1040,6 +1092,10 @@ export class EventStore {
         .prepare('SELECT * FROM observed WHERE id=?')
         .get(session.id) as unknown as StoredSession | undefined;
       if (!observed) return;
+      // A retention sweep dropped this session's baseline while it was idle.
+      // Rebuild silently and emit one coarse reload instead of replaying every
+      // message as synthetic `message.added` events.
+      const coarseResync = Number(observed.marks_resync ?? 0) === 1;
       const activity = session.activity;
       if (!session.device && this.saveSummary(session)) this.bumpCatalog();
       const signature = summaryHash(session);
@@ -1110,14 +1166,14 @@ export class EventStore {
         consumedMessageIds.add(id);
         const cached = duplicate ? undefined : baseline.get(id);
         const before = cached && inHistoryScope(cached) ? cached : undefined;
-        const digest = hash(m);
+        const digest = digestMessage(m);
         const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
         const turnId = m.turnId ?? null;
         if (before?.digest === digest) {
           if (before.turn_id !== turnId) persistMark(id, digest, tool?.status ?? null, turnId);
           continue;
         }
-        if (announce || tool?.status === 'running') {
+        if (!coarseResync && (announce || tool?.status === 'running')) {
           const type = tool
             ? before?.status === tool.status
               ? 'tool.updated'
@@ -1137,18 +1193,19 @@ export class EventStore {
       }
       for (const [id, row] of baseline) {
         if (consumedMessageIds.has(id) || !inHistoryScope(row)) continue;
-        this.emit(session, {
-          type: 'message.removed',
-          messageId: id,
-          ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
-        });
+        if (!coarseResync)
+          this.emit(session, {
+            type: 'message.removed',
+            messageId: id,
+            ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+          });
         deleteMark.run(session.id, id);
         baseline.delete(id);
       }
       const orderChanged = history?.turns.some(
         ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
       );
-      if (!observed.seen || work?.rewritten || orderChanged)
+      if (coarseResync || !observed.seen || work?.rewritten || orderChanged)
         this.emit(session, { type: 'transcript.changed' });
       const consumed = this.db.prepare(
         'DELETE FROM history_work WHERE session=? AND turn_id=? AND revision=?',
@@ -1157,7 +1214,7 @@ export class EventStore {
         consumed.run(session.id, turnId, revision);
       this.db
         .prepare(
-          'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=? WHERE id=?',
+          'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0 WHERE id=?',
         )
         .run(activity.state, waitSig, session.cwd, signature, session.id);
     });
@@ -1226,6 +1283,8 @@ export class EventStore {
   close() {
     if (this.closed) return;
     this.closed = true;
+    if (this.markInitialPruneTimer) clearTimeout(this.markInitialPruneTimer);
+    if (this.markMaintenanceTimer) clearInterval(this.markMaintenanceTimer);
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } catch {

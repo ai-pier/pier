@@ -12,13 +12,13 @@ import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
 import {
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
-  eventHash,
   isWorkingActivityState,
   sessionSummaryHash,
   TOOL_STATUS_EVENTS,
   validateHistoryCoverage,
   type StoredObservedSession,
 } from './event-logic.ts';
+import { digestMessage } from '../mark-baseline-cache.ts';
 import type { EventSessionScope, ObservationWork } from './event-types.ts';
 import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
 import type { SqlExecutor } from './types.ts';
@@ -33,6 +33,7 @@ type ObservedRow = {
   seen: boolean;
   pending: boolean;
   fresh: boolean;
+  marks_resync: number | string | null;
 };
 
 type MarkRow = {
@@ -316,7 +317,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     const { session, messages } = detail;
     await this.txWithNotifications(async (tx, batch) => {
       const obsRes = await tx.query<ObservedRow>(
-        `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
+        `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh, marks_resync
            FROM ${this.tables.observed}
           WHERE id = $1
           FOR UPDATE`,
@@ -324,6 +325,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       );
       if (!obsRes.rows[0]) return;
       const observed = mapObserved(obsRes.rows[0]);
+      // A retention sweep dropped this session's baseline while it was idle.
+      // Rebuild silently and emit one coarse reload instead of replaying every
+      // message as synthetic message.added events (mirrors the SQLite store).
+      const coarseResync = Number(obsRes.rows[0].marks_resync ?? 0) === 1;
       const activity = session.activity;
       if (!session.device && (await this.saveSummaryInTx(tx, session))) {
         await this.bumpCatalogInTx(tx, batch);
@@ -384,7 +389,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       for (const m of messages) {
         const before = old.get(m.id);
         old.delete(m.id);
-        const digest = eventHash(m);
+        const digest = digestMessage(m);
         const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
         const turnId = m.turnId ?? null;
         if (before?.digest === digest) {
@@ -399,7 +404,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           }
           continue;
         }
-        if (announce || tool?.status === 'running') {
+        if (!coarseResync && (announce || tool?.status === 'running')) {
           const type = tool
             ? before?.status === tool.status
               ? 'tool.updated'
@@ -425,11 +430,13 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       }
 
       for (const [id, row] of old) {
-        await this.emitInTx(tx, batch, session, {
-          type: 'message.removed',
-          messageId: id,
-          ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
-        });
+        if (!coarseResync) {
+          await this.emitInTx(tx, batch, session, {
+            type: 'message.removed',
+            messageId: id,
+            ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
+          });
+        }
         await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1 AND id = $2`, [
           session.id,
           id,
@@ -439,7 +446,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       const orderChanged = history?.turns.some(
         ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
       );
-      if (!observed.seen || work?.rewritten || orderChanged) {
+      if (coarseResync || !observed.seen || work?.rewritten || orderChanged) {
         await this.emitInTx(tx, batch, session, { type: 'transcript.changed' });
       }
       for (const { turnId, revision } of work?.pending ?? []) {
@@ -451,7 +458,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       await tx.query(
         `UPDATE ${this.tables.observed}
             SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1,
-                wait_signature = $2, cwd = $3, summary = $4
+                wait_signature = $2, cwd = $3, summary = $4, marks_resync = 0
           WHERE id = $5`,
         [activity.state, waitSig, session.cwd, signature, session.id],
       );

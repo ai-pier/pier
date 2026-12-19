@@ -5,7 +5,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
-import { MarkBaselineCache, markInHistoryScope } from '../apps/daemon/src/mark-baseline-cache.ts';
+import {
+  MarkBaselineCache,
+  markInHistoryScope,
+  pruneMarks,
+  pruneMarksChunked,
+} from '../apps/daemon/src/mark-baseline-cache.ts';
 import type { Message, Session } from '../packages/core/src/index.ts';
 
 function sessionFor(id: string, dir: string): Session {
@@ -254,4 +259,347 @@ test('catalog removal evicts the mark baseline and deletes rows', () => {
       db.close();
     }
   });
+});
+
+function createPruneDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE marks (session TEXT, id TEXT, digest TEXT, status TEXT, turn_id TEXT);
+    CREATE TABLE local_catalog (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+    CREATE TABLE observed (id TEXT PRIMARY KEY, marks_resync INTEGER NOT NULL DEFAULT 0);
+  `);
+  return db;
+}
+
+function seedMark(db: DatabaseSync, session: string, id: string): void {
+  db.prepare('INSERT INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)').run(
+    session,
+    id,
+    `d-${id}`,
+    null,
+    null,
+  );
+}
+
+test('pruneMarks reaps TTL-expired sessions and flags a one-shot resync', () => {
+  const db = createPruneDb();
+  const now = Date.parse('2026-12-19T00:00:00Z');
+  const old = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const fresh = new Date(now - 1 * 24 * 60 * 60 * 1000).toISOString();
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'old-s',
+    JSON.stringify({ updatedAt: old }),
+  );
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'fresh-s',
+    JSON.stringify({ updatedAt: fresh }),
+  );
+  db.prepare('INSERT INTO observed(id) VALUES(?)').run('old-s');
+  db.prepare('INSERT INTO observed(id) VALUES(?)').run('fresh-s');
+  seedMark(db, 'old-s', 'a');
+  seedMark(db, 'old-s', 'b');
+  seedMark(db, 'fresh-s', 'c');
+
+  const result = pruneMarks(db, { now, retentionMs: 14 * 24 * 60 * 60 * 1000 });
+  assert.equal(result.deletedMarks, 2);
+  assert.deepEqual(result.prunedSessions.sort(), ['old-s']);
+  assert.equal(result.orphanSessions, 0);
+  assert.equal(Number((db.prepare('SELECT COUNT(*) AS c FROM marks').get() as { c: number }).c), 1);
+  assert.equal(
+    Number(
+      (
+        db.prepare('SELECT marks_resync AS r FROM observed WHERE id=?').get('old-s') as {
+          r: number;
+        }
+      ).r,
+    ),
+    1,
+    'reaped session is flagged for coarse resync',
+  );
+  assert.equal(
+    Number(
+      (
+        db.prepare('SELECT marks_resync AS r FROM observed WHERE id=?').get('fresh-s') as {
+          r: number;
+        }
+      ).r,
+    ),
+    0,
+  );
+  db.close();
+});
+
+test('pruneMarks removes orphan sessions without an observed row', () => {
+  const db = createPruneDb();
+  seedMark(db, 'ghost', 'g1');
+  seedMark(db, 'ghost', 'g2');
+  seedMark(db, 'live', 'l1');
+  db.prepare('INSERT INTO observed(id) VALUES(?)').run('live');
+
+  const result = pruneMarks(db, { now: Date.now() });
+  assert.equal(result.orphanSessions, 1);
+  assert.equal(result.deletedMarks, 2);
+  const sessions = db.prepare('SELECT DISTINCT session AS s FROM marks ORDER BY s').all() as {
+    s: string;
+  }[];
+  assert.deepEqual(
+    sessions.map((r) => r.s),
+    ['live'],
+  );
+  db.close();
+});
+
+test('pruneMarks hard cap reaps oldest catalog activity first', () => {
+  const db = createPruneDb();
+  const now = Date.parse('2026-12-19T00:00:00Z');
+  // Five fresh (within TTL), observed sessions with distinct ages.
+  for (let i = 0; i < 5; i += 1) {
+    const id = `s${i}`;
+    const updatedAt = new Date(now - (5 - i) * 60 * 60 * 1000).toISOString();
+    db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+      id,
+      JSON.stringify({ updatedAt }),
+    );
+    db.prepare('INSERT INTO observed(id) VALUES(?)').run(id);
+    seedMark(db, id, `m-${i}`);
+  }
+
+  const result = pruneMarks(db, { now, hardCap: 2 });
+  assert.equal(result.deletedMarks, 3);
+  const remaining = (
+    db.prepare('SELECT DISTINCT session AS s FROM marks ORDER BY s').all() as { s: string }[]
+  ).map((r) => r.s);
+  // s0 oldest, s1, s2 reaped; s3/s4 newest retained.
+  assert.deepEqual(remaining, ['s3', 's4']);
+  db.close();
+});
+
+test('pruneMarks hard cap does not double-count an expired orphan', () => {
+  const db = createPruneDb();
+  const now = Date.parse('2026-12-19T00:00:00Z');
+  const old = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const fresh = new Date(now - 1 * 24 * 60 * 60 * 1000).toISOString();
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'expired-orphan',
+    JSON.stringify({ updatedAt: old }),
+  );
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'fresh-ghost',
+    JSON.stringify({ updatedAt: fresh }),
+  );
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'fresh-live',
+    JSON.stringify({ updatedAt: fresh }),
+  );
+  db.prepare('INSERT INTO observed(id) VALUES(?)').run('fresh-live');
+  for (let i = 0; i < 6; i += 1) seedMark(db, 'expired-orphan', `e${i}`);
+  for (let i = 0; i < 2; i += 1) seedMark(db, 'fresh-ghost', `g${i}`);
+  for (let i = 0; i < 4; i += 1) seedMark(db, 'fresh-live', `l${i}`);
+
+  const result = pruneMarks(db, { now, hardCap: 3 });
+
+  assert.equal(result.deletedMarks, 12);
+  assert.equal(result.orphanSessions, 1);
+  assert.deepEqual(
+    new Set(result.prunedSessions),
+    new Set(['expired-orphan', 'fresh-ghost', 'fresh-live']),
+  );
+  assert.equal(Number((db.prepare('SELECT COUNT(*) AS c FROM marks').get() as { c: number }).c), 0);
+  db.close();
+});
+
+test('pruneMarksChunked deletes in bounded batches, yields and reports per session', async () => {
+  const db = createPruneDb();
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  for (const id of ['big', 'small']) {
+    db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+      id,
+      JSON.stringify({ updatedAt: old }),
+    );
+    db.prepare('INSERT INTO observed(id) VALUES(?)').run(id);
+  }
+  for (let i = 0; i < 7; i += 1) seedMark(db, 'big', `b${i}`);
+  seedMark(db, 'small', 's0');
+
+  const pruned: string[] = [];
+  let yields = 0;
+  const result = await pruneMarksChunked(db, {
+    batchRows: 3,
+    yieldToEventLoop: async () => {
+      yields += 1;
+    },
+    onSessionPruned: (session) => pruned.push(session),
+  });
+
+  assert.equal(result.deletedMarks, 8);
+  assert.deepEqual(pruned.sort(), ['big', 'small']);
+  assert.deepEqual(result.prunedSessions.sort(), ['big', 'small']);
+  // big: batches of 3/3/1 -> two inter-batch yields + one per session yield,
+  // small: one per-session yield.
+  assert.ok(yields >= 4, `expected multiple yields, got ${yields}`);
+  assert.equal(Number((db.prepare('SELECT COUNT(*) AS c FROM marks').get() as { c: number }).c), 0);
+  for (const id of ['big', 'small']) {
+    assert.equal(
+      Number(
+        (
+          db.prepare('SELECT marks_resync AS r FROM observed WHERE id=?').get(id) as {
+            r: number;
+          }
+        ).r,
+      ),
+      1,
+    );
+  }
+  db.close();
+});
+
+test('pruneMarksChunked hard cap reaps oldest catalog activity first', async () => {
+  const db = createPruneDb();
+  const now = Date.parse('2026-12-19T00:00:00Z');
+  for (let i = 0; i < 5; i += 1) {
+    const id = `s${i}`;
+    const updatedAt = new Date(now - (5 - i) * 60 * 60 * 1000).toISOString();
+    db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+      id,
+      JSON.stringify({ updatedAt }),
+    );
+    db.prepare('INSERT INTO observed(id) VALUES(?)').run(id);
+    seedMark(db, id, `m-${i}`);
+  }
+
+  const result = await pruneMarksChunked(db, {
+    now,
+    hardCap: 2,
+    batchRows: 1,
+    yieldToEventLoop: async () => {},
+  });
+  assert.equal(result.deletedMarks, 3);
+  const remaining = (
+    db.prepare('SELECT DISTINCT session AS s FROM marks ORDER BY s').all() as { s: string }[]
+  ).map((r) => r.s);
+  assert.deepEqual(remaining, ['s3', 's4']);
+  db.close();
+});
+
+test('pruneMarksChunked matches the atomic plan across TTL, orphan and overlap cases', async () => {
+  const now = Date.parse('2026-12-19T00:00:00Z');
+  const old = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const fresh = new Date(now - 1 * 24 * 60 * 60 * 1000).toISOString();
+
+  const seed = (db: DatabaseSync): void => {
+    const catalog = (id: string, updatedAt: string) =>
+      db
+        .prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)')
+        .run(id, JSON.stringify({ updatedAt }));
+    // Expired + observed: TTL reap.
+    catalog('old-live', old);
+    db.prepare('INSERT INTO observed(id) VALUES(?)').run('old-live');
+    seedMark(db, 'old-live', 'a1');
+    seedMark(db, 'old-live', 'a2');
+    // Expired AND orphan: TTL precedence, must not count as orphan.
+    catalog('old-ghost', old);
+    seedMark(db, 'old-ghost', 'g1');
+    // Fresh catalog but no observed row: orphan reap.
+    catalog('fresh-ghost', fresh);
+    seedMark(db, 'fresh-ghost', 'h1');
+    seedMark(db, 'fresh-ghost', 'h2');
+    seedMark(db, 'fresh-ghost', 'h3');
+    // No catalog, no observed: orphan reap.
+    seedMark(db, 'bare-ghost', 'b1');
+    // Fresh and live: retained.
+    catalog('fresh-live', fresh);
+    db.prepare('INSERT INTO observed(id) VALUES(?)').run('fresh-live');
+    seedMark(db, 'fresh-live', 'k1');
+    seedMark(db, 'fresh-live', 'k2');
+  };
+
+  const atomicDb = createPruneDb();
+  seed(atomicDb);
+  const atomic = pruneMarks(atomicDb, { now });
+
+  const chunkDb = createPruneDb();
+  seed(chunkDb);
+  const chunked = await pruneMarksChunked(chunkDb, {
+    now,
+    batchRows: 2,
+    yieldToEventLoop: async () => {},
+  });
+
+  assert.equal(chunked.deletedMarks, atomic.deletedMarks);
+  assert.equal(chunked.orphanSessions, atomic.orphanSessions);
+  assert.deepEqual([...chunked.prunedSessions].sort(), [...atomic.prunedSessions].sort());
+
+  const sessionsOf = (db: DatabaseSync) =>
+    (db.prepare('SELECT DISTINCT session AS s FROM marks ORDER BY s').all() as { s: string }[]).map(
+      (r) => r.s,
+    );
+  assert.deepEqual(sessionsOf(chunkDb), sessionsOf(atomicDb));
+
+  const flagged = (db: DatabaseSync) =>
+    (
+      db.prepare('SELECT id AS id FROM observed WHERE marks_resync=1 ORDER BY id').all() as {
+        id: string;
+      }[]
+    ).map((r) => r.id);
+  assert.deepEqual(flagged(chunkDb), flagged(atomicDb));
+  atomicDb.close();
+  chunkDb.close();
+});
+
+test('marks_resync makes the next detail emit one coarse transcript.changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-mark-resync-'));
+  const store = new EventStore(dir);
+  try {
+    const session = sessionFor('resync-main', dir);
+    seedKnownAgent(dir);
+    store.catalog({ sessions: [session], issues: [] }, () => true, ['codex']);
+    const m1 = message('r1', 't1');
+    const m2 = message('r2', 't1');
+    store.detail({ session, messages: [m1, m2], access: { mode: 'reply' }, acceptsImages: false });
+
+    // Age the catalog row beyond retention, then run the real maintenance sweep.
+    const conn = new DatabaseSync(join(dir, 'events.sqlite'));
+    try {
+      const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      conn
+        .prepare('UPDATE local_catalog SET payload=? WHERE id=?')
+        .run(JSON.stringify({ updatedAt: old }), 'resync-main');
+    } finally {
+      conn.close();
+    }
+    const pruned = await store.maintainMarks();
+    assert.ok(pruned);
+    assert.equal(pruned!.deletedMarks, 2);
+
+    const events: string[] = [];
+    store.subscribe((row) => events.push(row.event.type));
+    // The baseline is gone and the flag is set: all messages look new but must
+    // be suppressed into a single coarse reload event.
+    store.detail({ session, messages: [m1, m2], access: { mode: 'reply' }, acceptsImages: false });
+    assert.deepEqual(
+      events.filter((t) => t === 'message.added' || t === 'message.updated'),
+      [],
+      'granular diff events are suppressed during resync',
+    );
+    assert.equal(
+      events.filter((t) => t === 'transcript.changed').length,
+      1,
+      'exactly one coarse transcript.changed is emitted',
+    );
+
+    const db = new DatabaseSync(join(dir, 'events.sqlite'));
+    try {
+      const flag = db
+        .prepare('SELECT marks_resync AS r FROM observed WHERE id=?')
+        .get('resync-main') as { r: number };
+      assert.equal(Number(flag.r), 0, 'flag is cleared after the resync detail');
+      const count = db.prepare('SELECT COUNT(*) AS c FROM marks').get() as { c: number };
+      assert.equal(Number(count.c), 2, 'baseline is rebuilt after the coarse reload');
+    } finally {
+      db.close();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -12,6 +12,7 @@ import { PostgresDevicesStorage } from './postgres-devices.ts';
 import {
   POSTGRES_EVENT_MIGRATION_V2,
   POSTGRES_EVENT_MIGRATION_V6,
+  POSTGRES_EVENT_MIGRATION_V8,
   postgresEventTables,
 } from './postgres-events-schema.ts';
 import { PostgresEventStorage } from './postgres-events.ts';
@@ -516,6 +517,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
               ...POSTGRES_MIGRATIONS,
               POSTGRES_EVENT_MIGRATION_V2,
               POSTGRES_EVENT_MIGRATION_V6,
+              POSTGRES_EVENT_MIGRATION_V8,
             ]);
             const devices = new PostgresDevicesStorage(createdRunner, tables, options.name);
             const journal = new PostgresJournalStorage(createdRunner, tables, options.stateDir, {
