@@ -8,6 +8,7 @@ import {
 import type { PierWebState } from '@ai-pier/core/plugin';
 import { createSharedEventStream, type PierWebPluginRuntime } from '@ai-pier/sdk';
 import { formatError } from '../primitives/shared.ts';
+import { useWorkspaceAccess } from '../primitives/useWorkspaceAccess.ts';
 import type { PierSessionSidebarProps } from './types.ts';
 
 const empty: PierWebState = { sessions: [], devices: [], runtimes: [] };
@@ -96,13 +97,16 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
     ),
   );
   const hasTree = host?.slots.some((slot) => slot.name === 'sidebar.top');
+  // Device-less runtime inventory is admin-only on the Hub. Resolve the
+  // principal first so a non-admin never emits the probe (and its 403).
+  const access = useWorkspaceAccess(client);
   const runtimes = useResource(
     useMemo(
       () =>
-        controlled || !hasTree || !client.runtimes
+        controlled || !hasTree || !client.runtimes || !access.localAdminProbesAllowed
           ? undefined
           : (signal: AbortSignal) => client.runtimes!({ signal }),
-      [client, controlled, hasTree],
+      [client, controlled, hasTree, access.localAdminProbesAllowed],
     ),
   );
   const alerts = useResource(
@@ -298,8 +302,9 @@ export function useSidebarData(props: PierSessionSidebarProps, host?: PierWebPlu
       props.failure ||
       (!controlled && catalog.error && !catalog.data ? catalog.error : undefined) ||
       inventory.error ||
-      runtimes.error ||
       streamError,
+    // Runtime inventory is optional context for plugin trees; a list failure
+    // must never paint the main catalog with a red administrator error.
     // A failed background refresh keeps the cached catalog usable; surface it
     // as a soft note instead of a blocking red alert.
     notice:

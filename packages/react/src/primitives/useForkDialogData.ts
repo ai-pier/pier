@@ -10,6 +10,7 @@ import {
 import type { PierForkDialogClient } from './ForkDialog.tsx';
 import { formatError, isExpectedCapabilityStatus, type PierLocale } from './shared.ts';
 import { selectCompatibleProviders, synthesizeCurrentProvider } from './provider-compat.ts';
+import { useWorkspaceAccess } from './useWorkspaceAccess.ts';
 
 export function useForkDialogData(input: {
   client: PierForkDialogClient;
@@ -22,6 +23,7 @@ export function useForkDialogData(input: {
 }) {
   const { client, sessionId, providedDetail, open, providerId, locale, onError } = input;
   const isEn = locale === 'en';
+  const access = useWorkspaceAccess(client);
 
   const [detail, setDetail] = useState<Detail | null>(providedDetail ?? null);
   const [runtimes, setRuntimes] = useState<RuntimeSource[]>([]);
@@ -63,6 +65,9 @@ export function useForkDialogData(input: {
 
   useEffect(() => {
     if (!open || !agent) return;
+    // Device-less local inventory is admin-only; a remote deviceId is covered
+    // by the per-device owner contract.
+    const localProbesAllowed = Boolean(deviceId) || access.localAdminProbesAllowed;
     const controller = new AbortController();
     const signal = controller.signal;
 
@@ -76,15 +81,17 @@ export function useForkDialogData(input: {
         return fallback;
       });
 
-    const rtPromise = client.runtimes
-      ? safeOptional(client.runtimes({ deviceId, signal }), [])
-      : Promise.resolve([]);
-    const provPromise = client.providers
-      ? safeOptional(client.providers({ deviceId, signal }), [])
-      : Promise.resolve([]);
+    const rtPromise =
+      client.runtimes && localProbesAllowed
+        ? safeOptional(client.runtimes({ deviceId, signal }), [])
+        : Promise.resolve([]);
+    const provPromise =
+      client.providers && localProbesAllowed
+        ? safeOptional(client.providers({ deviceId, signal }), [])
+        : Promise.resolve([]);
     const permPromise = client.sessionPermissionModes
       ? client.sessionPermissionModes(sessionId, { signal }).catch((cause: unknown) => {
-          if (client.permissionModes) {
+          if (client.permissionModes && localProbesAllowed) {
             return safeOptional(client.permissionModes(agent, { deviceId, signal }), []);
           }
           if (!signal.aborted && !isExpectedCapabilityStatus(cause)) {
@@ -96,7 +103,7 @@ export function useForkDialogData(input: {
           }
           return [];
         })
-      : client.permissionModes
+      : client.permissionModes && localProbesAllowed
         ? safeOptional(client.permissionModes(agent, { deviceId, signal }), [])
         : Promise.resolve([]);
 
@@ -108,7 +115,7 @@ export function useForkDialogData(input: {
     });
 
     return () => controller.abort();
-  }, [open, client, sessionId, agent, deviceId, isEn, onError]);
+  }, [open, client, sessionId, agent, deviceId, isEn, onError, access.localAdminProbesAllowed]);
 
   const compatibleProviders = useMemo(
     () =>

@@ -31,6 +31,7 @@ import {
   type PierConnectionProps,
   type PierLocale,
 } from './shared.ts';
+import { useWorkspaceAccess } from './useWorkspaceAccess.ts';
 
 export type PierNewSessionDialogClient = Pick<PierClient, 'create' | 'runtimes' | 'directories'> &
   Partial<
@@ -133,6 +134,9 @@ export function PierNewSessionDialog({
 }: PierNewSessionDialogProps) {
   const isEn = locale === 'en';
   const client = usePierClient(givenClient, hubOrigin, token, customFetch);
+  // Device-less local runtime/directory/model routes are admin-only; gate all
+  // of them on role discovery while remote deviceId queries stay owner-allowed.
+  const access = useWorkspaceAccess(client);
 
   const [deviceId, setDeviceId] = useState(initialDeviceId);
   const [agent, setAgent] = useState<Agent>(initialAgent);
@@ -212,7 +216,7 @@ export function PierNewSessionDialog({
 
   // Populate default local working directory once when opened on local device without initialCwd.
   useEffect(() => {
-    if (!open || initialCwd || deviceId) return;
+    if (!open || initialCwd || deviceId || !access.localAdminProbesAllowed) return;
     const controller = new AbortController();
     void client
       .directories({ signal: controller.signal })
@@ -223,7 +227,7 @@ export function PierNewSessionDialog({
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [open, client, initialCwd, deviceId]);
+  }, [open, client, initialCwd, deviceId, access.localAdminProbesAllowed]);
 
   const effectiveRemoteDevices = useMemo(
     () => remoteDevices.filter((d) => !localDeviceId || d.id !== localDeviceId),
@@ -234,6 +238,13 @@ export function PierNewSessionDialog({
   // Load runtimes and providers for selected device.
   useEffect(() => {
     if (!open) return;
+    // Device-less local inventory is admin-only; a remote deviceId is checked
+    // by the server's per-device owner contract and stays allowed.
+    if (!deviceId && !access.localAdminProbesAllowed) {
+      setRuntimes([]);
+      setProviders([]);
+      return;
+    }
     const controller = new AbortController();
     const signal = controller.signal;
 
@@ -278,7 +289,7 @@ export function PierNewSessionDialog({
     }
 
     return () => controller.abort();
-  }, [open, client, deviceId, selectedRemote, sourceAgent]);
+  }, [open, client, deviceId, selectedRemote, sourceAgent, access.localAdminProbesAllowed]);
 
   const selectedRuntime = runtimes.find((rt) => rt.id === agent);
   const compatibleProviders = useMemo(() => {
@@ -329,6 +340,7 @@ export function PierNewSessionDialog({
   // Load models & permission modes for (deviceId, agent, cwd, providerId).
   useEffect(() => {
     if (!open || !agent) return;
+    if (!deviceId && !access.localAdminProbesAllowed) return;
     const controller = new AbortController();
     const signal = controller.signal;
     setLoadingOptions(true);
@@ -360,7 +372,16 @@ export function PierNewSessionDialog({
       });
 
     return () => controller.abort();
-  }, [open, client, agent, cwd, deviceId, usingProxy, activeProviderId]);
+  }, [
+    open,
+    client,
+    agent,
+    cwd,
+    deviceId,
+    usingProxy,
+    activeProviderId,
+    access.localAdminProbesAllowed,
+  ]);
 
   const allowedPermissionModes = useMemo(() => {
     const ceiling = maxPermissionMode?.trim();

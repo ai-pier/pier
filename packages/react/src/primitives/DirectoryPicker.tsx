@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DirectoryListing } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { basenameOf, compactHomePath, type PierLocale } from './shared.ts';
+import { useWorkspaceAccess } from './useWorkspaceAccess.ts';
 
 export interface PierRecentDirectory {
   path: string;
@@ -35,6 +36,9 @@ export function PierDirectoryPicker({
   className,
 }: PierDirectoryPickerProps) {
   const isEn = locale === 'en';
+  // Local directory listing is admin-only; remote browsing is path-entry only
+  // (the server authorizes remote targets through the device owner contract).
+  const access = useWorkspaceAccess(client);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [filtering, setFiltering] = useState(false);
@@ -85,20 +89,20 @@ export function PierDirectoryPicker({
   );
 
   useEffect(() => {
-    if (!open || isRemote) return;
+    if (!open || isRemote || !access.localAdminProbesAllowed) return;
     const controller = new AbortController();
     void fetchDirectories(undefined, controller.signal, true);
     return () => controller.abort();
-  }, [open, isRemote, fetchDirectories]);
+  }, [open, isRemote, access.localAdminProbesAllowed, fetchDirectories]);
 
   const queryPath = browsePath ?? (filtering && value.trim() && open ? value.trim() : undefined);
 
   useEffect(() => {
-    if (!open || isRemote || !queryPath) return;
+    if (!open || isRemote || !access.localAdminProbesAllowed || !queryPath) return;
     const controller = new AbortController();
     void fetchDirectories(queryPath, controller.signal, false);
     return () => controller.abort();
-  }, [open, isRemote, queryPath, fetchDirectories]);
+  }, [open, isRemote, access.localAdminProbesAllowed, queryPath, fetchDirectories]);
 
   const home = rootListing?.home ?? browseListing?.home;
   const needle = filtering ? value.trim().toLowerCase() : '';

@@ -59,7 +59,16 @@ export function useEmbedSession({
   const historyPageRef = useRef<TranscriptPage | null>(null);
   const historyPendingRef = useRef<{ sessionId: string; before: string } | null>(null);
   const detailSessionRef = useRef<string | null>(null);
-  const activeLoadSeqRef = useRef(0);
+  // Strict single-flight per session epoch. SSE bursts must coalesce into one
+  // in-flight read plus at most one trailing refresh; otherwise slow reads are
+  // permanently superseded by newer request sequences and the loading flag can
+  // never clear (the self-amplifying request storm / stuck spinner).
+  const sessionEpochRef = useRef(0);
+  const inFlightReadRef = useRef(false);
+  const pendingSilentReloadRef = useRef(false);
+  const pendingExplicitReloadRef = useRef(false);
+  const mountedRef = useRef(true);
+  const loadDetailRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
   const prevFirstMessageIdRef = useRef<string | undefined>(undefined);
   const prevMessageCountRef = useRef(0);
   const onErrorRef = useRef(onError);
@@ -106,14 +115,35 @@ export function useEmbedSession({
     [activeToken],
   );
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadDetail = useCallback(
     async (silent = false) => {
-      const reqSeq = ++activeLoadSeqRef.current;
+      const epoch = sessionEpochRef.current;
+      // One read per session epoch at a time. A silent SSE refresh only marks a
+      // single trailing pass; it never increments a sequence, starts a competing
+      // request, or invalidates the in-flight response.
+      if (inFlightReadRef.current) {
+        if (silent) {
+          pendingSilentReloadRef.current = true;
+        } else {
+          pendingExplicitReloadRef.current = true;
+          setLoading(true);
+        }
+        return;
+      }
+      inFlightReadRef.current = true;
       if (!silent) setLoading(true);
       setError('');
+      let authHandled = false;
       try {
         const next = await client.read(sessionId, { recentTurns, toolBodies: 'on-demand' });
-        if (activeLoadSeqRef.current !== reqSeq) return;
+        if (sessionEpochRef.current !== epoch || !mountedRef.current) return;
         const sameSession =
           detailSessionRef.current === next.session.id && historyPageRef.current !== null;
         const nextPage = sameSession ? advanceTranscript(historyPageRef.current!, next) : next;
@@ -130,14 +160,17 @@ export function useEmbedSession({
         setHistoryPage(nextPage);
         if (next.session.activity.state === 'waiting-approval' && next.canReview) {
           const list = await client.approvals(sessionId).catch(() => []);
-          if (activeLoadSeqRef.current !== reqSeq) return;
+          if (sessionEpochRef.current !== epoch || !mountedRef.current) return;
           setApprovals(list);
         } else {
           setApprovals([]);
         }
       } catch (cause) {
-        if (activeLoadSeqRef.current !== reqSeq) return;
-        if (await handleAuthError(cause)) return;
+        if (sessionEpochRef.current !== epoch || !mountedRef.current) return;
+        if (await handleAuthError(cause)) {
+          authHandled = true;
+          return;
+        }
         const err =
           cause instanceof Error
             ? cause
@@ -145,11 +178,24 @@ export function useEmbedSession({
         setError(err.message);
         onErrorRef.current?.(err);
       } finally {
-        if (!silent && activeLoadSeqRef.current === reqSeq) setLoading(false);
+        // A session/client switch already bumped the epoch and owns the new
+        // flight; this stale read must not touch its flags or loading state.
+        if (sessionEpochRef.current !== epoch || !mountedRef.current) return;
+        inFlightReadRef.current = false;
+        if (!silent) setLoading(false);
+        if (authHandled) return;
+        if (pendingSilentReloadRef.current) {
+          pendingSilentReloadRef.current = false;
+          void loadDetailRef.current(true);
+        } else if (pendingExplicitReloadRef.current) {
+          pendingExplicitReloadRef.current = false;
+          void loadDetailRef.current(false);
+        }
       }
     },
     [client, sessionId, recentTurns, handleAuthError, isEn],
   );
+  loadDetailRef.current = loadDetail;
 
   const loadEarlier = useCallback(
     async (manual: boolean) => {
@@ -224,6 +270,12 @@ export function useEmbedSession({
   }, [sessionId]);
 
   useEffect(() => {
+    // Invalidate any in-flight read from the previous session/client epoch and
+    // start the new single-flight owner from a clean coalescing state.
+    sessionEpochRef.current += 1;
+    inFlightReadRef.current = false;
+    pendingSilentReloadRef.current = false;
+    pendingExplicitReloadRef.current = false;
     scrollGuardRef.current!.reset();
     historyPageRef.current = null;
     historyPendingRef.current = null;

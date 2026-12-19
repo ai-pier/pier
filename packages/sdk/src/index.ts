@@ -148,6 +148,7 @@ export type {
   WorkspacePermissionDefault,
   PierSubscriptionOptions,
   ConversationRead,
+  WorkspaceAccessInfo,
 } from './workspace-client.ts';
 
 export * from './quota-attribution.ts';

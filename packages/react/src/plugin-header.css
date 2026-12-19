@@ -20,6 +20,9 @@
   --bg-elevated: var(--pier-surface-elevated, light-dark(#fff, #191d26));
   --ink-primary: var(--pier-text, light-dark(#14171f, #f3f4f6));
   --ink-secondary: var(--pier-muted, light-dark(#646a78, #9ca3af));
+  /* Resting header actions stay high-contrast against the subtle control
+     fill in both themes; secondary ink is reserved for muted metadata. */
+  --header-action-ink: var(--pier-header-action-ink, light-dark(#4b5563, #e5e7eb));
   --radius-sm: var(--pier-radius-sm, 8px);
   --radius-md: var(--pier-radius-md, 12px);
   --radius-pill: 999px;
@@ -55,7 +58,7 @@
   border-radius: var(--radius-sm, var(--pier-radius-sm));
   border: 1px solid var(--border-default, var(--pier-border));
   background: var(--bg-subtle, var(--pier-subtle-fill));
-  color: var(--ink-secondary, var(--pier-muted));
+  color: var(--header-action-ink, var(--ink-secondary, var(--pier-muted)));
   font-size: 11.5px;
   font-weight: 550;
   line-height: 1;

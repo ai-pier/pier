@@ -21,6 +21,7 @@ import {
 import { groupMentionCandidates, visibleMentionGroups } from './composer/mention-groups.ts';
 import { usePluginRuntime } from './PierPluginHost.tsx';
 import { makeUuid } from './primitives/shared.ts';
+import { useWorkspaceAccess } from './primitives/useWorkspaceAccess.ts';
 import type { PierSessionEmbedProps } from './SessionEmbed.tsx';
 import type { useEmbedSession } from './useEmbedSession.ts';
 export function useEmbedActions(
@@ -91,6 +92,11 @@ export function useEmbedActions(
   const detailAgent = detail?.session.agent;
   const detailDeviceId = detail?.session.device?.id;
   const detailCanConfigure = detail?.canConfigureReply;
+  const access = useWorkspaceAccess(client);
+  // The session-scoped permission route is authorized by session access; the
+  // /sources/:agent/permission-modes fallback is admin-only without a remote
+  // deviceId, so gate it exactly like the fork/new-session dialogs.
+  const localPermissionProbesAllowed = Boolean(detailDeviceId) || access.localAdminProbesAllowed;
 
   useEffect(() => {
     if (!enableReplyControls || !detailAgent) return;
@@ -100,18 +106,8 @@ export function useEmbedActions(
       detailCanConfigure === true && client.replyModels
         ? client.replyModels(sessionId, { signal: controller.signal }).catch(() => undefined)
         : Promise.resolve(undefined);
-    const permsPromise = client.sessionPermissionModes
-      ? client.sessionPermissionModes(sessionId, { signal: controller.signal }).catch(() =>
-          client.permissionModes
-            ? client
-                .permissionModes(detailAgent, {
-                  deviceId: detailDeviceId,
-                  signal: controller.signal,
-                })
-                .catch(() => [])
-            : [],
-        )
-      : client.permissionModes
+    const loadDevicePermissionModes = () =>
+      localPermissionProbesAllowed && client.permissionModes
         ? client
             .permissionModes(detailAgent, {
               deviceId: detailDeviceId,
@@ -119,6 +115,11 @@ export function useEmbedActions(
             })
             .catch(() => [])
         : Promise.resolve([]);
+    const permsPromise = client.sessionPermissionModes
+      ? client
+          .sessionPermissionModes(sessionId, { signal: controller.signal })
+          .catch(() => loadDevicePermissionModes())
+      : loadDevicePermissionModes();
 
     void Promise.all([modelsPromise, permsPromise])
       .then(([catalog, perms]) => {
@@ -131,7 +132,15 @@ export function useEmbedActions(
       });
 
     return () => controller.abort();
-  }, [enableReplyControls, client, sessionId, detailAgent, detailDeviceId, detailCanConfigure]);
+  }, [
+    enableReplyControls,
+    client,
+    sessionId,
+    detailAgent,
+    detailDeviceId,
+    detailCanConfigure,
+    localPermissionProbesAllowed,
+  ]);
 
   const canReply = mode !== 'read-only' && detail?.access.mode === 'reply';
   const isRunning = detail?.session.activity.state === 'running';

@@ -243,6 +243,15 @@ export function registerAuthentication(
       }
     }
   });
+  api.get('/access', async (req) => {
+    const principal = principals.get(req);
+    if (principal) {
+      return { id: principal.id, role: principal.role, isAdmin: principal.role === 'admin' };
+    }
+    // Scoped share credentials are never administrators for local probing.
+    if (shareGrants.has(req)) return { role: 'user' as const, isAdmin: false };
+    throw new PierError('unauthorized', '请先完成身份认证。', 401);
+  });
   if (pluginManagement)
     pluginManagementRoutes(
       api,

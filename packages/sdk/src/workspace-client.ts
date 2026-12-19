@@ -60,6 +60,13 @@ export interface PierWorkspace {
   };
   devices: PierDevice[];
 }
+export interface WorkspaceAccessInfo {
+  /** Authenticated principal id (absent for scoped share credentials). */
+  id?: string;
+  role: 'admin' | 'user';
+  isAdmin: boolean;
+}
+
 export interface DeviceInvitation {
   link: string;
   expiresIn: number;
@@ -401,6 +408,14 @@ export class WorkspaceClient extends PierTransport {
     return this.request<{ ok: true }>('/api/devices/' + encodeURIComponent(id), {
       method: 'DELETE',
     });
+  }
+  /**
+   * Resolve the current principal's role. Clients use this to gate Hub-local
+   * admin-only probes (device-less `/api/runtimes`, `/api/directories`,
+   * `/api/providers`) so non-admin principals never trigger 403 noise.
+   */
+  access(options: { signal?: AbortSignal } = {}) {
+    return this.request<WorkspaceAccessInfo>('/api/access', { signal: options.signal });
   }
   runtimes(options: { deviceId?: string; signal?: AbortSignal } = {}) {
     const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';

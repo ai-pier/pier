@@ -1,6 +1,6 @@
 import { maintenanceLabel, maintenanceExpiry, duringMaintenance } from '@ai-pier/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { DevicePairCodeResult, RuntimeSource } from '@ai-pier/core';
+import type { DevicePairCodeResult } from '@ai-pier/core';
 import type {
   PierClient,
   PierDevice,
@@ -9,17 +9,18 @@ import type {
   WorkspaceDeviceSummary,
 } from '@ai-pier/sdk';
 import { DevicePairCodeBox } from './DevicePairCodeBox.tsx';
+import { RemoteDevicesSection, type RemoteDeviceEditState } from './RemoteDevicesSection.tsx';
+import { useGatedLocalRuntimes } from './useGatedLocalRuntimes.ts';
 import {
   formatError,
-  formatRelativeTime,
   formatRuntimeLabel,
   isExpectedCapabilityStatus,
   isLoopbackOrigin,
-  platformLabel,
   usePierClient,
   type PierConnectionProps,
   type PierLocale,
 } from './shared.ts';
+import { useWorkspaceAccess } from './useWorkspaceAccess.ts';
 
 export type PierDevicesPanelClient = Pick<PierClient, 'devices'> &
   Partial<
@@ -86,9 +87,11 @@ export function PierDevicesPanel({
 }: PierDevicesPanelProps) {
   const isEn = locale === 'en';
   const client = usePierClient(givenClient, hubOrigin, token, customFetch);
+  // Device-less runtime inventory is admin-only; wait for the role gate so a
+  // non-admin mount never fires /api/runtimes and its 403.
+  const access = useWorkspaceAccess(client);
 
   const [workspace, setWorkspace] = useState<PierWorkspace | null>(null);
-  const [localRuntimes, setLocalRuntimes] = useState<RuntimeSource[]>([]);
   const [inventoryById, setInventoryById] = useState<Map<string, WorkspaceDeviceSummary>>(
     () => new Map(),
   );
@@ -102,7 +105,7 @@ export function PierDevicesPanel({
   const [generatingPair, setGeneratingPair] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState('');
   const [revokingId, setRevokingId] = useState('');
-  const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
+  const [editing, setEditing] = useState<RemoteDeviceEditState | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [pruning, setPruning] = useState(false);
 
@@ -116,14 +119,8 @@ export function PierDevicesPanel({
       if (!silent) setLoading(true);
       setError('');
       try {
-        const [ws, rtsResult, invResult] = await Promise.all([
+        const [ws, invResult] = await Promise.all([
           client.devices(),
-          client.runtimes
-            ? client.runtimes().then(
-                (value) => ({ ok: true as const, value }),
-                (cause: unknown) => ({ ok: false as const, cause }),
-              )
-            : Promise.resolve({ ok: true as const, value: [] as RuntimeSource[] }),
           client.workspaceDevices
             ? client.workspaceDevices().then(
                 (value) => ({ ok: true as const, value }),
@@ -132,18 +129,6 @@ export function PierDevicesPanel({
             : Promise.resolve({ ok: true as const, value: undefined }),
         ]);
         setWorkspace(ws);
-        if (rtsResult.ok) {
-          setLocalRuntimes(rtsResult.value);
-        } else if (!isExpectedCapabilityStatus(rtsResult.cause)) {
-          onErrorRef.current?.(
-            new Error(
-              formatError(
-                rtsResult.cause,
-                isEn ? 'Failed to load local runtimes' : '读取本机运行时失败',
-              ),
-            ),
-          );
-        }
         if (invResult.ok) {
           if (invResult.value && invResult.value.changed) {
             setInventoryById(new Map(invResult.value.devices.map((item) => [item.id, item])));
@@ -171,6 +156,15 @@ export function PierDevicesPanel({
     [client, isEn],
   );
 
+  // Local runtime pills are an admin-only Hub probe; the gate guarantees the
+  // request is never issued for a non-admin principal.
+  const { runtimes: localRuntimes, refresh: refreshRuntimes } = useGatedLocalRuntimes({
+    client,
+    allowed: access.localAdminProbesAllowed,
+    locale,
+    onError,
+  });
+
   useEffect(() => {
     void load(false);
   }, [load]);
@@ -190,6 +184,7 @@ export function PierDevicesPanel({
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         void load(true);
+        void refreshRuntimes();
       }, 300);
     };
     if (eventStream) {
@@ -208,7 +203,7 @@ export function PierDevicesPanel({
       if (timer) clearTimeout(timer);
       stop();
     };
-  }, [live, eventStream, client, load]);
+  }, [live, eventStream, client, load, refreshRuntimes]);
 
   useEffect(() => {
     const expires =
@@ -358,7 +353,10 @@ export function PierDevicesPanel({
               className="pier-btn"
               disabled={loading}
               data-testid="pier-devices-refresh"
-              onClick={() => void load(false)}
+              onClick={() => {
+                void load(false);
+                void refreshRuntimes();
+              }}
             >
               {loading ? (isEn ? 'Refreshing…' : '刷新中…') : isEn ? 'Refresh' : '刷新'}
             </button>
@@ -431,170 +429,24 @@ export function PierDevicesPanel({
 
           {/* Remote paired devices */}
           {workspace.role === 'hub' && (
-            <div className="pier-section">
-              <div className="pier-section-title">
-                <span>{isEn ? 'Paired Remote Devices' : '远端配对设备'}</span>
-                <small>{devices.length}</small>
-              </div>
-              {devices.length === 0 ? (
-                <div className="pier-empty-box">
-                  {isEn
-                    ? 'No remote devices paired yet. Generate a pair code below to connect another machine.'
-                    : '暂未配对远端设备，可在下方一键生成配对码接入其他机器。'}
-                </div>
-              ) : (
-                <ul className="pier-list" role="list" data-testid="pier-devices-list">
-                  {devices.map((dev) => {
-                    const inv = inventoryById.get(dev.id);
-                    const badge = platformLabel(dev.platform);
-                    const runtimes = inv?.creationAgents ?? [];
-                    const isEditing = editing?.id === dev.id;
-                    const isConfirmingRevoke = confirmRevokeId === dev.id;
-                    return (
-                      <li key={dev.id} className="pier-device-card" data-testid="pier-device-item">
-                        <div className="pier-device-head">
-                          {isEditing ? (
-                            <form
-                              className="pier-inline-form"
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                void handleRename();
-                              }}
-                            >
-                              <input
-                                type="text"
-                                className="pier-input"
-                                aria-label={isEn ? 'Device name' : '设备名称'}
-                                value={editing.name}
-                                maxLength={128}
-                                disabled={renaming}
-                                onChange={(e) => setEditing({ id: dev.id, name: e.target.value })}
-                              />
-                              <button
-                                type="submit"
-                                className="pier-btn is-primary"
-                                disabled={renaming || !editing.name.trim()}
-                              >
-                                {isEn ? 'Save' : '保存'}
-                              </button>
-                              <button
-                                type="button"
-                                className="pier-btn"
-                                disabled={renaming}
-                                onClick={() => setEditing(null)}
-                              >
-                                {isEn ? 'Cancel' : '取消'}
-                              </button>
-                            </form>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="pier-device-name pier-plain-btn"
-                                onClick={() => onSelectDevice?.(dev)}
-                              >
-                                <span
-                                  className={`pier-status-dot ${dev.online ? 'is-success' : 'is-muted'}`}
-                                  aria-hidden="true"
-                                />
-                                <strong>{dev.name}</strong>
-                                {badge && <span className="pier-pill">{badge}</span>}
-                                <span
-                                  className={`pier-tag ${dev.online ? 'is-success' : 'is-muted'}`}
-                                >
-                                  {maintenanceLabel(dev.maintenance, isEn) ||
-                                    (dev.online
-                                      ? isEn
-                                        ? 'Online'
-                                        : '在线'
-                                      : isEn
-                                        ? 'Offline'
-                                        : '离线')}
-                                </span>
-                              </button>
-                              <div className="pier-device-actions">
-                                {allowRename && client.renameDevice && !isConfirmingRevoke && (
-                                  <button
-                                    type="button"
-                                    className="pier-btn is-subtle"
-                                    onClick={() => setEditing({ id: dev.id, name: dev.name })}
-                                  >
-                                    {isEn ? 'Rename' : '重命名'}
-                                  </button>
-                                )}
-                                {allowRevoke &&
-                                  client.revokeDevice &&
-                                  (isConfirmingRevoke ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        className="pier-btn is-danger"
-                                        disabled={revokingId === dev.id}
-                                        data-testid="pier-device-revoke-confirm"
-                                        onClick={() => void handleRevoke(dev.id)}
-                                      >
-                                        {revokingId === dev.id
-                                          ? isEn
-                                            ? 'Revoking…'
-                                            : '撤销中…'
-                                          : isEn
-                                            ? 'Confirm revoke'
-                                            : '确认撤销'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="pier-btn"
-                                        disabled={revokingId === dev.id}
-                                        onClick={() => setConfirmRevokeId('')}
-                                      >
-                                        {isEn ? 'Cancel' : '取消'}
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="pier-btn is-danger-ghost"
-                                      data-testid="pier-device-revoke"
-                                      onClick={() => setConfirmRevokeId(dev.id)}
-                                    >
-                                      {isEn ? 'Revoke' : '撤销'}
-                                    </button>
-                                  ))}
-                              </div>
-                            </>
-                          )}
-                        </div>
-
-                        <div className="pier-row-meta">
-                          {dev.nodeVersion && <span>Node {dev.nodeVersion}</span>}
-                          {inv?.sessionCount !== undefined && (
-                            <span>
-                              {isEn ? `${inv.sessionCount} sessions` : `${inv.sessionCount} 条会话`}
-                            </span>
-                          )}
-                          {dev.lastSeen && (
-                            <span>
-                              {isEn ? 'Seen ' : '最近在线 '}
-                              {formatRelativeTime(dev.lastSeen, locale)}
-                            </span>
-                          )}
-                        </div>
-
-                        {runtimes.length > 0 && (
-                          <div className="pier-runtime-pills">
-                            {runtimes.map((agent) => (
-                              <span key={agent} className="pier-pill">
-                                {formatRuntimeLabel(agent, inv?.creationAgentLabels?.[agent])}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
+            <RemoteDevicesSection
+              devices={devices}
+              inventoryById={inventoryById}
+              locale={locale}
+              allowRename={allowRename}
+              allowRevoke={allowRevoke}
+              renameAvailable={Boolean(client.renameDevice)}
+              revokeAvailable={Boolean(client.revokeDevice)}
+              renaming={renaming}
+              revokingId={revokingId}
+              editing={editing}
+              confirmRevokeId={confirmRevokeId}
+              onEditingChange={setEditing}
+              onConfirmRevokeChange={setConfirmRevokeId}
+              onRenameSubmit={() => void handleRename()}
+              onRevoke={(deviceId) => void handleRevoke(deviceId)}
+              onSelectDevice={(device) => onSelectDevice?.(device)}
+            />
           )}
 
           {/* One-click pair code */}
