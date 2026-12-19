@@ -3,7 +3,7 @@
 import { existsSync, globSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseShardSpec, shardFiles } from './test-shards.ts';
+import { parseShardSpec, shardFiles, resolveTestFileWeights } from './test-shards.ts';
 
 const patterns = [
   'tests/*.test.{ts,mjs}',
@@ -46,7 +46,7 @@ for (const file of selected) {
 }
 if (!selected.length) throw new Error('No test files selected');
 
-const files = shard ? shardFiles(selected, shard) : selected;
+const files = shard ? shardFiles(selected, shard, resolveTestFileWeights(selected)) : selected;
 
 // Print the resolved, shard-filtered list for CI completeness checks and exit
 // without spawning a runner. Paths are absolute so different callers compare

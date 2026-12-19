@@ -82,6 +82,50 @@ export function partitionFiles(
   return shards;
 }
 
+/**
+ * Explicit serial-cost hints (approximate seconds) for files that dominate a
+ * shard because they boot Chromium/PGlite or run many viewport scenarios.
+ * Every unlisted file defaults to weight 1 (fast unit tests). Keys are the
+ * repo-relative paths selected by `scripts/test.mjs`. This is a scheduling hint
+ * only: `partitionFiles` still guarantees an exact, disjoint partition, and
+ * LPT tolerates rough estimates. Wave-2 browser/storage files are registered
+ * here so the greedy balancer spreads them across all three shards instead of
+ * letting filename ordering cluster several Playwright runs into one shard.
+ */
+export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
+  Object.entries({
+    'tests/cockpit-embed-recovery-height.test.ts': 45,
+    'tests/wave2-u7-files-race-web.test.ts': 12,
+    'tests/wave2-u11-screen-probe-web.test.ts': 10,
+    'tests/wave2-u4-vue-callback-stability-web.test.ts': 9,
+    'tests/wave2-security-storage.test.ts': 8,
+    'tests/wave2-u4-callback-stability-web.test.ts': 7,
+    'tests/wave2-frontend-unit.test.ts': 3,
+  }),
+);
+
+// Category baselines for files not listed explicitly. Browser/Playwright suites
+// boot Chromium and are far costlier than pure unit tests; `.mjs` top-level
+// E2E/build suites also do real work. These are scheduling hints, not budgets.
+function defaultWeightFor(file: string): number {
+  if (/-web\.test\.(ts|mjs)$/.test(file)) return 5;
+  if (/\.test\.mjs$/.test(file)) return 4;
+  return 1;
+}
+
+/**
+ * Build the weight map for exactly the selected files: explicit
+ * `TEST_FILE_WEIGHTS` entries win; everything else gets a category baseline.
+ * Accepts the repo-relative paths `scripts/test.mjs` selects.
+ */
+export function resolveTestFileWeights(files: readonly string[]): Map<string, number> {
+  const weights = new Map<string, number>();
+  for (const file of files) {
+    weights.set(file, TEST_FILE_WEIGHTS.get(file) ?? defaultWeightFor(file));
+  }
+  return weights;
+}
+
 /** Return one validated shard (1-based index) of the file list. */
 export function shardFiles(
   files: readonly string[],

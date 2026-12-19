@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseShardSpec, partitionFiles, shardFiles } from '../scripts/test-shards.ts';
+import {
+  parseShardSpec,
+  partitionFiles,
+  resolveTestFileWeights,
+  shardFiles,
+  TEST_FILE_WEIGHTS,
+} from '../scripts/test-shards.ts';
 
 const files = Array.from(
   { length: 37 },
@@ -108,4 +114,43 @@ test('partitionFiles rejects invalid totals', () => {
   assert.throws(() => partitionFiles(files, 0), /Invalid shard total/);
   assert.throws(() => partitionFiles(files, -2), /Invalid shard total/);
   assert.throws(() => partitionFiles(files, 1.5), /Invalid shard total/);
+});
+
+test('resolveTestFileWeights prefers explicit hints and applies category baselines', () => {
+  const weights = resolveTestFileWeights([
+    'tests/cockpit-embed-recovery-height.test.ts',
+    'tests/wave2-u4-vue-callback-stability-web.test.ts',
+    'tests/wave2-u4-callback-stability-web.test.ts',
+    'tests/wave2-frontend-unit.test.ts',
+    'tests/ordinary-unit.test.ts',
+    'tests/plugin-e2e.test.mjs',
+  ]);
+  assert.equal(weights.get('tests/cockpit-embed-recovery-height.test.ts'), 45);
+  assert.equal(weights.get('tests/wave2-u4-vue-callback-stability-web.test.ts'), 9);
+  assert.equal(weights.get('tests/wave2-u4-callback-stability-web.test.ts'), 7);
+  assert.equal(weights.get('tests/wave2-frontend-unit.test.ts'), 3);
+  assert.equal(weights.get('tests/ordinary-unit.test.ts'), 1);
+  assert.equal(weights.get('tests/plugin-e2e.test.mjs'), 4);
+});
+
+test('every Wave-2 browser suite carries a weight above the unit baseline', () => {
+  // Guard the balancing registration: a new Playwright wave2-* file must not
+  // silently fall through to weight 1 and cluster on one shard.
+  const wave2Web = [
+    'tests/wave2-u4-vue-callback-stability-web.test.ts',
+    'tests/wave2-u4-callback-stability-web.test.ts',
+    'tests/wave2-u7-files-race-web.test.ts',
+    'tests/wave2-u11-screen-probe-web.test.ts',
+  ];
+  const weights = resolveTestFileWeights(wave2Web);
+  for (const file of wave2Web) {
+    assert.ok(
+      (weights.get(file) ?? 0) >= 5,
+      `${file} should be registered as a heavy browser suite`,
+    );
+  }
+  // Explicit map keys must all be repo-relative tests paths.
+  for (const key of TEST_FILE_WEIGHTS.keys()) {
+    assert.ok(key.startsWith('tests/'), `unexpected weight key: ${key}`);
+  }
 });

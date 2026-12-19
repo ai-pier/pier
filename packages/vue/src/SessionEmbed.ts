@@ -41,6 +41,10 @@ export const PierSessionPicker = defineComponent({
     error: (_error: Error) => true,
   },
   setup(props, { emit }) {
+    // Stable identities for the lifetime of the wrapper: Veaury forwards these
+    // into React, and a fresh closure per Vue render would churn React props.
+    const handleSelect = (session: Session) => emit('select', session);
+    const handleError = (error: Error) => emit('error', error);
     return () =>
       h(PickerView, {
         client: props.client ? toRaw(props.client) : undefined,
@@ -54,8 +58,8 @@ export const PierSessionPicker = defineComponent({
         live: props.live,
         theme: props.theme,
         className: props.className,
-        onSelect: (session: Session) => emit('select', session),
-        onError: (error: Error) => emit('error', error),
+        onSelect: handleSelect,
+        onError: handleError,
       } satisfies PierSessionPickerProps);
   },
 });
@@ -131,6 +135,15 @@ export const PierSessionEmbed = defineComponent({
         props.onOpenFile(ref);
       }
     };
+    // Created once: keep a referentially stable callback for the Veaury/React
+    // bridge so unrelated parent re-renders do not rebuild these props.
+    const handleSent = (receipt: Receipt) => emit('sent', receipt);
+    const handleError = (error: Error) => emit('error', error);
+    const handleTokenExpired = () => {
+      if (typeof props.onTokenExpired === 'function') return props.onTokenExpired();
+      emit('tokenExpired');
+      return undefined;
+    };
 
     return () => {
       const hasOpenFile = Boolean(
@@ -159,19 +172,15 @@ export const PierSessionEmbed = defineComponent({
         locale: props.locale,
         theme: props.theme,
         className: props.className,
-        onSent: (receipt: Receipt) => emit('sent', receipt),
+        onSent: handleSent,
         onPreviewSession: props.onPreviewSession,
         onOpenMention: props.onOpenMention,
         onOpenFile: hasOpenFile ? dispatchOpenFile : undefined,
-        onError: (error: Error) => emit('error', error),
+        onError: handleError,
         onForkSession: props.onForkSession,
         onSwitchRuntime: props.onSwitchRuntime,
         onSessionChange: props.onSessionChange,
-        onTokenExpired: props.onTokenExpired
-          ? () => props.onTokenExpired?.()
-          : () => {
-              emit('tokenExpired');
-            },
+        onTokenExpired: handleTokenExpired,
       } satisfies PierSessionEmbedProps);
     };
   },

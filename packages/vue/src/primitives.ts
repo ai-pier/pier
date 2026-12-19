@@ -95,6 +95,12 @@ export const PierAttentionList = defineComponent({
   },
   setup(props, { emit }) {
     const instance = getCurrentInstance();
+    // Stable forwarding identities for the Veaury/React bridge.
+    const handleSelectSession = (sessionId: string, item: AttentionItem) =>
+      emit('selectSession', sessionId, item);
+    const handleAction = (item: AttentionItem) => emit('action', item);
+    const handleDismiss = (item: AttentionItem) => emit('dismiss', item);
+    const handleError = (error: Error) => emit('error', error);
     return () => {
       const hasAction = Boolean(instance?.vnode.props?.onAction);
       return h(AttentionListView, {
@@ -112,11 +118,10 @@ export const PierAttentionList = defineComponent({
         showRestoreDismissed: props.showRestoreDismissed,
         locale: props.locale,
         className: props.className,
-        onSelectSession: (sessionId: string, item: AttentionItem) =>
-          emit('selectSession', sessionId, item),
-        ...(hasAction && { onAction: (item: AttentionItem) => emit('action', item) }),
-        onDismiss: (item: AttentionItem) => emit('dismiss', item),
-        onError: (error: Error) => emit('error', error),
+        onSelectSession: handleSelectSession,
+        ...(hasAction && { onAction: handleAction }),
+        onDismiss: handleDismiss,
+        onError: handleError,
       } satisfies PierAttentionListProps);
     };
   },
@@ -147,6 +152,10 @@ export const PierDevicesPanel = defineComponent({
     error: (_error: Error) => true,
   },
   setup(props, { emit }) {
+    const handlePairCodeCreated = (result: DevicePairCodeResult) => emit('pairCodeCreated', result);
+    const handleRevoked = (deviceId: string) => emit('revoked', deviceId);
+    const handleSelectDevice = (device: DeviceSelection) => emit('selectDevice', device);
+    const handleError = (error: Error) => emit('error', error);
     return () =>
       h(DevicesPanelView, {
         client: props.client ? toRaw(props.client) : undefined,
@@ -163,10 +172,10 @@ export const PierDevicesPanel = defineComponent({
         showHeader: props.showHeader,
         locale: props.locale,
         className: props.className,
-        onPairCodeCreated: (result: DevicePairCodeResult) => emit('pairCodeCreated', result),
-        onRevoked: (deviceId: string) => emit('revoked', deviceId),
-        onSelectDevice: (device: DeviceSelection) => emit('selectDevice', device),
-        onError: (error: Error) => emit('error', error),
+        onPairCodeCreated: handlePairCodeCreated,
+        onRevoked: handleRevoked,
+        onSelectDevice: handleSelectDevice,
+        onError: handleError,
       } satisfies PierDevicesPanelProps);
   },
 });
@@ -192,6 +201,10 @@ export const PierDirectoryPicker = defineComponent({
     change: (_nextPath: string) => true,
   },
   setup(props, { emit }) {
+    const handleChange = (nextPath: string) => {
+      emit('update:value', nextPath);
+      emit('change', nextPath);
+    };
     return () =>
       h(DirectoryPickerView, {
         client: toRaw(props.client),
@@ -203,10 +216,7 @@ export const PierDirectoryPicker = defineComponent({
         ariaLabel: props.ariaLabel,
         placeholder: props.placeholder,
         className: props.className,
-        onChange: (nextPath: string) => {
-          emit('update:value', nextPath);
-          emit('change', nextPath);
-        },
+        onChange: handleChange,
       } satisfies PierDirectoryPickerProps);
   },
 });
@@ -242,6 +252,9 @@ export const PierNewSessionDialog = defineComponent({
   },
   setup(props, { emit }) {
     const instance = getCurrentInstance();
+    const handleCreated = (receipt: Receipt) => emit('created', receipt);
+    const handleClose = () => emit('close');
+    const handleError = (error: Error) => emit('error', error);
     return () => {
       const hasClose = !props.inline || Boolean(instance?.vnode.props?.onClose);
       return h(NewSessionDialogView, {
@@ -265,9 +278,9 @@ export const PierNewSessionDialog = defineComponent({
         maxPermissionMode: props.maxPermissionMode,
         locale: props.locale,
         className: props.className,
-        onCreated: (receipt: Receipt) => emit('created', receipt),
-        ...(hasClose && { onClose: () => emit('close') }),
-        onError: (error: Error) => emit('error', error),
+        onCreated: handleCreated,
+        ...(hasClose && { onClose: handleClose }),
+        onError: handleError,
       } satisfies PierNewSessionDialogProps);
     };
   },
@@ -300,6 +313,12 @@ export const PierShareDialog = defineComponent({
   },
   setup(props, { emit }) {
     const instance = getCurrentInstance();
+    const handleShareCreated = (share: SessionShare) => emit('shareCreated', share);
+    const handleShareRevoked = (shareId: string) => emit('shareRevoked', shareId);
+    const handleGrantIssued = (grant: IssuedSessionGrant) => emit('grantIssued', grant);
+    const handleGrantRevoked = (grantId: string) => emit('grantRevoked', grantId);
+    const handleClose = () => emit('close');
+    const handleError = (error: Error) => emit('error', error);
     return () => {
       const hasClose = !props.inline || Boolean(instance?.vnode.props?.onClose);
       return h(ShareDialogView, {
@@ -316,12 +335,12 @@ export const PierShareDialog = defineComponent({
         shareOrigin: props.shareOrigin,
         locale: props.locale,
         className: props.className,
-        onShareCreated: (share: SessionShare) => emit('shareCreated', share),
-        onShareRevoked: (shareId: string) => emit('shareRevoked', shareId),
-        onGrantIssued: (grant: IssuedSessionGrant) => emit('grantIssued', grant),
-        onGrantRevoked: (grantId: string) => emit('grantRevoked', grantId),
-        ...(hasClose && { onClose: () => emit('close') }),
-        onError: (error: Error) => emit('error', error),
+        onShareCreated: handleShareCreated,
+        onShareRevoked: handleShareRevoked,
+        onGrantIssued: handleGrantIssued,
+        onGrantRevoked: handleGrantRevoked,
+        ...(hasClose && { onClose: handleClose }),
+        onError: handleError,
       } satisfies PierShareDialogProps);
     };
   },
@@ -359,6 +378,9 @@ export const PierForkDialog = defineComponent({
   },
   setup(props, { emit }) {
     const instance = getCurrentInstance();
+    const handleForked = (receipt: Receipt) => emit('forked', receipt);
+    const handleClose = () => emit('close');
+    const handleError = (error: Error) => emit('error', error);
     return () => {
       const hasClose = !props.inline || Boolean(instance?.vnode.props?.onClose);
       return h(ForkDialogView, {
@@ -383,9 +405,9 @@ export const PierForkDialog = defineComponent({
         delegatedOwnerId: props.delegatedOwnerId,
         locale: props.locale,
         className: props.className,
-        onForked: (receipt: Receipt) => emit('forked', receipt),
-        ...(hasClose && { onClose: () => emit('close') }),
-        onError: (error: Error) => emit('error', error),
+        onForked: handleForked,
+        ...(hasClose && { onClose: handleClose }),
+        onError: handleError,
       } satisfies PierForkDialogProps);
     };
   },
@@ -412,6 +434,10 @@ export const PierQuestionCard = defineComponent({
     error: (_error: Error) => true,
   },
   setup(props, { emit }) {
+    const handleAnswered = (response: QuestionResponse, request: PendingQuestion) =>
+      emit('answered', response, request);
+    const handleLocalSkip = (request: PendingQuestion) => emit('localSkip', request);
+    const handleError = (error: Error) => emit('error', error);
     return () =>
       h(QuestionCardView, {
         request: props.request ? toRaw(props.request) : undefined,
@@ -425,10 +451,9 @@ export const PierQuestionCard = defineComponent({
         locale: props.locale,
         embedded: props.embedded,
         className: props.className,
-        onAnswered: (response: QuestionResponse, request: PendingQuestion) =>
-          emit('answered', response, request),
-        onLocalSkip: (request: PendingQuestion) => emit('localSkip', request),
-        onError: (error: Error) => emit('error', error),
+        onAnswered: handleAnswered,
+        onLocalSkip: handleLocalSkip,
+        onError: handleError,
       } satisfies PierQuestionCardProps);
   },
 });
