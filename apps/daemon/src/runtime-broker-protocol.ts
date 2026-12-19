@@ -235,7 +235,7 @@ export interface RuntimeFingerprint {
 
 /**
  * A loaded runtime is drifted when any identity-relevant fingerprint field
- * changes. mtime/size matter because an in-place module reinstall keeps the
+ * changes. mtime/size count because an in-place module reinstall keeps the
  * same path while replacing the bytes; path/options alone would miss it.
  */
 export function runtimeFingerprintDrifted(

@@ -414,10 +414,15 @@ export function registerForkRoutes(
       }
 
       if (service instanceof FederatedService && remoteRef) {
-        const remoteSourceDetail = sourceDetail ?? (await service.read(sourceId));
+        const remoteSourceSummary =
+          sourceDetail?.session ??
+          (await service
+            .list()
+            .then((catalog) => catalog.sessions.find((session) => session.id === sourceId))
+            .catch(() => undefined));
         const lineageMeta = {
-          agent: remoteSourceDetail.session.agent,
-          cwd: remoteSourceDetail.session.cwd,
+          agent: remoteSourceSummary?.agent ?? remoteRef.session.split('.')[0] ?? '',
+          cwd: remoteSourceSummary?.cwd ?? '',
           requestId,
           ...(pierMcp && { pierMcp }),
           sourceSessionId: sourceId,
