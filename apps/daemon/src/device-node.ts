@@ -5,7 +5,7 @@ import { canonicalEventRows } from './event-session-ownership.ts';
 import { type DeviceMaintenance } from '@ai-pier/core';
 import { channel } from 'node:diagnostics_channel';
 import type { MessageConnection } from 'vscode-jsonrpc/node';
-import { PierError } from '@ai-pier/core';
+import { PierError, type Activity, type SessionList } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { PierPlugin } from '@ai-pier/core/plugin';
 import { z } from 'zod';
@@ -30,17 +30,53 @@ import {
   hubWsUrl,
   localSessionId,
   maxDeviceFrame,
+  normalizeWireActivity,
   rpcFailure,
 } from './device-wire.ts';
 import { deviceRequestHandler, registerDeviceSessionHandlers } from './device-node-requests.ts';
 import { registerDevicePluginHandlers } from './device-node-plugins.ts';
 
 import WebSocket from 'ws';
+
+/** Clamp every activity waiting fact to the wire contract before publishing. */
+function normalizeListForWire(list: SessionList): SessionList {
+  return {
+    ...list,
+    sessions: list.sessions.map((session) =>
+      session.activity
+        ? { ...session, activity: normalizeWireActivity(session.activity) }
+        : session,
+    ),
+  };
+}
+
+/** Clamp waiting facts inside event rows without touching the stored cursor. */
+function normalizeRowsForWire<R extends { event: { activity?: Activity } }>(
+  rows: readonly R[],
+): R[] {
+  return rows.map((row) =>
+    row.event.activity
+      ? { ...row, event: { ...row.event, activity: normalizeWireActivity(row.event.activity) } }
+      : row,
+  );
+}
+
+/**
+ * Node-side silence watchdog. The hub pings every 15s; the node must tolerate
+ * at least two missed ping intervals before declaring a half-open link dead, so
+ * the default 45s stays safely above 2 * 15s and only terminates truly silent
+ * connections (e.g. a lost FIN after lid close / network switch).
+ */
+export const DEFAULT_NODE_ACTIVITY_TIMEOUT_MS = 45_000;
+const MIN_NODE_ACTIVITY_TIMEOUT_MS = 50;
+
 export interface DeviceNodeOptions {
   quota?: LocalQuotaService;
   plugins?: readonly PierPlugin[];
   pluginConfigs?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   maxStreams?: number;
+  /** Override the no-inbound-activity watchdog threshold (tests / tuning). */
+  activityTimeoutMs?: number;
   log?: (
     level: 'debug' | 'info' | 'warn' | 'error',
     msg: string,
@@ -56,6 +92,7 @@ export class DeviceNode {
   private readonly journal: JournalStorage;
   private readonly providers?: ProviderStore;
   private readonly maxStreams: number;
+  private readonly activityTimeoutMs: number;
   private readonly logFn?: DeviceNodeOptions['log'];
   private nodePlugins?: NodePluginRuntime;
   private ownsNodePlugins = false;
@@ -113,6 +150,10 @@ export class DeviceNode {
     this.journal = asJournalStorage(journal);
     this.providers = providers;
     this.maxStreams = options?.maxStreams ?? DEFAULT_MAX_STREAMS_PER_DEVICE * 2;
+    this.activityTimeoutMs =
+      options?.activityTimeoutMs === undefined
+        ? DEFAULT_NODE_ACTIVITY_TIMEOUT_MS
+        : Math.max(MIN_NODE_ACTIVITY_TIMEOUT_MS, Math.trunc(options.activityTimeoutMs));
     this.logFn = options?.log;
     if (options?.plugins?.length) {
       this.nodePlugins = new NodePluginRuntime({
@@ -275,6 +316,38 @@ export class DeviceNode {
       handshakeTimeout: 10000,
     });
     this.socket = socket;
+    // Node-side silence watchdog. The hub only pings outward; when a FIN is lost
+    // (lid close / network switch) the TCP socket can stay OPEN forever. Any
+    // inbound ping or frame refreshes liveness; silence past the threshold is a
+    // half-open link and must be terminated so the backoff reconnect runs.
+    let lastActivityAt = Date.now();
+    const noteActivity = () => {
+      lastActivityAt = Date.now();
+    };
+    socket.on('ping', noteActivity);
+    socket.on('message', noteActivity);
+    const watchdogIntervalMs = Math.min(
+      5000,
+      Math.max(MIN_NODE_ACTIVITY_TIMEOUT_MS, Math.floor(this.activityTimeoutMs / 2)),
+    );
+    const watchdog = setInterval(() => {
+      if (this.closed || this.socket !== socket) {
+        clearInterval(watchdog);
+        return;
+      }
+      if (Date.now() - lastActivityAt < this.activityTimeoutMs) return;
+      clearInterval(watchdog);
+      this.logFn?.('warn', 'Device link silent past activity timeout; terminating to reconnect', {
+        deviceId: this.store.id,
+        timeoutMs: this.activityTimeoutMs,
+      });
+      try {
+        socket.terminate();
+      } catch {
+        /* The socket is already gone; its close handler drives reconnect. */
+      }
+    }, watchdogIntervalMs);
+    watchdog.unref();
     socket.on('unexpected-response', (_request, response) => {
       if (response.statusCode === 401) this.setConnectionState('revoked');
       response.resume();
@@ -293,6 +366,7 @@ export class DeviceNode {
       rpc.listen();
     });
     socket.once('close', () => {
+      clearInterval(watchdog);
       agent?.destroy();
       if (this.socket !== socket) return;
       this.rpc?.dispose();
@@ -350,7 +424,7 @@ export class DeviceNode {
         const catalog = await directory.local();
         revision = catalog.revision;
         await rpc.sendRequest('catalog', {
-          ...catalog.list,
+          ...normalizeListForWire(catalog.list),
           eventBaseline: { epoch: events.epoch, cursor: reset },
         });
         if (this.rpc !== rpc) return;
@@ -366,11 +440,15 @@ export class DeviceNode {
         if (catalog) {
           const latest = directory.scoped(catalog);
           revision = latest.revision;
-          await rpc.sendRequest('catalog', latest.list);
+          await rpc.sendRequest('catalog', normalizeListForWire(latest.list));
           if (this.rpc !== rpc) return;
           this.catalogRevision = latest.revision;
         }
-        if (rows.length) await rpc.sendRequest('events', { epoch: events.epoch, rows });
+        if (rows.length)
+          await rpc.sendRequest('events', {
+            epoch: events.epoch,
+            rows: normalizeRowsForWire(rows),
+          });
         if (this.rpc !== rpc) return;
         if (page.length) {
           this.cursor = page.at(-1)!.event.cursor;
@@ -509,7 +587,7 @@ export class DeviceNode {
       if (!this.directory) throw new Error('The node session directory is required');
       const catalog = await this.directory.local();
       if (this.rpc === rpc && !this.ready) this.catalogRevision = catalog.revision;
-      return catalog.list;
+      return normalizeListForWire(catalog.list);
     });
   }
   async close() {

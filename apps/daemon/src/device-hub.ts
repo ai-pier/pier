@@ -91,6 +91,16 @@ export interface PendingDeviceStream {
 export const DEVICE_STREAM_TICKET_TTL_MS = 30_000;
 const DEFAULT_PLUGIN_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_STREAM_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_DEVICE_CALL_TIMEOUT_MS = 120_000;
+const MIN_DEVICE_CALL_TIMEOUT_MS = 100;
+const MAX_DEVICE_CALL_TIMEOUT_MS = 300_000;
+
+export interface DeviceCallOptions {
+  /** Override the default call deadline; clamped to [100ms, 300s]. */
+  timeoutMs?: number;
+  /** Caller cancellation; aborting cancels the in-flight device request. */
+  signal?: AbortSignal;
+}
 
 export class DeviceHub {
   private readonly links = new Map<string, Link>();
@@ -473,15 +483,79 @@ export class DeviceHub {
     method: string,
     params: object,
     registerOperation?: () => void | Promise<void>,
+    options?: DeviceCallOptions,
   ): Promise<T> {
     const link = this.links.get(id);
     if (!link?.ready || link.socket.readyState !== link.socket.OPEN)
       throw new PierError('device_offline', '设备未连接，无法读取或操作原会话。', 503);
+    // A signal already aborted before registration or dispatch is a definite
+    // local cancellation: persist no operation record and touch no link.
+    if (options?.signal?.aborted)
+      throw new PierError('device_call_aborted', '设备调用已取消。', 499);
     await registerOperation?.();
+    const timeoutMs =
+      options?.timeoutMs === undefined
+        ? DEFAULT_DEVICE_CALL_TIMEOUT_MS
+        : Math.max(
+            MIN_DEVICE_CALL_TIMEOUT_MS,
+            Math.min(MAX_DEVICE_CALL_TIMEOUT_MS, Math.trunc(options.timeoutMs)),
+          );
+    // A registered operation is a write whose journal record guards against
+    // duplicate execution. Once the request has been sent, a deadline or caller
+    // abort leaves the delivery outcome unknown, so it must surface through the
+    // same delivery_unknown contract as a link drop (journal state "unknown"),
+    // never a definite failure that invites a blind resend.
+    const operationDispatched = registerOperation !== undefined;
+    const dispatchUnknownError = () =>
+      new PierError(
+        'delivery_unknown',
+        '设备操作已发出但未收到确认，送达状态未知；请查询原操作回执，不要重复提交。',
+        502,
+      );
+    const cancellation = new CancellationTokenSource();
+    const rpcPromise = link.rpc.sendRequest<T>(method, params, cancellation.token);
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    // Set only when this call gives up before the RPC settles (deadline or
+    // external abort). The token is cancelled solely on those early-exit paths;
+    // a normal response/RPC rejection is already cleaned up by the JSON-RPC
+    // layer and must not emit a spurious $/cancelRequest.
+    let earlyExit = false;
     try {
-      return await link.rpc.sendRequest<T>(method, params);
-    } catch (error) {
-      return fromRpc(error, !!registerOperation);
+      return await new Promise<T>((resolve, reject) => {
+        timer = setTimeout(() => {
+          earlyExit = true;
+          reject(
+            operationDispatched
+              ? dispatchUnknownError()
+              : new PierError('device_call_timeout', '设备响应超时，已取消本次调用。', 504),
+          );
+        }, timeoutMs);
+        timer.unref();
+        if (options?.signal) {
+          onAbort = () => {
+            earlyExit = true;
+            reject(
+              operationDispatched
+                ? dispatchUnknownError()
+                : new PierError('device_call_aborted', '设备调用已取消。', 499),
+            );
+          };
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        rpcPromise.then(resolve, (error) => {
+          try {
+            fromRpc(error, operationDispatched);
+          } catch (mapped) {
+            reject(mapped);
+          }
+        });
+      });
+    } finally {
+      if (earlyExit) cancellation.cancel();
+      cancellation.dispose();
+      if (timer) clearTimeout(timer);
+      if (onAbort && options?.signal) options.signal.removeEventListener('abort', onAbort);
     }
   }
   async callPlugin<T = unknown>(
