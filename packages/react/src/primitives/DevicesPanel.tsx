@@ -1,5 +1,5 @@
 import { maintenanceLabel, maintenanceExpiry, duringMaintenance } from '@ai-pier/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DevicePairCodeResult, RuntimeSource } from '@ai-pier/core';
 import type {
   PierClient,
@@ -106,6 +106,11 @@ export function PierDevicesPanel({
   const [renaming, setRenaming] = useState(false);
   const [pruning, setPruning] = useState(false);
 
+  // Stable host callback: inline closures must not change load identity and
+  // trigger a full loading reload on every parent render.
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
   const load = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
@@ -130,7 +135,7 @@ export function PierDevicesPanel({
         if (rtsResult.ok) {
           setLocalRuntimes(rtsResult.value);
         } else if (!isExpectedCapabilityStatus(rtsResult.cause)) {
-          onError?.(
+          onErrorRef.current?.(
             new Error(
               formatError(
                 rtsResult.cause,
@@ -144,7 +149,7 @@ export function PierDevicesPanel({
             setInventoryById(new Map(invResult.value.devices.map((item) => [item.id, item])));
           }
         } else if (!isExpectedCapabilityStatus(invResult.cause)) {
-          onError?.(
+          onErrorRef.current?.(
             new Error(
               formatError(
                 invResult.cause,
@@ -158,12 +163,12 @@ export function PierDevicesPanel({
           formatError(cause, isEn ? 'Failed to load devices' : '读取设备状态失败'),
         );
         setError(err.message);
-        onError?.(err);
+        onErrorRef.current?.(err);
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [client, isEn, onError],
+    [client, isEn],
   );
 
   useEffect(() => {

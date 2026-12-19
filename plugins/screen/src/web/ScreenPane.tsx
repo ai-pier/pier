@@ -513,14 +513,17 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
     if (probedSessionIdRef.current === ctx.sessionId) return;
     probedSessionIdRef.current = ctx.sessionId;
     const seq = ++probeSeqRef.current;
+    const controller = new AbortController();
     let cancelled = false;
     setLoadingTargets(true);
     setTargetsError(null);
     const qs = new URLSearchParams({ sessionId: ctx.sessionId });
     ctx.client
-      .request<ScreenTargetsResponse>(`/api/plugins/screen/targets?${qs.toString()}`)
+      .request<ScreenTargetsResponse>(`/api/plugins/screen/targets?${qs.toString()}`, {
+        signal: controller.signal,
+      })
       .then((data) => {
-        if (cancelled || probeSeqRef.current !== seq) return;
+        if (cancelled || controller.signal.aborted || probeSeqRef.current !== seq) return;
         setTargetsData(data);
         if (data.targets.length > 0) {
           const first = data.targets[0];
@@ -536,18 +539,26 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
         }
       })
       .catch((err) => {
-        if (cancelled || probeSeqRef.current !== seq) return;
+        if (cancelled || controller.signal.aborted || probeSeqRef.current !== seq) return;
         setTargetsError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled && probeSeqRef.current === seq) {
+        if (!cancelled && !controller.signal.aborted && probeSeqRef.current === seq) {
           setLoadingTargets(false);
         }
       });
     return () => {
       cancelled = true;
+      controller.abort();
+      // Leaving the tab invalidates the one-shot marker and loading flag;
+      // otherwise returning to the tab short-circuits the effect and the pane
+      // stays stuck on "probing loopback VNC endpoint".
+      if (probedSessionIdRef.current === ctx.sessionId) {
+        probedSessionIdRef.current = undefined;
+      }
+      if (probeSeqRef.current === seq) setLoadingTargets(false);
     };
-    // Intentionally keyed on sessionId + isActive so toggling back to the same session preserves state.
+    // Intentionally keyed on sessionId + isActive so toggling back re-probes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ctx.sessionId, isActive]);
 

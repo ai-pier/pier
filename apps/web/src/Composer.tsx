@@ -56,6 +56,10 @@ export function Composer(props: ComposerProps) {
     locked,
     errorCode,
     errorText,
+    recoveryHardError,
+    recoveryErrorText,
+    retryRecovery,
+    unlockRecovery,
     canConfirmUndelivered,
     receiptStatus,
     readOnlyReason,
@@ -147,9 +151,29 @@ export function Composer(props: ComposerProps) {
               {fileError || forkError}
             </p>
           )}
-          {((errorText && draft.requestId) || awaitingReceipt) && (
-            <div role="alert" className="problem">
-              <span>{errorText ?? '正在核对这条消息的送达状态。'}</span>
+          {((errorText && draft.requestId) || awaitingReceipt || recoveryHardError) && (
+            <div role="alert" className="problem" data-testid="recovery-alert">
+              <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
+              {recoveryHardError && (
+                <div data-testid="recovery-hard-error-actions">
+                  <button
+                    type="button"
+                    className="text-button"
+                    data-testid="recovery-retry-query"
+                    onClick={() => retryRecovery()}
+                  >
+                    重试查询
+                  </button>{' '}
+                  <button
+                    type="button"
+                    className="text-button"
+                    data-testid="recovery-unlock-edit"
+                    onClick={() => unlockRecovery()}
+                  >
+                    取消核对，重新编辑
+                  </button>
+                </div>
+              )}
               {canConfirmUndelivered && (
                 <div>
                   <span>请先核对原会话，确认没有收到消息后再重新发送。</span>{' '}

@@ -96,56 +96,69 @@ export function PromoteSessionModal({
     if (!trimmed || submitting) return;
     setSubmitting(true);
     setModalError('');
-    let result: BootstrapMatterResult;
     try {
-      result = await client.bootstrapMatter({
-        title: trimmed,
-        ...(summary.trim() && { summary: summary.trim() }),
-        ...(parentId && { parentId }),
-        coordinatorSessionId: session.id,
-      });
+      let result: BootstrapMatterResult;
+      try {
+        result = await client.bootstrapMatter({
+          title: trimmed,
+          ...(summary.trim() && { summary: summary.trim() }),
+          ...(parentId && { parentId }),
+          coordinatorSessionId: session.id,
+        });
+      } catch (err) {
+        setModalError(
+          sanitizeErrorReason(err, isEn) ||
+            copy.createFailed ||
+            (isEn ? 'Operation failed' : '操作失败'),
+        );
+        return;
+      }
+
+      const matterId = result.matter.id;
+      const ids = [...selected];
+      let failures = 0;
+      for (const childSessionId of ids) {
+        try {
+          await client.assignSessionMatter(matterId, {
+            sessionId: childSessionId,
+            role: 'member',
+            contextMode: 'organize',
+          });
+        } catch {
+          failures += 1;
+          continue;
+        }
+        if (!withDelegation) continue;
+        try {
+          await client.createDelegation({
+            matterId,
+            supervisorSessionId: session.id,
+            childSessionId,
+            goal: copy.defaultGoal,
+          });
+        } catch {
+          failures += 1;
+        }
+      }
+
+      clearActionError();
+      if (failures > 0) {
+        onPartialFailure?.(
+          formatCopy(copy.partialWarning, { failed: failures, total: ids.length }),
+        );
+      }
+      await onBootstrapped(result);
     } catch (err) {
+      // onBootstrapped or post-bootstrap bookkeeping can reject; surface it
+      // instead of leaving the submit button permanently disabled.
       setModalError(
         sanitizeErrorReason(err, isEn) ||
           copy.createFailed ||
           (isEn ? 'Operation failed' : '操作失败'),
       );
+    } finally {
       setSubmitting(false);
-      return;
     }
-
-    const matterId = result.matter.id;
-    const ids = [...selected];
-    let failures = 0;
-    for (const childSessionId of ids) {
-      try {
-        await client.assignSessionMatter(matterId, {
-          sessionId: childSessionId,
-          role: 'member',
-          contextMode: 'organize',
-        });
-      } catch {
-        failures += 1;
-        continue;
-      }
-      if (!withDelegation) continue;
-      try {
-        await client.createDelegation({
-          matterId,
-          supervisorSessionId: session.id,
-          childSessionId,
-          goal: copy.defaultGoal,
-        });
-      } catch {
-        failures += 1;
-      }
-    }
-
-    clearActionError();
-    if (failures > 0) {
-      onPartialFailure?.(formatCopy(copy.partialWarning, { failed: failures, total: ids.length }));
-    }
-    await onBootstrapped(result);
   }
 
   return (

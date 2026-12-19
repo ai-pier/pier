@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@ai-pier/core';
 import { PierClient, type PierDevice } from '@ai-pier/sdk';
 import type { PierTheme } from './primitives/shared.ts';
@@ -103,6 +103,11 @@ export function PierSessionPicker({
   const [removingId, setRemovingId] = useState('');
   const [copied, setCopied] = useState(false);
 
+  // Inline host callbacks change identity every render; keep them in a ref so
+  // the load effect does not re-run and flash the loading state.
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
@@ -120,11 +125,11 @@ export function PierSessionPicker({
     } catch (cause) {
       const err = cause instanceof Error ? cause : new Error('读取会话目录失败');
       setError(err.message);
-      onError?.(err);
+      onErrorRef.current?.(err);
     } finally {
       setLoading(false);
     }
-  }, [client, onError]);
+  }, [client]);
 
   useEffect(() => {
     void load();

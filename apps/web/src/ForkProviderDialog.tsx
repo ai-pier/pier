@@ -6,6 +6,7 @@ import { Icon } from './Icon.tsx';
 import { ReplyModelPicker } from './ReplyModelPicker.tsx';
 import { navigate, problem } from './environment.ts';
 import { pierKeys } from './pier-cache.ts';
+import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
 
 export function ForkProviderDialog({
   client,
@@ -32,15 +33,8 @@ export function ForkProviderDialog({
     targetProvider.mode === 'proxy' ? (targetProvider.defaultModel ?? '') : '',
   );
   const [text, setText] = useState(initialPrompt);
-  const [requestId] = useState(() => crypto.randomUUID());
-
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !event.defaultPrevented) close();
-    }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [close]);
+  const [requestId, setRequestId] = useState(() => newForkRequestId());
+  const rotateRequestId = () => setRequestId(newForkRequestId());
 
   const requiresPrompt = detail.forkRequiresPrompt === true;
   const trimmedText = text.trim();
@@ -60,7 +54,24 @@ export function ForkProviderDialog({
       if (receipt.sessionId) navigate(receipt.sessionId);
       close();
     },
+    onError: (cause) => {
+      // A deterministic rejection (e.g. 409 request_conflict) may have
+      // consumed this id; rotate so the next attempt uses a fresh one.
+      if (shouldRotateForkRequestId(cause)) rotateRequestId();
+    },
   });
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      // Never dismiss mid-submission: the fork may already be in flight and
+      // closing hides the outcome.
+      if (event.key === 'Escape' && !event.defaultPrevented && !forkMutation.isPending) {
+        close();
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [close, forkMutation.isPending]);
 
   const canForkNow = !forkMutation.isPending && (!requiresPrompt || trimmedText.length > 0);
 
@@ -127,7 +138,11 @@ export function ForkProviderDialog({
                   value={trimmedModel ? { model: trimmedModel } : undefined}
                   configurable={true}
                   disabled={forkMutation.isPending}
-                  onChange={(settings) => setModel(settings?.model ?? '')}
+                  onChange={(settings) => {
+                    setModel(settings?.model ?? '');
+                    // Content changed: the previous id now names a different request.
+                    rotateRequestId();
+                  }}
                 />
               </div>
             </div>
@@ -147,7 +162,10 @@ export function ForkProviderDialog({
                   : '留空将直接创建已切换通道的 Fork 新会话'
               }
               data-testid="fork-prompt-input"
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                setText(event.target.value);
+                rotateRequestId();
+              }}
             />
           </label>
 

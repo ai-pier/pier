@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
   historyLimits,
@@ -242,16 +242,34 @@ function SharedSessionReader({
     [lifecycle, grant.sessionId, onRevoked, retryNonce],
   );
 
+  const retryConnection = useCallback(() => {
+    setRetryNonce((nonce) => nonce + 1);
+    void queries.invalidateQueries({ queryKey: lifecycle.keys.session(grant.sessionId) });
+  }, [queries, lifecycle, grant.sessionId]);
+
+  const sseDisconnectedRef = useRef(sseDisconnected);
+  sseDisconnectedRef.current = sseDisconnected;
+
   useEffect(() => {
-    const goOnline = () => setBrowserOnline(true);
+    const goOnline = () => {
+      setBrowserOnline(true);
+      retryConnection();
+    };
     const goOffline = () => setBrowserOnline(false);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && sseDisconnectedRef.current) {
+        retryConnection();
+      }
+    };
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('online', goOnline);
       window.removeEventListener('offline', goOffline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, []);
+  }, [retryConnection]);
 
   const connectionStatus: 'online' | 'offline' | 'reconnecting' = !browserOnline
     ? 'offline'
@@ -259,11 +277,6 @@ function SharedSessionReader({
       ? 'reconnecting'
       : 'online';
   const disconnected = connectionStatus !== 'online';
-
-  const retryConnection = () => {
-    setRetryNonce((nonce) => nonce + 1);
-    void queries.invalidateQueries({ queryKey: lifecycle.keys.session(grant.sessionId) });
-  };
 
   const detail = useQuery(
     lifecycle.detailOptions(grant.sessionId, {

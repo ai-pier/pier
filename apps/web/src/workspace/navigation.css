@@ -376,7 +376,7 @@
   padding: 2px 6px;
   border-radius: var(--radius-xs, 4px);
   border: 1px solid var(--border-default);
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   color: var(--ink-muted);
   font-family: var(--font-mono);
   font-size: 11px;

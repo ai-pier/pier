@@ -9,7 +9,16 @@ import { useLocale } from './i18n.tsx';
 const decisionNamesZh: Record<Decision, string> = { accept: '允许这一次', decline: '拒绝' };
 const decisionNamesEn: Record<Decision, string> = { accept: 'Allow Once', decline: 'Decline' };
 
-export function Approvals({ session, client }: { session: Session; client: PierClient }) {
+export function Approvals({
+  session,
+  client,
+  disabled = false,
+}: {
+  session: Session;
+  client: PierClient;
+  /** Hub/SSE link is down: decisions would fail with delivery_unknown, so block the buttons. */
+  disabled?: boolean;
+}) {
   const { isEn } = useLocale();
   const decisionNames = isEn ? decisionNamesEn : decisionNamesZh;
   const cache = useQueryClient();
@@ -69,7 +78,14 @@ export function Approvals({ session, client }: { session: Session; client: PierC
             type="button"
             className="review-trigger"
             data-testid="inspect-approvals"
-            disabled={busy}
+            disabled={busy || disabled}
+            title={
+              disabled
+                ? isEn
+                  ? 'Disconnected; review after reconnecting'
+                  : '连接已断开，恢复后可查看待确认操作'
+                : undefined
+            }
             onClick={() => {
               if (!cache.isMutating({ mutationKey })) inspect.mutate();
             }}
@@ -97,7 +113,7 @@ export function Approvals({ session, client }: { session: Session; client: PierC
                 <button
                   type="button"
                   key={choice}
-                  disabled={busy}
+                  disabled={busy || disabled}
                   onClick={() => {
                     if (!cache.isMutating({ mutationKey })) decide.mutate({ card, choice });
                   }}

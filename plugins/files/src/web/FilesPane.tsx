@@ -208,6 +208,10 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Guards stale file-read responses: each open bumps the sequence and aborts
+  // the previous request so a slow read cannot overwrite the newly opened file.
+  const openSeqRef = useRef(0);
+  const openAbortRef = useRef<AbortController | null>(null);
 
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
@@ -404,6 +408,10 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
   // Reload tree when active session/cwd changes.
   useEffect(() => {
     const controller = new AbortController();
+    // Invalidate any in-flight file read from the previous target.
+    openSeqRef.current += 1;
+    openAbortRef.current?.abort();
+    openAbortRef.current = null;
     setWorkspaceCtx(null);
     setDirEntries(new Map());
     setExpandedDirs(new Set());
@@ -414,13 +422,19 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
     setDraftContent('');
     setSelectedRange(null);
     setFileError(null);
+    setFileLoading(false);
     setConflictBanner(false);
     setUnsavedPrompt(null);
     setRootError(false);
     setViewMode('preview');
     setMobileStage('tree');
     void loadWorkspaceRoot(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      openAbortRef.current?.abort();
+      openAbortRef.current = null;
+      openSeqRef.current += 1;
+    };
   }, [sessionKey, loadWorkspaceRoot]);
 
   // Debounced server-side workspace search when filterText is entered.
@@ -460,6 +474,10 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
 
   const openFileNow = useCallback(
     async (relPath: string, highlightLine?: number) => {
+      const seq = ++openSeqRef.current;
+      openAbortRef.current?.abort();
+      const controller = new AbortController();
+      openAbortRef.current = controller;
       setUnsavedPrompt(null);
       setActiveRelPath(relPath);
       setFileLoading(true);
@@ -469,7 +487,11 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
 
       try {
         const query = buildTargetQuery({ path: relPath });
-        const res = await ctx.client.request<FilesReadResponse>(`/api/plugins/files/read?${query}`);
+        const res = await ctx.client.request<FilesReadResponse>(
+          `/api/plugins/files/read?${query}`,
+          { signal: controller.signal },
+        );
+        if (seq !== openSeqRef.current || controller.signal.aborted) return;
         setActiveFile(res);
         setDraftContent(res.content ?? '');
         setSelectedRange(
@@ -477,12 +499,13 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
         );
         setViewMode(res.language === 'markdown' && !highlightLine ? 'rendered' : 'preview');
       } catch (err) {
+        if (seq !== openSeqRef.current || controller.signal.aborted) return;
         setActiveFile(null);
         setDraftContent('');
         setSelectedRange(null);
         setFileError(extractError(err));
       } finally {
-        setFileLoading(false);
+        if (seq === openSeqRef.current) setFileLoading(false);
       }
     },
     [buildTargetQuery, ctx.client, isNarrow],
@@ -535,8 +558,8 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
   ]);
 
   const handleSave = useCallback(
-    async (forceOverwrite = false) => {
-      if (!activeFile || activeFile.isBinary || !canWrite || saving) return;
+    async (forceOverwrite = false): Promise<boolean> => {
+      if (!activeFile || activeFile.isBinary || !canWrite || saving) return false;
       setSaving(true);
       setFileError(null);
       setConflictBanner(false);
@@ -570,6 +593,7 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
         );
         setSaveToast('saved');
         window.setTimeout(() => setSaveToast((cur) => (cur === 'saved' ? null : cur)), 1800);
+        return true;
       } catch (err) {
         const info = extractError(err);
         if (info.status === 409 || info.code === 'conflict') {
@@ -577,6 +601,7 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
         } else {
           setFileError(info);
         }
+        return false;
       } finally {
         setSaving(false);
       }
@@ -865,8 +890,12 @@ export function FilesPane({ ctx }: { ctx: PierSidePaneContext }) {
               type="button"
               className="pf-btn is-primary"
               onClick={async () => {
-                await handleSave(false);
-                await openFileNow(unsavedPrompt.targetRelPath, unsavedPrompt.targetLine);
+                // Never switch away when the save failed: the unsaved edits would
+                // be dropped and the target file would replace the draft.
+                const saved = await handleSave(false);
+                if (saved) {
+                  await openFileNow(unsavedPrompt.targetRelPath, unsavedPrompt.targetLine);
+                }
               }}
             >
               {isEn ? 'Save & Switch' : '保存并切换'}

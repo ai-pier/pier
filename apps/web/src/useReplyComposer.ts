@@ -34,6 +34,8 @@ import { useLocale } from './i18n.tsx';
 import { discardImages, encodeImages, storeImages, validateImages } from './draft-images.ts';
 import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { pierKeys } from './pier-cache.ts';
+import { deriveComposerRecovery } from './composer-recovery.ts';
+import { deriveComposerSendDisabled } from './composer-send-state.ts';
 
 const subscribe = subscribeComposerDraft;
 const write = writeComposerDraft;
@@ -80,6 +82,7 @@ export function useReplyComposer({
   client,
   stale,
   offline,
+  connectionDisconnected = false,
   operationOptions,
   photosInThread,
   onMentionSent,
@@ -221,11 +224,33 @@ export function useReplyComposer({
       query.state.status === 'success' && query.state.data?.state === 'submitted' ? 1000 : false,
   });
   const recorded = recovery.data?.kind === 'message' ? recovery.data : undefined;
-  const settled = recorded?.state === 'completed' || recorded?.state === 'failed';
   const lookupCode = recovery.error instanceof PierClientError ? recovery.error.code : undefined;
-  const awaitingReceipt =
-    recovering && !settled && (localUnknown || lookupCode !== 'operation_not_found');
-  const locked = awaitingDelivery || awaitingReceipt;
+  const recoveryState = deriveComposerRecovery({
+    hasRequestId: !!draft.requestId,
+    delivered,
+    hasLocalAttempt: !!local,
+    localUnknown,
+    recordedState: recorded?.state,
+    lookupCode,
+    recoveryIsError: recovery.isError,
+    recoveryIsFetching: recovery.isFetching,
+    stale,
+  });
+  const settled = recoveryState.settled;
+  const awaitingReceipt = recoveryState.awaitingReceipt;
+  const locked = awaitingDelivery || recoveryState.locked;
+  // A failed recovery lookup (503/500/network) is surfaced explicitly so the
+  // user can retry the query or unlock the draft instead of being stuck.
+  const recoveryHardError = recoveryState.hardLookupError;
+  const recoveryErrorText = recoveryHardError ? problem(recovery.error) : undefined;
+  function retryRecovery() {
+    void recovery.refetch();
+  }
+  function unlockRecovery() {
+    const current = loadDraft(id);
+    if (current.requestId !== draft.requestId) return;
+    write(id, { ...current, requestId: undefined, requestSettings: undefined });
+  }
   useEffect(() => {
     if (draft.requestId && (delivered || recorded?.state === 'completed'))
       settleDraft(id, draft.requestId);
@@ -236,11 +261,8 @@ export function useReplyComposer({
     !delivered && recorded?.state !== 'completed'
       ? (recorded?.error?.message ?? (localError ? problem(localError) : undefined))
       : undefined;
-  const needsVerification =
-    recorded?.state === 'unknown' ||
-    lookupCode === 'delivery_unknown' ||
-    (localUnknown && lookupCode === 'operation_not_found');
-  const canConfirmUndelivered = !stale && !recovery.isFetching && needsVerification;
+  const needsVerification = recoveryState.needsVerification;
+  const canConfirmUndelivered = recoveryState.canConfirmUndelivered;
   const receiptStatus = needsVerification ? '送达结果待核对' : '等待确认送达';
   const hasPayload =
     !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
@@ -335,15 +357,17 @@ export function useReplyComposer({
     readOnly || locked || busy || choosing || hasPayload || questions.expanded,
   );
   const queue = canQueue && (!canSteer || sendMode === 'queue');
-  const sendDisabled =
-    voice.active ||
-    !hasPayload ||
-    stale ||
-    busy ||
-    locked ||
-    occupied ||
-    choosing ||
-    (!!draft.images?.length && !detail.acceptsImages);
+  const sendDisabled = deriveComposerSendDisabled({
+    voiceActive: voice.active,
+    hasPayload,
+    stale,
+    busy,
+    locked,
+    occupied,
+    choosing,
+    connectionDisconnected,
+    imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
+  });
   function submit() {
     if (
       (!canSteer && !canQueue && access.mode !== 'reply') ||
@@ -456,6 +480,10 @@ export function useReplyComposer({
     locked,
     errorCode,
     errorText,
+    recoveryHardError,
+    recoveryErrorText,
+    retryRecovery,
+    unlockRecovery,
     canConfirmUndelivered,
     receiptStatus,
     readOnlyReason: readOnly ? access.reason : undefined,

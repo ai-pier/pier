@@ -26,6 +26,7 @@ import {
   type PreviewTargetsResponse,
   type PreviewViewportMode,
 } from '../model.ts';
+import { resolvePreviewWsUrl } from './ws-url.ts';
 
 function isDocumentEnglish(): boolean {
   if (typeof document === 'undefined') return false;
@@ -502,8 +503,7 @@ function PreviewWorkbench({ ctx, onSessionChange, commandBridge }: PreviewAppPro
           { method: 'POST' },
         );
         if (cancelled) return;
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const url = `${proto}//${window.location.host}${ticket.wsPath}?ticket=${encodeURIComponent(ticket.ticket)}`;
+        const url = resolvePreviewWsUrl(ticket.wsPath, ticket.ticket, import.meta.url);
         const ws = new WebSocket(url);
         wsRef.current = ws;
 

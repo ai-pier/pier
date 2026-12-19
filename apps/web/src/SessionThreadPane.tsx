@@ -310,7 +310,9 @@ export function SessionThreadPane({
                   onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
                 />
               </SessionCards>
-              {current.canReview && !stale && <Approvals session={current.session} client={api} />}
+              {current.canReview && !stale && (
+                <Approvals session={current.session} client={api} disabled={disconnected} />
+              )}
               <Composer
                 id={selected}
                 sendMode={sendMode}

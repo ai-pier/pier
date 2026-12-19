@@ -43,7 +43,7 @@
   padding: 10px 12px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   font-size: 12.5px;
 }
 
@@ -63,7 +63,7 @@
   padding: 12px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md, 8px);
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
 }
 
 .sync-form-grid {

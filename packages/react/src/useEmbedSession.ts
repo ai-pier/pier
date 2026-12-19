@@ -64,13 +64,19 @@ export function useEmbedSession({
   const prevMessageCountRef = useRef(0);
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  // Hosts commonly pass fresh inline closures on every render. Holding the
+  // callback in a ref keeps handleAuthError/loadDetail/SSE effects stable so
+  // unrelated parent re-renders do not reset detail and reconnect the stream.
+  const onTokenExpiredRef = useRef(onTokenExpired);
+  onTokenExpiredRef.current = onTokenExpired;
 
   const [workspaceSessions, setWorkspaceSessions] = useState<Session[]>([]);
   const [mentionsLoading, setMentionsLoading] = useState(false);
   const handleAuthError = useCallback(
     async (cause: unknown): Promise<boolean> => {
       const status = authErrorStatus(cause);
-      if ((status !== 401 && status !== 403) || !onTokenExpired) {
+      const tokenExpired = onTokenExpiredRef.current;
+      if ((status !== 401 && status !== 403) || !tokenExpired) {
         return false;
       }
       if (refreshedFromToken.current !== undefined && refreshedFromToken.current === activeToken) {
@@ -81,7 +87,7 @@ export function useEmbedSession({
       }
       const pending = (async () => {
         try {
-          const nextToken = await onTokenExpired();
+          const nextToken = await tokenExpired();
           if (typeof nextToken === 'string' && nextToken.trim() && nextToken !== activeToken) {
             refreshedFromToken.current = activeToken;
             setOverrideToken(nextToken.trim());
@@ -97,7 +103,7 @@ export function useEmbedSession({
       refreshingToken.current = { token: activeToken, promise: pending };
       return pending;
     },
-    [onTokenExpired, activeToken],
+    [activeToken],
   );
 
   const loadDetail = useCallback(
