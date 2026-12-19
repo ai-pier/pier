@@ -41,6 +41,12 @@ export {
   type PierSidePaneTabIcon,
   type PierSidePaneTabItem,
 } from './SidePane.ts';
+export {
+  PierSheet,
+  type PierSheetProps,
+  type PierSheetSlots,
+  type PierSheetSnap,
+} from './Sheet.ts';
 
 export {
   PierCard,

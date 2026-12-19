@@ -1,0 +1,85 @@
+/* ==========================================================================
+   Inline file:// Artifact Chip (Distinct from monospace backtick code pills)
+   ========================================================================== */
+:where([data-pier-ui]) .flow-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px 1px 5px;
+  margin: 0 2px;
+  border-radius: 6px;
+  border: 1px solid
+    color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 24%, transparent);
+  background: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 7%, transparent);
+  color: var(--pier-text, var(--ink-primary, #17171b));
+  font-family: var(--pier-font, inherit);
+  font-size: 0.9em;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  max-width: 100%;
+  text-decoration: none;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+:where([data-pier-ui]) .flow-file-chip:hover {
+  background: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 14%, transparent);
+  border-color: color-mix(in srgb, var(--pier-link, var(--link-color, #2563eb)) 42%, transparent);
+  color: var(--pier-link, var(--link-color, #2563eb));
+}
+
+:where([data-pier-ui]) .flow-file-chip-icon {
+  flex-shrink: 0;
+  color: var(--pier-link, var(--link-color, #2563eb));
+}
+
+:where([data-pier-ui]) .flow-file-chip-icon.is-html {
+  color: #d97706;
+}
+
+:where([data-pier-ui]) .flow-file-chip-icon.is-image {
+  color: #059669;
+}
+
+:where([data-pier-ui]) .flow-file-chip-label {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 260px;
+}
+
+:where([data-pier-ui]) .flow-file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+:where([data-pier-ui]) .flow-file-chip-lines {
+  font-size: 0.88em;
+  font-variant-numeric: tabular-nums;
+  color: var(--pier-muted, var(--ink-muted, #696a73));
+  flex-shrink: 0;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip {
+  border-color: rgba(96, 165, 250, 0.28);
+  background: rgba(96, 165, 250, 0.1);
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip:hover {
+  border-color: rgba(96, 165, 250, 0.48);
+  background: rgba(96, 165, 250, 0.18);
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip-icon.is-html {
+  color: #fbbf24;
+}
+
+:where([data-theme='dark'] [data-pier-ui], [data-pier-theme='dark']) .flow-file-chip-icon.is-image {
+  color: #34d399;
+}

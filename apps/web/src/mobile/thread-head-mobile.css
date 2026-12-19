@@ -1,0 +1,107 @@
+/* Mobile (<=760px) session thread header. */
+@media (max-width: 760px) {
+  .thread-head {
+    height: auto;
+    min-height: 46px;
+    padding: 7px 10px;
+    gap: 6px;
+    flex-wrap: wrap;
+    border-bottom-color: var(--border-default);
+  }
+  .thread-head-identity {
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 120px;
+  }
+  .thread-head-copy {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+  }
+  .thread-head h2 {
+    width: 100%;
+    line-height: 1.25;
+  }
+  .thread-head-meta {
+    display: inline-flex;
+    max-width: 100%;
+    overflow: hidden;
+    gap: 4px;
+    font-size: 11px;
+    line-height: 1.25;
+  }
+  .thread-head-meta .activity,
+  .thread-head-meta .collaboration-badge,
+  .thread-head-meta .device-badge {
+    font-size: 11px;
+  }
+  .thread-head-meta:not(
+    :has(> :not(.meta-sep-local-device):not(.device-badge:not([data-remote])))
+  ) {
+    display: none;
+  }
+  .thread-head-actions {
+    margin-left: 0;
+    flex-wrap: wrap;
+    gap: 4px;
+    max-width: 100%;
+  }
+  @media (max-width: 540px) {
+    .thread-head-actions:has([data-pier-slot] > *) {
+      flex-basis: 100%;
+    }
+  }
+  /* Keep the shared quota/channel capsule in one bounded action row. Auxiliary
+     tool text yields first; every control remains present and the channel wraps
+     inside its own flexible capsule instead of being clipped or duplicated. */
+  .thread-head-actions:has(.pier-session-quota) {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+  .thread-head-actions:has(.pier-session-quota) .pier-sp-tools-label {
+    display: none;
+  }
+  .thread-head-actions .pier-session-quota {
+    flex: 0 1 auto;
+    min-width: 44px;
+  }
+  .thread-head-actions .pier-quota-badge {
+    min-width: 0;
+    padding-inline: 8px;
+  }
+  .thread-head-actions > .icon-button {
+    margin-left: auto;
+  }
+  .thread-head-actions .pier-sp-tools-label {
+    display: inline;
+  }
+  .thread-head-actions {
+    --pier-header-control-height: 28px;
+  }
+  .thread-head .head-menu {
+    position: static;
+  }
+  .thread-head .head-menu > nav,
+  .thread-head .head-menu > dl {
+    left: 10px;
+    right: 10px;
+    top: calc(100% + 4px);
+    width: auto;
+    max-width: calc(100% - 20px);
+    max-height: min(65dvh, calc(100dvh - 140px));
+  }
+  .thread-action-mesh,
+  .thread-head .device-badge:not([data-remote]),
+  .thread-head .meta-sep-local-device {
+    display: none;
+  }
+  .thread-head .device-badge[data-remote] {
+    max-width: 96px;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .thread-head .back {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+}
