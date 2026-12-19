@@ -231,6 +231,11 @@ export function createAccessPolicy({
     }
     const principal = principals.get(request as object);
     if (!principal) {
+      // Requests that passed a plugin-registered route authenticator (e.g. a
+      // scoped one-time/stream capability token) have no tenant principal but
+      // were already authenticated against a resource bound to this plugin.
+      // The route handler additionally binds the grant to the exact resource.
+      if (pluginAuthenticated.get(request as object) === pluginId) return;
       throw new PierError('forbidden', '此操作仅限已认证用户执行。', 403);
     }
     if (principal.role === 'admin') return;

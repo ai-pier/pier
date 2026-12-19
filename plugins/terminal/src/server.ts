@@ -201,11 +201,12 @@ export class TerminalManager {
     request?: unknown,
     timeoutMs?: number,
   ): Promise<TResult> {
-    const local = await this.isLocalDevice(deviceId);
-    // Remote devices ALWAYS pass `request` so Hub enforces multi-tenant device ownership ACL.
-    // Local Hub routes already enforce per-resource `host.authorizeResource(req, 'manage', ...)`.
+    // Always forward the HTTP/SSE request, including for the local device:
+    // the daemon's assertPluginDeviceAccess must evaluate the same device ACL
+    // on every channel. Internal callers without a request skip the ACL only
+    // when they have no principal to check.
     return this.host.callDevicePlugin<TResult>(deviceId, 'terminal', method, params, {
-      ...(!local && request !== undefined ? { request } : {}),
+      ...(request !== undefined ? { request } : {}),
       ...(timeoutMs !== undefined && { timeoutMs }),
     });
   }
@@ -215,13 +216,12 @@ export class TerminalManager {
     params: Record<string, unknown>,
     options: { request?: unknown; signal?: AbortSignal } = {},
   ): Promise<PierDeviceStream> {
-    const local = await this.isLocalDevice(deviceId);
     const stream = await this.host.openDeviceStream(deviceId, {
       pluginId: 'terminal',
       streamType: TERMINAL_STREAM_TYPE,
       params,
       idleTimeoutMs: 0,
-      ...(!local && options.request !== undefined ? { request: options.request } : {}),
+      ...(options.request !== undefined ? { request: options.request } : {}),
       ...(options.signal && { signal: options.signal }),
     });
     this.activeDeviceStreams.add(stream);
@@ -487,7 +487,7 @@ export class TerminalManager {
         replay: true,
         closeOnDisconnect: false,
       },
-      { signal: abort.signal },
+      { request: req, signal: abort.signal },
     );
 
     const existingHeaders = reply.getHeaders();
@@ -1051,9 +1051,15 @@ export function registerTerminalServer(
               throw new PierError('session_not_found', '目标会话不存在，无法绑定终端。', 404);
             }
             if (principal.role === 'user') {
-              const canReadSession = await host.authorizeSession(req, 'read', found.id);
-              if (!canReadSession) {
-                throw new PierError('terminal_access_denied', '无权绑定目标会话。', 403);
+              // An interactive PTY is a write/control capability, not a read
+              // view: read-only session grants must never open a full shell.
+              const canReplySession = await host.authorizeSession(req, 'reply', found.id);
+              if (!canReplySession) {
+                throw new PierError(
+                  'terminal_access_denied',
+                  '无权在该会话中启动可交互终端。',
+                  403,
+                );
               }
             }
             if (!targetDeviceId && found.device?.id) {

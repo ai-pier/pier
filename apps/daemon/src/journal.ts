@@ -60,6 +60,7 @@ import {
   decodeSessionQuotaScope,
 } from './storage/session-provider-provenance.ts';
 import { SqliteJournalAccess } from './storage/sqlite-journal-access.ts';
+import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 
 export const accessLinkPattern = ACCESS_LINK_PATTERN;
 export const shareTokenLifetimeMs = SHARE_TOKEN_LIFETIME_MS;
@@ -97,6 +98,10 @@ export async function deliverClaimedOperation(
       : await deliver();
   } catch (cause) {
     if (cause instanceof BrokerDetachedError) throw cause;
+    // Preserve the earliest bare-error facts (name/errno/stack) in daemon
+    // diagnostics before normalization discards them. Typed PierErrors already
+    // carry their stable code/message and need no raw-fact extraction.
+    if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
     const error = normalizeSendFailure(cause);
     await journal.reconcileOperation(id, {
       state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',

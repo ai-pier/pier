@@ -163,14 +163,6 @@ export function Composer(props: ComposerProps) {
                     onClick={() => retryRecovery()}
                   >
                     重试查询
-                  </button>{' '}
-                  <button
-                    type="button"
-                    className="text-button"
-                    data-testid="recovery-unlock-edit"
-                    onClick={() => unlockRecovery()}
-                  >
-                    取消核对，重新编辑
                   </button>
                 </div>
               )}
@@ -198,6 +190,18 @@ export function Composer(props: ComposerProps) {
                     }
                   >
                     认证已恢复，重新编辑
+                  </button>
+                </div>
+              )}
+              {awaitingReceipt && draft.requestId && (
+                <div>
+                  <button
+                    type="button"
+                    className="text-button"
+                    data-testid="recovery-unlock-edit"
+                    onClick={() => unlockRecovery()}
+                  >
+                    取消核对，重新编辑
                   </button>
                 </div>
               )}

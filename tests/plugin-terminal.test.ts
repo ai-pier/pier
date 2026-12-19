@@ -512,6 +512,12 @@ test(
         return undefined;
       },
       async authorizeResource(principal, action, ctx) {
+        // This fixture models a policy that admits alice/bob to the hub's own
+        // device; terminal RESOURCE ownership is still isolated below. The
+        // device-level deny case lives in terminal-device-acl.test.ts.
+        if (ctx.resourceType === 'device' && action === 'write') {
+          return principal.id === 'alice' || principal.id === 'bob';
+        }
         return (
           allowBobManageAlice &&
           principal.id === 'bob' &&

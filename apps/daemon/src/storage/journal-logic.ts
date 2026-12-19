@@ -11,6 +11,7 @@ import type {
   ShareMode,
 } from '@ai-pier/core';
 import { isPermissionModeWithinCeiling, PierError, sessionTitleLimits } from '@ai-pier/core';
+import { classifySendFailureCode } from './send-failure-diagnostics.ts';
 import type {
   JournalDispatchScope,
   SessionIsolationMetadata,
@@ -356,10 +357,40 @@ export function resolveRecalledEntry(row: JournalSendEntry): Receipt {
   );
 }
 
+/**
+ * Normalize a delivery failure to the persisted/returned PierError contract.
+ *
+ * Typed PierErrors are preserved verbatim (including cross-realm instances).
+ * Bare system errors are classified from their errno code instead of being
+ * flattened into a synthetic delivery_unknown: deterministic resource
+ * exhaustion and missing/unreachable runtime produce explicit 503s. Anything
+ * else stays delivery_unknown/502 because the operation may have reached the
+ * native runtime before the failure (post-connect resets, timeouts, protocol
+ * anomalies) and must remain reconcileable without resend.
+ */
 export function normalizeSendFailure(cause: unknown): PierError {
-  return cause instanceof PierError
-    ? cause
-    : new PierError('delivery_unknown', '原生客户端未返回可确认的结果，请核对原会话', 502);
+  if (cause instanceof PierError) return cause;
+  const code =
+    cause && typeof cause === 'object'
+      ? ((cause as { code?: unknown }).code as string | undefined)
+      : undefined;
+  switch (classifySendFailureCode(code)) {
+    case 'resource_exhausted':
+      return new PierError(
+        'runtime_resource_exhausted',
+        '系统文件监听或句柄资源不足，请检查系统配额后重试。',
+        503,
+      );
+    case 'runtime_unavailable':
+      return new PierError(
+        'runtime_unavailable',
+        '原生运行时无法连接或可执行文件缺失，请确认运行时已安装并启动后重试。',
+        503,
+      );
+    case 'unknown':
+    default:
+      return new PierError('delivery_unknown', '原生客户端未返回可确认的结果，请核对原会话', 502);
+  }
 }
 
 export function formatJournalOperation(requestId: string, row: JournalSendEntry): Operation {

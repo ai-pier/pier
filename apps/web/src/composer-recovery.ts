@@ -34,6 +34,14 @@ export interface ComposerRecoveryState {
    * outcome and drives the verification flow instead.
    */
   hardLookupError: boolean;
+  /**
+   * The query was never enabled because the session detail is `stale`, so
+   * there is deliberately no lookup conclusion: no record, no error, no fetch
+   * in flight. `lookupCode === undefined` here means "not queried", never
+   * "queried and unresolved". This state must not lock the composer; the
+   * stale gate already blocks sending until the detail recovers.
+   */
+  staleUnqueried: boolean;
   needsVerification: boolean;
   canConfirmUndelivered: boolean;
   awaitingReceipt: boolean;
@@ -50,12 +58,26 @@ export function deriveComposerRecovery(input: ComposerRecoveryInput): ComposerRe
     input.lookupCode === 'delivery_unknown' ||
     (input.localUnknown && input.lookupCode === 'operation_not_found');
   const canConfirmUndelivered = !input.stale && !input.recoveryIsFetching && needsVerification;
+  // `enabled: recovering && !stale` means a stale session never runs the
+  // query. Treat that absence as "no conclusion yet", not as an ambiguous
+  // lookup: `undefined` lookupCode otherwise compares unequal to
+  // `operation_not_found` and manufactures a permanent receipt lock.
+  const staleUnqueried =
+    input.stale &&
+    input.recordedState === undefined &&
+    input.lookupCode === undefined &&
+    !input.recoveryIsFetching &&
+    !input.recoveryIsError;
   const awaitingReceipt =
-    recovering && !settled && (input.localUnknown || input.lookupCode !== 'operation_not_found');
+    recovering &&
+    !settled &&
+    !staleUnqueried &&
+    (input.localUnknown || input.lookupCode !== 'operation_not_found');
   return {
     recovering,
     settled,
     hardLookupError,
+    staleUnqueried,
     needsVerification,
     canConfirmUndelivered,
     awaitingReceipt,

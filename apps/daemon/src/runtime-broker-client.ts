@@ -1,10 +1,5 @@
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { lstatSync, readFileSync } from 'node:fs';
-import { createConnection, type Socket } from 'node:net';
-import { Readable, Writable } from 'node:stream';
-import { text } from 'node:stream/consumers';
+import type { Socket } from 'node:net';
 import {
   PierError,
   providerWireApis,
@@ -21,6 +16,7 @@ import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
   adapterMethods,
+  brokerAttachmentIsStale,
   BrokerDetachedError,
   BrokerPeer,
   brokerOperationScope,
@@ -28,9 +24,8 @@ import {
   brokerRuntimeEnvDigest,
   decodeBrokerImage,
   deserializePierError,
-  runtimeBrokerCommand,
-  runtimeBrokerPaths,
   runtimeBrokerProtocolVersion,
+  readRuntimeBrokerVersion,
   writeMethods,
   type BrokerAttachment,
   type BrokerBinding,
@@ -40,11 +35,17 @@ import {
   type BrokerExpectedRuntime,
   type BrokerHost,
   type BrokerHostRequest,
+  type BrokerMessage,
   type BrokerMethod,
   type BrokerNotification,
   type BrokerOperationRecord,
-  type BrokerStatus,
+  type BrokerRequest,
 } from './runtime-broker-protocol.ts';
+import { BrokerReplacement } from './runtime-broker-replacement.ts';
+import { launchBroker, openBrokerSocket } from './runtime-broker-process.ts';
+
+// CLI entry points keep importing these from the client module.
+export { inspectRuntimeBroker, stopRuntimeBroker } from './runtime-broker-process.ts';
 
 interface Options {
   stateDir: string;
@@ -54,80 +55,27 @@ interface Options {
   providers: ProviderStore;
   servers: SessionMcpProvider['servers'];
   expectedRuntimes?: BrokerExpectedRuntime[];
-}
-
-async function launch(entryScript: string, { stateDir, env = process.env }: Options) {
-  const bridge = spawn(process.execPath, [entryScript, runtimeBrokerCommand], {
-    detached: true,
-    stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
-    env: { ...env, PIER_STATE_DIR: stateDir },
-  });
-  const result = bridge.stdio[3];
-  const start = bridge.stdio[4];
-  if (!(result instanceof Readable) || !(start instanceof Writable))
-    throw new Error('无法建立运行时托管交接通道。');
-  const reply = text(result);
-  const [code] = await once(bridge, 'exit');
-  if (code !== 0) throw new Error('运行时托管交接失败。');
-  // Only start after the intermediate parent is reaped, outside the daemon's process tree.
-  start.end('start');
-  const message = await reply;
-  // The resident executor keeps stdin open. Release both ends of the full-duplex
-  // handoff pipes once it has acknowledged startup.
-  start.destroy();
-  result.destroy();
-  if (!message) throw new Error('未收到运行时托管就绪确认。');
-  const ready = JSON.parse(message);
-  if (ready.error) throw new Error(ready.error);
-}
-
-async function openSocket(stateDir: string) {
-  const { metaFile } = runtimeBrokerPaths(stateDir);
-  try {
-    const { socketPath } = JSON.parse(readFileSync(metaFile, 'utf8'));
-    const stat = lstatSync(socketPath);
-    if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
-      throw new Error('运行时托管套接字权限异常。');
-    const socket = createConnection(socketPath);
-    await once(socket, 'connect');
-    return socket;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ECONNREFUSED') throw error;
-  }
-}
-
-export async function inspectRuntimeBroker(
-  stateDir: string,
-): Promise<BrokerStatus | { running: false }> {
-  const socket = await openSocket(stateDir);
-  if (!socket) return { running: false };
-  const peer = new BrokerPeer(socket, async () => {});
-  try {
-    return await peer.request<BrokerStatus>({ method: 'broker.status' });
-  } finally {
-    peer.disconnect();
-  }
-}
-
-export async function stopRuntimeBroker(stateDir: string, { force = false } = {}) {
-  const socket = await openSocket(stateDir);
-  if (!socket) return { stopped: false };
-  const peer = new BrokerPeer(socket, async () => {});
-  try {
-    return await peer.request<{ stopped: boolean; pid?: number }>({
-      method: 'broker.shutdown',
-      force,
-    });
-  } finally {
-    peer.disconnect();
-  }
+  /** Connecting daemon build; defaults to this package's version. */
+  hostVersion?: string;
+  /** Launch/open a fresh broker socket after a stale broker was shut down. */
+  relaunch?: () => Promise<Socket>;
+  /** Retry delay after a broker-side runtime_busy (tests use a small value). */
+  replaceRetryDelayMs?: number;
 }
 
 export class RuntimeBrokerClient {
   readonly bindings: Binding[] = [];
   private readonly options: Options;
-  private readonly peer: BrokerPeer;
+  private peer: BrokerPeer;
+  private readonly hostVersion: string;
+  private readonly replacement: BrokerReplacement;
+  private readonly proxiesByAgent = new Map<
+    string,
+    {
+      descriptor: BrokerBinding;
+      syncCapabilities: (caps: Pick<BrokerBinding, 'adapter' | 'methods'>) => void;
+    }
+  >();
   private readonly active = new Set<string>();
   private readonly local = new Set<string>();
   private readonly observers = new Map<string, (change: NativeChange) => void>();
@@ -139,26 +87,62 @@ export class RuntimeBrokerClient {
   private detaching = false;
   private inbox = Promise.resolve();
   private attaching: BrokerNotification[] | undefined = [];
+  /**
+   * Held while a stale broker is being shut down and the peer swapped. Normal
+   * calls await it so they land on the fresh broker instead of racing the
+   * closing handshake and receiving a transient "process is exiting" error.
+   */
+  private handoffGate: Promise<void> = Promise.resolve();
+  private releaseHandoff?: () => void;
 
   constructor(socket: Socket, options: Options) {
     this.options = options;
-    this.peer = new BrokerPeer(socket, async (message) => {
-      switch (message.method) {
-        case 'host.providers.models':
-        case 'host.providers.resolve':
-        case 'host.providers.release':
-          return this.hostCall(message);
-        case 'broker.event':
-        case 'broker.binding':
-        case 'broker.operation':
-          if (this.attaching) this.attaching.push(message);
-          else return this.enqueue(message);
-          break;
-        default:
-          throw new PierError('invalid_request', '无效的托管通知。', 400);
-      }
-    });
+    this.hostVersion = options.hostVersion ?? readRuntimeBrokerVersion();
+    this.peer = new BrokerPeer(socket, (message) => this.handleMessage(message));
+    this.replacement = new BrokerReplacement(
+      {
+        hasActiveOperations: () => this.active.size > 0,
+        requestShutdown: (timeoutMs) => this.peer.request({ method: 'broker.shutdown', timeoutMs }),
+        relaunchSocket: async () => {
+          if (!this.options.relaunch)
+            throw new PierError(
+              'runtime_unavailable',
+              '缺少运行时托管重启通道，无法自动替换旧版托管进程。',
+              503,
+            );
+          return this.options.relaunch();
+        },
+        adoptSocket: (nextSocket) => this.adoptSocket(nextSocket),
+        onAttemptStart: () => {
+          this.handoffGate = new Promise<void>((resolve) => {
+            this.releaseHandoff = resolve;
+          });
+        },
+        onAttemptEnd: () => {
+          this.releaseHandoff?.();
+          this.releaseHandoff = undefined;
+        },
+      },
+      options.replaceRetryDelayMs,
+    );
     socket.on('close', () => this.active.clear());
+  }
+
+  private async handleMessage(message: BrokerMessage): Promise<unknown> {
+    switch (message.method) {
+      case 'host.providers.models':
+      case 'host.providers.resolve':
+      case 'host.providers.release':
+        return this.hostCall(message);
+      case 'broker.event':
+      case 'broker.binding':
+      case 'broker.operation':
+        if (this.attaching) this.attaching.push(message);
+        else return this.enqueue(message);
+        break;
+      default:
+        throw new PierError('invalid_request', '无效的托管通知。', 400);
+    }
   }
 
   private async hostCall(message: BrokerHostRequest) {
@@ -203,7 +187,20 @@ export class RuntimeBrokerClient {
   }
 
   async syncHost() {
-    await this.peer.request({ method: 'broker.syncHost', host: await this.snapshot() });
+    await this.request({ method: 'broker.syncHost', host: await this.snapshot() });
+  }
+
+  /**
+   * Route a regular request through the handoff barrier. Attach/ack/shutdown
+   * frames intentionally use the raw peer: they are part of the handshake or
+   * replacement itself and must not wait on the gate they hold.
+   */
+  private async request<T>(message: BrokerRequest | BrokerHostRequest): Promise<T> {
+    for (;;) {
+      const gate = this.handoffGate;
+      await gate;
+      if (gate === this.handoffGate) return this.peer.request<T>(message);
+    }
   }
 
   isOperationActive(requestId: string) {
@@ -219,6 +216,7 @@ export class RuntimeBrokerClient {
       notifyPendingCreated: true,
     });
     this.active.delete(operation.requestId);
+    this.replacement.onActiveDrained();
   }
 
   private async event(event: BrokerEventEnvelope) {
@@ -254,6 +252,7 @@ export class RuntimeBrokerClient {
     this.local.delete(requestId);
     this.active.delete(requestId);
     this.peer.send({ method: 'broker.ack', epoch: this.epoch, operations: [requestId] });
+    this.replacement.onActiveDrained();
   }
 
   private enqueue(message: BrokerNotification) {
@@ -290,13 +289,26 @@ export class RuntimeBrokerClient {
     return next;
   }
 
-  async attach() {
-    const { journal, events } = this.options;
-    const snapshot = await this.peer.request<BrokerAttachment>({
+  async attach(): Promise<boolean> {
+    const snapshot = await this.requestAttach();
+    await this.applySnapshot(snapshot, 'initial');
+    return this.decideReplacement(snapshot);
+  }
+
+  private async requestAttach(): Promise<BrokerAttachment> {
+    return this.peer.request<BrokerAttachment>({
       method: 'broker.attach',
       version: runtimeBrokerProtocolVersion,
       host: await this.snapshot(),
+      hostVersion: this.hostVersion,
     });
+  }
+
+  private async applySnapshot(
+    snapshot: BrokerAttachment,
+    mode: 'initial' | 'refresh',
+  ): Promise<void> {
+    const { journal, events } = this.options;
     this.epoch = snapshot.epoch;
     journal.setActiveOperationProbe?.((id) => this.isOperationActive(id));
     for (const mutation of snapshot.bindingMutations) await journal.applyRuntimeBinding(mutation);
@@ -311,19 +323,62 @@ export class RuntimeBrokerClient {
       bindingSeq: snapshot.bindingMutations.at(-1)?.seq,
       operations: snapshot.settledOperations.map((operation) => operation.requestId),
     });
-    for (const binding of snapshot.bindings) this.bindings.push(this.proxy(binding));
+    if (mode === 'initial') {
+      for (const binding of snapshot.bindings) this.bindings.push(this.proxy(binding));
+    } else {
+      this.refreshBindings(snapshot.bindings);
+    }
     for (const message of this.attaching!) this.enqueue(message);
     this.attaching = undefined;
     await this.inbox;
-    if ((snapshot.reloadRecommended || snapshot.pendingUpgrade) && this.active.size === 0) {
+  }
+
+  /**
+   * Decide whether the attached broker must be replaced. Idle stale brokers are
+   * shut down immediately so `connectRuntimeBroker` relaunches a current one
+   * (returns false). Busy stale brokers arm the pending-replace state machine;
+   * the drain hooks retry automatically.
+   */
+  private async decideReplacement(snapshot: BrokerAttachment): Promise<boolean> {
+    if (!brokerAttachmentIsStale(snapshot, this.hostVersion)) {
+      this.replacement.clear();
+      return true;
+    }
+    this.replacement.markStale();
+    if (this.active.size === 0) {
       try {
         await this.peer.request({ method: 'broker.shutdown', timeoutMs: 3_000 });
         return false;
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'runtime_busy')) throw error;
+        this.replacement.notifyBusy();
       }
     }
     return true;
+  }
+
+  /** Swap in a freshly launched broker socket and re-run the attach handshake. */
+  private async adoptSocket(socket: Socket): Promise<void> {
+    this.attaching = [];
+    this.peer = new BrokerPeer(socket, (message) => this.handleMessage(message));
+    socket.on('close', () => this.active.clear());
+    const snapshot = await this.requestAttach();
+    await this.applySnapshot(snapshot, 'refresh');
+  }
+
+  private refreshBindings(fresh: BrokerBinding[]): void {
+    for (const descriptor of fresh) {
+      const entry = this.proxiesByAgent.get(descriptor.adapter.agent);
+      if (!entry) {
+        this.bindings.push(this.proxy(descriptor));
+        continue;
+      }
+      // Mutate the descriptor the existing proxy closure captures so the
+      // already-published Binding/adapter keeps routing to the new broker while
+      // picking up refreshed capabilities and methods.
+      entry.syncCapabilities({ adapter: descriptor.adapter, methods: descriptor.methods });
+      Object.assign(entry.descriptor, descriptor);
+    }
   }
 
   private proxy(descriptor: BrokerBinding): Binding {
@@ -369,6 +424,7 @@ export class RuntimeBrokerClient {
       }
     };
     for (const method of methods) attachMethod(method);
+    this.proxiesByAgent.set(agent, { descriptor, syncCapabilities });
     return { ...binding, adapter };
   }
 
@@ -438,7 +494,7 @@ export class RuntimeBrokerClient {
       context.onSettled = () => this.acknowledge(operationId);
     }
     try {
-      return await this.peer.request<BrokerCallResult>({ method: 'broker.call', call });
+      return await this.request<BrokerCallResult>({ method: 'broker.call', call });
     } finally {
       // Bindings sent before this reply must reach storage before dispatch persists its receipt.
       if (!this.detaching) await this.inbox;
@@ -448,6 +504,7 @@ export class RuntimeBrokerClient {
   async detachForShutdown() {
     if (this.detaching) return;
     this.detaching = true;
+    this.replacement.dispose();
     this.peer.send({ method: 'broker.detach' });
     this.peer.disconnect(new BrokerDetachedError());
     await this.inbox;
@@ -457,14 +514,22 @@ export class RuntimeBrokerClient {
 }
 
 export async function connectRuntimeBroker(entryScript: string, options: Options) {
-  let socket = await openSocket(options.stateDir);
+  const relaunch =
+    options.relaunch ??
+    (async () => {
+      await launchBroker(entryScript, options);
+      const next = await openBrokerSocket(options.stateDir);
+      if (!next) throw new Error('运行时托管进程未监听。');
+      return next;
+    });
+  let socket = await openBrokerSocket(options.stateDir);
   for (;;) {
     if (!socket) {
-      await launch(entryScript, options);
-      socket = await openSocket(options.stateDir);
+      await launchBroker(entryScript, options);
+      socket = await openBrokerSocket(options.stateDir);
       if (!socket) throw new Error('运行时托管进程未监听。');
     }
-    const client = new RuntimeBrokerClient(socket, options);
+    const client = new RuntimeBrokerClient(socket, { ...options, relaunch });
     try {
       if (await client.attach()) return client;
     } catch (error) {

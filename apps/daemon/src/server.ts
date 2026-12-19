@@ -31,6 +31,7 @@ import { createMemoryHubEventBus, type HubEventBus } from './storage/event-bus.t
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage, asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStoreInput, PierHubStorage } from './storage/types.ts';
+import { setSendFailureDiagnosticSink } from './storage/send-failure-diagnostics.ts';
 import { ProviderStore } from './provider-store.ts';
 import websocket from '@fastify/websocket';
 import { DeviceHub } from './device-hub.ts';
@@ -179,6 +180,9 @@ function createRuntime({
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
   if (logLevel) installAccessLogging(app);
+  // Route sanitized bare-send-failure facts (name/errno/stack) into the same
+  // structured daemon log as every other pier.* event.
+  setSendFailureDiagnosticSink((facts) => app.log.warn(facts, 'pier.send.failure'));
   const startupPluginFailures: PluginLoadFailure[] = pluginFailures.map((failure) => {
     const target = failure.id ?? failure.module;
     return {

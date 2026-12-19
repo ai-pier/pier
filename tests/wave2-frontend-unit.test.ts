@@ -77,6 +77,94 @@ test('U6 recovery: completed/failed records settle and unlock', () => {
   }
 });
 
+test('N1 recovery: stale disables the query with no conclusion and must not lock the composer', () => {
+  // Persisted requestId survives a refresh; the in-memory mutation is gone
+  // and the session detail is stale (daemon restart / device offline), so the
+  // recovery query is never enabled: no record, no error, not fetching.
+  const staleUnqueried = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: false,
+    localUnknown: false,
+    recordedState: undefined,
+    lookupCode: undefined,
+    recoveryIsError: false,
+    recoveryIsFetching: false,
+    stale: true,
+  });
+  assert.equal(staleUnqueried.staleUnqueried, true);
+  assert.equal(staleUnqueried.hardLookupError, false);
+  assert.equal(staleUnqueried.awaitingReceipt, false);
+  assert.equal(staleUnqueried.locked, false);
+  assert.equal(staleUnqueried.canConfirmUndelivered, false);
+});
+
+test('N1 recovery: stale while a fetch is in flight keeps the receipt lock', () => {
+  const fetching = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: false,
+    localUnknown: false,
+    recordedState: undefined,
+    lookupCode: undefined,
+    recoveryIsError: false,
+    recoveryIsFetching: true,
+    stale: true,
+  });
+  assert.equal(fetching.staleUnqueried, false);
+  assert.equal(fetching.awaitingReceipt, true);
+  assert.equal(fetching.locked, true);
+});
+
+test('N1 recovery: stale with a cached non-settled conclusion still locks', () => {
+  const submitted = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: false,
+    localUnknown: false,
+    recordedState: 'submitted',
+    lookupCode: undefined,
+    recoveryIsError: false,
+    recoveryIsFetching: false,
+    stale: true,
+  });
+  assert.equal(submitted.staleUnqueried, false);
+  assert.equal(submitted.awaitingReceipt, true);
+  assert.equal(submitted.locked, true);
+
+  const unknown = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: false,
+    localUnknown: false,
+    recordedState: 'unknown',
+    lookupCode: undefined,
+    recoveryIsError: false,
+    recoveryIsFetching: false,
+    stale: true,
+  });
+  assert.equal(unknown.staleUnqueried, false);
+  assert.equal(unknown.locked, true);
+  // Stale blocks the one-click confirmation; the universal unlock exit covers it.
+  assert.equal(unknown.canConfirmUndelivered, false);
+});
+
+test('N1 recovery: stale plus a real lookup error stays a hard error', () => {
+  const hard = deriveComposerRecovery({
+    hasRequestId: true,
+    delivered: false,
+    hasLocalAttempt: false,
+    localUnknown: false,
+    lookupCode: 'operation_unavailable',
+    recoveryIsError: true,
+    recoveryIsFetching: false,
+    stale: true,
+  });
+  assert.equal(hard.staleUnqueried, false);
+  assert.equal(hard.hardLookupError, true);
+  assert.equal(hard.locked, true);
+});
+
 test('U13: disconnected link disables send even with payload and no other blocker', () => {
   const base = {
     voiceActive: false,
@@ -219,6 +307,15 @@ test('U6 wiring: hard lookup error exposes retry-query and unlock actions in the
   assert.ok(composer.includes('data-testid="recovery-unlock-edit"'));
   assert.ok(composer.includes('onClick={() => retryRecovery()}'));
   assert.ok(composer.includes('onClick={() => unlockRecovery()}'));
+  // N1: the unlock exit must be mounted for every receipt lock with a persisted
+  // requestId, not only inside the recoveryHardError branch (the stale,
+  // query-disabled branch has isError=false). Exactly one instance avoids
+  // duplicate testids when the hard-error branch also renders it.
+  assert.match(
+    composer,
+    /\{awaitingReceipt && draft\.requestId && \([\s\S]*?data-testid="recovery-unlock-edit"/,
+  );
+  assert.equal(composer.match(/data-testid="recovery-unlock-edit"/g)?.length ?? 0, 1);
   const hook = await readFile(resolve('apps/web/src/useReplyComposer.ts'), 'utf8');
   assert.match(hook, /function retryRecovery\(\)/);
   assert.match(hook, /function unlockRecovery\(\)/);

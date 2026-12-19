@@ -105,6 +105,9 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/wave2-u4-callback-stability-web.test.ts': 7,
     'tests/wave2-frontend-unit.test.ts': 3,
     'tests/runtime-broker-event-buffer.test.ts': 1,
+    'tests/runtime-broker-replacement.test.ts': 1,
+    'tests/journal-normalize-failure.test.ts': 1,
+    'tests/terminal-device-acl.test.ts': 3,
     'tests/postgres-marks-maintenance.test.ts': 3,
   }),
 );

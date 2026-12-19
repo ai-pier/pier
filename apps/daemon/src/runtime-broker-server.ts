@@ -37,6 +37,7 @@ import {
   type ResolvedRuntimeEntry,
 } from './runtimes.ts';
 import { normalizeSendFailure } from './storage/journal-logic.ts';
+import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import { explicitSessionProvider } from './storage/session-provider-provenance.ts';
 import {
   adapterMethods,
@@ -48,6 +49,8 @@ import {
   runtimeBrokerCommand,
   runtimeBrokerPaths,
   runtimeBrokerProtocolVersion,
+  readRuntimeBrokerVersion,
+  runtimeFingerprintDrifted,
   serializePierError,
   writeMethods,
   type BrokerAttachment,
@@ -60,15 +63,16 @@ import {
   type BrokerHost,
   type BrokerOperationRecord,
   type BrokerStatus,
+  type RuntimeFingerprint,
 } from './runtime-broker-protocol.ts';
 
-type Options = { stateDir: string; env?: NodeJS.ProcessEnv };
+type Options = { stateDir: string; env?: NodeJS.ProcessEnv; version?: string };
 type Hosted = {
   binding: Binding;
   descriptor: BrokerBinding;
   syncedCapabilities?: string;
   prefix: string;
-  fingerprint: ReturnType<typeof fingerprint>;
+  fingerprint: RuntimeFingerprint;
   touched: boolean;
   reachable: boolean;
   createBlocked: boolean;
@@ -80,7 +84,7 @@ function fingerprint(
   entry: ResolvedRuntimeEntry,
   runtimeEnv: Record<string, string>,
   runtimeEnvDigest: string,
-) {
+): RuntimeFingerprint {
   const { mtimeMs, size } = statSync(entry.module);
   return {
     module: entry.module,
@@ -217,8 +221,9 @@ export function eventBuffer() {
   };
 }
 
-async function startBroker({ stateDir, env = process.env }: Options) {
+async function startBroker({ stateDir, env = process.env, version }: Options) {
   prepareDaemonDirectory(stateDir);
+  const brokerVersion = version?.trim() || readRuntimeBrokerVersion();
   const paths = runtimeBrokerPaths(stateDir);
   const control = new DatabaseSync(paths.lockFile, { timeout: 0 });
   try {
@@ -234,6 +239,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     epoch,
     socketPath: paths.socketPath,
     startedAt: new Date().toISOString(),
+    brokerVersion,
   };
   const log = (event: string) =>
     appendFileSync(paths.logFile, JSON.stringify({ ...meta, event }) + '\n', { mode: 0o600 });
@@ -462,11 +468,10 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       if (loaded) {
         const same = JSON.stringify(loaded.fingerprint) === JSON.stringify(current);
         if (!same) changed = true;
-        loaded.createBlocked =
-          loaded.fingerprint.module !== current.module ||
-          loaded.fingerprint.optionsJson !== current.optionsJson ||
-          loaded.fingerprint.runtimeEnvJson !== current.runtimeEnvJson ||
-          loaded.fingerprint.runtimeEnvDigest !== current.runtimeEnvDigest;
+        // Any fingerprint drift (including mtime/size after an in-place module
+        // reinstall) blocks NEW create/fork on the stale loaded module until the
+        // broker is replaced. Reads/lists keep serving the live process.
+        loaded.createBlocked = runtimeFingerprintDrifted(loaded.fingerprint, current);
         loaded.descriptor = describe(loaded.binding, loaded.descriptor.mcpSources);
         loaded.syncedCapabilities = capabilitiesKey(loaded.descriptor);
         startObserving(agent, loaded);
@@ -512,6 +517,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
           loaded.fingerprint.optionsJson !== expected.optionsJson
         ) {
           changed = true;
+          if (loaded) loaded.createBlocked = true;
         }
       }
       for (const id of hosted.keys()) {
@@ -635,6 +641,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
       settle({ requestId: operationId, state: 'completed', receipt });
       return result;
     } catch (cause) {
+      if (!(cause instanceof PierError)) reportSendFailureDiagnostic(cause);
       const error = normalizeSendFailure(cause);
       settle({
         requestId: operationId,
@@ -679,9 +686,17 @@ async function startBroker({ stateDir, env = process.env }: Options) {
     ).length;
     const unackedDurableEvents = events.durableCount();
     const busy = activeSessions > 0 || unknownRuntimes > 0 || pending();
+    const runtimeFingerprints = [...hosted.entries()].map(([id, runtime]) => ({
+      id,
+      module: runtime.fingerprint.module,
+      mtimeMs: runtime.fingerprint.mtimeMs,
+      size: runtime.fingerprint.size,
+      optionsJson: runtime.fingerprint.optionsJson,
+    }));
     return {
       ...meta,
       running: true,
+      runtimeFingerprints,
       agents: [...hosted.keys()],
       activeOperations,
       unsettledReceipts: operations.size - activeOperations,
@@ -782,6 +797,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
             for (const waiter of [...hostWaiters]) waiter.resolve(peer);
             return {
               epoch,
+              brokerVersion,
               bindings,
               bindingMutations: [...mutations],
               activeOperations: [...operations.values()].filter((op) => op.state === 'in_flight'),

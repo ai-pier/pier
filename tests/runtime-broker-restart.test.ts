@@ -248,9 +248,28 @@ test(
       readFileSync(join(state, 'runtime-broker.log'), 'utf8'),
       /Private prompt|Private approval|offline\|/,
     );
-    assert.equal((await cli('runtime', 'status')).reloadRecommended, true);
+    // U23: the busy replacement retry converges as soon as the turn drains, so
+    // the stale broker is replaced without waiting for another daemon restart.
+    let replacedPid = 0;
+    await until(
+      async () => {
+        const status = await cli('runtime', 'status');
+        if (status.running !== true || typeof status.pid !== 'number' || status.pid === broker) {
+          return false;
+        }
+        replacedPid = status.pid;
+        return true;
+      },
+      'automatic broker replacement after drain',
+      20_000,
+    );
+    const freshStatus = await cli('runtime', 'status');
+    assert.equal(freshStatus.pid, replacedPid);
+    assert.equal(freshStatus.reloadRecommended, false);
+    assert.equal(freshStatus.pendingUpgrade, false);
+    // A further daemon restart must attach to the current broker without churn.
     await restart();
-    assert.notEqual((await cli('runtime', 'status')).pid, broker);
+    assert.equal((await cli('runtime', 'status')).pid, replacedPid);
     await cli('disconnect', '--stop');
     assert.ok((await cli('runtime', 'stop')).stopped);
     await until(cleaned, 'safe stop cleanup');

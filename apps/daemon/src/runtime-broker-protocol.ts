@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,40 @@ import type { OperationOutcome } from './storage/types.ts';
 
 export const runtimeBrokerCommand = '__runtime-broker';
 export const runtimeBrokerProtocolVersion = 1;
+
+/**
+ * Version of the daemon package running this code. The detached broker is a
+ * separate long-lived process that outlives daemon upgrades; the attach
+ * handshake compares this value so a stale broker built from older code is
+ * drained and replaced instead of being pinned for the broker's lifetime.
+ */
+export function readRuntimeBrokerVersion(): string {
+  for (const rel of ['../package.json', '../../../package.json']) {
+    try {
+      const pkg = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8')) as {
+        version?: unknown;
+      };
+      if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return '0.0.0-dev';
+}
+
+/**
+ * A broker attachment is stale when its host build differs from the connecting
+ * daemon, or when the server reports pending fingerprint/config upgrades.
+ * A missing brokerVersion means a pre-U23 broker that never reported its build,
+ * which must be replaced by the current daemon's broker.
+ */
+export function brokerAttachmentIsStale(
+  snapshot: Pick<BrokerAttachment, 'pendingUpgrade' | 'reloadRecommended' | 'brokerVersion'>,
+  hostVersion: string,
+): boolean {
+  if (snapshot.pendingUpgrade || snapshot.reloadRecommended) return true;
+  return snapshot.brokerVersion !== hostVersion;
+}
 
 export const brokerRuntimeEnvKeys = [
   'HOME',
@@ -189,6 +224,34 @@ export interface BrokerExpectedRuntime {
   optionsJson: string;
 }
 
+export interface RuntimeFingerprint {
+  module: string;
+  mtimeMs: number;
+  size: number;
+  optionsJson: string;
+  runtimeEnvJson: string;
+  runtimeEnvDigest: string;
+}
+
+/**
+ * A loaded runtime is drifted when any identity-relevant fingerprint field
+ * changes. mtime/size matter because an in-place module reinstall keeps the
+ * same path while replacing the bytes; path/options alone would miss it.
+ */
+export function runtimeFingerprintDrifted(
+  loaded: RuntimeFingerprint,
+  current: RuntimeFingerprint,
+): boolean {
+  return (
+    loaded.module !== current.module ||
+    loaded.mtimeMs !== current.mtimeMs ||
+    loaded.size !== current.size ||
+    loaded.optionsJson !== current.optionsJson ||
+    loaded.runtimeEnvJson !== current.runtimeEnvJson ||
+    loaded.runtimeEnvDigest !== current.runtimeEnvDigest
+  );
+}
+
 export interface BrokerHost {
   mcpAccess: [string, PierMcpAccess][];
   sessionProviders: [string, string][];
@@ -278,6 +341,10 @@ export interface BrokerStatus {
   epoch: string;
   startedAt: string;
   socketPath: string;
+  /** Daemon package version the detached broker process was started from. */
+  brokerVersion: string;
+  /** On-disk module fingerprints the broker last loaded per runtime. */
+  runtimeFingerprints: BrokerExpectedRuntime[];
   agents: string[];
   activeOperations: number;
   unsettledReceipts: number;
@@ -291,6 +358,8 @@ export interface BrokerStatus {
 }
 export interface BrokerAttachment {
   epoch: string;
+  /** Daemon package version the broker process is running. */
+  brokerVersion: string;
   bindings: BrokerBinding[];
   bindingMutations: BrokerBindingMutation[];
   activeOperations: BrokerOperationRecord[];
@@ -300,7 +369,13 @@ export interface BrokerAttachment {
   pendingUpgrade: boolean;
 }
 export type BrokerRequest =
-  | { method: 'broker.attach'; version: number; host: BrokerHost }
+  | {
+      method: 'broker.attach';
+      version: number;
+      host: BrokerHost;
+      /** Connecting daemon package version, for broker-side diagnostics. */
+      hostVersion?: string;
+    }
   | { method: 'broker.syncHost'; host: BrokerHost }
   | { method: 'broker.call'; call: BrokerCall }
   | {
@@ -327,8 +402,10 @@ export type BrokerHostRequest =
   | { method: 'host.providers.release'; releaseId: string };
 
 // Requests in either direction have local IDs. Notifications never wait for a reply.
-type Message = BrokerRequest | BrokerNotification | BrokerHostRequest;
-type Frame = (Message & { id?: number }) | { id: number; result?: unknown; error?: WireError };
+export type BrokerMessage = BrokerRequest | BrokerNotification | BrokerHostRequest;
+type Frame =
+  | (BrokerMessage & { id?: number })
+  | { id: number; result?: unknown; error?: WireError };
 export class BrokerPeer {
   private nextId = 0;
   private readonly pending = new Map<
@@ -338,7 +415,7 @@ export class BrokerPeer {
   private closed?: Error;
   readonly socket: Socket;
 
-  constructor(socket: Socket, receive: (message: Message) => Promise<unknown>) {
+  constructor(socket: Socket, receive: (message: BrokerMessage) => Promise<unknown>) {
     this.socket = socket;
     const decoder = new StringDecoder('utf8');
     let parts: string[] = [];
