@@ -172,3 +172,16 @@ export const POSTGRES_EVENT_MIGRATION_V6: PostgresMigration = {
     ];
   },
 };
+
+export const POSTGRES_EVENT_MIGRATION_V8: PostgresMigration = {
+  version: 8,
+  name: '008_event_marks_resync',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [
+      // Set by the marks retention sweep when it drops a session's baseline; the
+      // next detail emits one coarse transcript.changed instead of a replay.
+      `ALTER TABLE ${t.observed} ADD COLUMN IF NOT EXISTS marks_resync INTEGER NOT NULL DEFAULT 0`,
+    ];
+  },
+};

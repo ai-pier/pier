@@ -14,6 +14,7 @@ import {
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { text } from 'node:stream/consumers';
+import { LRUCache } from 'lru-cache';
 import {
   nativeIdPattern,
   PierError,
@@ -137,28 +138,82 @@ function isDurableEvent(event: BrokerEventEnvelope) {
 }
 
 // Only text deltas are expendable. Receipts and binding changes have independent ACKs.
-function eventBuffer() {
-  const frames: { event: BrokerEventEnvelope; bytes: number }[] = [];
+const EVENT_BUFFER_MAX_FRAMES = 8000;
+const EVENT_BUFFER_MAX_BYTES = 32 * 1024 * 1024;
+/**
+ * Idempotency window for write operations the hosted peer has acknowledged.
+ * Bounded so a long-lived broker cannot retain every operation id forever.
+ */
+const ACKNOWLEDGED_OPERATION_LIMIT = 8192;
+
+interface BufferedEventNode {
+  event: BrokerEventEnvelope;
+  bytes: number;
+  expendable: boolean;
+  prev: BufferedEventNode | null;
+  next: BufferedEventNode | null;
+}
+
+/**
+ * Ordered, bounded replay buffer. The previous array implementation removed
+ * acknowledged prefixes with repeated `splice(0,1)` and evicted with
+ * `findIndex` + `splice`, both O(N) per frame and O(N^2) under a burst.
+ * A doubly-linked list makes push/ack/eviction O(1) per frame; an insertion-
+ * ordered Set tracks the oldest expendable frame for O(1) eviction.
+ */
+export function eventBuffer() {
+  let head: BufferedEventNode | null = null;
+  let tail: BufferedEventNode | null = null;
+  const expendable = new Set<BufferedEventNode>();
+  let length = 0;
   let bytes = 0;
-  function remove(index: number) {
-    bytes -= frames.splice(index, 1)[0].bytes;
+  let durable = 0;
+
+  function unlink(node: BufferedEventNode) {
+    if (node.prev) node.prev.next = node.next;
+    else head = node.next;
+    if (node.next) node.next.prev = node.prev;
+    else tail = node.prev;
+    node.prev = null;
+    node.next = null;
+    expendable.delete(node);
+    length -= 1;
+    bytes -= node.bytes;
+    if (isDurableEvent(node.event)) durable -= 1;
   }
+
   return {
     push(event: BrokerEventEnvelope) {
       const size = Buffer.byteLength(JSON.stringify(event));
-      frames.push({ event, bytes: size });
+      const node: BufferedEventNode = {
+        event,
+        bytes: size,
+        expendable: isExpendableEvent(event),
+        prev: tail,
+        next: null,
+      };
+      if (tail) tail.next = node;
+      else head = node;
+      tail = node;
+      length += 1;
       bytes += size;
-      while (frames.length > 8000 || bytes > 32 * 1024 * 1024) {
-        const index = frames.findIndex(({ event }) => isExpendableEvent(event));
-        if (index < 0) break;
-        remove(index);
+      if (isDurableEvent(event)) durable += 1;
+      if (node.expendable) expendable.add(node);
+      while (length > EVENT_BUFFER_MAX_FRAMES || bytes > EVENT_BUFFER_MAX_BYTES) {
+        const victim = expendable.keys().next().value as BufferedEventNode | undefined;
+        if (!victim) break;
+        unlink(victim);
       }
     },
     acknowledge(seq: number) {
-      while (frames.length && frames[0].event.seq <= seq) remove(0);
+      while (head && head.event.seq <= seq) unlink(head);
     },
-    durableCount: () => frames.filter(({ event }) => isDurableEvent(event)).length,
-    replay: () => frames.map(({ event }) => event),
+    durableCount: () => durable,
+    replay: () => {
+      const frames: BrokerEventEnvelope[] = [];
+      for (let node = head; node; node = node.next) frames.push(node.event);
+      return frames;
+    },
   };
 }
 
@@ -198,7 +253,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
   let bindingSeq = 0;
   const mutations: BrokerBindingMutation[] = [];
   const operations = new Map<string, BrokerOperationRecord>();
-  const acknowledged = new Set<string>();
+  const acknowledged = new LRUCache<string, true>({ max: ACKNOWLEDGED_OPERATION_LIMIT });
   const pending = () => operations.size > 0 || mutations.length > 0 || events.durableCount() > 0;
   let currentRuntimeEnv = brokerRuntimeEnv(env);
   let currentRuntimeEnvDigest = brokerRuntimeEnvDigest(env);
@@ -758,7 +813,7 @@ async function startBroker({ stateDir, env = process.env }: Options) {
             const op = operations.get(id);
             if (op && op.state !== 'in_flight') {
               operations.delete(id);
-              acknowledged.add(id);
+              acknowledged.set(id, true);
             }
           }
           return;
