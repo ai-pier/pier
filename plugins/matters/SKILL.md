@@ -73,6 +73,17 @@ pier matter delegation "$DELEGATION_ID" --status cancelled
 pier matter escalate "$DELEGATION_ID" --reason "Need architecture sign-off" --option "Option A" --option "Option B"
 ```
 
+### Fork / Runtime-Switch Lineage Inheritance
+
+When a session is forked (`pier fork <session>`) or switched to another runtime (`pier fork <session> --agent <id>`, MCP `session_fork` with `agent`), Pier notifies this plugin with `sourceSessionId`. Inheritance is automatic and idempotent for the synchronous hook and durable journal replay:
+
+- Source outside any Matter: no-op.
+- Source is a `coordinator`: the successor becomes `coordinator` with the same context mode and the predecessor steps down to `member` while keeping its history.
+- Source is a `member`/child: the successor joins the same Matter as `member`.
+- All **open** delegations are rebound: rows where the source was supervisor move to the successor as `supervisorSessionId`; rows where it was the child move as `childSessionId`. Completed/cancelled rows keep provenance. Open callback chains are flushed against the successor.
+
+Coordinators recovering a quota-exhausted child should fork it with the target runtime and let this inheritance rebind the child-side delegation; do not recreate the delegation manually.
+
 ### Standard Playbook: Organize & Summarize Existing Sessions into a Matter
 
 When the user asks you to group existing sessions for a project/topic and summarize progress:

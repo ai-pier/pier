@@ -12,6 +12,7 @@ import {
 } from './model.ts';
 import { pluginProtocolVersion, type PierPlugin } from '@ai-pier/core/runtime';
 import { RecursiveDelegationEngine } from './engine.ts';
+import { inheritSessionLineage } from './lineage.ts';
 import { emitDispatched, emitMemoryInjected, memoryPointers, type MemoryCounts } from './events.ts';
 import { MattersStore, type MatterMemoryStore } from './store.ts';
 import { PostgresMattersStore } from './store-postgres.ts';
@@ -274,6 +275,16 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             }
           }
           host.notifyWorkspaceChange();
+        }),
+      );
+
+      // 3b. Generic fork / runtime-switch lineage. Runs independently of
+      // pluginData: a plain `pier fork` carries no matter context, but the
+      // source session's binding still determines inheritance. Idempotent, so
+      // the synchronous notification and durable journal replay both apply it.
+      unsubscribes.push(
+        host.onSessionCreated(async (info) => {
+          await inheritSessionLineage({ store, host, wake: engine }, info);
         }),
       );
 

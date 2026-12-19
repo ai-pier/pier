@@ -884,6 +884,36 @@ test('Task 3: cross-session @session mention multi-tenant ACL hook (HubSessionAc
   assert.equal(aliceA.createdTexts.length, 1);
   assert.match(aliceA.createdTexts[0], /Secret summary for Bob Secret Session/);
 
+  // 3b. A forged sourceSessionId lineage reference is a read authorization check:
+  // Alice holds mention rights but no read on Bob's session, so the switch/create
+  // is rejected before any adapter create and the ACL log records the read probe.
+  const aclBeforeForged = aclLog.length;
+  await assert.rejects(
+    () =>
+      aliceClient.requestJson('/api/workspace/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: nodeA.deviceId,
+          agent: 'codex',
+          cwd: aliceDir,
+          text: 'Forged lineage source',
+          requestId: randomUUID(),
+          sourceSessionId: bobSessionId,
+          lineageKind: 'switch-runtime',
+        }),
+      }),
+    { status: 403, code: 'session_access_denied' },
+  );
+  assert.equal(aliceA.createdTexts.length, 1, 'forged lineage never reaches the adapter');
+  assert.ok(
+    aclLog
+      .slice(aclBeforeForged)
+      .some(
+        (e) => e.principalId === 'alice' && e.action === 'read' && e.sessionId === bobSessionId,
+      ),
+  );
+
   // 4. Clicking @SessionTitle preview uses GET /api/sessions/:id -> authorizeSession('read')
   await assert.rejects(() => aliceClient.read(bobSessionId), {
     status: 403,

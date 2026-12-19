@@ -167,6 +167,8 @@ export function EmbedReadOnlyRecovery({
     try {
       const receipt = await client.create(request.agent, cwd, '', makeUuid(), {
         ...(permissionMode ? { settings: { permissionMode } } : {}),
+        sourceSessionId: detail!.session.id,
+        lineageKind: 'switch-runtime',
       });
       if (receipt.sessionId) {
         onNavigateSession(receipt.sessionId, 'runtime');

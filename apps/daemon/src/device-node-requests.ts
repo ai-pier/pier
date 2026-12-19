@@ -259,11 +259,18 @@ export function registerDeviceSessionHandlers(
         p.text ?? '',
         p.requestId,
         async () => {
-          if (childCeiling || effectiveSettings?.permissionMode)
-            await node.journal.savePendingOperationSecurity(p.requestId, {
-              permissionMode: effectiveSettings?.permissionMode,
-              maxPermissionMode: childCeiling,
-            });
+          await node.journal.savePendingOperationSecurity(p.requestId, {
+            permissionMode: effectiveSettings?.permissionMode,
+            maxPermissionMode: childCeiling,
+            sessionCreated: {
+              agent: prepared.agent,
+              cwd: prepared.cwd,
+              requestId: p.requestId,
+              ...(p.pierMcp && { pierMcp: p.pierMcp }),
+              sourceSessionId: p.id,
+              lineageKind: 'fork',
+            },
+          });
           return prepared.deliver((forkedId, update) => {
             void node.events?.stream(
               { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },

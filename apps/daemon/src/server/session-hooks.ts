@@ -10,6 +10,7 @@ import type {
   DefaultPermissionModeResolver,
   HumanSendLifecycleEvent,
   SessionCreationHook,
+  SessionCreatedInfo,
 } from '@ai-pier/core/plugin';
 import { WorkspacePermissionSettingsStore } from '../permission-defaults.ts';
 import type { ReconciledOperationEvent } from '../storage/types.ts';
@@ -37,17 +38,7 @@ export function createSessionHooks({
       }
     }
   }
-  const sessionCreatedListeners = new Set<
-    (info: {
-      sessionId: string;
-      agent: Agent;
-      cwd: string;
-      deviceId?: string;
-      requestId: string;
-      pierMcp?: PierMcpAccess;
-      pluginData?: Record<string, unknown>;
-    }) => void | Promise<void>
-  >();
+  const sessionCreatedListeners = new Set<(info: SessionCreatedInfo) => void | Promise<void>>();
   const creationHooks: Array<{ pluginId: string; hook: SessionCreationHook }> = [];
   const permissionDefaultResolvers: Array<{
     pluginId: string;
@@ -169,15 +160,7 @@ export function createSessionHooks({
   let drainingSessionCreated: Promise<void> | undefined;
   let drainPendingAgain = false;
 
-  async function notifySessionCreated(info: {
-    sessionId: string;
-    agent: Agent;
-    cwd: string;
-    deviceId?: string;
-    requestId: string;
-    pierMcp?: PierMcpAccess;
-    pluginData?: Record<string, unknown>;
-  }) {
+  async function notifySessionCreated(info: SessionCreatedInfo) {
     const existing = inFlightSessionCreated.get(info.requestId);
     if (existing) return existing;
     const run = (async () => {

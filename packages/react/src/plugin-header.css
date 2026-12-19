@@ -2,15 +2,22 @@
    Standalone plugin styles can also be loaded without the primitives sheet. */
 :where([data-pier-theme='dark'], [data-theme='dark'], .dark)
   [data-pier-slot='session.header.actions'],
-[data-pier-slot='session.header.actions'][data-pier-theme='dark'] {
+[data-pier-slot='session.header.actions'][data-pier-theme='dark'],
+:where([data-pier-theme='dark'], [data-theme='dark'], .dark) .pier-sp-tools-trigger,
+:where([data-pier-theme='dark'], [data-theme='dark'], .dark) .pier-sp-plugin-launch {
   color-scheme: dark;
 }
 
-[data-pier-slot='session.header.actions'][data-pier-theme='light'] {
+[data-pier-slot='session.header.actions'][data-pier-theme='light'],
+:where([data-pier-theme='light'], [data-theme='light']) .pier-sp-tools-trigger,
+:where([data-pier-theme='light'], [data-theme='light']) .pier-sp-plugin-launch {
   color-scheme: light;
 }
 
-:where([data-pier-slot='session.header.actions']) {
+/* Standalone triggers/launches rendered outside the slot carry the same token
+   block directly, so their var() chains resolve without a [data-pier-ui] or
+   slot ancestor and light-dark() picks the theme via the color-scheme rules. */
+:where([data-pier-slot='session.header.actions'], .pier-sp-tools-trigger, .pier-sp-plugin-launch) {
   --border-default: var(--pier-border, light-dark(rgb(17 24 39 / 12%), rgb(255 255 255 / 12%)));
   --border-strong: var(
     --pier-border-strong,
@@ -34,7 +41,12 @@
   --bg-hover: var(--pier-hover-fill);
 }
 
-:where([data-pier-slot='session.header.actions'], .pier-sp-tools-menu, .pier-sp-plugin-launch) {
+:where(
+  [data-pier-slot='session.header.actions'],
+  .pier-sp-tools-menu,
+  .pier-sp-plugin-launch,
+  .pier-sp-tools-trigger
+) {
   --pier-header-hover: var(--bg-hover, var(--pier-hover-fill, light-dark(#eceef2, #242a37)));
 }
 
@@ -58,7 +70,11 @@
   border-radius: var(--radius-sm, var(--pier-radius-sm));
   border: 1px solid var(--border-default, var(--pier-border));
   background: var(--bg-subtle, var(--pier-subtle-fill));
-  color: var(--header-action-ink, var(--ink-secondary, var(--pier-muted)));
+  /* The nested fallback keeps standalone triggers/launches (rendered outside
+     the header slot, where --header-action-ink is undefined) on the same
+     high-contrast resting ink; light-dark() resolves via the color-scheme
+     rules above. */
+  color: var(--header-action-ink, var(--pier-header-action-ink, light-dark(#4b5563, #e5e7eb)));
   font-size: 11.5px;
   font-weight: 550;
   line-height: 1;

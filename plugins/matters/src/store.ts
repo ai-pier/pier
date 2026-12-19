@@ -1486,6 +1486,44 @@ export class MattersStore {
     return this.requireDelegation(id);
   }
 
+  reassignSessionLineage(
+    oldSessionId: string,
+    newSessionId: string,
+  ): { supervisorDelegations: number; childDelegations: number } {
+    if (!oldSessionId || !newSessionId || oldSessionId === newSessionId)
+      return { supervisorDelegations: 0, childDelegations: 0 };
+    const now = new Date().toISOString();
+    let supervisorDelegations = 0;
+    let childDelegations = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      supervisorDelegations = Number(
+        this.db
+          .prepare(
+            `UPDATE matter_delegations
+               SET supervisor_session_id = ?, updated_at = ?
+             WHERE supervisor_session_id = ? AND status NOT IN ('completed', 'cancelled')`,
+          )
+          .run(newSessionId, now, oldSessionId).changes,
+      );
+      childDelegations = Number(
+        this.db
+          .prepare(
+            `UPDATE matter_delegations
+               SET child_session_id = ?, updated_at = ?
+             WHERE child_session_id = ? AND status NOT IN ('completed', 'cancelled')`,
+          )
+          .run(newSessionId, now, oldSessionId).changes,
+      );
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.touch();
+    return { supervisorDelegations, childDelegations };
+  }
+
   /** Internal engine transition update (keeps pendingCallback & lastChildActivity exact). */
   transitionDelegation(
     id: string,

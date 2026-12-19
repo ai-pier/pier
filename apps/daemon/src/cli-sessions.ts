@@ -273,9 +273,19 @@ export function registerSessionsCommands(cli: CliContext) {
     );
   program
     .command('fork <session>')
-    .description('从已有会话 Fork 一个新会话（支持切换原生/代理模型通道）')
+    .description('从已有会话 Fork 一个新会话（支持切换 Runtime/原生或代理模型通道）')
+    .option(
+      '--agent <id>',
+      '目标 Runtime/Agent ID；与源会话不同时按跨 Runtime 切换接续并继承血缘',
+      (id) => {
+        if (!agentIdPattern.test(id)) throw new InvalidArgumentError('无效的运行时 ID');
+        return id;
+      },
+    )
     .option('--provider <id>', '目标模型通道 ID（如 native 或自定义网关 ID）')
     .option('--model <model>', '可选覆盖目标模型名称')
+    .option('--effort <level>', '可选覆盖推理强度（如 low/medium/high）')
+    .option('--permission-mode <mode>', '可选覆盖权限模式（不得突破源会话上限）')
     .option('--text <text>', '可选在 Fork 后立即发送的首条消息')
     .option('--stdin', '从标准输入读取首条消息')
     .option(
@@ -289,8 +299,11 @@ export function registerSessionsCommands(cli: CliContext) {
       async (
         id: string,
         options: {
+          agent?: string;
           provider?: string;
           model?: string;
+          effort?: string;
+          permissionMode?: string;
           text?: string;
           stdin?: boolean;
           mention: SessionMention[];
@@ -302,15 +315,18 @@ export function registerSessionsCommands(cli: CliContext) {
         const requestId = options.requestId ?? randomUUID();
         const text = options.stdin ? await readText(process.stdin) : options.text;
         const settings: ReplySettings | undefined =
-          options.provider || options.model
+          options.provider || options.model || options.effort || options.permissionMode
             ? {
                 ...(options.provider && { provider: options.provider }),
                 ...(options.model && { model: options.model }),
+                ...(options.effort && { effort: options.effort }),
+                ...(options.permissionMode && { permissionMode: options.permissionMode }),
               }
             : undefined;
         console.error('operationId=' + requestId);
         output(
           await client().fork(id, requestId, {
+            ...(options.agent && { agent: options.agent }),
             ...(text !== undefined && { text }),
             ...(settings && { settings }),
             ...(options.mention.length && { mentions: options.mention }),

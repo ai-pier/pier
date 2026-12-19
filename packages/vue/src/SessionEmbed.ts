@@ -9,7 +9,7 @@ import {
   type PierSessionPickerProps as ReactPierSessionPickerProps,
   type PierTheme,
 } from '@ai-pier/react';
-import type { Receipt, Session } from '@ai-pier/core';
+import type { Detail, Receipt, Session } from '@ai-pier/core';
 import { defineComponent, getCurrentInstance, h, toRaw, type PropType } from 'vue';
 import { useProvidedPluginHost } from './PluginHost.ts';
 import { wrapReactEmbedComponent, wrapReactComponent } from './bridge.ts';
@@ -105,12 +105,15 @@ export const PierSessionEmbed = defineComponent({
     onSwitchRuntime: Function as PropType<PierSessionEmbedProps['onSwitchRuntime']>,
     /** Fired when built-in recovery navigates the embed to another session. */
     onSessionChange: Function as PropType<PierSessionEmbedProps['onSessionChange']>,
+    /** Fired whenever the loaded detail changes (including null on reset). */
+    onDetailChange: Function as PropType<PierSessionEmbedProps['onDetailChange']>,
     className: String,
   },
   emits: {
     sent: (_receipt: Receipt) => true,
     error: (_error: Error) => true,
     tokenExpired: () => true,
+    detailChange: (_detail: Detail | null) => true,
     'open-file': (_ref: FileLinkRef) => true,
   },
   setup(props, { emit }) {
@@ -144,6 +147,9 @@ export const PierSessionEmbed = defineComponent({
       emit('tokenExpired');
       return undefined;
     };
+    // Stable for the wrapper lifetime; the React side reads the latest host
+    // callback through a ref, so detail notifications never trigger a refetch.
+    const handleDetailChange = (detail: Detail | null) => emit('detailChange', detail);
 
     return () => {
       const hasOpenFile = Boolean(
@@ -180,6 +186,7 @@ export const PierSessionEmbed = defineComponent({
         onForkSession: props.onForkSession,
         onSwitchRuntime: props.onSwitchRuntime,
         onSessionChange: props.onSessionChange,
+        onDetailChange: handleDetailChange,
         onTokenExpired: handleTokenExpired,
       } satisfies PierSessionEmbedProps);
     };

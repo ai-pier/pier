@@ -55,6 +55,9 @@ export interface NewSessionProps {
   demo?: boolean;
   initialPreset?: CreationPreset;
   initialPluginData?: Record<string, unknown>;
+  /** Fork/runtime-switch lineage source; passed through to creation so generic lifecycle hooks can inherit lineage. */
+  sourceSessionId?: string;
+  lineageKind?: 'fork' | 'switch-runtime';
   preserveForm?: boolean;
   onCreated?(handoff: CreatedSessionHandoff): void;
   onManageProviders?(): void;
@@ -74,6 +77,8 @@ export function useNewSession({
   demo = false,
   initialPreset = 'standard',
   initialPluginData,
+  sourceSessionId,
+  lineageKind,
   preserveForm = false,
   onCreated,
 }: NewSessionProps) {
@@ -405,6 +410,8 @@ export function useNewSession({
             ...(effectiveSettings && { settings: effectiveSettings }),
             ...(submitMentions && { mentions: submitMentions }),
             pluginData,
+            ...(sourceSessionId && { sourceSessionId }),
+            ...(lineageKind && { lineageKind }),
           })
         : await client.create(agent, submitCwd, submitText, submitRequestId, {
             images: await encodeImages(photos),
@@ -412,6 +419,8 @@ export function useNewSession({
             ...(submitMentions && { mentions: submitMentions }),
             ...(localMcpAccess && { pierMcp: localMcpAccess }),
             pluginData,
+            ...(sourceSessionId && { sourceSessionId }),
+            ...(lineageKind && { lineageKind }),
           });
       if (!receipt.sessionId)
         throw new Error('原生会话已创建，但回执缺少会话地址，请刷新列表查找。');

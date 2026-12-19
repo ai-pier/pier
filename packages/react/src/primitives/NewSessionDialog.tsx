@@ -73,6 +73,10 @@ export interface PierNewSessionDialogProps extends PierConnectionProps<PierNewSe
   sessions?: readonly Session[];
   /** Optional opaque plugin metadata forwarded on session creation. */
   pluginData?: Record<string, unknown>;
+  /** Optional lineage source session for fork/runtime-switch inheritance. */
+  sourceSessionId?: string;
+  /** Lineage kind; defaults server-side to fork/switch-runtime when source is set. */
+  lineageKind?: 'fork' | 'switch-runtime';
   /** Optional immutable server-enforced permission ceiling for newly created sessions. */
   maxPermissionMode?: string;
   /** UI language (default `'zh'`). */
@@ -125,6 +129,8 @@ export function PierNewSessionDialog({
   sourceDeviceId,
   sessions: providedSessions,
   pluginData,
+  sourceSessionId,
+  lineageKind,
   maxPermissionMode,
   locale = 'zh',
   onCreated,
@@ -458,10 +464,14 @@ export function PierNewSessionDialog({
               requestId,
               ...(settings && { settings }),
               ...(pluginData && { pluginData }),
+              ...(sourceSessionId && { sourceSessionId }),
+              ...(lineageKind && { lineageKind }),
             })
           : await client.create(agent, cwd.trim(), text.trim(), requestId, {
               ...(settings && { settings }),
               ...(pluginData && { pluginData }),
+              ...(sourceSessionId && { sourceSessionId }),
+              ...(lineageKind && { lineageKind }),
               ...(maxPermissionMode?.trim() && { maxPermissionMode: maxPermissionMode.trim() }),
             });
 

@@ -562,7 +562,8 @@ export class SendJournal extends SqliteJournalAccess {
    * cannot bind their security meta. Apply it to the settled real remote session once.
    */
   applyPendingOperationSecurity(requestId: string, sessionId: string): boolean {
-    return this.transaction(() => {
+    let queuedCreated = false;
+    const changed = this.transaction(() => {
       const key = 'op-meta:' + requestId;
       const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as
         | { value: string }
@@ -572,9 +573,18 @@ export class SendJournal extends SqliteJournalAccess {
       if (meta.maxPermissionMode) this.lockPermission(sessionId, meta.maxPermissionMode);
       if (meta.permissionMode) this.rememberSessionPermissionMode(sessionId, meta.permissionMode);
       if (meta.isolation) this.setSessionIsolation(sessionId, meta.isolation);
+      if (meta.sessionCreated) {
+        this.db
+          .prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)')
+          .run('op-created:' + requestId, JSON.stringify({ ...meta.sessionCreated, sessionId }));
+        queuedCreated = true;
+      }
       this.db.prepare('DELETE FROM settings WHERE key=?').run(key);
       return true;
     });
+    if (changed && queuedCreated)
+      for (const listener of [...this.pendingCreatedListeners]) listener();
+    return changed;
   }
 
   /** A released session lock does not end operations still owned by the broker. */

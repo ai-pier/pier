@@ -54,7 +54,10 @@ If `pier` is not in `PATH` inside a repo checkout, substitute `pnpm pier` or `no
   ```sh
   pier create --agent codex --cwd /path/to/repo --text "Investigate issue" [--provider gw --model gpt-5.4] [--mention "$OTHER_ID"]
   pier fork "$SESSION_ID" --provider gw [--text "Continue on proxy gateway"]
+  # Quota/runtime recovery: switch a session to another runtime, reusing cwd/device and the source permission ceiling.
+  pier fork "$SESSION_ID" --agent claude [--provider gw --model ... --effort ... --permission-mode ...] [--text "..."]
   ```
+  MCP equivalent: `session_fork({ sessionId, agent?, provider?, model?, effort?, permissionMode?, text? })`. A same-agent fork is a native fork; a different `agent` is a cross-runtime switch. With the Matters plugin enabled, the successor automatically inherits the source's matter membership and open delegation chains.
 
 ### Cross-session messages and replies
 
