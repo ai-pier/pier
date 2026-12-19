@@ -40,7 +40,7 @@ export interface PierSidePaneTabItem {
 
 export type PierSidePaneProps = Omit<
   ReactPierSidePaneProps,
-  'tabs' | 'headerExtras' | 'onFocusCapture' | 'onPointerDownCapture'
+  'tabs' | 'headerExtras' | 'drawerLauncher' | 'onFocusCapture' | 'onPointerDownCapture'
 > & {
   tabs?: readonly PierSidePaneTabItem[];
 };
@@ -49,6 +49,7 @@ export type PierSidePaneSlots = {
   tab?: (context: { tab: PierSidePaneTabItem; isActive: boolean }) => VNodeChild;
   actions?: (context: { tab: PierSidePaneTabItem }) => VNodeChild;
   headerExtras?: () => VNodeChild;
+  drawerLauncher?: () => VNodeChild;
 };
 
 const SidePaneView = wrapReactComponent(ReactPierSidePane);
@@ -64,6 +65,7 @@ export const PierSidePane = defineComponent({
     onSelectTab: Function as PropType<PierSidePaneProps['onSelectTab']>,
     onCloseTab: Function as PropType<PierSidePaneProps['onCloseTab']>,
     onClose: Function as PropType<PierSidePaneProps['onClose']>,
+    onDrawerOpenChange: Function as PropType<PierSidePaneProps['onDrawerOpenChange']>,
     maximized: { type: Boolean, default: undefined },
     onMaximizedChange: Function as PropType<PierSidePaneProps['onMaximizedChange']>,
     storageKey: {
@@ -130,6 +132,8 @@ export const PierSidePane = defineComponent({
         ariaLabel: props.ariaLabel,
         className: props.className,
         headerExtras: slots.headerExtras ? slotNode(() => slots.headerExtras!()) : undefined,
+        drawerLauncher: slots.drawerLauncher ? slotNode(() => slots.drawerLauncher!()) : undefined,
+        onDrawerOpenChange: props.onDrawerOpenChange,
       } satisfies ReactPierSidePaneProps);
   },
 });

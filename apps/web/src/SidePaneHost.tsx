@@ -5,6 +5,7 @@ import {
   PierArtifactPreview,
   PierSidePane,
   PierToolsMenu,
+  PierToolsMenuGrid,
   PierPluginSidePaneTab as PluginSidePaneTabMount,
   classifyFileLinkIcon,
   type ArtifactViewMode,
@@ -81,6 +82,7 @@ export function PluginSidePaneTriggers({
       session={session}
       locale={locale}
       theme={theme}
+      presentation="auto"
       activeTabId={activeTabId?.replace(/^plugin:/, '')}
       openTabIds={openEntries?.flatMap((entry) =>
         entry.kind === 'plugin' ? [entry.pluginTabKey] : [],
@@ -107,6 +109,7 @@ export function SidePaneHost({
   onOpenInConsole,
   onActivatePane,
   renderSessionPane,
+  onDrawerOpenChange,
 }: {
   open: boolean;
   entries: readonly SidePaneEntry[];
@@ -132,6 +135,7 @@ export function SidePaneHost({
   onOpenInConsole(sessionId: string): void;
   onActivatePane(): void;
   renderSessionPane(sessionId: string, isActive: boolean): ReactNode;
+  onDrawerOpenChange?: (open: boolean) => void;
 }) {
   const isEn = locale === 'en';
   const plugins = usePlugins();
@@ -289,6 +293,20 @@ export function SidePaneHost({
     }
   }
 
+  const pluginOpenTabIds = entries.flatMap((entry) =>
+    entry.kind === 'plugin' ? [entry.pluginTabKey] : [],
+  );
+  const activePluginKey = activeTabId.replace(/^plugin:/, '');
+  const drawerLauncher = (
+    <PierToolsMenuGrid
+      session={currentSession}
+      locale={locale}
+      theme={theme}
+      activeTabId={activePluginKey || undefined}
+      openTabIds={pluginOpenTabIds}
+    />
+  );
+
   return (
     <PierSidePane
       open={open && tabs.length > 0}
@@ -303,6 +321,8 @@ export function SidePaneHost({
       minWidth={340}
       minMainWidth={460}
       ariaLabel={isEn ? 'Side Workbench' : '右侧工作台'}
+      drawerLauncher={drawerLauncher}
+      onDrawerOpenChange={onDrawerOpenChange}
       onFocusCapture={onActivatePane}
       onPointerDownCapture={onActivatePane}
     />

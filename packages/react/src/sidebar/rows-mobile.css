@@ -27,3 +27,27 @@
     }
   }
 }
+
+/* Coarse pointers: keep the compact 28px visuals but expand the hit area to
+   44x44 via ::before, and give rows a 56px minimum height. */
+@media (pointer: coarse) {
+  :where([data-pier-sidebar]) .session-item .session-row {
+    min-height: 56px;
+  }
+  :where([data-pier-sidebar]) .session-menu-btn,
+  :where([data-pier-sidebar]) .session-dismiss-btn,
+  :where([data-pier-sidebar]) .session-quick-action-btn {
+    position: relative;
+  }
+  :where([data-pier-sidebar]) .session-menu-btn::before,
+  :where([data-pier-sidebar]) .session-dismiss-btn::before,
+  :where([data-pier-sidebar]) .session-quick-action-btn::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+}

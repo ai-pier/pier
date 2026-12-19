@@ -122,3 +122,94 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Sheet presentation: 3-column grid with 72px touch cells. */
+.pier-sp-tools-sheet .pier-sp-tools-sheet-meta {
+  padding: 0 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted, var(--pier-muted));
+}
+
+.pier-sp-tools-sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 8px;
+}
+
+.pier-sp-tools-grid-cell {
+  position: relative;
+  min-height: 72px;
+  padding: 10px 6px 8px;
+  border: 1px solid var(--border-subtle, var(--pier-border));
+  border-radius: 14px;
+  background: var(--bg-subtle, var(--pier-subtle-fill));
+  color: var(--ink-secondary, var(--pier-text-secondary));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.pier-sp-tools-grid-cell:hover {
+  background: var(--bg-hover, var(--pier-surface-elevated));
+  border-color: var(--border-default, var(--pier-border-strong));
+  color: var(--ink-primary, var(--pier-text));
+}
+
+.pier-sp-tools-grid-cell.is-active {
+  background: var(--bg-active, var(--pier-subtle-fill));
+  border-color: var(--border-strong, var(--pier-border-strong));
+  color: var(--ink-primary, var(--pier-text));
+}
+
+.pier-sp-tools-grid-cell:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--border-strong, var(--pier-accent));
+}
+
+.pier-sp-tools-grid-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--bg-elevated, var(--pier-surface-elevated));
+  color: var(--ink-secondary, var(--pier-muted));
+}
+
+.pier-sp-tools-grid-cell.is-active .pier-sp-tools-grid-icon {
+  color: var(--ink-primary, var(--pier-text));
+}
+
+.pier-sp-tools-grid-title {
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.25;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-sp-tools-grid-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  box-shadow: 0 0 0 2px var(--bg-subtle, var(--pier-surface));
+}
+
+@media (pointer: coarse) {
+  .pier-sp-tools-grid-cell {
+    min-height: 76px;
+  }
+}

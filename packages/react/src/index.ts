@@ -162,7 +162,13 @@ export {
   type PierPluginHostProps,
   type PierPluginSlotProps,
 } from './PierPluginHost.tsx';
-export { PierToolsMenu, type PierToolsMenuProps } from './PierToolsMenu.tsx';
+export {
+  PierToolsMenu,
+  PierToolsMenuGrid,
+  type PierToolsMenuProps,
+  type PierToolsMenuGridProps,
+  type PierToolsPresentation,
+} from './PierToolsMenu.tsx';
 export { PierSheet, type PierSheetProps, type PierSheetSnap } from './PierSheet.tsx';
 export { PierSidePane, PierPluginSidePaneTab, type PierSidePaneProps } from './PluginSidePane.tsx';
 export { PierSessionSidebar } from './sidebar/PierSessionSidebar.tsx';

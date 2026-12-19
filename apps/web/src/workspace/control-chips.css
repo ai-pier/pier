@@ -115,3 +115,21 @@
   white-space: nowrap;
   flex-shrink: 0;
 }
+
+/* Coarse pointers: approval / question card controls meet the 44px target. */
+@media (pointer: coarse) {
+  .approval-card .decision-actions button {
+    min-height: 44px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  button.question-option {
+    min-height: 44px;
+  }
+  .question-actions button.btn {
+    min-height: 44px;
+  }
+  button.question-reopen {
+    min-height: 44px;
+  }
+}

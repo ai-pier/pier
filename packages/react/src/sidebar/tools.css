@@ -352,6 +352,13 @@
     }
   }
 
+  @media (pointer: coarse) {
+    .sidebar-filter-btn {
+      width: 44px;
+      height: 44px;
+    }
+  }
+
   .triage-tab span:last-child {
     font-variant-numeric: tabular-nums;
     overflow: hidden;

@@ -226,9 +226,6 @@
     --pier-header-control-height: 26px;
     gap: 2px;
   }
-  .thread-head-actions .thread-action-mesh {
-    display: none;
-  }
   .thread-head .head-menu {
     position: static;
   }

@@ -87,6 +87,7 @@ async function consumer(framework: 'react' | 'vue') {
         const options = {actions, allowPlugins:['files','usage','matters','probe']};
         const params = new URLSearchParams(location.search);
         const theme = params.get('theme');
+        const toolsPresentation = params.get('presentation') || undefined;
         const standalone = params.has('slot');
         const controlled = params.has('active') ? {
           activeTabId:'usage:usage',
@@ -112,6 +113,7 @@ async function consumer(framework: 'react' | 'vue') {
           : h(PierToolsMenu, {
           ...controlled, session, sessionId:session.id, cwd:en ? 'hide' : session.cwd,
           showHeaderActions:true, theme, locale:en ? 'en' : 'zh',
+          ...(toolsPresentation ? { presentation: toolsPresentation } : {}),
         });
         const board = en => {
           if (!en) return null;
@@ -189,17 +191,37 @@ async function checkFilesAndUsage(page: Page) {
   assert.equal(await count.textContent(), '1');
 }
 
-async function checkUsageTab(page: Page) {
+async function checkUsageTab(page: Page, width: number) {
   const pane = page.getByTestId('pier-side-pane');
   await pane.getByTestId('pier-usage-sidepane').waitFor();
-  assert.ok(await pane.getByRole('tab', { name: '用量', exact: true }).isVisible());
-  assert.equal(await pane.getByText('用量', { exact: true }).count(), 1);
+  if (width === 390) {
+    // Drawer chrome replaces the tab strip with a switcher trigger; the closed
+    // switcher sheet still keeps its option in the DOM, so assert on the trigger.
+    const tabTrigger = page.getByTestId('side-pane-tabs-trigger');
+    await tabTrigger.waitFor({ state: 'visible' });
+    assert.ok((await tabTrigger.textContent())?.includes('用量'));
+  } else {
+    assert.ok(await pane.getByRole('tab', { name: '用量', exact: true }).isVisible());
+  }
+  // Closed sheet options retain layout-free boxes; count only rendered titles.
+  const visibleTitleCount = await pane
+    .getByText('用量', { exact: true })
+    .evaluateAll((nodes) => nodes.filter((node) => node.getClientRects().length > 0).length);
+  assert.equal(visibleTitleCount, 1);
   assert.equal(await pane.getByTestId('side-pane-action-bar').count(), 0);
   assert.equal(await pane.locator('.pier-usage-sp-title').count(), 0);
   assert.ok(await pane.getByTestId('usage-open-dashboard-btn').isVisible());
   await pane.getByRole('button', { name: '刷新', exact: true }).click();
   await checkWidth(page);
-  await pane.getByTestId('side-pane-tab-close').click();
+  if (width === 390) {
+    // Drawer chrome: tabs live in the switcher sheet; close via its row action.
+    await page.getByTestId('side-pane-tabs-trigger').click();
+    const tabsSheet = page.getByTestId('side-pane-tabs-sheet');
+    await tabsSheet.waitFor({ state: 'visible' });
+    await tabsSheet.getByTestId('side-pane-tab-option-close').click();
+  } else {
+    await pane.getByTestId('side-pane-tab-close').click();
+  }
   await pane.waitFor({ state: 'detached' });
 }
 
@@ -373,10 +395,18 @@ test(
           assert.equal(await input.inputValue(), 'retained');
           await page.getByTestId('plugin-sidepane-trigger').waitFor();
           assert.equal(await tools.count(), 0);
-          const customBar = page.getByTestId('side-pane-action-bar');
-          await customBar.waitFor();
-          assert.equal(await customBar.getByTestId('side-pane-subtitle').count(), 0);
-          await customBar.getByRole('button', { name: 'Done' }).click();
+          if (width === 390) {
+            // Drawer chrome folds tab action buttons into the actions sheet.
+            await page.getByTestId('side-pane-actions-trigger').click();
+            const actionsSheet = page.getByTestId('side-pane-actions-sheet');
+            await actionsSheet.waitFor({ state: 'visible' });
+            await actionsSheet.getByRole('button', { name: 'Done' }).click();
+          } else {
+            const customBar = page.getByTestId('side-pane-action-bar');
+            await customBar.waitFor();
+            assert.equal(await customBar.getByTestId('side-pane-subtitle').count(), 0);
+            await customBar.getByRole('button', { name: 'Done' }).click();
+          }
           await tools.click();
           await checkWidth(page);
           const items = page.getByRole('menuitem');
@@ -388,7 +418,10 @@ test(
           await pane.getByText('Companion ' + session.id).waitFor();
           assert.equal(await pane.getAttribute('data-mode'), width === 390 ? 'drawer' : 'docked');
           assert.equal(await page.getByTestId('plugin-sidepane-tools-count').textContent(), '1');
-          const close = page.getByTestId('side-pane-close');
+          const close =
+            width === 390
+              ? page.getByTestId('side-pane-back')
+              : page.getByTestId('side-pane-close');
           if (width === 390) await close.click();
           await tools.click();
           await items.filter({ hasText: '文件' }).click();
@@ -424,7 +457,7 @@ test(
           }
           await close.click();
           await badge.click();
-          await checkUsageTab(page);
+          await checkUsageTab(page, width);
           await checkWidth(page);
           await page.evaluate(() => (window as unknown as { unmount(): void }).unmount());
           await page.waitForFunction(
@@ -457,6 +490,39 @@ test(
           t.diagnostic(`${framework} ${theme} ${width}px passed`);
         }
       }
+      // Explicit presentation="sheet": 3-column grid inside the PierSheet dialog.
+      const sheetPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      sheetPage.setDefaultTimeout(6500);
+      const sheetErrors: string[] = [];
+      sheetPage.on('pageerror', (err) => sheetErrors.push(err.message));
+      await sheetPage.goto(
+        `http://127.0.0.1:${address.port}/?theme=light&presentation=sheet#${hub.masterToken}`,
+      );
+      const sheetTrigger = sheetPage.getByTestId('plugin-sidepane-tools-trigger');
+      await sheetTrigger.waitFor();
+      await sheetTrigger.click();
+      const toolsDialog = sheetPage.getByTestId('plugin-sidepane-tools-menu');
+      await toolsDialog.waitFor({ state: 'visible' });
+      const grid = toolsDialog.getByTestId('plugin-sidepane-tools-grid');
+      await grid.waitFor({ state: 'visible' });
+      const gridCells = grid.getByTestId('plugin-sidepane-trigger');
+      // Plugin tabs register asynchronously; the probe Notes tab also flips
+      // visible through its watchVisibility timer, so wait for both anchors.
+      await gridCells.filter({ hasText: '文件' }).first().waitFor({ state: 'visible' });
+      await gridCells.filter({ hasText: 'Notes' }).first().waitFor({ state: 'visible' });
+      assert.ok((await gridCells.count()) >= 2, 'sheet grid lists the visible tools');
+      const columnCount = await grid.evaluate(
+        (el) => getComputedStyle(el).gridTemplateColumns.split(' ').length,
+      );
+      assert.equal(columnCount, 3, 'tools sheet uses a 3-column grid');
+      await gridCells.filter({ hasText: '文件' }).first().click();
+      const sheetPane = sheetPage.getByTestId('pier-side-pane');
+      await sheetPane.waitFor();
+      assert.equal(await sheetPane.getAttribute('data-mode'), 'drawer');
+      await sheetPage.getByTestId('files-tree-file-quote.txt').waitFor();
+      assert.deepEqual(sheetErrors, [], framework + ' sheet errors: ' + sheetErrors.join(','));
+      await sheetPage.close();
+      t.diagnostic(`${framework} presentation=sheet 390px passed`);
     }
     const web = await createHub('web');
     t.after(() => web.close());
@@ -478,7 +544,7 @@ test(
           await page.getByTestId('side-pane-close').click();
         }
         await page.getByTestId('pier-usage-badge').click();
-        await checkUsageTab(page);
+        await checkUsageTab(page, width);
         await page.getByTestId('pier-usage-badge').click();
         await page.getByTestId('usage-open-dashboard-btn').click();
         await page.getByRole('heading', { name: '多通道 Token 用量看板' }).waitFor();

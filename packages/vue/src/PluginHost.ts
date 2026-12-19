@@ -161,6 +161,7 @@ export const PierToolsMenu = defineComponent({
     onOpenTab: Function as PropType<PierToolsMenuProps['onOpenTab']>,
     onToggleTab: Function as PropType<PierToolsMenuProps['onToggleTab']>,
     showHeaderActions: Boolean,
+    presentation: String as PropType<PierToolsMenuProps['presentation']>,
   },
   setup(props) {
     const host = useProvidedPluginHost();

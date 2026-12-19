@@ -500,3 +500,10 @@
 .exec-state.is-error {
   color: var(--tone-danger);
 }
+
+/* Coarse pointers: execution trigger reaches the 44px touch target. */
+@media (pointer: coarse) {
+  button.exec-trigger {
+    min-height: 44px;
+  }
+}

@@ -1,5 +1,6 @@
 import { SidePaneTabs } from './SidePaneTabs.tsx';
-import { SidePaneBackButton, SidePaneWindowControls } from './SidePaneWindowControls.tsx';
+import { SidePaneWindowControls } from './SidePaneWindowControls.tsx';
+import { SidePaneDrawerChrome } from './SidePaneDrawerChrome.tsx';
 import {
   useCallback,
   useEffect,
@@ -78,6 +79,8 @@ export interface SidePaneFrameProps {
   ariaLabel?: string;
   /** Optional extra controls rendered in Row 1 between tabs and window controls. */
   headerExtras?: ReactNode;
+  drawerLauncher?: ReactNode;
+  onDrawerOpenChange?: (open: boolean) => void;
   className?: string;
   onFocusCapture?: FocusEventHandler<HTMLElement>;
   onPointerDownCapture?: PointerEventHandler<HTMLElement>;
@@ -141,6 +144,8 @@ export function SidePaneFrame({
   dockBreakpoint = 1024,
   ariaLabel,
   headerExtras,
+  drawerLauncher,
+  onDrawerOpenChange,
   className,
   onFocusCapture,
   onPointerDownCapture,
@@ -234,7 +239,9 @@ export function SidePaneFrame({
   const baseWidth =
     preferredWidth ??
     (defaultWidth <= 1 ? (parentWidth > 0 ? parentWidth * defaultWidth : 460) : defaultWidth);
-  const effectiveWidth = clampPaneWidth(baseWidth, parentWidth, minWidth, minMainWidth);
+  const clampWidth = (desired: number) =>
+    clampPaneWidth(desired, parentWidth, minWidth, minMainWidth);
+  const effectiveWidth = clampWidth(baseWidth);
 
   const handleResizePointerDown: PointerEventHandler<HTMLDivElement> = (event) => {
     if (!isDocked || maximized || event.button !== 0) return;
@@ -251,12 +258,7 @@ export function SidePaneFrame({
   const handleResizePointerMove: PointerEventHandler<HTMLDivElement> = (event) => {
     const drag = dragRef.current;
     if (!drag) return;
-    const next = clampPaneWidth(
-      drag.startWidth - (event.clientX - drag.startX),
-      parentWidth,
-      minWidth,
-      minMainWidth,
-    );
+    const next = clampWidth(drag.startWidth - (event.clientX - drag.startX));
     drag.currentWidth = next;
     setPreferredWidth(next);
   };
@@ -274,17 +276,17 @@ export function SidePaneFrame({
   const isMonoSubtitle = activeTab.subtitleMono ?? looksLikePath(subtitle);
   const hasActions = Boolean(activeTab.actions || activeTab.actionButtons?.length);
   const label = ariaLabel || (isEn ? 'Side Workbench' : '右侧工作台');
+  const paneCls =
+    'pier-side-pane' +
+    (isDocked ? ' is-docked' : ' is-drawer') +
+    (isDocked && maximized ? ' is-maximized' : '') +
+    (resizing ? ' is-resizing' : '') +
+    (className ? ' ' + className : '');
 
   const paneContent = (
     <aside
       ref={paneRef}
-      className={
-        'pier-side-pane' +
-        (isDocked ? ' is-docked' : ' is-drawer') +
-        (isDocked && maximized ? ' is-maximized' : '') +
-        (resizing ? ' is-resizing' : '') +
-        (className ? ' ' + className : '')
-      }
+      className={paneCls}
       role={isDocked ? 'complementary' : 'dialog'}
       aria-modal={isDocked ? undefined : true}
       aria-label={label}
@@ -316,12 +318,7 @@ export function SidePaneFrame({
             if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
             event.preventDefault();
             const delta = event.key === 'ArrowLeft' ? 32 : -32;
-            const next = clampPaneWidth(
-              effectiveWidth + delta,
-              parentWidth,
-              minWidth,
-              minMainWidth,
-            );
+            const next = clampWidth(effectiveWidth + delta);
             setPreferredWidth(next);
             writeStoredWidth(storageKey, next);
           }}
@@ -329,30 +326,41 @@ export function SidePaneFrame({
       )}
 
       <header className="pier-sp-chrome">
-        {/* Row 1: Multi-Tab Strip + Maximize / Close */}
-        <div className="pier-sp-row1">
-          {!isDocked && <SidePaneBackButton isEn={isEn} onClose={onClose} />}
-
-          <SidePaneTabs
+        {isDocked ? (
+          /* Row 1: Multi-Tab Strip + Maximize / Close (docked only; drawer uses Chrome). */
+          <div className="pier-sp-row1">
+            <SidePaneTabs
+              tabs={tabs}
+              activeTabId={activeTab.id}
+              onSelectTab={onSelectTab}
+              onCloseTab={onCloseTab}
+              isEn={isEn}
+            />
+            {headerExtras && <div className="pier-sp-header-extras">{headerExtras}</div>}
+            <SidePaneWindowControls
+              isEn={isEn}
+              isDocked={isDocked}
+              maximized={maximized}
+              onToggleMaximized={() => setMaximized(!maximized)}
+              onClose={onClose}
+            />
+          </div>
+        ) : (
+          <SidePaneDrawerChrome
             tabs={tabs}
-            activeTabId={activeTab.id}
+            activeTab={activeTab}
+            isEn={isEn}
+            locale={locale}
+            theme={theme}
             onSelectTab={onSelectTab}
             onCloseTab={onCloseTab}
-            isEn={isEn}
+            onBack={onClose}
+            drawerLauncher={drawerLauncher}
+            onDrawerOpenChange={onDrawerOpenChange}
           />
+        )}
 
-          {headerExtras && <div className="pier-sp-header-extras">{headerExtras}</div>}
-
-          <SidePaneWindowControls
-            isEn={isEn}
-            isDocked={isDocked}
-            maximized={maximized}
-            onToggleMaximized={() => setMaximized(!maximized)}
-            onClose={onClose}
-          />
-        </div>
-
-        {(showSubtitle || hasActions) && (
+        {((isDocked && (showSubtitle || hasActions)) || (!isDocked && showSubtitle)) && (
           <div className="pier-sp-row2" data-testid="side-pane-action-bar">
             {showSubtitle && (
               <span
@@ -363,7 +371,7 @@ export function SidePaneFrame({
                 {subtitle}
               </span>
             )}
-            {hasActions && (
+            {isDocked && hasActions && (
               <div className="pier-sp-actions" style={{ marginInlineStart: 'auto' }}>
                 {activeTab.actions}
                 {activeTab.actionButtons?.map((action) => (
@@ -417,9 +425,7 @@ export function SidePaneFrame({
         data-pier-theme={theme}
         data-testid="side-pane-backdrop"
         role="presentation"
-        onClick={(event) => {
-          if (event.target === event.currentTarget) onClose();
-        }}
+        onClick={(event) => event.target === event.currentTarget && onClose()}
       >
         {paneContent}
       </div>

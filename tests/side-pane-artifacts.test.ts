@@ -523,14 +523,75 @@ export function register(host) {
       'true',
     );
 
-    // 10. Narrow / mobile viewport degrades automatically to slide-over drawer with Back button
+    // 10. Narrow / mobile viewport degrades automatically to slide-over drawer with chrome
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForFunction(
       () =>
         document.querySelector('[data-testid="pier-side-pane"]')?.getAttribute('data-mode') ===
         'drawer',
     );
+    const chrome = sidePane.getByTestId('side-pane-drawer-chrome');
+    await chrome.waitFor();
     assert.ok(await sidePane.getByTestId('side-pane-back').isVisible());
+    const tabsTrigger = sidePane.getByTestId('side-pane-tabs-trigger');
+    await tabsTrigger.waitFor();
+    const tabTriggerBox = await tabsTrigger.boundingBox();
+    assert.ok(tabTriggerBox && tabTriggerBox.height >= 44, 'drawer tab trigger meets 44px');
+
+    // 10a. Current-tab actions fold into the ⋯ sheet (peer session tab owns an action node).
+    const actionsTrigger = sidePane.getByTestId('side-pane-actions-trigger');
+    await actionsTrigger.waitFor();
+    assert.ok((await actionsTrigger.boundingBox())!.width >= 44);
+    await actionsTrigger.click();
+    const actionsSheet = page.getByTestId('side-pane-actions-sheet');
+    await actionsSheet.waitFor({ state: 'visible' });
+    assert.ok(await actionsSheet.getByTestId('side-pane-open-in-console').isVisible());
+    await actionsSheet.getByTestId('pier-sheet-close').click();
+    await actionsSheet.waitFor({ state: 'hidden' });
+
+    // 10b. Two-step tab switch: tab-name trigger -> switcher sheet -> option.
+    await tabsTrigger.click();
+    const tabsSheet = page.getByTestId('side-pane-tabs-sheet');
+    await tabsSheet.waitFor({ state: 'visible' });
+    const tabOptions = tabsSheet.getByTestId('side-pane-tab-option');
+    assert.ok((await tabOptions.count()) >= 3, 'drawer switcher lists every open tab');
+    await tabOptions.filter({ hasText: 'design-plan.md' }).click();
+    await tabsSheet.waitFor({ state: 'hidden' });
+    assert.ok(
+      (await tabsTrigger.locator('.pier-sp-drawer-tab-name').textContent())?.includes(
+        'design-plan.md',
+      ),
+    );
+    // Section 3 left this artifact in Source mode; the drawer folds its view
+    // toggle into the actions sheet, so return to Preview before asserting.
+    await sidePane.getByTestId('side-pane-actions-trigger').click();
+    const planActionsSheet = page.getByTestId('side-pane-actions-sheet');
+    await planActionsSheet.waitFor({ state: 'visible' });
+    await planActionsSheet.getByTestId('artifact-mode-preview').click();
+    await planActionsSheet.waitFor({ state: 'hidden' });
+    await sidePane.getByRole('heading', { name: 'Architecture Plan' }).waitFor();
+
+    // 10c. Two-step in-drawer tool launch: close Live Notes from the switcher,
+    // then reopen it from the embedded 3-column tool grid in the same sheet.
+    await tabsTrigger.click();
+    await tabsSheet.waitFor({ state: 'visible' });
+    const liveNotesClose = tabsSheet.locator(
+      '[data-testid="side-pane-tab-option-close"][data-tab-id="plugin:sidepane-demo:live-notes"]',
+    );
+    await liveNotesClose.waitFor();
+    await liveNotesClose.click();
+    const launcherGrid = tabsSheet.getByTestId('plugin-sidepane-tools-grid');
+    await launcherGrid.waitFor({ state: 'visible' });
+    await launcherGrid
+      .getByTestId('plugin-sidepane-trigger')
+      .filter({ hasText: 'Live Notes' })
+      .click();
+    await tabsSheet.waitFor({ state: 'hidden' });
+    const restoredMeta = sidePane.getByTestId('plugin-tab-meta');
+    await restoredMeta.waitFor();
+    assert.ok((await restoredMeta.textContent())?.includes(mainSessionId));
+
+    // Back dismisses the whole drawer.
     await sidePane.getByTestId('side-pane-back').click();
     await sidePane.waitFor({ state: 'detached' });
 

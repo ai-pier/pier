@@ -45,3 +45,165 @@
     border-left: 0;
   }
 }
+
+/* Drawer-only 44px chrome: back / tabs switcher / tab actions. */
+:where([data-pier-ui]) .pier-sp-drawer-chrome {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 44px;
+  padding: 0 6px;
+  background: var(--sp-chrome-bg);
+}
+:where([data-pier-ui]) .pier-sp-drawer-back,
+:where([data-pier-ui]) .pier-sp-drawer-actions-trigger,
+:where([data-pier-ui]) .pier-sp-drawer-close,
+:where([data-pier-ui]) .pier-sp-drawer-tab-trigger,
+:where([data-pier-ui]) .pier-sp-drawer-tab-close,
+:where([data-pier-ui]) .pier-sp-drawer-tab-option,
+:where([data-pier-ui]) .pier-sp-drawer-action-row {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+:where([data-pier-ui]) .pier-sp-drawer-back,
+:where([data-pier-ui]) .pier-sp-drawer-actions-trigger,
+:where([data-pier-ui]) .pier-sp-drawer-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 10px;
+  color: var(--sp-ink-secondary);
+}
+:where([data-pier-ui]) .pier-sp-drawer-back:hover,
+:where([data-pier-ui]) .pier-sp-drawer-actions-trigger:hover,
+:where([data-pier-ui]) .pier-sp-drawer-close:hover,
+:where([data-pier-ui]) .pier-sp-drawer-tab-trigger:hover {
+  background: var(--sp-subtle);
+  color: var(--sp-ink);
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-trigger {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 44px;
+  padding: 0 8px;
+  border-radius: 10px;
+  color: var(--sp-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-name,
+:where([data-pier-ui]) .pier-sp-drawer-tab-option-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:where([data-pier-ui]) .pier-sp-drawer-caret {
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-list,
+:where([data-pier-ui]) .pier-sp-drawer-actions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 12px;
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-row.is-active {
+  background: var(--sp-subtle);
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-option {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  color: var(--sp-ink);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: start;
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-row.is-active .pier-sp-drawer-tab-option {
+  font-weight: 650;
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 12px;
+  color: var(--sp-muted);
+}
+:where([data-pier-ui]) .pier-sp-drawer-tab-close:hover {
+  background: var(--sp-bg);
+  color: var(--sp-ink);
+}
+:where([data-pier-ui]) .pier-sp-drawer-launcher {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--sp-border-subtle);
+}
+:where([data-pier-ui]) .pier-sp-drawer-action-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  color: var(--sp-ink);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: start;
+}
+:where([data-pier-ui]) .pier-sp-drawer-action-row:hover:not(:disabled) {
+  background: var(--sp-subtle);
+}
+:where([data-pier-ui]) .pier-sp-drawer-action-row:disabled {
+  opacity: 0.55;
+}
+:where([data-pier-ui]) .pier-sp-drawer-actions-node {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+:where([data-pier-ui]) .pier-sp-drawer-actions-node .pier-sp-seg {
+  width: 100%;
+}
+:where([data-pier-ui]) .pier-sp-drawer-actions-node .pier-sp-seg button {
+  flex: 1;
+  min-height: 44px;
+  font-size: 13px;
+}
+:where([data-pier-ui]) .pier-sp-drawer-actions-node .pier-sp-action-btn {
+  width: 100%;
+  min-height: 44px;
+  font-size: 13px;
+}
+@media (pointer: coarse), (max-width: 760px) {
+  :where([data-pier-ui]) .pier-sp-drawer-chrome {
+    padding-top: max(2px, env(safe-area-inset-top));
+  }
+  :where([data-pier-ui]) .pier-side-pane.is-drawer .pier-sp-body {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}

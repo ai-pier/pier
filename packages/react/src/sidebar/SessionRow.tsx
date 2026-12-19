@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   agentName,
@@ -85,6 +85,17 @@ function SessionRowImpl({
     renderSessionExtra,
   } = props;
   const { openRowMenu, setOpenRowMenu, openSessionMenuAt } = menu;
+  const lpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lpOrigin = useRef<{ x: number; y: number } | null>(null);
+  const lpStop = useRef<(() => void) | null>(null);
+  const lpFired = useRef(false);
+  useEffect(
+    () => () => {
+      if (lpTimer.current) clearTimeout(lpTimer.current);
+      lpStop.current?.();
+    },
+    [],
+  );
   const isEn = locale === 'en';
   const s = rowOptions.session;
   function attentionReasonTooltip(
@@ -223,6 +234,32 @@ function SessionRowImpl({
   const hasWaiting = !!s.activity.waiting && s.activity.waiting.length > 0;
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
+  const onRowPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+    if (!hasMenu || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    lpFired.current = false;
+    lpOrigin.current = { x: event.clientX, y: event.clientY };
+    const stop = () => {
+      if (lpTimer.current) clearTimeout(lpTimer.current);
+      lpTimer.current = null;
+      lpOrigin.current = null;
+      window.removeEventListener('scroll', stop, true);
+      lpStop.current = null;
+    };
+    lpStop.current = stop;
+    window.addEventListener('scroll', stop, true);
+    lpTimer.current = setTimeout(() => {
+      stop();
+      lpFired.current = true;
+      openSessionMenuAt(s.id, menuItems, event.clientX, event.clientY);
+    }, 500);
+  };
+  const onRowPointerMove = (event: PointerEvent<HTMLButtonElement>) => {
+    const origin = lpOrigin.current;
+    if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 8)
+      lpStop.current?.();
+  };
+  const cancelRowPress = () => lpStop.current?.();
+
   const indent = Math.min(rowOptions.indent ?? 0, 4);
   const className =
     'session-item' +
@@ -247,7 +284,16 @@ function SessionRowImpl({
         title={rowTooltip}
         data-testid="session-row"
         data-session-id={s.id}
-        onClick={() => onPick(s.id)}
+        onClick={(event) => {
+          if (!lpFired.current) return onPick(s.id);
+          lpFired.current = false;
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        onPointerDown={onRowPointerDown}
+        onPointerMove={onRowPointerMove}
+        onPointerUp={cancelRowPress}
+        onPointerCancel={cancelRowPress}
         onContextMenu={(event) => {
           if (!hasMenu) return;
           event.preventDefault();
