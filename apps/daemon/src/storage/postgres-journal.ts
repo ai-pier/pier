@@ -33,6 +33,7 @@ import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import {
   JournalLeaseOwner,
+  releaseJournalSendLease,
   renewJournalSendLease,
   type JournalLeaseOptions,
 } from './postgres-journal-lease.ts';
@@ -411,23 +412,24 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   }
 
   private async settleUnowned(session: string, executor: SqlExecutor): Promise<void> {
-    // Only lease-less legacy rows or rows whose owner lease has expired are reclaimable.
-    // A live peer keeps renewing its lease, so its in-flight operation is never stolen.
+    // Reclaimable when legacy/lease-less, lease expired, or owned by this same instance
+    // (whose local activeSessionLocks / isActive probe is authoritative); live peers stay protected.
     const now = Date.now();
+    const owner = this.leaseOwner.instanceId;
     const pending = await executor.query<{ id: string }>(
       `SELECT id FROM ${this.tables.sends}
         WHERE session = $1 AND state = 'submitted'
-          AND (owner_instance_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < $2)`,
-      [session, now],
+          AND (owner_instance_id IS NULL OR owner_instance_id = $3 OR lease_expires_at IS NULL OR lease_expires_at < $2)`,
+      [session, now, owner],
     );
     for (const { id } of pending.rows) {
       if (this.isActive?.(id)) continue;
       const update = await executor.query(
         `UPDATE ${this.tables.sends} SET state = 'unknown', result = $1
          WHERE id = $2 AND state = 'submitted'
-           AND (owner_instance_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < $3)
+           AND (owner_instance_id IS NULL OR owner_instance_id = $4 OR lease_expires_at IS NULL OR lease_expires_at < $3)
          RETURNING id`,
-        [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id, now],
+        [JSON.stringify(UNCONFIRMED_DELIVERY_ERROR), id, now, owner],
       );
       if (!update.rows.length) continue;
       journalOperationChannel.publish({
@@ -472,6 +474,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
     this.activeSessionLocks.add(session);
     let heartbeat: { stop(): void } | undefined;
+    let ownsLease = false;
     try {
       const claimed = await this.runner.transaction(async (tx) => {
         await this.lockSendSessionInTx(session, tx);
@@ -508,15 +511,18 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         return (await this.recall(id, session, digest))!;
       }
 
+      ownsLease = true;
       heartbeat = this.leaseOwner.startHeartbeat(
         () => renewJournalSendLease(this.runner, this.tables.sends, this.leaseOwner, id),
         (error) => this.leaseErrors.push(error),
       );
-      // Execute `send()` outside any DB transaction/checked-out client so slow agent RPCs
-      // never starve the PostgreSQL connection pool.
       return await deliverClaimedOperation(this, id, send, scope);
     } finally {
       heartbeat?.stop();
+      if (ownsLease)
+        await releaseJournalSendLease(this.runner, this.tables.sends, this.leaseOwner, id).catch(
+          (error) => this.leaseErrors.push(error),
+        );
       this.activeSessionLocks.delete(session);
     }
   }

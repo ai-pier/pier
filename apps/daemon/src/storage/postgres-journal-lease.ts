@@ -92,3 +92,23 @@ export async function renewJournalSendLease(
     [owner.expiresAt(), requestId, owner.instanceId],
   );
 }
+
+/**
+ * Release this replica's lease when `dispatch()` exits cleanly while the row remains
+ * `submitted` (for example after `BrokerDetachedError` hands execution off to the detached
+ * broker). Clearing ownership lets a restarted replica immediately defer to its local
+ * `isActive` probe instead of waiting for a stale lease to expire.
+ */
+export async function releaseJournalSendLease(
+  executor: SqlExecutor,
+  sendsTable: string,
+  owner: JournalLeaseOwner,
+  requestId: string,
+): Promise<void> {
+  await executor.query(
+    `UPDATE ${sendsTable}
+        SET owner_instance_id = NULL, lease_expires_at = NULL
+      WHERE id = $1 AND state = 'submitted' AND owner_instance_id = $2`,
+    [requestId, owner.instanceId],
+  );
+}
