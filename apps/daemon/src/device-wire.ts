@@ -7,6 +7,10 @@ import {
   historyLimits,
   nativeIdPattern,
   sessionVisibilities,
+  WAIT_ITEMS_MAX,
+  WAIT_LABEL_MAX_LENGTH,
+  normalizeWaiting,
+  type ActivityWaitItem,
 } from '@ai-pier/core';
 import {
   pluginIdPattern,
@@ -102,7 +106,7 @@ export const latestPlanSchema = z.object({
 const focusSchema = z.object({ text: z.string().min(1), since: z.string().optional() });
 const waitItemSchema = z.object({
   kind: z.enum(['subagent', 'task', 'timer', 'thread']),
-  label: z.string().max(200).optional(),
+  label: z.string().max(WAIT_LABEL_MAX_LENGTH).optional(),
   count: z.number().int().positive().max(10000).optional(),
   since: z.string().max(100).optional(),
   id: z.string().max(256).optional(),
@@ -119,7 +123,7 @@ const activitySchema = z.object({
   ]),
   since: z.string().optional(),
   focus: focusSchema.optional(),
-  waiting: z.array(waitItemSchema).max(200).optional(),
+  waiting: z.array(waitItemSchema).max(WAIT_ITEMS_MAX).optional(),
 });
 export const historyPageSchema = z.object({
   latestPlan: latestPlanSchema.optional(),
@@ -280,6 +284,21 @@ export const eventBatchSchema = z
       .max(128),
   })
   .strict();
+
+/**
+ * Project an activity fact through the core waiting normalizer before it crosses
+ * the device wire. This is the producer-side enforcement of `waitItemSchema`:
+ * native labels and array length are clamped so one oversized wait label cannot
+ * make the hub reject a whole list/event batch and close the link with 1008.
+ * Every other activity field is preserved untouched.
+ */
+export function normalizeWireActivity<
+  A extends { waiting?: readonly ActivityWaitItem[] | null } | undefined,
+>(activity: A): A {
+  if (!activity) return activity;
+  return { ...activity, waiting: normalizeWaiting(activity.waiting) } as A;
+}
+
 export function hubOrigin(value: string) {
   const raw = value.trim();
   let url: URL;

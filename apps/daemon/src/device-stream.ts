@@ -174,8 +174,27 @@ export class WebSocketDeviceStream implements PierDeviceStream {
   private _closed = false;
   private closeInfo?: PierDeviceStreamCloseInfo;
 
-  private readonly pendingInbound: InboundItem[] = [];
-  private pendingInboundBytes = 0;
+  // Data and control frames use independent FIFO queues so an unread control
+  // frame cannot head-of-line-block data delivery. The byte budget is the sum of
+  // both queues, keeping total inbound memory strictly bounded.
+  private readonly pendingData: InboundItem[] = [];
+  private readonly pendingControl: InboundItem[] = [];
+  private pendingDataBytes = 0;
+  private pendingControlBytes = 0;
+  private get pendingInboundBytes(): number {
+    return this.pendingDataBytes + this.pendingControlBytes;
+  }
+  private pendingQueue(kind: InboundItem['kind']): InboundItem[] {
+    return kind === 'data' ? this.pendingData : this.pendingControl;
+  }
+  private addPendingBytes(kind: InboundItem['kind'], bytes: number) {
+    if (kind === 'data') this.pendingDataBytes += bytes;
+    else this.pendingControlBytes += bytes;
+  }
+  private subtractPendingBytes(kind: InboundItem['kind'], bytes: number) {
+    if (kind === 'data') this.pendingDataBytes = Math.max(0, this.pendingDataBytes - bytes);
+    else this.pendingControlBytes = Math.max(0, this.pendingControlBytes - bytes);
+  }
 
   private readonly dataListeners = new Set<(data: PierStreamData) => void>();
   private readonly controlListeners = new Set<(message: PierStreamControlMessage) => void>();
@@ -299,7 +318,7 @@ export class WebSocketDeviceStream implements PierDeviceStream {
 
   onData(listener: (data: PierStreamData) => void): () => void {
     this.dataListeners.add(listener);
-    if (!this._closed && !this.localPaused && this.pendingInbound.length > 0) {
+    if (!this._closed && !this.localPaused && this.pendingData.length > 0) {
       queueMicrotask(() => this.drainInbound());
     }
     return () => {
@@ -309,7 +328,7 @@ export class WebSocketDeviceStream implements PierDeviceStream {
 
   onControl(listener: (message: PierStreamControlMessage) => void): () => void {
     this.controlListeners.add(listener);
-    if (!this._closed && !this.localPaused && this.pendingInbound.length > 0) {
+    if (!this._closed && !this.localPaused && this.pendingControl.length > 0) {
       queueMicrotask(() => this.drainInbound());
     }
     return () => {
@@ -525,12 +544,13 @@ export class WebSocketDeviceStream implements PierDeviceStream {
   private enqueueOrDeliverInbound(item: InboundItem) {
     const hasListener =
       item.kind === 'data' ? this.dataListeners.size > 0 : this.controlListeners.size > 0;
-    if (!this.localPaused && this.pendingInbound.length === 0 && hasListener) {
+    const queue = this.pendingQueue(item.kind);
+    if (!this.localPaused && queue.length === 0 && hasListener) {
       this.deliverInbound(item);
       return;
     }
-    this.pendingInbound.push(item);
-    this.pendingInboundBytes += item.bytes;
+    queue.push(item);
+    this.addPendingBytes(item.kind, item.bytes);
     if (this.pendingInboundBytes >= this.maxBufferedBytes && !this.autoPausedInbound) {
       this.autoPausedInbound = true;
       this.sendFlowSignal(true);
@@ -542,14 +562,8 @@ export class WebSocketDeviceStream implements PierDeviceStream {
   }
 
   private drainInbound() {
-    while (!this._closed && !this.localPaused && this.pendingInbound.length > 0) {
-      const head = this.pendingInbound[0];
-      if (head.kind === 'data' && this.dataListeners.size === 0) break;
-      if (head.kind === 'control' && this.controlListeners.size === 0) break;
-      this.pendingInbound.shift();
-      this.pendingInboundBytes = Math.max(0, this.pendingInboundBytes - head.bytes);
-      this.deliverInbound(head);
-    }
+    this.drainPendingQueue('data');
+    this.drainPendingQueue('control');
     if (
       !this._closed &&
       this.autoPausedInbound &&
@@ -559,6 +573,16 @@ export class WebSocketDeviceStream implements PierDeviceStream {
       this.autoPausedInbound = false;
       this.resumeUnderlyingSocket();
       this.sendFlowSignal(false);
+    }
+  }
+
+  private drainPendingQueue(kind: InboundItem['kind']) {
+    const queue = this.pendingQueue(kind);
+    const listeners = kind === 'data' ? this.dataListeners : this.controlListeners;
+    while (!this._closed && !this.localPaused && queue.length > 0 && listeners.size > 0) {
+      const head = queue.shift()!;
+      this.subtractPendingBytes(kind, head.bytes);
+      this.deliverInbound(head);
     }
   }
 
@@ -635,8 +659,10 @@ export class WebSocketDeviceStream implements PierDeviceStream {
     this.outboundQueue.length = 0;
     this.queuedBytes = 0;
     this.inFlightBytes = 0;
-    this.pendingInbound.length = 0;
-    this.pendingInboundBytes = 0;
+    this.pendingData.length = 0;
+    this.pendingControl.length = 0;
+    this.pendingDataBytes = 0;
+    this.pendingControlBytes = 0;
     const closedErr = new PierError('stream_closed', info.reason || '数据流已关闭。', 410);
     for (const waiter of [...this.drainWaiters]) {
       this.drainWaiters.delete(waiter);
@@ -684,8 +710,27 @@ class LocalMemoryStreamEndpoint implements PierDeviceStream {
   private _closed = false;
   private closeInfo?: PierDeviceStreamCloseInfo;
 
-  private readonly pendingInbound: InboundItem[] = [];
-  private pendingInboundBytes = 0;
+  // Data and control frames use independent FIFO queues so an unread control
+  // frame cannot head-of-line-block data delivery. The byte budget is the sum of
+  // both queues, keeping total inbound memory strictly bounded.
+  private readonly pendingData: InboundItem[] = [];
+  private readonly pendingControl: InboundItem[] = [];
+  private pendingDataBytes = 0;
+  private pendingControlBytes = 0;
+  private get pendingInboundBytes(): number {
+    return this.pendingDataBytes + this.pendingControlBytes;
+  }
+  private pendingQueue(kind: InboundItem['kind']): InboundItem[] {
+    return kind === 'data' ? this.pendingData : this.pendingControl;
+  }
+  private addPendingBytes(kind: InboundItem['kind'], bytes: number) {
+    if (kind === 'data') this.pendingDataBytes += bytes;
+    else this.pendingControlBytes += bytes;
+  }
+  private subtractPendingBytes(kind: InboundItem['kind'], bytes: number) {
+    if (kind === 'data') this.pendingDataBytes = Math.max(0, this.pendingDataBytes - bytes);
+    else this.pendingControlBytes = Math.max(0, this.pendingControlBytes - bytes);
+  }
 
   private readonly dataListeners = new Set<(data: PierStreamData) => void>();
   private readonly controlListeners = new Set<(message: PierStreamControlMessage) => void>();
@@ -792,7 +837,7 @@ class LocalMemoryStreamEndpoint implements PierDeviceStream {
 
   onData(listener: (data: PierStreamData) => void): () => void {
     this.dataListeners.add(listener);
-    if (!this._closed && !this.localPaused && this.pendingInbound.length > 0) {
+    if (!this._closed && !this.localPaused && this.pendingData.length > 0) {
       queueMicrotask(() => this.drainInbound());
     }
     return () => {
@@ -802,7 +847,7 @@ class LocalMemoryStreamEndpoint implements PierDeviceStream {
 
   onControl(listener: (message: PierStreamControlMessage) => void): () => void {
     this.controlListeners.add(listener);
-    if (!this._closed && !this.localPaused && this.pendingInbound.length > 0) {
+    if (!this._closed && !this.localPaused && this.pendingControl.length > 0) {
       queueMicrotask(() => this.drainInbound());
     }
     return () => {
@@ -908,25 +953,30 @@ class LocalMemoryStreamEndpoint implements PierDeviceStream {
     this.resetIdleTimer();
     const hasListener =
       item.kind === 'data' ? this.dataListeners.size > 0 : this.controlListeners.size > 0;
-    if (!this.localPaused && this.pendingInbound.length === 0 && hasListener) {
+    const queue = this.pendingQueue(item.kind);
+    if (!this.localPaused && queue.length === 0 && hasListener) {
       this.deliverInbound(item);
       return;
     }
-    this.pendingInbound.push(item);
-    this.pendingInboundBytes += item.bytes;
+    queue.push(item);
+    this.addPendingBytes(item.kind, item.bytes);
   }
 
   private drainInbound() {
-    while (!this._closed && !this.localPaused && this.pendingInbound.length > 0) {
-      const head = this.pendingInbound[0];
-      if (head.kind === 'data' && this.dataListeners.size === 0) break;
-      if (head.kind === 'control' && this.controlListeners.size === 0) break;
-      this.pendingInbound.shift();
-      this.pendingInboundBytes = Math.max(0, this.pendingInboundBytes - head.bytes);
-      this.deliverInbound(head);
-    }
+    this.drainPendingQueue('data');
+    this.drainPendingQueue('control');
     if (!this._closed && !this.localPaused && this.pendingInboundBytes <= this.lowWaterBytes) {
       this.peer.scheduleFlush();
+    }
+  }
+
+  private drainPendingQueue(kind: InboundItem['kind']) {
+    const queue = this.pendingQueue(kind);
+    const listeners = kind === 'data' ? this.dataListeners : this.controlListeners;
+    while (!this._closed && !this.localPaused && queue.length > 0 && listeners.size > 0) {
+      const head = queue.shift()!;
+      this.subtractPendingBytes(kind, head.bytes);
+      this.deliverInbound(head);
     }
   }
 
@@ -998,8 +1048,10 @@ class LocalMemoryStreamEndpoint implements PierDeviceStream {
     }
     this.outboundQueue.length = 0;
     this.queuedBytes = 0;
-    this.pendingInbound.length = 0;
-    this.pendingInboundBytes = 0;
+    this.pendingData.length = 0;
+    this.pendingControl.length = 0;
+    this.pendingDataBytes = 0;
+    this.pendingControlBytes = 0;
     const closedErr = new PierError('stream_closed', info.reason || '数据流已关闭。', 410);
     for (const waiter of [...this.drainWaiters]) {
       this.drainWaiters.delete(waiter);

@@ -153,9 +153,16 @@ export function connection(socket: WebSocket) {
         enableCancellation({ id }) {
           if (typeof id === 'number') reader.responses.expect(id);
         },
-        async sendCancellation(_connection, id) {
-          if (typeof id === 'number')
-            reader.responses.fail(id, new PierError('rpc_cancelled', '设备请求已取消。', 499));
+        sendCancellation(connection, id) {
+          if (typeof id !== 'number') return Promise.resolve();
+          // Enqueue the standard $/cancelRequest first so the peer stops its
+          // handler. Its write completes asynchronously; local convergence runs
+          // immediately below so partial chunk reservations are released without
+          // racing the notification flush. The returned promise is observed by
+          // the JSON-RPC layer's cancellation wrapper.
+          const notification = CancellationStrategy.Message.sender.sendCancellation(connection, id);
+          reader.responses.fail(id, new PierError('rpc_cancelled', '设备请求已取消。', 499));
+          return notification;
         },
         cleanup(id) {
           if (typeof id === 'number') reader.responses.forget(id);

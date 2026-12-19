@@ -23,22 +23,48 @@ export interface ActivityWaitItem {
 
 const waitKinds: readonly ActivityWaitKind[] = ['subagent', 'task', 'timer', 'thread'];
 
+/**
+ * Wire contract limits shared with `device-wire.ts` (`waitItemSchema` /
+ * `activitySchema.waiting`). Keeping them here makes {@link normalizeWaiting}
+ * the single producer-side source of truth for what a runtime may publish.
+ */
+export const WAIT_LABEL_MAX_LENGTH = 200;
+export const WAIT_ITEMS_MAX = 200;
+
 export function isActivityWaitKind(value: unknown): value is ActivityWaitKind {
   return typeof value === 'string' && (waitKinds as readonly string[]).includes(value);
 }
 
-/** Drop malformed/zero-count entries so adapters cannot publish phantom waits. */
+/**
+ * Clamp a native label to the wire's {@link WAIT_LABEL_MAX_LENGTH} UTF-16 code
+ * units. A cut that would split a surrogate pair is pulled back one unit so the
+ * result never ends with a lone high surrogate.
+ */
+export function clampWaitLabel(label: string): string {
+  if (label.length <= WAIT_LABEL_MAX_LENGTH) return label;
+  let end = WAIT_LABEL_MAX_LENGTH;
+  if (end > 0) {
+    const lastUnit = label.charCodeAt(end - 1);
+    if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) end -= 1;
+  }
+  return label.slice(0, end);
+}
+
+/** Drop malformed/zero-count entries so adapters cannot publish phantom waits.
+ *  The surviving labels and array length are clamped to the wire contract so a
+ *  single oversized native label can never make the hub reject the whole frame. */
 export function normalizeWaiting(
   waiting?: readonly ActivityWaitItem[] | null,
 ): ActivityWaitItem[] | undefined {
   if (!waiting || waiting.length === 0) return undefined;
   const items: ActivityWaitItem[] = [];
   for (const item of waiting) {
+    if (items.length >= WAIT_ITEMS_MAX) break;
     if (!item || !isActivityWaitKind(item.kind)) continue;
     const count = item.count === undefined ? 1 : Math.floor(item.count);
     if (!Number.isFinite(count) || count <= 0) continue;
     const normalized: ActivityWaitItem = { kind: item.kind, count };
-    if (item.label) normalized.label = item.label;
+    if (typeof item.label === 'string' && item.label) normalized.label = clampWaitLabel(item.label);
     if (item.since) normalized.since = item.since;
     if (item.id) normalized.id = item.id;
     items.push(normalized);
