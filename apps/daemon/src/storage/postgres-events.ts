@@ -14,6 +14,7 @@ import type {
 } from './event-types.ts';
 import { PostgresEventObserverStorage } from './postgres-events-observe.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
+import { advisoryLockKey } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -96,6 +97,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     rows: { cwd: string; event: PierEvent }[],
   ): Promise<number> {
     return this.txWithNotifications(async (tx, batch) => {
+      await this.lockEventSequenceInTx(tx);
       let cursor = await this.deviceCursorInTx(tx, device, epoch);
       let maxInsertedId = 0;
       for (const { cwd, event } of rows) {
@@ -224,6 +226,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     const sessionId = input.sessionId?.trim() ?? '';
     return this.txWithNotifications(async (tx, batch) => {
       const at = new Date().toISOString();
+      await this.lockEventSequenceInTx(tx);
       const res = await tx.query<{ id: number | string }>(
         `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
          VALUES ($1, $2, '', $3, $4::jsonb)
@@ -319,17 +322,33 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
   async removeDevice(deviceId: string, sessions: Session[]): Promise<void> {
     const prefix = 'device.' + deviceId + '.';
     await this.txWithNotifications(async (tx, batch) => {
-      const rows = await tx.query<{ id: string }>(
-        `SELECT id FROM ${this.tables.observed} WHERE LEFT(id, $1) = $2`,
-        [prefix.length, prefix],
-      );
-      for (const row of rows.rows) {
-        await tx.query(`DELETE FROM ${this.tables.events} WHERE session = $1`, [row.id]);
-        await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1`, [row.id]);
-        await tx.query(`DELETE FROM ${this.tables.capabilities} WHERE session = $1`, [row.id]);
-        await tx.query(`DELETE FROM ${this.tables.observed} WHERE id = $1`, [row.id]);
-        await tx.query(`DELETE FROM ${this.tables.nativeQueue} WHERE session = $1`, [row.id]);
+      // Remote sessions are absent from `observed`; sweep every session-keyed table by
+      // the stable device prefix so no event/live/mark residue survives device removal.
+      for (const table of [
+        this.tables.events,
+        this.tables.marks,
+        this.tables.historyCheckpoints,
+        this.tables.historyWork,
+        this.tables.capabilities,
+        this.tables.liveItems,
+        this.tables.liveMessages,
+        this.tables.liveVersions,
+        this.tables.nativeQueue,
+      ]) {
+        await tx.query(`DELETE FROM ${table} WHERE LEFT(session, $1) = $2`, [
+          prefix.length,
+          prefix,
+        ]);
       }
+      await tx.query(`DELETE FROM ${this.tables.observed} WHERE LEFT(id, $1) = $2`, [
+        prefix.length,
+        prefix,
+      ]);
+      await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE LEFT(id, $1) = $2`, [
+        prefix.length,
+        prefix,
+      ]);
+      await tx.query(`DELETE FROM ${this.tables.remoteCursors} WHERE device = $1`, [deviceId]);
       for (const session of sessions) {
         await this.emitInTx(
           tx,
@@ -339,15 +358,12 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         );
       }
       await this.bumpDirectoryInTx(tx, batch);
-      await tx.query(`DELETE FROM ${this.tables.liveMessages} WHERE LEFT(session, $1) = $2`, [
-        prefix.length,
-        prefix,
-      ]);
     });
   }
 
   async publishNative(): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
+      await this.lockEventSequenceInTx(tx);
       const inserted = await tx.query<EventRow>(
         `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
          SELECT q.session, s.agent, s.cwd, q.at, q.payload::jsonb
@@ -427,8 +443,10 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     if (this.collectorRunning || this.closed) return { acquired: false };
     this.collectorRunning = true;
     try {
-      const value = await fn();
-      return { acquired: true, value };
+      // Cross-instance mutex: the session-level advisory lock is held on a dedicated
+      // connection for the whole collection pass, mirroring the SQLite observer lock file.
+      const lockKey = advisoryLockKey('ai-pier:event-collector', this.tables.schema);
+      return await this.runner.withAdvisoryLock(lockKey, fn);
     } finally {
       this.collectorRunning = false;
     }

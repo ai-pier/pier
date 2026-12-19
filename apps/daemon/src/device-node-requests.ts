@@ -24,7 +24,9 @@ import {
   historyCursor,
   historyTurns,
   imagesSchema,
+  isolationInputSchema,
   localSessionId,
+  maxPermissionModeSchema,
   requestId,
   rpcError,
   settingsSchema,
@@ -63,7 +65,11 @@ export function registerDeviceSessionHandlers(
   const session = z.object({ id: localSessionId }).strict();
   serve(
     'create',
-    collaborativeCreationSchema.extend({ session: localSessionId }),
+    collaborativeCreationSchema.extend({
+      session: localSessionId,
+      maxPermissionMode: maxPermissionModeSchema.optional(),
+      isolation: isolationInputSchema,
+    }),
     async (input) => {
       const { session: expectedSession, ...creation } = input;
       if (!node.events) throw new Error('The node event store is required');
@@ -208,23 +214,36 @@ export function registerDeviceSessionHandlers(
       images: imagesSchema,
       settings: settingsSchema.optional(),
       pierMcp: z.enum(pierMcpAccessModes).optional(),
+      maxPermissionMode: maxPermissionModeSchema.optional(),
     }),
     async (p) => {
       const parentLock = await node.journal.sessionPermissionLock(p.id);
+      const childCeiling = p.maxPermissionMode?.trim() || parentLock?.maxPermissionMode;
+      if (
+        parentLock &&
+        p.maxPermissionMode &&
+        !isPermissionModeWithinCeiling(p.maxPermissionMode, parentLock.maxPermissionMode)
+      ) {
+        throw new PierError(
+          'permission_locked',
+          '源会话已锁定权限上限，Fork 不得突破该上限。',
+          403,
+        );
+      }
       let effectiveSettings = p.settings;
-      if (parentLock) {
+      if (childCeiling) {
         if (
           p.settings?.permissionMode &&
-          !isPermissionModeWithinCeiling(p.settings.permissionMode, parentLock.maxPermissionMode)
+          !isPermissionModeWithinCeiling(p.settings.permissionMode, childCeiling)
         ) {
           throw new PierError(
             'permission_locked',
-            '源会话已锁定权限上限，Fork 不得突破该上限。',
+            '所选权限模式超出 Fork 会话的 maxPermissionMode 上限。',
             403,
           );
         }
         if (!p.settings?.permissionMode) {
-          effectiveSettings = { ...p.settings, permissionMode: parentLock.maxPermissionMode };
+          effectiveSettings = { ...p.settings, permissionMode: childCeiling };
         }
       }
       const prepared = await node.service.prepareFork(p.id, {
@@ -240,10 +259,10 @@ export function registerDeviceSessionHandlers(
         p.text ?? '',
         p.requestId,
         async () => {
-          if (parentLock || effectiveSettings?.permissionMode)
+          if (childCeiling || effectiveSettings?.permissionMode)
             await node.journal.savePendingOperationSecurity(p.requestId, {
               permissionMode: effectiveSettings?.permissionMode,
-              maxPermissionMode: parentLock?.maxPermissionMode,
+              maxPermissionMode: childCeiling,
             });
           return prepared.deliver((forkedId, update) => {
             void node.events?.stream(

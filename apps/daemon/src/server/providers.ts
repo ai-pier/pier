@@ -51,6 +51,7 @@ export function registerProviderRoutes(
           throw new PierError('device_not_found', '设备不存在。', 404);
         return service.remoteRuntimes(req.query.deviceId!);
       }
+      requireAdmin(req);
       return service.runtimeSources();
     },
   );
@@ -94,6 +95,7 @@ export function registerProviderRoutes(
           throw new PierError('device_not_found', '设备不存在。', 404);
         return service.remoteProviders(req.query.deviceId!, req.query.wireApi);
       }
+      requireAdmin(req);
       return providerStore.list({
         ...(req.query.agent && { agent: req.query.agent }),
         ...(req.query.wireApi && { wireApis: [req.query.wireApi] }),
@@ -120,6 +122,7 @@ export function registerProviderRoutes(
           throw new PierError('device_not_found', '设备不存在。', 404);
         return { defaults: await service.remoteProviderDefaults(req.query.deviceId!) };
       }
+      requireAdmin(req);
       return { defaults: providerStore.getDefaults() };
     },
   );
@@ -199,6 +202,7 @@ export function registerProviderRoutes(
           throw new PierError('device_not_found', '设备不存在。', 404);
         return service.remoteProviderModels(req.query.deviceId!, req.params.providerId, refresh);
       }
+      requireAdmin(req);
       return providerStore.replyModels(req.params.providerId, { refresh });
     },
   );
@@ -247,7 +251,10 @@ export function registerProviderRoutes(
         },
       },
     },
-    async (req) => service.creationCapabilities(req.params.agent),
+    async (req) => {
+      requireAdmin(req);
+      return service.creationCapabilities(req.params.agent);
+    },
   );
   api.get<{
     Params: { agent: Agent };
@@ -284,6 +291,7 @@ export function registerProviderRoutes(
           req.query.provider,
         );
       }
+      requireAdmin(req);
       return req.query.provider && req.query.provider !== nativeProviderId
         ? providerStore.replyModels(req.query.provider)
         : service.createModels(req.params.agent, req.query.cwd);
@@ -314,6 +322,7 @@ export function registerProviderRoutes(
           throw new PierError('device_not_found', '设备不存在。', 404);
         return service.remotePermissionModes(req.query.deviceId!, req.params.agent);
       }
+      requireAdmin(req);
       return service.permissionModes(req.params.agent);
     },
   );

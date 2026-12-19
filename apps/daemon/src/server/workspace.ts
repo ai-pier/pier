@@ -1,20 +1,38 @@
 import { localNotice } from '../upgrade-state.ts';
 import { hostname } from 'node:os';
+import { z } from 'zod';
 import { sessionImageRoutes } from '../session-images.ts';
 import { eventRoutes } from '../event-stream.ts';
 import { agentReadRoutes } from '../agent-routes.ts';
 import { agentToolInputs } from '../agent-tools.ts';
 import { createNativeSession } from '../create-session.ts';
-import { PierError } from '@ai-pier/core';
+import {
+  PierError,
+  isPermissionModeWithinCeiling,
+  isReadOnlyPermissionMode,
+  resolvePermissionModeForCeiling,
+  sessionVisibilities,
+  type PermissionMode,
+} from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { resolveAndFormatMentions } from '../mentions.ts';
 import { FederatedService } from '../federated-service.ts';
 import { resolveSessionOwner } from '../hub-policy.ts';
 import { normalizeSessionReference } from '../permission-defaults.ts';
+import { maxPermissionModeSchema } from '../device-wire.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import { params } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
+
+// User-facing creation contract: security ceiling/isolation are deliberately absent
+// from the agent-facing workspace_session_create tool schema, but accepted on the HTTP edge.
+const workspaceSessionCreateHttpSchema = agentToolInputs.workspace_session_create.extend({
+  maxPermissionMode: maxPermissionModeSchema.optional(),
+  visibility: z.enum(sessionVisibilities).optional(),
+  ephemeral: z.boolean().optional(),
+  delegatedOwnerId: z.string().min(1).max(256).optional(),
+});
 export function registerWorkspaceRoutes(
   api: FastifyInstance,
   {
@@ -207,7 +225,7 @@ export function registerWorkspaceRoutes(
     },
   );
   api.post('/workspace/sessions', async (req) => {
-    const parsed = agentToolInputs.workspace_session_create.safeParse(req.body);
+    const parsed = workspaceSessionCreateHttpSchema.safeParse(req.body);
     if (!parsed.success) throw new PierError('invalid_request', '新会话请求无效。', 400);
     if (await hub?.store.joined())
       throw new PierError('workspace_requires_center', '请通过汇总中心新建会话。', 409);
@@ -217,6 +235,10 @@ export function registerWorkspaceRoutes(
       pluginData,
       callerSessionId: bodyCallerSessionId,
       supervisorSessionId: bodySupervisorSessionId,
+      maxPermissionMode: rawMaxPermissionMode,
+      visibility,
+      ephemeral,
+      delegatedOwnerId,
       ...creation
     } = parsed.data;
     const principal = principals.get(req);
@@ -250,6 +272,68 @@ export function registerWorkspaceRoutes(
     });
     const localDeviceId = hub?.store.id ?? hostname();
     const isTargetRemote = deviceId !== localDeviceId;
+    const requestedMode = creation.settings?.permissionMode?.trim() || undefined;
+    const requestedMax = rawMaxPermissionMode?.trim() || undefined;
+    if (
+      requestedMax &&
+      requestedMode &&
+      !isPermissionModeWithinCeiling(requestedMode, requestedMax)
+    ) {
+      throw new PierError(
+        'permission_locked',
+        '所选权限模式超出该会话的 maxPermissionMode 上限。',
+        403,
+      );
+    }
+    let effectiveMaxMode = requestedMax;
+    let effectiveSettings = resolvedSettings;
+    if (requestedMax) {
+      const availableModes: readonly PermissionMode[] =
+        isTargetRemote && service instanceof FederatedService
+          ? await service.remotePermissionModes(deviceId, creation.agent).catch(() => [])
+          : await service.permissionModes(creation.agent).catch(() => []);
+      const resolvedCeiling =
+        resolvePermissionModeForCeiling(requestedMax, availableModes) ?? requestedMax;
+      effectiveMaxMode = resolvedCeiling;
+      const resolvedMode = resolvedSettings?.permissionMode ?? requestedMode;
+      if (!resolvedMode) {
+        effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
+      } else if (!isPermissionModeWithinCeiling(resolvedMode, resolvedCeiling)) {
+        effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
+      } else if (
+        requestedMode &&
+        availableModes.length > 0 &&
+        !availableModes.some((mode) => mode.id === requestedMode) &&
+        isReadOnlyPermissionMode(requestedMode)
+      ) {
+        effectiveSettings = { ...resolvedSettings, permissionMode: resolvedCeiling };
+      }
+    }
+    const trimmedDelegated = delegatedOwnerId?.trim() || undefined;
+    const isLockedReadOnly = Boolean(
+      effectiveMaxMode && isReadOnlyPermissionMode(effectiveMaxMode),
+    );
+    if (principal?.role === 'user' && trimmedDelegated !== undefined) {
+      if (trimmedDelegated !== principal.id) {
+        throw new PierError('forbidden', '普通用户禁止将 delegatedOwnerId 指定为其他用户。', 403);
+      }
+      if (!isLockedReadOnly) {
+        throw new PierError(
+          'forbidden',
+          '普通用户仅可在只读会话场景下指定 delegatedOwnerId。',
+          403,
+        );
+      }
+    }
+    const isolation =
+      visibility !== undefined || ephemeral !== undefined || trimmedDelegated !== undefined
+        ? {
+            ...(visibility !== undefined && { visibility }),
+            ...(ephemeral !== undefined && { ephemeral }),
+            ...(trimmedDelegated && { delegatedOwnerId: trimmedDelegated }),
+          }
+        : undefined;
+    const permissionMode = effectiveSettings?.permissionMode;
     const resolveWorkspaceMentions = async (receiverHasMcp: boolean) =>
       mentions?.length
         ? await resolveAndFormatMentions({
@@ -290,7 +374,9 @@ export function registerWorkspaceRoutes(
     }
     const effectiveCreation = {
       ...creation,
-      ...(resolvedSettings && { settings: resolvedSettings }),
+      ...(effectiveSettings && { settings: effectiveSettings }),
+      ...(effectiveMaxMode && { maxPermissionMode: effectiveMaxMode }),
+      ...(isolation && { isolation }),
       ...(restricted ?? {}),
       text: finalText,
     };
@@ -298,6 +384,14 @@ export function registerWorkspaceRoutes(
       ? await (async () => {
           if (!(service instanceof FederatedService))
             throw new PierError('device_not_found', '设备不存在。', 404);
+          // Persist the security intent before the RPC: a timeout/delivery_unknown after
+          // the node succeeds must still be reconciled from the operation poll.
+          if (permissionMode || effectiveMaxMode || isolation)
+            await journal.savePendingOperationSecurity(effectiveCreation.requestId, {
+              permissionMode,
+              maxPermissionMode: effectiveMaxMode,
+              isolation,
+            });
           return service.createRemoteSession(deviceId, effectiveCreation);
         })()
       : await (async () => {
@@ -316,11 +410,12 @@ export function registerWorkspaceRoutes(
           );
         })();
     if (receipt.sessionId) {
-      if (isTargetRemote && effectiveCreation.settings?.permissionMode) {
-        await journal.rememberSessionPermissionMode(
-          receipt.sessionId,
-          effectiveCreation.settings.permissionMode,
-        );
+      if (isTargetRemote) {
+        if (effectiveMaxMode)
+          await journal.lockSessionPermissionMode(receipt.sessionId, effectiveMaxMode);
+        if (permissionMode)
+          await journal.rememberSessionPermissionMode(receipt.sessionId, permissionMode);
+        if (isolation) await journal.setSessionIsolation(receipt.sessionId, isolation);
       }
       await notifySessionCreated({
         sessionId: receipt.sessionId,

@@ -48,7 +48,7 @@ import {
 } from './device-wire.ts';
 import { asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStorage, JournalStoreInput } from './storage/types.ts';
-import type { CollaborativeCreation } from './create-session.ts';
+import type { CollaborativeCreation, RemoteCreationSecurity } from './create-session.ts';
 
 const sessionArtifactSchema = z
   .object({
@@ -395,6 +395,7 @@ export class FederatedService extends PierService {
       images?: ReplyImage[];
       settings?: ReplySettings;
       pierMcp?: PierMcpAccess;
+      maxPermissionMode?: string;
       requestId: string;
     },
   ): Promise<Receipt> {
@@ -410,12 +411,17 @@ export class FederatedService extends PierService {
     }
     if (await this.journal.hasOperation(input.requestId))
       throw new PierError('request_conflict', '这个请求标识已用于本机操作。', 409);
+    // The node records the fork operation under the pre-assigned child session
+    // `<source-prefix>.<requestId>` (see prepareFork); the route must match that
+    // fact for remoteOperation's identity check and security reconciliation.
+    const dot = ref.session.lastIndexOf('.');
+    const childSession = dot > 0 ? `${ref.session.slice(0, dot)}.${input.requestId}` : ref.session;
     const receipt = await this.hub.call<Receipt>(
       ref.device,
       'fork',
       { id: ref.session, ...input },
       () =>
-        this.hub.store.registerOperation(input.requestId, ref.device, ref.session, 'fork', input),
+        this.hub.store.registerOperation(input.requestId, ref.device, childSession, 'fork', input),
     );
     return {
       ...receipt,
@@ -488,7 +494,10 @@ export class FederatedService extends PierService {
       }),
     };
   }
-  async createRemoteSession(device: string, input: CollaborativeCreation): Promise<Receipt> {
+  async createRemoteSession(
+    device: string,
+    input: CollaborativeCreation & RemoteCreationSecurity,
+  ): Promise<Receipt> {
     if (!(await this.hub.store.get(device)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);
     if (!this.hub.online(device))

@@ -134,6 +134,9 @@ export function createPluginBindings({
             if (!(service instanceof FederatedService)) {
               throw new PierError('device_not_found', '设备不存在。', 404);
             }
+            const permissionMode = resolvedSettings?.permissionMode;
+            if (permissionMode)
+              await journal.savePendingOperationSecurity(input.requestId, { permissionMode });
             return service.createRemoteSession(input.deviceId!, {
               ...creationPayload,
               pierMcp: input.pierMcp ?? 'read-write',

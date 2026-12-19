@@ -806,7 +806,7 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded versions 1 through 5 in the custom schema.
+    // Verify migration ledger recorded versions 1 through 7 in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -818,6 +818,8 @@ test(
         { version: 3, name: '003_session_titles' },
         { version: 4, name: '004_device_maintenance' },
         { version: 5, name: '005_session_provider_quota_scope' },
+        { version: 6, name: '006_event_wait_signature' },
+        { version: 7, name: '007_journal_instance_leases' },
       ],
     );
 
@@ -1329,6 +1331,9 @@ test('PG awaited session provenance exposes a durable write failure to the launc
     },
     async transaction() {
       throw new Error('Unused transaction in provenance fixture');
+    },
+    async withAdvisoryLock<T>(_key: string, fn: () => Promise<T>) {
+      return { acquired: true as const, value: await fn() };
     },
     async ping() {
       return false;

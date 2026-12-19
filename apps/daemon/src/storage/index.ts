@@ -28,6 +28,7 @@ export type {
 export { createHubStorage, parsePostgresSslEnv, type CreateHubStorageInput } from './factory.ts';
 export {
   POSTGRES_EVENT_MIGRATION_V2,
+  POSTGRES_EVENT_MIGRATION_V6,
   postgresEventTables,
   type PostgresEventTableNames,
 } from './postgres-events-schema.ts';

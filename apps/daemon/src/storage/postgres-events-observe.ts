@@ -8,7 +8,7 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
-import { normalizeSourceIssueSeverity } from '@ai-pier/core';
+import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
 import {
   detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
@@ -29,6 +29,7 @@ type ObservedRow = {
   agent: Agent;
   summary: string;
   state: string;
+  wait_signature: string | null;
   seen: boolean;
   pending: boolean;
   fresh: boolean;
@@ -48,6 +49,7 @@ function mapObserved(row: ObservedRow): StoredObservedSession {
     agent: row.agent,
     summary: row.summary,
     state: row.state,
+    waitSignature: row.wait_signature ?? '',
     seen: Boolean(row.seen),
     pending: Boolean(row.pending),
     fresh: Boolean(row.fresh),
@@ -135,13 +137,15 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     session: Session,
     old: StoredObservedSession | undefined,
     signature: string,
+    waitSig: string,
   ): Promise<void> {
     const activity = session.activity;
     if (!old) {
       await this.emitInTx(tx, batch, session, { type: 'session.discovered', activity });
       return;
     }
-    if (old.state !== activity.state) {
+    const waitChanged = (old.waitSignature ?? '') !== waitSig;
+    if (old.state !== activity.state || waitChanged) {
       await this.emitInTx(tx, batch, session, {
         type: 'session.activity',
         activity,
@@ -168,7 +172,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       );
       let changed = issuesRes.rowCount ?? 0;
       const prevRes = await tx.query<ObservedRow>(
-        `SELECT id, cwd, agent, summary, state, seen, pending, fresh
+        `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
            FROM ${this.tables.observed}
           WHERE LEFT(id, 7) <> 'device.'`,
       );
@@ -185,27 +189,34 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       );
 
       for (const s of list.sessions) {
+        if (!visible(s.id, s.cwd)) continue;
         changed += await this.saveSummaryInTx(tx, s);
         const old = previous.get(s.id);
         previous.delete(s.id);
         const signature = sessionSummaryHash(s);
         const activity = s.activity;
+        const waitSig = waitingSignature(activity.waiting);
         const fresh = !old && known.has(s.agent);
-        await this.announceSummaryInTx(tx, batch, s, old, signature);
+        await this.announceSummaryInTx(tx, batch, s, old, signature, waitSig);
         const pending = Boolean(
           fresh ||
           isWorkingActivityState(activity.state) ||
-          (old && (old.summary !== signature || old.state !== activity.state)),
+          (old &&
+            (old.summary !== signature ||
+              old.state !== activity.state ||
+              (old.waitSignature ?? '') !== waitSig)),
         );
         await tx.query(
-          `INSERT INTO ${this.tables.observed} (id, cwd, agent, summary, state, pending, fresh)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+          `INSERT INTO ${this.tables.observed}
+             (id, cwd, agent, summary, state, wait_signature, pending, fresh)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            ON CONFLICT (id) DO UPDATE SET
              cwd = EXCLUDED.cwd,
              summary = EXCLUDED.summary,
              state = EXCLUDED.state,
+             wait_signature = EXCLUDED.wait_signature,
              pending = (${this.tables.observed}.pending OR EXCLUDED.pending)`,
-          [s.id, s.cwd, s.agent, signature, activity.state, pending, fresh],
+          [s.id, s.cwd, s.agent, signature, activity.state, waitSig, pending, fresh],
         );
       }
 
@@ -215,7 +226,19 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
             s.id,
           ]);
           changed += delCat.rowCount ?? 0;
-          await tx.query(`DELETE FROM ${this.tables.historyWork} WHERE session = $1`, [s.id]);
+          for (const table of [
+            this.tables.marks,
+            this.tables.historyCheckpoints,
+            this.tables.historyWork,
+            this.tables.capabilities,
+            this.tables.liveItems,
+            this.tables.liveMessages,
+            this.tables.liveVersions,
+            this.tables.nativeQueue,
+          ]) {
+            await tx.query(`DELETE FROM ${table} WHERE session = $1`, [s.id]);
+          }
+          await tx.query(`DELETE FROM ${this.tables.observed} WHERE id = $1`, [s.id]);
           continue;
         }
         if (!healthy.includes(s.agent)) continue;
@@ -293,7 +316,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     const { session, messages } = detail;
     await this.txWithNotifications(async (tx, batch) => {
       const obsRes = await tx.query<ObservedRow>(
-        `SELECT id, cwd, agent, summary, state, seen, pending, fresh
+        `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
            FROM ${this.tables.observed}
           WHERE id = $1
           FOR UPDATE`,
@@ -306,7 +329,8 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         await this.bumpCatalogInTx(tx, batch);
       }
       const signature = sessionSummaryHash(session);
-      await this.announceSummaryInTx(tx, batch, session, observed, signature);
+      const waitSig = waitingSignature(activity.waiting);
+      await this.announceSummaryInTx(tx, batch, session, observed, signature, waitSig);
 
       const caps = detailCapabilitiesHash(detail);
       const capRes = await tx.query<{ digest: string }>(
@@ -426,9 +450,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       }
       await tx.query(
         `UPDATE ${this.tables.observed}
-            SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1, cwd = $2, summary = $3
-          WHERE id = $4`,
-        [activity.state, session.cwd, signature, session.id],
+            SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1,
+                wait_signature = $2, cwd = $3, summary = $4
+          WHERE id = $5`,
+        [activity.state, waitSig, session.cwd, signature, session.id],
       );
     });
   }

@@ -9,7 +9,11 @@ import {
   type PgListenClientLike,
 } from './event-bus.ts';
 import { PostgresDevicesStorage } from './postgres-devices.ts';
-import { POSTGRES_EVENT_MIGRATION_V2, postgresEventTables } from './postgres-events-schema.ts';
+import {
+  POSTGRES_EVENT_MIGRATION_V2,
+  POSTGRES_EVENT_MIGRATION_V6,
+  postgresEventTables,
+} from './postgres-events-schema.ts';
 import { PostgresEventStorage } from './postgres-events.ts';
 import { PostgresJournalStorage } from './postgres-journal.ts';
 import {
@@ -34,6 +38,14 @@ export interface PgRunner {
     params?: readonly unknown[],
   ): Promise<SqlQueryResult<TRow>>;
   transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  /**
+   * Try to acquire a session-scoped advisory lock held for the duration of `fn`.
+   * Returns `acquired: false` without running `fn` when another holder owns the key.
+   */
+  withAdvisoryLock<T>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -193,6 +205,38 @@ class PoolPgRunner implements PgRunner {
     }
   }
 
+  async withAdvisoryLock<T>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }> {
+    const client: PgPoolClientLike = await this.pool.connect();
+    let locked = false;
+    let broken = false;
+    try {
+      const res = await client.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1::bigint) AS locked',
+        [key],
+      );
+      locked = res.rows[0]?.locked === true;
+      if (!locked) return { acquired: false };
+      const value = await fn();
+      return { acquired: true, value };
+    } catch (error) {
+      broken = true;
+      throw error;
+    } finally {
+      if (locked) {
+        try {
+          await client.query('SELECT pg_advisory_unlock($1::bigint)', [key]);
+        } catch {
+          // The lock is released automatically when the session/connection ends.
+          broken = true;
+        }
+      }
+      client.release(broken);
+    }
+  }
+
   async ping(): Promise<boolean> {
     if (this.closed) return false;
     try {
@@ -251,6 +295,27 @@ class SingleExecutorPgRunner implements PgRunner {
       }
     } finally {
       releaseQueue();
+    }
+  }
+
+  async withAdvisoryLock<T>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false }> {
+    const res = await this.executor.query<{ locked: boolean }>(
+      'SELECT pg_try_advisory_lock($1::bigint) AS locked',
+      [key],
+    );
+    if (res.rows[0]?.locked !== true) return { acquired: false };
+    try {
+      const value = await fn();
+      return { acquired: true, value };
+    } finally {
+      try {
+        await this.executor.query('SELECT pg_advisory_unlock($1::bigint)', [key]);
+      } catch {
+        // Session lock releases when the embedded executor closes.
+      }
     }
   }
 
@@ -450,9 +515,15 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             await runPostgresMigrations((fn) => createdRunner.transaction(fn), schema, [
               ...POSTGRES_MIGRATIONS,
               POSTGRES_EVENT_MIGRATION_V2,
+              POSTGRES_EVENT_MIGRATION_V6,
             ]);
             const devices = new PostgresDevicesStorage(createdRunner, tables, options.name);
-            const journal = new PostgresJournalStorage(createdRunner, tables, options.stateDir);
+            const journal = new PostgresJournalStorage(createdRunner, tables, options.stateDir, {
+              ...(options.instanceId ? { instanceId: options.instanceId } : {}),
+              ...(options.journalLeaseDurationMs !== undefined
+                ? { leaseDurationMs: options.journalLeaseDurationMs }
+                : {}),
+            });
             const events = new PostgresEventStorage(createdRunner, eventTables);
             await devices.init();
             await journal.init();

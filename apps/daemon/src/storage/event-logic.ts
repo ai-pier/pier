@@ -18,6 +18,7 @@ export type StoredObservedSession = {
   agent: Agent;
   summary: string;
   state: string;
+  waitSignature?: string;
   seen: boolean;
   pending: boolean;
   fresh: boolean;
