@@ -6,6 +6,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import {
+  MARK_TOTAL_HARD_CAP,
   MarkBaselineCache,
   markInHistoryScope,
   pruneMarks,
@@ -101,6 +102,10 @@ test('markInHistoryScope matches the SQL history-subset predicate over random ro
     }
   }
   db.close();
+});
+
+test('mark hard-cap watermark is calibrated for active long sessions', () => {
+  assert.equal(MARK_TOTAL_HARD_CAP, 250_000);
 });
 
 test('MarkBaselineCache bounds session maps with LRU eviction', () => {
@@ -432,7 +437,7 @@ test('pruneMarksChunked deletes in bounded batches, yields and reports per sessi
   });
 
   assert.equal(result.deletedMarks, 8);
-  assert.deepEqual(pruned.sort(), ['big', 'small']);
+  assert.deepEqual(pruned, ['big', 'big', 'small', 'small']);
   assert.deepEqual(result.prunedSessions.sort(), ['big', 'small']);
   // big: batches of 3/3/1 -> two inter-batch yields + one per session yield,
   // small: one per-session yield.
@@ -450,6 +455,102 @@ test('pruneMarksChunked deletes in bounded batches, yields and reports per sessi
       1,
     );
   }
+  db.close();
+});
+
+test('pruneMarksChunked flags resync before the first delete batch and restores it afterward', async () => {
+  const db = createPruneDb();
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'race-s',
+    JSON.stringify({ updatedAt: old }),
+  );
+  db.prepare('INSERT INTO observed(id) VALUES(?)').run('race-s');
+  for (let i = 0; i < 5; i += 1) seedMark(db, 'race-s', `r${i}`);
+
+  const notifications: Array<{ phase: 'start' | 'end'; remaining: number; flag: number }> = [];
+  let firstYieldObservation: { remaining: number; flag: number } | undefined;
+  await pruneMarksChunked(db, {
+    batchRows: 2,
+    yieldToEventLoop: async () => {
+      if (!firstYieldObservation) {
+        firstYieldObservation = {
+          remaining: Number(
+            (
+              db.prepare('SELECT COUNT(*) AS c FROM marks WHERE session=?').get('race-s') as {
+                c: number;
+              }
+            ).c,
+          ),
+          flag: Number(
+            (
+              db.prepare('SELECT marks_resync AS r FROM observed WHERE id=?').get('race-s') as {
+                r: number;
+              }
+            ).r,
+          ),
+        };
+      }
+    },
+    onSessionPruned: (session) => {
+      const calls = notifications.filter((entry) => entry.phase === 'start').length;
+      notifications.push({
+        phase: calls === 0 ? 'start' : 'end',
+        remaining: Number(
+          (
+            db.prepare('SELECT COUNT(*) AS c FROM marks WHERE session=?').get(session) as {
+              c: number;
+            }
+          ).c,
+        ),
+        flag: Number(
+          (
+            db.prepare('SELECT marks_resync AS r FROM observed WHERE id=?').get(session) as {
+              r: number;
+            }
+          ).r,
+        ),
+      });
+    },
+  });
+
+  assert.deepEqual(notifications, [
+    { phase: 'start', remaining: 5, flag: 1 },
+    { phase: 'end', remaining: 0, flag: 1 },
+  ]);
+  assert.deepEqual(firstYieldObservation, { remaining: 3, flag: 1 });
+  db.close();
+});
+
+test('pruneMarksChunked stops promptly after a yield when shutdown is requested', async () => {
+  const db = createPruneDb();
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  db.prepare('INSERT INTO local_catalog(id,payload) VALUES(?,?)').run(
+    'stop-s',
+    JSON.stringify({ updatedAt: old }),
+  );
+  db.prepare('INSERT INTO observed(id) VALUES(?)').run('stop-s');
+  for (let i = 0; i < 7; i += 1) seedMark(db, 'stop-s', `s${i}`);
+
+  const result = await pruneMarksChunked(db, {
+    batchRows: 3,
+    yieldToEventLoop: async () => {},
+    shouldStop: () => true,
+  });
+
+  assert.equal(result.deletedMarks, 3);
+  assert.deepEqual(result.prunedSessions, []);
+  assert.equal(Number((db.prepare('SELECT COUNT(*) AS c FROM marks').get() as { c: number }).c), 4);
+  assert.equal(
+    Number(
+      (
+        db.prepare('SELECT marks_resync AS r FROM observed WHERE id=?').get('stop-s') as {
+          r: number;
+        }
+      ).r,
+    ),
+    1,
+  );
   db.close();
 });
 
@@ -598,6 +699,46 @@ test('marks_resync makes the next detail emit one coarse transcript.changed', as
     } finally {
       db.close();
     }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('maintainMarks is non-reentrant and stops promptly when the store closes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-mark-maintain-guard-'));
+  const store = new EventStore(dir);
+  try {
+    seedKnownAgent(dir);
+    const session = sessionFor('maintain-guard', dir);
+    store.catalog({ sessions: [session], issues: [] }, () => true, ['codex']);
+
+    const conn = new DatabaseSync(join(dir, 'events.sqlite'));
+    try {
+      const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      conn
+        .prepare('UPDATE local_catalog SET payload=? WHERE id=?')
+        .run(JSON.stringify({ updatedAt: old }), 'maintain-guard');
+      conn.exec('BEGIN');
+      const insert = conn.prepare(
+        'INSERT INTO marks(session,id,digest,status,turn_id) VALUES(?,?,?,?,?)',
+      );
+      for (let i = 0; i < 5000; i += 1) {
+        insert.run('maintain-guard', `m${i}`, `d${i}`, null, null);
+      }
+      conn.exec('COMMIT');
+    } finally {
+      conn.close();
+    }
+
+    const first = store.maintainMarks();
+    const second = store.maintainMarks();
+    assert.equal(await second, undefined, 'a second sweep cannot overlap the active sweep');
+
+    store.close();
+    const result = await first;
+    assert.ok(result, 'the active sweep returns its partial result instead of failing');
+    assert.equal(result?.deletedMarks, 4000, 'it stops after the first yielded batch');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

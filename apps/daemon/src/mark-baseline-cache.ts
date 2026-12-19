@@ -39,7 +39,7 @@ export function digestMessage(message: unknown): string {
  */
 export const MARK_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 /** Hard backstop for total mark rows; oldest stale sessions are reaped first. */
-export const MARK_TOTAL_HARD_CAP = 1_000_000;
+export const MARK_TOTAL_HARD_CAP = 250_000;
 export const MARK_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
 
 /**
@@ -222,10 +222,12 @@ export interface ChunkedMarkPruneOptions extends MarkPruneOptions {
   batchRows?: number;
   /** Distinct sessions classified per keyset page before yielding. */
   sessionPageSize?: number;
-  /** Called after each session is fully deleted and flagged. */
+  /** Called before the first delete and again after the session is fully reaped. */
   onSessionPruned?: (session: string) => void;
   /** Yield hook; defaults to a macrotask so other event-loop work runs. */
   yieldToEventLoop?: () => Promise<void>;
+  /** Returns true when shutdown or another owner requests a graceful stop. */
+  shouldStop?: () => boolean;
 }
 
 interface MarkSessionClassification {
@@ -310,6 +312,12 @@ export async function pruneMarksChunked(
   const reapSession = async (session: string, orphan: boolean): Promise<number> => {
     if (reaped.has(session)) return 0;
     reaped.add(session);
+    // Set the coarse-resync boundary before any batch is visible as committed.
+    // The chunked DELETEs autocommit, so an observer between batches must see
+    // the flag and suppress granular synthetic events.
+    flagResync.run(session);
+    options.onSessionPruned?.(session);
+
     let deleted = 0;
     for (;;) {
       const changes = Number(deleteBatch.run(session, batchRows).changes);
@@ -317,12 +325,17 @@ export async function pruneMarksChunked(
       result.deletedMarks += changes;
       if (changes < batchRows) break;
       await yieldToEventLoop();
+      if (options.shouldStop?.()) return deleted;
     }
+
+    // A concurrent observe may have cleared the one-shot flag after the early
+    // write; restore it after the final batch so the emptied baseline rebuilds.
     flagResync.run(session);
+    options.onSessionPruned?.(session);
     result.prunedSessions.push(session);
     if (orphan) result.orphanSessions += 1;
-    options.onSessionPruned?.(session);
     await yieldToEventLoop();
+    if (options.shouldStop?.()) return deleted;
     return deleted;
   };
 
@@ -345,9 +358,11 @@ export async function pruneMarksChunked(
       } else {
         retained.push({ session: row.session, n: Number(row.n), age: age ?? 9999999.0 });
       }
+      if (options.shouldStop?.()) return result;
     }
     cursor = page[page.length - 1]!.session;
     await yieldToEventLoop();
+    if (options.shouldStop?.()) return result;
   }
 
   // Hard-cap backstop: oldest catalog activity first (age-less sessions sort
@@ -360,6 +375,7 @@ export async function pruneMarksChunked(
       if (remaining <= hardCap) break;
       const deleted = await reapSession(candidate.session, false);
       remaining -= deleted;
+      if (options.shouldStop?.()) return result;
     }
   }
 

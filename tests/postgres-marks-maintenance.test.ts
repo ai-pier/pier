@@ -180,6 +180,41 @@ test('prunePostgresMarks counts an expired orphan only once before the hard cap'
   }
 });
 
+test('prunePostgresMarks sets the resync flag before deleting a session in the same transaction', async () => {
+  const { db, runner, close } = await createRunner();
+  try {
+    const t = await seedSchema(db, 'pg_marks_order');
+    await addSession(db, t, 'old-live', 2, { observed: true, updatedAt: iso(30) });
+    const queries: string[] = [];
+    const orderingRunner: PgRunner = {
+      ...runner,
+      async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+        return runner.transaction(async (tx) => {
+          const tracingTx: SqlExecutor = {
+            query: async (sql, params) => {
+              queries.push(sql);
+              return tx.query(sql, params);
+            },
+          };
+          return fn(tracingTx);
+        });
+      },
+    };
+
+    const result = await prunePostgresMarks(orderingRunner, t, { now: NOW });
+
+    assert.equal(result.deletedMarks, 2);
+    const flagIndex = queries.findIndex((sql) => sql.includes('SET marks_resync = 1'));
+    const deleteIndex = queries.findIndex((sql) => sql.includes(`DELETE FROM ${t.marks}`));
+    assert.ok(flagIndex >= 0);
+    assert.ok(deleteIndex >= 0);
+    assert.ok(flagIndex < deleteIndex, 'flag is written before marks are removed');
+    assert.equal(await resyncFlag(db, t.observed, 'old-live'), 1);
+  } finally {
+    await close();
+  }
+});
+
 test('prunePostgresMarks keeps sessions whose catalog age is unparseable', async () => {
   const { db, runner, close } = await createRunner();
   try {

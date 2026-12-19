@@ -110,14 +110,14 @@ export async function prunePostgresMarks(
     }
 
     for (const session of sessions) {
-      const deleted = await tx.query(`DELETE FROM ${tables.marks} WHERE session = $1`, [session]);
-      result.deletedMarks += deleted.rowCount ?? 0;
       await tx.query(
         `UPDATE ${tables.observed}
             SET marks_resync = 1
           WHERE id = $1 AND COALESCE(marks_resync, 0) = 0`,
         [session],
       );
+      const deleted = await tx.query(`DELETE FROM ${tables.marks} WHERE session = $1`, [session]);
+      result.deletedMarks += deleted.rowCount ?? 0;
       result.prunedSessions.push(session);
     }
   });

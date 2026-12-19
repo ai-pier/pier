@@ -104,6 +104,7 @@ export class EventStore {
     this.streamsStopped = true;
   }
   private closed = false;
+  private maintainingMarks = false;
   private markMaintenanceTimer?: ReturnType<typeof setInterval>;
   private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
   readonly collectorLock: DatabaseSync;
@@ -172,10 +173,12 @@ export class EventStore {
    * caller: retention is best-effort background maintenance.
    */
   async maintainMarks(): Promise<MarkPruneResult | undefined> {
-    if (this.closed) return undefined;
+    if (this.closed || this.maintainingMarks) return undefined;
+    this.maintainingMarks = true;
     try {
       const result = await pruneMarksChunked(this.db, {
         onSessionPruned: (sessionId) => this.markBaselines.delete(sessionId),
+        shouldStop: () => this.closed,
       });
       if (result.deletedMarks > 0) {
         console.warn(
@@ -191,6 +194,8 @@ export class EventStore {
     } catch (error) {
       console.warn('pier.marks.prune.failed', error instanceof Error ? error.name : 'unknown');
       return undefined;
+    } finally {
+      this.maintainingMarks = false;
     }
   }
   private deviceCursor(device: string, epoch: string) {
