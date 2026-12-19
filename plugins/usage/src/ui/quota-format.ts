@@ -111,7 +111,10 @@ const UNAVAILABLE_LABELS: Record<QuotaUnavailableReason, { zh: string; en: strin
     zh: '当前账号不是订阅套餐',
     en: 'This account is not on a subscription plan',
   },
-  unsupported: { zh: '该通道不支持额度查询', en: 'Quota reads are unsupported' },
+  unsupported: {
+    zh: '该通道不支持额度查询（无官方接口，正常状态，非观测故障）',
+    en: 'Quota reads are unsupported for this runtime (no official API; expected, not an error)',
+  },
   'schema-unverified': { zh: '额度数据格式待确认', en: 'Quota schema could not be verified' },
   'source-unavailable': { zh: '额度来源暂不可用', en: 'Quota source is unavailable' },
 };
@@ -149,6 +152,36 @@ export function quotaResultLabel(current: QuotaReadResult, locale: UsageLocale =
     : locale === 'en'
       ? 'Observed'
       : '已观测';
+}
+
+/** Whether the view carries a real observation that can age into a stale one. */
+export function quotaHasObservation(view: QuotaView): boolean {
+  return Boolean(view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot);
+}
+
+/**
+ * Leading prefixes for a quota status line. The "stale" prefix describes an
+ * observation that has aged, so it is only shown when a snapshot exists. A
+ * permanent capability state such as `unsupported` never had an observation and
+ * must not be mislabeled as a stale or broken read.
+ */
+export function quotaStatePrefixes(view: QuotaView, locale: UsageLocale = 'zh'): string {
+  const en = locale === 'en';
+  const prefixes: string[] = [];
+  if (view.connectivity === 'offline') prefixes.push(en ? 'Offline' : '离线');
+  if (view.freshness === 'stale' && quotaHasObservation(view))
+    prefixes.push(en ? 'Stale' : '陈旧观测');
+  return prefixes.length > 0 ? `${prefixes.join(' · ')} · ` : '';
+}
+
+/**
+ * Presentation tone for the status line. `unsupported` is a stable capability
+ * fact, not an error or a pending read, so it gets an explicit neutral tone.
+ */
+export function quotaStateTone(view: QuotaView): 'neutral' | 'default' {
+  return view.current.kind === 'unavailable' && view.current.reason === 'unsupported'
+    ? 'neutral'
+    : 'default';
 }
 
 /**

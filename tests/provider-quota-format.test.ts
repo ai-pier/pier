@@ -15,6 +15,8 @@ import {
   quotaFailureLabel,
   quotaMetricLabel,
   quotaResultLabel,
+  quotaStatePrefixes,
+  quotaStateTone,
   quotaUnavailableLabel,
   relevantQuotaWindows,
 } from '../plugins/usage/src/ui/quota-format.ts';
@@ -202,4 +204,41 @@ test('only cold supported unverified views without a snapshot are auto-establish
     quotaAutoEstablishable(initialView({ current: { kind: 'available', snapshot } }), true, now),
     false,
   );
+});
+
+test('unsupported channels are neutral capability copy, not errors or stale observations', () => {
+  const zh = quotaUnavailableLabel('unsupported', 'zh');
+  const en = quotaUnavailableLabel('unsupported', 'en');
+  assert.match(zh, /不支持额度查询/);
+  assert.match(zh, /非观测故障|非故障/);
+  assert.match(en, /unsupported/i);
+  assert.match(en, /not an error|expected/i);
+  assert.equal(quotaResultLabel({ kind: 'unavailable', reason: 'unsupported' }, 'zh'), zh);
+
+  // The daemon marks every non-available view stale, but an unsupported runtime
+  // never had a snapshot: the UI must not prefix a misleading "stale" claim.
+  const unsupported = initialView({
+    current: { kind: 'unavailable', reason: 'unsupported' },
+    capabilities: { active: 'unsupported', passive: false },
+    freshness: 'stale',
+    connectivity: 'online',
+  });
+  assert.equal(quotaStateTone(unsupported), 'neutral');
+  assert.equal(quotaStatePrefixes(unsupported, 'zh'), '');
+  assert.equal(quotaStatePrefixes(unsupported, 'en'), '');
+
+  // An offline unsupported channel still states offline, but never "stale".
+  const offlineUnsupported = { ...unsupported, connectivity: 'offline' as const };
+  assert.equal(quotaStatePrefixes(offlineUnsupported, 'zh'), '离线 · ');
+  assert.equal(quotaStatePrefixes(offlineUnsupported, 'en'), 'Offline · ');
+
+  // A real snapshot that aged still gets the stale prefix.
+  const aged = initialView({
+    current: { kind: 'available', snapshot },
+    lastSnapshot: snapshot,
+    freshness: 'stale',
+  });
+  assert.equal(quotaStatePrefixes(aged, 'zh'), '陈旧观测 · ');
+  assert.equal(quotaStatePrefixes(aged, 'en'), 'Stale · ');
+  assert.equal(quotaStateTone(aged), 'default');
 });

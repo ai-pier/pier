@@ -11,6 +11,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { createApp, h } from 'vue';
 import { PierQuotaOverview } from './plugins/usage/src/ui/PierQuotaOverview.tsx';
+import { PierQuotaCard } from './plugins/usage/src/ui/PierQuotaCard.tsx';
 import { PierSessionQuotaBadge } from './plugins/usage/src/ui/PierSessionQuotaBadge.tsx';
 import { PierSessionQuotaBadge as VueBadge } from './plugins/usage/src/vue/quota.ts';
 import { register } from './plugins/usage/src/web/entry.tsx';
@@ -100,6 +101,17 @@ const pending=window.autoRequests.splice(0);
 for(const request of pending)request.resolve(makeEstablished(request.body));
 };
 window.disposeAuto=()=>root.unmount();
+};
+window.mountUnsupported=(theme,pending,locale)=>{
+window.__unsupportedClicks=0;
+const holder=document.getElementById('card');
+holder.className='pier-quota-root';
+holder.setAttribute('data-pier-theme',theme||'light');
+const unsupportedTarget={deviceId:'dev-runtime',sourceBindingId:'runtime.unsupported000000001',owner:{kind:'runtime',agent:'unsupported-runtime'},quotaScopeId:'synthetic',accountGeneration:'gen'};
+const unsupportedView={target:unsupportedTarget,current:{kind:'unavailable',reason:'unsupported'},capabilities:{active:'unsupported',passive:false},freshness:'stale',connectivity:'online'};
+const root=createRoot(document.getElementById('card'));
+root.render(React.createElement(PierQuotaCard,{view:unsupportedView,locale:locale||'zh',now:Date.now(),pending:Boolean(pending),canRefresh:false,onRefresh:()=>{window.__unsupportedClicks+=1;}}));
+window.disposeUnsupported=()=>root.unmount();
 };
 `;
 
@@ -507,6 +519,110 @@ test(
       assert.equal(refreshCountAfter, 4, 'the auto path must not loop after establishment');
       assert.deepEqual(errors, []);
       await page.evaluate(() => (window as unknown as { disposeAuto(): void }).disposeAuto());
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+test(
+  'quota UI: unsupported runtime is a neutral non-error card in light/dark, never stale, spinner or alert',
+  { timeout: 90_000 },
+  async () => {
+    const bundle = await build({
+      stdin: { contents: browserSource, resolveDir: root, loader: 'tsx' },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(root, 'plugins/usage/node_modules')],
+      define: { 'process.env.NODE_ENV': '"production"' },
+    });
+    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    await mkdir(resolve(root, 'dist/quota-visual'), { recursive: true });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    });
+    try {
+      for (const theme of ['light', 'dark'] as const) {
+        const page = await browser.newPage({ viewport: { width: 420, height: 720 } });
+        const errors: string[] = [];
+        page.on('pageerror', (error) => errors.push(error.message));
+        await page.setContent(
+          `<html style="color-scheme:${theme}"><head><style>${css}</style></head>` +
+            `<body style="margin:12px;background:${theme === 'dark' ? '#18181b' : '#ffffff'}"><div id="card"></div></body></html>`,
+        );
+        await page.addScriptTag({ content: bundle.outputFiles[0].text });
+        // Even if a parent ever marks the target pending, an unsupported
+        // capability must not render the "Reading…/观测中" spinner label.
+        await page.evaluate(
+          ({ theme }) => {
+            (
+              window as unknown as {
+                mountUnsupported: (theme: string, pending: boolean, locale?: string) => void;
+              }
+            ).mountUnsupported(theme, true, 'zh');
+          },
+          { theme },
+        );
+        const card = page.getByTestId('pier-quota-card');
+        await card.waitFor();
+        const state = card.locator('.pier-quota-state');
+        await state.waitFor();
+        const text = (await state.innerText()).trim();
+        assert.match(text, /不支持额度查询/);
+        assert.match(text, /非观测故障/);
+        assert.ok(!text.includes('陈旧观测'), `unsupported must not read as stale: ${text}`);
+        assert.equal(await state.getAttribute('data-tone'), 'neutral');
+        assert.equal(await state.getAttribute('data-reason'), 'unsupported');
+
+        const color = await state.evaluate((element) => getComputedStyle(element).color);
+        assert.equal(
+          color,
+          theme === 'light' ? 'rgb(82, 82, 91)' : 'rgb(161, 161, 170)',
+          `neutral muted text in ${theme}`,
+        );
+        assert.notEqual(color, 'rgb(185, 28, 28)', 'must not use critical red in light');
+        assert.notEqual(color, 'rgb(248, 113, 113)', 'must not use critical red in dark');
+
+        const refresh = card.getByRole('button');
+        assert.equal(await refresh.isDisabled(), true, 'unsupported refresh is disabled');
+        const buttonText = (await refresh.innerText()).trim();
+        assert.match(buttonText, /不支持/);
+        assert.ok(
+          !buttonText.includes('观测中') && !buttonText.includes('Reading'),
+          `no loading label for unsupported: ${buttonText}`,
+        );
+        assert.equal(await card.getByRole('alert').count(), 0, 'unsupported is not an alert');
+
+        await page.screenshot({
+          path: resolve(root, `dist/quota-visual/unsupported-${theme}.png`),
+          fullPage: true,
+        });
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+
+      const page = await browser.newPage({ viewport: { width: 420, height: 720 } });
+      await page.setContent(
+        `<html style="color-scheme:light"><head><style>${css}</style></head><body style="margin:12px"><div id="card"></div></body></html>`,
+      );
+      await page.addScriptTag({ content: bundle.outputFiles[0].text });
+      await page.evaluate(() => {
+        (
+          window as unknown as {
+            mountUnsupported: (theme: string, pending: boolean, locale?: string) => void;
+          }
+        ).mountUnsupported('light', false, 'en');
+      });
+      const text = (
+        await page.getByTestId('pier-quota-card').locator('.pier-quota-state').innerText()
+      ).trim();
+      assert.match(text, /Quota reads are unsupported/i);
+      assert.match(text, /not an error/i);
+      assert.ok(!/stale/i.test(text), `english unsupported must not say stale: ${text}`);
+      await page.close();
     } finally {
       await browser.close();
     }

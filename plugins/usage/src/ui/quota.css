@@ -94,6 +94,12 @@
 .pier-quota-state {
   color: var(--pq-muted);
 }
+/* A permanently unsupported runtime is a neutral capability fact, never an
+   error/warning: keep the muted token in both color schemes and never inherit
+   any future alert tint from [data-state='unavailable']. */
+.pier-quota-state[data-tone='neutral'] {
+  color: var(--pq-muted);
+}
 .pier-quota-scope-id {
   font-size: 12px;
   line-height: 1.4;

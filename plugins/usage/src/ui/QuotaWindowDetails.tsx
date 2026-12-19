@@ -84,18 +84,20 @@ export function QuotaRefreshButton({
 }) {
   const cooling = Boolean(view?.nextRefreshAt && Date.parse(view.nextRefreshAt) > now);
   const inactive = Boolean(view?.capabilities && view.capabilities.active !== 'supported');
-  const reason = !allowed
-    ? locale === 'en'
-      ? 'Refresh not authorized'
-      : '无刷新权限'
-    : inactive
-      ? view?.capabilities?.active === 'experimental'
-        ? locale === 'en'
-          ? 'Experimental quota reads are not enabled'
-          : '实验额度查询未启用'
-        : locale === 'en'
-          ? 'Active quota reads are unsupported'
-          : '不支持主动额度查询'
+  // Capability is the primary fact: an unsupported/experimental runtime cannot
+  // refresh at all, so its neutral reason wins over authorization/cooldown.
+  const reason = inactive
+    ? view?.capabilities?.active === 'experimental'
+      ? locale === 'en'
+        ? 'Experimental quota reads are not enabled'
+        : '实验额度查询未启用'
+      : locale === 'en'
+        ? 'Active quota reads are unsupported'
+        : '不支持主动额度查询'
+    : !allowed
+      ? locale === 'en'
+        ? 'Refresh not authorized'
+        : '无刷新权限'
       : view?.connectivity === 'offline'
         ? locale === 'en'
           ? 'Device offline'
@@ -112,15 +114,17 @@ export function QuotaRefreshButton({
       aria-label={`${locale === 'en' ? 'Refresh quota' : '手动刷新额度'}${reason ? `: ${reason}` : ''}`}
       onClick={onRefresh}
     >
-      {pending
-        ? locale === 'en'
-          ? 'Reading…'
-          : '观测中…'
-        : cooling
-          ? reason
-          : locale === 'en'
-            ? 'Refresh quota'
-            : '手动刷新额度'}
+      {inactive
+        ? reason
+        : pending
+          ? locale === 'en'
+            ? 'Reading…'
+            : '观测中…'
+          : cooling
+            ? reason
+            : locale === 'en'
+              ? 'Refresh quota'
+              : '手动刷新额度'}
     </button>
   );
 }

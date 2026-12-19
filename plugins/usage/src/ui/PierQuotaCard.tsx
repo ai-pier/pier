@@ -1,6 +1,6 @@
 import type { QuotaView } from '@ai-pier/core';
 import type { UsageLocale } from './format.ts';
-import { quotaResultLabel } from './quota-format.ts';
+import { quotaResultLabel, quotaStatePrefixes, quotaStateTone } from './quota-format.ts';
 import { QuotaExtraUsage, QuotaRefreshButton, QuotaWindowDetails } from './QuotaWindowDetails.tsx';
 
 export function PierQuotaCard({
@@ -43,10 +43,10 @@ export function PierQuotaCard({
       </header>
       <p
         className="pier-quota-state"
+        data-tone={quotaStateTone(view)}
         data-reason={view.current.kind === 'unavailable' ? view.current.reason : undefined}
       >
-        {view.connectivity === 'offline' ? (en ? 'Offline · ' : '离线 · ') : ''}
-        {view.freshness === 'stale' ? (en ? 'Stale · ' : '陈旧观测 · ') : ''}
+        {quotaStatePrefixes(view, locale)}
         {stateText}
       </p>
       {snapshot?.plan && (
