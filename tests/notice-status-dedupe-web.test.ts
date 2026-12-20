@@ -158,6 +158,19 @@ const cases: CaseSpec[] = [
     insideWork: true,
   },
   {
+    id: 'running-current',
+    title: '正在执行合成任务',
+    text: '正在执行合成任务',
+    status: 'running',
+    expectStrong: '正在执行合成任务',
+    expectChip: '执行中',
+    expectStatus: 'running',
+    decomposed: false,
+    expectName: '正在执行合成任务执行中',
+    hasDetails: false,
+    insideWork: true,
+  },
+  {
     id: 'custom-verbatim-state-word',
     title: '失败复盘记录',
     text: '失败复盘记录',
@@ -197,6 +210,71 @@ function caseMessages(c: CaseSpec): Message[] {
       },
     },
   ];
+}
+
+// WCAG 2.1 contrast measured from real computed styles. The chip is 11px
+// medium text, so the AA threshold is 4.5:1. Backgrounds are composited up
+// the real DOM chain because the notice itself is transparent and the painted
+// canvas lives on html/body in both the harness and the host app.
+interface StatusContrast {
+  color: string;
+  background: string;
+  ratio: number;
+}
+
+function collectStatusContrasts(): Record<string, StatusContrast> {
+  type Rgba = [number, number, number, number];
+  const parseColor = (value: string): Rgba => {
+    const match = value.match(/rgba?\(([^)]+)\)/);
+    if (!match) throw new Error('unparseable computed color: ' + value);
+    const parts = match[1].split(',').map((part) => Number(part.trim()));
+    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 1];
+  };
+  const compositeOver = (foreground: Rgba, backdrop: Rgba): Rgba => [
+    Math.round(foreground[0] * foreground[3] + backdrop[0] * (1 - foreground[3])),
+    Math.round(foreground[1] * foreground[3] + backdrop[1] * (1 - foreground[3])),
+    Math.round(foreground[2] * foreground[3] + backdrop[2] * (1 - foreground[3])),
+    1,
+  ];
+  const luminance = (color: Rgba): number => {
+    const channels = [color[0], color[1], color[2]].map((channel) => {
+      const value = channel / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const ratio = (foreground: Rgba, background: Rgba): number => {
+    const fg = luminance(foreground);
+    const bg = luminance(background);
+    return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+  };
+  const statuses = ['failed', 'interrupted', 'completed', 'running'] as const;
+  const result: Record<string, StatusContrast> = {};
+  for (const status of statuses) {
+    const chip = document.querySelector<HTMLElement>('.flow-status-' + status);
+    if (!chip) throw new Error('missing rendered chip for status ' + status);
+    const chipStyle = getComputedStyle(chip);
+    let backdrop = parseColor(getComputedStyle(document.documentElement).backgroundColor);
+    const ancestors: HTMLElement[] = [];
+    let parent = chip.parentElement;
+    while (parent) {
+      ancestors.push(parent);
+      parent = parent.parentElement;
+    }
+    for (let i = ancestors.length - 2; i >= 0; i -= 1) {
+      const node = ancestors[i];
+      if (!node) continue;
+      backdrop = compositeOver(parseColor(getComputedStyle(node).backgroundColor), backdrop);
+    }
+    const background = compositeOver(parseColor(chipStyle.backgroundColor), backdrop);
+    const foreground = compositeOver(parseColor(chipStyle.color), background);
+    result[status] = {
+      color: chipStyle.color,
+      background: 'rgb(' + background[0] + ', ' + background[1] + ', ' + background[2] + ')',
+      ratio: Number(ratio(foreground, background).toFixed(3)),
+    };
+  }
+  return result;
 }
 
 const harnessSource = (framework: 'react' | 'vue', casesJson: string): string => {
@@ -282,6 +360,23 @@ async function bundle(framework: 'react' | 'vue') {
   return { js: js.text, css: css.text };
 }
 
+// The real host theme defines the unified --pier-* semantic tokens via
+// primitives.css. A second contrast pass with this stylesheet loaded proves
+// the token-driven path stays readable, not only the standalone fallbacks.
+async function bundleHostTokens(): Promise<string> {
+  const output = await build({
+    entryPoints: [resolve(root, 'packages/react/src/primitives.css')],
+    bundle: true,
+    write: false,
+    minify: false,
+  });
+  const css = output.outputFiles?.[0]?.text;
+  if (!css || !css.includes('--pier-danger')) {
+    throw new Error('host token bundle missing semantic tokens');
+  }
+  return css;
+}
+
 interface HeadingRow {
   id: string;
   noticeTag: string;
@@ -296,17 +391,19 @@ interface HeadingRow {
 }
 
 test(
-  'real React and Vue MessageFlow mounts render notice state once with details, AX names and narrow-screen layouts',
+  'real React and Vue MessageFlow mounts render notice state once with details, AX names, AA contrast and narrow-screen layouts',
   { timeout: 300_000 },
   async () => {
     mkdirSync(evidenceDir, { recursive: true });
     // Sequential builds keep peak memory within the 4G verification container.
     const bundles = { react: await bundle('react'), vue: await bundle('vue') };
+    const hostTokensCss = await bundleHostTokens();
     const assets = new Map<string, { type: string; body: string }>();
     for (const framework of ['react', 'vue'] as const) {
       assets.set('/' + framework + '.js', { type: 'text/javascript', body: bundles[framework].js });
       assets.set('/' + framework + '.css', { type: 'text/css', body: bundles[framework].css });
     }
+    assets.set('/host-tokens.css', { type: 'text/css', body: hostTokensCss });
     const server = createServer((req, res) => {
       const url = req.url ?? '/';
       if (url === '/react' || url === '/vue') {
@@ -546,10 +643,30 @@ test(
                   s.overflow,
               );
             }
+            const contrasts = await page.evaluate(collectStatusContrasts);
+            for (const [status, contrast] of Object.entries(contrasts)) {
+              assert.ok(
+                contrast.ratio >= 4.5,
+                framework +
+                  '/' +
+                  width +
+                  '/' +
+                  theme +
+                  ' ' +
+                  status +
+                  ' chip contrast ' +
+                  contrast.ratio +
+                  ' (' +
+                  contrast.color +
+                  ' on ' +
+                  contrast.background +
+                  ') below AA 4.5:1',
+              );
+            }
             const shot = resolve(evidenceDir, framework + '-' + width + '-' + theme + '.png');
             await page.screenshot({ path: shot, fullPage: true });
             assert.ok(statSync(shot).size > 5000, 'screenshot too small: ' + shot);
-            matrix.push({ width, theme, ...metrics });
+            matrix.push({ width, theme, ...metrics, contrasts });
           }
         }
 
@@ -585,6 +702,39 @@ test(
         await page.screenshot({ path: shot1440, fullPage: true });
         assert.ok(statSync(shot1440).size > 5000);
 
+        // Host-theme path: load the real primitives token stylesheet and repeat
+        // the AA contrast measurement in both themes.
+        await page.addStyleTag({ url: '/host-tokens.css' });
+        const hostContrasts: Record<string, unknown> = {};
+        for (const theme of ['light', 'dark'] as const) {
+          await page.evaluate((t) => {
+            document.documentElement.setAttribute('data-theme', t);
+            const canvas = t === 'dark' ? '#14171e' : '#ffffff';
+            document.documentElement.style.background = canvas;
+            document.body.style.background = canvas;
+          }, theme);
+          await page.emulateMedia({ colorScheme: theme });
+          const contrasts = await page.evaluate(collectStatusContrasts);
+          hostContrasts[theme] = contrasts;
+          for (const [status, contrast] of Object.entries(contrasts)) {
+            assert.ok(
+              contrast.ratio >= 4.5,
+              framework +
+                '/host-token/' +
+                theme +
+                ' ' +
+                status +
+                ' chip contrast ' +
+                contrast.ratio +
+                ' (' +
+                contrast.color +
+                ' on ' +
+                contrast.background +
+                ') below AA 4.5:1',
+            );
+          }
+        }
+
         assert.deepEqual(pageErrors, [], framework + ' page errors: ' + pageErrors.join(' | '));
         report[framework] = {
           rows,
@@ -592,6 +742,7 @@ test(
           ariaRows,
           matrix,
           detailRows,
+          hostContrasts,
           pageErrors,
         };
         await page.close();
