@@ -249,6 +249,14 @@ export class FederatedService extends PierService {
       { id: ref.session },
     );
   }
+  override async setSessionPermissionMode(id: string, mode: string) {
+    if (!parseRemote(id)) return super.setSessionPermissionMode(id, mode);
+    const ref = await this.device(id);
+    return this.hub.call<{ permissionMode: string }>(ref.device, 'setPermissionMode', {
+      id: ref.session,
+      mode,
+    });
+  }
   async remoteRuntimes(deviceId: string): Promise<RuntimeSource[]> {
     if (!(await this.hub.store.get(deviceId)))
       throw new PierError('device_not_found', '设备不存在或已解除配对。', 404);

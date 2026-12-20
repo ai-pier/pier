@@ -72,6 +72,18 @@ export interface NativeDetail extends TranscriptPage {
   pendingQuestions?: PendingQuestion[];
   interruptibleTurnId?: string;
   canReview?: boolean;
+  /**
+   * Live, actionable native permission requests owned by this adapter process.
+   * This is the single projection the UI renders; it must agree with the
+   * `waiting-approval` activity and read-only access derived from the same map.
+   */
+  approvals?: Approval[];
+  /**
+   * A permission request that was projected earlier but can no longer be answered
+   * because its owning transport/request was lost. The session has already
+   * converged back to its persistent state; this only carries the recovery hint.
+   */
+  staleApproval?: { at: string };
   canConfigureReply?: boolean;
   canFork?: boolean;
   forkRequiresPrompt?: boolean;
@@ -211,6 +223,13 @@ export interface Adapter {
     },
   ): Promise<Receipt>;
   permissionModes?(nativeId?: string): Promise<PermissionMode[]>;
+  /**
+   * Apply a permission tier to a live session without sending a prompt.
+   * Implementations must use the source's real session mode protocol; modes that
+   * require a different process/transport (e.g. bypass/full-access) must fail
+   * explicitly instead of pretending the live session escalated.
+   */
+  setPermissionMode?(nativeId: string, mode: string): Promise<{ permissionMode: string }>;
   createModels?(cwd: string): Promise<ReplyModels>;
   observe?(listener: (hint: NativeChange) => void): Promise<() => void>;
   readHtml?(nativeId: string, key: string): Promise<string>;

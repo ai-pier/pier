@@ -27,6 +27,12 @@ import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import { pierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
+import {
+  isElevatedPermissionId,
+  permissionDisplayName,
+  PermissionModeMenu,
+  usePermissionModesQuery,
+} from './PermissionModePicker.tsx';
 
 export interface RuntimeChoice {
   id: Agent;
@@ -46,19 +52,6 @@ const effortNamesEn: Record<string, string> = {
   ultra: 'Ultra',
 };
 
-const knownPermissionLabelsEn: Record<string, string> = {
-  dontAsk: 'Auto Deny',
-  acceptEdits: 'Auto-Accept Edits',
-  'accept-edits': 'Auto-Accept Edits',
-  auto: 'Auto Mode',
-  default: 'Default',
-  plan: 'Plan Mode',
-  bypassPermissions: 'Full Access',
-  'full-access': 'Full Access',
-  'ask-user': 'Ask Approval',
-  'auto-review': 'Auto Review',
-};
-
 const effortNames: Record<string, string> = {
   none: '无',
   minimal: '极低',
@@ -68,19 +61,6 @@ const effortNames: Record<string, string> = {
   xhigh: '很高',
   max: '最高',
   ultra: '超高',
-};
-
-const knownPermissionLabels: Record<string, string> = {
-  dontAsk: '自动拒绝',
-  acceptEdits: '自动接受编辑',
-  'accept-edits': '自动接受编辑',
-  auto: '自动模式',
-  default: '默认（请求批准）',
-  plan: '计划模式',
-  bypassPermissions: '完全访问',
-  'full-access': '完全访问',
-  'ask-user': '请求批准',
-  'auto-review': '帮我批准',
 };
 
 function wireLabel(wireApi?: string) {
@@ -214,15 +194,12 @@ export function ExecutionPanel({
     retry: false,
   });
 
-  const permissionsQuery = useQuery({
-    queryKey: ['permission-modes', deviceId ?? '', agent, sessionId],
-    queryFn: ({ signal }) =>
-      sessionId
-        ? client.sessionPermissionModes(sessionId, { signal })
-        : client.permissionModes(agent, { deviceId, signal }),
+  const permissionsQuery = usePermissionModesQuery({
+    client,
+    deviceId,
+    sessionId,
+    agent,
     enabled: showPermissions && !disabled && !!agent,
-    staleTime: 60_000,
-    retry: false,
   });
 
   const catalogData = modelCatalog.data;
@@ -245,23 +222,13 @@ export function ExecutionPanel({
   const effort = showLastUsed || proxyActive ? undefined : (modelValue?.effort ?? inheritedEffort);
   const { isEn } = useLocale();
   const effortMap = isEn ? effortNamesEn : effortNames;
-  const permMap = isEn ? knownPermissionLabelsEn : knownPermissionLabels;
   const effortLabel = effort ? (effortMap[effort] ?? effort) : undefined;
 
   const effectivePermissionId = permissionMode ?? modelCurrent?.permissionMode;
-  const selectedPermission = permissionsQuery.data?.find((m) => m.id === effectivePermissionId);
-  const defaultPermission = permissionsQuery.data?.find((m) => m.isDefault);
   const permissionLabel = showPermissions
-    ? (selectedPermission?.label ??
-      (effectivePermissionId
-        ? (permMap[effectivePermissionId] ?? effectivePermissionId)
-        : (defaultPermission?.label ?? (isEn ? 'Default' : '默认权限'))))
+    ? permissionDisplayName(effectivePermissionId, permissionsQuery.data, isEn, agent)
     : undefined;
-  const isElevatedPermission =
-    effectivePermissionId === 'bypassPermissions' ||
-    effectivePermissionId === 'full-access' ||
-    (!effectivePermissionId &&
-      (defaultPermission?.id === 'bypassPermissions' || defaultPermission?.id === 'full-access'));
+  const isElevatedPermission = isElevatedPermissionId(effectivePermissionId, permissionsQuery.data);
 
   const showModelSection =
     modelConfigurable ||
@@ -893,72 +860,17 @@ export function ExecutionPanel({
                         }
                       >
                         <div className="exec-col-title">
-                          <span>权限模式</span>
+                          <span>{isEn ? 'Permission' : '权限模式'}</span>
                         </div>
-                        <div className="exec-col-scroll" role="menu" aria-label="权限模式选项">
-                          <button
-                            role="menuitemradio"
-                            type="button"
-                            aria-checked={!permissionMode}
-                            className={'exec-item' + (!permissionMode ? ' is-active' : '')}
-                            onClick={() => onChangePermission?.(undefined)}
-                          >
-                            <span className="exec-item-copy">
-                              <strong>{agent === 'codex' ? '沿用会话设置' : '沿用默认'}</strong>
-                              <small>
-                                {defaultPermission?.description ?? '沿用运行时当前的权限设置。'}
-                              </small>
-                            </span>
-                            {!permissionMode && <Icon name="check" size={14} />}
-                          </button>
-                          {permissionsQuery.data?.map((item) => {
-                            const active = permissionMode === item.id;
-                            return (
-                              <button
-                                key={item.id}
-                                role="menuitemradio"
-                                type="button"
-                                aria-checked={active}
-                                className={'exec-item' + (active ? ' is-active' : '')}
-                                onClick={() => {
-                                  if (
-                                    item.requiresConfirmation &&
-                                    effectivePermissionId !== item.id &&
-                                    !window.confirm(
-                                      '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
-                                    )
-                                  )
-                                    return;
-                                  onChangePermission?.(item.id);
-                                }}
-                              >
-                                <span className="exec-item-copy">
-                                  <span className="exec-item-row">
-                                    <strong>{item.label}</strong>
-                                    {item.requiresConfirmation && (
-                                      <span className="exec-warn-dot" title="高权限模式" />
-                                    )}
-                                  </span>
-                                  <small>{item.description}</small>
-                                </span>
-                                {active && <Icon name="check" size={14} />}
-                              </button>
-                            );
-                          })}
-                          {permissionsQuery.isPending && (
-                            <p className="exec-state" role="status">
-                              正在读取权限模式…
-                            </p>
-                          )}
-                          {permissionsQuery.error && (
-                            <p className="exec-state is-error" role="alert">
-                              {problem(permissionsQuery.error)}
-                            </p>
-                          )}
-                          {permissionsQuery.data?.length === 0 && (
-                            <p className="exec-state">此来源由原生客户端管理权限。</p>
-                          )}
-                        </div>
+                        <PermissionModeMenu
+                          modes={permissionsQuery.data}
+                          isPending={permissionsQuery.isPending}
+                          error={permissionsQuery.error}
+                          agent={agent}
+                          permissionMode={permissionMode}
+                          effectivePermissionId={effectivePermissionId}
+                          onSelect={onChangePermission}
+                        />
                       </div>
                     )}
                   </section>

@@ -10,6 +10,7 @@ import { Icon } from './Icon.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
+import { LivePermissionModeBar } from './PermissionModePicker.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 
@@ -231,11 +232,31 @@ export function Composer(props: ComposerProps) {
               isActive: detail.session.activity.state === 'running',
             }}
           />
+          {detail.staleApproval && (
+            <p role="status" className="stale-approval-hint" data-testid="stale-approval-hint">
+              {isEn
+                ? 'The native approval request is no longer answerable because its connection was lost. Resend the message to raise a fresh approval.'
+                : '原审批请求所在连接已失效，无法继续答复；请重新发送消息以发起新的审批。'}
+            </p>
+          )}
           {readOnly ? (
             !questions.expanded && (
               <div className="readonly" data-testid="read-only">
                 <strong>{canReview ? '暂不可续聊' : '仅可查看'}</strong>
                 <span>{readOnlyReason}</span>
+                {(detail.session.activity.state === 'waiting-approval' ||
+                  !!detail.approvals?.length) && (
+                  <LivePermissionModeBar
+                    client={client}
+                    sessionId={id}
+                    agent={detail.session.agent}
+                    deviceId={remoteDeviceId}
+                    currentMode={
+                      draft.settings?.permissionMode ?? detail.replySelection?.permissionMode
+                    }
+                    disabled={connectionDisconnected || stale}
+                  />
+                )}
                 {detail.lastReplyModel && (
                   <ReadOnlyLastModelChip
                     model={detail.lastReplyModel}

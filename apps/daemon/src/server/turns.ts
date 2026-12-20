@@ -1,6 +1,7 @@
 import { answerNativeQuestion, parseQuestionSubmission } from '../questions.ts';
 import {
   PierError,
+  isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
   type Activity,
   type PierEvent,
@@ -82,7 +83,7 @@ export function registerTurnRoutes(
   );
   api.post<{
     Params: { id: string };
-    Body: { key: string; decision: 'accept' | 'decline'; requestId: string };
+    Body: { key: string; decision: 'accept' | 'always' | 'decline'; requestId: string };
   }>(
     '/sessions/:id/approvals/decision',
     {
@@ -94,7 +95,7 @@ export function registerTurnRoutes(
           additionalProperties: false,
           properties: {
             key: { type: 'string', minLength: 1, maxLength: 4096 },
-            decision: { enum: ['accept', 'decline'] },
+            decision: { enum: ['accept', 'always', 'decline'] },
             requestId: { type: 'string', format: 'uuid' },
           },
         },
@@ -103,7 +104,7 @@ export function registerTurnRoutes(
     async (req) => {
       const { key, decision, requestId } = req.body;
       const lock = await journal.sessionPermissionLock(req.params.id);
-      if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && decision === 'accept') {
+      if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && decision !== 'decline') {
         throw new PierError(
           'permission_locked',
           '该会话已锁定为只读权限上限，禁止批准提权或写入操作。',
@@ -126,6 +127,34 @@ export function registerTurnRoutes(
         'pier.approval.returned',
       );
       return { ok: true };
+    },
+  );
+  // Live permission-tier switch while a native approval wait is blocking the
+  // composer. The adapter applies the source's real session mode protocol.
+  api.post<{ Params: { id: string }; Body: { mode: string } }>(
+    '/sessions/:id/permission-mode',
+    {
+      schema: {
+        params,
+        body: {
+          type: 'object',
+          required: ['mode'],
+          additionalProperties: false,
+          properties: { mode: { type: 'string', minLength: 1, maxLength: 64, pattern: '\\S' } },
+        },
+      },
+    },
+    async (req) => {
+      const { mode } = req.body;
+      const lock = await journal.sessionPermissionLock(req.params.id);
+      if (lock && !isPermissionModeWithinCeiling(mode, lock.maxPermissionMode)) {
+        throw new PierError(
+          'permission_locked',
+          '该会话已锁定权限上限，不能切换到更高权限模式。',
+          403,
+        );
+      }
+      return service.setSessionPermissionMode(req.params.id, mode);
     },
   );
   function matchesWaitEvent(until: SessionWaitUntil, event: PierEvent): string | undefined {

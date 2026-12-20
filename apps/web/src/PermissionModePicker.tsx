@@ -1,0 +1,315 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Agent, PermissionMode } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import { Icon } from './Icon.tsx';
+import { useLocale } from './i18n.tsx';
+import { problem } from './environment.ts';
+import { pierKeys } from './pier-cache.ts';
+
+export const knownPermissionLabelsEn: Record<string, string> = {
+  dontAsk: 'Auto Deny',
+  acceptEdits: 'Auto-Accept Edits',
+  'accept-edits': 'Auto-Accept Edits',
+  auto: 'Auto Mode',
+  default: 'Default',
+  plan: 'Plan Mode',
+  bypassPermissions: 'Full Access',
+  'full-access': 'Full Access',
+  'ask-user': 'Ask Approval',
+  'auto-review': 'Auto Review',
+};
+
+export const knownPermissionLabels: Record<string, string> = {
+  dontAsk: '自动拒绝',
+  acceptEdits: '自动接受编辑',
+  'accept-edits': '自动接受编辑',
+  auto: '自动模式',
+  default: '默认（请求批准）',
+  plan: '计划模式',
+  bypassPermissions: '完全访问',
+  'full-access': '完全访问',
+  'ask-user': '请求批准',
+  'auto-review': '帮我批准',
+};
+
+export function permissionDisplayName(
+  id: string | undefined,
+  modes: readonly PermissionMode[] | undefined,
+  isEn: boolean,
+  agent?: Agent,
+): string | undefined {
+  const map = isEn ? knownPermissionLabelsEn : knownPermissionLabels;
+  if (id) return modes?.find((m) => m.id === id)?.label ?? map[id] ?? id;
+  const fallback = modes?.find((m) => m.isDefault)?.label;
+  if (fallback) return fallback;
+  if (agent === 'codex') return isEn ? 'Follow session' : '沿用会话设置';
+  return isEn ? 'Default' : '默认权限';
+}
+
+export function isElevatedPermissionId(
+  id: string | undefined,
+  modes: readonly PermissionMode[] | undefined,
+): boolean {
+  if (id === 'bypassPermissions' || id === 'full-access') return true;
+  if (id) return false;
+  const defaultMode = modes?.find((m) => m.isDefault);
+  return defaultMode?.id === 'bypassPermissions' || defaultMode?.id === 'full-access';
+}
+
+export function usePermissionModesQuery({
+  client,
+  deviceId,
+  sessionId,
+  agent,
+  enabled = true,
+}: {
+  client: PierClient;
+  deviceId?: string;
+  sessionId?: string;
+  agent: Agent;
+  enabled?: boolean;
+}) {
+  return useQuery({
+    queryKey: ['permission-modes', deviceId ?? '', agent, sessionId],
+    queryFn: ({ signal }) =>
+      sessionId
+        ? client.sessionPermissionModes(sessionId, { signal })
+        : client.permissionModes(agent, { deviceId, signal }),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+interface PermissionModeMenuProps {
+  modes: readonly PermissionMode[] | undefined;
+  isPending: boolean;
+  error: unknown;
+  agent: Agent;
+  /** Draft override; undefined means the source default. */
+  permissionMode?: string;
+  /** The resolved mode used to mark the active row. */
+  effectivePermissionId?: string;
+  onSelect?(mode?: string): void;
+}
+
+/** The selectable permission list rendered inside the ExecutionPanel popover. */
+export function PermissionModeMenu({
+  modes,
+  isPending,
+  error,
+  agent,
+  permissionMode,
+  effectivePermissionId,
+  onSelect,
+}: PermissionModeMenuProps) {
+  const { isEn } = useLocale();
+  const defaultPermission = modes?.find((m) => m.isDefault);
+  return (
+    <div
+      className="exec-col-scroll"
+      role="menu"
+      aria-label={isEn ? 'Permission modes' : '权限模式选项'}
+    >
+      <button
+        role="menuitemradio"
+        type="button"
+        aria-checked={!permissionMode}
+        className={'exec-item' + (!permissionMode ? ' is-active' : '')}
+        onClick={() => onSelect?.(undefined)}
+      >
+        <span className="exec-item-copy">
+          <strong>
+            {agent === 'codex'
+              ? isEn
+                ? 'Follow session'
+                : '沿用会话设置'
+              : isEn
+                ? 'Use default'
+                : '沿用默认'}
+          </strong>
+          <small>
+            {defaultPermission?.description ??
+              (isEn
+                ? 'Keep the runtime current permission setting.'
+                : '沿用运行时当前的权限设置。')}
+          </small>
+        </span>
+        {!permissionMode && <Icon name="check" size={14} />}
+      </button>
+      {modes?.map((item) => {
+        const active =
+          permissionMode === item.id || (!permissionMode && effectivePermissionId === item.id);
+        return (
+          <button
+            key={item.id}
+            role="menuitemradio"
+            type="button"
+            aria-checked={active}
+            className={'exec-item' + (active ? ' is-active' : '')}
+            onClick={() => {
+              if (
+                item.requiresConfirmation &&
+                effectivePermissionId !== item.id &&
+                !window.confirm(
+                  isEn
+                    ? 'Full access lets the agent run actions without per-step approval. Continue?'
+                    : '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
+                )
+              )
+                return;
+              onSelect?.(item.id);
+            }}
+          >
+            <span className="exec-item-copy">
+              <span className="exec-item-row">
+                <strong>{item.label}</strong>
+                {item.requiresConfirmation && (
+                  <span
+                    className="exec-warn-dot"
+                    title={isEn ? 'High-permission mode' : '高权限模式'}
+                  />
+                )}
+              </span>
+              <small>{item.description}</small>
+            </span>
+            {active && <Icon name="check" size={14} />}
+          </button>
+        );
+      })}
+      {isPending && (
+        <p className="exec-state" role="status">
+          {isEn ? 'Loading permission modes…' : '正在读取权限模式…'}
+        </p>
+      )}
+      {error ? (
+        <p className="exec-state is-error" role="alert">
+          {problem(error)}
+        </p>
+      ) : null}
+      {modes && modes.length === 0 && (
+        <p className="exec-state">
+          {isEn ? 'Managed by the native client.' : '此来源由原生客户端管理权限。'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Compact live tier switch shown in the read-only approval wait state. It applies
+ * the source's real session mode protocol immediately; sources without a session
+ * mode protocol (Agy App) receive accurate in-app guidance instead of fake options.
+ */
+export function LivePermissionModeBar({
+  client,
+  sessionId,
+  agent,
+  deviceId,
+  currentMode,
+  disabled = false,
+}: {
+  client: PierClient;
+  sessionId: string;
+  agent: Agent;
+  deviceId?: string;
+  currentMode?: string;
+  disabled?: boolean;
+}) {
+  const { isEn } = useLocale();
+  const cache = useQueryClient();
+  const [error, setError] = useState('');
+  const modesQuery = usePermissionModesQuery({ client, sessionId, agent, deviceId });
+  const mutation = useMutation({
+    mutationFn: (mode: string) => client.setSessionPermissionMode(sessionId, mode),
+    onSuccess: () => {
+      setError('');
+      void cache.invalidateQueries({ queryKey: pierKeys.session(sessionId) });
+    },
+    onError: (cause) => setError(problem(cause)),
+  });
+
+  if (modesQuery.isPending) {
+    return (
+      <p className="exec-state" role="status" data-testid="live-permission-mode">
+        {isEn ? 'Loading permission modes…' : '正在读取权限模式…'}
+      </p>
+    );
+  }
+  if (modesQuery.isError) {
+    return (
+      <p className="exec-state is-error" role="alert" data-testid="live-permission-mode">
+        {problem(modesQuery.error)}
+      </p>
+    );
+  }
+  const modes = modesQuery.data ?? [];
+  if (modes.length === 0) {
+    return (
+      <div className="readonly-permission-guidance" data-testid="app-permission-guidance">
+        <strong>
+          {isEn ? 'Permission is managed in the native app' : '权限由原生客户端统一管理'}
+        </strong>
+        <span>
+          {agent === 'agy-app'
+            ? isEn
+              ? 'Agy App has no per-session permission protocol. Open Agy App Settings → Permissions / Auto-execution to change the global auto-execution policy and permission preset; it applies to this session on the next turn.'
+              : 'Agy App 不提供会话级权限切换接口。请打开 Agy App「设置 → 权限 / 自动执行」，调整全局自动执行策略与权限预设；该设置对本会话的后续请求生效。'
+            : isEn
+              ? 'This source manages permissions natively and has no live session-mode switch.'
+              : '此来源由原生客户端管理权限，不支持会话进行中切换模式。'}
+        </span>
+      </div>
+    );
+  }
+
+  const value = currentMode && modes.some((m) => m.id === currentMode) ? currentMode : '';
+  return (
+    <div className="readonly-recovery" data-testid="live-permission-mode">
+      <label className="readonly-recovery-action">
+        <span>{isEn ? 'Permission tier' : '权限模式'}</span>
+        <select
+          aria-label={isEn ? 'Switch permission tier' : '切换权限模式'}
+          data-testid="live-permission-select"
+          value={value}
+          disabled={disabled || mutation.isPending}
+          onChange={(event) => {
+            const mode = event.target.value;
+            if (!mode || mode === currentMode) return;
+            const target = modes.find((m) => m.id === mode);
+            if (
+              target?.requiresConfirmation &&
+              !window.confirm(
+                isEn
+                  ? 'Full access lets the agent run actions without per-step approval. Continue?'
+                  : '完全访问允许 Agent 执行操作，无需逐项授权。确认使用？',
+              )
+            )
+              return;
+            mutation.mutate(mode);
+          }}
+        >
+          <option value="" disabled>
+            {isEn ? 'Choose tier' : '选择权限模式'}
+          </option>
+          {modes.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {mutation.isPending && (
+        <span className="exec-state" role="status">
+          {isEn ? 'Switching…' : '正在切换…'}
+        </span>
+      )}
+      {error && (
+        <p className="exec-state is-error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}

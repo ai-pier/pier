@@ -405,12 +405,12 @@ export function registerDeviceSessionHandlers(
     'decision',
     session.extend({
       key: z.string().min(1).max(4096),
-      decision: z.enum(['accept', 'decline']),
+      decision: z.enum(['accept', 'always', 'decline']),
       requestId,
     }),
     async (p) => {
       const lock = await node.journal.sessionPermissionLock(p.id);
-      if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && p.decision === 'accept') {
+      if (lock && isReadOnlyPermissionMode(lock.maxPermissionMode) && p.decision !== 'decline') {
         throw new PierError(
           'permission_locked',
           '该会话已锁定为只读权限上限，禁止批准提权或写入操作。',
@@ -427,6 +427,17 @@ export function registerDeviceSessionHandlers(
       );
     },
   );
+  serve('setPermissionMode', session.extend({ mode: z.string().min(1).max(64) }), async (p) => {
+    const lock = await node.journal.sessionPermissionLock(p.id);
+    if (lock && !isPermissionModeWithinCeiling(p.mode, lock.maxPermissionMode)) {
+      throw new PierError(
+        'permission_locked',
+        '该会话已锁定权限上限，不能切换到更高权限模式。',
+        403,
+      );
+    }
+    return node.service.setSessionPermissionMode(p.id, p.mode);
+  });
   serve('operation', z.object({ requestId }).strict(), async (p) =>
     node.journal.operation(p.requestId, (id, cwd) => node.service.authorizeRecord(id, cwd)),
   );

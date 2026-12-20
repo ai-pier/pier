@@ -17,6 +17,7 @@ import {
   resolveInheritedPermissionMode,
   resolvePermissionModeForCeiling,
   type Adapter,
+  type Decision,
   type Message,
   type NativeChange,
   type NativeSession,
@@ -115,7 +116,7 @@ function createPermissionAwareAdapter(options: {
   const sends: RecordedSend[] = [];
   const forks: RecordedFork[] = [];
   const creates: Array<{ nativeId: string; text: string; permissionMode?: string }> = [];
-  const decisions: Array<{ nativeId: string; key: string; decision: 'accept' | 'decline' }> = [];
+  const decisions: Array<{ nativeId: string; key: string; decision: Decision }> = [];
 
   const adapter: Adapter = {
     agent: options.agent,

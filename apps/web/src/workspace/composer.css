@@ -31,6 +31,43 @@
   font: inherit;
 }
 
+/* A previously projected approval whose owning transport was lost. */
+.stale-approval-hint {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--tone-attention-bg);
+  border: 1px solid var(--tone-attention-border);
+  color: var(--tone-attention);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Sources without a live session-mode protocol (e.g. Agy App). */
+.readonly-permission-guidance {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-basis: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.readonly-permission-guidance strong {
+  color: var(--ink-primary);
+  font-size: 13px;
+}
+
+.readonly-permission-guidance span {
+  min-width: 0;
+}
+
 /* Composer */
 .composer {
   flex-shrink: 0;

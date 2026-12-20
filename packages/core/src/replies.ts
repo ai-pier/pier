@@ -1,9 +1,14 @@
 import { PierError } from './error.ts';
-export type Decision = 'accept' | 'decline';
+export type Decision = 'accept' | 'always' | 'decline';
 export interface Approval {
   key: string;
   title: string;
   description: string;
+  /**
+   * Actionable choices projected from the native request. `accept` grants once,
+   * `always` grants for the session when the source protocol supports it, and
+   * `decline` rejects. The source owns which choices are actually available.
+   */
   choices: Decision[];
 }
 export interface Question {

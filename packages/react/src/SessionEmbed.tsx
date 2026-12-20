@@ -224,7 +224,6 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
   const {
     interrupting,
     decidingKey,
-    canReply,
     isRunning,
     queuedMessages,
     pendingQuestions,
@@ -401,7 +400,7 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
       )}
 
       {detail && <RunningBar activity={detail.session.activity} turns={projectedTurns} />}
-      {canReply && approvals.length > 0 && (
+      {mode !== 'read-only' && approvals.length > 0 && (
         <div
           className="dlg-embed-approvals"
           role="region"
@@ -421,7 +420,17 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
                     disabled={decidingKey === approval.key}
                     onClick={() => void handleDecision(approval.key, 'accept')}
                   >
-                    {isEn ? 'Approve' : '允许'}
+                    {isEn ? 'Allow once' : '允许这一次'}
+                  </button>
+                )}
+                {approval.choices.includes('always') && (
+                  <button
+                    type="button"
+                    className="dlg-embed-btn"
+                    disabled={decidingKey === approval.key}
+                    onClick={() => void handleDecision(approval.key, 'always')}
+                  >
+                    {isEn ? 'Allow for session' : '始终允许此会话'}
                   </button>
                 )}
                 {approval.choices.includes('decline') && (

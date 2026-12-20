@@ -539,6 +539,22 @@ export class PierService {
     return (await adapter.permissionModes?.(nativeId)) ?? [];
   }
 
+  /** Apply a permission tier to a live session; the adapter owns protocol semantics. */
+  async setSessionPermissionMode(id: string, mode: string) {
+    const { adapter, nativeId } = await this.authorize(id, true);
+    const modes = (await adapter.permissionModes?.(nativeId)) ?? [];
+    if (!modes.some((item) => item.id === mode))
+      throw new PierError('permission_mode_unavailable', '该来源不支持此权限模式。', 409);
+    if (!adapter.setPermissionMode)
+      throw new PierError(
+        'permission_mode_unavailable',
+        '该来源不支持在会话进行中切换权限模式。',
+        409,
+      );
+    const result = await adapter.setPermissionMode(nativeId, mode);
+    return { permissionMode: result.permissionMode };
+  }
+
   private async creationDirectory(cwd: string) {
     if (!isAbsolute(cwd))
       throw new PierError('invalid_directory', '请输入工作目录的绝对路径。', 400);

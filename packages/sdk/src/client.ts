@@ -298,6 +298,16 @@ export class PierClient extends WorkspaceClient {
       options,
     );
   }
+  setSessionPermissionMode(id: string, mode: string) {
+    return this.request<{ permissionMode: string }>(
+      '/api/sessions/' + encodeURIComponent(id) + '/permission-mode',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      },
+    );
+  }
   create(
     agent: Agent,
     cwd: string,

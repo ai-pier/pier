@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { Approval, Decision, Session } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
@@ -6,27 +6,49 @@ import { pierKeys } from './pier-cache.ts';
 import { agentName, problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 
-const decisionNamesZh: Record<Decision, string> = { accept: '允许这一次', decline: '拒绝' };
-const decisionNamesEn: Record<Decision, string> = { accept: 'Allow Once', decline: 'Decline' };
+const decisionNamesZh: Record<Decision, string> = {
+  accept: '允许这一次',
+  always: '始终允许此会话',
+  decline: '拒绝',
+};
+const decisionNamesEn: Record<Decision, string> = {
+  accept: 'Allow Once',
+  always: 'Always Allow',
+  decline: 'Decline',
+};
 
 export function Approvals({
   session,
   client,
   disabled = false,
+  cards: projectedCards,
 }: {
   session: Session;
   client: PierClient;
   /** Hub/SSE link is down: decisions would fail with delivery_unknown, so block the buttons. */
   disabled?: boolean;
+  /**
+   * Live, adapter-projected cards from the session detail. When supplied they are
+   * the single source of truth; the manual inspect result is only a fallback for
+   * embedders that do not project cards.
+   */
+  cards?: readonly Approval[];
 }) {
   const { isEn } = useLocale();
   const decisionNames = isEn ? decisionNamesEn : decisionNamesZh;
   const cache = useQueryClient();
   const mutationKey = ['review', session.id];
   const busy = useIsMutating({ mutationKey }) > 0;
-  const [cards, setCards] = useState<Approval[]>([]);
+  const [inspectedCards, setInspectedCards] = useState<Approval[]>([]);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
+  const projected = projectedCards !== undefined;
+  const cards = projected ? [...projectedCards] : inspectedCards;
+
+  // The projected list is authoritative; drop any stale manual result when it changes.
+  useEffect(() => {
+    if (projected) setInspectedCards([]);
+  }, [projected, projectedCards]);
 
   function clearFeedback() {
     setFailure('');
@@ -34,18 +56,19 @@ export function Approvals({
   }
   function onError(err: unknown) {
     // The native request may already have been cleared by another client.
-    setCards([]);
+    setInspectedCards([]);
     setFailure(problem(err));
+    void cache.invalidateQueries({ queryKey: pierKeys.session(session.id) });
   }
   const inspect = useMutation({
     mutationKey,
     mutationFn: () => client.approvals(session.id),
     onMutate: () => {
       clearFeedback();
-      setCards([]);
+      setInspectedCards([]);
     },
     onSuccess: (list) => {
-      setCards(list);
+      setInspectedCards(list);
       if (list.length === 0)
         setNotice(isEn ? 'No pending approval requests.' : '当前没有待确认操作。');
     },
@@ -57,7 +80,7 @@ export function Approvals({
       client.decide(session.id, card.key, choice),
     onMutate: clearFeedback,
     onSuccess: (_receipt, { card, choice }) => {
-      setCards((items) => items.filter((item) => item.key !== card.key));
+      setInspectedCards((items) => items.filter((item) => item.key !== card.key));
       setNotice(
         isEn
           ? `Sent "${decisionNames[choice]}" back to the session. Check the transcript for progress.`
@@ -71,6 +94,7 @@ export function Approvals({
     <section
       className="approvals"
       aria-label={isEn ? 'Native permission requests' : '原生权限请求'}
+      data-testid="approvals-section"
     >
       <div className="reading">
         <div className="approvals-bar">
@@ -113,6 +137,7 @@ export function Approvals({
                 <button
                   type="button"
                   key={choice}
+                  data-testid={`approval-decision-${choice}`}
                   disabled={busy || disabled}
                   onClick={() => {
                     if (!cache.isMutating({ mutationKey })) decide.mutate({ card, choice });
