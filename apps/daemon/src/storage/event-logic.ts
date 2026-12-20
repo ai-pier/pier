@@ -30,6 +30,7 @@ export type EventEmission = Omit<
 >;
 
 export type StoredLiveItem = {
+  inputId?: string;
   turn: string;
   item: string;
   observer: string;
@@ -40,6 +41,7 @@ export type StoredLiveItem = {
 };
 
 export type StoredLiveSubmission = {
+  interrupted: boolean | number;
   request: string;
   message: string;
   source: string | null;
@@ -122,20 +124,25 @@ export function buildPluginEventBody(pluginId: string, input: PluginEventPublish
 export function evaluateNativeTextUpdate(
   previous: StoredLiveItem | undefined,
   sample: NativeLiveText,
-): 'skip' | 'apply' {
-  if (!previous) return 'apply';
+): string | undefined {
+  if (!previous) return sample.text;
+  if (previous.inputId && sample.inputId && previous.inputId !== sample.inputId)
+    throw new Error('Conflicting input identities for one native item');
   const upgradeToFullPrefix = sample.fromStart && !previous.fromStart;
   // Two mid-item subscriptions have no common offset. Keep the selected
   // observation unless a connection can prove the prefix from the start.
   const sameOrigin =
     previous.observer === sample.observerId || (sample.fromStart && previous.fromStart);
-  if (!upgradeToFullPrefix && (!sameOrigin || previous.text.startsWith(sample.text))) {
-    return 'skip';
+  if (!upgradeToFullPrefix && !sameOrigin) return;
+  if (!upgradeToFullPrefix && previous.text.startsWith(sample.text)) {
+    // The durable item key identifies this output. An older prefix can still
+    // carry a newly observed input link, without replacing newer text.
+    return !previous.inputId && sample.inputId ? previous.text : undefined;
   }
   if (!upgradeToFullPrefix && !sample.text.startsWith(previous.text)) {
     throw new Error('Native text prefix diverged for the same turn and item');
   }
-  return 'apply';
+  return sample.text;
 }
 
 export function buildLiveRows(
@@ -150,6 +157,7 @@ export function buildLiveRows(
         item: row.item,
         anchor: 'turn',
         sourceMessageId: row.item,
+        ...(row.inputId && { inputId: row.inputId }),
         at: row.at,
         text: row.text,
         phase: row.phase ?? undefined,
@@ -163,6 +171,7 @@ export function buildLiveRows(
         item: row.message,
         anchor: 'submission',
         sourceMessageId: row.source ?? undefined,
+        ...(row.interrupted && !row.source ? { streamInterrupted: true } : {}),
         at: row.at,
         text: row.text,
       }),

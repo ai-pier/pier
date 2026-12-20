@@ -4,6 +4,7 @@ import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import type { EventStoreInput } from './storage/event-types.ts';
 import { asEventStorage } from './storage/sqlite.ts';
+import { newSessionStream } from './stream-callback.ts';
 import type { JournalStoreInput, SetSessionIsolationInput } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
@@ -103,9 +104,7 @@ export async function createNativeSession(
           isolation,
           sessionCreated,
         });
-      return prepared.deliver((id, update) => {
-        void events.stream({ id, cwd: prepared.cwd, agent }, requestId, update);
-      });
+      return prepared.deliver(newSessionStream(events, { cwd: prepared.cwd, agent }, requestId));
     },
     {
       cwd: prepared.cwd,

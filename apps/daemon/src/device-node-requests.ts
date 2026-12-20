@@ -18,6 +18,7 @@ import type { JournalStorage } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
 import { validateReplyImages } from './reply-images.ts';
 import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
+import { newSessionStream, sessionStream } from './stream-callback.ts';
 import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
 import {
   connection,
@@ -254,6 +255,8 @@ export function registerDeviceSessionHandlers(
         requestId: p.requestId,
       });
       const fingerprints = p.images?.length ? await validateReplyImages(p.images) : undefined;
+      const events = node.events;
+      if (!events) throw new Error('The node event store is required');
       return node.journal.dispatch(
         prepared.session,
         p.text ?? '',
@@ -271,13 +274,7 @@ export function registerDeviceSessionHandlers(
               lineageKind: 'fork',
             },
           });
-          return prepared.deliver((forkedId, update) => {
-            void node.events?.stream(
-              { id: forkedId, cwd: prepared.cwd, agent: prepared.agent },
-              p.requestId,
-              update,
-            );
-          });
+          return prepared.deliver(newSessionStream(events, prepared, p.requestId));
         },
         {
           cwd: prepared.cwd,
@@ -368,13 +365,13 @@ export function registerDeviceSessionHandlers(
         p.text,
         p.requestId,
         () =>
-          prepared.deliver((update) => {
-            void events.stream(
+          prepared.deliver(
+            sessionStream(
+              events,
               { id: p.id, cwd: prepared.cwd, agent: prepared.agent },
               p.requestId,
-              update,
-            );
-          }),
+            ),
+          ),
         {
           cwd: prepared.cwd,
           kind: 'message',

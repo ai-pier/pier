@@ -225,7 +225,19 @@ export function isDeviceOffline(error: unknown) {
   return error instanceof PierClientError && error.code === 'device_offline';
 }
 
+/** Accepted copies share the draft lifetime, including credential rotation. */
+export function sentDrafts(id: string) {
+  const prefix = 'sent:' + encodeURIComponent(id) + ':';
+  return Object.keys(sessionStorage)
+    .filter((key) => key.startsWith(DRAFT_PREFIX + prefix))
+    .map((key) => key.slice(DRAFT_PREFIX.length));
+}
+export function sentDraftId(id: string, requestId: string) {
+  return 'sent:' + encodeURIComponent(id) + ':' + encodeURIComponent(requestId);
+}
 export interface Draft {
+  receiptClientId?: string;
+  submittedAt?: number;
   images?: DraftImage[];
   mentions?: SessionMention[];
   text: string;
@@ -260,6 +272,11 @@ export function loadDraft(id: string): Draft {
       if (typeof v.text === 'string')
         return {
           text: v.text,
+          receiptClientId: typeof v.receiptClientId === 'string' ? v.receiptClientId : undefined,
+          submittedAt:
+            typeof v.submittedAt === 'number' && Number.isFinite(new Date(v.submittedAt).getTime())
+              ? v.submittedAt
+              : undefined,
           images: Array.isArray(v.images)
             ? v.images.filter(
                 (i: DraftImage) =>

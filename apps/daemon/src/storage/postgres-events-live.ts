@@ -7,11 +7,10 @@ import type {
   PierEvent,
   Session,
 } from '@ai-pier/core';
-import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
+import { canonicalMessage, projectLiveTranscript } from '@ai-pier/core/live';
 import {
   buildLiveRows,
   evaluateNativeTextUpdate,
-  MAX_LIVE_MESSAGE_BYTES,
   type EventEmission,
   type LiveRow,
   type StoredLiveItem,
@@ -22,6 +21,8 @@ import { advisoryLockKey } from './postgres-schema.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
+import { postgresStream } from './postgres-stream.ts';
+import { messageSlot, StreamOrderError } from './stream-order.ts';
 
 export interface TxNotificationBatch {
   rows: StoredEventRow[];
@@ -32,6 +33,7 @@ type LiveItemRow = {
   turn: string;
   item: string;
   observer: string;
+  input_id: string | null;
   from_start: boolean;
   text: string;
   at: string;
@@ -43,6 +45,7 @@ function mapLiveItem(row: LiveItemRow): StoredLiveItem {
     turn: row.turn,
     item: row.item,
     observer: row.observer,
+    inputId: row.input_id ?? undefined,
     fromStart: Boolean(row.from_start),
     text: row.text,
     at: row.at,
@@ -213,14 +216,14 @@ export abstract class PostgresEventLiveStorage {
       );
       const sequence = Number(seqRes.rows[0]?.sequence ?? 0);
       const itemRes = await tx.query<LiveItemRow>(
-        `SELECT turn, item, observer, from_start, text, at, phase
+        `SELECT turn, item, observer, from_start, text, at, phase, input_id
            FROM ${this.tables.liveItems}
           WHERE session = $1
           ORDER BY seq ASC`,
         [id],
       );
       const subRes = await tx.query<StoredLiveSubmission>(
-        `SELECT request, message, source, text, at
+        `SELECT request, message, source, text, at, interrupted
            FROM ${this.tables.liveMessages}
           WHERE session = $1
           ORDER BY seq ASC`,
@@ -279,106 +282,54 @@ export abstract class PostgresEventLiveStorage {
     cursor?: { epoch: string; seq: number },
   ): Promise<boolean> {
     if (this.streamsStopped || this.closed) return false;
-    return this.txWithNotifications(async (tx, batch) => {
+    const result = await this.txWithNotifications(async (tx, batch) => {
       if (cursor && !(await this.advanceCursor(tx, cursor.epoch, cursor.seq))) return false;
-      if (update.type === 'interrupted' || update.type === 'turnFailed') {
-        await tx.query(
-          `UPDATE ${this.tables.liveMessages} SET interrupted = TRUE WHERE session = $1 AND request = $2`,
-          [session.id, request],
-        );
-        if (update.type === 'turnFailed') {
-          await this.emitInTx(
-            tx,
-            batch,
-            session,
-            { type: 'turn.failed', turnId: update.turnId },
-            'native',
-            true,
-          );
-        } else {
-          await this.emitInTx(tx, batch, session, { type: 'message.failed' });
-        }
-        return true;
-      }
-      if (update.type === 'start') {
-        await tx.query(
-          `INSERT INTO ${this.tables.liveMessages} (session, request, message, text, at)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [
-            session.id,
-            request,
-            update.messageId,
-            (update.text ?? '').slice(0, MAX_LIVE_MESSAGE_BYTES),
-            new Date().toISOString(),
-          ],
-        );
-      } else if (update.type === 'delta') {
-        const res = await tx.query(
-          `UPDATE ${this.tables.liveMessages}
-              SET text = text || $1
-            WHERE session = $2 AND request = $3 AND message = $4
-              AND source IS NULL
-              AND char_length(text) + char_length($1) <= $5`,
-          [update.text, session.id, request, update.messageId, MAX_LIVE_MESSAGE_BYTES],
-        );
-        if (!res.rowCount) {
-          const open = await tx.query(
-            `SELECT 1 FROM ${this.tables.liveMessages}
-              WHERE session = $1 AND request = $2 AND message = $3 AND source IS NULL`,
-            [session.id, request, update.messageId],
-          );
-          if (open.rows.length > 0) return true;
-          throw new Error('Stream delta has no open message');
-        }
-      } else {
-        const res = await tx.query(
-          `UPDATE ${this.tables.liveMessages}
-              SET source = $1
-            WHERE session = $2 AND request = $3 AND message = $4 AND source IS NULL`,
-          [update.sourceMessageId, session.id, request, update.messageId],
-        );
-        if (!res.rowCount) throw new Error('Stream completion has no open message');
-      }
-      await this.advanceLiveInTx(tx, session.id);
-      await this.emitInTx(
+      const { changed, event, error } = await postgresStream(
         tx,
-        batch,
-        session,
-        {
-          type:
-            update.type === 'complete'
-              ? 'message.completed'
-              : update.type === 'start'
-                ? 'message.started'
-                : 'message.delta',
-          messageId: update.messageId,
-        },
-        'native',
+        this.tables,
+        session.id,
+        request,
+        update,
+        !!cursor,
       );
-      return true;
+      if (changed) await this.advanceLiveInTx(tx, session.id);
+      if (event)
+        await this.emitInTx(
+          tx,
+          batch,
+          session,
+          event,
+          update.type === 'interrupted' ? 'snapshot' : 'native',
+          event.type === 'turn.failed',
+        );
+      return error ?? true;
     });
+    if (result instanceof StreamOrderError) throw result;
+    return result;
   }
 
   async nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
-      const { turnId, itemId, observerId, text, fromStart, phase } = sample;
+      const { turnId, itemId, observerId, fromStart, phase } = sample;
       const prevRes = await tx.query<LiveItemRow>(
-        `SELECT turn, item, observer, from_start, text, at, phase
+        `SELECT turn, item, observer, from_start, text, at, phase, input_id
            FROM ${this.tables.liveItems}
           WHERE session = $1 AND turn = $2 AND item = $3
           FOR UPDATE`,
         [session.id, turnId, itemId],
       );
       const previous = prevRes.rows[0] ? mapLiveItem(prevRes.rows[0]) : undefined;
-      if (evaluateNativeTextUpdate(previous, sample) === 'skip') return;
+      const text = evaluateNativeTextUpdate(previous, sample);
+      if (text === undefined) return;
       await tx.query(
         `INSERT INTO ${this.tables.liveItems}
-           (session, turn, item, observer, from_start, text, at, phase)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           (session, turn, item, observer, from_start, text, at, phase, input_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (session, turn, item) DO UPDATE SET
            observer = EXCLUDED.observer,
            from_start = EXCLUDED.from_start,
            text = EXCLUDED.text,
+           input_id = COALESCE(EXCLUDED.input_id, ${this.tables.liveItems}.input_id),
            phase = COALESCE(EXCLUDED.phase, ${this.tables.liveItems}.phase)`,
         [
           session.id,
@@ -389,6 +340,7 @@ export abstract class PostgresEventLiveStorage {
           text,
           previous?.at ?? new Date().toISOString(),
           phase ?? null,
+          sample.inputId ?? null,
         ],
       );
       await this.advanceLiveInTx(tx, session.id);
@@ -396,7 +348,13 @@ export abstract class PostgresEventLiveStorage {
         tx,
         batch,
         session,
-        { type: 'message.delta', turnId, itemId, messageId: `live:${turnId}:${itemId}` },
+        {
+          type: 'message.delta',
+          turnId,
+          itemId,
+          messageId: `live:${turnId}:${itemId}`,
+          ...(sample.inputId && !previous?.inputId && { inputId: sample.inputId }),
+        },
         'native',
       );
     });
@@ -442,6 +400,12 @@ export abstract class PostgresEventLiveStorage {
                     WHERE session = $1 AND request = $2 AND message = $3 AND source = $4`,
                   [detail.session.id, row.turnId, row.item, row.sourceMessageId!],
                 );
+          if (res.rowCount && row.anchor === 'submission') {
+            await tx.query(
+              `INSERT INTO ${this.tables.streamEnds}(session,request,slot,outcome) VALUES($1,$2,$3,'completed')`,
+              [detail.session.id, row.turnId, messageSlot(row.item)],
+            );
+          }
           removed += res.rowCount ?? 0;
         }
         if (removed) await this.advanceLiveInTx(tx, detail.session.id);
@@ -450,7 +414,10 @@ export abstract class PostgresEventLiveStorage {
     return {
       ...detail,
       liveVersion: live.version,
-      messages: projectLiveMessages(detail.messages, live.messages),
+      ...projectLiveTranscript(
+        detail,
+        live.messages.map(({ item, ...message }) => message),
+      ),
     };
   }
 }

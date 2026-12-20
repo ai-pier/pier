@@ -13,7 +13,6 @@ import type {
   HistoryObservationRequest,
   Message,
   LiveConversation,
-  LiveMessage,
   NativeLiveText,
   NativeTransition,
   NativeStreamUpdate,
@@ -22,8 +21,9 @@ import type {
   SessionList,
 } from '@ai-pier/core';
 import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
-import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
+import { canonicalMessage, projectLiveTranscript } from '@ai-pier/core/live';
 import {
+  buildLiveRows,
   buildPluginEventBody,
   detailCapabilitiesHash,
   evaluateNativeTextUpdate,
@@ -40,6 +40,8 @@ import {
   pruneMarksChunked,
 } from './mark-baseline-cache.ts';
 import type { MarkPruneResult, StoredMarkRow } from './mark-baseline-cache.ts';
+import { sqliteStream } from './storage/sqlite-stream.ts';
+import { messageSlot, StreamOrderError } from './storage/stream-order.ts';
 
 type StoredSession = {
   id: string;
@@ -59,12 +61,12 @@ type LiveItem = {
   turn: string;
   item: string;
   observer: string;
+  input_id: string | null;
   from_start: number;
   text: string;
   at: string;
   phase: Message['phase'] | null;
 };
-type LiveRow = LiveMessage & { item: string };
 type ObservationWork = HistoryObservationRequest & {
   pending: { turnId: string; revision: number }[];
 };
@@ -126,6 +128,7 @@ export class EventStore {
       CREATE TABLE IF NOT EXISTS local_catalog (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS remote_cursors (device TEXT NOT NULL, epoch TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(device,epoch));
       CREATE TABLE IF NOT EXISTS live_messages (session TEXT NOT NULL, request TEXT NOT NULL, message TEXT NOT NULL, source TEXT, text TEXT NOT NULL, at TEXT NOT NULL, interrupted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,request,message));
+      CREATE TABLE IF NOT EXISTS stream_ends (session TEXT NOT NULL, request TEXT NOT NULL, slot TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('failed','completed','interrupted')), PRIMARY KEY(session,request,slot));
       CREATE TABLE IF NOT EXISTS live_items (session TEXT NOT NULL, turn TEXT NOT NULL, item TEXT NOT NULL, observer TEXT NOT NULL,
         from_start INTEGER NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, phase TEXT, PRIMARY KEY(session,turn,item));
       CREATE TABLE IF NOT EXISTS live_versions (session TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
@@ -135,6 +138,12 @@ export class EventStore {
       DROP INDEX IF EXISTS native_transitions;
       CREATE INDEX IF NOT EXISTS session_events ON events(session,id);`);
     this.transaction(() => {
+      if (
+        !this.db
+          .prepare("SELECT 1 FROM pragma_table_info('live_items') WHERE name='input_id'")
+          .get()
+      )
+        this.db.exec('ALTER TABLE live_items ADD COLUMN input_id TEXT');
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('marks') WHERE name='turn_id'").get())
         this.db.exec('ALTER TABLE marks ADD COLUMN turn_id TEXT');
       if (
@@ -314,69 +323,28 @@ export class EventStore {
     cursor?: { epoch: string; seq: number },
   ) {
     if (this.streamsStopped || this.closed || !this.db.isOpen) return false;
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       this.publicationGate?.assert(session.id);
       if (cursor && !this.advanceBrokerCursor(cursor.epoch, cursor.seq)) return false;
-      if (update.type === 'interrupted' || update.type === 'turnFailed') {
-        this.db
-          .prepare('UPDATE live_messages SET interrupted=1 WHERE session=? AND request=?')
-          .run(session.id, request);
-        if (update.type === 'turnFailed') {
-          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native', true);
-        } else {
-          this.emit(session, { type: 'message.failed' });
-        }
-        return true;
-      }
-      if (update.type === 'start') {
-        this.db
-          .prepare('INSERT INTO live_messages(session,request,message,text,at) VALUES(?,?,?,?,?)')
-          .run(
-            session.id,
-            request,
-            update.messageId,
-            (update.text ?? '').slice(0, 4000000),
-            new Date().toISOString(),
-          );
-      } else if (update.type === 'delta') {
-        const changed = this.db
-          .prepare(
-            'UPDATE live_messages SET text=text || ? WHERE session=? AND request=? AND message=? AND source IS NULL AND length(text)+length(?)<=4000000',
-          )
-          .run(update.text, session.id, request, update.messageId, update.text);
-        if (!changed.changes) {
-          const open = this.db
-            .prepare(
-              'SELECT 1 FROM live_messages WHERE session=? AND request=? AND message=? AND source IS NULL',
-            )
-            .get(session.id, request, update.messageId);
-          if (open) return true;
-          throw new Error('Stream delta has no open message');
-        }
-      } else {
-        const changed = this.db
-          .prepare(
-            'UPDATE live_messages SET source=? WHERE session=? AND request=? AND message=? AND source IS NULL',
-          )
-          .run(update.sourceMessageId, session.id, request, update.messageId);
-        if (!changed.changes) throw new Error('Stream completion has no open message');
-      }
-      this.advanceLive(session.id);
-      this.emit(
-        session,
-        {
-          type:
-            update.type === 'complete'
-              ? 'message.completed'
-              : update.type === 'start'
-                ? 'message.started'
-                : 'message.delta',
-          messageId: update.messageId,
-        },
-        'native',
+      const { changed, event, error } = sqliteStream(
+        this.db,
+        session.id,
+        request,
+        update,
+        !!cursor,
       );
-      return true;
+      if (changed) this.advanceLive(session.id);
+      if (event)
+        this.emit(
+          session,
+          event,
+          update.type === 'interrupted' ? 'snapshot' : 'native',
+          event.type === 'turn.failed',
+        );
+      return error ?? true;
     });
+    if (result instanceof StreamOrderError) throw result;
+    return result;
   }
   trackedScope(id: string): Scope | undefined {
     return this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?').get(id) as
@@ -482,34 +450,32 @@ export class EventStore {
     this.transaction(() => {
       this.publicationGate?.assert(session.id);
       if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return;
-      const { turnId, itemId, observerId, text, fromStart, phase } = sample;
+      const { turnId, itemId, observerId, fromStart, phase } = sample;
       const args = [session.id, turnId, itemId] as const;
       const previous = this.db
         .prepare('SELECT * FROM live_items WHERE session=? AND turn=? AND item=?')
         .get(...args) as LiveItem | undefined;
-      if (
-        evaluateNativeTextUpdate(
-          previous
-            ? {
-                turn: previous.turn,
-                item: previous.item,
-                observer: previous.observer,
-                fromStart: Boolean(previous.from_start),
-                text: previous.text,
-                at: previous.at,
-                phase: previous.phase,
-              }
-            : undefined,
-          sample,
-        ) === 'skip'
-      ) {
-        return;
-      }
+      const text = evaluateNativeTextUpdate(
+        previous
+          ? {
+              turn: previous.turn,
+              item: previous.item,
+              observer: previous.observer,
+              inputId: previous.input_id ?? undefined,
+              fromStart: Boolean(previous.from_start),
+              text: previous.text,
+              at: previous.at,
+              phase: previous.phase,
+            }
+          : undefined,
+        sample,
+      );
+      if (text === undefined) return;
       this.db
         .prepare(
-          `INSERT INTO live_items VALUES(?,?,?,?,?,?,?,?)
+          `INSERT INTO live_items(session,turn,item,observer,from_start,text,at,phase,input_id) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(session,turn,item) DO UPDATE SET observer=excluded.observer, from_start=excluded.from_start,
-          text=excluded.text, phase=COALESCE(excluded.phase,live_items.phase)`,
+          text=excluded.text, input_id=COALESCE(excluded.input_id,live_items.input_id), phase=COALESCE(excluded.phase,live_items.phase)`,
         )
         .run(
           ...args,
@@ -518,11 +484,18 @@ export class EventStore {
           text,
           previous?.at ?? new Date().toISOString(),
           phase ?? null,
+          sample.inputId ?? null,
         );
       this.advanceLive(session.id);
       this.emit(
         session,
-        { type: 'message.delta', turnId, itemId, messageId: `live:${turnId}:${itemId}` },
+        {
+          type: 'message.delta',
+          turnId,
+          itemId,
+          messageId: `live:${turnId}:${itemId}`,
+          ...(sample.inputId && !previous?.input_id && { inputId: sample.inputId }),
+        },
         'native',
       );
     });
@@ -546,41 +519,24 @@ export class EventStore {
         .all(id) as unknown as LiveItem[];
       const submissions = this.db
         .prepare(
-          'SELECT request,message,source,text,at FROM live_messages WHERE session=? ORDER BY rowid',
+          'SELECT request,message,source,text,at,interrupted FROM live_messages WHERE session=? ORDER BY rowid',
         )
         .all(id) as unknown as {
         request: string;
+        interrupted: number;
         message: string;
         source: string | null;
         text: string;
         at: string;
       }[];
-      const messages: LiveRow[] = [
-        ...items.map(
-          (row): LiveRow => ({
-            id: `live:${row.turn}:${row.item}`,
-            turnId: row.turn,
-            item: row.item,
-            anchor: 'turn',
-            sourceMessageId: row.item,
-            at: row.at,
-            text: row.text,
-            phase: row.phase ?? undefined,
-            ...(row.from_start ? {} : { provisionalFrom: 'mid-message' }),
-          }),
-        ),
-        ...submissions.map(
-          (row): LiveRow => ({
-            id: `live:${row.request}:${row.message}`,
-            turnId: row.request,
-            item: row.message,
-            anchor: 'submission',
-            sourceMessageId: row.source ?? undefined,
-            at: row.at,
-            text: row.text,
-          }),
-        ),
-      ];
+      const messages = buildLiveRows(
+        items.map((row) => ({
+          ...row,
+          inputId: row.input_id ?? undefined,
+          fromStart: Boolean(row.from_start),
+        })),
+        submissions,
+      );
       return { sessionId: id, version: { epoch: this.epoch, sequence }, messages };
     }, false);
   }
@@ -614,6 +570,13 @@ export class EventStore {
             row.anchor === 'turn'
               ? removeItem.run(detail.session.id, row.turnId, row.item)
               : removeSubmission.run(detail.session.id, row.turnId, row.item, row.sourceMessageId!);
+          if (result.changes && row.anchor === 'submission') {
+            this.db
+              .prepare(
+                "INSERT INTO stream_ends(session,request,slot,outcome) VALUES(?,?,?,'completed')",
+              )
+              .run(detail.session.id, row.turnId, messageSlot(row.item));
+          }
           removed += Number(result.changes);
         }
         if (removed) this.advanceLive(detail.session.id);
@@ -621,7 +584,10 @@ export class EventStore {
     return {
       ...detail,
       liveVersion: live.version,
-      messages: projectLiveMessages(detail.messages, live.messages),
+      ...projectLiveTranscript(
+        detail,
+        live.messages.map(({ item, ...message }) => message),
+      ),
     };
   }
   private transaction<T>(work: () => T, write = true): T {
@@ -847,6 +813,7 @@ export class EventStore {
         'capabilities',
         'live_items',
         'live_messages',
+        'stream_ends',
         'live_versions',
         'native_queue',
       ]) {
@@ -993,6 +960,7 @@ export class EventStore {
             'capabilities',
             'live_items',
             'live_messages',
+            'stream_ends',
             'live_versions',
             'native_queue',
           ])

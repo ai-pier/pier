@@ -16,6 +16,8 @@ export interface TurnImage {
 }
 
 export interface LocalImagePreview {
+  /** Limit the handoff to this input if other messages reuse the same image key. */
+  sourceMessageId?: string;
   src: string;
   onNativeReady?(): void;
 }

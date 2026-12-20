@@ -9,6 +9,7 @@ import {
   submissionProgress,
   type Agent,
   type ReplySettings,
+  type Receipt,
   type Detail,
   type ProviderProfile,
   type Session,
@@ -18,7 +19,7 @@ import {
 import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { loadDraft, navigate, problem, readToken } from './environment.ts';
+import { loadDraft, navigate, problem, readToken, saveDraft, sentDraftId } from './environment.ts';
 import {
   composerFocusEvent,
   subscribeComposerDraft,
@@ -39,11 +40,23 @@ import { deriveComposerSendDisabled } from './composer-send-state.ts';
 
 const subscribe = subscribeComposerDraft;
 const write = writeComposerDraft;
-function settleDraft(id: string, requestId: string) {
+function settleDraft(id: string, requestId: string, receipt?: Receipt, submittedAt?: number) {
   const current = loadDraft(id);
   if (current.requestId !== requestId) return;
+  // Transfer the references before clearing the editable draft. The transcript
+  // owns them until the exact native input and its thumbnails are ready.
+  if (current.requestDelivery?.mode !== 'queue') {
+    const { text, mentions, images } = current;
+    saveDraft(sentDraftId(id, requestId), {
+      requestId,
+      text,
+      mentions,
+      images,
+      receiptClientId: receipt?.clientMessageId,
+      submittedAt,
+    });
+  } else if (current.images?.length) void discardImages(current.images);
   write(id, { text: '', settings: current.settings });
-  if (current.images?.length) void discardImages(current.images);
 }
 
 export interface ComposerProps {
@@ -196,6 +209,7 @@ export function useReplyComposer({
     filters: { mutationKey: key, exact: true },
     select: (m) => ({
       status: m.state.status,
+      submittedAt: m.state.submittedAt,
       error: m.state.error,
       outgoing: m.state.variables as Outgoing,
     }),
@@ -211,7 +225,9 @@ export function useReplyComposer({
       : undefined;
   const delivered = !!draft.requestId && submissionObserved(detail.messages, draft.requestId);
   const awaitingDelivery = sendBusy && draft.requestId === latest.outgoing.requestId && !progress;
-  const mutation = useSessionSend(detail, client, ({ requestId }) => settleDraft(id, requestId));
+  const mutation = useSessionSend(detail, client, ({ requestId }, receipt, at) =>
+    settleDraft(id, requestId, receipt, at),
+  );
   const local = latest?.outgoing.requestId === draft.requestId ? latest : undefined;
   const localError = local?.status === 'error' ? local.error : undefined;
   const localUnknown =
@@ -254,8 +270,8 @@ export function useReplyComposer({
   }
   useEffect(() => {
     if (draft.requestId && (delivered || recorded?.state === 'completed'))
-      settleDraft(id, draft.requestId);
-  }, [id, delivered, draft.requestId, recorded?.state]);
+      settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt);
+  }, [id, delivered, draft.requestId, recorded?.state, recorded?.receipt, local?.submittedAt]);
   const errorCode =
     recorded?.error?.code ?? (localError instanceof PierClientError ? localError.code : undefined);
   const errorText =

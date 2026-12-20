@@ -806,7 +806,7 @@ test(
         }),
     }));
 
-    // Verify migration ledger recorded versions 1 through 8 in the custom schema.
+    // Verify the complete migration ledger in the custom schema.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -821,6 +821,8 @@ test(
         { version: 6, name: '006_event_wait_signature' },
         { version: 7, name: '007_journal_instance_leases' },
         { version: 8, name: '008_event_marks_resync' },
+        { version: 9, name: '009_event_live_input' },
+        { version: 10, name: '010_stream_ends' },
       ],
     );
 

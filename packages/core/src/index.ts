@@ -195,6 +195,8 @@ export interface Session extends NativeSession {
   agentLabel?: string;
 }
 export interface TurnSummary {
+  /** Present for input-scoped streams. Only ordered native item identities prove a binding. */
+  liveInputs?: { itemId: string; inputId: string }[];
   id: string;
   status: StepStatus | 'incomplete';
   /** Source-provided revision of the transcript before this turn, when the source can verify it. */
@@ -219,6 +221,8 @@ export interface Message {
   provisional?: boolean;
   /** The subscription began after this native item had started. */
   provisionalFrom?: 'mid-message';
+  /** The producer stopped streaming without confirming this output. */
+  streamInterrupted?: true;
 }
 export interface LiveVersion {
   epoch: string;
@@ -229,11 +233,15 @@ export interface LiveMessage {
   id: string;
   turnId: string;
   anchor: 'turn' | 'submission';
+  /** Exact user sourceMessageId observed before this item within its native turn. */
+  inputId?: string;
   sourceMessageId?: string;
   text: string;
   at: string;
   phase?: Message['phase'];
   provisionalFrom?: 'mid-message';
+  /** The producer stopped streaming without confirming this output. */
+  streamInterrupted?: true;
 }
 export interface LiveConversation {
   sessionId: string;
@@ -313,6 +321,10 @@ export interface PierObservation {
   payload?: Record<string, unknown>;
   turnId?: string;
   itemId?: string;
+  /** Submission owning an adapter stream, independent of any native turn ID. */
+  requestId?: string;
+  /** The input dependency first observed for a streaming native item. */
+  inputId?: string;
   activity?: Activity;
   previousState?: Activity['state'];
   messageId?: string;

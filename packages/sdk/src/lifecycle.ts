@@ -106,6 +106,27 @@ export function pierQueryKeys(scope: string) {
   };
 }
 
+function containsInput(snapshot: unknown, turnId: string, inputId: string) {
+  if (
+    !snapshot ||
+    typeof snapshot !== 'object' ||
+    !('messages' in snapshot) ||
+    !Array.isArray(snapshot.messages)
+  )
+    return false;
+  return snapshot.messages.some(
+    (message: unknown) =>
+      message !== null &&
+      typeof message === 'object' &&
+      'role' in message &&
+      message.role === 'user' &&
+      'turnId' in message &&
+      message.turnId === turnId &&
+      'sourceMessageId' in message &&
+      message.sourceMessageId === inputId,
+  );
+}
+
 function httpStatus(error: unknown) {
   return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
     ? error.status
@@ -362,7 +383,19 @@ export function createPierLifecycle<Snapshot, Catalog>(
               .findAll({ queryKey: keys.detail(id) })
               .some((query) => query.isActive() && query.state.status === 'pending'))
         ) {
-          liveSessions.add(id);
+          // A newly linked input invalidates history that predates it. Subsequent
+          // text-only observations keep their independent, inexpensive live read.
+          const { inputId, turnId } = event;
+          if (
+            inputId &&
+            turnId &&
+            cache
+              .getQueryCache()
+              .findAll({ queryKey: keys.detail(id), type: 'active' })
+              .some((query) => !containsInput(query.state.data, turnId, inputId))
+          )
+            sessions.add(id);
+          else liveSessions.add(id);
         } else {
           sessions.add(id);
         }

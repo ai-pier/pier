@@ -10,6 +10,7 @@ import {
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import { annotateSession } from '../session-annotations.ts';
+import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
 export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
   async function applyRememberedPermissionMode(
@@ -135,10 +136,7 @@ export function createSessionState({ service, hub, journal, events, directory }:
       sessionId,
       text,
       requestId,
-      () =>
-        deliver((update) => {
-          void events.stream({ id: sessionId, cwd, agent }, requestId, update);
-        }),
+      () => deliver(sessionStream(events, { id: sessionId, cwd, agent }, requestId)),
       { cwd, kind: 'message', ...(effectiveSettings && { settings: effectiveSettings }) },
     );
   }

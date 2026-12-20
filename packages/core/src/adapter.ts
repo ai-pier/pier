@@ -13,6 +13,7 @@ import type {
   Session,
   Access,
   LiveVersion,
+  LiveMessage,
   NativeToolBody,
   ToolBodyRef,
   PierError,
@@ -100,6 +101,8 @@ export interface Detail extends Omit<NativeDetail, 'session'> {
   session: Session;
   /** Live projection already incorporated in this history snapshot. */
   liveVersion?: LiveVersion;
+  /** Unconfirmed outputs for which history supplies no unique input yet. */
+  pendingOutputs?: LiveMessage[];
 }
 export interface ObservedTurn {
   id: string;
@@ -170,6 +173,8 @@ export interface NativeChange {
 }
 /** A cumulative observation on a single ordered native connection. */
 export interface NativeLiveText {
+  /** Exact user sourceMessageId observed before this item within its native turn. */
+  inputId?: string;
   turnId: string;
   itemId: string;
   observerId: string;

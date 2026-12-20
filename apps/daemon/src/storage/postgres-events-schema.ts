@@ -18,6 +18,7 @@ export interface PostgresEventTableNames {
   readonly localCatalog: string;
   readonly remoteCursors: string;
   readonly liveMessages: string;
+  readonly streamEnds: string;
   readonly liveItems: string;
   readonly liveVersions: string;
 }
@@ -38,6 +39,7 @@ export function postgresEventTables(rawSchema?: string): PostgresEventTableNames
     localCatalog: qualifiedTable(schema, 'pier_event_local_catalog'),
     remoteCursors: qualifiedTable(schema, 'pier_event_remote_cursors'),
     liveMessages: qualifiedTable(schema, 'pier_event_live_messages'),
+    streamEnds: qualifiedTable(schema, 'pier_event_stream_ends'),
     liveItems: qualifiedTable(schema, 'pier_event_live_items'),
     liveVersions: qualifiedTable(schema, 'pier_event_live_versions'),
   };
@@ -182,6 +184,32 @@ export const POSTGRES_EVENT_MIGRATION_V8: PostgresMigration = {
       // Set by the marks retention sweep when it drops a session's baseline; the
       // next detail emits one coarse transcript.changed instead of a replay.
       `ALTER TABLE ${t.observed} ADD COLUMN IF NOT EXISTS marks_resync INTEGER NOT NULL DEFAULT 0`,
+    ];
+  },
+};
+
+export const POSTGRES_EVENT_MIGRATION_V9: PostgresMigration = {
+  version: 9,
+  name: '009_event_live_input',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [`ALTER TABLE ${t.liveItems} ADD COLUMN input_id TEXT`];
+  },
+};
+
+export const POSTGRES_EVENT_MIGRATION_V10: PostgresMigration = {
+  version: 10,
+  name: '010_stream_ends',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [
+      `CREATE TABLE IF NOT EXISTS ${t.streamEnds} (
+        session TEXT NOT NULL,
+        request TEXT NOT NULL,
+        slot TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('failed','completed','interrupted')),
+        PRIMARY KEY (session,request,slot)
+      )`,
     ];
   },
 };

@@ -10,7 +10,8 @@ import {
   type SessionList,
   type StepStatus,
 } from './index.ts';
-import { exchangeStartAt, selectLatestPlan, visibleAnswer } from './timeline.ts';
+import { clipSummaryText, summaryExchange } from './exchange-summary.ts';
+import { selectLatestPlan, visibleAnswer } from './timeline.ts';
 
 /** Text budgets count UTF-16 code units and never split a surrogate pair. */
 export const conversationLimits = {
@@ -181,6 +182,8 @@ export interface ConversationMessage {
   mentions?: ParsedSessionMention[];
   provisional?: true;
   provisionalFrom?: 'mid-message';
+  /** The producer stopped streaming without confirming this output. */
+  streamInterrupted?: true;
 }
 export interface ConversationExchange {
   id: string;
@@ -225,15 +228,11 @@ function visible(m: Message) {
   return !!(p || m.role === 'tool' || m.text.trim());
 }
 
-function clipped(text: string, max: number) {
-  if (text.length <= max) return { text };
-  let end = max;
-  const last = text.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end--;
-  return { text: text.slice(0, end), truncated: true as const };
-}
-
-function compactExchange(rows: readonly Message[]): ConversationExchange | undefined {
+function compactExchange({
+  rows,
+  turn,
+  terminalNotice,
+}: ReturnType<typeof summaryExchange>): ConversationExchange | undefined {
   const candidates = rows.filter(visible);
   if (!candidates.length) return;
   const answer = visibleAnswer(candidates);
@@ -244,15 +243,15 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
   const primaryAnswer =
     answer.findLast((m) => !m.presentation && m.phase === 'final_answer') ??
     answer.findLast((m) => !m.presentation) ??
-    answer.at(-1);
-  // Reserve the first user input and its main answer. A 1,400-character cap leaves room for both
-  // even when a single exchange contains thousands of tools or a very long pasted prompt.
+    answer.findLast((m) => m.presentation?.kind !== 'notice');
+  // Two 1,400-unit messages and one 320-unit notice fit before any optional progress.
+  // Allocate once per source row, then emit in transcript order.
   const primary: Message[] = [],
     otherWords: Message[] = [],
     failures: Message[] = [],
     steps: Message[] = [];
   for (const m of candidates) {
-    if (m === firstUser || m === primaryAnswer) primary.push(m);
+    if (m === firstUser || m === primaryAnswer || m === terminalNotice) primary.push(m);
     else if (m.role === 'user' || answerSet.has(m) || m.phase === 'final_answer')
       otherWords.push(m);
     else if (m.presentation?.kind === 'tool' && m.presentation.status === 'failed')
@@ -271,9 +270,10 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         words ? conversationLimits.charactersPerMessage : conversationLimits.charactersPerStep,
       );
       const prompt = m.role === 'user' && !p ? parsePromptEnvelopes(m.text) : undefined;
-      const content = clipped(prompt?.peer ? prompt.text : compactText(m), budget);
-      if (!content.text && content.truncated) continue;
-      remaining -= content.text.length;
+      const source = prompt?.peer ? prompt.text : compactText(m);
+      const text = clipSummaryText(source, budget);
+      if (!text && source) continue;
+      remaining -= text.length;
       selected.set(m, {
         id: m.id,
         role: m.role,
@@ -281,13 +281,15 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         ...(m.at && { at: m.at }),
         ...(m.phase && { phase: m.phase }),
         ...(m.provisional && { provisional: true as const }),
+        ...(m.streamInterrupted && { streamInterrupted: true as const }),
         ...(m.provisionalFrom && { provisionalFrom: m.provisionalFrom }),
         ...((p?.kind === 'tool' || p?.kind === 'notice') && p.status && { status: p.status }),
         ...(prompt?.peer && {
           peer: prompt.peer,
           ...(prompt.mentions.length && { mentions: prompt.mentions }),
         }),
-        ...content,
+        text,
+        ...(text.length < source.length && { truncated: true }),
       });
     }
   }
@@ -296,6 +298,7 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
     ...(rows[0].turnId && { turnId: rows[0].turnId }),
     messages: candidates.flatMap((m) => selected.get(m) ?? []),
     omittedMessages: candidates.length - selected.size,
+    ...(turn && { turnStatus: turn.status }),
   };
 }
 
@@ -308,14 +311,10 @@ export function selectConversation(
   const exchanges: ConversationExchange[] = [];
   let end = detail.messages.length;
   while (end > 0 && exchanges.length < limit) {
-    const start = exchangeStartAt(detail.messages, end - 1);
-    const exchange = compactExchange(detail.messages.slice(start, end));
-    if (exchange) {
-      const turn = detail.turns?.findLast((entry) => entry.id === exchange.turnId);
-      if (turn) exchange.turnStatus = turn.status;
-      exchanges.push(exchange);
-    }
-    end = start;
+    const segment = summaryExchange(detail, end);
+    const exchange = compactExchange(segment);
+    if (exchange) exchanges.push(exchange);
+    end = segment.start;
   }
   const latestPlan = detail.latestPlan ?? selectLatestPlan(detail.messages);
   return {

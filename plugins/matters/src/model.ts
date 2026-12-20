@@ -518,7 +518,7 @@ function cleanInline(value: string, maxChars: number): string {
     .replace(/\s+/g, ' ')
     .trim();
   if (cleaned.length <= maxChars) return cleaned;
-  return cleaned.slice(0, Math.max(1, maxChars - 1)) + '…';
+  return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
 /**

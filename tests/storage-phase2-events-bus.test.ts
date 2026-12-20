@@ -360,15 +360,33 @@ async function runEventStorageContract(
     const overlaid = await events.overlay(makeDetail(s1Running, 2, 'running'));
     assert.ok(overlaid.liveVersion && overlaid.liveVersion.sequence > 0);
 
-    // Native live text
+    // The observer that saw the input may publish a shorter prefix later.
     await events.nativeText(scope, {
       turnId: 'turn-live',
       itemId: 'item-live',
-      observerId: 'obs-1',
+      observerId: 'obs-0',
       fromStart: true,
       text: 'Streaming native reply',
     });
+    const cursorBeforeLink = (await events.bounds()).last;
+    await events.nativeText(scope, {
+      turnId: 'turn-live',
+      itemId: 'item-live',
+      inputId: 'input-live',
+      observerId: 'obs-1',
+      fromStart: true,
+      text: 'Streaming',
+    });
+    const linked = (await events.replay(cursorBeforeLink)).rows.filter(
+      (r) => r.event.inputId === 'input-live',
+    );
+    assert.equal(linked.length, 1);
+    assert.equal(linked[0].event.type, 'message.delta');
     const liveAfterNative = await events.readLive('codex.s1');
+    assert.equal(
+      liveAfterNative.messages.find((m) => m.sourceMessageId === 'item-live')?.inputId,
+      'input-live',
+    );
     assert.equal(
       liveAfterNative.messages.some((m) => m.text === 'Streaming native reply'),
       true,
@@ -495,6 +513,38 @@ async function runEventStorageContract(
     stopDirSub?.();
     assert.ok(seenEvents.length >= 5);
 
+    const lateScope = { ...scope, id: 'codex.cold' };
+    const late = {
+      turnId: 'shared',
+      itemId: 'old',
+      observerId: 'one',
+      fromStart: false,
+      text: 'late fragment',
+    };
+    const history = makeDetail({ ...s1Running, id: lateScope.id }, 0, 'running');
+    history.turns = [{ id: 'shared', status: 'running', liveInputs: [] }];
+    function insertPrompt(id: string) {
+      const user = {
+        id,
+        sourceMessageId: id,
+        turnId: 'shared',
+        role: 'user' as const,
+        text: 'same',
+      };
+      history.messages.push(
+        user,
+        ...['left', 'right'].map((name) => ({
+          ...user,
+          id: id + name,
+          presentation: { kind: 'attachment' as const, name, imageKey: id + name },
+        })),
+      );
+    }
+    insertPrompt('first');
+    await events.nativeText(lateScope, late);
+    const single = await events.overlay(history);
+    assert.equal(single.messages.length, 3);
+    assert.equal(single.pendingOutputs?.[0].text, late.text);
     const lastBeforeRestart = (await events.bounds()).last;
     const revBeforeRestart = await events.directoryRevision();
     await storage.close();
@@ -512,6 +562,122 @@ async function runEventStorageContract(
         afterReplay.rows.some((r) => r.event.type === 'plugin.matters.delegation.completed'),
       );
       assert.equal(await reopened.events.known('codex.s1'), true);
+      const cold = reopened.events;
+      // The new observer sees the second input. It has no start for the old item.
+      await cold.nativeText(lateScope, {
+        ...late,
+        observerId: 'two',
+        fromStart: true,
+        itemId: 'new',
+        inputId: 'second',
+        text: 'new output',
+      });
+      await cold.nativeText(lateScope, {
+        ...late,
+        observerId: 'one',
+        text: late.text + ' continued',
+      });
+      assert.equal((await cold.overlay(history)).pendingOutputs?.length, 2);
+      insertPrompt('second');
+      const partial = await cold.overlay(history);
+      assert.equal(partial.pendingOutputs?.[0].text, 'late fragment continued');
+      assert.equal(partial.messages.at(-1)?.text, 'new output');
+      assert.equal(partial.messages.length, 7);
+      history.turns[0].liveInputs = [
+        { itemId: 'old', inputId: 'first' },
+        { itemId: 'new', inputId: 'second' },
+      ];
+      const bound = await cold.overlay(history);
+      assert.equal(bound.pendingOutputs, undefined);
+      assert.deepEqual(
+        bound.messages.map((m) => (m.provisional ? m.text : m.id)),
+        [
+          'first',
+          'firstleft',
+          'firstright',
+          'late fragment continued',
+          'second',
+          'secondleft',
+          'secondright',
+          'new output',
+        ],
+      );
+      history.messages.splice(3, 0, {
+        id: 'confirmed',
+        turnId: 'shared',
+        role: 'assistant',
+        text: 'confirmed',
+        sourceMessageId: 'old',
+      });
+      const confirmed = await cold.overlay(history);
+      assert.equal(confirmed.messages[3].id, 'confirmed');
+      assert.equal(confirmed.messages.length, 8);
+      assert.deepEqual(
+        (await cold.readLive(lateScope.id)).messages.map((m) => m.sourceMessageId),
+        ['new'],
+      );
+      const snapshot = await cold.readLive(scope.id);
+      const sample = snapshot.messages.find((m) => m.sourceMessageId === 'item-live');
+      assert.equal(sample?.inputId, 'input-live');
+      const prior = makeDetail(s1Running, 2, 'running');
+      prior.messages.push({
+        id: 'prior',
+        turnId: 'turn-live',
+        sourceMessageId: 'prior',
+        role: 'user',
+        text: 'same',
+      });
+      assert.equal((await cold.overlay(prior)).messages.length, 3);
+      prior.messages.push({
+        id: 'input',
+        turnId: 'turn-live',
+        sourceMessageId: 'input-live',
+        role: 'user',
+        text: 'same',
+      });
+      assert.equal((await cold.overlay(prior)).messages.at(-1)?.id, sample.id);
+      const update = {
+        turnId: 'turn-live',
+        itemId: 'item-live',
+        observerId: 'obs-2',
+        fromStart: true,
+        text: 'Streaming native reply continued',
+      };
+      await cold.nativeText(scope, update);
+      await cold.nativeText(scope, { ...update, text: 'Streaming' });
+      const after = await cold.readLive(scope.id);
+      assert.equal(after.version.sequence, snapshot.version.sequence + 1);
+      assert.equal(after.messages.find((m) => m.id === sample.id)?.inputId, 'input-live');
+      prior.messages.push({
+        id: 'answer',
+        turnId: 'turn-live',
+        sourceMessageId: 'item-live',
+        role: 'assistant',
+        text: 'confirmed',
+      });
+      assert.equal((await cold.overlay(prior)).messages.at(-1)?.id, 'answer');
+      assert.equal(
+        (await cold.readLive(scope.id)).messages.some((m) => m.id === sample.id),
+        false,
+      );
+      for (const terminal of [
+        { type: 'interrupted' },
+        { type: 'turnFailed', turnId: 'failed-turn' },
+      ] as const) {
+        const request = randomUUID();
+        await cold.stream(scope, request, {
+          type: 'start',
+          messageId: 'partial',
+          text: 'partial output',
+        });
+        const before = await cold.readLive(scope.id);
+        await cold.stream(scope, request, terminal);
+        const ended = await cold.readLive(scope.id);
+        assert.equal(ended.version.sequence, before.version.sequence + 1);
+        const partial = ended.messages.find((m) => m.turnId === request);
+        assert.equal(partial?.streamInterrupted, true);
+        assert.equal(partial?.text, 'partial output');
+      }
     } finally {
       await reopened.close();
     }

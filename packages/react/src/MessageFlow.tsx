@@ -1,6 +1,7 @@
-import { createContext, useContext, type ReactNode, memo, useMemo } from 'react';
+import { useState, createContext, useContext, type ReactNode, memo, useMemo } from 'react';
 import type {
   Agent,
+  LiveMessage,
   Message,
   ParsedSessionMention,
   Presentation,
@@ -18,6 +19,7 @@ import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.
 import { UserBubble } from './flow/UserBubble.tsx';
 import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
+import { sectionDuration } from './flow/run-presentation.ts';
 import { WorkSteps } from './WorkSteps.tsx';
 import { webLink } from './flow/view-data.ts';
 
@@ -121,9 +123,16 @@ function Attachments({ items }: { items: readonly Message[] }) {
   for (const m of items) {
     if (m.presentation?.kind !== 'attachment') continue;
     const img = image(m);
-    if (img && client)
-      media.set(img.imageKey, { ...img, preview: imagePreviews?.get(img.imageKey) });
-    else files.push(m);
+    if (img && client) {
+      const preview = imagePreviews?.get(img.imageKey);
+      media.set(img.imageKey, {
+        ...img,
+        preview:
+          preview?.sourceMessageId && preview.sourceMessageId !== m.sourceMessageId
+            ? undefined
+            : preview,
+      });
+    } else files.push(m);
   }
   const preset = (
     <>
@@ -246,7 +255,7 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
 function Exchange() {
   const scope = useScope(),
     { renderers, exchange, hideClock } = scope;
-  const { id, prompt, steps, answer, live, turn, startedAtMs, durationMs, images } = exchange;
+  const { id, prompt, answer, live, turn, startedAtMs, durationMs, images } = exchange;
   const inputAttachments = prompt.filter((m) => m.presentation?.kind === 'attachment');
   const workCount = exchange.content.filter((entry) => entry.kind === 'work').length;
   const lastWork = exchange.content.findLastIndex((entry) => entry.kind === 'work');
@@ -282,11 +291,16 @@ function Exchange() {
                 <WorkDisclosure
                   id={entry.id}
                   live={current}
-                  start={hideClock || !current ? undefined : (timing.start ?? startedAtMs)}
+                  heading={
+                    !current && workCount > 1 && timing.duration !== undefined
+                      ? sectionDuration(timing.duration)
+                      : undefined
+                  }
+                  start={hideClock || !current ? undefined : timing.start}
                   duration={timing.duration}
                   status={index === lastWork ? turn?.status : undefined}
                   toolCount={
-                    steps.filter((message) => message.presentation?.kind === 'tool').length
+                    entry.steps.filter((message) => message.presentation?.kind === 'tool').length
                   }
                 >
                   {entry.steps.length > 0 ? (
@@ -337,9 +351,11 @@ function Exchange() {
             )}
             {m.provisional && (
               <span className="flow-submission-status">
-                {m.provisionalFrom === 'mid-message'
-                  ? '显示接入后收到的片段'
-                  : '输出尚待原生记录确认'}
+                {m.streamInterrupted || turn?.status === 'failed' || turn?.status === 'interrupted'
+                  ? '输出已中断，仅显示已收到的片段'
+                  : m.provisionalFrom === 'mid-message'
+                    ? '显示接入后收到的片段'
+                    : '输出尚待原生记录确认'}
               </span>
             )}
           </article>
@@ -349,7 +365,26 @@ function Exchange() {
   );
 }
 
+function UnlinkedOutputs({ outputs }: { outputs: readonly LiveMessage[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="flow-unlinked" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        <span role="status">已收到 {outputs.length} 条输出，待原生记录确认顺序</span>
+      </summary>
+      {open &&
+        outputs.map((output) => (
+          <div key={output.id}>
+            {output.streamInterrupted && <small>流已中断</small>}
+            <p>{output.text}</p>
+          </div>
+        ))}
+    </details>
+  );
+}
+
 export interface MessageFlowProps {
+  pendingOutputs?: readonly LiveMessage[];
   messages: readonly Message[];
   /** Optional host styling hook for this transcript. */
   className?: string;
@@ -378,6 +413,7 @@ export interface MessageFlowProps {
 }
 export function MessageFlow({
   messages,
+  pendingOutputs,
   className,
   start = 0,
   agent,
@@ -424,6 +460,9 @@ export function MessageFlow({
                 <Exchange />
               </Scope.Provider>
             ))}
+            {!!pendingOutputs?.length && (
+              <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
+            )}
           </div>
         </CardHistory>
       </FileLinkHandler.Provider>
