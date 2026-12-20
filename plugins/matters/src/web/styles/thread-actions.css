@@ -1,78 +1,68 @@
-/* The standalone/embed header mounts the same slot without the host
-   .thread-head-actions ancestor (and without a thread-head container), so the
-   labeled trigger must opt out of the layered 28px square width on its own. */
+/* Standalone embeds share the slot height but supply their own layout. */
 .matter-entry-trigger.icon-button {
   width: auto;
   min-width: var(--pier-header-control-height, 28px);
   gap: 5px;
   white-space: nowrap;
 }
-
-.thread-head-actions .matter-entry-trigger.icon-button {
-  width: auto;
-  gap: 5px;
-  white-space: nowrap;
-}
-
-.thread-head-actions .matter-entry-label {
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-}
-
-@container thread-head (max-width: 640px) {
-  .thread-head-actions .matter-entry-trigger.icon-button {
-    width: var(--pier-header-control-height, 28px);
-    min-width: var(--pier-header-control-height, 28px);
-    padding: 4px;
-    gap: 0;
-  }
-  .thread-head-actions .matter-entry-label {
-    display: none;
-  }
-}
-
-.thread-head-actions .matter-thread-pill {
-  max-width: 148px;
-  flex-shrink: 1;
-  min-width: 0;
-}
-
-/* Header pills share the slot-wide control height with the other triggers. */
 [data-pier-slot='session.header.actions'] .matter-thread-pill {
   box-sizing: border-box;
   height: var(--pier-header-control-height, 28px);
 }
 
-@container thread-head (max-width: 720px) {
-  .thread-head-actions .matter-thread-pill {
-    max-width: 112px;
-  }
+[data-pier-header-density] :is(.matter-entry-trigger.icon-button, .matter-thread-pill) {
+  border: 0;
+  background: transparent;
+  color: var(--header-action-ink);
+  border-radius: var(--radius-sm);
+}
+[data-pier-header-density] :is(.matter-entry-trigger.icon-button, .matter-thread-pill):hover {
+  background: var(--pier-header-hover);
+  color: var(--ink-primary);
 }
 
-@container thread-head (max-width: 560px) {
-  .thread-head-actions .matter-thread-pill {
-    max-width: 84px;
-    padding: 0 6px;
-  }
-  .thread-head-actions .matter-thread-pill em {
-    display: none;
-  }
+[data-pier-header-density='inline'] .matter-thread-pill {
+  flex: 1 1 112px;
+  max-width: 148px;
+  padding-inline: 4px;
 }
-
-@container thread-head (max-width: 440px) {
-  .thread-head-actions .matter-thread-pill {
-    max-width: 68px;
-  }
+[data-pier-header-density='inline']:has([data-pier-slot] ~ [data-pier-slot])
+  .matter-entry:not(:only-child)
+  .matter-entry-label {
+  display: none;
 }
-
-@media (max-width: 760px) {
-  .thread-head-actions .matter-thread-pill {
-    flex: 1 1 68px;
-    max-width: 148px;
-    justify-content: center;
+[data-pier-header-density='inline'] .matter-thread-pill em {
+  padding-inline: 1px;
+  background: transparent;
+}
+[data-pier-header-density='inline'] .matter-entry-label {
+  font-size: 12px;
+}
+:is([data-pier-header-density='menu'], [data-pier-header-density='sheet']) {
+  .matter-entry,
+  .matter-entry-trigger.icon-button,
+  .matter-thread-pill {
+    width: 100%;
+    max-width: none;
+    justify-content: flex-start;
+    font-size: 13px;
   }
-  .thread-head-actions .matter-thread-pill > svg {
-    display: none;
+  .matter-entry-trigger.icon-button,
+  .matter-thread-pill {
+    padding: 0 8px;
+    gap: 8px;
+  }
+  .matter-entry {
+    flex-direction: column;
+  }
+  .matter-entry > nav {
+    position: static;
+    width: 100%;
+    max-height: 32dvh;
+    margin-bottom: 6px;
+    box-shadow: none;
+  }
+  .matter-entry > nav button {
+    min-height: 44px;
   }
 }

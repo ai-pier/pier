@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { openSessionMenu } from './helpers/mobile-nav.ts';
 import type { Locator, Page } from 'playwright';
 import type { PierWebPluginRuntime } from '../packages/sdk/src/index.ts';
 
@@ -46,13 +47,33 @@ async function checkBadge(badge: Locator, theme: string) {
   assert.notEqual(initial.border, hover.border);
 }
 
-/** The three native header controls share one rendered height and one row. */
-export async function checkControlHeights(page: Page, standalone: boolean) {
+type HeaderLayout = 'standalone' | 'embed' | 'inline' | 'sheet';
+
+/** The scenario specifies the expected layout, independently of the rendered controls. */
+export async function webHeaderContext(page: Page, density: 'full' | 'compact' | 'stacked') {
+  const header = page.locator(`.thread-head[data-density="${density}"]`);
+  await header.waitFor();
+  if (density === 'full') return header.locator('[data-pier-header-density="inline"]');
+  assert.equal(await header.locator('[data-pier-slot="session.header.actions"]').count(), 0);
+  assert.equal(
+    await header.getByTestId('session-more-menu').getAttribute('aria-expanded'),
+    'false',
+  );
+  await openSessionMenu(page, header);
+  const target = density === 'compact' ? 'menu' : 'sheet';
+  return page.getByTestId('session-menu').locator(`[data-pier-header-density="${target}"]`);
+}
+
+/** Embedded and wide controls share a row. Narrow contexts share a column. */
+async function checkControlHeights(page: Page, layout: HeaderLayout) {
   const slot = page.locator('[data-pier-slot="session.header.actions"]');
+  const vertical = layout === 'sheet';
   const controls = [
     slot.locator('.matter-entry-trigger'),
     slot.locator('.pier-usage-badge'),
-    ...(standalone ? [] : [page.getByTestId('plugin-sidepane-tools-trigger')]),
+    ...(layout === 'standalone' || vertical
+      ? []
+      : [page.getByTestId('plugin-sidepane-tools-trigger')]),
   ];
   const boxes = [];
   for (const control of controls) {
@@ -75,8 +96,9 @@ export async function checkControlHeights(page: Page, standalone: boolean) {
   const heights = boxes.map((box) => box.height);
   const centers = boxes.map((box) => box.top + box.height / 2);
   assert.ok(Math.max(...heights) - Math.min(...heights) <= 1, `header heights differ: ${detail}`);
-  for (const height of heights) assert.ok(Math.abs(height - 28) <= 0.5, detail);
-  assert.ok(Math.max(...centers) - Math.min(...centers) <= 1, `header row wraps: ${detail}`);
+  for (const height of heights) assert.ok(Math.abs(height - (vertical ? 44 : 28)) <= 0.5, detail);
+  if (vertical) assert.ok(Math.abs(centers[1] - centers[0]) >= 44, detail);
+  else assert.ok(Math.max(...centers) - Math.min(...centers) <= 1, `header row wraps: ${detail}`);
   const viewport = page.viewportSize()!;
   for (const box of boxes) {
     assert.ok(!box.clipped && box.right <= viewport.width + 1, `header control clipped: ${detail}`);
@@ -84,11 +106,14 @@ export async function checkControlHeights(page: Page, standalone: boolean) {
   }
 }
 
-export async function checkHeaderActions(page: Page, theme: string, standalone = false) {
+export async function checkHeaderActions(page: Page, theme: string, layout: HeaderLayout) {
+  const standalone = layout === 'standalone';
+  const vertical = layout === 'sheet';
+  const web = vertical || layout === 'inline';
   const tools = page.getByTestId('plugin-sidepane-tools-trigger');
   if (!standalone) {
     await tools.waitFor();
-    await checkControlHeights(page, false);
+    await checkControlHeights(page, layout);
     assert.equal(
       await tools.evaluate((el) =>
         el.closest('[data-pier-theme]')?.getAttribute('data-pier-theme'),
@@ -97,7 +122,12 @@ export async function checkHeaderActions(page: Page, theme: string, standalone =
     );
   }
   const slot = page.locator('[data-pier-slot="session.header.actions"]');
-  await checkBadge(slot.locator('.pier-usage-badge'), theme);
+  const badge = slot.locator('.pier-usage-badge');
+  if (web) {
+    await badge.hover();
+    const hover = await colors(badge);
+    checkContrast(hover.background, hover.ink, theme);
+  } else await checkBadge(badge, theme);
   const menu = slot.locator('details.head-menu');
   const trigger = menu.getByTestId('thread-matter-menu');
   const initial = await trigger.evaluate((el) => {
@@ -116,17 +146,17 @@ export async function checkHeaderActions(page: Page, theme: string, standalone =
   });
   assert.equal(initial.marker, '""');
   assert.equal(initial.listStyle, 'none');
-  assert.equal(initial.border, '1px');
-  assert.equal(initial.style, 'solid');
+  assert.equal(initial.border, web ? '0px' : '1px');
+  assert.equal(initial.style, web ? 'none' : 'solid');
   assert.ok(initial.radius > 0);
-  assert.deepEqual(initial.padding, Array(4).fill('4px'));
-  assert.deepEqual(initial.alignment, ['center', 'center']);
+  assert.deepEqual(initial.padding, vertical ? ['0px', '8px', '0px', '8px'] : Array(4).fill('4px'));
+  assert.deepEqual(initial.alignment, ['center', vertical ? 'flex-start' : 'center']);
   if (!standalone) assert.equal(initial.background, (await colors(tools)).background);
   await trigger.hover();
   const hover = await colors(trigger);
   assert.notEqual(initial.background, hover.background);
-  assert.notEqual(initial.color, hover.border);
-  if (!standalone) {
+  if (!web) assert.notEqual(initial.color, hover.border);
+  if (!standalone && !vertical) {
     await tools.hover();
     assert.equal(hover.background, (await colors(tools)).background);
   }
@@ -134,6 +164,9 @@ export async function checkHeaderActions(page: Page, theme: string, standalone =
   const nav = menu.locator(':scope > nav');
   const promote = nav.getByTestId('thread-start-matter-coordinator');
   await promote.waitFor();
+  // The sheet grows upward when the disclosure opens, moving rows under the pointer.
+  await page.mouse.move(1, 1);
+  assert.equal(await promote.evaluate((el) => el.matches(':hover')), false);
   const bounds = await nav.boundingBox();
   const viewport = page.viewportSize()!;
   assert.ok(
@@ -149,10 +182,14 @@ export async function checkHeaderActions(page: Page, theme: string, standalone =
   checkContrast(panel.background, button.ink, theme);
   assert.equal(button.background, 'rgba(0, 0, 0, 0)');
   assert.ok(
-    await nav.evaluate((el) => {
+    await nav.evaluate((el, vertical) => {
       const css = getComputedStyle(el);
-      return css.display === 'flex' && css.boxShadow !== 'none' && parseFloat(css.borderRadius) > 0;
-    }),
+      return (
+        css.display === 'flex' &&
+        (vertical ? css.position === 'static' : css.boxShadow !== 'none') &&
+        parseFloat(css.borderRadius) > 0
+      );
+    }, vertical),
   );
   assert.ok(
     await promote.evaluate((el) => {
@@ -167,6 +204,7 @@ export async function checkHeaderActions(page: Page, theme: string, standalone =
     }),
   );
   await promote.hover();
+  assert.equal(await promote.evaluate((el) => el.matches(':hover')), true);
   assert.notEqual((await colors(promote)).background, button.background);
   await checkWidth(page);
   await trigger.click();
@@ -181,18 +219,18 @@ export async function checkStandalone(page: Page, theme: string) {
   );
   const badge = page.locator('#direct-badge .pier-usage-badge');
   await badge.waitFor();
-  await checkControlHeights(page, true);
+  await checkControlHeights(page, 'standalone');
   assert.equal(await badge.getAttribute('data-pier-theme'), theme);
   assert.equal(await page.locator('.pier-sp-header-actions').count(), 0);
   await checkBadge(badge, theme);
-  await checkHeaderActions(page, theme, true);
+  await checkHeaderActions(page, theme, 'standalone');
 
   // Verify both the host styles alone and the independently delivered plugin styles.
   const pluginCss = page.locator('link[data-pier-plugin="matters"]');
   await pluginCss.evaluate((el: HTMLLinkElement) => {
     el.disabled = true;
   });
-  await checkHeaderActions(page, theme, true);
+  await checkHeaderActions(page, theme, 'standalone');
   await pluginCss.evaluate((el: HTMLLinkElement) => {
     el.disabled = false;
   });
@@ -202,7 +240,7 @@ export async function checkStandalone(page: Page, theme: string) {
   await page.locator('.layout > header').evaluate((header) => {
     header.style.justifyContent = 'flex-end';
   });
-  await checkHeaderActions(page, theme, true);
+  await checkHeaderActions(page, theme, 'standalone');
   await checkBadge(badge, theme);
   if (theme === 'dark') {
     for (const attribute of ['data-pier-theme', 'data-theme', 'class']) {

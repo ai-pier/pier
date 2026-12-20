@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { headerDensity } from '../apps/web/src/thread-header/useHeaderDensity.ts';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 
@@ -154,3 +155,80 @@ test(
     }
   },
 );
+
+test('container bands use exact initial cutoffs and 16px of hysteresis in both directions', () => {
+  for (const [boundary, below, above] of [
+    [560, 'stacked', 'compact'],
+    [720, 'compact', 'medium'],
+    [960, 'medium', 'full'],
+  ] as const) {
+    assert.equal(headerDensity(boundary - 1), below);
+    assert.equal(headerDensity(boundary), above);
+    assert.equal(headerDensity(boundary + 15, below), below);
+    assert.equal(headerDensity(boundary + 16, below), above);
+    assert.equal(headerDensity(boundary - 16, above), above);
+    assert.equal(headerDensity(boundary - 17, above), below);
+  }
+  assert.equal(headerDensity(510, 'full'), 'stacked');
+  assert.equal(headerDensity(1100, 'stacked'), 'full');
+});
+
+test('host ghost actions and context hover contrast in both themes and all slot densities', async (t) => {
+  const result = await build({
+    stdin: {
+      contents: [
+        'packages/react/src/plugin-header.css',
+        'apps/web/src/design-system.css',
+        'apps/web/src/thread-header/header.css',
+        'apps/web/src/mobile/thread-head-mobile.css',
+        'plugins/matters/src/web/styles/thread-actions.css',
+        'plugins/usage/src/web/style.css',
+      ]
+        .map((file) => `@import './${file}';`)
+        .join('\n'),
+      loader: 'css',
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    write: false,
+  });
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    for (const density of ['inline', 'menu', 'sheet']) {
+      await page.setViewportSize({ width: density === 'sheet' ? 390 : 1440, height: 844 });
+      await page.setContent(`<html data-theme="${theme}"><style>${result.outputFiles[0].text}</style>
+        <body><header class="thread-head"><div class="thread-head-actions">
+          <button class="pier-sp-tools-trigger" data-testid="tools">⊞</button>
+          <button class="icon-button" data-testid="more">⋯</button>
+        </div></header>
+        <div class="thread-head-plugins" data-pier-header-density="${density}">
+          <div style="display:contents" data-pier-slot="session.header.actions" data-pier-theme="${theme}">
+            <details class="head-menu matter-entry"><summary class="icon-button matter-entry-trigger" data-testid="context">事项</summary></details>
+            <button class="pier-usage-badge" data-testid="usage">1.24B</button>
+          </div>
+        </div></body></html>`);
+      for (const id of ['tools', 'more', 'context', 'usage']) {
+        const item = page.getByTestId(id);
+        await page.mouse.move(360, 500);
+        await item.evaluate(async (el) => {
+          await Promise.all(el.getAnimations().map((a) => a.finished));
+        });
+        assert.equal((await readColors(page, id)).background, 'rgba(0, 0, 0, 0)');
+        await item.hover();
+        await item.evaluate(async (el) => {
+          await Promise.all(el.getAnimations().map((a) => a.finished));
+        });
+        const { background, ink } = await readColors(page, id);
+        assert.ok(
+          contrastRatio(background, ink) >= 4.5,
+          `${theme} ${density} ${id}: ${background} / ${ink}`,
+        );
+      }
+    }
+  }
+});

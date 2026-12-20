@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Session, SessionShare, ShareMode } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import { isMobileNavViewport } from './mobile/useMobileNavStack.ts';
 import { Icon } from './Icon.tsx';
 import { problem } from './environment.ts';
 
@@ -83,6 +84,9 @@ export function ShareDialog({
       setCreated(result);
       setPassword('');
       setStatusMessage('');
+      if (isMobileNavViewport() && typeof navigator.share === 'function') {
+        void shareLink(result.share.id);
+      }
       void cache.invalidateQueries({ queryKey: ['session-shares', session.id] });
     },
   });
@@ -113,11 +117,27 @@ export function ShareDialog({
     },
   });
 
+  async function shareLink(id: string) {
+    try {
+      await navigator.share({ url: shareUrl(id) });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        setStatusMessage('已取消系统分享，仍可复制链接。');
+      } else {
+        setStatusMessage('系统分享失败，仍可复制链接。' + problem(error));
+      }
+    }
+  }
+
   function copyText(key: string, text: string) {
-    void navigator.clipboard?.writeText(text).then(() => {
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey((current) => (current === key ? '' : current)), 1800);
-    });
+    if (!navigator.clipboard) return setStatusMessage('剪贴板不可用，请手动复制。');
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopiedKey(key);
+        setTimeout(() => setCopiedKey((current) => (current === key ? '' : current)), 1800);
+      },
+      (error: unknown) => setStatusMessage(problem(error)),
+    );
   }
 
   const error =

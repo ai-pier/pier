@@ -8,7 +8,14 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright';
-import { checkWidth, checkHeaderActions, checkStandalone, checkTabOverflow } from './cockpit-ux.ts';
+import {
+  checkWidth,
+  checkHeaderActions,
+  checkStandalone,
+  checkTabOverflow,
+  webHeaderContext,
+} from './cockpit-ux.ts';
+import { waitForOverlayHistorySettled } from './helpers/mobile-nav.ts';
 import type { NativeSession } from '../packages/core/src/index.ts';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { createFilesPlugin } from '../plugins/files/src/index.ts';
@@ -175,16 +182,23 @@ async function consumer(framework: 'react' | 'vue') {
   return new Map(result.outputFiles.map((file) => [file.path.split('/').at(-1), file.contents]));
 }
 
-async function checkFilesAndUsage(page: Page) {
+async function clickWebUsage(page: Page, density: 'full' | 'compact' | 'stacked') {
+  const context = await webHeaderContext(page, density);
+  await context.getByTestId('pier-usage-badge').click();
+  await page.getByTestId('session-menu').waitFor({ state: 'hidden' });
+}
+
+async function checkFilesAndUsage(page: Page, clickUsage: () => Promise<void>) {
   const count = page.getByTestId('plugin-sidepane-tools-count');
   const pane = page.getByTestId('pier-side-pane');
-  const badge = page.locator('.pier-usage-badge');
   assert.equal(await count.textContent(), '1');
-  await badge.click();
+  await clickUsage();
   await pane.getByTestId('pier-usage-sidepane').waitFor();
   assert.deepEqual(await pane.getByRole('tab').allTextContents(), ['文件', '用量']);
   assert.equal(await count.textContent(), '2');
-  await badge.click();
+  await clickUsage();
+  await pane.getByRole('tab', { name: '用量', selected: true }).waitFor();
+  assert.deepEqual(await pane.getByRole('tab').allTextContents(), ['文件', '用量']);
   assert.equal(await count.textContent(), '2');
   await pane.locator('.pier-sp-tab.is-active [data-testid="side-pane-tab-close"]').click();
   await pane.getByTestId('pier-usage-sidepane').waitFor({ state: 'detached' });
@@ -367,7 +381,7 @@ test(
           await tools.waitFor();
           const badge = page.getByTestId('pier-usage-badge');
           await badge.waitFor();
-          await checkHeaderActions(page, theme);
+          await checkHeaderActions(page, theme, 'embed');
           const custom = page.getByTestId('header-action');
           assert.equal(await custom.evaluate((el) => getComputedStyle(el).paddingLeft), '4px');
           assert.equal(await badge.evaluate((el) => getComputedStyle(el).borderRadius), '999px');
@@ -451,7 +465,7 @@ test(
             await pane
               .locator('[data-tab-id="probe:notes"] [data-testid="side-pane-tab-close"]')
               .click();
-            await checkFilesAndUsage(page);
+            await checkFilesAndUsage(page, () => page.locator('.pier-usage-badge').click());
             await badge.click();
             await checkTabOverflow(page);
           }
@@ -536,16 +550,24 @@ test(
         await page.goto(
           origin + '/#token=' + web.masterToken + '&session=' + encodeURIComponent(current.id),
         );
-        await checkHeaderActions(page, theme);
+        const density = width === 1440 ? 'full' : 'stacked';
+        const context = await webHeaderContext(page, density);
+        await context.getByTestId('header-action').waitFor();
+        await checkHeaderActions(page, theme, width === 1440 ? 'inline' : 'sheet');
         if (width === 1440) {
           await page.getByTestId('plugin-sidepane-tools-trigger').click();
           await page.getByRole('menuitem').filter({ hasText: '文件' }).click();
-          await checkFilesAndUsage(page);
+          await page.getByTestId('files-tree-file-quote.txt').waitFor();
+          await checkFilesAndUsage(page, () => clickWebUsage(page, 'compact'));
           await page.getByTestId('side-pane-close').click();
+        } else {
+          await page.keyboard.press('Escape');
+          await page.getByTestId('session-menu').waitFor({ state: 'hidden' });
+          await waitForOverlayHistorySettled(page);
         }
-        await page.getByTestId('pier-usage-badge').click();
+        await clickWebUsage(page, density);
         await checkUsageTab(page, width);
-        await page.getByTestId('pier-usage-badge').click();
+        await clickWebUsage(page, density);
         await page.getByTestId('usage-open-dashboard-btn').click();
         await page.getByRole('heading', { name: '多通道 Token 用量看板' }).waitFor();
         await page.close();

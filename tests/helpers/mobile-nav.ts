@@ -1,4 +1,4 @@
-import type { Page } from 'playwright';
+import type { Locator, Page } from 'playwright';
 
 /**
  * Shared mobile navigation entry points for browser tests. Each helper is
@@ -44,14 +44,10 @@ export async function openMobileCompose(page: Page): Promise<void> {
   await page.getByTestId('home-composer').waitFor();
 }
 
-/** Open the session menu of the current thread header (legacy ⓘ details menu for now). */
-export async function openSessionMenu(page: Page): Promise<void> {
-  const menu = page.locator(
-    '.thread-head .head-menu:has(> summary:is([aria-label="会话信息"], [aria-label="Session details"]))',
-  );
-  if ((await menu.getAttribute('open')) !== null) return;
-  await menu.locator('> summary').click();
-  await page.locator('.thread-head .head-menu[open] > dl').waitFor();
+export async function openSessionMenu(page: Page, scope: Page | Locator = page): Promise<void> {
+  const trigger = scope.getByTestId('session-more-menu');
+  if ((await trigger.getAttribute('aria-expanded')) !== 'true') await trigger.click();
+  await page.getByTestId('session-menu').waitFor();
 }
 
 /** Wait until a closed mobile overlay has removed its own history step. */

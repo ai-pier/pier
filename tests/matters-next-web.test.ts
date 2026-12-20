@@ -22,7 +22,7 @@ type Turn = NonNullable<Detail['turns']>[number];
 import { PierService } from '../packages/core/src/service.ts';
 import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 import { editorValue } from './fixtures/editor.ts';
-import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
+import { openMobileCompose, openMobileSessionList, openSessionMenu } from './helpers/mobile-nav.ts';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, {
@@ -1358,43 +1358,39 @@ test(
     await page.locator('[title="预览「Claude 只读方案会话」"]').click();
     const sidePane = page.getByTestId('pier-side-pane');
     await sidePane.getByTestId('composer-exec-trigger').waitFor();
-    // Ultra-narrow 340px SidePane collapses matter pill to icon-only so native header buttons never clip.
-    const narrowBounds = await sidePane.evaluate((el) => {
-      const prevWidth = el.style.width;
-      const prevTransition = el.style.transition;
+    // The preview has its own container and its own session context.
+    const priorSize = await sidePane.evaluate((el) => {
+      const previous = { width: el.style.width, transition: el.style.transition };
       el.style.transition = 'none';
       el.style.width = '340px';
-      const head = el.querySelector<HTMLElement>('.thread-head');
-      const actions = el.querySelector<HTMLElement>('.thread-head-actions');
-      const title = el.querySelector<HTMLElement>('.mn-head-pill-title');
-      const role = el.querySelector<HTMLElement>('.mn-head-pill-role');
-      const res = {
-        headRight: head ? head.getBoundingClientRect().right : 0,
-        actionsRight: actions ? actions.getBoundingClientRect().right : 0,
-        titleHidden: title ? getComputedStyle(title).display === 'none' : false,
-        roleHidden: role ? getComputedStyle(role).display === 'none' : false,
-      };
-      el.style.width = prevWidth;
-      el.style.transition = prevTransition;
-      return res;
+      return previous;
     });
-    assert.equal(narrowBounds.titleHidden, true);
-    assert.equal(narrowBounds.roleHidden, true);
+    const previewHeader = sidePane.locator('.thread-head[data-density=stacked]');
+    await previewHeader.waitFor();
+    assert.equal(await previewHeader.getByTestId('mn-header-matter').count(), 0);
     assert.ok(
-      narrowBounds.actionsRight <= narrowBounds.headRight + 1,
-      `expected actions (${narrowBounds.actionsRight}) to stay inside 340px header (${narrowBounds.headRight})`,
+      await previewHeader.evaluate(
+        (el) => el.clientWidth <= 340 && el.scrollWidth <= el.clientWidth,
+      ),
     );
-    // Below 1024px overlay SidePane: Escape closes only the open matter menu, leaving the SidePane open.
+    await sidePane.evaluate((el, previous) => {
+      Object.assign(el.style, previous);
+    }, priorSize);
     await page.setViewportSize({ width: 900, height: 860 });
-    await sidePane.getByTestId('mn-header-matter').click();
-    await sidePane.getByTestId('mn-header-matter-menu').waitFor();
+    await openSessionMenu(page, sidePane);
+    const context = page.locator('[data-pier-header-density=menu]');
+    await context.getByTestId('mn-header-matter').click();
+    await context.getByTestId('mn-header-matter-menu').waitFor();
     await page.keyboard.press('Escape');
-    await sidePane.getByTestId('mn-header-matter-menu').waitFor({ state: 'hidden' });
-    await sidePane.getByTestId('mn-header-matter').waitFor({ state: 'visible' });
+    await context.getByTestId('mn-header-matter-menu').waitFor({ state: 'hidden' });
+    await context.getByTestId('mn-header-matter').waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    await page.getByTestId('session-menu').waitFor({ state: 'hidden' });
+    await sidePane.waitFor();
     await page.setViewportSize({ width: 1280, height: 860 });
-
-    await sidePane.getByTestId('mn-header-matter').click();
-    await sidePane.getByTestId('mn-header-new-chat').click();
+    await openSessionMenu(page, sidePane);
+    await context.getByTestId('mn-header-matter').click();
+    await context.getByTestId('mn-header-new-chat').click();
     await drawer.waitFor();
     await drawer.getByTestId('mn-start-session-btn').click();
     await home.waitFor();

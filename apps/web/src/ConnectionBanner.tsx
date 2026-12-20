@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { duringMaintenance, maintenanceLabel, type DeviceMaintenance } from '@ai-pier/core';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
@@ -14,6 +15,14 @@ export function ConnectionBanner({
   onRetry?: () => void;
 }) {
   const { isEn } = useLocale();
+  const [persistent, setPersistent] = useState(false);
+  const maintenanceOnly = kind === 'maintenance';
+  useEffect(() => {
+    if (maintenanceOnly) return;
+    setPersistent(false);
+    const timer = window.setTimeout(() => setPersistent(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [maintenanceOnly]);
   let message: string;
   let retryLabel = '';
   if (kind === 'offline') {
@@ -41,6 +50,7 @@ export function ConnectionBanner({
       role="status"
       data-testid="connection-banner"
       data-kind={kind}
+      data-transient={(!maintenanceOnly && !persistent) || undefined}
     >
       {kind === 'reconnecting' ? (
         <span className="connection-banner-dot" aria-hidden="true" />

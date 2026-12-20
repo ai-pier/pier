@@ -10,6 +10,7 @@ import type { Adapter, Message, NativeChange, NativeSession } from '../packages/
 import { PierService } from '../packages/core/src/service.ts';
 import { editorRawValue } from './fixtures/editor.ts';
 import {
+  openSessionMenu,
   openMobileCompose,
   openMobileSessionList,
   waitForOverlayHistorySettled,
@@ -244,6 +245,7 @@ for (const theme of ['light', 'dark'] as const) {
       await assertFollowing(page);
       await page.setViewportSize(phone);
       await reply.blur();
+      await openSessionMenu(page);
       await page.getByRole('button', { name: '分享会话' }).tap();
       const password = page.locator('#share-create-password');
       await password.tap();
@@ -252,6 +254,30 @@ for (const theme of ['light', 'dark'] as const) {
       await assertLayout(page, '.share-panel');
       await assertLayout(page, '#share-create-password');
       await keyboard(page, 0);
+      await page.evaluate((supported) => {
+        Object.defineProperty(navigator, 'share', {
+          configurable: true,
+          value: supported
+            ? async (data: ShareData) => {
+                document.body.dataset.share = JSON.stringify(data);
+                throw new DOMException('Cancelled', 'AbortError');
+              }
+            : undefined,
+        });
+      }, theme === 'light');
+      await password.fill('test-share-password');
+      await page.getByRole('button', { name: '生成分享链接' }).tap();
+      const created = page.getByTestId('share-created-card');
+      await created.getByText('复制链接', { exact: true }).waitFor();
+      if (theme === 'light') {
+        await page.getByText('已取消系统分享，仍可复制链接。').waitFor();
+        assert.equal(
+          await page.locator('body').getAttribute('data-share'),
+          JSON.stringify({ url: await created.getByTestId('share-created-url').innerText() }),
+        );
+      } else {
+        assert.equal(await page.locator('body').getAttribute('data-share'), null);
+      }
       await page.keyboard.press('Escape');
       await page.locator('.share-panel').waitFor({ state: 'detached' });
       await waitForOverlayHistorySettled(page);
