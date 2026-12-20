@@ -1,4 +1,5 @@
 import { validateReplyImages } from '../reply-images.ts';
+import { sessionStream } from '../stream-callback.ts';
 import { BrokerDetachedError } from '../runtime-broker-protocol.ts';
 import {
   PierError,
@@ -274,9 +275,7 @@ export function registerMessageRoutes(
               });
             }
             req.log.info({ session: req.params.id, operationId: requestId }, 'pier.send.dispatch');
-            return deliver((update) => {
-              void events.stream({ id: req.params.id, cwd, agent }, requestId, update);
-            });
+            return deliver(sessionStream(events, { id: req.params.id, cwd, agent }, requestId));
           },
           { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
         ),

@@ -376,6 +376,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         this.tables.capabilities,
         this.tables.liveItems,
         this.tables.liveMessages,
+        this.tables.streamEnds,
         this.tables.liveVersions,
         this.tables.nativeQueue,
       ]) {

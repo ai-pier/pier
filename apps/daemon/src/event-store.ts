@@ -40,6 +40,8 @@ import {
   pruneMarksChunked,
 } from './mark-baseline-cache.ts';
 import type { MarkPruneResult, StoredMarkRow } from './mark-baseline-cache.ts';
+import { sqliteStream } from './storage/sqlite-stream.ts';
+import { messageSlot, StreamOrderError } from './storage/stream-order.ts';
 
 type StoredSession = {
   id: string;
@@ -126,6 +128,7 @@ export class EventStore {
       CREATE TABLE IF NOT EXISTS local_catalog (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS remote_cursors (device TEXT NOT NULL, epoch TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(device,epoch));
       CREATE TABLE IF NOT EXISTS live_messages (session TEXT NOT NULL, request TEXT NOT NULL, message TEXT NOT NULL, source TEXT, text TEXT NOT NULL, at TEXT NOT NULL, interrupted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,request,message));
+      CREATE TABLE IF NOT EXISTS stream_ends (session TEXT NOT NULL, request TEXT NOT NULL, slot TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('failed','completed','interrupted')), PRIMARY KEY(session,request,slot));
       CREATE TABLE IF NOT EXISTS live_items (session TEXT NOT NULL, turn TEXT NOT NULL, item TEXT NOT NULL, observer TEXT NOT NULL,
         from_start INTEGER NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, phase TEXT, PRIMARY KEY(session,turn,item));
       CREATE TABLE IF NOT EXISTS live_versions (session TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
@@ -320,72 +323,28 @@ export class EventStore {
     cursor?: { epoch: string; seq: number },
   ) {
     if (this.streamsStopped || this.closed || !this.db.isOpen) return false;
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       this.publicationGate?.assert(session.id);
       if (cursor && !this.advanceBrokerCursor(cursor.epoch, cursor.seq)) return false;
-      if (update.type === 'interrupted' || update.type === 'turnFailed') {
-        const stopped = this.db
-          .prepare(
-            'UPDATE live_messages SET interrupted=1 WHERE session=? AND request=? AND interrupted=0 AND source IS NULL',
-          )
-          .run(session.id, request);
-        if (stopped.changes) this.advanceLive(session.id);
-        if (update.type === 'turnFailed') {
-          this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native', true);
-        } else {
-          this.emit(session, { type: 'message.failed' });
-        }
-        return true;
-      }
-      if (update.type === 'start') {
-        this.db
-          .prepare('INSERT INTO live_messages(session,request,message,text,at) VALUES(?,?,?,?,?)')
-          .run(
-            session.id,
-            request,
-            update.messageId,
-            (update.text ?? '').slice(0, 4000000),
-            new Date().toISOString(),
-          );
-      } else if (update.type === 'delta') {
-        const changed = this.db
-          .prepare(
-            'UPDATE live_messages SET text=text || ? WHERE session=? AND request=? AND message=? AND source IS NULL AND length(text)+length(?)<=4000000',
-          )
-          .run(update.text, session.id, request, update.messageId, update.text);
-        if (!changed.changes) {
-          const open = this.db
-            .prepare(
-              'SELECT 1 FROM live_messages WHERE session=? AND request=? AND message=? AND source IS NULL',
-            )
-            .get(session.id, request, update.messageId);
-          if (open) return true;
-          throw new Error('Stream delta has no open message');
-        }
-      } else {
-        const changed = this.db
-          .prepare(
-            'UPDATE live_messages SET source=? WHERE session=? AND request=? AND message=? AND source IS NULL',
-          )
-          .run(update.sourceMessageId, session.id, request, update.messageId);
-        if (!changed.changes) throw new Error('Stream completion has no open message');
-      }
-      this.advanceLive(session.id);
-      this.emit(
-        session,
-        {
-          type:
-            update.type === 'complete'
-              ? 'message.completed'
-              : update.type === 'start'
-                ? 'message.started'
-                : 'message.delta',
-          messageId: update.messageId,
-        },
-        'native',
+      const { changed, event, error } = sqliteStream(
+        this.db,
+        session.id,
+        request,
+        update,
+        !!cursor,
       );
-      return true;
+      if (changed) this.advanceLive(session.id);
+      if (event)
+        this.emit(
+          session,
+          event,
+          update.type === 'interrupted' ? 'snapshot' : 'native',
+          event.type === 'turn.failed',
+        );
+      return error ?? true;
     });
+    if (result instanceof StreamOrderError) throw result;
+    return result;
   }
   trackedScope(id: string): Scope | undefined {
     return this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?').get(id) as
@@ -611,6 +570,13 @@ export class EventStore {
             row.anchor === 'turn'
               ? removeItem.run(detail.session.id, row.turnId, row.item)
               : removeSubmission.run(detail.session.id, row.turnId, row.item, row.sourceMessageId!);
+          if (result.changes && row.anchor === 'submission') {
+            this.db
+              .prepare(
+                "INSERT INTO stream_ends(session,request,slot,outcome) VALUES(?,?,?,'completed')",
+              )
+              .run(detail.session.id, row.turnId, messageSlot(row.item));
+          }
           removed += Number(result.changes);
         }
         if (removed) this.advanceLive(detail.session.id);
@@ -847,6 +813,7 @@ export class EventStore {
         'capabilities',
         'live_items',
         'live_messages',
+        'stream_ends',
         'live_versions',
         'native_queue',
       ]) {
@@ -993,6 +960,7 @@ export class EventStore {
             'capabilities',
             'live_items',
             'live_messages',
+            'stream_ends',
             'live_versions',
             'native_queue',
           ])

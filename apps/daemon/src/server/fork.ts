@@ -1,5 +1,6 @@
 import { validateReplyImages } from '../reply-images.ts';
 import { createNativeSession } from '../create-session.ts';
+import { newSessionStream } from '../stream-callback.ts';
 import {
   PierError,
   isPermissionModeWithinCeiling,
@@ -496,9 +497,7 @@ export function registerForkRoutes(
             },
             'pier.fork.dispatch',
           );
-          return prepared.deliver((id, update) => {
-            void events.stream({ id, cwd: prepared.cwd, agent: prepared.agent }, requestId, update);
-          });
+          return prepared.deliver(newSessionStream(events, prepared, requestId));
         },
         {
           cwd: prepared.cwd,

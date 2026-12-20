@@ -11,7 +11,6 @@ import { canonicalMessage, projectLiveTranscript } from '@ai-pier/core/live';
 import {
   buildLiveRows,
   evaluateNativeTextUpdate,
-  MAX_LIVE_MESSAGE_BYTES,
   type EventEmission,
   type LiveRow,
   type StoredLiveItem,
@@ -22,6 +21,8 @@ import { advisoryLockKey } from './postgres-schema.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
+import { postgresStream } from './postgres-stream.ts';
+import { messageSlot, StreamOrderError } from './stream-order.ts';
 
 export interface TxNotificationBatch {
   rows: StoredEventRow[];
@@ -281,85 +282,30 @@ export abstract class PostgresEventLiveStorage {
     cursor?: { epoch: string; seq: number },
   ): Promise<boolean> {
     if (this.streamsStopped || this.closed) return false;
-    return this.txWithNotifications(async (tx, batch) => {
+    const result = await this.txWithNotifications(async (tx, batch) => {
       if (cursor && !(await this.advanceCursor(tx, cursor.epoch, cursor.seq))) return false;
-      if (update.type === 'interrupted' || update.type === 'turnFailed') {
-        const stopped = await tx.query(
-          `UPDATE ${this.tables.liveMessages} SET interrupted = TRUE WHERE session = $1 AND request = $2 AND interrupted = FALSE AND source IS NULL`,
-          [session.id, request],
-        );
-        if (stopped.rowCount) await this.advanceLiveInTx(tx, session.id);
-        if (update.type === 'turnFailed') {
-          await this.emitInTx(
-            tx,
-            batch,
-            session,
-            { type: 'turn.failed', turnId: update.turnId },
-            'native',
-            true,
-          );
-        } else {
-          await this.emitInTx(tx, batch, session, { type: 'message.failed' });
-        }
-        return true;
-      }
-      if (update.type === 'start') {
-        await tx.query(
-          `INSERT INTO ${this.tables.liveMessages} (session, request, message, text, at)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [
-            session.id,
-            request,
-            update.messageId,
-            (update.text ?? '').slice(0, MAX_LIVE_MESSAGE_BYTES),
-            new Date().toISOString(),
-          ],
-        );
-      } else if (update.type === 'delta') {
-        const res = await tx.query(
-          `UPDATE ${this.tables.liveMessages}
-              SET text = text || $1
-            WHERE session = $2 AND request = $3 AND message = $4
-              AND source IS NULL
-              AND char_length(text) + char_length($1) <= $5`,
-          [update.text, session.id, request, update.messageId, MAX_LIVE_MESSAGE_BYTES],
-        );
-        if (!res.rowCount) {
-          const open = await tx.query(
-            `SELECT 1 FROM ${this.tables.liveMessages}
-              WHERE session = $1 AND request = $2 AND message = $3 AND source IS NULL`,
-            [session.id, request, update.messageId],
-          );
-          if (open.rows.length > 0) return true;
-          throw new Error('Stream delta has no open message');
-        }
-      } else {
-        const res = await tx.query(
-          `UPDATE ${this.tables.liveMessages}
-              SET source = $1
-            WHERE session = $2 AND request = $3 AND message = $4 AND source IS NULL`,
-          [update.sourceMessageId, session.id, request, update.messageId],
-        );
-        if (!res.rowCount) throw new Error('Stream completion has no open message');
-      }
-      await this.advanceLiveInTx(tx, session.id);
-      await this.emitInTx(
+      const { changed, event, error } = await postgresStream(
         tx,
-        batch,
-        session,
-        {
-          type:
-            update.type === 'complete'
-              ? 'message.completed'
-              : update.type === 'start'
-                ? 'message.started'
-                : 'message.delta',
-          messageId: update.messageId,
-        },
-        'native',
+        this.tables,
+        session.id,
+        request,
+        update,
+        !!cursor,
       );
-      return true;
+      if (changed) await this.advanceLiveInTx(tx, session.id);
+      if (event)
+        await this.emitInTx(
+          tx,
+          batch,
+          session,
+          event,
+          update.type === 'interrupted' ? 'snapshot' : 'native',
+          event.type === 'turn.failed',
+        );
+      return error ?? true;
     });
+    if (result instanceof StreamOrderError) throw result;
+    return result;
   }
 
   async nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void> {
@@ -454,6 +400,12 @@ export abstract class PostgresEventLiveStorage {
                     WHERE session = $1 AND request = $2 AND message = $3 AND source = $4`,
                   [detail.session.id, row.turnId, row.item, row.sourceMessageId!],
                 );
+          if (res.rowCount && row.anchor === 'submission') {
+            await tx.query(
+              `INSERT INTO ${this.tables.streamEnds}(session,request,slot,outcome) VALUES($1,$2,$3,'completed')`,
+              [detail.session.id, row.turnId, messageSlot(row.item)],
+            );
+          }
           removed += res.rowCount ?? 0;
         }
         if (removed) await this.advanceLiveInTx(tx, detail.session.id);

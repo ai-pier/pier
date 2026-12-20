@@ -16,7 +16,7 @@ import {
   registerDeviceSessionHandlers,
   type DeviceRequestHandler,
 } from '../src/device-node-requests.ts';
-import { asJournalStorage } from '../src/storage/sqlite.ts';
+import { asEventStorage, asJournalStorage } from '../src/storage/sqlite.ts';
 import type { PendingOperationSecurity } from '../src/storage/types.ts';
 import type { DeviceHub } from '../src/device-hub.ts';
 
@@ -246,9 +246,15 @@ function captureServe() {
   return { serve, handlers };
 }
 
-test('B05: node fork wire enforces the passed child ceiling and persists the effective lock', async () => {
+test('B05: node fork wire enforces the passed child ceiling and persists the effective lock', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'pier-b05-node-wire-'));
   const journal = new SendJournal(directory);
+  const events = new EventStore(directory);
+  t.after(async () => {
+    events.close();
+    journal.close();
+    await rm(directory, { recursive: true, force: true });
+  });
   const sourceLocalId = `sample.${'c'.repeat(24)}.source-native`;
   journal.lockSessionPermissionMode(sourceLocalId, 'read-only');
   const { serve, handlers } = captureServe();
@@ -258,7 +264,7 @@ test('B05: node fork wire enforces the passed child ceiling and persists the eff
       cwd: '/isolated/project',
       agent: 'sample',
       deliver: async (onUpdate?: (id: string, update: unknown) => void) => {
-        onUpdate?.('forked-real-1', {});
+        onUpdate?.('forked-real-1', { type: 'delta', messageId: 'orphan', text: 'late' });
         return {
           sessionId: 'forked-real-1',
           nativeId: 'forked-native-1',
@@ -269,6 +275,7 @@ test('B05: node fork wire enforces the passed child ceiling and persists the eff
   registerDeviceSessionHandlers(serve as unknown as DeviceRequestHandler, {
     service: mockService,
     journal: asJournalStorage(journal),
+    events: asEventStorage(events),
   });
   const fork = handlers.get('fork');
   assert.ok(fork, 'fork handler must be registered');
@@ -293,10 +300,15 @@ test('B05: node fork wire enforces the passed child ceiling and persists the eff
   });
   const receipt = (await fork.handler(accepted)) as Receipt;
   assert.equal(receipt.sessionId, 'forked-real-1');
+  assert.deepEqual(
+    events
+      .replay(0)
+      .rows.map(({ event }) => [event.sessionId, event.requestId, event.messageId, event.type]),
+    [['forked-real-1', requestId, 'orphan', 'message.failed']],
+  );
   assert.equal(
     journal.sessionPermissionLock('forked-real-1')?.maxPermissionMode,
     'read-only',
     'node must lock the real child session with the passed ceiling',
   );
-  await rm(directory, { recursive: true, force: true });
 });

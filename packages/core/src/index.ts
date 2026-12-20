@@ -321,6 +321,8 @@ export interface PierObservation {
   payload?: Record<string, unknown>;
   turnId?: string;
   itemId?: string;
+  /** Submission owning an adapter stream, independent of any native turn ID. */
+  requestId?: string;
   /** The input dependency first observed for a streaming native item. */
   inputId?: string;
   activity?: Activity;

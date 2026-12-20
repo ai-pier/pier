@@ -285,6 +285,7 @@ export const eventBatchSchema = z
             eventId: z.string().max(256).optional(),
             turnId: z.string().max(256).optional(),
             itemId: z.string().max(256).optional(),
+            requestId: z.string().min(1).max(256).optional(),
             inputId: z.string().min(1).max(256).optional(),
             messageId: z.string().max(256).optional(),
             sourceMessageId: z.string().max(256).optional(),
