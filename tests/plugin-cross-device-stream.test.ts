@@ -1308,18 +1308,29 @@ export default {
       await page.setViewportSize({ width: 390, height: 844 });
       await delay(150);
       await page.screenshot({ path: join(screenshotDir, 'mobile-dark-draft.png') });
-      await page.click('[data-testid="command-palette-trigger"]');
+
+      // The Tab Bar (and its Search cell) is hidden on the detail layer.
+      await page.locator('.thread-head .back').click();
+      await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+      await page.getByTestId('mobile-tab-search').click();
       await page.waitForSelector('[data-testid="command-palette-dialog"][open]');
       await page.screenshot({ path: join(screenshotDir, 'mobile-dark-palette.png') });
       await page.keyboard.press('Escape');
 
-      const lightToggle = page.locator(
-        'button.rail-btn[aria-label*="浅色"], button.rail-btn[aria-label*="light" i]',
-      );
-      await lightToggle.click();
+      // Theme switching lives in the More layer; return to the thread for the light draft shot.
+      await page.getByTestId('mobile-tab-more').click();
+      await page.getByTestId('mobile-more-page').waitFor();
+      await page.getByRole('button', { name: /浅色|light/i }).click();
       await delay(150);
+      await page.getByTestId('mobile-tab-console').click();
+      await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+      await page.locator('[data-testid="session-row"]').first().click();
+      await page.waitForSelector('[data-testid="reply-input"]');
       await page.screenshot({ path: join(screenshotDir, 'mobile-light-draft.png') });
-      await page.click('[data-testid="command-palette-trigger"]');
+
+      await page.locator('.thread-head .back').click();
+      await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+      await page.getByTestId('mobile-tab-search').click();
       await page.waitForSelector('[data-testid="command-palette-dialog"][open]');
       await page.screenshot({ path: join(screenshotDir, 'mobile-light-palette.png') });
       await page.keyboard.press('Escape');

@@ -167,7 +167,13 @@ test(
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       '390px light mode must not overflow horizontally',
     );
+    // The mobile theme switch lives in the More layer; return to the runtime tab afterwards.
+    await page.getByTestId('mobile-tab-more').click();
+    await page.getByTestId('mobile-more-page').waitFor();
     await page.getByRole('button', { name: '切换到深色模式' }).click();
+    await page.goBack();
+    await page.locator('.app-frame[data-mobile-layer="view"]').waitFor();
+    await sectionTabs.getByRole('tab', { name: '运行时' }).click();
     await page.waitForTimeout(150);
     assert.ok(
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),

@@ -1,0 +1,160 @@
+/* ==========================================================================
+   WP2 mobile bottom Tab Bar, New Chat FAB and the frame column rule.
+   The bar is an in-flow flex child of `.app-frame`; the FAB floats in the
+   thumb zone above it. All rules are scoped to phones (<= 760px).
+   ========================================================================== */
+@media (max-width: 760px) {
+  .app-frame {
+    flex-direction: column;
+    position: relative;
+  }
+
+  .mobile-tab-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    min-height: 49px;
+    padding-bottom: var(--pier-safe-bottom);
+    background: var(--bg-nav);
+    border-top: 1px solid var(--border-subtle);
+    box-shadow: 0 -1px 12px rgba(17, 24, 39, 0.05);
+    z-index: 40;
+  }
+
+  .mobile-tab {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 49px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 5px 2px 4px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-muted);
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mobile-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -3px;
+    border-radius: var(--radius-md);
+  }
+
+  .mobile-tab:active {
+    background: var(--bg-active);
+  }
+
+  .mobile-tab.is-active {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mobile-tab-icon {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    flex: none;
+  }
+
+  .mobile-tab-label {
+    max-width: 100%;
+    font-size: 10.5px;
+    line-height: 13px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-tab.is-active .mobile-tab-label {
+    font-weight: 600;
+  }
+
+  /* Badge hugs the icon's top-right corner while keeping >= 4px clearance
+     from every edge of the 49px cell. */
+  .mobile-tab-badge {
+    position: absolute;
+    top: -2px;
+    right: -9px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-pill);
+    background: var(--dot-attention);
+    color: #1f1300;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    box-sizing: border-box;
+    box-shadow: 0 0 0 2px var(--bg-nav);
+  }
+
+  .mobile-tab-dot {
+    position: absolute;
+    top: -1px;
+    right: -5px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--dot-running);
+    box-shadow: 0 0 0 2px var(--bg-nav);
+  }
+
+  /* The FAB is a 56px tall primary pill in the lower-right thumb zone. */
+  .mobile-new-chat-fab {
+    position: absolute;
+    right: 16px;
+    bottom: calc(49px + var(--pier-safe-bottom) + 14px);
+    z-index: 35;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 56px;
+    padding: 0 20px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+    color: var(--ink-inverse);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    box-shadow: var(--shadow-md);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mobile-new-chat-fab:active {
+    transform: scale(0.97);
+  }
+
+  .mobile-new-chat-fab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
+  /* The soft keyboard owns the bottom edge; the bar and FAB yield to it. */
+  .app-frame[data-keyboard-open] .mobile-tab-bar,
+  .app-frame[data-keyboard-open] .mobile-new-chat-fab {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mobile-new-chat-fab:active {
+      transform: none;
+    }
+  }
+}

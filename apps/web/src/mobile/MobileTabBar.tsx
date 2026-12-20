@@ -1,0 +1,158 @@
+import { useMemo } from 'react';
+import type { Session } from '@ai-pier/core';
+import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
+import { useLocale } from '../i18n.tsx';
+import { hasIconName, Icon } from '../Icon.tsx';
+import { usePlugins } from '../plugin-host.ts';
+import { isAttentionSession, isRunningSession } from '../orchestration.ts';
+import { localizedText } from '../useWorkspaceViewPartition.ts';
+import { useMobileOverlayActive } from './overlay-presence.ts';
+import type { MobileLayer } from './useMobileNavStack.ts';
+
+/** Phone tab bar keeps at most two plugin views alongside Console/Search/More. */
+export const MOBILE_TAB_PRIMARY_LIMIT = 2;
+
+export interface MobileTabBarProps {
+  layer: MobileLayer;
+  view: string;
+  primaryViews: readonly RegisteredWorkspaceView[];
+  sessions: readonly Session[];
+  dismissals?: Readonly<Record<string, string>>;
+  onConsoleTap(): void;
+  onViewTap(viewKey: string): void;
+  onSearchTap(): void;
+  onMoreTap(): void;
+}
+
+function formatBadgeCount(count: number): string {
+  return count > 99 ? '99+' : String(count);
+}
+
+/** Same attention fact source as the desktop rail dot. */
+function useAttentionCounts(
+  sessions: readonly Session[],
+  dismissals: Readonly<Record<string, string>> | undefined,
+) {
+  const plugins = usePlugins();
+  const partition = useMemo(() => plugins.partition(sessions), [plugins, sessions]);
+  return useMemo(() => {
+    let attention = 0;
+    let running = 0;
+    for (const session of sessions) {
+      if (isAttentionSession(session, dismissals) || partition.attention.has(session.id)) {
+        attention += 1;
+      } else if (isRunningSession(session)) {
+        running += 1;
+      }
+    }
+    return { attentionCount: attention, runningCount: running };
+  }, [sessions, dismissals, partition]);
+}
+
+export function MobileTabBar({
+  layer,
+  view,
+  primaryViews,
+  sessions,
+  dismissals,
+  onConsoleTap,
+  onViewTap,
+  onSearchTap,
+  onMoreTap,
+}: MobileTabBarProps) {
+  const { isEn } = useLocale();
+  const overlayActive = useMobileOverlayActive();
+  const { attentionCount, runningCount } = useAttentionCounts(sessions, dismissals);
+  const tabViews = primaryViews.slice(0, MOBILE_TAB_PRIMARY_LIMIT);
+
+  // Detail/compose layers and open overlays own the whole screen; the keyboard
+  // case is handled in CSS against `.app-frame[data-keyboard-open]`.
+  if (layer === 'detail' || layer === 'compose' || overlayActive) return null;
+
+  const consoleLabel = isEn ? 'Console' : '会话';
+  const searchLabel = isEn ? 'Search' : '搜索';
+  const moreLabel = isEn ? 'More' : '更多';
+
+  return (
+    <nav
+      className="mobile-tab-bar"
+      data-testid="mobile-tabbar"
+      aria-label={isEn ? 'Mobile navigation' : '移动端导航'}
+    >
+      <button
+        type="button"
+        className={'mobile-tab' + (layer === 'list' && view === 'console' ? ' is-active' : '')}
+        data-testid="mobile-tab-console"
+        aria-current={layer === 'list' && view === 'console' ? 'page' : undefined}
+        aria-label={consoleLabel}
+        onClick={onConsoleTap}
+      >
+        <span className="mobile-tab-icon">
+          <Icon name="terminal" size={22} />
+          {attentionCount > 0 ? (
+            <span
+              className="mobile-tab-badge"
+              data-testid="mobile-tab-attention-badge"
+              aria-label={isEn ? `${attentionCount} need attention` : `${attentionCount} 个待处理`}
+            >
+              {formatBadgeCount(attentionCount)}
+            </span>
+          ) : runningCount > 0 ? (
+            <span className="mobile-tab-dot" aria-hidden="true" />
+          ) : null}
+        </span>
+        <span className="mobile-tab-label">{consoleLabel}</span>
+      </button>
+
+      {tabViews.map((entry) => {
+        const title = localizedText(entry.view.title, isEn);
+        const iconName = hasIconName(entry.view.icon) ? entry.view.icon : 'layers';
+        const active = view === entry.key;
+        return (
+          <button
+            key={entry.key}
+            type="button"
+            className={'mobile-tab' + (active ? ' is-active' : '')}
+            aria-current={active ? 'page' : undefined}
+            aria-label={title}
+            data-plugin={entry.pluginId}
+            data-workspace-view-tab={entry.view.id}
+            onClick={() => onViewTap(entry.key)}
+          >
+            <span className="mobile-tab-icon">
+              <Icon name={iconName} size={22} />
+            </span>
+            <span className="mobile-tab-label">{title}</span>
+          </button>
+        );
+      })}
+
+      <button
+        type="button"
+        className="mobile-tab"
+        data-testid="mobile-tab-search"
+        aria-label={searchLabel}
+        onClick={onSearchTap}
+      >
+        <span className="mobile-tab-icon">
+          <Icon name="search" size={22} />
+        </span>
+        <span className="mobile-tab-label">{searchLabel}</span>
+      </button>
+
+      <button
+        type="button"
+        className={'mobile-tab' + (layer === 'more' ? ' is-active' : '')}
+        data-testid="mobile-tab-more"
+        aria-current={layer === 'more' ? 'page' : undefined}
+        aria-label={moreLabel}
+        onClick={onMoreTap}
+      >
+        <span className="mobile-tab-icon">
+          <Icon name="more" size={22} />
+        </span>
+        <span className="mobile-tab-label">{moreLabel}</span>
+      </button>
+    </nav>
+  );
+}

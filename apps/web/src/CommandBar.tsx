@@ -34,7 +34,6 @@ export function CommandBar({
   onToggleTheme(): void;
   onOpenDevices(): void;
   onOpenProviders(): void;
-  onJumpAttention(): void;
 }) {
   const { isEn } = useLocale();
   const plugins = usePlugins();

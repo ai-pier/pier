@@ -1,0 +1,144 @@
+/* ==========================================================================
+   WP2 "More" page: grouped 52px rows with status summaries.
+   It is an in-flow flex layer of `.app-frame`; while it owns the screen the
+   underlying app-main (session list / view outlet) is hidden.
+   ========================================================================== */
+@media (max-width: 760px) {
+  .app-frame[data-mobile-layer='more'] .app-main {
+    display: none;
+  }
+
+  .mobile-more-page {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    background: var(--bg-nav);
+    padding: 10px 14px calc(22px + var(--pier-safe-bottom));
+  }
+
+  .mobile-more-header {
+    padding: 10px 6px 14px;
+  }
+
+  .mobile-more-header h1 {
+    margin: 0;
+    font-size: 27px;
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink-primary);
+  }
+
+  .mobile-more-group {
+    margin-bottom: 20px;
+  }
+
+  .mobile-more-group-title {
+    margin: 0 8px 7px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    color: var(--ink-muted);
+  }
+
+  .mobile-more-list {
+    overflow: hidden;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .mobile-more-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 52px;
+    padding: 8px 14px;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mobile-more-row + .mobile-more-row::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 60px;
+    right: 0;
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  .mobile-more-row:active {
+    background: var(--bg-hover);
+  }
+
+  .mobile-more-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .mobile-more-row.is-active {
+    background: var(--accent-soft);
+  }
+
+  .mobile-more-row-icon {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    color: var(--ink-secondary);
+  }
+
+  .mobile-more-row.is-active .mobile-more-row-icon {
+    color: var(--accent);
+  }
+
+  .mobile-more-row-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .mobile-more-row-title {
+    font-size: 15px;
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--ink-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-more-row.is-active .mobile-more-row-title {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mobile-more-row-summary {
+    font-size: 12.5px;
+    line-height: 16px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-more-row-chevron {
+    flex: none;
+    color: var(--ink-faint);
+  }
+}

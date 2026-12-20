@@ -5,7 +5,9 @@ import type { CreatedSessionHandoff } from './NewSession.tsx';
 import { navigate, onNavigate, sessionInUrl } from './environment.ts';
 import type { DemoSource, WorkspaceLifecycle } from './SessionThreadPane.tsx';
 import {
+  commitNavigation,
   isMobileNavViewport,
+  mobileLayerOf,
   useMobileNavStack,
   workspaceViewOf,
 } from './mobile/useMobileNavStack.ts';
@@ -24,6 +26,16 @@ type CreationSeed = {
   sourceSessionId?: string;
   lineageKind?: 'fork' | 'switch-runtime';
 };
+
+/** Runtime-switch handoff accepted by the thread pane. */
+export interface SwitchRuntimeSeed {
+  sourceSessionId?: string;
+  deviceId?: string;
+  agent: Agent;
+  cwd?: string;
+  text?: string;
+  permissionMode?: string;
+}
 
 export function useWorkspaceNavigation({
   demo,
@@ -59,7 +71,27 @@ export function useWorkspaceNavigation({
     [view],
   );
   const { isMobile: isMobileViewport, mobileLayer, pushOverlay, backToList } = useMobileNavStack();
-  const openMobileMore = useCallback(() => navigate('', { more: true }), []);
+  // More is a hash layer but a `?view=` parameter wins layer derivation, so the
+  // view param and the `#more=1` hash must be written in one history entry.
+  const openMobileMore = useCallback(() => {
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    url.hash = 'more=1';
+    if (url.href === location.href) return;
+    commitNavigation('more=1', false, url.search);
+    setView('console');
+  }, []);
+  // Return the Console list root from a view/more layer. Non-root entries are
+  // replaced so the list stays exactly one back step away.
+  const openMobileConsole = useCallback(() => {
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    url.hash = '';
+    if (url.href === location.href) return;
+    const from = mobileLayerOf(location);
+    commitNavigation('', from === 'list', url.search);
+    setView('console');
+  }, []);
   const [demoDismissedPrimary, setDemoDismissedPrimary] = useState(false);
   const [creationSeedKey, setCreationSeedKey] = useState(0);
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
@@ -113,6 +145,20 @@ export function useWorkspaceNavigation({
       selectView('console');
     },
     [closeSidePane, demo, selectView],
+  );
+
+  const openSwitchRuntimeSeed = useCallback(
+    (seed: SwitchRuntimeSeed) =>
+      openNewSessionHome({
+        sourceSessionId: seed.sourceSessionId,
+        lineageKind: 'switch-runtime',
+        deviceId: seed.deviceId,
+        agent: seed.agent,
+        cwd: seed.cwd,
+        text: seed.text,
+        preferredPermissionMode: seed.permissionMode,
+      }),
+    [openNewSessionHome],
   );
 
   const selectedSession = sessions.find((s) => s.id === selected);
@@ -181,6 +227,7 @@ export function useWorkspaceNavigation({
     pushOverlay,
     backToList,
     openMobileMore,
+    openMobileConsole,
     selected,
     selectedSession,
     creationSeed,
@@ -189,6 +236,7 @@ export function useWorkspaceNavigation({
     createdHandoff,
     clearCreatedHandoff,
     openNewSessionHome,
+    openSwitchRuntimeSeed,
     sessionCreationContext,
     openInConsole,
     onSessionCreated,

@@ -1,6 +1,7 @@
 /* Mobile workspace layer (<=760px). Imports keep the original cascade order
-   exactly: frame + rail -> home -> thread head -> transcript/composer. */
-@import './mobile/rail-mobile.css';
+   exactly: frame + tab bar/more -> home -> thread head. */
+@import './mobile/tab-bar.css';
+@import './mobile/mobile-more.css';
 @import './mobile/home-mobile.css';
 @import './mobile/thread-head-mobile.css';
 

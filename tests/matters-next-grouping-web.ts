@@ -266,7 +266,15 @@ export async function groupingWeb(t: TestContext) {
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'mobile light composer intake card has zero horizontal overflow',
   );
+  // The theme switch is in the More layer; the detail layer hides the Tab Bar,
+  // so return to the list, open More, then re-enter the session.
+  await mobile.locator('.thread-head .back').click();
+  await mobile.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+  await mobile.getByTestId('mobile-tab-more').click();
+  await mobile.getByTestId('mobile-more-page').waitFor();
   await mobile.getByRole('button', { name: '切换到深色模式' }).click();
+  await mobile.goto(`${f.baseUrl}/#session=${encodeURIComponent(otherCreate)}`);
+  await mobile.locator('.composer').getByTestId('mn-intake').waitFor();
   assert.ok(
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'mobile dark composer intake card has zero horizontal overflow',

@@ -398,7 +398,15 @@ test(
       await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       'mobile light home composer has zero horizontal overflow',
     );
+    // The theme action lives in the mobile More page; leave Compose, switch, then re-enter it in dark.
+    await openMobileSessionList(mobile);
+    await mobile.getByTestId('mobile-tab-more').click();
+    await mobile.getByTestId('mobile-more-page').waitFor();
     await mobile.getByRole('button', { name: '切换到深色模式' }).click();
+    await mobile.getByTestId('mobile-tab-console').click();
+    await mobile.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+    await openMobileCompose(mobile);
+    await mobile.getByTestId('home-composer').waitFor();
     assert.ok(
       await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       'mobile dark home composer has zero horizontal overflow',

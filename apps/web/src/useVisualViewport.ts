@@ -1,18 +1,33 @@
 import { useLayoutEffect } from 'react';
 
+/**
+ * A real soft keyboard removes at least this many CSS pixels from the visual
+ * viewport. Smaller shrinkage is browser chrome / URL-bar movement and must
+ * not hide the navigation bar.
+ */
+const KEYBOARD_SHRINK_PX = 120;
+
+function syncKeyboardAttribute(keyboardOpen: boolean) {
+  const appFrame = document.querySelector<HTMLElement>('.app-frame');
+  appFrame?.toggleAttribute('data-keyboard-open', keyboardOpen);
+}
+
 /** The workbench owns the page, including fixed drawers and top-layer dialogs. */
 export function useVisualViewport() {
   useLayoutEffect(() => {
     const viewport = window.visualViewport;
-    if (!viewport) return;
+    if (!viewport) {
+      syncKeyboardAttribute(false);
+      return;
+    }
 
     const { body, documentElement } = document;
     let frame = 0;
     function reset() {
-      if (!body.hasAttribute('data-pier-vv')) return;
       body.removeAttribute('data-pier-vv');
       body.style.removeProperty('--pier-vv-height');
       body.style.removeProperty('--pier-vv-top');
+      syncKeyboardAttribute(false);
     }
     const sync = () => {
       frame = 0;
@@ -20,11 +35,10 @@ export function useVisualViewport() {
       // Leave native layout resizing and pinch zoom alone. The keyboard can
       // resize and pan the visual viewport independently of focus or blur.
       // clientHeight is integer CSS pixels, visualViewport.height can be fractional.
-      if (
-        scale !== 1 ||
-        height <= 0 ||
-        (!offsetTop && Math.round(height) >= documentElement.clientHeight)
-      ) {
+      const layoutHeight = documentElement.clientHeight;
+      const shrunk = scale === 1 && height > 0 && layoutHeight - height >= KEYBOARD_SHRINK_PX;
+      syncKeyboardAttribute(shrunk);
+      if (scale !== 1 || height <= 0 || (!offsetTop && Math.round(height) >= layoutHeight)) {
         reset();
         return;
       }

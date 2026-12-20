@@ -1,0 +1,181 @@
+import { useQuery } from '@tanstack/react-query';
+import type { PierClient } from '@ai-pier/sdk';
+import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
+import { useLocale } from '../i18n.tsx';
+import { hasIconName, Icon } from '../Icon.tsx';
+import type { ThemeMode } from '../orchestration.ts';
+import { localizedText } from '../useWorkspaceViewPartition.ts';
+import { MOBILE_TAB_PRIMARY_LIMIT } from './MobileTabBar.tsx';
+
+export interface MobileMorePageProps {
+  view: string;
+  primaryViews: readonly RegisteredWorkspaceView[];
+  secondaryViews: readonly RegisteredWorkspaceView[];
+  api: PierClient;
+  theme: ThemeMode;
+  onToggleTheme(): void;
+  onViewTap(viewKey: string): void;
+  onOpenDevices(): void;
+  onOpenProviders(): void;
+  onOpenPlugins(): void;
+  onOpenSettings(): void;
+}
+
+function MoreRow({
+  icon,
+  title,
+  summary,
+  testId,
+  pluginId,
+  viewTabId,
+  active,
+  ariaLabel,
+  onClick,
+}: {
+  icon: string;
+  title: string;
+  summary?: string;
+  testId?: string;
+  pluginId?: string;
+  viewTabId?: string;
+  active?: boolean;
+  ariaLabel?: string;
+  onClick(): void;
+}) {
+  const iconName = hasIconName(icon) ? icon : 'layers';
+  return (
+    <button
+      type="button"
+      className={'mobile-more-row' + (active ? ' is-active' : '')}
+      data-testid={testId}
+      data-plugin={pluginId}
+      data-workspace-view-tab={viewTabId}
+      aria-label={ariaLabel}
+      aria-current={active ? 'page' : undefined}
+      onClick={onClick}
+    >
+      <span className="mobile-more-row-icon">
+        <Icon name={iconName} size={19} />
+      </span>
+      <span className="mobile-more-row-copy">
+        <span className="mobile-more-row-title">{title}</span>
+        {summary ? <span className="mobile-more-row-summary">{summary}</span> : null}
+      </span>
+      <span className="mobile-more-row-chevron">
+        <Icon name="chevronRight" size={17} />
+      </span>
+    </button>
+  );
+}
+
+export function MobileMorePage({
+  view,
+  primaryViews,
+  secondaryViews,
+  api,
+  theme,
+  onToggleTheme,
+  onViewTap,
+  onOpenDevices,
+  onOpenProviders,
+  onOpenPlugins,
+  onOpenSettings,
+}: MobileMorePageProps) {
+  const { isEn } = useLocale();
+  const devicesQuery = useQuery({
+    queryKey: ['devices'],
+    queryFn: ({ signal }) => api.devices({ signal }),
+    retry: false,
+  });
+  const providersQuery = useQuery({
+    queryKey: ['providers'],
+    queryFn: ({ signal }) => api.providers({ signal }),
+    retry: false,
+  });
+  const devices = devicesQuery.data?.devices ?? [];
+  const onlineCount = devices.filter((device) => device.online).length;
+  const providerCount = providersQuery.data?.length ?? 0;
+  const overflowViews = [...primaryViews.slice(MOBILE_TAB_PRIMARY_LIMIT), ...secondaryViews];
+
+  const themeLabel =
+    theme === 'dark'
+      ? isEn
+        ? 'Switch to light mode'
+        : '切换到浅色模式'
+      : isEn
+        ? 'Switch to dark mode'
+        : '切换到深色模式';
+  const themeValue = theme === 'dark' ? (isEn ? 'Dark' : '深色') : isEn ? 'Light' : '浅色';
+
+  return (
+    <section
+      className="mobile-more-page"
+      data-testid="mobile-more-page"
+      aria-label={isEn ? 'More' : '更多'}
+    >
+      <header className="mobile-more-header">
+        <h1>{isEn ? 'More' : '更多'}</h1>
+      </header>
+
+      {overflowViews.length > 0 && (
+        <div className="mobile-more-group">
+          <h2 className="mobile-more-group-title">{isEn ? 'Views' : '视图'}</h2>
+          <div className="mobile-more-list">
+            {overflowViews.map((entry) => {
+              const title = localizedText(entry.view.title, isEn);
+              return (
+                <MoreRow
+                  key={entry.key}
+                  icon={entry.view.icon ?? 'layers'}
+                  title={title}
+                  pluginId={entry.pluginId}
+                  viewTabId={entry.view.id}
+                  active={view === entry.key}
+                  onClick={() => onViewTap(entry.key)}
+                />
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="mobile-more-group">
+        <h2 className="mobile-more-group-title">{isEn ? 'Workspace' : '工作区'}</h2>
+        <div className="mobile-more-list">
+          <MoreRow
+            icon="device"
+            title={isEn ? 'Devices' : '设备'}
+            summary={isEn ? `${onlineCount} online` : `${onlineCount} 台在线`}
+            onClick={onOpenDevices}
+          />
+          <MoreRow
+            icon="gateway"
+            title={isEn ? 'Model providers' : '模型通道'}
+            summary={isEn ? `${providerCount} channels` : `${providerCount} 个通道`}
+            testId="nav-providers-btn"
+            onClick={onOpenProviders}
+          />
+          <MoreRow
+            icon="plugins"
+            title={isEn ? 'Plugin management' : '插件管理'}
+            onClick={onOpenPlugins}
+          />
+        </div>
+      </div>
+
+      <div className="mobile-more-group">
+        <h2 className="mobile-more-group-title">{isEn ? 'Preferences' : '偏好'}</h2>
+        <div className="mobile-more-list">
+          <MoreRow
+            icon={theme === 'dark' ? 'sun' : 'moon'}
+            title={isEn ? 'Theme' : '主题'}
+            summary={themeValue}
+            ariaLabel={themeLabel}
+            onClick={onToggleTheme}
+          />
+          <MoreRow icon="settings" title={isEn ? 'Settings' : '设置'} onClick={onOpenSettings} />
+        </div>
+      </div>
+    </section>
+  );
+}

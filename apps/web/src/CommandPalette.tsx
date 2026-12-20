@@ -8,6 +8,7 @@ import {
   useState,
   type Ref,
 } from 'react';
+import type { Session } from '@ai-pier/core';
 import type { PierRegisteredCommand } from '@ai-pier/core/plugin';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk/plugins';
 import { useLocale } from './i18n.tsx';
@@ -18,6 +19,34 @@ import { localizedText } from './useWorkspaceViewPartition.ts';
 /** Imperative open control so any navigation surface can launch the palette. */
 export interface CommandPaletteHandle {
   open(): void;
+}
+
+/**
+ * Host session entries for the mobile search palette. They are derived from
+ * the local catalog only (no requests); title and id both participate in the
+ * palette's existing substring filter.
+ */
+export function useSessionCommands(
+  sessions: readonly Session[],
+  onOpenSession: (sessionId: string) => void,
+): readonly PierRegisteredCommand[] {
+  const { isEn } = useLocale();
+  return useMemo<PierRegisteredCommand[]>(
+    () =>
+      sessions.map((session) => {
+        const title = session.title || (isEn ? 'Untitled session' : '未命名会话');
+        return {
+          id: `open-session:${session.id}`,
+          key: `host:open-session:${session.id}`,
+          pluginId: 'host',
+          title,
+          subtitle: session.id,
+          group: isEn ? 'Sessions' : '会话',
+          run: () => onOpenSession(session.id),
+        };
+      }),
+    [sessions, onOpenSession, isEn],
+  );
 }
 
 /** Registered plugin commands plus "open view" commands for secondary views. */
@@ -54,11 +83,16 @@ export function CommandPalette({
   ref,
   commands,
   onBeforeOpen,
+  allowEmpty = false,
+  placeholder,
 }: {
   ref?: Ref<CommandPaletteHandle>;
   commands: readonly PierRegisteredCommand[];
   /** Called before the palette opens, e.g. to dismiss competing popovers. */
   onBeforeOpen?(): void;
+  /** Keep the dialog mounted with an empty result list (mobile search). */
+  allowEmpty?: boolean;
+  placeholder?: string;
 }) {
   const { isEn } = useLocale();
   const palette = useRef<HTMLDialogElement>(null);
@@ -66,6 +100,7 @@ export function CommandPalette({
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
   const hasCommands = commands.length > 0;
+  const dialogMounted = hasCommands || allowEmpty;
   const beforeOpen = useRef(onBeforeOpen);
   useLayoutEffect(() => {
     beforeOpen.current = onBeforeOpen;
@@ -102,7 +137,7 @@ export function CommandPalette({
   };
 
   useEffect(() => {
-    if (!hasCommands) return;
+    if (!dialogMounted) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       const isPaletteShortcut =
@@ -121,9 +156,9 @@ export function CommandPalette({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasCommands, openPalette]);
+  }, [dialogMounted, openPalette]);
 
-  if (!hasCommands) return null;
+  if (!dialogMounted) return null;
   return (
     <dialog
       className="modal-card command-palette-dialog"
@@ -151,7 +186,7 @@ export function CommandPalette({
           type="search"
           data-testid="command-palette-search"
           value={paletteQuery}
-          placeholder={isEn ? 'Filter commands…' : '筛选已注册命令…'}
+          placeholder={placeholder ?? (isEn ? 'Filter commands…' : '筛选已注册命令…')}
           onChange={(e) => {
             setPaletteQuery(e.target.value);
             setPaletteIndex(0);

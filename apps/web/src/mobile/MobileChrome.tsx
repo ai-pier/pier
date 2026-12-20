@@ -1,0 +1,112 @@
+import { useMemo, useRef } from 'react';
+import type { Session } from '@ai-pier/core';
+import type { PierClient } from '@ai-pier/sdk';
+import {
+  CommandPalette,
+  usePaletteCommands,
+  useSessionCommands,
+  type CommandPaletteHandle,
+} from '../CommandPalette.tsx';
+import { useLocale } from '../i18n.tsx';
+import type { ThemeMode } from '../orchestration.ts';
+import { useWorkspaceViewPartition } from '../useWorkspaceViewPartition.ts';
+import { MobileMorePage } from './MobileMorePage.tsx';
+import { MobileTabBar } from './MobileTabBar.tsx';
+import { NewChatFab } from './NewChatFab.tsx';
+import { useMobileNavStack } from './useMobileNavStack.ts';
+
+export interface MobileChromeProps {
+  view: string;
+  sessions: readonly Session[];
+  dismissals?: Readonly<Record<string, string>>;
+  api: PierClient;
+  theme: ThemeMode;
+  onToggleTheme(): void;
+  onViewTap(viewKey: string): void;
+  onConsoleAttention(): void;
+  onConsoleHome(): void;
+  onMoreTap(): void;
+  onNewChat(): void;
+  onOpenSession(sessionId: string): void;
+  onOpenOverlay(overlay: 'devices' | 'providers'): void;
+}
+
+/**
+ * All mobile-only navigation surfaces. It lives inside <PluginProvider> so it
+ * can consume the same workspace-view partition and command registry as the
+ * desktop Rail; Workspace itself stays free of plugin-context hooks.
+ */
+export function MobileChrome({
+  view,
+  sessions,
+  dismissals,
+  api,
+  theme,
+  onToggleTheme,
+  onViewTap,
+  onConsoleAttention,
+  onConsoleHome,
+  onMoreTap,
+  onNewChat,
+  onOpenSession,
+  onOpenOverlay,
+}: MobileChromeProps) {
+  const { isEn } = useLocale();
+  const { isMobile, mobileLayer: layer } = useMobileNavStack();
+  const { primaryPluginViews, secondaryPluginViews } = useWorkspaceViewPartition(view);
+  const palette = useRef<CommandPaletteHandle>(null);
+  const viewCommands = usePaletteCommands(secondaryPluginViews, onViewTap);
+  const sessionCommands = useSessionCommands(sessions, onOpenSession);
+  const paletteCommands = useMemo(
+    () => [...sessionCommands, ...viewCommands],
+    [sessionCommands, viewCommands],
+  );
+
+  if (!isMobile) return null;
+
+  const handleConsoleTap = () => {
+    if (layer === 'list' && view === 'console') onConsoleAttention();
+    else onConsoleHome();
+  };
+
+  return (
+    <>
+      {layer === 'more' && (
+        <MobileMorePage
+          view={view}
+          primaryViews={primaryPluginViews}
+          secondaryViews={secondaryPluginViews}
+          api={api}
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+          onViewTap={onViewTap}
+          onOpenDevices={() => onOpenOverlay('devices')}
+          onOpenProviders={() => onOpenOverlay('providers')}
+          onOpenPlugins={() => onViewTap('plugins')}
+          onOpenSettings={() => onViewTap('settings')}
+        />
+      )}
+
+      <MobileTabBar
+        layer={layer}
+        view={view}
+        primaryViews={primaryPluginViews}
+        sessions={sessions}
+        dismissals={dismissals}
+        onConsoleTap={handleConsoleTap}
+        onViewTap={onViewTap}
+        onSearchTap={() => palette.current?.open()}
+        onMoreTap={onMoreTap}
+      />
+
+      {layer === 'list' && <NewChatFab onClick={onNewChat} />}
+
+      <CommandPalette
+        ref={palette}
+        commands={paletteCommands}
+        allowEmpty
+        placeholder={isEn ? 'Search sessions, views, commands…' : '搜索会话、视图或命令…'}
+      />
+    </>
+  );
+}

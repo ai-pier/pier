@@ -1,9 +1,9 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { emitOverlayChange, overlays } from './overlay-presence.ts';
 
 /**
- * Mobile navigation stack. The URL is the only fact source for the visible layer and this
- * module owns every workspace history write, so system back walks the stack the UI shows.
- * Desktop widths never receive extra history entries.
+ * URL is the sole fact source for the visible layer; this module owns every workspace
+ * history write so system back walks the shown stack. Desktop widths add no entries.
  */
 export type MobileLayer = 'list' | 'compose' | 'detail' | 'view' | 'more';
 export const MOBILE_NAV_QUERY = '(max-width: 760px)';
@@ -16,8 +16,6 @@ interface NavState {
   below?: MobileLayer;
   overlayKey?: string;
 }
-
-type OverlayEntry = { id: string; key: string; onClose(): void };
 
 /** The workspace view named by `?view=`; unknown values fall back to the console. */
 export function workspaceViewOf(search: string): string {
@@ -63,7 +61,6 @@ function baseState(): Record<string, unknown> {
 // Traversals we start ourselves; writes issued meanwhile wait for them to land.
 let pendingTraversals = 0;
 const deferred: Array<() => void> = [];
-const overlays: OverlayEntry[] = [];
 let overlaySeq = 0;
 let listening = false;
 
@@ -77,6 +74,8 @@ function onPopState() {
   while (overlays.length && overlays[overlays.length - 1].key !== current) {
     overlays.pop()!.onClose();
   }
+  // Snapshot subscribers bail out themselves when the count did not change.
+  emitOverlayChange();
 }
 
 function ensureListener() {
@@ -91,19 +90,17 @@ function traverse(delta: number) {
   history.go(-delta);
 }
 
-function whenSettled(run: () => void) {
-  if (pendingTraversals > 0) deferred.push(run);
-  else run();
-}
+const whenSettled = (run: () => void) => (pendingTraversals > 0 ? deferred.push(run) : run());
 
 /**
  * Write a workspace hash. On mobile, swapping between non-root layers replaces
  * the entry so the list root always stays exactly one back step away.
  */
-export function commitNavigation(hash: string, replace: boolean): void {
+export function commitNavigation(hash: string, replace: boolean, search?: string): void {
   whenSettled(() => {
     const url = new URL(location.href);
     url.hash = hash;
+    if (search !== undefined) url.search = search;
     if (url.href === location.href) return;
     const oldURL = location.href;
     let mode: 'push' | 'replace' = replace ? 'replace' : 'push';
@@ -143,6 +140,7 @@ export function pushOverlay(id: string, onClose: () => void): () => void {
   ensureListener();
   const key = `${performance.timeOrigin}:${(overlaySeq += 1)}`;
   overlays.push({ id, key, onClose });
+  emitOverlayChange();
   whenSettled(() => {
     if (!overlays.some((entry) => entry.key === key)) return;
     history.pushState({ ...baseState(), pierOverlay: id, pierOverlayKey: key }, '');
@@ -151,6 +149,7 @@ export function pushOverlay(id: string, onClose: () => void): () => void {
     const index = overlays.findIndex((entry) => entry.key === key);
     if (index < 0) return;
     const closing = overlays.splice(index);
+    emitOverlayChange();
     for (const child of closing.slice(1).reverse()) child.onClose();
     const top = closing[closing.length - 1];
     if (readNavState(history.state).overlayKey === top.key) traverse(closing.length);
@@ -158,6 +157,7 @@ export function pushOverlay(id: string, onClose: () => void): () => void {
 }
 
 let synthesized = false;
+
 /**
  * A mobile deep link opened in a fresh tab (notification, shared URL) gets the
  * list root inserted beneath it, so one back step lands on the list instead of

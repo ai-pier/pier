@@ -38,7 +38,8 @@ async function fixture(t: TestContext) {
   const sessions: NativeSession[] = ['lead', 'first', 'second', 'project'].map((nativeId, i) => ({
     nativeId,
     title: ['项目计划与交付评审', '整理反馈并核对界面交互', '检查长标题和窄屏可用性', '阶段一'][i],
-    activity: { state: 'running' },
+    // One waiting-input session guarantees the Console badge exists on every width.
+    activity: { state: nativeId === 'project' ? 'waiting-input' : 'running' },
     cwd: join(dir, 'workspaces', 'release-planning-and-design', 'project'),
     updatedAt: new Date().toISOString(),
   }));
@@ -189,6 +190,49 @@ async function checkRail(page: Page, name: string, views = 4) {
   await page.getByTestId('nav-more-views-menu').getByText('用量 & 额度', { exact: true }).waitFor();
   await checkBounds(page, name + 'more');
   await page.getByTestId('nav-more-views-trigger').click();
+}
+
+async function checkTabBar(page: Page, name: string) {
+  const bar = page.getByTestId('mobile-tabbar');
+  await bar.waitFor();
+  const cells = bar.locator('.mobile-tab');
+  await cells.nth(4).waitFor();
+  assert.equal(await cells.count(), 5);
+  assert.deepEqual(await cells.locator('.mobile-tab-label').allInnerTexts(), [
+    '会话',
+    '通讯',
+    '定时任务',
+    '搜索',
+    '更多',
+  ]);
+  const boxes = await cells.evaluateAll((els) =>
+    els.map((el) => {
+      const rect = el.getBoundingClientRect();
+      return { width: rect.width, height: rect.height, text: el.textContent?.trim() ?? '' };
+    }),
+  );
+  assert.ok(
+    boxes.every((box) => box.width >= 44 && box.height >= 49 && box.text.length > 0),
+    JSON.stringify(boxes),
+  );
+  const inset = await page.getByTestId('mobile-tab-attention-badge').evaluate((badge) => {
+    const cell = badge.closest('.mobile-tab')!.getBoundingClientRect();
+    const rect = badge.getBoundingClientRect();
+    return Math.min(
+      rect.top - cell.top,
+      cell.right - rect.right,
+      rect.left - cell.left,
+      cell.bottom - rect.bottom,
+    );
+  });
+  assert.ok(inset >= 4, 'Badge touches the tab cell edge: ' + inset);
+  await page.getByTestId('mobile-tab-more').click();
+  const more = page.getByTestId('mobile-more-page');
+  await more.waitFor();
+  await more.getByText('用量 & 额度', { exact: true }).waitFor();
+  await checkBounds(page, name + 'more');
+  await page.getByTestId('mobile-tab-console').click();
+  await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
 }
 
 async function checkHome(page: Page, mobile: boolean, name: string, matterId: string) {
@@ -513,18 +557,24 @@ test(
           }
           await page.goto(home);
           await page.locator('html[data-theme="' + theme + '"]').waitFor();
-          await page.getByTestId('nav-more-views-trigger').waitFor();
+          if (mobile) await page.getByTestId('mobile-tabbar').waitFor();
+          else await page.getByTestId('nav-more-views-trigger').waitFor();
           await page.evaluate(() => document.fonts.ready);
-          if (mobile) await openMobileCompose(page);
-          await checkHome(page, mobile, name, matterId);
-          await checkRail(page, name);
-          if (mobile) await openMobileSessionList(page);
+          if (mobile) {
+            await openMobileCompose(page);
+            await checkHome(page, true, name, matterId);
+            await openMobileSessionList(page);
+            await checkTabBar(page, name);
+          } else {
+            await checkHome(page, false, name, matterId);
+            await checkRail(page, name);
+          }
           await checkDrawer(page, name);
           await page.locator('[data-session-id="' + lead + '"]').click();
           await checkSession(page, mobile, name);
           if (mobile) {
             await page.goto(home.replace('/#', '/?extra#'));
-            await checkRail(page, name + 'extra-', 5);
+            await checkTabBar(page, name + 'extra-');
           }
           assert.deepEqual(errors, []);
         });

@@ -62,14 +62,16 @@ export async function waitForOverlayHistorySettled(page: Page): Promise<void> {
   );
 }
 
-/** Open the mobile "more" layer; the page content itself is mounted by the tab bar package. */
+/** Open the mobile "more" layer via the Tab Bar More cell. */
 export async function openMobileMore(page: Page): Promise<void> {
   await page.locator('.app-frame[data-mobile-layer]').first().waitFor();
-  if ((await mobileLayer(page)) === 'more') return;
-  await openMobileSessionList(page);
-  // The URL is the layer's fact source; a hash navigation is the public entry until a tab exists.
-  await page.evaluate(() => {
-    location.hash = 'more=1';
-  });
+  if ((await mobileLayer(page)) === 'more') {
+    await page.getByTestId('mobile-more-page').waitFor();
+    return;
+  }
+  const layer = await mobileLayer(page);
+  if (layer === 'compose' || layer === 'detail') await openMobileSessionList(page);
+  await page.getByTestId('mobile-tab-more').click();
   await waitForMobileLayer(page, 'more');
+  await page.getByTestId('mobile-more-page').waitFor();
 }

@@ -241,7 +241,11 @@ test(
     await assertNoHorizontalOverflow(page, 'manual plugin 390 light');
     await page.screenshot({ path: join(SHOT_DIR, 'manual-plugin-390-light.png') });
 
+    await page.getByTestId('mobile-tab-more').click();
+    await page.getByTestId('mobile-more-page').waitFor();
     await page.getByRole('button', { name: '切换到深色模式' }).click();
+    await page.goBack();
+    await page.locator('.app-frame[data-mobile-layer="view"]').waitFor();
     await page.waitForTimeout(180);
     await assertNoHorizontalOverflow(page, 'manual plugin 390 dark');
     await page.screenshot({ path: join(SHOT_DIR, 'manual-plugin-390-dark.png') });

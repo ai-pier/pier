@@ -849,29 +849,47 @@ test(
         );
         await assertNoHorizontalOverflow('matters-sidebar');
 
-        // Wait for primary WorkspaceView (cron) on the main rail and secondary "More" menu trigger (usage).
-        await Promise.all([
-          page.waitForSelector(
-            '.nav-rail-group[role="tablist"] [data-plugin="cron"][data-workspace-view-tab="automations"]',
-            { timeout: 15_000 },
-          ),
-          page.waitForSelector('[data-testid="nav-more-views-trigger"]', {
-            timeout: 15_000,
-          }),
-        ]);
-        // Confirm secondary Usage view does not crowd the primary top tab strip.
-        assert.equal(
-          await page.locator('.nav-rail-group[role="tablist"] [data-plugin="usage"]').count(),
-          0,
-          `[${q.name}] Secondary usage view must not occupy primary top nav strip`,
-        );
-        // Open "More" menu once to inspect secondary view registration without conflicts, then close it.
+        // Wait for primary WorkspaceView (cron) and the secondary Usage view surface.
         const moreViewsBtn = page.locator('[data-testid="nav-more-views-trigger"]');
-        await moreViewsBtn.click();
-        await page.waitForSelector(
-          '[data-testid="nav-more-views-menu"] [data-plugin="usage"][data-workspace-view-tab="dashboard"]',
-          { timeout: 10_000 },
-        );
+        if (q.mobile) {
+          await page.waitForSelector(
+            '[data-testid="mobile-tabbar"] [data-plugin="cron"][data-workspace-view-tab="automations"]',
+            { timeout: 15_000 },
+          );
+          assert.equal(
+            await page.locator('[data-testid="mobile-tabbar"] [data-plugin="usage"]').count(),
+            0,
+            `[${q.name}] Secondary usage view must not occupy the mobile tab strip`,
+          );
+          await page.getByTestId('mobile-tab-more').click();
+          await page.getByTestId('mobile-more-page').waitFor();
+          await page.waitForSelector(
+            '[data-testid="mobile-more-page"] [data-plugin="usage"][data-workspace-view-tab="dashboard"]',
+            { timeout: 10_000 },
+          );
+        } else {
+          await Promise.all([
+            page.waitForSelector(
+              '.nav-rail-group[role="tablist"] [data-plugin="cron"][data-workspace-view-tab="automations"]',
+              { timeout: 15_000 },
+            ),
+            page.waitForSelector('[data-testid="nav-more-views-trigger"]', {
+              timeout: 15_000,
+            }),
+          ]);
+          // Confirm secondary Usage view does not crowd the primary top tab strip.
+          assert.equal(
+            await page.locator('.nav-rail-group[role="tablist"] [data-plugin="usage"]').count(),
+            0,
+            `[${q.name}] Secondary usage view must not occupy primary top nav strip`,
+          );
+          // Open "More" menu once to inspect secondary view registration without conflicts.
+          await moreViewsBtn.click();
+          await page.waitForSelector(
+            '[data-testid="nav-more-views-menu"] [data-plugin="usage"][data-workspace-view-tab="dashboard"]',
+            { timeout: 10_000 },
+          );
+        }
         const viewTabIds = await page.evaluate(() =>
           [...document.querySelectorAll<HTMLElement>('[data-workspace-view-tab]')].map(
             (el) => `${el.dataset.plugin}:${el.dataset.workspaceViewTab}`,
@@ -884,17 +902,22 @@ test(
         );
         assert.ok(
           viewTabIds.includes('usage:dashboard'),
-          `[${q.name}] Missing usage workspace view in More menu`,
+          `[${q.name}] Missing usage workspace view in More surface`,
         );
         assert.ok(
           viewTabIds.includes('cron:automations'),
           `[${q.name}] Missing cron workspace view in primary nav`,
         );
-        await page.keyboard.press('Escape');
-        await page.waitForSelector('[data-testid="nav-more-views-menu"]', {
-          state: 'hidden',
-          timeout: 5_000,
-        });
+        if (q.mobile) {
+          await page.getByTestId('mobile-tab-console').click();
+          await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+        } else {
+          await page.keyboard.press('Escape');
+          await page.waitForSelector('[data-testid="nav-more-views-menu"]', {
+            state: 'hidden',
+            timeout: 5_000,
+          });
+        }
 
         // Select the local session inside the Matters sidebar to activate the collapsed Tools menu for all 5 SidePane plugins.
         const sessionBtn = page
@@ -1096,9 +1119,26 @@ test(
           await closePaneBtn.click();
         }
 
-        // Switch through both WorkspaceViews: primary cron (automations) and secondary usage (dashboard via More menu + verify active state).
+        // Switch through both WorkspaceViews: primary cron (automations) and secondary usage (dashboard via More surface).
+        if (q.mobile) await openMobileSessionList(page);
         for (const vw of workspaceViews) {
-          if (vw.secondary) {
+          if (q.mobile) {
+            if (vw.secondary) {
+              await page.getByTestId('mobile-tab-more').click();
+              await page.getByTestId('mobile-more-page').waitFor();
+              await page
+                .locator(
+                  `[data-testid="mobile-more-page"] [data-plugin="${vw.pluginId}"][data-workspace-view-tab="${vw.viewId}"]`,
+                )
+                .click();
+            } else {
+              await page
+                .locator(
+                  `[data-testid="mobile-tabbar"] [data-plugin="${vw.pluginId}"][data-workspace-view-tab="${vw.viewId}"]`,
+                )
+                .click();
+            }
+          } else if (vw.secondary) {
             await moreViewsBtn.click();
             await page.waitForSelector('[data-testid="nav-more-views-menu"]', { timeout: 10_000 });
             await page
@@ -1119,11 +1159,11 @@ test(
             await page
               .locator(`[data-plugin="${vw.pluginId}"][data-workspace-view-tab="${vw.viewId}"]`)
               .click();
-            await page.waitForSelector(
-              `[data-plugin="${vw.pluginId}"][data-workspace-view="${vw.viewId}"]`,
-              { timeout: 15_000 },
-            );
           }
+          await page.waitForSelector(
+            `[data-plugin="${vw.pluginId}"][data-workspace-view="${vw.viewId}"]`,
+            { timeout: 15_000 },
+          );
           if (vw.pluginId === 'cron') {
             await page.waitForFunction(
               () =>
@@ -1138,10 +1178,16 @@ test(
           await assertNoHorizontalOverflow(`workspace-view-${vw.pluginId}`);
         }
 
-        // Verify secondary Usage view is also auto-registered in the ⌘K Command Palette and opens via search.
-        await page.locator('.nav-rail-group [role="tab"]').first().click();
-        await delay(150);
-        await page.locator('[data-testid="command-palette-trigger"]').click();
+        // Verify secondary Usage view is also auto-registered in the Command Palette and opens via search.
+        if (q.mobile) {
+          await page.getByTestId('mobile-tab-console').click();
+          await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+          await page.getByTestId('mobile-tab-search').click();
+        } else {
+          await page.locator('.nav-rail-group [role="tab"]').first().click();
+          await delay(150);
+          await page.locator('[data-testid="command-palette-trigger"]').click();
+        }
         await page.waitForSelector('[data-testid="command-palette-dialog"][open]', {
           timeout: 10_000,
         });
@@ -1156,7 +1202,12 @@ test(
         });
 
         // Return cleanly to Console view and confirm Matters sidebar still healthy.
-        await page.locator('.nav-rail-group [role="tab"]').first().click();
+        if (q.mobile) {
+          await page.getByTestId('mobile-tab-console').click();
+          await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+        } else {
+          await page.locator('.nav-rail-group [role="tab"]').first().click();
+        }
         await delay(200);
         await assertNoHorizontalOverflow('console-return');
 

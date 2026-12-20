@@ -2344,15 +2344,26 @@ test(
       }, cfg.theme);
 
       await page.goto(`${hubUrl}/#token=${encodeURIComponent(hub.masterToken)}`);
-      // Open Usage workspace view via secondary "More" menu (works on both desktop rail and mobile top bar)
-      const moreTrigger = page.locator('[data-testid="nav-more-views-trigger"]');
-      await moreTrigger.waitFor({ state: 'visible', timeout: 15_000 });
-      await moreTrigger.click();
-      const navTab = page
-        .locator('[data-testid="nav-more-views-menu"] [data-workspace-view-tab="dashboard"]')
-        .first();
-      await navTab.waitFor({ state: 'visible', timeout: 15_000 });
-      await navTab.click();
+      // Open Usage workspace view via the More surface (desktop rail menu or mobile More page).
+      if (cfg.width < 760) {
+        await page.getByTestId('mobile-tab-more').waitFor({ state: 'visible', timeout: 15_000 });
+        await page.getByTestId('mobile-tab-more').click();
+        await page.getByTestId('mobile-more-page').waitFor();
+        const mobileTab = page
+          .locator('[data-testid="mobile-more-page"] [data-workspace-view-tab="dashboard"]')
+          .first();
+        await mobileTab.waitFor({ state: 'visible', timeout: 15_000 });
+        await mobileTab.click();
+      } else {
+        const moreTrigger = page.locator('[data-testid="nav-more-views-trigger"]');
+        await moreTrigger.waitFor({ state: 'visible', timeout: 15_000 });
+        await moreTrigger.click();
+        const navTab = page
+          .locator('[data-testid="nav-more-views-menu"] [data-workspace-view-tab="dashboard"]')
+          .first();
+        await navTab.waitFor({ state: 'visible', timeout: 15_000 });
+        await navTab.click();
+      }
       await page.waitForSelector('[data-testid="pier-usage-dashboard"]', { timeout: 15_000 });
       await page.waitForSelector('[data-testid="usage-filter-device"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="usage-device-strip"]', { timeout: 10_000 });

@@ -172,8 +172,19 @@ test('public PWA resources and 390px touch workbench work in light and dark mode
         assert.equal(layout.overflow, 0);
         await page.screenshot({ path: join(screenshots, theme + '.png') });
         const next = theme === 'light' ? 'dark' : 'light';
+        await page.locator('.thread-head .back').click();
+        await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+        await page.getByTestId('mobile-tab-more').click();
+        await page.getByTestId('mobile-more-page').waitFor();
         await page.getByRole('button', { name: /切换到.*模式|Switch to.*mode/ }).click();
+        // The theme row is on the More layer; re-enter the thread so the
+        // header-color assertion samples the real detail chrome.
+        await page.getByTestId('mobile-tab-console').click();
+        await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+        await page.locator('[data-session-id]').first().click();
+        await page.locator('.transcript [data-message-id]').first().waitFor();
         await assertTheme(page, next);
+        await page.goto(thread);
         await page.reload();
         await page.locator('.transcript [data-message-id]').first().waitFor();
         await assertTheme(page, next);

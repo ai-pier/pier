@@ -1,5 +1,5 @@
 import { PluginProvider } from './plugin-host.ts';
-import { Activity, useEffect, useMemo, useState, type ComponentProps } from 'react';
+import { Activity, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown } from '@ai-pier/react';
@@ -17,12 +17,7 @@ import { ShowcaseGuide } from './ShowcaseGuide.tsx';
 import type { ShowcaseStepSpec } from './docs-site/showcase/showcase-scenarios.ts';
 import { PluginSidePaneTriggers, SidePaneHost } from './SidePaneHost.tsx';
 import { useLocale } from './i18n.tsx';
-import {
-  isAttentionSession,
-  useEditorMarkdown,
-  useSendMode,
-  type ThemeMode,
-} from './orchestration.ts';
+import { useEditorMarkdown, useSendMode, type ThemeMode } from './orchestration.ts';
 import { navigate, readToken, forgetPasswordSession } from './environment.ts';
 import { ConnectionBanner } from './ConnectionBanner.tsx';
 import { SessionThreadPane, type DemoSource } from './SessionThreadPane.tsx';
@@ -30,6 +25,8 @@ import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
+import { MobileChrome } from './mobile/MobileChrome.tsx';
+import { useAttentionTriage } from './mobile/useAttentionTriage.ts';
 import { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 import { catalogNotices, connectionBannerKind } from './workspace/catalog-notices.ts';
 import { DemoControls } from './workspace/DemoControls.tsx';
@@ -109,14 +106,16 @@ export function Workspace({
     sidePaneOpen,
     mainShortcutsActive,
   } = useSidePaneTabs(sessions);
-  const [forcedTriage, setForcedTriage] = useState<'attention' | 'running' | undefined>();
   const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
 
   const {
     view,
     selectView,
+    isMobileViewport,
     mobileLayer,
     backToList,
+    openMobileConsole,
+    openMobileMore,
     selected,
     selectedSession,
     creationSeed,
@@ -125,6 +124,7 @@ export function Workspace({
     createdHandoff,
     clearCreatedHandoff,
     openNewSessionHome,
+    openSwitchRuntimeSeed,
     sessionCreationContext,
     openInConsole,
     onSessionCreated,
@@ -133,18 +133,7 @@ export function Workspace({
     if (next === 'plugins') setManagerTab(tab);
     selectView(next);
   };
-  const handleSwitchRuntimeSeed = (
-    seed: Parameters<NonNullable<ComponentProps<typeof SessionThreadPane>['onSwitchRuntime']>>[0],
-  ) =>
-    openNewSessionHome({
-      sourceSessionId: seed.sourceSessionId,
-      lineageKind: 'switch-runtime',
-      deviceId: seed.deviceId,
-      agent: seed.agent,
-      cwd: seed.cwd,
-      text: seed.text,
-      preferredPermissionMode: seed.permissionMode,
-    });
+  const attentionTriage = useAttentionTriage(sessions, dismissals, selectView);
   useMobileOverlay(Boolean(shareTarget), 'share', () => setShareTarget(null));
   useMobileOverlay(showProtocol, 'protocol', () => setShowProtocol(false));
   useMobileOverlay(showDevices, 'devices', () => setShowDevices(false));
@@ -171,6 +160,9 @@ export function Workspace({
     refresh();
   };
 
+  const openMobileOverlay = (kind: 'devices' | 'providers') =>
+    kind === 'devices' ? setShowDevices(true) : setShowProviders(true);
+
   const bannerKind = connectionBannerKind(status, maintenance);
   const { sidebarFailure, sidebarNotice } = catalogNotices({
     failure: catalog.error ?? refreshCatalog.error,
@@ -181,20 +173,11 @@ export function Workspace({
     isEn,
   });
 
-  function handleSelectShowcaseStep(step: ShowcaseStepSpec) {
-    if (step.targetView === 'console') {
-      if (step.targetSessionId) navigate(step.targetSessionId);
-      selectView('console');
-    } else {
-      selectView(step.targetView);
-    }
-  }
-
-  function jumpToAttention() {
-    const hasAttention = sessions.some((s) => isAttentionSession(s, dismissals));
-    setForcedTriage(hasAttention ? 'attention' : 'running');
+  const handleSelectShowcaseStep = (step: ShowcaseStepSpec) => {
+    if (step.targetView !== 'console') return selectView(step.targetView);
+    if (step.targetSessionId) navigate(step.targetSessionId);
     selectView('console');
-  }
+  };
 
   const demoControls = demo && (
     <DemoControls
@@ -252,7 +235,7 @@ export function Workspace({
           shortcutsActive={workspaceVisible && activePane === 'side-pane' && isActive}
           onActivatePane={() => setActivePane('side-pane')}
           ariaLabel={isEn ? 'Side Peer Session' : '旁路对照会话'}
-          onSwitchRuntime={handleSwitchRuntimeSeed}
+          onSwitchRuntime={openSwitchRuntimeSeed}
         />
       )}
     />
@@ -290,7 +273,7 @@ export function Workspace({
         }}
       >
         <div className="app-frame" data-mobile-layer={mobileLayer}>
-          {view !== 'settings' && (
+          {!isMobileViewport && view !== 'settings' && (
             <CommandBar
               view={view}
               onChangeView={navigateView}
@@ -301,7 +284,6 @@ export function Workspace({
               onToggleTheme={onToggleTheme}
               onOpenDevices={() => setShowDevices(true)}
               onOpenProviders={() => setShowProviders(true)}
-              onJumpAttention={jumpToAttention}
             />
           )}
 
@@ -375,8 +357,8 @@ export function Workspace({
                   allowArchive={!demo}
                   heading={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
                   footerExtra={demoControls}
-                  forcedTriage={forcedTriage}
-                  onClearForcedTriage={() => setForcedTriage(undefined)}
+                  forcedTriage={attentionTriage.forcedTriage}
+                  onClearForcedTriage={attentionTriage.clearForcedTriage}
                   onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
                 />
                 <div className="shell-workspace">
@@ -417,7 +399,7 @@ export function Workspace({
                           onOpenPluginTab={openPluginSideTab}
                         />
                       }
-                      onSwitchRuntime={handleSwitchRuntimeSeed}
+                      onSwitchRuntime={openSwitchRuntimeSeed}
                     />
                   ) : (
                     <NewSession
@@ -460,6 +442,22 @@ export function Workspace({
               />
             )}
           </div>
+
+          <MobileChrome
+            view={view}
+            sessions={sessions}
+            dismissals={dismissals}
+            api={api}
+            theme={theme}
+            onToggleTheme={onToggleTheme}
+            onViewTap={navigateView}
+            onConsoleAttention={attentionTriage.jumpToAttention}
+            onConsoleHome={openMobileConsole}
+            onMoreTap={openMobileMore}
+            onNewChat={() => openNewSessionHome(sessionCreationContext())}
+            onOpenSession={openInConsole}
+            onOpenOverlay={openMobileOverlay}
+          />
 
           <WorkspaceDialogs
             api={api}
