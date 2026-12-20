@@ -63,7 +63,12 @@ import type {
   StoredDeviceSyncState,
   UsageStoreLike,
 } from './store-types.ts';
-import { querySessionSkeleton, sessionCacheKey, SessionQueryCache } from './session-query.ts';
+import {
+  countDistinctSessions,
+  querySessionSkeleton,
+  sessionCacheKey,
+  SessionQueryCache,
+} from './session-query.ts';
 
 export { resolveTimeRange, startOfLocalDayMs } from './store-helpers.ts';
 export type { QueryScopeOptions, ScanWatermark, StoredDeviceSyncState } from './store-types.ts';
@@ -1244,11 +1249,11 @@ export class UsageStore implements UsageStoreLike {
     sinceMs: number,
     untilMs: number,
     visibleSessionIds?: readonly string[],
-  ): { sql: string; params: SQLInputValue[]; empty: boolean } {
+  ): { sql: string; params: SQLInputValue[]; empty: boolean; timeOnly: boolean } {
     if (visibleSessionIds !== undefined && visibleSessionIds.length === 0) {
-      return { sql: '1 = 0', params: [], empty: true };
+      return { sql: '1 = 0', params: [], empty: true, timeOnly: false };
     }
-    const clauses: string[] = ['ts_ms >= ?', 'ts_ms <= ?'];
+    const clauses: string[] = [];
     const params: SQLInputValue[] = [sinceMs, untilMs];
 
     if (visibleSessionIds !== undefined) {
@@ -1291,7 +1296,12 @@ export class UsageStore implements UsageStoreLike {
       clauses.push('accuracy = ?');
       params.push(filter.accuracy);
     }
-    return { sql: clauses.join(' AND '), params, empty: false };
+    return {
+      sql: ['ts_ms >= ?', 'ts_ms <= ?', ...clauses].join(' AND '),
+      params,
+      empty: false,
+      timeOnly: clauses.length === 0,
+    };
   }
 
   /** Build WHERE clause for `usage_rollups` (admin-only fast aggregation path). */
@@ -1578,10 +1588,6 @@ export class UsageStore implements UsageStoreLike {
       };
 
       const sessWhere = this.buildCallsWhere(query, sinceMs, untilMs);
-      const sessRow = this.db
-        .prepare(`SELECT COUNT(DISTINCT session_id) AS cnt FROM usage_calls WHERE ${sessWhere.sql}`)
-        .get(...sessWhere.params) as { cnt: number };
-
       totals = buildMetrics({
         inputTokens: totalRow.input_tokens,
         outputTokens: totalRow.output_tokens,
@@ -1591,7 +1597,7 @@ export class UsageStore implements UsageStoreLike {
           totalRow.cache_write_1h_known > 0 ? totalRow.cache_write_1h_tokens : null,
         reasoningTokens: totalRow.reasoning_known > 0 ? totalRow.reasoning_tokens : null,
         callCount: totalRow.call_count,
-        sessionCount: sessRow?.cnt ?? 0,
+        sessionCount: countDistinctSessions(this.db, sessWhere),
         exactTokens: totalRow.exact_tokens,
       });
 

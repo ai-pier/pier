@@ -45,6 +45,49 @@ function withStore(fn: (store: UsageStore, dir: string) => void): void {
   }
 }
 
+test('querySummary counts distinct retained sessions across bounds, filters and pruning', () => {
+  withStore((store, dir) => {
+    const day = 86_400_000;
+    const first = BASE - 100 * day;
+    const range = { since: String(first), until: String(BASE) };
+    const opts = { nowMs: BASE };
+    assert.equal(store.querySummary(range, opts).totals.sessionCount, 0);
+    store.upsertCalls([
+      makeCall({ callKey: 'old', sessionId: 'archived', tsMs: first }),
+      makeCall({ callKey: 'a', sessionId: 'main', tsMs: BASE - day }),
+      makeCall({ callKey: 'b', sessionId: 'main', tsMs: BASE - 1 }),
+      makeCall({
+        callKey: 'c',
+        sessionId: 'child',
+        parentSessionId: 'main',
+        deviceId: 'dev-b',
+      }),
+    ]);
+    const count = (filter: Parameters<UsageStore['querySummary']>[0]) =>
+      store.querySummary({ ...range, ...filter }, opts).totals.sessionCount;
+    assert.equal(count({}), 3);
+    assert.equal(count({ since: String(first + 1) }), 2);
+    assert.equal(count({ until: String(BASE - 1) }), 2);
+    assert.equal(count({ since: String(BASE - day), until: String(BASE - 1) }), 1);
+    assert.equal(count({ device: 'dev-b' }), 1);
+    assert.equal(count({ includeSubagents: false }), 2);
+    assert.equal(
+      store.querySummary(range, { ...opts, visibleSessionIds: ['main'] }).totals.sessionCount,
+      2,
+    );
+    assert.equal(store.pruneRetention(BASE).prunedCalls, 1);
+    store.close();
+    const reopened = new UsageStore(dir);
+    try {
+      const { totals } = reopened.querySummary(range, opts);
+      assert.equal(totals.sessionCount, 2);
+      assert.equal(totals.callCount, 4);
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
 test('querySession SQL pushdown preserves totals, subagents, buckets and page semantics', () => {
   withStore((store) => {
     const calls: UsageCallRecord[] = [
