@@ -24,7 +24,12 @@ import {
   type UsageSessionResponse,
 } from '../plugins/usage/src/index.ts';
 import type { QuotaSessionResponse } from '../plugins/usage/src/quota-model.ts';
-import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
+import {
+  openMobileCompose,
+  openMobileSessionList,
+  openSessionMenu,
+  waitForOverlayHistorySettled,
+} from './helpers/mobile-nav.ts';
 
 const quotaProvider: ProviderProfile = {
   id: 'custom-gateway',
@@ -359,79 +364,155 @@ async function checkMessages(page: Page, mobile: boolean, atStart: boolean) {
 }
 
 async function checkSession(page: Page, mobile: boolean, name: string) {
-  await page.getByTestId('reply-input').waitFor();
-  await page.getByTestId('pier-usage-badge').getByText('1.24B').waitFor();
-  await page
-    .getByTestId('pier-session-quota-badge')
-    .getByText(quotaProvider.label, { exact: true })
-    .waitFor();
-  await page.getByTestId('plugin-sidepane-tools-trigger').waitFor();
-  await page.getByTestId('thread-matter-badge').waitFor();
-  await page.locator('[data-message-id]').last().waitFor();
   const head = page.locator('.thread-head');
-  assert.equal(await head.locator('.pier-usage-badge').count(), 1);
-  assert.equal(await head.getByTestId('pier-session-quota-badge').count(), 1);
-  assert.equal(
-    await head.getByTestId('thread-provider-badge').count(),
-    0,
-    'quota badge owns the single channel capsule',
-  );
-  assert.equal(await head.getByTestId('pier-session-quota-badge').innerText(), quotaProvider.label);
-  assert.equal(await head.locator('.head-menu').count(), 3);
-  assert.equal(await head.locator('.pier-usage-badge-hit').isVisible(), !mobile);
-  const layout = await head
-    .locator('.thread-head-actions :is(button,summary):visible')
-    .evaluateAll((els) =>
-      els.map((el) => {
-        const { top, bottom, left, right } = el.getBoundingClientRect();
-        return { y: (top + bottom) / 2, left, right };
-      }),
+  const tools = head.getByTestId('plugin-sidepane-tools-trigger');
+  const title = head.getByTestId('thread-title');
+  const surface = page.getByTestId('thread-surface');
+  const session = page.url();
+  const viewport = page.viewportSize()!;
+  const theme = await page.locator('html').getAttribute('data-theme');
+  const list = page.getByTestId('transcript');
+  await page.getByTestId('reply-input').waitFor();
+  await tools.waitFor();
+  await page.locator('[data-message-id]').last().waitFor();
+  await mkdir(resolve('dist/quota-visual'), { recursive: true });
+  async function shot(label: string) {
+    await page.screenshot({
+      path: resolve('dist/quota-visual', label + '.png'),
+      animations: 'disabled',
+    });
+  }
+
+  async function checkHeader(density: string, minTitle: number) {
+    await page.locator(`.thread-head[data-density="${density}"]`).waitFor();
+    const layout = await head.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const title = el.querySelector('h2')!.getBoundingClientRect();
+      const buttons = [...el.querySelectorAll('button, summary')]
+        .filter((button) => button.checkVisibility({ visibilityProperty: true }))
+        .map((button) => {
+          const { top, bottom, left, right, width, height } = button.getBoundingClientRect();
+          return { center: (top + bottom) / 2, left, right, width, height };
+        });
+      return {
+        width: rect.width,
+        height: rect.height,
+        title: title.width,
+        titleRight: title.right,
+        buttons,
+      };
+    });
+    const detail = JSON.stringify(layout);
+    assert.ok(layout.height <= 52 && layout.title >= minTitle, detail);
+    assert.ok(layout.buttons.length <= 7, detail);
+    assert.ok(
+      layout.buttons.every(
+        (item, i) =>
+          Math.abs(item.center - layout.buttons[0].center) <= 1 &&
+          (i === 0 || item.left >= layout.buttons[i - 1].right),
+      ),
+      detail,
     );
-  assert.equal(layout.length, 8);
-  assert.ok(
-    layout.every(
-      (r, i) => Math.abs(r.y - layout[0].y) <= 1 && (i === 0 || r.left > layout[i - 1].right),
-    ),
-    JSON.stringify(layout),
+    assert.ok(layout.titleRight <= layout.buttons[mobile ? 1 : 0].left, detail);
+    if (mobile) {
+      assert.equal(layout.buttons.length, 3, detail);
+      assert.ok(
+        layout.buttons.every(({ width, height }) => width >= 40 && height >= 40),
+        detail,
+      );
+      assert.equal(await head.locator('.back').isVisible(), true);
+      assert.equal(await head.locator('[data-pier-slot]').count(), 0);
+    } else {
+      await head.getByRole('button', { name: '对话目录' }).waitFor();
+    }
+    await checkBounds(page, name + density);
+  }
+  async function checkPopup(id: string) {
+    const popup = page.getByTestId(id);
+    await popup.waitFor();
+    await popup.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+    });
+    const box = await popup.boundingBox();
+    const { width, height } = page.viewportSize()!;
+    assert.ok(
+      box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height,
+      JSON.stringify(box),
+    );
+    if (mobile) {
+      await page.waitForFunction(() => !!history.state?.pierOverlayKey);
+      await page.goBack();
+      assert.equal(page.url(), session);
+    } else await page.keyboard.press('Escape');
+    await popup.waitFor({ state: 'hidden' });
+    await waitForOverlayHistorySettled(page);
+  }
+  async function checkContext(density: string) {
+    const slot = page.locator(`[data-pier-header-density="${density}"]`);
+    await slot.getByTestId('thread-matter-badge').waitFor();
+    await slot.getByTestId('thread-matter-menu').waitFor();
+    await slot.getByTestId('pier-usage-badge').getByText('1.24B').waitFor();
+    await slot
+      .getByTestId('pier-session-quota-badge')
+      .getByText(quotaProvider.label, { exact: true })
+      .waitFor();
+    if (density === 'inline') {
+      assert.ok(
+        await slot.evaluate((el) => el.clientWidth <= 240 && el.scrollWidth <= el.clientWidth + 1),
+      );
+    } else {
+      assert.equal(await head.locator('.thread-head-plugins').count(), 0);
+      await slot.locator('.pier-usage-badge-hit').waitFor();
+    }
+  }
+
+  if (!mobile) await checkContext('inline');
+  await checkHeader(
+    mobile ? 'stacked' : 'full',
+    mobile ? (viewport.width === 390 ? 200 : 180) : 240,
   );
+  await checkMessages(page, mobile, false);
+  await shot(mobile ? `${viewport.width}-${theme}` : `1440-full-${theme}`);
+  assert.equal(await head.getByTestId('thread-provider-badge').count(), 0);
+  await tools.click();
+  await checkPopup('plugin-sidepane-tools-menu');
+  await openSessionMenu(page);
+  await surface.getByRole('button', { name: '分享会话' }).waitFor();
+  await surface.getByRole('button', { name: '复制 ID' }).waitFor();
+  await surface.getByTestId('thread-provider-badge').waitFor();
+  const outline = surface.getByRole('button', { name: '对话目录 16' });
+  await outline.waitFor();
   if (mobile) {
-    assert.ok(layout[0].left <= 12);
+    await checkContext('sheet');
+    await shot(name + 'menu');
+  }
+  await checkPopup('thread-surface');
+  await openSessionMenu(page);
+  await surface.getByRole('button', { name: '搜索与命令' }).click();
+  await page.getByTestId('command-palette-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  await waitForOverlayHistorySettled(page);
+  await title.click();
+  await outline.click();
+  await page.locator('.thread-outline').waitFor();
+  await checkPopup('thread-surface');
+  if (mobile) {
     const safe = await page
       .locator('.compose-context-cwd')
       .evaluate((el) => innerHeight - el.getBoundingClientRect().bottom);
     assert.ok(safe >= 34);
-  } else {
-    const role = await head.locator('.matter-thread-pill em').boundingBox();
-    assert.ok(role && role.height <= 24);
-  }
-  await checkMessages(page, mobile, false);
-  await checkBounds(page, name + 'session');
-  await mkdir(resolve('dist/quota-visual'), { recursive: true });
-  await page.screenshot({ path: resolve('dist/quota-visual', `workspace-${name}header.png`) });
-  for (const trigger of await head.locator('.pier-sp-tools-trigger, .head-menu > summary').all()) {
-    await trigger.click();
-    // Narrow widths present the tools menu as an edge-to-edge bottom sheet (auto presentation).
-    const popover = head.locator(
-      '.pier-sp-tools-popover, .pier-sp-tools-sheet[open] .pier-sheet-panel, .head-menu[open] > :is(nav,dl)',
-    );
-    const box = await popover.boundingBox();
-    const viewport = page.viewportSize()!;
-    const inset = (await popover.evaluate((el) => el.matches('.pier-sheet-panel'))) ? 0 : 2;
-    assert.ok(
-      box &&
-        box.x >= inset &&
-        box.y >= 0 &&
-        box.x + box.width <= viewport.width - inset &&
-        box.y + box.height <= viewport.height,
-      JSON.stringify(box),
-    );
-    await checkBounds(page, name + (await trigger.getAttribute('aria-label')));
-    await page.keyboard.press('Escape');
-    await popover.waitFor({ state: 'hidden' });
-  }
-  if (mobile) {
-    await head.locator('summary[aria-label="对话目录"]').click();
-    await head.getByText('请整理第 5 轮反馈。', { exact: true }).click();
+    assert.equal(await page.getByTestId('outline-fab').count(), 0);
+    await list.evaluate((el) => {
+      el.scrollTop = el.scrollHeight / 2;
+    });
+    const fab = page.getByTestId('outline-fab');
+    await fab.waitFor();
+    assert.equal((await fab.boundingBox())?.height, 44);
+    await fab.click();
+    await checkPopup('turn-outline');
+    await fab.click();
+    await page.locator('.thread-outline').getByText('请整理第 5 轮反馈。', { exact: true }).click();
+    await waitForOverlayHistorySettled(page);
     const offset = await page
       .locator('[data-message-id="m8"]')
       .evaluate(
@@ -440,11 +521,62 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
       );
     assert.ok(offset >= 21 && offset <= 23, 'Outline jump offset ' + offset);
     await checkBounds(page, name + 'jump');
+    await openSessionMenu(page);
+    await surface.getByTestId('pier-usage-badge').click();
+    await surface.waitFor({ state: 'hidden' });
+    await page.getByTestId('pier-usage-sidepane').waitFor();
+    await page.getByTestId('side-pane-back').click();
+    await waitForOverlayHistorySettled(page);
+  } else {
+    await head.getByRole('button', { name: '对话目录' }).click();
+    await checkPopup('thread-surface');
+    await page.setViewportSize({ width: 900, height: 900 });
+    await checkHeader('stacked', 240);
+    await head.click({ position: { x: 12, y: 8 } });
+    await shot(`900-stacked-${theme}`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await checkContext('inline');
+    await checkHeader('medium', 240);
+    await page.setViewportSize(viewport);
+    await head.getByTestId('pier-usage-badge').click();
+    await page.getByTestId('pier-usage-sidepane').waitFor();
+    await checkHeader('compact', 240);
+    await shot(`1440-with-sidepane-${theme}`);
+    await openSessionMenu(page);
+    await checkContext('menu');
+    await checkPopup('thread-surface');
+    await tools.click();
+    await page.getByRole('menuitem').filter({ hasText: '文件' }).click();
+    const pane = page.getByTestId('pier-side-pane');
+    await pane.getByRole('tab', { name: '文件' }).waitFor();
+    await openSessionMenu(page);
+    await surface.getByTestId('pier-usage-badge').click();
+    await surface.waitFor({ state: 'hidden' });
+    await pane.getByRole('tab', { name: '用量', selected: true }).waitFor();
+    await page.getByTestId('side-pane-close').click();
+    await checkContext('inline');
   }
-  await page.getByTestId('transcript').evaluate((el) => {
+  await list.evaluate((el) => {
     el.scrollTop = 0;
   });
   await checkMessages(page, mobile, true);
+  if (mobile) {
+    await openSessionMenu(page);
+    await surface.getByRole('button', { name: '基于此会话新建' }).click();
+    await page.getByTestId('home-composer').waitFor();
+    await page.goBack();
+    await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+  } else {
+    // Extra legacy controls must move the group together, without duplicating slots.
+    await head.locator('.thread-head-plugins').evaluate((el) => {
+      for (let i = 0; i < 5; i++) el.append(document.createElement('button'));
+    });
+    await head.locator('.thread-head-plugins').waitFor({ state: 'detached' });
+    await openSessionMenu(page);
+    await checkContext('menu');
+    await list.click({ position: { x: 8, y: 10 } });
+    await surface.waitFor({ state: 'hidden' });
+  }
 }
 
 test(

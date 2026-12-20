@@ -1,14 +1,41 @@
 @import '../ui/usage.css';
 
-@container thread-head (max-width: 720px) {
-  .thread-head-actions .pier-usage-badge-sep,
-  .thread-head-actions .pier-usage-badge-hit {
-    display: none;
-  }
+[data-pier-header-density] [data-pier-slot] :is(.pier-usage-badge, .pier-quota-badge) {
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--header-action-ink);
+  padding-inline: 5px;
 }
-
-@container thread-head (max-width: 560px) {
-  .thread-head-actions .pier-usage-badge {
-    padding: 0 6px;
+[data-pier-header-density] [data-pier-slot] :is(.pier-usage-badge, .pier-quota-badge):hover {
+  background: var(--pier-header-hover);
+  color: var(--ink-primary);
+}
+[data-pier-header-density='inline'] [data-pier-slot] .pier-quota-root.pier-session-quota {
+  flex: 1 1 90px;
+  min-width: 36px;
+}
+[data-pier-header-density='inline'] .pier-usage-badge {
+  font-variant-numeric: tabular-nums;
+}
+[data-pier-header-density='inline']:has([data-pier-slot] ~ [data-pier-slot])
+  :is(.pier-usage-badge-sep, .pier-usage-badge-hit) {
+  display: none;
+}
+:is([data-pier-header-density='menu'], [data-pier-header-density='sheet']) [data-pier-slot] {
+  .pier-quota-root .pier-quota-badge,
+  .pier-usage-badge {
+    max-width: none;
+    width: 100%;
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+  .pier-quota-root .pier-quota-badge {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .pier-usage-badge-sep,
+  .pier-usage-badge-hit {
+    display: inline;
   }
 }

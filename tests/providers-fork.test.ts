@@ -1,3 +1,4 @@
+import { openSessionMenu } from './helpers/mobile-nav.ts';
 import assert from 'node:assert/strict';
 import { execFile as execFileCallback } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -751,11 +752,12 @@ test('Provider CRUD, Fork switching, 409 fork_required, share isolation, CLI, an
       assert.match((await forkDialog.textContent()) ?? '', /Local Gateway/);
       await page.getByTestId('fork-confirm-btn').click();
 
-      // Automatically navigated to newly forked session showing Local Gateway badge
+      // Automatically navigated to newly forked session showing Local Gateway in session details
       await page.waitForFunction(
         (origId) => !location.hash.includes(encodeURIComponent(origId)),
         codexSessionId,
       );
+      await openSessionMenu(page);
       await page.getByTestId('thread-provider-badge').waitFor();
       assert.equal(await page.getByTestId('thread-provider-badge').textContent(), 'Local Gateway');
 
@@ -784,6 +786,7 @@ test('Provider CRUD, Fork switching, 409 fork_required, share isolation, CLI, an
         (origId) => !location.hash.includes(encodeURIComponent(origId)),
         claudeSessionId,
       );
+      await openSessionMenu(page);
       await page.getByTestId('thread-provider-badge').waitFor();
       assert.equal(
         await page.getByTestId('thread-provider-badge').textContent(),
@@ -1711,6 +1714,7 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
       await dirInput.press('Escape');
       await homeComposer.getByLabel('首条消息').fill('UI 默认双协议网关新建 Claude 会话验证');
       await homeComposer.getByRole('button', { name: '创建并发送' }).click();
+      await openSessionMenu(page);
       await page.getByTestId('thread-provider-badge').waitFor();
       assert.equal(
         await page.getByTestId('thread-provider-badge').textContent(),
@@ -1734,14 +1738,15 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
       await homeComposer.getByLabel('首条消息').fill('UI 手动切回原生新建 Codex 会话');
       await homeComposer.getByRole('button', { name: '创建并发送' }).click();
 
-      // Wait for navigation to the newly created native Codex session and confirm NO proxy badge
+      // Wait for navigation to the newly created native Codex session and confirm the native channel
       await page.waitForFunction(() => location.hash.includes('codex-created-'));
       await page.getByTestId('thread-title').waitFor();
       assert.equal(
         await page.getByTestId('thread-title').textContent(),
         'UI 手动切回原生新建 Codex 会话',
       );
-      assert.equal(await page.getByTestId('thread-provider-badge').count(), 0);
+      await openSessionMenu(page);
+      assert.equal(await page.getByTestId('thread-provider-badge').innerText(), '原生（默认）');
 
       assert.deepEqual(pageErrors, [], 'unexpected browser page errors');
       assert.deepEqual(failedApiResponses, [], 'unexpected failed /api/ responses');

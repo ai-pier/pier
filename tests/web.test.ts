@@ -20,7 +20,7 @@ import type {
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
+import { openMobileCompose, openMobileSessionList, openSessionMenu } from './helpers/mobile-nav.ts';
 
 async function observed(promise: Promise<void>, label: string) {
   const timer = AbortSignal.timeout(8000);
@@ -285,7 +285,7 @@ test(
       await page.getByText('登录记录在这里。', { exact: true }).waitFor();
       assert.equal(await page.getByTestId('thread-title').innerText(), '登录排查');
       const selectedSession = new URL(page.url()).hash;
-      await page.getByLabel('会话信息', { exact: true }).click();
+      await openSessionMenu(page);
       await page.getByRole('link', { name: '用 Vue 版查看' }).click();
       await page.getByRole('heading', { name: '登录排查' }).waitFor();
       await page.getByText('登录记录在这里。', { exact: true }).waitFor();
@@ -409,6 +409,7 @@ test(
       await page.getByTestId('transcript').getByText('按月份完成分组。', { exact: true }).waitFor();
       assert.equal(await editorValue(input), '');
       assert.match(await picker.innerText(), /Fixture Model\s*高/);
+      codexSession.activity = { state: 'waiting-approval' };
       await page.reload();
       await page.getByTestId('transcript').getByText('按月份完成分组。', { exact: true }).waitFor();
       assert.equal(await page.getByTestId('thread-title').innerText(), '报表修改');
@@ -416,11 +417,15 @@ test(
       const inspect = page.getByTestId('inspect-approvals');
       await inspect.waitFor();
       assert.equal(inspections, 0);
+      await page.getByTestId('thread-alert').click();
+      assert.ok(await inspect.evaluate((el) => document.activeElement === el));
       await inspect.click();
       const modification = page.getByTestId('approval-card').filter({ hasText: '更新报表' });
       await modification
         .getByText('修改 /tmp/pier-browser-project/report.json', { exact: true })
         .waitFor();
+      await page.getByTestId('thread-alert').click();
+      assert.ok(await modification.evaluate((el) => el.contains(document.activeElement)));
       await modification.getByRole('button', { name: '允许这一次' }).click();
       await page
         .getByText('已将“允许这一次”的决定发回原会话。执行结果请看后续对话记录。', { exact: true })
@@ -482,6 +487,10 @@ test(
       assert.equal(await page.getByTestId('send').isEnabled(), true);
       assert.equal(sent.length, 1, 'the draft was not sent automatically');
 
+      codexSession.activity = { state: 'idle' };
+      claudeSession.activity = { state: 'waiting-input' };
+      publishClaude({ nativeId, scope: 'session' });
+      publishCodex({ nativeId, scope: 'session' });
       const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
       await mobile.goto(address + '/#token=' + encodeURIComponent(journal.token));
       await openMobileCompose(mobile);
@@ -498,7 +507,16 @@ test(
       assert.ok(
         await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       );
-      await mobile.getByRole('button', { name: '‹ 会话列表' }).click();
+      const header = mobile.locator('.thread-head');
+      await header.locator('.thread-attention-count').filter({ hasText: /^1$/ }).waitFor();
+      assert.equal(await header.locator('button:visible').count(), 3);
+      await openSessionMenu(mobile);
+      assert.equal(await mobile.locator('.session-context').isVisible(), false);
+      await mobile.getByTestId('thread-provider-badge').click();
+      await mobile.getByTestId('providers-dialog').waitFor();
+      await mobile.goBack();
+      await mobile.getByTestId('providers-dialog').waitFor({ state: 'hidden' });
+      await mobile.getByRole('button', { name: '会话列表' }).click();
       await mobile.getByTestId('session-row').waitFor();
       assert.deepEqual(scriptErrors, []);
     } finally {
@@ -667,6 +685,11 @@ test(
       // Restore brings both failed items back cleanly
       await phone.getByTestId('attention-restore-all').click();
       await phone.locator('.triage-tab', { hasText: '待介入' }).getByText('2').waitFor();
+      await phone.getByTestId('session-row').filter({ hasText: '近期失败任务 A' }).click();
+      await phone.getByTestId('thread-alert').click();
+      await phone.getByTestId('thread-dismiss-attention').click();
+      await phone.getByTestId('thread-alert').waitFor({ state: 'detached' });
+      await phone.locator('.thread-attention-count').filter({ hasText: /^1$/ }).waitFor();
       await secondContext.close();
     } finally {
       await browser?.close();
@@ -1014,7 +1037,7 @@ test(
       const callsBeforeVue = historyCalls.length;
       await page.getByTestId('session-row').filter({ hasText: '长历史会话 A' }).click();
       await transcript.getByText('A 回复 #30', { exact: false }).waitFor();
-      await page.getByLabel('会话信息', { exact: true }).click();
+      await openSessionMenu(page);
       await page.getByRole('link', { name: '用 Vue 版查看' }).click();
       const vueBody = page.getByTestId('vue-preview-transcript');
       await vueBody.getByText('A 回复 #30', { exact: false }).waitFor();

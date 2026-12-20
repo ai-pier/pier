@@ -1,0 +1,192 @@
+@import './session-menu.css';
+
+.thread-head {
+  --pier-header-control-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 52px;
+  flex: none;
+  padding: 0 12px;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  position: relative;
+  z-index: 12;
+  min-width: 0;
+}
+
+.thread-head-identity,
+.thread-head-copy,
+.thread-head-meta,
+.thread-head-actions,
+.thread-head-plugins,
+.thread-alert {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.thread-head-identity,
+.thread-head-copy {
+  flex: 1;
+  overflow: hidden;
+}
+.thread-head-identity {
+  min-width: min(348px, 60%);
+}
+.thread-head h2 {
+  flex: 0 1 auto;
+  min-width: min(240px, 100%);
+  max-width: 100%;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.thread-head h2 span {
+  display: block;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  outline-offset: -2px;
+}
+.thread-head h2 span:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.thread-head-meta {
+  flex: 0 0 auto;
+  max-width: max(0px, calc(100% - 246px));
+  font-size: 12px;
+  color: var(--ink-muted);
+  overflow: hidden;
+}
+.thread-head-meta .device-badge {
+  min-width: 0;
+  flex-shrink: 1;
+}
+.thread-head-meta .device-badge::before {
+  content: '·';
+  margin-right: 2px;
+}
+.thread-head-meta .collaboration-badge {
+  background: transparent;
+  border: 0;
+}
+.thread-alert {
+  gap: 2px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--tone-attention-bg);
+  color: var(--tone-attention);
+  white-space: nowrap;
+  flex: none;
+}
+.thread-alert:has(.activity-disconnected) {
+  color: var(--ink-secondary);
+  background: var(--bg-subtle);
+}
+.thread-alert:has(.activity-failed, .activity-interrupted) {
+  color: var(--tone-danger);
+  background: var(--tone-danger-bg);
+}
+.thread-head[data-density='stacked'] .thread-head-copy {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+.thread-head[data-density='stacked'] h2 {
+  flex: none;
+}
+.thread-head[data-density='stacked'] .thread-head-meta {
+  height: 19px;
+  max-width: 100%;
+}
+
+.thread-head-plugins[data-pier-header-density='inline'] {
+  overflow: clip;
+  max-width: 240px;
+  flex: 0 1 auto;
+  gap: 3px;
+}
+.thread-head-plugins:not(:has([data-pier-slot] > *)),
+.session-context:not(:has([data-pier-slot] > *)) {
+  display: none;
+}
+.thread-head-plugins[data-pier-header-density='inline'] [data-pier-slot] > * {
+  min-width: 0;
+}
+.thread-head-plugins:not([data-pier-header-density='inline']) {
+  --pier-header-control-height: 44px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.thread-head-actions {
+  flex: none;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.thread-head-actions > .icon-button,
+.thread-head .back,
+.thread-head-actions .pier-sp-tools-trigger:not(.has-open, .is-open),
+.thread-head-actions .pier-sp-plugin-launch:not(.is-open) {
+  position: relative;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+}
+.thread-head-actions > .icon-button,
+.thread-head .back {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+}
+.thread-head .back {
+  display: none;
+}
+.thread-head
+  :is(
+    .back,
+    .thread-head-actions > .icon-button,
+    .pier-sp-tools-trigger,
+    .pier-sp-plugin-launch
+  ):is(:hover, [aria-expanded='true']) {
+  color: var(--ink-primary);
+  background: var(--bg-hover);
+}
+.thread-head-actions .icon-button[data-alert]::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dot-attention);
+}
+.thread-head[data-density='stacked'] :is(.pier-sp-tools-label, .pier-sp-tools-chevron) {
+  display: none;
+}
+.thread-head-actions .pier-sp-plugin-launch {
+  max-width: 92px;
+}
+.thread-head-actions .pier-sp-plugin-launch > span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+/* A cached thread already reports short outages. Keep global notices elsewhere. */
+.shared-topbar:has(.activity-disconnected) + .connection-banner[data-transient],
+.app-main:has(.shell-workspace > .thread > .thread-head .activity-disconnected)
+  > .connection-banner[data-transient] {
+  display: none;
+}

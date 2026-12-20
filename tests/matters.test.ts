@@ -57,7 +57,7 @@ import {
   stripMarkdownInline,
   stripMarkdownMultiline,
 } from '../plugins/matters/src/web/escalation-format.ts';
-import { openMobileSessionList } from './helpers/mobile-nav.ts';
+import { openMobileSessionList, openSessionMenu } from './helpers/mobile-nav.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -5629,8 +5629,9 @@ test(
     await assertEscalationNotClipped('escalation-mobile-390-dark');
 
     // Mobile 390px thread-header matter menu popover must stay strictly within viewport (never clipped left/right)
+    await openSessionMenu(page);
     await page.getByTestId('thread-matter-menu').click();
-    const matterPopover = page.locator('.thread-head .head-menu[open] > nav');
+    const matterPopover = page.locator('[data-pier-header-density=sheet] details[open] > nav');
     await matterPopover.waitFor();
     const popoverBox = await matterPopover.boundingBox();
     assert.ok(popoverBox, 'Thread matter menu popover must render with valid bounding box');
@@ -6013,14 +6014,10 @@ test(
     assert.equal(delB.length, 2);
     assert.ok(delB.every((d) => d.supervisorSessionId === sid(leadB.nativeId)));
 
-    // At 390 the wide header label collapses to an icon-only trigger (container query).
-    const threadMenu = page.getByTestId('thread-matter-menu').first();
-    await threadMenu.waitFor({ state: 'visible', timeout: 15_000 });
-    const labelDisplay390 = await page
-      .locator('.matter-entry-label')
-      .first()
-      .evaluate((el) => getComputedStyle(el).display);
-    assert.equal(labelDisplay390, 'none', 'header label must collapse under 640px container');
+    await openSessionMenu(page);
+    const context = page.locator('[data-pier-header-density=sheet]');
+    await context.getByTestId('thread-matter-menu').locator('.matter-entry-label').waitFor();
+    assert.equal(await page.locator('.thread-head .matter-entry-label').count(), 0);
 
     // Drawer members at 390 light + dark must not overflow.
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));

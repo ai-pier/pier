@@ -1,0 +1,127 @@
+.thread-popover {
+  z-index: 100;
+  width: 372px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-md);
+  padding: 14px;
+}
+.thread-sheet {
+  --pier-sheet-top-gap: max(48px, env(safe-area-inset-top));
+}
+.session-menu {
+  font-size: 13px;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+.session-menu-heading,
+.session-command,
+.session-info button,
+:is(.thread-outline, .shared-topbar-right nav) button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.session-menu-heading {
+  font-size: 15px;
+  line-height: 1.35;
+}
+.session-summary {
+  color: var(--ink-secondary);
+  margin: 4px 0 14px 32px;
+  font-size: 12px;
+}
+.session-shortcuts {
+  display: flex;
+  gap: 6px;
+}
+.session-shortcuts button,
+.session-info button,
+.session-command,
+:is(.thread-outline, .shared-topbar-right nav) button {
+  border-radius: var(--radius-sm);
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  min-height: 36px;
+}
+.session-shortcuts button {
+  flex: 1;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 62px;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-subtle);
+}
+.session-menu section {
+  padding: 12px 0;
+  margin-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.session-menu .session-context {
+  padding-bottom: 0;
+}
+.session-menu h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-weight: 600;
+}
+.session-info {
+  margin: 0;
+  display: grid;
+  align-items: baseline;
+  gap: 6px 14px;
+  grid-template-columns: auto minmax(0, 1fr);
+  font-size: 12.5px;
+}
+.session-info dt {
+  color: var(--ink-secondary);
+}
+.session-info dd {
+  margin: 0;
+}
+.session-info code {
+  font-size: 11.5px;
+}
+.session-info button {
+  margin-inline: -8px 0;
+  color: var(--link-color);
+  font-weight: 500;
+}
+.session-command,
+:is(.thread-outline, .shared-topbar-right nav) button {
+  width: 100%;
+}
+:is(.thread-outline, .shared-topbar-right nav) button {
+  font-size: 13px;
+  padding-block: 6px;
+}
+:is(.thread-outline, .shared-topbar-right nav) small {
+  flex: none;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+:is(.thread-outline, .shared-topbar-right nav) span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-sheet :is(.session-command, .session-info button, .thread-outline button, .session-info a) {
+  min-height: 44px;
+}
+.thread-sheet .session-info a {
+  display: inline-flex;
+  align-items: center;
+}
+:is(.session-shortcuts, .session-info, .thread-outline, .shared-topbar-right nav) button:hover,
+.session-command:hover {
+  background: var(--bg-hover);
+}

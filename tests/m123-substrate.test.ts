@@ -1770,7 +1770,7 @@ test(
 
     // 1b. On mobile viewports (<=760px), the session list root hides the workspace and MUST deactivate thread.top!
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByRole('button', { name: '‹ 会话列表' }).click();
+    await page.getByRole('button', { name: '会话列表' }).click();
     await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-testid="thread-active-probe"]');

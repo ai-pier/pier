@@ -1,107 +1,75 @@
-/* Mobile (<=760px) session thread header. */
 @media (max-width: 760px) {
   .thread-head {
-    height: auto;
-    min-height: 46px;
-    padding: 7px 10px;
-    gap: 6px;
-    flex-wrap: wrap;
-    border-bottom-color: var(--border-default);
+    --pier-header-control-height: 40px;
+    padding: 0 8px;
+    gap: 4px;
+  }
+  .thread-head .back,
+  .thread-head-actions > .icon-button,
+  .thread-head-actions .pier-sp-tools-trigger {
+    position: relative;
+    display: inline-flex;
+    width: 40px;
+    height: 40px;
+    flex: none;
+    padding: 0;
+  }
+  .thread-head-actions .pier-sp-tools-trigger > svg:first-child {
+    width: 17px;
+    height: 17px;
+  }
+  .thread-head-actions .pier-sp-tools-count,
+  .thread-attention-count {
+    position: absolute;
+    inset: 1px 1px auto auto;
+    border-radius: 999px;
+    font-size: 10px;
+    line-height: 15px;
+    min-width: 15px;
+    padding: 0 3px;
+    font-weight: 600;
+  }
+  .thread-attention-count {
+    background: var(--tone-attention);
+    color: var(--bg-canvas);
   }
   .thread-head-identity {
-    gap: 7px;
     min-width: 0;
-    flex: 1 1 120px;
-  }
-  .thread-head-copy {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 1px;
+    gap: 5px;
   }
   .thread-head h2 {
-    width: 100%;
-    line-height: 1.25;
+    font-size: 15px;
   }
-  .thread-head-meta {
-    display: inline-flex;
-    max-width: 100%;
-    overflow: hidden;
-    gap: 4px;
-    font-size: 11px;
-    line-height: 1.25;
+  .thread-head-meta .device-badge:not([data-remote]) {
+    display: none;
   }
-  .thread-head-meta .activity,
-  .thread-head-meta .collaboration-badge,
-  .thread-head-meta .device-badge {
+  .thread-head-meta .activity {
     font-size: 11px;
   }
-  .thread-head-meta:not(
-    :has(> :not(.meta-sep-local-device):not(.device-badge:not([data-remote])))
-  ) {
-    display: none;
+  .outline-fab,
+  .transcript-shell .jump-latest {
+    position: absolute;
+    height: 44px;
+    bottom: 12px;
+    padding: 0 12px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-pill);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-sm);
+    color: var(--ink-primary);
+    font-size: 13px;
+    font-weight: 500;
+    z-index: 10;
   }
-  .thread-head-actions {
-    margin-left: 0;
-    flex-wrap: wrap;
+  .outline-fab {
+    right: 12px;
+    display: flex;
+    align-items: center;
     gap: 4px;
-    max-width: 100%;
   }
-  @media (max-width: 540px) {
-    .thread-head-actions:has([data-pier-slot] > *) {
-      flex-basis: 100%;
-    }
-  }
-  /* Keep the shared quota/channel capsule in one bounded action row. Auxiliary
-     tool text yields first; every control remains present and the channel wraps
-     inside its own flexible capsule instead of being clipped or duplicated. */
-  .thread-head-actions:has(.pier-session-quota) {
-    flex-wrap: nowrap;
-    gap: 2px;
-  }
-  .thread-head-actions:has(.pier-session-quota) .pier-sp-tools-label {
-    display: none;
-  }
-  .thread-head-actions .pier-session-quota {
-    flex: 0 1 auto;
-    min-width: 44px;
-  }
-  .thread-head-actions .pier-quota-badge {
-    min-width: 0;
-    padding-inline: 8px;
-  }
-  .thread-head-actions > .icon-button {
-    margin-left: auto;
-  }
-  .thread-head-actions .pier-sp-tools-label {
-    display: inline;
-  }
-  .thread-head-actions {
-    --pier-header-control-height: 28px;
-  }
-  .thread-head .head-menu {
-    position: static;
-  }
-  .thread-head .head-menu > nav,
-  .thread-head .head-menu > dl {
-    left: 10px;
-    right: 10px;
-    top: calc(100% + 4px);
-    width: auto;
-    max-width: calc(100% - 20px);
-    max-height: min(65dvh, calc(100dvh - 140px));
-  }
-  .thread-action-mesh,
-  .thread-head .device-badge:not([data-remote]),
-  .thread-head .meta-sep-local-device {
-    display: none;
-  }
-  .thread-head .device-badge[data-remote] {
-    max-width: 96px;
-    flex-shrink: 1;
-    min-width: 0;
-  }
-  .thread-head .back {
-    display: inline-flex;
-    flex-shrink: 0;
+  .transcript-shell:has(.outline-fab) .jump-latest {
+    left: auto;
+    right: 112px;
+    transform: none;
   }
 }

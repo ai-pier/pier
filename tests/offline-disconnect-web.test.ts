@@ -231,6 +231,8 @@ test(
           await page.context().setOffline(true);
 
           const banner = page.getByTestId('connection-banner');
+          await page.getByTestId('connection-status').waitFor();
+          assert.equal(await banner.isVisible(), false, 'one short outage indicator per thread');
           await banner.waitFor({ state: 'visible' });
           await waitFor(
             async () => (await banner.getAttribute('data-kind')) === 'offline',

@@ -1,3 +1,4 @@
+import { OutlineFab } from './OutlineFab.tsx';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   parsePromptEnvelopes,
@@ -60,6 +61,8 @@ export interface InitialSubmissionPreview {
 }
 
 export function Transcript({
+  prompts,
+  onJump,
   detail,
   client,
   jump,
@@ -372,6 +375,7 @@ export function Transcript({
           ))}
         </div>
       </div>
+      {showLatest && <OutlineFab prompts={prompts} onJump={onJump} />}
       {showLatest && (
         <button
           className="jump-latest"

@@ -13,6 +13,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import type { Message, NativeSession } from '../packages/core/src/index.ts';
+import { openSessionMenu } from './helpers/mobile-nav.ts';
 
 const execFile = promisify(execFileCallback);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -379,10 +380,20 @@ test(
       assert.ok(typeof cliCreated.password === 'string' && cliCreated.password.length >= 12);
       const cliList = await runCli('share', 'list', alphaId);
       assert.ok(cliList.some((item: { id: string }) => item.id === cliCreated.id));
-      await runCli('share', 'password', alphaId, cliCreated.id, '--password', 'cli-new-pass');
+      // Base64url IDs may start with a dash. Keep opaque operands after the option terminator.
+      const changePassword = (id: string) =>
+        runCli('share', 'password', '--password', 'cli-new-pass', '--', alphaId, id);
+      const revoke = (id: string) => runCli('share', 'revoke', '--', alphaId, id);
+      for (const operation of [changePassword, revoke]) {
+        await assert.rejects(operation('-' + 'A'.repeat(21)), {
+          code: 1,
+          stderr: /"code":"share_not_found"/,
+        });
+      }
+      await changePassword(cliCreated.id);
       const cliAuth = await anonAfterRestart.loginShare(cliCreated.id, 'cli-new-pass');
       assert.equal(cliAuth.sessionId, alphaId);
-      await runCli('share', 'revoke', alphaId, cliCreated.id);
+      await revoke(cliCreated.id);
       await expectClientError(anonAfterRestart.shareStatus(cliCreated.id), 404, 'share_not_found');
     } finally {
       await app.close();
@@ -420,7 +431,12 @@ test(
       await ownerPage.getByRole('searchbox', { name: '搜索会话' }).waitFor();
       await ownerPage.getByRole('button', { name: /Alpha Public Demo/ }).click();
       await ownerPage.getByTestId('thread-title').getByText('Alpha Public Demo').waitFor();
+      await ownerPage
+        .getByTestId('thread-alert')
+        .locator('[data-activity="waiting-input"]')
+        .waitFor();
 
+      await openSessionMenu(ownerPage);
       await ownerPage.getByRole('button', { name: '分享会话' }).click();
       await ownerPage.getByRole('dialog', { name: '分享当前会话' }).waitFor();
       await ownerPage.getByLabel('访问密码（至少 6 位）').fill('share-pass-2026');
@@ -449,6 +465,11 @@ test(
       await guestPage.getByText('Alpha 核心方案已完成，仅对外展示本会话结论。').waitFor();
       await guestPage.getByTestId('share-mode-tag').getByText('只读分享').waitFor();
       await guestPage.getByTestId('read-only').waitFor();
+      await guestPage.getByLabel('对话目录', { exact: true }).first().click();
+      const directory = guestPage.getByRole('navigation', { name: '对话目录' });
+      assert.equal(await directory.evaluate((el) => getComputedStyle(el).position), 'absolute');
+      await directory.getByText('请总结 Alpha 的核心方案').click();
+      await directory.waitFor({ state: 'hidden' });
 
       // Confirm total UI isolation: no sidebar, no nav rail, no Beta session leakage.
       assert.equal(await guestPage.getByRole('searchbox', { name: '搜索会话' }).count(), 0);

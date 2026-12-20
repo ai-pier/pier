@@ -23,8 +23,14 @@ import { Composer } from './Composer.tsx';
 import type { CreatedSessionHandoff } from './NewSession.tsx';
 import { SessionCards } from './SessionCards.tsx';
 import { useLocale } from './i18n.tsx';
+import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
+import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
-import { isSessionAttentionDismissed, type ThemeMode } from './orchestration.ts';
+import {
+  isAttentionSession,
+  isSessionAttentionDismissed,
+  type ThemeMode,
+} from './orchestration.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
 
 function SubmissionHandoff({
@@ -177,6 +183,19 @@ export function SessionThreadPane({
     [current, page, live.data],
   );
   const plugins = usePlugins();
+  const pane = useRef<HTMLElement>(null);
+  const mobile = useMobileViewport();
+  const attentionCount = useMemo(() => {
+    if (!mobile || !onOpenSidebar) return 0;
+    const { attention } = plugins.partition(catalogSessions);
+    return catalogSessions.reduce(
+      (count, item) =>
+        item.id !== selected && (isAttentionSession(item, dismissals) || attention.has(item.id))
+          ? count + 1
+          : count,
+      0,
+    );
+  }, [catalogSessions, dismissals, selected, plugins, onOpenSidebar, mobile]);
   const prompts = useMemo(
     () => (page ? userPrompts(page.messages, plugins.transform) : []),
     [page?.messages, plugins],
@@ -235,6 +254,7 @@ export function SessionThreadPane({
 
   return (
     <main
+      ref={pane}
       className="thread"
       aria-label={ariaLabel || '当前会话'}
       onFocusCapture={onActivatePane}
@@ -254,6 +274,9 @@ export function SessionThreadPane({
         providerLabels={providerLabels}
         attentionDismissed={session ? isSessionAttentionDismissed(session, dismissals) : false}
         onDismissAttention={onDismissAttention ? (s) => onDismissAttention([s]) : undefined}
+        attentionCount={attentionCount}
+        onJumpToPending={() => jumpToPending(pane.current)}
+        onManageProviders={onManageProviders}
         onJump={jumpTo}
         showDevice={catalogSessions.some((item) => item.device)}
         onShare={onShare}
