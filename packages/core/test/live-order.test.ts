@@ -130,15 +130,89 @@ test('reconnect cannot regress a projection or reactivate a terminal turn', () =
 test('a later observer can establish a missing boundary without preserving the old position', () => {
   const before = [prompt('first'), prompt('second'), prompt('third')];
   const observed = projectLiveMessages(before, [{ ...preview, inputId: undefined }]);
-  assert.equal(observed.at(-1)?.id, preview.id);
+  assert.deepEqual(observed, before);
   const anchored = projectLiveMessages(observed, [preview]);
   assert.deepEqual(
     anchored.map((m) => m.id),
     ['first', 'second', preview.id, 'third'],
   );
-  const stale = projectLiveMessages([before[0], observed.at(-1)!], [preview]);
+  const stale = projectLiveMessages([before[0], anchored[2]], [preview]);
   assert.deepEqual(
     stale.map((m) => m.id),
     ['first'],
   );
+});
+
+test('late unbound stream is kept apart until the ordered snapshot proves its input', () => {
+  const late = { ...preview, inputId: undefined, provisionalFrom: 'mid-message' as const };
+  const history = [prompt('first'), prompt('second'), photo('l'), photo('r'), prompt('third')];
+  const detail: Detail = {
+    session: {
+      id: 'cold',
+      nativeId: 'cold',
+      agent: 'fixture',
+      title: 'fixture',
+      cwd: '/sample',
+      activity: { state: 'running' },
+      updatedAt: preview.at,
+    },
+    acceptsImages: true,
+    access: { mode: 'reply' },
+    messages: history,
+    liveVersion: { epoch: 'new', sequence: 1 },
+    turns: [{ id: 't', status: 'running', liveInputs: [] }],
+  };
+  const live = { sessionId: 'cold', version: { epoch: 'new', sequence: 2 }, messages: [late] };
+  const unbound = applyLiveConversation(detail, live);
+  assert.deepEqual(unbound.messages, history);
+  assert.deepEqual(unbound.pendingOutputs, [late]);
+  const ahead = applyLiveConversation(unbound, {
+    ...live,
+    version: { epoch: 'new', sequence: 3 },
+    messages: [],
+  });
+  assert.deepEqual(ahead.pendingOutputs, [late]);
+  const other = { ...late, sourceMessageId: 'b', id: 'live:t:b', text: 'later' };
+  const reordered = applyLiveConversation(
+    {
+      ...detail,
+      turns: [
+        {
+          id: 't',
+          status: 'running',
+          liveInputs: [
+            { itemId: 'a', inputId: 'second' },
+            { itemId: 'b', inputId: 'second' },
+          ],
+        },
+      ],
+    },
+    { ...live, messages: [other, late] },
+  );
+  assert.deepEqual(
+    reordered.messages.map((m) => m.id),
+    ['first', 'second', 'l', 'r', late.id, other.id, 'third'],
+  );
+  assert.deepEqual(applyLiveConversation({ ...detail, messages: [history[0]] }, live).messages, [
+    history[0],
+  ]);
+  const liveInputs = [{ itemId: 'a', inputId: 'second' }];
+  const resolved = applyLiveConversation(
+    { ...detail, turns: [{ id: 't', status: 'running', liveInputs }] },
+    live,
+  );
+  assert.deepEqual(
+    resolved.messages.map((m) => m.id),
+    ['first', 'second', 'l', 'r', preview.id, 'third'],
+  );
+  assert.equal(resolved.pendingOutputs, undefined);
+  const conflict = applyLiveConversation(resolved, {
+    ...live,
+    version: { epoch: 'new', sequence: 3 },
+    messages: [{ ...late, inputId: 'third' }],
+  });
+  assert.deepEqual(conflict.messages, history);
+  assert.equal(conflict.pendingOutputs?.[0].id, preview.id);
+  const legacy = projectLiveMessages([history[1], history[2], history[3]], [late]);
+  assert.equal(legacy.at(-1)?.id, preview.id);
 });

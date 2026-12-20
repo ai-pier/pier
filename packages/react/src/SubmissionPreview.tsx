@@ -12,6 +12,8 @@ export interface SubmissionPreviewProps {
   onPreviewSession?: (sessionId: string) => void;
   onOpenMention?: (mention: ParsedSessionMention) => void;
   accepted?: boolean;
+  unlinked?: boolean;
+  onRemoveCopy?: () => void;
 }
 
 /** A locally submitted message, kept separate from the source's authoritative history. */
@@ -24,6 +26,8 @@ export function SubmissionPreview({
   onPreviewSession,
   onOpenMention,
   accepted,
+  unlinked,
+  onRemoveCopy,
 }: SubmissionPreviewProps) {
   return (
     <div data-pier-ui="" className="flow-submission-preview" data-testid="submission-preview">
@@ -35,7 +39,16 @@ export function SubmissionPreview({
         onOpenMention={onOpenMention}
       />
       <div className="flow-submission-status" role="status">
-        {accepted ? '已发送，正在同步会话记录' : '正在提交，等待原生会话确认'}
+        {unlinked
+          ? '已发送，回执未能关联原生消息'
+          : accepted
+            ? '已发送，正在同步会话记录'
+            : '正在提交，等待原生会话确认'}
+        {onRemoveCopy && (
+          <button type="button" onClick={onRemoveCopy}>
+            移除本地副本
+          </button>
+        )}
       </div>
     </div>
   );

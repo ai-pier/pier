@@ -7,7 +7,7 @@ import type {
   PierEvent,
   Session,
 } from '@ai-pier/core';
-import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
+import { canonicalMessage, projectLiveTranscript } from '@ai-pier/core/live';
 import {
   buildLiveRows,
   evaluateNativeTextUpdate,
@@ -462,7 +462,10 @@ export abstract class PostgresEventLiveStorage {
     return {
       ...detail,
       liveVersion: live.version,
-      messages: projectLiveMessages(detail.messages, live.messages),
+      ...projectLiveTranscript(
+        detail,
+        live.messages.map(({ item, ...message }) => message),
+      ),
     };
   }
 }

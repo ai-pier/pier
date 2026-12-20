@@ -470,6 +470,17 @@
   }
 }
 
+:where([data-pier-ui]) .flow-unlinked {
+  margin: 16px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+:where([data-pier-ui]) .flow-unlinked summary {
+  cursor: pointer;
+}
+:where([data-pier-ui]) .flow-unlinked p {
+  white-space: pre-wrap;
+}
 :where([data-pier-ui]).flow-submission-preview {
   margin-top: 32px;
 }

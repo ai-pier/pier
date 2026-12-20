@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -58,6 +58,9 @@ test(
     ];
     let publish!: (change: NativeChange) => void;
     const requests: string[] = [];
+    const liveInputs: { itemId: string; inputId: string }[] = [];
+    const evidence = process.env.PIER_SCREENSHOT_DIR;
+    if (evidence) await mkdir(evidence, { recursive: true });
     const adapter: Adapter = {
       agent: 'codex',
       supportsImageInput: true,
@@ -77,7 +80,9 @@ test(
           session,
           messages: messages.slice(),
           steerableTurnId: turnId,
-          turns: [{ id: turnId, status: 'running', startedAt: time(0) }],
+          turns: [
+            { id: turnId, status: 'running', startedAt: time(0), liveInputs: liveInputs.slice() },
+          ],
           access: { mode: 'reply' },
         };
       },
@@ -92,7 +97,9 @@ test(
         assert.deepEqual(context.delivery, { mode: 'steer', turnId });
         assert.ok(context.requestId);
         requests.push(context.requestId);
-        return { nativeId, turnId, clientMessageId: context.requestId };
+        return requests.length === 1
+          ? { nativeId, turnId, clientMessageId: context.requestId }
+          : { nativeId, turnId };
       },
     };
     const journal = new SendJournal(state);
@@ -118,14 +125,17 @@ test(
     await page.getByTestId('session-row').filter({ hasText: session.title }).click();
     const thread = page.getByTestId('transcript');
     await thread.getByText('第一条进度').waitFor();
-    await page.getByTestId('reply-input').fill(text);
-    await page
-      .getByLabel('选择回复图片')
-      .setInputFiles(
-        ['one.png', 'two.png'].map((name) => ({ name, mimeType: 'image/png', buffer: png })),
-      );
-    await page.getByAltText('two.png').waitFor();
-    await page.getByTestId('send').click();
+    async function sendPhotos() {
+      await page.getByTestId('reply-input').fill(text);
+      await page
+        .getByLabel('选择回复图片')
+        .setInputFiles(
+          ['one.png', 'two.png'].map((name) => ({ name, mimeType: 'image/png', buffer: png })),
+        );
+      await page.getByAltText('two.png').waitFor();
+      await page.getByTestId('send').click();
+    }
+    await sendPhotos();
     await thread.getByText('已发送，正在同步会话记录').waitFor();
     const [inputId] = requests;
     assert.ok(inputId);
@@ -156,6 +166,40 @@ test(
         ),
     );
     assert.equal(await thread.getByText('新的回答').count(), 0);
+    const pending = thread.locator('.flow-unlinked');
+    const preview = thread.getByTestId('submission-preview');
+    await pending.getByText('已收到 1 条输出，待原生记录确认顺序').waitFor();
+    await pending.locator('summary').click();
+    await pending.getByText('新的回答').waitFor();
+    assert.equal(await thread.locator('.flow-exchange').getByText('新的回答').count(), 0);
+    await pending.locator('summary').click();
+    async function capture(name: string, theme: string, width: number) {
+      if (evidence)
+        await page.screenshot({
+          path: join(evidence, name + '-' + theme + '-' + width + '.png'),
+          animations: 'disabled',
+        });
+    }
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((value) => localStorage.setItem('ai-pier.theme', value), theme);
+      await page.reload();
+      await page.locator('html[data-theme="' + theme + '"]').waitFor();
+      for (const width of [360, 390, 1440]) {
+        await page.setViewportSize({ width, height: 850 });
+        await preview.getByText('已发送，正在同步会话记录').waitFor();
+        await pending.waitFor();
+        await preview.getByAltText('two.png').waitFor();
+        const photos = preview.locator('img');
+        assert.equal(await photos.count(), 2);
+        await photos.evaluateAll((nodes) =>
+          Promise.all(nodes.map((node) => (node as HTMLImageElement).decode())),
+        );
+        assert.equal(await thread.getByText('新的回答').count(), 0);
+        await preview.scrollIntoViewIfNeeded();
+        await preview.locator('.flow-user').hover();
+        await capture('pending', theme, width);
+      }
+    }
     const input: Message = {
       id: 'second',
       sourceMessageId: inputId,
@@ -165,6 +209,14 @@ test(
       at: time(100),
     };
     messages.push(input);
+    publish({ nativeId, scope: 'messages', changedTurn: turnId });
+    const partial = thread.getByTestId('submission-attachments');
+    await partial.getByAltText('two.png').waitFor();
+    assert.equal(await partial.locator('img').count(), 2);
+    assert.equal(await preview.count(), 0);
+    await page.reload();
+    await partial.getByAltText('one.png').waitFor();
+    assert.equal(await partial.locator('img').count(), 2);
     for (const key of ['a', 'b'])
       messages.push({
         ...input,
@@ -180,6 +232,8 @@ test(
     publish({ nativeId, scope: 'messages', changedTurn: turnId });
     const group = thread.locator('[data-exchange="second"]');
     await group.getByText('输出尚待原生记录确认').waitFor();
+    await partial.waitFor({ state: 'detached' });
+    await pending.waitFor({ state: 'detached' });
     await thread.getByTestId('submission-preview').waitFor({ state: 'detached' });
     assert.equal(await group.locator('.flow-user img').count(), 2);
     await page.reload();
@@ -237,9 +291,94 @@ test(
         assert.equal(await thread.getByText('本段用时 59s').count(), 1);
         assert.equal(await page.locator('[data-running-bar]').getByText('本轮用时').count(), 1);
         assert.equal(await thread.getByTestId('submission-preview').count(), 0);
+        assert.equal(
+          await page.evaluate(
+            () =>
+              Object.keys(sessionStorage).filter((k) => k.startsWith('ai-pier.draft.sent:')).length,
+          ),
+          0,
+        );
+        await thread.evaluate((el) => el.scrollTo({ top: el.scrollHeight, behavior: 'instant' }));
+        const bubble = await group.locator('.flow-user').boundingBox();
+        assert.ok(bubble);
+        await page.mouse.move(bubble.x + bubble.width / 2, bubble.y + bubble.height / 2);
+        const inView = await group.getByText('新的回答').evaluate((el) => {
+          const frame = el.closest('[data-testid="transcript"]')!.getBoundingClientRect(),
+            answer = el.getBoundingClientRect();
+          return answer.top >= frame.top && answer.bottom <= frame.bottom;
+        });
+        await capture('confirmed', theme, width);
+        assert.equal(inView, true);
       }
     }
-    assert.deepEqual(errors, []);
+    // A later observer only saw a fragment from the earlier exchange.
+    const earlier = thread.locator('[data-exchange="original"]');
+    const oldOutput = '迟到的首段输出';
+    publish({
+      nativeId,
+      scope: 'messages',
+      liveText: { turnId, itemId: 'old', observerId: 'late', fromStart: false, text: oldOutput },
+    });
+    await pending.waitFor();
+    assert.equal(await group.getByText(oldOutput).count(), 0);
+    await page.reload();
+    await pending.waitFor();
+    await group.getByText('新的回答').waitFor();
+    assert.equal(await group.getByText(oldOutput).count(), 0);
+    liveInputs.push({ itemId: 'old', inputId: 'original' });
+    publish({ nativeId, scope: 'messages', changedTurn: turnId });
+    await earlier.getByText(oldOutput).waitFor();
+    assert.equal(await group.getByText(oldOutput).count(), 0);
+    assert.equal(await pending.count(), 0);
+    messages.splice(messages.indexOf(input), 0, {
+      id: 'old-answer',
+      sourceMessageId: 'old',
+      turnId,
+      role: 'assistant',
+      text: oldOutput,
+      phase: 'commentary',
+    });
+    publish({ nativeId, scope: 'messages', changedTurn: turnId });
+    await earlier.locator('[data-message-id="old-answer"]').waitFor();
+    assert.equal(await thread.getByText(oldOutput).count(), 1);
     assert.equal(requests.length, 1);
+    // An old device acknowledges an explicit steer only by its existing turn.
+    // Even identical text and file count cannot take ownership of these photos.
+    await sendPhotos();
+    await preview.getByText('已发送，回执未能关联原生消息').waitFor();
+    const nextId = requests[1];
+    assert.ok(nextId && nextId !== inputId);
+    assert.equal(journal.operation(nextId).state, 'completed');
+    await page.reload();
+    await preview.getByText('已发送，回执未能关联原生消息').waitFor();
+    await preview.getByAltText('two.png').waitFor();
+    assert.equal(await preview.locator('img').count(), 2);
+    assert.equal(await group.locator('img[data-image-source="local"]').count(), 0);
+    const nextInput = { ...input, id: 'third', sourceMessageId: nextId };
+    messages.push(nextInput);
+    for (const key of ['c', 'd'])
+      messages.push({
+        ...nextInput,
+        id: 'photo-' + key,
+        text: key,
+        presentation: {
+          kind: 'attachment',
+          imageSource: 'input',
+          name: key,
+          imageKey: key.repeat(64),
+        },
+      });
+    publish({ nativeId, scope: 'messages', changedTurn: turnId });
+    const third = thread.locator('[data-exchange="third"]');
+    await third.locator('img[data-image-source="native"]').nth(1).waitFor();
+    await preview.waitFor({ state: 'detached' });
+    await page.reload();
+    await third.locator('img[data-image-source="native"]').nth(1).waitFor();
+    assert.equal(await preview.count(), 0);
+    assert.equal(await thread.getByText('新的回答').count(), 1);
+    assert.equal(await group.getByText('新的回答').count(), 1);
+    assert.equal(await third.getByText('新的回答').count(), 0);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(errors, []);
   },
 );

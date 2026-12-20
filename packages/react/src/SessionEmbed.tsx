@@ -373,6 +373,7 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
                 agent={detail.session.agent}
                 messages={projectedMessages}
                 turns={projectedTurns}
+                pendingOutputs={detail.pendingOutputs}
                 active={isRunning}
                 client={client}
                 toolBodyLoader={client}

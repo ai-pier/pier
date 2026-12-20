@@ -21,7 +21,7 @@ import type {
   SessionList,
 } from '@ai-pier/core';
 import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
-import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
+import { canonicalMessage, projectLiveTranscript } from '@ai-pier/core/live';
 import {
   buildLiveRows,
   buildPluginEventBody,
@@ -618,7 +618,10 @@ export class EventStore {
     return {
       ...detail,
       liveVersion: live.version,
-      messages: projectLiveMessages(detail.messages, live.messages),
+      ...projectLiveTranscript(
+        detail,
+        live.messages.map(({ item, ...message }) => message),
+      ),
     };
   }
   private transaction<T>(work: () => T, write = true): T {

@@ -1,6 +1,7 @@
-import { createContext, useContext, type ReactNode, memo, useMemo } from 'react';
+import { useState, createContext, useContext, type ReactNode, memo, useMemo } from 'react';
 import type {
   Agent,
+  LiveMessage,
   Message,
   ParsedSessionMention,
   Presentation,
@@ -122,9 +123,16 @@ function Attachments({ items }: { items: readonly Message[] }) {
   for (const m of items) {
     if (m.presentation?.kind !== 'attachment') continue;
     const img = image(m);
-    if (img && client)
-      media.set(img.imageKey, { ...img, preview: imagePreviews?.get(img.imageKey) });
-    else files.push(m);
+    if (img && client) {
+      const preview = imagePreviews?.get(img.imageKey);
+      media.set(img.imageKey, {
+        ...img,
+        preview:
+          preview?.sourceMessageId && preview.sourceMessageId !== m.sourceMessageId
+            ? undefined
+            : preview,
+      });
+    } else files.push(m);
   }
   const preset = (
     <>
@@ -357,7 +365,26 @@ function Exchange() {
   );
 }
 
+function UnlinkedOutputs({ outputs }: { outputs: readonly LiveMessage[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="flow-unlinked" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        <span role="status">已收到 {outputs.length} 条输出，待原生记录确认顺序</span>
+      </summary>
+      {open &&
+        outputs.map((output) => (
+          <div key={output.id}>
+            {output.streamInterrupted && <small>流已中断</small>}
+            <p>{output.text}</p>
+          </div>
+        ))}
+    </details>
+  );
+}
+
 export interface MessageFlowProps {
+  pendingOutputs?: readonly LiveMessage[];
   messages: readonly Message[];
   /** Optional host styling hook for this transcript. */
   className?: string;
@@ -386,6 +413,7 @@ export interface MessageFlowProps {
 }
 export function MessageFlow({
   messages,
+  pendingOutputs,
   className,
   start = 0,
   agent,
@@ -432,6 +460,9 @@ export function MessageFlow({
                 <Exchange />
               </Scope.Provider>
             ))}
+            {!!pendingOutputs?.length && (
+              <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
+            )}
           </div>
         </CardHistory>
       </FileLinkHandler.Provider>

@@ -34,6 +34,7 @@ test(
   'two devices pair, aggregate, route and retain the original node operation across hub restart',
   { timeout: 60000 },
   async (t) => {
+    let delayedRequestId: string | undefined;
     const delayedInput = 'receipt before history';
     const delayedTurnId = 'remote-acknowledged-turn';
     const imageKey = 'c'.repeat(64);
@@ -178,6 +179,9 @@ test(
           sends++;
           if (text === delayedInput) {
             assert.equal(_images?.length, 1);
+            assert.ok(context?.requestId);
+            assert.equal(context.delivery, undefined);
+            delayedRequestId = context.requestId;
             return { nativeId, turnId: delayedTurnId };
           }
           if (text === 'held remote') {
@@ -596,6 +600,20 @@ test(
     const acknowledgedSend = hubPage.waitForResponse(
       (r) => r.request().method() === 'POST' && r.url().endsWith('/messages'),
     );
+    const copies = transcript.getByTestId('unlinked-copies');
+    await copies.getByText('2 条已发送记录缺少消息标识，查看本地副本').waitFor();
+    await copies.locator('summary').click();
+    await copies.locator('p').nth(1).waitFor();
+    assert.deepEqual(
+      await copies
+        .locator('p')
+        .allTextContents()
+        .then((texts) => texts.sort()),
+      ['held remote', 'hello remote'],
+    );
+    await copies.getByRole('button', { name: '移除本地副本' }).first().click();
+    await copies.getByText('1 条已发送记录缺少消息标识，查看本地副本').waitFor();
+    await copies.locator('summary').click();
     const preview = transcript.getByTestId('submission-preview');
     await hubPage.getByTestId('reply-input').fill(delayedInput);
     await hubPage.getByLabel('选择回复图片').setInputFiles(photo);
@@ -631,7 +649,7 @@ test(
     }, photo.name);
     await hubPage.getByTestId('send').click();
     assert.equal((await (await acknowledgedSend).json()).turnId, delayedTurnId);
-    await preview.getByText('已发送，正在同步会话记录').waitFor();
+    await preview.getByText('已发送，回执未能关联原生消息').waitFor();
     assert.equal(await transcript.getByText(delayedInput, { exact: true }).count(), 1);
     assert.equal(await preview.getByAltText(photo.name).getAttribute('src'), localSrc);
     assert.ok(
@@ -639,18 +657,44 @@ test(
         (message) => message.turnId === delayedTurnId,
       ),
     );
+    // A cold cache had not seen this turn. Its opening input predates the implicit steer.
+    remoteMessages.push(
+      {
+        id: 'earlier',
+        sourceMessageId: 'unrelated',
+        role: 'user',
+        turnId: delayedTurnId,
+        text: 'earlier prompt',
+      },
+      {
+        id: 'earlier-image',
+        sourceMessageId: 'unrelated',
+        role: 'user',
+        turnId: delayedTurnId,
+        text: 'old.png',
+        presentation: { kind: 'attachment', imageSource: 'input', name: 'old.png' },
+      },
+    );
+    changes.get('Laptop')!({ nativeId, scope: 'messages' });
+    const earlier = transcript.locator('[data-message-id="earlier"]');
+    await earlier.waitFor();
+    assert.equal(await earlier.locator('img[data-image-source="local"]').count(), 0);
+    assert.equal(await preview.count(), 1);
+    assert.equal(await preview.getByAltText(photo.name).getAttribute('src'), localSrc);
+    assert.ok(delayedRequestId);
+    assert.notEqual(delayedRequestId, 'unrelated');
     const thumbnailRequest = hubPage.waitForRequest((r) => r.url().includes('/images/' + imageKey));
     remoteMessages.push(
       {
         id: 'native-input',
-        sourceMessageId: 'native-input',
+        sourceMessageId: delayedRequestId,
         role: 'user',
         turnId: delayedTurnId,
         text: delayedInput,
       },
       {
         id: 'native-input-photo',
-        sourceMessageId: 'native-input',
+        sourceMessageId: delayedRequestId,
         role: 'user',
         turnId: delayedTurnId,
         text: photo.name,

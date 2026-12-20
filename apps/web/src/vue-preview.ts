@@ -321,12 +321,13 @@ const Session = defineComponent({
                                   ],
                         )
                       : null,
-                    data.messages.length
+                    data.messages.length || data.pendingOutputs?.length
                       ? h(MessageFlow, {
                           sessionId: session.id,
                           agent: session.agent,
                           messages: data.messages,
                           turns: data.turns,
+                          pendingOutputs: data.pendingOutputs,
                           active: !deviceOffline && session.activity.state === 'running',
                           hideClock: !deviceOffline && session.activity.state === 'running',
                           client: api,

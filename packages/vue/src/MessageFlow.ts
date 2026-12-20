@@ -77,6 +77,7 @@ export const MessageFlow = defineComponent({
     hideClock: Boolean,
     htmlRuntimeAssets: String,
     turns: Array as PropType<MessageFlowProps['turns']>,
+    pendingOutputs: Array as PropType<MessageFlowProps['pendingOutputs']>,
     client: Object as PropType<MessageFlowProps['client']>,
     toolBodyLoader: Object as PropType<MessageFlowProps['toolBodyLoader']>,
     onPreviewSession: Function as PropType<MessageFlowProps['onPreviewSession']>,
@@ -128,6 +129,7 @@ export const MessageFlow = defineComponent({
         onOpenFile: props.onOpenFile,
         messages: messages.value,
         turns: turns.value,
+        pendingOutputs: props.pendingOutputs,
         renderers,
       } satisfies ReactMessageFlowProps);
     };

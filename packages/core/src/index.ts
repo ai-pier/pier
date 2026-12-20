@@ -195,6 +195,8 @@ export interface Session extends NativeSession {
   agentLabel?: string;
 }
 export interface TurnSummary {
+  /** Present for input-scoped streams. Only ordered native item identities prove a binding. */
+  liveInputs?: { itemId: string; inputId: string }[];
   id: string;
   status: StepStatus | 'incomplete';
   /** Source-provided revision of the transcript before this turn, when the source can verify it. */
