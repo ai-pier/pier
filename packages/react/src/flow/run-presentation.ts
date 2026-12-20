@@ -26,14 +26,18 @@ export function runningBarPresentation(
       return { state: 'awaiting-reply' as const, label: '等待 Agent 回复…', start: pendingSince };
     return undefined;
   }
-  const since =
-    (focus ? activity.focus?.since : undefined) ??
-    turns?.findLast((turn) => turn.status === 'running')?.startedAt ??
-    activity.since;
+  const turnStart = turns?.findLast((turn) => turn.status === 'running')?.startedAt;
+  const since = (focus ? activity.focus?.since : undefined) ?? turnStart ?? activity.since;
   const start = since ? Date.parse(since) : NaN;
   return {
     state,
-    label: focus || runningLabels[state],
+    label:
+      focus ||
+      (state === 'running' && turnStart && Number.isFinite(start)
+        ? isEnglishDocument()
+          ? 'Turn elapsed'
+          : '本轮用时'
+        : runningLabels[state]),
     start: Number.isFinite(start) ? start : undefined,
   };
 }
@@ -42,6 +46,10 @@ function isEnglishDocument() {
   return (
     typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('en')
   );
+}
+
+export function sectionDuration(duration: number) {
+  return (isEnglishDocument() ? 'Section time ' : '本段用时 ') + elapsed(duration);
 }
 
 export function workDisclosureLabel(live: boolean, duration?: number, heading?: string) {

@@ -32,6 +32,7 @@ type LiveItemRow = {
   turn: string;
   item: string;
   observer: string;
+  input_id: string | null;
   from_start: boolean;
   text: string;
   at: string;
@@ -43,6 +44,7 @@ function mapLiveItem(row: LiveItemRow): StoredLiveItem {
     turn: row.turn,
     item: row.item,
     observer: row.observer,
+    inputId: row.input_id ?? undefined,
     fromStart: Boolean(row.from_start),
     text: row.text,
     at: row.at,
@@ -213,14 +215,14 @@ export abstract class PostgresEventLiveStorage {
       );
       const sequence = Number(seqRes.rows[0]?.sequence ?? 0);
       const itemRes = await tx.query<LiveItemRow>(
-        `SELECT turn, item, observer, from_start, text, at, phase
+        `SELECT turn, item, observer, from_start, text, at, phase, input_id
            FROM ${this.tables.liveItems}
           WHERE session = $1
           ORDER BY seq ASC`,
         [id],
       );
       const subRes = await tx.query<StoredLiveSubmission>(
-        `SELECT request, message, source, text, at
+        `SELECT request, message, source, text, at, interrupted
            FROM ${this.tables.liveMessages}
           WHERE session = $1
           ORDER BY seq ASC`,
@@ -282,10 +284,11 @@ export abstract class PostgresEventLiveStorage {
     return this.txWithNotifications(async (tx, batch) => {
       if (cursor && !(await this.advanceCursor(tx, cursor.epoch, cursor.seq))) return false;
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
-        await tx.query(
-          `UPDATE ${this.tables.liveMessages} SET interrupted = TRUE WHERE session = $1 AND request = $2`,
+        const stopped = await tx.query(
+          `UPDATE ${this.tables.liveMessages} SET interrupted = TRUE WHERE session = $1 AND request = $2 AND interrupted = FALSE AND source IS NULL`,
           [session.id, request],
         );
+        if (stopped.rowCount) await this.advanceLiveInTx(tx, session.id);
         if (update.type === 'turnFailed') {
           await this.emitInTx(
             tx,
@@ -361,24 +364,26 @@ export abstract class PostgresEventLiveStorage {
 
   async nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
-      const { turnId, itemId, observerId, text, fromStart, phase } = sample;
+      const { turnId, itemId, observerId, fromStart, phase } = sample;
       const prevRes = await tx.query<LiveItemRow>(
-        `SELECT turn, item, observer, from_start, text, at, phase
+        `SELECT turn, item, observer, from_start, text, at, phase, input_id
            FROM ${this.tables.liveItems}
           WHERE session = $1 AND turn = $2 AND item = $3
           FOR UPDATE`,
         [session.id, turnId, itemId],
       );
       const previous = prevRes.rows[0] ? mapLiveItem(prevRes.rows[0]) : undefined;
-      if (evaluateNativeTextUpdate(previous, sample) === 'skip') return;
+      const text = evaluateNativeTextUpdate(previous, sample);
+      if (text === undefined) return;
       await tx.query(
         `INSERT INTO ${this.tables.liveItems}
-           (session, turn, item, observer, from_start, text, at, phase)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           (session, turn, item, observer, from_start, text, at, phase, input_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (session, turn, item) DO UPDATE SET
            observer = EXCLUDED.observer,
            from_start = EXCLUDED.from_start,
            text = EXCLUDED.text,
+           input_id = COALESCE(EXCLUDED.input_id, ${this.tables.liveItems}.input_id),
            phase = COALESCE(EXCLUDED.phase, ${this.tables.liveItems}.phase)`,
         [
           session.id,
@@ -389,6 +394,7 @@ export abstract class PostgresEventLiveStorage {
           text,
           previous?.at ?? new Date().toISOString(),
           phase ?? null,
+          sample.inputId ?? null,
         ],
       );
       await this.advanceLiveInTx(tx, session.id);
@@ -396,7 +402,13 @@ export abstract class PostgresEventLiveStorage {
         tx,
         batch,
         session,
-        { type: 'message.delta', turnId, itemId, messageId: `live:${turnId}:${itemId}` },
+        {
+          type: 'message.delta',
+          turnId,
+          itemId,
+          messageId: `live:${turnId}:${itemId}`,
+          ...(sample.inputId && !previous?.inputId && { inputId: sample.inputId }),
+        },
         'native',
       );
     });

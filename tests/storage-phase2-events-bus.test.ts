@@ -360,15 +360,33 @@ async function runEventStorageContract(
     const overlaid = await events.overlay(makeDetail(s1Running, 2, 'running'));
     assert.ok(overlaid.liveVersion && overlaid.liveVersion.sequence > 0);
 
-    // Native live text
+    // The observer that saw the input may publish a shorter prefix later.
     await events.nativeText(scope, {
       turnId: 'turn-live',
       itemId: 'item-live',
-      observerId: 'obs-1',
+      observerId: 'obs-0',
       fromStart: true,
       text: 'Streaming native reply',
     });
+    const cursorBeforeLink = (await events.bounds()).last;
+    await events.nativeText(scope, {
+      turnId: 'turn-live',
+      itemId: 'item-live',
+      inputId: 'input-live',
+      observerId: 'obs-1',
+      fromStart: true,
+      text: 'Streaming',
+    });
+    const linked = (await events.replay(cursorBeforeLink)).rows.filter(
+      (r) => r.event.inputId === 'input-live',
+    );
+    assert.equal(linked.length, 1);
+    assert.equal(linked[0].event.type, 'message.delta');
     const liveAfterNative = await events.readLive('codex.s1');
+    assert.equal(
+      liveAfterNative.messages.find((m) => m.sourceMessageId === 'item-live')?.inputId,
+      'input-live',
+    );
     assert.equal(
       liveAfterNative.messages.some((m) => m.text === 'Streaming native reply'),
       true,
@@ -512,6 +530,69 @@ async function runEventStorageContract(
         afterReplay.rows.some((r) => r.event.type === 'plugin.matters.delegation.completed'),
       );
       assert.equal(await reopened.events.known('codex.s1'), true);
+      const cold = reopened.events;
+      const snapshot = await cold.readLive(scope.id);
+      const sample = snapshot.messages.find((m) => m.sourceMessageId === 'item-live');
+      assert.equal(sample?.inputId, 'input-live');
+      const prior = makeDetail(s1Running, 2, 'running');
+      prior.messages.push({
+        id: 'prior',
+        turnId: 'turn-live',
+        sourceMessageId: 'prior',
+        role: 'user',
+        text: 'same',
+      });
+      assert.equal((await cold.overlay(prior)).messages.length, 3);
+      prior.messages.push({
+        id: 'input',
+        turnId: 'turn-live',
+        sourceMessageId: 'input-live',
+        role: 'user',
+        text: 'same',
+      });
+      assert.equal((await cold.overlay(prior)).messages.at(-1)?.id, sample.id);
+      const update = {
+        turnId: 'turn-live',
+        itemId: 'item-live',
+        observerId: 'obs-2',
+        fromStart: true,
+        text: 'Streaming native reply continued',
+      };
+      await cold.nativeText(scope, update);
+      await cold.nativeText(scope, { ...update, text: 'Streaming' });
+      const after = await cold.readLive(scope.id);
+      assert.equal(after.version.sequence, snapshot.version.sequence + 1);
+      assert.equal(after.messages.find((m) => m.id === sample.id)?.inputId, 'input-live');
+      prior.messages.push({
+        id: 'answer',
+        turnId: 'turn-live',
+        sourceMessageId: 'item-live',
+        role: 'assistant',
+        text: 'confirmed',
+      });
+      assert.equal((await cold.overlay(prior)).messages.at(-1)?.id, 'answer');
+      assert.equal(
+        (await cold.readLive(scope.id)).messages.some((m) => m.id === sample.id),
+        false,
+      );
+      for (const terminal of [
+        { type: 'interrupted' },
+        { type: 'turnFailed', turnId: 'failed-turn' },
+      ] as const) {
+        const request = randomUUID();
+        await cold.stream(scope, request, {
+          type: 'start',
+          messageId: 'partial',
+          text: 'partial output',
+        });
+        const before = await cold.readLive(scope.id);
+        await cold.stream(scope, request, terminal);
+        const ended = await cold.readLive(scope.id);
+        assert.equal(ended.version.sequence, before.version.sequence + 1);
+        const partial = ended.messages.find((m) => m.turnId === request);
+        assert.equal(partial?.streamInterrupted, true);
+        assert.equal(partial?.text, 'partial output');
+      }
     } finally {
       await reopened.close();
     }

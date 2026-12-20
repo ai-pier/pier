@@ -13,7 +13,6 @@ import type {
   HistoryObservationRequest,
   Message,
   LiveConversation,
-  LiveMessage,
   NativeLiveText,
   NativeTransition,
   NativeStreamUpdate,
@@ -24,6 +23,7 @@ import type {
 import { normalizeSourceIssueSeverity, waitingSignature } from '@ai-pier/core';
 import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
 import {
+  buildLiveRows,
   buildPluginEventBody,
   detailCapabilitiesHash,
   evaluateNativeTextUpdate,
@@ -59,12 +59,12 @@ type LiveItem = {
   turn: string;
   item: string;
   observer: string;
+  input_id: string | null;
   from_start: number;
   text: string;
   at: string;
   phase: Message['phase'] | null;
 };
-type LiveRow = LiveMessage & { item: string };
 type ObservationWork = HistoryObservationRequest & {
   pending: { turnId: string; revision: number }[];
 };
@@ -135,6 +135,12 @@ export class EventStore {
       DROP INDEX IF EXISTS native_transitions;
       CREATE INDEX IF NOT EXISTS session_events ON events(session,id);`);
     this.transaction(() => {
+      if (
+        !this.db
+          .prepare("SELECT 1 FROM pragma_table_info('live_items') WHERE name='input_id'")
+          .get()
+      )
+        this.db.exec('ALTER TABLE live_items ADD COLUMN input_id TEXT');
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('marks') WHERE name='turn_id'").get())
         this.db.exec('ALTER TABLE marks ADD COLUMN turn_id TEXT');
       if (
@@ -318,9 +324,12 @@ export class EventStore {
       this.publicationGate?.assert(session.id);
       if (cursor && !this.advanceBrokerCursor(cursor.epoch, cursor.seq)) return false;
       if (update.type === 'interrupted' || update.type === 'turnFailed') {
-        this.db
-          .prepare('UPDATE live_messages SET interrupted=1 WHERE session=? AND request=?')
+        const stopped = this.db
+          .prepare(
+            'UPDATE live_messages SET interrupted=1 WHERE session=? AND request=? AND interrupted=0 AND source IS NULL',
+          )
           .run(session.id, request);
+        if (stopped.changes) this.advanceLive(session.id);
         if (update.type === 'turnFailed') {
           this.emit(session, { type: 'turn.failed', turnId: update.turnId }, 'native', true);
         } else {
@@ -482,34 +491,32 @@ export class EventStore {
     this.transaction(() => {
       this.publicationGate?.assert(session.id);
       if (this.publicationPolicy && !this.publicationPolicy(session.id, session.cwd)) return;
-      const { turnId, itemId, observerId, text, fromStart, phase } = sample;
+      const { turnId, itemId, observerId, fromStart, phase } = sample;
       const args = [session.id, turnId, itemId] as const;
       const previous = this.db
         .prepare('SELECT * FROM live_items WHERE session=? AND turn=? AND item=?')
         .get(...args) as LiveItem | undefined;
-      if (
-        evaluateNativeTextUpdate(
-          previous
-            ? {
-                turn: previous.turn,
-                item: previous.item,
-                observer: previous.observer,
-                fromStart: Boolean(previous.from_start),
-                text: previous.text,
-                at: previous.at,
-                phase: previous.phase,
-              }
-            : undefined,
-          sample,
-        ) === 'skip'
-      ) {
-        return;
-      }
+      const text = evaluateNativeTextUpdate(
+        previous
+          ? {
+              turn: previous.turn,
+              item: previous.item,
+              observer: previous.observer,
+              inputId: previous.input_id ?? undefined,
+              fromStart: Boolean(previous.from_start),
+              text: previous.text,
+              at: previous.at,
+              phase: previous.phase,
+            }
+          : undefined,
+        sample,
+      );
+      if (text === undefined) return;
       this.db
         .prepare(
-          `INSERT INTO live_items VALUES(?,?,?,?,?,?,?,?)
+          `INSERT INTO live_items(session,turn,item,observer,from_start,text,at,phase,input_id) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(session,turn,item) DO UPDATE SET observer=excluded.observer, from_start=excluded.from_start,
-          text=excluded.text, phase=COALESCE(excluded.phase,live_items.phase)`,
+          text=excluded.text, input_id=COALESCE(excluded.input_id,live_items.input_id), phase=COALESCE(excluded.phase,live_items.phase)`,
         )
         .run(
           ...args,
@@ -518,11 +525,18 @@ export class EventStore {
           text,
           previous?.at ?? new Date().toISOString(),
           phase ?? null,
+          sample.inputId ?? null,
         );
       this.advanceLive(session.id);
       this.emit(
         session,
-        { type: 'message.delta', turnId, itemId, messageId: `live:${turnId}:${itemId}` },
+        {
+          type: 'message.delta',
+          turnId,
+          itemId,
+          messageId: `live:${turnId}:${itemId}`,
+          ...(sample.inputId && !previous?.input_id && { inputId: sample.inputId }),
+        },
         'native',
       );
     });
@@ -546,41 +560,24 @@ export class EventStore {
         .all(id) as unknown as LiveItem[];
       const submissions = this.db
         .prepare(
-          'SELECT request,message,source,text,at FROM live_messages WHERE session=? ORDER BY rowid',
+          'SELECT request,message,source,text,at,interrupted FROM live_messages WHERE session=? ORDER BY rowid',
         )
         .all(id) as unknown as {
         request: string;
+        interrupted: number;
         message: string;
         source: string | null;
         text: string;
         at: string;
       }[];
-      const messages: LiveRow[] = [
-        ...items.map(
-          (row): LiveRow => ({
-            id: `live:${row.turn}:${row.item}`,
-            turnId: row.turn,
-            item: row.item,
-            anchor: 'turn',
-            sourceMessageId: row.item,
-            at: row.at,
-            text: row.text,
-            phase: row.phase ?? undefined,
-            ...(row.from_start ? {} : { provisionalFrom: 'mid-message' }),
-          }),
-        ),
-        ...submissions.map(
-          (row): LiveRow => ({
-            id: `live:${row.request}:${row.message}`,
-            turnId: row.request,
-            item: row.message,
-            anchor: 'submission',
-            sourceMessageId: row.source ?? undefined,
-            at: row.at,
-            text: row.text,
-          }),
-        ),
-      ];
+      const messages = buildLiveRows(
+        items.map((row) => ({
+          ...row,
+          inputId: row.input_id ?? undefined,
+          fromStart: Boolean(row.from_start),
+        })),
+        submissions,
+      );
       return { sessionId: id, version: { epoch: this.epoch, sequence }, messages };
     }, false);
   }

@@ -259,19 +259,17 @@
 :where([data-pier-ui]) .flow-exchange:last-child {
   margin-block-end: 0;
 }
-:where([data-pier-ui]) .flow-user-meta:has(time:not([data-pinned])):not(:has(button)) {
-  display: contents;
-}
-:where([data-pier-ui]) .flow-user-meta time:not([data-pinned]) {
-  position: absolute;
-  inset-inline-start: auto;
-  inset-inline-end: 100%;
-  bottom: 8px;
+:where([data-pier-ui]) .flow-user-meta time {
   white-space: nowrap;
-  opacity: 0;
+  font-variant-numeric: tabular-nums;
 }
-:where([data-pier-ui]) .flow-user:is(:hover, :focus-within) .flow-user-meta time {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  :where([data-pier-ui])
+    .flow-user:not(:hover, :focus-within)
+    .flow-user-meta
+    time:not([data-pinned]) {
+    opacity: 0;
+  }
 }
 
 :where([data-pier-ui]) .flow-card [data-tone='positive'] {

@@ -18,6 +18,7 @@ import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from './flow/Steps.
 import { UserBubble } from './flow/UserBubble.tsx';
 import { clock, selectExchanges, type Exchange as ExchangeData } from '@ai-pier/core/timeline';
 import { WorkDisclosure } from './WorkDisclosure.tsx';
+import { sectionDuration } from './flow/run-presentation.ts';
 import { WorkSteps } from './WorkSteps.tsx';
 import { webLink } from './flow/view-data.ts';
 
@@ -246,7 +247,7 @@ const Step = memo(function Step({ message, live = false }: { message: Message; l
 function Exchange() {
   const scope = useScope(),
     { renderers, exchange, hideClock } = scope;
-  const { id, prompt, steps, answer, live, turn, startedAtMs, durationMs, images } = exchange;
+  const { id, prompt, answer, live, turn, startedAtMs, durationMs, images } = exchange;
   const inputAttachments = prompt.filter((m) => m.presentation?.kind === 'attachment');
   const workCount = exchange.content.filter((entry) => entry.kind === 'work').length;
   const lastWork = exchange.content.findLastIndex((entry) => entry.kind === 'work');
@@ -282,11 +283,16 @@ function Exchange() {
                 <WorkDisclosure
                   id={entry.id}
                   live={current}
-                  start={hideClock || !current ? undefined : (timing.start ?? startedAtMs)}
+                  heading={
+                    !current && workCount > 1 && timing.duration !== undefined
+                      ? sectionDuration(timing.duration)
+                      : undefined
+                  }
+                  start={hideClock || !current ? undefined : timing.start}
                   duration={timing.duration}
                   status={index === lastWork ? turn?.status : undefined}
                   toolCount={
-                    steps.filter((message) => message.presentation?.kind === 'tool').length
+                    entry.steps.filter((message) => message.presentation?.kind === 'tool').length
                   }
                 >
                   {entry.steps.length > 0 ? (
@@ -337,9 +343,11 @@ function Exchange() {
             )}
             {m.provisional && (
               <span className="flow-submission-status">
-                {m.provisionalFrom === 'mid-message'
-                  ? '显示接入后收到的片段'
-                  : '输出尚待原生记录确认'}
+                {m.streamInterrupted || turn?.status === 'failed' || turn?.status === 'interrupted'
+                  ? '输出已中断，仅显示已收到的片段'
+                  : m.provisionalFrom === 'mid-message'
+                    ? '显示接入后收到的片段'
+                    : '输出尚待原生记录确认'}
               </span>
             )}
           </article>

@@ -30,14 +30,14 @@ interface SendContext {
 }
 
 function legacyOpeningInput(messages: Detail['messages'], turnId: string, outgoing: Outgoing) {
-  // Legacy Codex nodes only return the turn ID. Reconcile only an opening
-  // input in that exact turn, with the same payload shape and text.
-  const opening = messages.find((m) => m.turnId === turnId && m.role === 'user');
-  if (!opening?.sourceMessageId) return;
-  const input = messages.filter(
-    (m) =>
-      m.turnId === turnId && m.role === 'user' && m.sourceMessageId === opening.sourceMessageId,
-  );
+  // Turn-only receipts identify the opening input of a newly created turn.
+  // A steer can never use this contract. Retire it with turn-only nodes.
+  if (outgoing.delivery) return;
+  const turn = messages.filter((m) => m.turnId === turnId);
+  const opening = turn[0];
+  if (opening?.role !== 'user' || !opening.sourceMessageId) return;
+  const input = turn.filter((m) => m.role === 'user');
+  if (!input.every((m) => m.sourceMessageId === opening.sourceMessageId)) return;
   const actual = parsePromptEnvelopes(
     input
       .filter((m) => !m.presentation)
@@ -46,7 +46,6 @@ function legacyOpeningInput(messages: Detail['messages'], turnId: string, outgoi
   );
   if (
     !actual.peer &&
-    actual.text === parsePromptEnvelopes(outgoing.text).text &&
     input.filter((m) => m.presentation?.kind === 'attachment').length ===
       (outgoing.images?.length ?? 0)
   )
@@ -97,7 +96,7 @@ export function useSubmissionPreviews({ messages, session }: Detail) {
       if (status === 'pending' || receipt?.clientMessageId || legacyTurn) {
         pending.push(send);
         for (const photo of outgoing.images ?? []) photosInThread.add(photo.key);
-      }
+      } else settled.push(send);
       continue;
     }
     const images = input.flatMap((m) =>

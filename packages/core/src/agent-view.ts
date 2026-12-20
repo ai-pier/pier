@@ -181,6 +181,8 @@ export interface ConversationMessage {
   mentions?: ParsedSessionMention[];
   provisional?: true;
   provisionalFrom?: 'mid-message';
+  /** The producer stopped streaming without confirming this output. */
+  streamInterrupted?: true;
 }
 export interface ConversationExchange {
   id: string;
@@ -281,6 +283,7 @@ function compactExchange(rows: readonly Message[]): ConversationExchange | undef
         ...(m.at && { at: m.at }),
         ...(m.phase && { phase: m.phase }),
         ...(m.provisional && { provisional: true as const }),
+        ...(m.streamInterrupted && { streamInterrupted: true as const }),
         ...(m.provisionalFrom && { provisionalFrom: m.provisionalFrom }),
         ...((p?.kind === 'tool' || p?.kind === 'notice') && p.status && { status: p.status }),
         ...(prompt?.peer && {

@@ -185,3 +185,12 @@ export const POSTGRES_EVENT_MIGRATION_V8: PostgresMigration = {
     ];
   },
 };
+
+export const POSTGRES_EVENT_MIGRATION_V9: PostgresMigration = {
+  version: 9,
+  name: '009_event_live_input',
+  statements(schema) {
+    const t = postgresEventTables(schema);
+    return [`ALTER TABLE ${t.liveItems} ADD COLUMN input_id TEXT`];
+  },
+};

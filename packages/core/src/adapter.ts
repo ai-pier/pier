@@ -170,6 +170,8 @@ export interface NativeChange {
 }
 /** A cumulative observation on a single ordered native connection. */
 export interface NativeLiveText {
+  /** Exact user sourceMessageId observed before this item within its native turn. */
+  inputId?: string;
   turnId: string;
   itemId: string;
   observerId: string;

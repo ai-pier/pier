@@ -407,3 +407,48 @@ test('history loading follows the retained boundary and ignores a reply from a d
   await current;
   assert.deepEqual(ids(), ['z', 'x', 'y']);
 });
+
+test('the first input-bound delta invalidates a pre-steer snapshot without rereading history per token', async (t) => {
+  const cache = new QueryClient(),
+    source = feed();
+  let reads = 0;
+  let sequence = 0;
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: source.subscribe,
+      async read() {
+        reads++;
+        return {
+          messages: reads === 1 ? [] : [{ role: 'user', sourceMessageId: 'input', turnId: 'turn' }],
+        };
+      },
+      async readLive(sessionId) {
+        return { sessionId, version: { epoch: 'epoch', sequence: ++sequence }, messages: [] };
+      },
+    },
+    cache,
+    { scope: 'order', batchMs: 0 },
+  );
+  const history = new QueryObserver(cache, lifecycle.detailOptions('one', 4));
+  const live = new QueryObserver(cache, lifecycle.liveOptions('one'));
+  const stopHistory = history.subscribe(() => {}),
+    stopLive = live.subscribe(() => {}),
+    stop = lifecycle.watch();
+  t.after(() => {
+    stop();
+    stopHistory();
+    stopLive();
+    cache.clear();
+  });
+  await until(() => history.getCurrentResult().isSuccess && live.getCurrentResult().isSuccess);
+  const anchor = { turnId: 'turn', inputId: 'input' };
+  source.send('one', 'message.delta', 1, anchor);
+  await until(() => live.getCurrentResult().data?.version.sequence === 2);
+  assert.deepEqual(
+    history.getCurrentResult().data?.messages.map((m) => m.sourceMessageId),
+    ['input'],
+  );
+  source.send('one', 'message.delta', 2, anchor);
+  await until(() => live.getCurrentResult().data?.version.sequence === 3);
+  assert.equal(reads, 2);
+});
