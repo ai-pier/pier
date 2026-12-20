@@ -1,6 +1,6 @@
 import { parsePeerMessageEnvelope } from './peer-message.ts';
 import type { Agent, Detail } from './index.ts';
-import { selectExchanges } from './timeline.ts';
+import { clipSummaryText, summaryExchange } from './exchange-summary.ts';
 
 export const sessionMentionModes = ['auto', 'reference', 'summary'] as const;
 export type SessionMentionMode = (typeof sessionMentionModes)[number];
@@ -55,7 +55,7 @@ function sanitizeInlineField(value: string, maxChars: number): string {
     .replace(/\s+/g, ' ')
     .trim();
   if (cleaned.length <= maxChars) return cleaned;
-  return cleaned.slice(0, Math.max(1, maxChars - 1)) + '…';
+  return clipSummaryText(cleaned, maxChars - 1) + '…';
 }
 
 /**
@@ -82,8 +82,7 @@ export function resolveMentionSummaryNeed(
 
 /** Extract a concise, token-frugal digest from the target session's latest exchange. */
 export function extractMentionDigest(detail: Detail): string {
-  const exchanges = selectExchanges(detail.messages);
-  const latest = exchanges.at(-1);
+  const { rows, terminalNotice } = summaryExchange(detail, detail.messages.length);
   const statusTag =
     detail.session.activity.state === 'running'
       ? '[执行中] '
@@ -95,7 +94,11 @@ export function extractMentionDigest(detail: Detail): string {
             ? '[待输入] '
             : '';
 
-  if (!latest) return statusTag ? statusTag.trim() : '暂无历史消息';
+  if (!rows.length) return statusTag ? statusTag.trim() : '暂无历史消息';
+  const notice = terminalNotice?.presentation;
+  if (notice?.kind === 'notice') {
+    return sanitizeInlineField(statusTag + notice.title, sessionMentionLimits.summaryChars);
+  }
 
   const cleanProse = (raw: string) =>
     parsePromptEnvelopes(raw)
@@ -103,13 +106,13 @@ export function extractMentionDigest(detail: Detail): string {
       .replace(/```pier-html[\s\S]*?```/g, ' ')
       .replace(/```[\s\S]*?```/g, (block) => {
         const firstLine = block.split('\n')[1]?.trim() ?? '';
-        return firstLine ? ` \`${firstLine.slice(0, 60)}\` ` : ' ';
+        return firstLine ? ` \`${clipSummaryText(firstLine, 60)}\` ` : ' ';
       })
       .replace(/\s+/g, ' ')
       .trim();
 
-  const assistantTexts = latest.answer
-    .filter((m) => !m.presentation || m.presentation.kind === 'notice')
+  const assistantTexts = rows
+    .filter((m) => m.role === 'assistant' && !m.presentation)
     .map((m) => cleanProse(m.text))
     .filter(Boolean);
 
@@ -118,8 +121,8 @@ export function extractMentionDigest(detail: Detail): string {
     return sanitizeInlineField(statusTag + conclusion, sessionMentionLimits.summaryChars);
   }
 
-  const promptText = latest.prompt
-    .filter((m) => !m.presentation)
+  const promptText = rows
+    .filter((m) => m.role === 'user' && !m.presentation)
     .map((m) => cleanProse(m.text))
     .filter(Boolean)
     .join(' ');
