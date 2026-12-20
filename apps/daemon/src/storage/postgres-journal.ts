@@ -49,10 +49,12 @@ import type {
   SessionProvidersHandle,
   SqlExecutor,
 } from './types.ts';
+import { PostgresWorkspacePermissionSettings } from './postgres-workspace-permissions.ts';
 import { PostgresJournalSessions } from './postgres-journal-sessions.ts';
 
 export class PostgresJournalStorage extends PostgresJournalSessions implements JournalStorage {
   readonly directory: string;
+  readonly workspacePermissionSettings: PostgresWorkspacePermissionSettings;
   private credentials!: SessionMcpCredentials;
   get sessionCredentials() {
     return this.credentials;
@@ -81,6 +83,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   ) {
     super(runner, tables);
     this.directory = directory;
+    this.workspacePermissionSettings = new PostgresWorkspacePermissionSettings(runner, tables);
     this.leaseOwner = new JournalLeaseOwner(leaseOptions);
   }
 
@@ -92,6 +95,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   }
 
   async init(): Promise<void> {
+    await this.workspacePermissionSettings.init(this.directory);
     await this.runner.query(
       `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
       [accessTokenKey, generateOpaqueToken()],

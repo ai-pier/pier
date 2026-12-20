@@ -51,6 +51,7 @@ import { createSessionState } from './server/session-state.ts';
 import { createInternalAuth } from './server/internal-auth.ts';
 import { createAccessPolicy } from './server/access.ts';
 import { createPluginStreams } from './server/plugin-streams.ts';
+import { resolveWorkspacePermissionSettings } from './server/permission-chain.ts';
 import { createSessionHooks } from './server/session-hooks.ts';
 import { createPluginHost } from './server/plugin-host.ts';
 import { createPluginBindings } from './server/plugin-bindings.ts';
@@ -162,6 +163,7 @@ function createRuntime({
   trustForwardedPrefix,
 }: ServerDependencies) {
   const journal = asJournalStorage(journalInput);
+  const workspacePermissionSettings = resolveWorkspacePermissionSettings(journal, storage?.driver);
   const normalizedPublicBasePath = normalizePublicBasePath(publicBasePath);
   const serverVersion = version?.trim() || readDefaultServerVersion();
   const allowedOrigins = normalizeAllowedOrigins(policy?.allowedOrigins);
@@ -434,6 +436,7 @@ function createRuntime({
     : undefined;
 
   return {
+    workspacePermissionSettings,
     quota,
     service,
     storage,

@@ -58,13 +58,18 @@ interface WorkspaceSettingsFile {
   defaultDispatchPermissionMode?: WorkspaceDispatchPermissionMode | null;
 }
 
-/**
- * Durable workspace-wide dispatch preferences. Stored as a single atomically
- * replaced JSON file in the daemon state directory, mirroring daemon-owner.json.
- * This is the only owner of the workspace default tier.
- */
-export class WorkspacePermissionSettingsStore {
-  private readonly file: string;
+type WorkspaceModeResult = WorkspaceDispatchPermissionMode | undefined;
+
+export interface WorkspacePermissionSettings {
+  getDefaultDispatchPermissionMode(): WorkspaceModeResult | Promise<WorkspaceModeResult>;
+  setDefaultDispatchPermissionMode(
+    mode: WorkspaceDispatchPermissionMode | null,
+  ): WorkspaceModeResult | Promise<WorkspaceModeResult>;
+}
+
+/** Atomically replaced JSON for local workspaces and explicit legacy checks on PG upgrade. */
+export class WorkspacePermissionSettingsStore implements WorkspacePermissionSettings {
+  readonly file: string;
 
   constructor(stateDir: string) {
     this.file = join(stateDir, 'workspace-settings.json');
@@ -81,7 +86,7 @@ export class WorkspacePermissionSettingsStore {
       throw error;
     }
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) {
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       throw new Error('workspace-settings.json 格式无效。');
     }
     const record = parsed as Record<string, unknown>;
@@ -92,7 +97,7 @@ export class WorkspacePermissionSettingsStore {
     return {
       version: 1,
       ...(mode !== undefined && {
-        defaultDispatchPermissionMode: mode as WorkspaceDispatchPermissionMode | null,
+        defaultDispatchPermissionMode: mode,
       }),
     };
   }
@@ -154,10 +159,7 @@ export interface CreatePermissionResolutionDeps {
   /** Generic plugin contributors; core never interprets their plugin identity. */
   resolvers: readonly RegisteredPermissionResolver[];
   /** Persisted workspace global default tier. */
-  workspaceDefault():
-    | Promise<WorkspaceDispatchPermissionMode | undefined>
-    | WorkspaceDispatchPermissionMode
-    | undefined;
+  workspaceDefault(): WorkspaceModeResult | Promise<WorkspaceModeResult>;
   /** Observable, non-silent degradation hook. */
   warn?(code: string, message: string, error?: unknown): void;
 }
@@ -248,16 +250,8 @@ export async function resolveCreatePermissionMode(
     return { source: 'native' };
   }
 
-  let workspaceMode: WorkspaceDispatchPermissionMode | undefined;
-  try {
-    workspaceMode = await deps.workspaceDefault();
-  } catch (error) {
-    deps.warn?.(
-      'workspace_permission_default_unavailable',
-      '读取工作区默认派发权限档位失败，回退运行时原生默认。',
-      error,
-    );
-  }
+  // Propagate storage failures before dispatch. Only an absent or cleared policy permits native defaults.
+  const workspaceMode = await deps.workspaceDefault();
   if (workspaceMode) {
     const mapped = mapToTarget(workspaceMode);
     if (mapped) return { permissionMode: mapped, source: 'workspace' };

@@ -143,6 +143,16 @@ Supported environment variables:
 - `PIER_DATABASE_SCHEMA`: Optional target schema name (default `public`; strictly validated against `/^[a-z_][a-z0-9_]{0,62}$/i`).
 - `PIER_DATABASE_SSL`: Optional TLS mode (`disable`, `require`, `verify-ca`, `verify-full`, `no-verify`, `true`, `false`).
 
+### Upgrading the workspace dispatch default
+
+Each PostgreSQL Hub schema owns one default in `pier_journal_settings` under `workspace:default-dispatch-permission-mode`. This uses the existing key/value table and requires no DDL. Only workspace admins can read or update the setting over HTTP. Replicas read it on demand when explicit settings, caller inheritance and plugin policies have all abstained. An unreadable setting stops that creation. Existing sessions and their permission ceilings are unchanged. Local workspaces continue using `workspace-settings.json`.
+
+1. Before switching versions or discarding state directories, pause dispatch and review every replica’s `workspace-settings.json`. A clean replica cannot discover files on other hosts. The file carries no Hub identity or administrator authorization. Resolve differences with the workspace administrator before proceeding. Avoid mixed-version traffic because older replicas still use local files.
+2. If the shared setting is absent and a local tier exists, startup stops with `Unconfirmed workspace-settings.json`. Keep the file for review. Start one upgraded Hub privately with a clean state directory on the intended schema. As a workspace admin, check `GET /api/workspace/permission-default` and confirm the chosen value with `PUT` to the same endpoint, for example `{"defaultDispatchPermissionMode":"ask"}`. Use `"unset"` to explicitly clear the policy. No action is needed for a new workspace with no previous setting.
+3. A shared value, including an explicit clear, takes precedence. A remaining file produces `PIER_LEGACY_WORKSPACE_SETTINGS` at startup and is left untouched. Verify the shared value, archive the reviewed files and bring upgraded replicas into service. Before a rollback, reconcile each old replica’s local policy with the approved setting.
+
+Custom PostgreSQL journals must expose `workspacePermissionSettings` at startup. Its getter reads the current shared tier and its setter returns the value written, with `undefined` representing a cleared tier.
+
 ### SQLite WAL Graceful Shutdown & Online Hot Backups
 
 Managed Hub persists devices, send journal, and event cursors in SQLite WAL mode inside `PIER_STATE_DIR` (`/data/state`):

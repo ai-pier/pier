@@ -1,28 +1,28 @@
 import { PierError } from '@ai-pier/core';
 import type { FastifyInstance } from 'fastify';
 import {
+  type WorkspaceDispatchPermissionMode,
   parseWorkspaceDispatchPermissionModeOption,
   workspaceDispatchPermissionModeOptions,
 } from '../permission-defaults.ts';
 import type { ServerContext } from '../server.ts';
 
 export interface WorkspacePermissionDefaultResponse {
-  defaultDispatchPermissionMode: (typeof workspaceDispatchPermissionModeOptions)[number] | null;
+  defaultDispatchPermissionMode: WorkspaceDispatchPermissionMode | null;
 }
 
 export function registerWorkspaceSettingsRoutes(
   api: FastifyInstance,
   { requireAdmin, workspacePermissionSettings }: ServerContext,
 ) {
-  const read = (): WorkspacePermissionDefaultResponse => ({
-    defaultDispatchPermissionMode:
-      workspacePermissionSettings.getDefaultDispatchPermissionMode() ?? null,
-  });
-
-  api.get('/workspace/permission-default', async (req) => {
-    requireAdmin(req);
-    return read();
-  });
+  api.get(
+    '/workspace/permission-default',
+    async (req): Promise<WorkspacePermissionDefaultResponse> => {
+      requireAdmin(req);
+      const mode = await workspacePermissionSettings.getDefaultDispatchPermissionMode();
+      return { defaultDispatchPermissionMode: mode ?? null };
+    },
+  );
 
   api.put<{ Body: { defaultDispatchPermissionMode?: unknown } }>(
     '/workspace/permission-default',
@@ -52,8 +52,8 @@ export function registerWorkspaceSettingsRoutes(
           400,
         );
       }
-      workspacePermissionSettings.setDefaultDispatchPermissionMode(parsed ?? null);
-      return read();
+      const mode = await workspacePermissionSettings.setDefaultDispatchPermissionMode(parsed);
+      return { defaultDispatchPermissionMode: mode ?? null };
     },
   );
 }

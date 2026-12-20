@@ -1,17 +1,36 @@
 import type { FastifyInstance } from 'fastify';
+import type { JournalStorage, StorageDriver } from '../storage/types.ts';
 import type { PluginServerHost } from '../plugin-server.ts';
 import {
+  WorkspacePermissionSettingsStore,
   applyCreatePermissionChain,
   resolveCreatePermissionMode,
   type CreatePermissionResolutionDeps,
   type RegisteredPermissionResolver,
-  type WorkspacePermissionSettingsStore,
+  type WorkspacePermissionSettings,
 } from '../permission-defaults.ts';
+
+export function resolveWorkspacePermissionSettings(
+  journal: Pick<JournalStorage, 'workspacePermissionSettings' | 'directory'>,
+  driver?: StorageDriver,
+): WorkspacePermissionSettings {
+  const settings = journal.workspacePermissionSettings;
+  if (settings === undefined && driver !== 'postgres') {
+    return new WorkspacePermissionSettingsStore(journal.directory);
+  }
+  if (
+    typeof settings?.getDefaultDispatchPermissionMode !== 'function' ||
+    typeof settings.setDefaultDispatchPermissionMode !== 'function'
+  ) {
+    throw new Error('Missing or invalid journal.workspacePermissionSettings');
+  }
+  return settings;
+}
 
 export interface PermissionChainContext {
   extensionHost: PluginServerHost;
   permissionDefaultResolvers: readonly RegisteredPermissionResolver[];
-  workspacePermissionSettings: WorkspacePermissionSettingsStore;
+  workspacePermissionSettings: WorkspacePermissionSettings;
   app: FastifyInstance;
 }
 

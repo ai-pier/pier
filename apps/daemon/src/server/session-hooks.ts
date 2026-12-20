@@ -12,7 +12,6 @@ import type {
   SessionCreationHook,
   SessionCreatedInfo,
 } from '@ai-pier/core/plugin';
-import { WorkspacePermissionSettingsStore } from '../permission-defaults.ts';
 import type { ReconciledOperationEvent } from '../storage/types.ts';
 import type { StreamContext } from '../server.ts';
 export function createSessionHooks({
@@ -23,7 +22,6 @@ export function createSessionHooks({
   principals,
   isInternalAgentToolRequest,
 }: StreamContext) {
-  const workspacePermissionSettings = new WorkspacePermissionSettingsStore(journal.directory);
   const humanSendListeners = new Set<(sessionId: string) => void>();
   const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
   function emitHumanSend(event: HumanSendLifecycleEvent) {
@@ -266,7 +264,6 @@ export function createSessionHooks({
     sessionCreatedListeners,
     creationHooks,
     permissionDefaultResolvers,
-    workspacePermissionSettings,
     localCreation,
     createPromptContributors,
     sendPromptContributors,

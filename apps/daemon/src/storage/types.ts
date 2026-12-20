@@ -17,6 +17,7 @@ import type {
 } from '@ai-pier/core';
 
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { WorkspacePermissionSettings } from '../permission-defaults.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
@@ -203,6 +204,8 @@ export interface DevicesStorage {
  * password/share auth, SessionGrant capability tokens, permission locks, and session isolation.
  */
 export interface JournalStorage {
+  /** Required for PostgreSQL. Local journals use the state directory's JSON settings. */
+  readonly workspacePermissionSettings?: WorkspacePermissionSettings;
   readonly sessionCredentials: Pick<
     import('../journal.ts').SessionMcpCredentials,
     'resolve' | 'readCreatedSessionId' | 'isRestrictedSession' | 'restrictedNativeIds'
