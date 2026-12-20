@@ -424,11 +424,6 @@ export function useReplyComposer({
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
   });
-  // The conflict recovery action must mirror the resend guard: when the session
-  // is neither reply-capable nor steer/queue-addressable it cannot deliver, so
-  // the button is disabled rather than silently no-oping.
-  const recoveryCapabilityBlocked = !canSteer && !canQueue && access.mode !== 'reply';
-  const recoveryActionDisabled = recoveryCapabilityBlocked || sendDisabled;
   const conflictDecision = deriveSettingsConflict({
     error: errorDetail,
     accessMode: access.mode,
@@ -441,7 +436,7 @@ export function useReplyComposer({
     requestSettings: draft.requestSettings,
     currentSettings: detail.replySelection,
   });
-  const blockedReason = access.mode === 'read-only' ? access.reason : undefined;
+  const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;
   function submit() {
     if (
       (!canSteer && !canQueue && access.mode !== 'reply') ||
@@ -512,8 +507,7 @@ export function useReplyComposer({
   // settings. Never invoked automatically.
   function resendAsInterjection() {
     if (
-      recoveryCapabilityBlocked ||
-      sendDisabled ||
+      recoveryActionDisabled ||
       attaching.current ||
       cache.isMutating({ mutationKey: key, exact: true })
     )
@@ -584,14 +578,12 @@ export function useReplyComposer({
     errorText,
     errorDetail,
     conflictDecision,
-    blockedReason,
     recoveryHardError,
     recoveryErrorText,
     retryRecovery,
     unlockRecovery,
     canConfirmUndelivered,
     receiptStatus,
-    readOnlyReason: readOnly ? access.reason : undefined,
     changeModel,
     changePermission,
     choosing,

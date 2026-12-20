@@ -2,6 +2,7 @@ import type { Access, ReplySettings } from '@ai-pier/core';
 import {
   compactReplySettings,
   isActiveTurnInput,
+  resolveCurrentDelivery,
   SETTINGS_CONFLICT_CODE,
   type ReplySubmissionFacts,
 } from './reply-submission.ts';
@@ -46,6 +47,7 @@ export interface SettingsConflictDecision {
   active: boolean;
   blocked: boolean;
   appliesSettingsNextTurn: boolean;
+  holdsSettings: boolean;
   requestedSettings?: ReplySettings;
 }
 
@@ -154,7 +156,7 @@ export function deriveSettingsConflict(
 
   let action: SettingsConflictAction;
   if (blocked) action = 'none';
-  else if (active) action = input.preferQueue && input.canQueue ? 'queue' : 'interject';
+  else if (active) action = resolveCurrentDelivery(facts)?.mode === 'queue' ? 'queue' : 'interject';
   else action = 'next-turn';
 
   return {
@@ -164,6 +166,7 @@ export function deriveSettingsConflict(
     action,
     active,
     blocked,
+    holdsSettings: active && !blocked && Boolean(stagedSettings),
     appliesSettingsNextTurn:
       !active && !blocked && Boolean(input.canConfigureReply) && Boolean(stagedSettings),
     ...(effectiveSettings && { requestedSettings: effectiveSettings }),

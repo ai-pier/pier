@@ -5,6 +5,7 @@ import test from 'node:test';
 import { PierClientError } from '../packages/sdk/src/index.ts';
 import { deriveComposerRecovery } from '../apps/web/src/composer-recovery.ts';
 import { deriveComposerSendDisabled } from '../apps/web/src/composer-send-state.ts';
+import { readOnlyReason } from '../apps/web/src/composer-access.ts';
 import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
 import { shouldRotateForkRequestId } from '../apps/web/src/fork-request-id.ts';
 import { shouldRetryOnVisibility, deriveConnectionStatus } from '../apps/web/src/usePierEvents.ts';
@@ -407,7 +408,18 @@ test('U14 wiring: conflict recovery reuses the single submission producer with f
     composer,
     /<SettingsConflictRecovery[\s\S]*?decision=\{conflictDecision\}[\s\S]*?error=\{errorDetail\}[\s\S]*?onRecover=\{\(\) => resendAsInterjection\(\)\}/,
   );
-  assert.match(composer, /conflictDecision && errorDetail/);
+  assert.ok(
+    composer
+      .replace(/\s+/g, ' ')
+      .includes(
+        'const showConflict = conflictDecision && errorDetail && !!draft.requestId && !recoveryHardError && !awaitingReceipt && !canConfirmUndelivered;',
+      ),
+  );
+  assert.ok(
+    hook.includes(
+      'const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;',
+    ),
+  );
 
   const recovery = await readFile(resolve('apps/web/src/SettingsConflictRecovery.tsx'), 'utf8');
   // One action slot whose testid follows the classifier action; the three
@@ -531,6 +543,45 @@ test('U14 classifier: multiple distinct fields collapse to the multiple reason',
   });
   assert.equal(decision?.reason, 'multiple');
   assert.deepEqual(decision?.fields, ['model', 'effort']);
+});
+
+test('read-only reasons localize structured state and keep human context without exposing identifiers', () => {
+  const access = { mode: 'read-only', reason: 'capability_insufficient' } as const;
+  for (const reason of ['capability_insufficient', 'NEW_REASON', 'provider.offline', '']) {
+    for (const isEn of [false, true])
+      assert.equal(readOnlyReason({ ...access, reason }, isEn), undefined);
+  }
+  for (const reason of ['原执行端未连接', 'Offline', 'Native context expired.']) {
+    assert.equal(readOnlyReason({ ...access, reason }, false), reason);
+  }
+  for (const [reasonCode, zh, en] of [
+    ['session_in_use', '使用中', 'in use'],
+    ['native_context_unavailable', '上下文不可用', 'context is unavailable'],
+    ['ownership_unavailable', '无法确认会话归属', 'could not be verified'],
+    ['ownership_conflict', '会话归属冲突', 'Conflicting session ownership'],
+    ['identity_pending', '正在确认会话身份', 'verification is pending'],
+  ] as const) {
+    assert.ok(readOnlyReason({ ...access, reasonCode }, false)?.includes(zh));
+    assert.ok(readOnlyReason({ ...access, reasonCode }, true)?.includes(en));
+  }
+});
+
+test('a queue-only target takes precedence over steer preference, and only staged settings are retained', () => {
+  const input = {
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'read-only',
+    canSteer: false,
+    canQueue: true,
+    preferQueue: false,
+    requestSettings: { model: 'gpt-x' },
+  } as const;
+  const queue = deriveSettingsConflict(input);
+  assert.equal(queue?.action, 'queue');
+  assert.equal(queue?.holdsSettings, false);
+  assert.equal(
+    deriveSettingsConflict({ ...input, stagedSettings: input.requestSettings })?.holdsSettings,
+    true,
+  );
 });
 
 test('U14 classifier: read-only session with no steer/queue is blocked with no action', () => {

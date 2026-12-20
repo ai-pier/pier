@@ -1,16 +1,16 @@
 import { parsePromptEnvelopes } from '@ai-pier/core';
+import { ReadOnlyComposer } from './ReadOnlyComposer.tsx';
 import { writeComposerDraft } from './composer-draft.ts';
 import { PluginSlot } from './plugin-host.ts';
 
 import { MarkdownEditor } from './MarkdownEditor.tsx';
-import { PlanDock, ReadOnlyLastModelChip, ReadOnlyRecoveryActions } from '@ai-pier/react';
+import { PlanDock } from '@ai-pier/react';
 import { RunningBar } from './RunningBar.tsx';
 import { Icon } from './Icon.tsx';
 
 import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
-import { LivePermissionModeBar } from './PermissionModePicker.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
@@ -26,7 +26,6 @@ export function Composer(props: ComposerProps) {
     stale,
     offline,
     connectionDisconnected = false,
-    canReview,
     example,
     onManageProviders,
     onSwitchRuntime,
@@ -60,14 +59,12 @@ export function Composer(props: ComposerProps) {
     errorText,
     errorDetail,
     conflictDecision,
-    blockedReason,
     recoveryHardError,
     recoveryErrorText,
     retryRecovery,
     unlockRecovery,
     canConfirmUndelivered,
     receiptStatus,
-    readOnlyReason,
     changeModel,
     changePermission,
     choosing,
@@ -95,6 +92,13 @@ export function Composer(props: ComposerProps) {
     compatibleProviders,
     currentProvider,
   } = runtimes;
+  const showConflict =
+    conflictDecision &&
+    errorDetail &&
+    !!draft.requestId &&
+    !recoveryHardError &&
+    !awaitingReceipt &&
+    !canConfirmUndelivered;
   const connectionStatusText = busy
     ? ''
     : connectionDisconnected
@@ -107,10 +111,15 @@ export function Composer(props: ComposerProps) {
           ? receiptStatus
           : stale
             ? '暂时无法确认会话状态'
-            : occupied
-              ? '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
-              : settingsPending
-                ? '设置将在下一轮生效'
+            : occupied && !(showConflict && conflictDecision.blocked)
+              ? isEn
+                ? 'Session in use. You can edit your draft and settings, then send manually when available.'
+                : '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
+              : settingsPending &&
+                  !(showConflict && (conflictDecision.holdsSettings || conflictDecision.blocked))
+                ? isEn
+                  ? 'Settings apply next turn'
+                  : '设置将在下一轮生效'
                 : '';
   return (
     <>
@@ -158,14 +167,18 @@ export function Composer(props: ComposerProps) {
               {fileError || forkError}
             </p>
           )}
-          {(errorText && draft.requestId) ||
-          awaitingReceipt ||
-          recoveryHardError ||
-          (conflictDecision && draft.requestId) ? (
+          {showConflict ? (
+            <SettingsConflictRecovery
+              decision={conflictDecision}
+              error={errorDetail}
+              access={access}
+              actionDisabled={recoveryActionDisabled}
+              isEn={isEn}
+              onRecover={() => resendAsInterjection()}
+            />
+          ) : (errorText && draft.requestId) || awaitingReceipt || recoveryHardError ? (
             <div role="alert" className="problem" data-testid="recovery-alert">
-              {recoveryHardError || errorCode !== 'reply_settings_unavailable' ? (
-                <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
-              ) : null}
+              <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
               {recoveryHardError && (
                 <div data-testid="recovery-hard-error-actions">
                   <button
@@ -204,16 +217,6 @@ export function Composer(props: ComposerProps) {
                     认证已恢复，重新编辑
                   </button>
                 </div>
-              )}
-              {conflictDecision && errorDetail && (
-                <SettingsConflictRecovery
-                  decision={conflictDecision}
-                  error={errorDetail}
-                  blockedReason={blockedReason}
-                  actionDisabled={recoveryActionDisabled}
-                  isEn={isEn}
-                  onRecover={() => resendAsInterjection()}
-                />
               )}
               {awaitingReceipt && draft.requestId && (
                 <div>
@@ -262,43 +265,16 @@ export function Composer(props: ComposerProps) {
           )}
           {readOnly ? (
             !questions.expanded && (
-              <div className="readonly" data-testid="read-only">
-                <strong>{canReview ? '暂不可续聊' : '仅可查看'}</strong>
-                <span>{readOnlyReason}</span>
-                {(detail.session.activity.state === 'waiting-approval' ||
-                  !!detail.approvals?.length) && (
-                  <LivePermissionModeBar
-                    client={client}
-                    sessionId={id}
-                    agent={detail.session.agent}
-                    deviceId={remoteDeviceId}
-                    currentMode={
-                      draft.settings?.permissionMode ?? detail.replySelection?.permissionMode
-                    }
-                    disabled={connectionDisconnected || stale}
-                  />
-                )}
-                {detail.lastReplyModel && (
-                  <ReadOnlyLastModelChip
-                    model={detail.lastReplyModel}
-                    locale={isEn ? 'en' : 'zh'}
-                  />
-                )}
-                <ReadOnlyRecoveryActions
-                  detail={detail}
-                  locale={isEn ? 'en' : 'zh'}
-                  offline={offline}
-                  canSwitchProvider={canSwitchProvider}
-                  providers={compatibleProviders}
-                  currentProviderId={currentProviderId}
-                  runtimes={availableRuntimes}
-                  permissionMode={
-                    draft.settings?.permissionMode ?? detail.replySelection?.permissionMode
-                  }
-                  onSelectProvider={setForkTarget}
-                  onSwitchRuntime={onSwitchRuntime}
-                />
-              </div>
+              <ReadOnlyComposer
+                {...props}
+                explained={!!showConflict}
+                isEn={isEn}
+                permissionMode={
+                  draft.settings?.permissionMode ?? detail.replySelection?.permissionMode
+                }
+                runtimes={runtimes}
+                setForkTarget={setForkTarget}
+              />
             )
           ) : (
             <form

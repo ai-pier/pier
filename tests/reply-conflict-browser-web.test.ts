@@ -6,6 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import test from 'node:test';
 import { chromium, type Browser, type Page } from 'playwright';
+import {
+  assertConflictNotice,
+  assertVisibleDraft,
+  captureLayouts,
+  colorChart,
+  setLayout,
+} from './helpers/reply-conflict.ts';
 
 // Real-browser verification for the v0.15.8 send-settings recovery contract.
 // The bundle mounts the genuine web `Composer` + `useReplyComposer` + the pure
@@ -18,13 +25,6 @@ import { chromium, type Browser, type Page } from 'playwright';
 // the independent `pier serve` E2E and QA baseline, not claimed here.
 
 const webDir = fileURLToPath(new URL('../apps/web', import.meta.url));
-
-// Valid 1x1 transparent PNG, enough to exercise the real image accept ->
-// IndexedDB store -> reload restore -> base64 encode path.
-const PNG_1X1 = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
-  'base64',
-);
 
 interface RecordedImage {
   mediaType?: string;
@@ -104,6 +104,7 @@ interface ActionCheck {
   recoverySettings: unknown;
 }
 
+const pageErrors: string[] = [];
 const domMetrics: DomMetric[] = [];
 const branchEnvelopes: Record<string, EnvelopeSummary[]> = {};
 const copyChecks: CopyCheck[] = [];
@@ -215,8 +216,11 @@ function detailFor(kind, sid) {
     base.steerableTurnId = 'turn-live';
     base.queueableTurnId = 'turn-live';
     base.canConfigureReply = false;
-  } else if (kind === 'ended-configured') {
-    base.canConfigureReply = true;
+  } else if (kind === 'queue-only') {
+    base.session.activity.state = 'running';
+    base.queueableTurnId = 'turn-live';
+    base.canConfigureReply = false;
+    base.access = { mode: 'read-only', reason: 'capability_insufficient' };
   } else {
     base.canConfigureReply = true;
   }
@@ -285,7 +289,7 @@ function Harness() {
   const [kind, setKind] = useState('stale');
   const [sid, setSid] = useState(PRIMARY);
   const [disconnected, setDisconnected] = useState(false);
-  const [readOnly, setReadOnly] = useState(false);
+  const [readOnly, setReadOnly] = useState(null);
   const queryClient = useMemo(
     () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
     [],
@@ -299,7 +303,7 @@ function Harness() {
   const detail = detailFor(kind, sid);
   if (readOnly) {
     // Capability-insufficient projection: read-only access and no steer/queue id.
-    detail.access = { mode: 'read-only', reason: 'capability_insufficient' };
+    detail.access = { mode: 'read-only', ...readOnly };
     detail.canConfigureReply = false;
     delete detail.steerableTurnId;
     delete detail.queueableTurnId;
@@ -310,7 +314,7 @@ function Harness() {
     createElement(
       LocaleProvider,
       null,
-      createElement(
+      new URLSearchParams(location.search).has('switch') && createElement(
         'div',
         { id: 'harness-chrome' },
         createElement(
@@ -373,13 +377,13 @@ async function bundleHarness() {
 function startStaticServer(assets: Map<string, Buffer>): Promise<Server> {
   const server = createServer((req, res) => {
     const url = req.url ?? '/';
-    if (url === '/') {
+    if (url.split('?')[0] === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(
         '<!doctype html><html lang="zh"><head><meta charset="utf-8">' +
           '<meta name="viewport" content="width=device-width, initial-scale=1">' +
           '<link rel="stylesheet" href="/reply-conflict-harness.css">' +
-          '<style>html,body{margin:0;padding:0;background:#fff}</style>' +
+          '<style>html,body{margin:0;padding:0;background:var(--bg-app)}</style>' +
           '</head><body data-pier-workbench><div id="root"></div>' +
           '<script type="module" src="/reply-conflict-harness.js"></script></body></html>',
       );
@@ -403,10 +407,10 @@ function startStaticServer(assets: Map<string, Buffer>): Promise<Server> {
   });
 }
 
-async function openPage(browser: Browser, seed?: unknown, pageErrors?: string[]): Promise<Page> {
+async function openPage(browser: Browser, seed?: unknown, errors = pageErrors): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(10_000);
-  page.on('pageerror', (error) => pageErrors?.push(error.message));
+  page.on('pageerror', (error) => errors.push(error.message));
   if (seed !== undefined) {
     await page.addInitScript((draft) => {
       window.sessionStorage.setItem('ai-pier.draft.sess-conflict', JSON.stringify(draft));
@@ -420,6 +424,14 @@ async function waitForHarnessSetter(page: Page, name: string): Promise<void> {
     (setter) => typeof (window as unknown as Record<string, unknown>)[setter] === 'function',
     name,
   );
+}
+
+async function setReadOnly(page: Page, access: { reason: string; reasonCode?: string } | null) {
+  await page.evaluate((value) => {
+    (window as unknown as { __pierSetReadOnly: (v: typeof value) => void }).__pierSetReadOnly(
+      value,
+    );
+  }, access);
 }
 
 async function waitForLogLength(page: Page, length: number): Promise<void> {
@@ -456,7 +468,6 @@ test(
     });
 
     // ---- Branch 1: live turn -> settings-free steer interjection ----
-    const pageErrors: string[] = [];
     {
       const page = await openPage(
         browser,
@@ -518,15 +529,16 @@ test(
       // Layout: 360/390/1440 x light/dark with the banner still mounted.
       for (const width of [360, 390, 1440]) {
         for (const theme of ['light', 'dark'] as const) {
-          await page.setViewportSize({ width, height: 900 });
-          await page.emulateMedia({ colorScheme: theme });
-          await page.evaluate(
-            (value) => document.documentElement.setAttribute('data-theme', value),
-            theme,
+          await setLayout(page, width, theme);
+          await assertConflictNotice(page, 'zh', true);
+          assert.equal(await interjection.innerText(), '作为插话发送');
+          assert.equal(
+            await page.getByTestId('settings-conflict-body').innerText(),
+            '本轮沿用原设置，模型、思考深度留到下一轮。',
           );
-          await page.waitForTimeout(120);
+          assert.equal(await page.locator('.compose-status').innerText(), '');
           const metrics = await page.evaluate(() => {
-            const banner = document.querySelector('[data-testid="settings-conflict-actions"]');
+            const banner = document.querySelector('[data-testid="settings-conflict-recovery"]');
             const button = document.querySelector('[data-testid="send-as-interjection"]');
             const editor = document.querySelector('[data-testid="reply-input"]');
             const bannerRect = banner?.getBoundingClientRect();
@@ -582,6 +594,12 @@ test(
         metrics: domMetrics,
       });
 
+      const original = page.locator('.settings-conflict-details');
+      await original.locator('summary').press('Enter');
+      assert.match(await original.innerText(), /reply_settings_unavailable/);
+      assert.match(await original.innerText(), /本轮正在执行，请在下一轮更换模型或思考深度/);
+      await original.locator('summary').press('Enter');
+
       // Disconnect must disable the recovery action in the real DOM and block send.
       await page.evaluate(() =>
         (
@@ -593,6 +611,7 @@ test(
         return button instanceof HTMLButtonElement && button.disabled;
       });
       assert.equal(await page.locator('[data-testid="send"]').isDisabled(), true);
+      assert.equal(await page.locator('.compose-status').innerText(), '连接已断开，可先写草稿');
       assert.equal(
         await page.evaluate(
           () => (window as unknown as { __pier: { log: unknown[] } }).__pier.log.length,
@@ -627,6 +646,7 @@ test(
         () => (window as unknown as { __pier: { log: unknown[] } }).__pier.log.length,
       );
       assert.equal(lengthAfterRecovery, 2, 'one manual click produces exactly one extra send');
+      assert.equal(await page.locator('.compose-status').innerText(), '设置将在下一轮生效');
       actionChecks.push({
         branch: 'active-interjection',
         beforeClicks: 1,
@@ -640,8 +660,8 @@ test(
       copyChecks.push({
         branch: 'active-interjection',
         headline: '这条消息没有发送。',
-        bodyIncludes: ['当前轮次正在执行', '作为插话'],
-        bodyExcludes: [],
+        bodyIncludes: ['本轮沿用原设置', '模型、思考深度留到下一轮'],
+        bodyExcludes: ['作为插话'],
         rawDetailsIncludes: ['reply_settings_unavailable'],
       });
       branchEnvelopes['active-interjection'] = await collectEnvelopes(page);
@@ -674,7 +694,7 @@ test(
       await page.screenshot({ path: join(SCREENSHOT_DIR, 'ended-turn-next-390-light.png') });
       const nextTurn = page.locator('[data-testid="send-as-next-turn"]');
       await nextTurn.waitFor();
-      assert.equal(await nextTurn.innerText(), '作为新一轮发送');
+      assert.equal(await nextTurn.innerText(), '应用设置并发送');
       await nextTurn.click();
       await waitForLogLength(page, 2);
       const second = await page.evaluate(
@@ -764,6 +784,12 @@ test(
       await page.goto(base + '/');
       await page.locator('[data-testid="reply-input"]').waitFor();
       await waitForHarnessSetter(page, '__pierSetReadOnly');
+      await setReadOnly(page, { reason: 'capability_insufficient' });
+      const readOnly = page.getByTestId('read-only');
+      await readOnly.waitFor();
+      assert.equal(await readOnly.innerText(), '仅可查看');
+      await setReadOnly(page, null);
+      await page.getByTestId('send').waitFor();
       await page.locator('[data-testid="send"]').click();
       await page.locator('[data-testid="settings-conflict-actions"]').waitFor();
       await waitForLogLength(page, 1);
@@ -779,30 +805,58 @@ test(
       // (e.g. a runtime with no active-turn delivery capability). The recovery
       // must then claim NO sendability: the action is omitted entirely (not a
       // disabled button that could be mistaken for an available action).
-      await page.evaluate(() =>
-        (window as unknown as { __pierSetReadOnly: (v: boolean) => void }).__pierSetReadOnly(true),
-      );
-      await page.locator('[data-testid="read-only"]').waitFor();
-      await page.waitForFunction(() => {
-        const actions = document.querySelector('[data-testid="settings-conflict-actions"]');
-        return actions && actions.querySelectorAll('button').length === 0;
-      });
-      assert.equal(await page.locator('[data-testid="send-as-interjection"]').count(), 0);
-      assert.equal(await page.locator('[data-testid="send-as-queue"]').count(), 0);
-      assert.equal(await page.locator('[data-testid="send-as-next-turn"]').count(), 0);
-      const blocker = page.locator('[data-testid="settings-conflict-blocker"]');
-      await blocker.waitFor();
-      assert.ok(
-        (await blocker.innerText()).includes('capability_insufficient'),
-        'real blocker code must stay visible',
-      );
-      const blockedBody = (
-        await page.locator('[data-testid="settings-conflict-body"]').innerText()
-      ).trim();
-      assert.ok(blockedBody.includes('只读'), `blocked body must say read-only: ${blockedBody}`);
+      await setReadOnly(page, { reason: 'capability_insufficient' });
+      await page.getByTestId('read-only').waitFor({ state: 'attached' });
       await assertHeadline(page);
-      await page.screenshot({ path: join(SCREENSHOT_DIR, 'blocked-readonly-390-light.png') });
-      await page.screenshot({ path: join(SCREENSHOT_DIR, 'capability-blocked-390-light.png') });
+      await captureLayouts(page, SCREENSHOT_DIR, 'blocked-readonly', async () => {
+        const visible = await assertConflictNotice(page, 'zh', false);
+        assert.equal(
+          await page.getByTestId('settings-conflict-body').innerText(),
+          '当前会话只读，无法发送。',
+        );
+        assert.equal(visible.match(/只读|仅可查看/g)?.length, 1);
+        assert.doesNotMatch(visible, /下方|恢复操作|恢复原会话|插话|排队|新一轮/);
+        assert.equal(
+          await page.getByTestId('settings-conflict-actions').locator('button').count(),
+          0,
+        );
+        assert.equal(await page.getByTestId('read-only').locator('button').count(), 0);
+        assert.equal(
+          await page.getByTestId('read-only').isVisible(),
+          false,
+          'no duplicate empty strip',
+        );
+        for (const id of ['send', 'send-as-interjection', 'send-as-queue', 'send-as-next-turn']) {
+          assert.equal(await page.getByTestId(id).count(), 0);
+        }
+      });
+      const raw = await expandRawDetails(page);
+      assert.match(raw, /"reason": "capability_insufficient"/);
+      const details = page.locator('.settings-conflict-details');
+      assert.match(await details.innerText(), /reply_settings_unavailable/);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, 'blocked-access-details-390-light.png') });
+      await details.locator('summary').click();
+      await setReadOnly(page, { reason: '原执行端未连接' });
+      await page.getByText('原执行端未连接', { exact: true }).waitFor();
+      assert.equal(
+        (await page.locator('.composer').innerText()).match(/原执行端未连接/g)?.length,
+        1,
+      );
+      await setReadOnly(page, { reason: 'ownership_conflict', reasonCode: 'ownership_conflict' });
+      await page.getByText('会话归属冲突，无法发送。', { exact: true }).waitFor();
+      await assertConflictNotice(page, 'zh', false);
+      await setReadOnly(page, { reason: 'session_in_use', reasonCode: 'session_in_use' });
+      await page.getByTestId('reply-input').waitFor();
+      const occupied = await assertConflictNotice(page, 'zh', false);
+      assert.equal(occupied.match(/会话正在使用中/g)?.length, 1);
+      assert.ok(await page.getByTestId('reply-input').isEditable());
+      assert.ok(await page.getByTestId('send').isDisabled());
+      assert.equal(
+        await page.getByTestId('settings-conflict-actions').locator('button').count(),
+        0,
+      );
+      await setReadOnly(page, { reason: 'capability_insufficient' });
+      await page.getByTestId('read-only').waitFor({ state: 'attached' });
       // Even a programmatic click inside the empty action region must not deliver.
       await page.evaluate(() => {
         const actions = document.querySelector('[data-testid="settings-conflict-actions"]');
@@ -822,9 +876,9 @@ test(
       copyChecks.push({
         branch: 'capability-blocked',
         headline: '这条消息没有发送。',
-        bodyIncludes: ['只读', '不能插话'],
-        bodyExcludes: ['作为插话发送'],
-        rawDetailsIncludes: ['reply_settings_unavailable'],
+        bodyIncludes: ['只读', '无法发送'],
+        bodyExcludes: ['作为插话发送', '下方', '恢复操作', 'capability_insufficient'],
+        rawDetailsIncludes: ['reply_settings_unavailable', 'capability_insufficient'],
       });
       actionChecks.push({
         branch: 'capability-blocked',
@@ -838,14 +892,97 @@ test(
       });
 
       // Restoring reply capability re-enables the same action with fresh facts.
-      await page.evaluate(() =>
-        (window as unknown as { __pierSetReadOnly: (v: boolean) => void }).__pierSetReadOnly(false),
-      );
+      await setReadOnly(page, null);
       await page.waitForFunction(() => {
         const button = document.querySelector('[data-testid="send-as-interjection"]');
         return button instanceof HTMLButtonElement && !button.disabled;
       });
       branchEnvelopes['capability-blocked'] = await collectEnvelopes(page);
+      await page.close();
+    }
+
+    // An active queue target remains usable with read-only base access. A
+    // subsequent capability change must immediately remove that action.
+    {
+      const page = await openPage(
+        browser,
+        { text: 'Check the queue', settings: { model: 'gpt-x' } },
+        pageErrors,
+      );
+      await page.goto(base + '/?lang=en');
+      await waitForHarnessSetter(page, '__pierSetKind');
+      await page.getByTestId('send').click();
+      const interject = page.getByTestId('send-as-interjection');
+      await interject.waitFor();
+      const english = await assertConflictNotice(page, 'en', true);
+      assert.match(english, /Changes to model are saved for the next turn/);
+      assert.equal(await interject.innerText(), 'Send as interjection');
+      await page.screenshot({ path: join(SCREENSHOT_DIR, 'active-interjection-en-390-light.png') });
+      await page.evaluate(() =>
+        (window as unknown as { __pierSetKind: (k: string) => void }).__pierSetKind('queue-only'),
+      );
+      const queue = page.getByTestId('send-as-queue');
+      await queue.waitFor();
+      await assertConflictNotice(page, 'en', true);
+      assert.equal(await queue.innerText(), 'Queue message');
+      assert.ok(await queue.isEnabled());
+      assert.equal(await interject.count(), 0);
+      await setReadOnly(page, { reason: 'capability_insufficient' });
+      await page.getByTestId('read-only').waitFor({ state: 'attached' });
+      const blocked = await assertConflictNotice(page, 'en', false);
+      assert.equal(
+        await page.getByTestId('settings-conflict-body').innerText(),
+        'This session is read-only. Sending is unavailable.',
+      );
+      assert.equal(blocked.match(/read-only/gi)?.length, 1);
+      assert.doesNotMatch(
+        blocked,
+        /actions below|restore the native|recovery actions|interjection|queue message/i,
+      );
+      assert.equal(
+        await page.getByTestId('settings-conflict-recovery').locator('button').count(),
+        0,
+      );
+      await page.screenshot({ path: join(SCREENSHOT_DIR, 'blocked-readonly-en-390-light.png') });
+      await setReadOnly(page, { reason: 'ownership_conflict', reasonCode: 'ownership_conflict' });
+      await page
+        .getByText('Conflicting session ownership prevents sending.', { exact: true })
+        .waitFor();
+      await assertConflictNotice(page, 'en', false);
+      await setReadOnly(page, null);
+      await queue.waitFor();
+      await assertNoAutoResend(page, 1);
+      await queue.click();
+      await waitForLogLength(page, 2);
+      await assertNoAutoResend(page, 2);
+      const sends = await collectEnvelopes(page);
+      assert.deepEqual(sends[1].delivery, { mode: 'queue', turnId: 'turn-live' });
+      assert.equal(sends[1].settings, null);
+      assert.notEqual(sends[0].requestId, sends[1].requestId);
+      assert.equal(sends[1].result, 'delivered');
+      branchEnvelopes['queue-only-en'] = sends;
+      await page.close();
+    }
+
+    // Permission enforcement, fork requirements and server failures retain
+    // their own alert and never offer a settings-conflict send.
+    for (const [code, status, message] of [
+      ['permission_locked', 403, '无法提高权限等级。'],
+      ['fork_required', 409, '请先创建分支。'],
+      ['send_failed', 500, '发送服务异常。'],
+    ] as const) {
+      const page = await openPage(browser, { text: '保留失败的草稿' }, pageErrors);
+      await page.goto(base + '/');
+      await waitForHarnessSetter(page, '__pierSetKind');
+      await setFailure(page, { mode: 'always', code, status, message });
+      await page.getByTestId('send').click();
+      const alert = page.getByRole('alert').filter({ hasText: message });
+      await alert.waitFor();
+      assert.match((await alert.getAttribute('class')) ?? '', /\bproblem\b/);
+      assert.equal(await page.getByTestId('settings-conflict-recovery').count(), 0);
+      assert.equal(await page.getByTestId('reply-input').inputValue(), '保留失败的草稿');
+      await assertNoAutoResend(page, 1);
+      branchEnvelopes[code] = await collectEnvelopes(page);
       await page.close();
     }
 
@@ -921,6 +1058,7 @@ test(
       await page.locator('[data-testid="settings-conflict-actions"]').waitFor();
       await waitForLogLength(page, 1);
       await assertHeadline(page);
+      await assertConflictNotice(page, 'zh', true);
       const body = (
         await page.locator('[data-testid="settings-conflict-body"]').innerText()
       ).trim();
@@ -1024,6 +1162,7 @@ test(
         `code-only rejection derives permission reason from the staged request: ${body}`,
       );
       assert.ok(!body.includes('模型'), `code-only must not invent model attribution: ${body}`);
+      await assertConflictNotice(page, 'zh', true);
       const details = page.locator('.settings-conflict-details');
       await details.locator('summary').click();
       await page.waitForFunction(() => {
@@ -1071,9 +1210,8 @@ test(
 
     // ---- Persistence across reload and per-session draft isolation ----
     {
-      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-      page.setDefaultTimeout(10_000);
-      await page.goto(base + '/');
+      const page = await openPage(browser);
+      await page.goto(base + '/?switch');
       const editor = page.locator('[data-testid="reply-input"]');
       await editor.waitFor();
       await editor.fill('刷新后仍在的草稿');
@@ -1105,90 +1243,106 @@ test(
     //      take effect together on the genuine next turn ----
     {
       const persistenceErrors: string[] = [];
-      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-      page.setDefaultTimeout(10_000);
-      page.on('pageerror', (error) => persistenceErrors.push(error.message));
+      const page = await openPage(browser, undefined, persistenceErrors);
       await page.goto(base + '/');
       const editor = page.locator('[data-testid="reply-input"]');
       await editor.waitFor();
       // Seed the draft after first load (an addInitScript seed would overwrite
       // the attached-image reference on reload).
-      await page.evaluate(() => {
-        window.sessionStorage.setItem(
-          'ai-pier.draft.sess-conflict',
-          JSON.stringify({
-            text: '带设置和图片的下一轮草稿',
-            settings: { model: 'gpt-x', effort: 'high' },
-          }),
-        );
-      });
+      const text = '带设置和图片的下一轮草稿';
+      const settings = { model: 'gpt-x', effort: 'high' };
+      await page.evaluate(
+        (draft) => {
+          window.sessionStorage.setItem('ai-pier.draft.sess-conflict', JSON.stringify(draft));
+        },
+        { text, settings },
+      );
       await page.reload();
       await editor.waitFor();
-      assert.equal(await editor.inputValue(), '带设置和图片的下一轮草稿');
-
+      assert.equal(await editor.inputValue(), text);
+      const png = await colorChart(page);
       await page.locator('input[type="file"]').setInputFiles({
-        name: 'pixel.png',
+        name: 'color-chart.png',
         mimeType: 'image/png',
-        buffer: PNG_1X1,
+        buffer: png,
       });
-      const photoImg = page.locator('.draft-photo img');
-      await photoImg.waitFor();
-      await page.waitForFunction(() => {
-        const img = document.querySelector('.draft-photo img');
-        return img instanceof HTMLImageElement && img.naturalWidth > 0;
-      });
+      await assertVisibleDraft(page, text, png);
       const storedAfterAttach = await page.evaluate(() =>
         JSON.parse(window.sessionStorage.getItem('ai-pier.draft.sess-conflict') ?? '{}'),
       );
       assert.equal(storedAfterAttach.images?.length, 1);
-      assert.deepEqual(storedAfterAttach.settings, { model: 'gpt-x', effort: 'high' });
+      assert.deepEqual(storedAfterAttach.settings, settings);
+      await assertNoAutoResend(page, 0);
 
-      // Reload: text, settings reference and the IndexedDB image must restore.
+      // A fresh document and QueryClient must read the file back from IndexedDB.
       await page.reload();
       await editor.waitFor();
-      assert.equal(await editor.inputValue(), '带设置和图片的下一轮草稿');
-      await photoImg.waitFor();
-      await page.waitForFunction(() => {
-        const img = document.querySelector('.draft-photo img');
-        return img instanceof HTMLImageElement && img.naturalWidth > 0;
-      });
       const storedAfterReload = await page.evaluate(() =>
         JSON.parse(window.sessionStorage.getItem('ai-pier.draft.sess-conflict') ?? '{}'),
       );
-      assert.equal(storedAfterReload.images?.length, 1, 'image reference survives reload');
-      assert.deepEqual(storedAfterReload.settings, { model: 'gpt-x', effort: 'high' });
+      assert.deepEqual(storedAfterReload.images, storedAfterAttach.images);
+      assert.deepEqual(storedAfterReload.settings, settings);
+      await captureLayouts(page, SCREENSHOT_DIR, 'image-restored', async () => {
+        await assertVisibleDraft(page, text, png);
+        assert.equal(await page.getByTestId('settings-conflict-recovery').count(), 0);
+        assert.equal((await collectEnvelopes(page)).length, 0);
+      });
 
-      // Ended route: the retained settings + restored image must ship on the next turn.
       await waitForHarnessSetter(page, '__pierSetKind');
       await page.evaluate(() =>
         (window as unknown as { __pierSetKind: (k: string) => void }).__pierSetKind(
           'ended-configured',
         ),
       );
-      await page.locator('[data-testid="send"]').click();
-      await page.locator('[data-testid="settings-conflict-actions"]').waitFor();
-      await page.locator('[data-testid="send-as-next-turn"]').click();
-      await waitForLogLength(page, 2);
-      const nextTurn = await page.evaluate(
-        () => (window as unknown as { __pier: { log: RecordedSend[] } }).__pier.log[1],
-      );
-      assert.equal(nextTurn.text, '带设置和图片的下一轮草稿');
-      assert.equal(nextTurn.delivery, undefined);
-      assert.deepEqual(nextTurn.settings, { model: 'gpt-x', effort: 'high' });
-      assert.equal(nextTurn.images?.length, 1, 'restored image is encoded on next turn');
-      assert.ok(
-        typeof nextTurn.images?.[0]?.data === 'string' && nextTurn.images[0].data.length > 0,
-        'image payload is non-empty base64',
-      );
-      await page.screenshot({ path: join(SCREENSHOT_DIR, 'image-restored-390-light.png') });
-      await page.screenshot({
-        path: join(SCREENSHOT_DIR, 'text-image-recovery-390-light.png'),
+      await page.getByTestId('send').click();
+      const recover = page.getByTestId('send-as-next-turn');
+      await recover.waitFor();
+      await assertNoAutoResend(page, 1);
+      await captureLayouts(page, SCREENSHOT_DIR, 'text-image-recovery', async () => {
+        await assertVisibleDraft(page, text, png);
+        await assertHeadline(page);
+        assert.ok((await recover.isVisible()) && (await recover.isEnabled()));
+        assert.equal((await collectEnvelopes(page)).length, 1);
       });
+      await recover.click();
+      await waitForLogLength(page, 2);
+      await assertNoAutoResend(page, 2);
+      const [rejected, nextTurn] = await page.evaluate(
+        () => (window as unknown as { __pier: { log: RecordedSend[] } }).__pier.log,
+      );
+      assert.equal(rejected.result, 'reply_settings_unavailable');
+      assert.equal(nextTurn.result, 'delivered');
+      assert.ok(rejected.requestId && nextTurn.requestId);
+      assert.notEqual(nextTurn.requestId, rejected.requestId);
+      for (const attempt of [rejected, nextTurn]) {
+        assert.equal(attempt.sid, 'sess-conflict');
+        assert.equal(attempt.text, text);
+        assert.equal(attempt.delivery, undefined);
+        assert.deepEqual(attempt.settings, settings);
+        assert.deepEqual(attempt.images, [
+          { mediaType: 'image/png', data: png.toString('base64') },
+        ]);
+      }
+      assert.equal(await editor.inputValue(), '');
+      assert.equal(await page.locator('.draft-photo img').count(), 0);
+      assert.equal(await page.getByTestId('settings-conflict-recovery').count(), 0);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, 'text-image-sent-390-light.png') });
       branchEnvelopes['image-settings-next-turn'] = await collectEnvelopes(page);
+      actionChecks.push({
+        branch: 'image-settings-next-turn',
+        beforeClicks: 1,
+        manualClicks: 1,
+        afterClicks: branchEnvelopes['image-settings-next-turn'].length,
+        extraSends: branchEnvelopes['image-settings-next-turn'].length - 1,
+        autoResendObserved: false,
+        recoveryDelivery: nextTurn.delivery ?? null,
+        recoverySettings: nextTurn.settings,
+      });
       assert.deepEqual(persistenceErrors, [], 'no page errors in persistence branch');
       await page.close();
     }
 
+    assert.deepEqual(pageErrors, [], 'no uncaught browser errors');
     const allEnvelopes = Object.values(branchEnvelopes).flat();
     const totals = {
       attempts: allEnvelopes.length,
@@ -1202,6 +1356,21 @@ test(
           .filter((name) => name.endsWith('.png'))
           .sort()
       : [];
+    if (EVIDENCE_DIR) {
+      for (const branch of [
+        'blocked-readonly',
+        'active-interjection',
+        'image-restored',
+        'text-image-recovery',
+      ]) {
+        for (const width of [360, 390, 1440]) {
+          for (const theme of ['light', 'dark']) {
+            const file = `${branch}-${width}-${theme}.png`;
+            assert.ok(screenshotFiles.includes(file), `missing screenshot: ${file}`);
+          }
+        }
+      }
+    }
     const minActionHeight = targetChecks.reduce<number | null>((min, entry) => {
       const height = entry.actionHeight;
       if (typeof height !== 'number') return min;
@@ -1249,6 +1418,8 @@ test(
           blockedReadonly: screenshotFiles.includes('blocked-readonly-390-light.png'),
           interjectableActive: screenshotFiles.some((f) => f.startsWith('active-interjection-')),
           endedTurn: screenshotFiles.includes('ended-turn-next-390-light.png'),
+          imageRestored: screenshotFiles.includes('image-restored-390-light.png'),
+          textImageSent: screenshotFiles.includes('text-image-sent-390-light.png'),
           textImageRecovery: screenshotFiles.includes('text-image-recovery-390-light.png'),
         },
       },

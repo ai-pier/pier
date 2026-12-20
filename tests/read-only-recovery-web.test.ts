@@ -148,7 +148,11 @@ async function createFixture(t: TestContext): Promise<Fixture> {
     webRoot: fileURLToPath(new URL('../apps/web/dist/', import.meta.url)),
   });
   const base = await server.listen({ host: '127.0.0.1', port: 0 });
-  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox'],
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+  });
   t.after(async () => {
     await browser.close();
     await server.close();
@@ -230,7 +234,7 @@ test(
         const readOnly = page.getByTestId('read-only');
         await readOnly.waitFor();
         assert.match((await readOnly.textContent()) ?? '', /仅可查看/);
-        assert.match((await readOnly.textContent()) ?? '', /Codex 原生会话报告运行错误/);
+        assert.equal((await readOnly.innerText()).split(SYSTEM_ERROR_REASON).length - 1, 1);
 
         const recovery = page.getByTestId('readonly-recovery-actions');
         await recovery.waitFor();

@@ -1,0 +1,85 @@
+.composer .readonly:empty,
+.settings-conflict-actions:empty {
+  display: none;
+}
+
+.settings-conflict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.settings-conflict-message {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+
+.settings-conflict-headline,
+.settings-conflict-body {
+  margin: 0;
+}
+
+.settings-conflict-headline {
+  color: var(--ink-primary);
+}
+
+.settings-conflict-action {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.settings-conflict-action:disabled {
+  opacity: 0.55;
+}
+
+.settings-conflict-details {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.settings-conflict-details[open] {
+  flex-basis: 100%;
+}
+
+.settings-conflict-details summary {
+  cursor: pointer;
+  padding: 8px 0;
+}
+
+.settings-conflict-details dl {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+}
+
+.settings-conflict-details dl > div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.settings-conflict-details dt {
+  font-weight: 600;
+}
+
+.settings-conflict-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-conflict-details pre {
+  margin: 0;
+  white-space: pre-wrap;
+}
