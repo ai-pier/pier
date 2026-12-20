@@ -5,6 +5,27 @@ import { buildMetrics, type UsageSessionCallItem, type UsageTokenMetrics } from 
 export const SESSION_CACHE_TTL_MS = 5_000;
 export const SESSION_CACHE_MAX_ENTRIES = 128;
 
+export function countDistinctSessions(
+  db: DatabaseSync,
+  where: { sql: string; params: SQLInputValue[]; timeOnly: boolean },
+): number {
+  const filtered = `SELECT COUNT(DISTINCT session_id) AS cnt FROM usage_calls WHERE ${where.sql}`;
+  // If the time range covers all retained calls, count in session index order
+  // without a temporary DISTINCT tree. Both time-index probes and the count
+  // share one SQLite snapshot, including during concurrent ingestion or pruning.
+  const sql = where.timeOnly
+    ? `SELECT CASE
+         WHEN EXISTS (SELECT 1 FROM usage_calls WHERE ts_ms < ?)
+           OR EXISTS (SELECT 1 FROM usage_calls WHERE ts_ms > ?)
+         THEN (${filtered})
+         ELSE (SELECT COUNT(DISTINCT session_id) FROM usage_calls)
+       END AS cnt`
+    : filtered;
+  const params = where.timeOnly ? [...where.params, ...where.params] : where.params;
+  const row = db.prepare(sql).get(...params) as { cnt: number };
+  return row.cnt;
+}
+
 interface TotalsAggRow {
   call_count: number;
   session_count: number;
