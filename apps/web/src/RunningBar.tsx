@@ -22,6 +22,7 @@ function Interrupt({
   questionOpen: boolean;
 }) {
   const cache = useQueryClient();
+  const { pick } = useLocale();
   const request = useRef<string>(undefined);
   const busy = useRef(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -81,11 +82,13 @@ function Interrupt({
         }}
       >
         {mutation.isSuccess ? (
-          '已请求中断'
+          pick('已请求中断', 'Interrupt requested')
         ) : mutation.isPending ? (
-          '正在中断…'
+          pick('正在中断…', 'Interrupting…')
         ) : (
-          <>中断 {!questionOpen && <kbd>Esc</kbd>}</>
+          <>
+            {pick('中断', 'Interrupt')} {!questionOpen && <kbd>Esc</kbd>}
+          </>
         )}
       </button>
     </>

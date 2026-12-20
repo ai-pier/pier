@@ -3,7 +3,7 @@ import type { Activity, TurnSummary } from '@ai-pier/core';
 import { LiveClock } from './flow/LiveClock.tsx';
 import { runningBarPresentation, runningSparklePaths } from './flow/run-presentation.ts';
 import { WaitingLine } from './WaitingLine.tsx';
-import type { WaitLocale } from './flow/waiting-presentation.ts';
+import { resolveWaitLocale, type WaitLocale } from './flow/waiting-presentation.ts';
 
 export interface RunningBarProps {
   activity: Activity;
@@ -17,7 +17,7 @@ export interface RunningBarProps {
   leading?: ReactNode;
   /** Host-owned controls shown after the clock. */
   trailing?: ReactNode;
-  /** UI language for the waiting line; defaults to the document language. */
+  /** Language of status, clock and waiting line. Defaults to the document language, then Chinese. */
   locale?: WaitLocale;
 }
 function Sparkles() {
@@ -52,7 +52,14 @@ export function RunningBar({
   className,
   locale,
 }: RunningBarProps) {
-  const presentation = runningBarPresentation(activity, turns, pendingSince, awaitingReply);
+  const language = resolveWaitLocale(locale);
+  const presentation = runningBarPresentation(
+    activity,
+    turns,
+    pendingSince,
+    awaitingReply,
+    language,
+  );
   const waiting = activity.waiting && activity.waiting.length > 0 ? activity.waiting : undefined;
   if (!presentation && !waiting) return null;
   return (
@@ -73,6 +80,7 @@ export function RunningBar({
               <LiveClock
                 key={presentation.start}
                 start={presentation.start}
+                locale={language}
                 className="flow-running-clock"
               />
             )}
@@ -80,7 +88,7 @@ export function RunningBar({
           </div>
         </div>
       )}
-      {waiting && <WaitingLine waiting={waiting} locale={locale} />}
+      {waiting && <WaitingLine waiting={waiting} locale={language} />}
     </>
   );
 }

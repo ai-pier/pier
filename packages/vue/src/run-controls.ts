@@ -31,7 +31,7 @@ export type WaitingLineProps = {
 export type WorkDisclosureProps = Omit<ReactWorkDisclosureProps, 'children' | 'onExpandedChange'>;
 
 const LiveClock = defineComponent({
-  props: { start: { type: Number, required: true } },
+  props: { start: { type: Number, required: true }, locale: String as PropType<WaitLocale> },
   setup(props) {
     const now = ref(Date.now());
     watch(
@@ -45,7 +45,8 @@ const LiveClock = defineComponent({
       },
       { immediate: true },
     );
-    return () => h('span', formatWorkDuration(Math.max(0, now.value - props.start), true));
+    return () =>
+      h('span', formatWorkDuration(Math.max(0, now.value - props.start), true, props.locale));
   },
 });
 
@@ -152,11 +153,13 @@ export const RunningBar = defineComponent({
   slots: Object as SlotsType<{ leading?: () => VNodeChild; trailing?: () => VNodeChild }>,
   setup(props, { slots }) {
     return () => {
+      const locale = resolveWaitLocale(props.locale);
       const presentation = runningBarPresentation(
         props.activity,
         props.turns,
         props.pendingSince,
         props.awaitingReply,
+        locale,
       );
       const waiting =
         props.activity.waiting && props.activity.waiting.length > 0
@@ -196,7 +199,7 @@ export const RunningBar = defineComponent({
               h('span', { role: 'status', title: presentation.label }, presentation.label),
               h('div', { class: 'flow-running-controls' }, [
                 presentation.start !== undefined
-                  ? h(LiveClock, { start: presentation.start, class: 'flow-running-clock' })
+                  ? h(LiveClock, { start: presentation.start, locale, class: 'flow-running-clock' })
                   : null,
                 slots.trailing?.(),
               ]),
@@ -204,7 +207,7 @@ export const RunningBar = defineComponent({
           ),
         );
       }
-      if (waiting) nodes.push(h(WaitingLine, { key: 'waiting', waiting, locale: props.locale }));
+      if (waiting) nodes.push(h(WaitingLine, { key: 'waiting', waiting, locale }));
       return nodes;
     };
   },
