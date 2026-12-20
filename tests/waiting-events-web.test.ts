@@ -9,6 +9,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 const since = new Date(Date.now() - 42_000).toISOString();
 
@@ -89,10 +90,7 @@ async function fixture(t: { after: (fn: () => Promise<void> | void) => void }) {
 
 async function openIdle(page: Page, home: string, mobile: boolean) {
   await page.goto(home);
-  if (mobile) {
-    await page.getByTestId('mobile-sidebar-toggle').waitFor();
-    await page.getByTestId('mobile-sidebar-toggle').click();
-  }
+  if (mobile) await openMobileSessionList(page);
   await page.getByTestId('session-row').first().waitFor({ state: 'visible' });
   const row = page.locator('[data-testid="session-row"]', { hasText: '后台子代理评审' });
   await row.click();

@@ -1,0 +1,16 @@
+/* ==========================================================================
+   Mobile navigation layers (<= 760px)
+   `.app-frame[data-mobile-layer]` is derived from the URL by useMobileNavStack:
+   list | more -> the session list is the root page;
+   detail | compose -> the session thread or new-session page fills the frame;
+   view -> a workspace view replaces the console entirely.
+   ========================================================================== */
+@media (max-width: 760px) {
+  .app-frame:is([data-mobile-layer='list'], [data-mobile-layer='more']) .shell-workspace {
+    display: none;
+  }
+
+  .app-frame:is([data-mobile-layer='detail'], [data-mobile-layer='compose']) .shell .sidebar {
+    display: none;
+  }
+}

@@ -57,6 +57,7 @@ import {
   stripMarkdownInline,
   stripMarkdownMultiline,
 } from '../plugins/matters/src/web/escalation-format.ts';
+import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL('../apps/daemon/src/cli.ts', import.meta.url));
@@ -4975,10 +4976,10 @@ test(
       return firstId === coordBOldId;
     });
 
-    // 9. Mobile viewport (390x844) single-row top bar check (open sidebar from mobile home first)
+    // 9. Mobile viewport (390x844) single-row top bar check (the session list is the mobile root)
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await page.locator('[data-testid="mobile-sidebar-toggle"]').click();
+    await openMobileSessionList(page);
     await page.waitForSelector('[data-testid="matter-scope-bar"]');
     await assertSingleRowTopBar('mobile-390');
 
@@ -5759,7 +5760,7 @@ test(
     // Mobile 390px zero-overflow check on New Matter Drawer (expanded bootstrap env) in light & dark
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await page.locator('[data-testid="mobile-sidebar-toggle"]').click();
+    await openMobileSessionList(page);
     await page.waitForSelector('[data-testid="create-matter-btn"]');
     await page.getByTestId('create-matter-btn').click();
     await drawer.waitFor();

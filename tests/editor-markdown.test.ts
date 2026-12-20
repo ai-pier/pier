@@ -713,6 +713,11 @@ test(
     await homeInput.press('Enter');
     assert.equal(await editorValue(homeInput), '• 任务一\n- ');
     await page.setViewportSize({ width: 390, height: 844 });
+    // The mobile root is the session list; enter the compose layer by URL so the draft stays mounted.
+    await page.evaluate(() => {
+      location.hash = 'compose=1';
+    });
+    await home.locator('[data-markdown-editor="true"]').waitFor();
     assert.ok(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       'home composer with Markdown editor has zero horizontal overflow on 390px mobile',

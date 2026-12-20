@@ -8,6 +8,12 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import {
+  mobileLayer,
+  openMobileCompose,
+  openMobileSessionList,
+  waitForMobileLayer,
+} from './helpers/mobile-nav.ts';
 
 interface Manifest {
   name: string;
@@ -66,7 +72,8 @@ async function fixture(t: TestContext) {
     await rm(directory, { recursive: true, force: true });
   });
   const thread = base + '/#token=' + journal.token + '&session=' + encodeURIComponent(id);
-  return { browser, base, thread };
+  const home = base + '/#token=' + journal.token;
+  return { browser, base, thread, home, id };
 }
 
 async function assertTheme(page: Page, theme: 'light' | 'dark') {
@@ -171,7 +178,8 @@ test('public PWA resources and 390px touch workbench work in light and dark mode
         await page.locator('.transcript [data-message-id]').first().waitFor();
         await assertTheme(page, next);
         await page.locator('.thread-head .back').click();
-        await page.locator('.shell.is-mobile-sidebar-open').waitFor();
+        await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+        await page.locator('[data-pier-sidebar]').first().waitFor();
         const beforeGesture = page.url();
         const touch = await context.newCDPSession(page);
         await touch.send('Input.synthesizeScrollGesture', {
@@ -190,6 +198,121 @@ test('public PWA resources and 390px touch workbench work in light and dark mode
     });
   }
   t.diagnostic('390px iPhone touch screenshots: ' + screenshots);
+});
+
+async function historyFacts(page: Page) {
+  return page.evaluate(() => ({
+    length: history.length,
+    session: new URLSearchParams(location.hash.slice(1)).get('session'),
+    compose: new URLSearchParams(location.hash.slice(1)).get('compose'),
+  }));
+}
+
+test('390px system back walks the URL-derived navigation stack and 1440 history is unchanged', async (t) => {
+  const { browser, thread, id } = await fixture(t);
+  await t.test('390 deep link, overlays, compose and reload', async () => {
+    // A brand-new context opens a public session ID directly, as a notification would.
+    const context = await browser.newContext({
+      ...devices['iPhone 13'],
+      viewport: { width: 390, height: 844 },
+    });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto(thread);
+    await page.locator('.transcript [data-message-id]').first().waitFor();
+    await waitForMobileLayer(page, 'detail');
+    assert.equal(await page.locator('[data-pier-sidebar]').first().isVisible(), false);
+    const deep = await historyFacts(page);
+    assert.equal(deep.session, id);
+    // about:blank + synthesized list root + the deep link itself.
+    assert.equal(deep.length, 3);
+
+    // Synthesized back stack: one back step lands on the list root, forward restores detail.
+    await page.goBack();
+    await waitForMobileLayer(page, 'list');
+    await page.locator('[data-pier-sidebar]').first().waitFor();
+    assert.equal((await historyFacts(page)).session, null);
+    await page.goForward();
+    await waitForMobileLayer(page, 'detail');
+    await page.locator('.transcript [data-message-id]').first().waitFor();
+
+    // A reload keeps the layer and does not synthesize a second root entry.
+    await page.reload();
+    await page.locator('.transcript [data-message-id]').first().waitFor();
+    assert.equal(await mobileLayer(page), 'detail');
+    assert.equal((await historyFacts(page)).length, deep.length);
+
+    // Overlay: back closes only the dialog and stays on the detail layer.
+    await page.getByRole('button', { name: '分享会话' }).click();
+    const share = page.locator('.share-panel');
+    await share.waitFor();
+    assert.equal((await historyFacts(page)).length, deep.length + 1);
+    await page.goBack();
+    await share.waitFor({ state: 'detached' });
+    assert.equal(await mobileLayer(page), 'detail');
+    assert.equal((await historyFacts(page)).session, id);
+
+    // Closing in code pops its history step: the next back goes to the list, not a stale step.
+    await page.getByRole('button', { name: '分享会话' }).click();
+    await share.waitFor();
+    await page.keyboard.press('Escape');
+    await share.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => !(history.state && 'pierOverlayKey' in history.state));
+    assert.equal(await mobileLayer(page), 'detail');
+    await page.goBack();
+    await waitForMobileLayer(page, 'list');
+
+    // List -> detail pushes; system back returns; the header back control pops instead of pushing.
+    await page.locator('[data-session-id="' + id + '"]').click();
+    await waitForMobileLayer(page, 'detail');
+    const pushed = await historyFacts(page);
+    await page.goBack();
+    await waitForMobileLayer(page, 'list');
+    await page.locator('[data-session-id="' + id + '"]').click();
+    await waitForMobileLayer(page, 'detail');
+    await openMobileSessionList(page);
+    assert.equal((await historyFacts(page)).length, pushed.length);
+
+    // Compose is its own layer pushed from the list, with a labelled back control and no list close button.
+    assert.equal(await page.locator('.sidebar-mobile-close').count(), 0);
+    await openMobileCompose(page);
+    assert.equal((await historyFacts(page)).compose, '1');
+    assert.equal((await page.getByTestId('mobile-sidebar-toggle').innerText()).trim(), '会话列表');
+    await page.reload();
+    await page.getByTestId('home-composer').waitFor();
+    assert.equal(await mobileLayer(page), 'compose');
+    await page.goBack();
+    await waitForMobileLayer(page, 'list');
+    await openMobileCompose(page);
+    await openMobileSessionList(page);
+    assert.equal((await historyFacts(page)).compose, null);
+    assert.deepEqual(errors, []);
+  });
+
+  await t.test('1440 desktop adds no history entries for overlays or deep links', async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    t.after(() => page.close());
+    await page.goto(thread);
+    await page.locator('.transcript [data-message-id]').first().waitFor();
+    assert.equal(await page.locator('.app-frame').getAttribute('data-mobile-layer'), null);
+    // about:blank + the deep link: desktop never synthesizes a list root.
+    assert.equal((await historyFacts(page)).length, 2);
+    await page.getByRole('button', { name: '分享会话' }).click();
+    await page.locator('.share-panel').waitFor();
+    assert.equal((await historyFacts(page)).length, 2);
+    await page.keyboard.press('Escape');
+    await page.locator('.share-panel').waitFor({ state: 'detached' });
+    assert.equal((await historyFacts(page)).length, 2);
+    await page.getByTestId('sidebar-new-chat').click();
+    await page.getByTestId('home-composer').waitFor();
+    const fresh = await historyFacts(page);
+    assert.deepEqual([fresh.length, fresh.session, fresh.compose], [3, null, null]);
+    await page.goBack();
+    await page.locator('.transcript [data-message-id]').first().waitFor();
+    assert.equal((await historyFacts(page)).session, id);
+  });
 });
 
 test('viewport CSS keeps 100vh/body protection without modern supports and leaves embed hosts alone', async (t) => {

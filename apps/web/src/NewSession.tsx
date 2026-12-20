@@ -96,13 +96,13 @@ export function NewSession(props: NewSessionProps) {
         <div className="home-mobile-bar">
           <button
             type="button"
-            className="icon-button home-mobile-menu-btn"
+            className="home-mobile-back"
             data-testid="mobile-sidebar-toggle"
-            aria-label={isEn ? 'Open session list' : '打开会话列表'}
-            title={isEn ? 'Session list' : '会话列表'}
+            aria-label={isEn ? '‹ Sessions' : '‹ 会话列表'}
             onClick={onOpenSidebar}
           >
-            <Icon name="list" size={16} />
+            <Icon name="chevronLeft" size={18} />
+            <span>{isEn ? 'Sessions' : '会话列表'}</span>
           </button>
         </div>
       )}

@@ -111,6 +111,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/journal-normalize-failure.test.ts': 1,
     'tests/terminal-device-acl.test.ts': 3,
     'tests/postgres-marks-maintenance.test.ts': 3,
+    'tests/mobile-nav-stack.test.ts': 1,
   }),
 );
 

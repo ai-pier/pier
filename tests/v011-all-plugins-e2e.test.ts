@@ -23,6 +23,7 @@ import { createPreviewPlugin } from '../plugins/preview/src/index.ts';
 import { createScreenPlugin } from '../plugins/screen/src/index.ts';
 import { createTerminalPlugin } from '../plugins/terminal/src/index.ts';
 import { createUsagePlugin } from '../plugins/usage/src/index.ts';
+import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
 
 const execFileAsync = promisify(execFile);
 const cliEntry = resolve('apps/daemon/src/cli.ts');
@@ -829,10 +830,11 @@ test(
         );
 
         if (q.mobile) {
-          // Mobile lands directly on the minimal Home Composer; open sidebar to inspect Matters tree.
+          // Mobile lands on the session list root; push the Home Composer, then return to inspect Matters tree.
+          await openMobileCompose(page);
           await page.waitForSelector('[data-testid="home-composer"]', { timeout: 15_000 });
           await assertNoHorizontalOverflow('home-composer');
-          await page.locator('[data-testid="mobile-sidebar-toggle"]').click();
+          await openMobileSessionList(page);
         }
 
         // Verify Matters sidebar renders our seeded Matter.

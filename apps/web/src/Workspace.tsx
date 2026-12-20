@@ -29,6 +29,7 @@ import { SessionThreadPane, type DemoSource } from './SessionThreadPane.tsx';
 import { useAttentionDismissals } from './useAttentionDismissals.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
+import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
 import { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 import { catalogNotices, connectionBannerKind } from './workspace/catalog-notices.ts';
 import { DemoControls } from './workspace/DemoControls.tsx';
@@ -114,9 +115,8 @@ export function Workspace({
   const {
     view,
     selectView,
-    mobileSidebarOpen,
-    setMobileSidebarOpen,
-    isMobileViewport,
+    mobileLayer,
+    backToList,
     selected,
     selectedSession,
     creationSeed,
@@ -145,6 +145,10 @@ export function Workspace({
       text: seed.text,
       preferredPermissionMode: seed.permissionMode,
     });
+  useMobileOverlay(Boolean(shareTarget), 'share', () => setShareTarget(null));
+  useMobileOverlay(showProtocol, 'protocol', () => setShowProtocol(false));
+  useMobileOverlay(showDevices, 'devices', () => setShowDevices(false));
+  useMobileOverlay(showProviders, 'providers', () => setShowProviders(false));
   useEffect(() => {
     if (catalog.error instanceof PierClientError && catalog.error.status === 401) {
       const token = readToken();
@@ -201,7 +205,7 @@ export function Workspace({
     />
   );
 
-  const workspaceVisible = view === 'console' && !(isMobileViewport && mobileSidebarOpen);
+  const workspaceVisible = view === 'console' && mobileLayer !== 'list' && mobileLayer !== 'more';
 
   const sidePaneElement = (
     <SidePaneHost
@@ -285,7 +289,7 @@ export function Workspace({
           },
         }}
       >
-        <div className="app-frame">
+        <div className="app-frame" data-mobile-layer={mobileLayer}>
           {view !== 'settings' && (
             <CommandBar
               view={view}
@@ -333,7 +337,9 @@ export function Workspace({
                 theme={theme}
                 onToggleTheme={onToggleTheme}
                 onBack={() =>
-                  history.state?.fromWorkspace ? history.back() : selectView('console')
+                  history.state?.fromWorkspace || history.state?.pierBelow === 'list'
+                    ? history.back()
+                    : selectView('console')
                 }
                 onOpenPlugins={() => navigateView('plugins')}
                 workspacePermission={workspacePermission}
@@ -345,7 +351,6 @@ export function Workspace({
                 className={
                   'shell' +
                   (selected ? ' has-selection' : '') +
-                  (mobileSidebarOpen ? ' is-mobile-sidebar-open' : '') +
                   (sidePaneOpen ? ' has-side-pane' : '')
                 }
               >
@@ -353,10 +358,7 @@ export function Workspace({
                   client={api}
                   sessions={sessions}
                   selectedSessionId={selected}
-                  onSelectSession={(id) => {
-                    setMobileSidebarOpen(false);
-                    navigate(id);
-                  }}
+                  onSelectSession={navigate}
                   issues={catalogData?.issues ?? []}
                   loading={catalog.isPending}
                   failure={sidebarFailure}
@@ -375,7 +377,6 @@ export function Workspace({
                   footerExtra={demoControls}
                   forcedTriage={forcedTriage}
                   onClearForcedTriage={() => setForcedTriage(undefined)}
-                  onCloseMobile={() => setMobileSidebarOpen(false)}
                   onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
                 />
                 <div className="shell-workspace">
@@ -405,7 +406,7 @@ export function Workspace({
                       onActivatePane={() => setActivePane('main')}
                       initialHandoff={createdHandoff}
                       onClearHandoff={clearCreatedHandoff}
-                      onOpenSidebar={() => setMobileSidebarOpen(true)}
+                      onOpenSidebar={backToList}
                       sidePaneTriggers={
                         <PluginSidePaneTriggers
                           session={selectedSession}
@@ -438,7 +439,7 @@ export function Workspace({
                       lineageKind={creationSeed?.lineageKind}
                       preserveForm={creationSeed?.preserveForm}
                       onManageProviders={() => setShowProviders(true)}
-                      onOpenSidebar={() => setMobileSidebarOpen(true)}
+                      onOpenSidebar={backToList}
                       onCreated={onSessionCreated}
                     />
                   )}

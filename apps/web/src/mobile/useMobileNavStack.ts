@@ -1,0 +1,219 @@
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+
+/**
+ * Mobile navigation stack. The URL is the only fact source for the visible layer and this
+ * module owns every workspace history write, so system back walks the stack the UI shows.
+ * Desktop widths never receive extra history entries.
+ */
+export type MobileLayer = 'list' | 'compose' | 'detail' | 'view' | 'more';
+export const MOBILE_NAV_QUERY = '(max-width: 760px)';
+const VIEW_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/;
+const LAYER_PARAMS = ['session', 'compose', 'more'] as const;
+const LAYERS: readonly string[] = ['list', 'compose', 'detail', 'view', 'more'];
+
+/** Workspace keys stored in `history.state`; foreign keys are preserved untouched. */
+interface NavState {
+  below?: MobileLayer;
+  overlayKey?: string;
+}
+
+type OverlayEntry = { id: string; key: string; onClose(): void };
+
+/** The workspace view named by `?view=`; unknown values fall back to the console. */
+export function workspaceViewOf(search: string): string {
+  const param = new URLSearchParams(search).get('view');
+  if (param === 'settings' || param === 'plugins') return param;
+  if (param && VIEW_PATTERN.test(param)) return param;
+  return 'console';
+}
+
+export function mobileLayerOf(url: Pick<URL, 'search' | 'hash'>): MobileLayer {
+  if (workspaceViewOf(url.search) !== 'console') return 'view';
+  const hash = new URLSearchParams(url.hash.slice(1));
+  if (hash.get('more') === '1') return 'more';
+  if (hash.get('session')) return 'detail';
+  if (hash.get('compose') === '1') return 'compose';
+  return 'list';
+}
+
+export function isMobileNavViewport(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.(MOBILE_NAV_QUERY).matches === true;
+}
+
+function isLayer(value: unknown): value is MobileLayer {
+  return typeof value === 'string' && LAYERS.includes(value);
+}
+
+function readNavState(raw: unknown): NavState {
+  if (!raw || typeof raw !== 'object') return {};
+  const { pierBelow, pierOverlayKey } = raw as Record<string, unknown>;
+  return {
+    below: isLayer(pierBelow) ? pierBelow : undefined,
+    overlayKey: typeof pierOverlayKey === 'string' ? pierOverlayKey : undefined,
+  };
+}
+
+function baseState(): Record<string, unknown> {
+  const raw: unknown = history.state;
+  if (!raw || typeof raw !== 'object') return {};
+  const { pierOverlay: _overlay, pierOverlayKey: _key, ...rest } = raw as Record<string, unknown>;
+  return rest;
+}
+
+// Traversals we start ourselves; writes issued meanwhile wait for them to land.
+let pendingTraversals = 0;
+const deferred: Array<() => void> = [];
+const overlays: OverlayEntry[] = [];
+let overlaySeq = 0;
+let listening = false;
+
+function onPopState() {
+  if (pendingTraversals > 0) {
+    pendingTraversals -= 1;
+    if (pendingTraversals === 0) for (const run of deferred.splice(0)) run();
+    return;
+  }
+  const current = readNavState(history.state).overlayKey;
+  while (overlays.length && overlays[overlays.length - 1].key !== current) {
+    overlays.pop()!.onClose();
+  }
+}
+
+function ensureListener() {
+  if (listening) return;
+  listening = true;
+  window.addEventListener('popstate', onPopState);
+}
+
+function traverse(delta: number) {
+  ensureListener();
+  pendingTraversals += 1;
+  history.go(-delta);
+}
+
+function whenSettled(run: () => void) {
+  if (pendingTraversals > 0) deferred.push(run);
+  else run();
+}
+
+/**
+ * Write a workspace hash. On mobile, swapping between non-root layers replaces
+ * the entry so the list root always stays exactly one back step away.
+ */
+export function commitNavigation(hash: string, replace: boolean): void {
+  whenSettled(() => {
+    const url = new URL(location.href);
+    url.hash = hash;
+    if (url.href === location.href) return;
+    const oldURL = location.href;
+    let mode: 'push' | 'replace' = replace ? 'replace' : 'push';
+    let state: { pierBelow: MobileLayer } | null = null;
+    if (isMobileNavViewport()) {
+      const current = readNavState(history.state);
+      const from = mobileLayerOf(location);
+      const to = mobileLayerOf(url);
+      let below: MobileLayer | undefined = from;
+      if (current.overlayKey) mode = 'replace';
+      else if (mode === 'replace' || (to !== 'list' && (from === 'detail' || from === 'compose'))) {
+        mode = 'replace';
+        below = current.below;
+      }
+      if (below) state = { pierBelow: below };
+    }
+    if (mode === 'replace') history.replaceState(state, '', url);
+    else history.pushState(state, '', url);
+    window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: url.href }));
+  });
+}
+
+/** Leave a detail/compose layer: pop when the list root is directly below. */
+export function backToList(): void {
+  const state = readNavState(history.state);
+  if (isMobileNavViewport() && state.below === 'list' && !state.overlayKey) traverse(1);
+  else commitNavigation('', false);
+}
+
+/**
+ * Register a mobile drawer, sheet or dialog. System back closes the topmost
+ * overlay only; calling the returned release after closing in code removes the
+ * history entry again so no stale step remains.
+ */
+export function pushOverlay(id: string, onClose: () => void): () => void {
+  if (!isMobileNavViewport()) return () => {};
+  ensureListener();
+  const key = `${performance.timeOrigin}:${(overlaySeq += 1)}`;
+  overlays.push({ id, key, onClose });
+  whenSettled(() => {
+    if (!overlays.some((entry) => entry.key === key)) return;
+    history.pushState({ ...baseState(), pierOverlay: id, pierOverlayKey: key }, '');
+  });
+  return () => {
+    const index = overlays.findIndex((entry) => entry.key === key);
+    if (index < 0) return;
+    const closing = overlays.splice(index);
+    for (const child of closing.slice(1).reverse()) child.onClose();
+    const top = closing[closing.length - 1];
+    if (readNavState(history.state).overlayKey === top.key) traverse(closing.length);
+  };
+}
+
+let synthesized = false;
+/**
+ * A mobile deep link opened in a fresh tab (notification, shared URL) gets the
+ * list root inserted beneath it, so one back step lands on the list instead of
+ * leaving the app. Reloads keep their history state and are left untouched.
+ */
+export function synthesizeMobileBackStack(): void {
+  if (synthesized || !isMobileNavViewport()) return;
+  synthesized = true;
+  const state = readNavState(history.state);
+  if (state.overlayKey) {
+    // A reload dropped the overlay that owned this entry; remove the stale step.
+    traverse(1);
+    return;
+  }
+  if (state.below || mobileLayerOf(location) === 'list') return;
+  const deep = location.href;
+  const root = new URL(deep);
+  root.searchParams.delete('view');
+  const hash = new URLSearchParams(root.hash.slice(1));
+  for (const name of LAYER_PARAMS) hash.delete(name);
+  root.hash = hash.toString();
+  history.replaceState(null, '', root);
+  history.pushState({ ...baseState(), pierBelow: 'list' }, '', deep);
+}
+
+function subscribeViewport(callback: () => void) {
+  const query = window.matchMedia?.(MOBILE_NAV_QUERY);
+  query?.addEventListener('change', callback);
+  return () => query?.removeEventListener('change', callback);
+}
+
+function subscribeLocation(callback: () => void) {
+  const events = ['hashchange', 'popstate'] as const;
+  for (const name of events) window.addEventListener(name, callback);
+  return () => events.forEach((name) => window.removeEventListener(name, callback));
+}
+
+const currentLayer = () => mobileLayerOf(location);
+
+/** Close a mobile overlay through history while `open` is true. */
+export function useMobileOverlay(open: boolean, id: string, onClose: () => void): void {
+  const close = useRef(onClose);
+  useEffect(() => {
+    close.current = onClose;
+  });
+  useEffect(() => {
+    if (!open) return;
+    return pushOverlay(id, () => close.current());
+  }, [open, id]);
+}
+
+export function useMobileNavStack() {
+  const isMobile = useSyncExternalStore(subscribeViewport, isMobileNavViewport, () => false);
+  const mobileLayer = useSyncExternalStore(subscribeLocation, currentLayer, () => 'list' as const);
+  useEffect(() => {
+    synthesizeMobileBackStack();
+  }, []);
+  return { isMobile, mobileLayer, pushOverlay, backToList };
+}

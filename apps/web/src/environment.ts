@@ -1,6 +1,7 @@
 import type { TurnDelivery } from '@ai-pier/core';
 import { discardImages, type DraftImage } from './draft-images.ts';
 import { PierClientError, type ReplySettings, type SessionMention } from '@ai-pier/sdk';
+import { commitNavigation } from './mobile/useMobileNavStack.ts';
 
 const TOKEN_KEY = 'ai-pier.token';
 const LOCAL_BROWSER_GRANT_KEY = 'ai-pier.local-browser-grant';
@@ -150,10 +151,19 @@ export function storeShareSession(shareId: string, grant: StoredShareAccess) {
 export function clearShareSession(shareId: string) {
   sessionStorage.removeItem(SHARE_TOKEN_PREFIX + shareId);
 }
-export function navigate(id: string) {
+export interface NavigateOptions {
+  /** Mobile only: open the new-session layer instead of the list root. */
+  compose?: boolean;
+  more?: boolean;
+  replace?: boolean;
+}
+/** The URL hash is the single fact source for the selected session and mobile layer. */
+export function navigate(id: string, options: NavigateOptions = {}) {
   const next = new URLSearchParams();
   if (id) next.set('session', id);
-  location.hash = next.toString();
+  else if (options.compose) next.set('compose', '1');
+  else if (options.more) next.set('more', '1');
+  commitNavigation(next.toString(), options.replace === true);
 }
 export function onNavigate(callback: () => void): () => void {
   window.addEventListener('hashchange', callback);

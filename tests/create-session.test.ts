@@ -16,6 +16,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { openMobileCompose } from './helpers/mobile-nav.ts';
 
 test(
   'new session preserves origin and first text with image through the Web and fresh API',
@@ -502,6 +503,7 @@ test(
       localStorage.setItem('ai-pier.last-permission.codex', 'auto-review');
     }, journal.token);
     await freshPage.goto(baseUrl);
+    await openMobileCompose(freshPage);
     const freshHome = freshPage.getByTestId('home-composer');
     await freshHome.waitFor();
     await freshPage.waitForFunction(() =>

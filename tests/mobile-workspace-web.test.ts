@@ -24,6 +24,7 @@ import {
   type UsageSessionResponse,
 } from '../plugins/usage/src/index.ts';
 import type { QuotaSessionResponse } from '../plugins/usage/src/quota-model.ts';
+import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
 
 const quotaProvider: ProviderProfile = {
   id: 'custom-gateway',
@@ -214,9 +215,15 @@ async function checkHome(page: Page, mobile: boolean, name: string, matterId: st
   );
   assert.equal(layout.overflow, 'ellipsis');
   if (mobile) {
+    // Compose is pushed from the list root: a labelled back control sits top-left above the title.
     const title = await page.locator('.home-title').boundingBox();
-    const menu = await page.getByTestId('mobile-sidebar-toggle').boundingBox();
-    assert.ok(title && menu && Math.abs(title.y - menu.y) <= 2);
+    const back = page.getByTestId('mobile-sidebar-toggle');
+    const menu = await back.boundingBox();
+    assert.ok(
+      title && menu && menu.x <= 14 && menu.y + menu.height <= title.y + 1 && menu.height >= 44,
+      JSON.stringify({ title, menu }),
+    );
+    assert.equal((await back.innerText()).trim(), '会话列表');
   }
   async function checkSelects(count: number) {
     const styles = await fields.locator('select').evaluateAll((els) =>
@@ -403,14 +410,18 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
   await page.screenshot({ path: resolve('dist/quota-visual', `workspace-${name}header.png`) });
   for (const trigger of await head.locator('.pier-sp-tools-trigger, .head-menu > summary').all()) {
     await trigger.click();
-    const popover = head.locator('.pier-sp-tools-popover, .head-menu[open] > :is(nav,dl)');
+    // Narrow widths present the tools menu as an edge-to-edge bottom sheet (auto presentation).
+    const popover = head.locator(
+      '.pier-sp-tools-popover, .pier-sp-tools-sheet[open] .pier-sheet-panel, .head-menu[open] > :is(nav,dl)',
+    );
     const box = await popover.boundingBox();
     const viewport = page.viewportSize()!;
+    const inset = (await popover.evaluate((el) => el.matches('.pier-sheet-panel'))) ? 0 : 2;
     assert.ok(
       box &&
-        box.x >= 2 &&
+        box.x >= inset &&
         box.y >= 0 &&
-        box.x + box.width <= viewport.width - 2 &&
+        box.x + box.width <= viewport.width - inset &&
         box.y + box.height <= viewport.height,
       JSON.stringify(box),
     );
@@ -504,9 +515,10 @@ test(
           await page.locator('html[data-theme="' + theme + '"]').waitFor();
           await page.getByTestId('nav-more-views-trigger').waitFor();
           await page.evaluate(() => document.fonts.ready);
+          if (mobile) await openMobileCompose(page);
           await checkHome(page, mobile, name, matterId);
           await checkRail(page, name);
-          if (mobile) await page.getByTestId('mobile-sidebar-toggle').click();
+          if (mobile) await openMobileSessionList(page);
           await checkDrawer(page, name);
           await page.locator('[data-session-id="' + lead + '"]').click();
           await checkSession(page, mobile, name);

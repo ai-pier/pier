@@ -11,12 +11,6 @@
   background: var(--bg-canvas);
 }
 
-@media (max-width: 760px) {
-  .shell.is-mobile-sidebar-open .shell-workspace {
-    display: none;
-  }
-}
-
 @media (min-width: 1024px) and (max-width: 1360px) {
   .shell.has-side-pane .sidebar {
     width: 248px;

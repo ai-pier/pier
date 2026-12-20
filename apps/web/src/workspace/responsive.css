@@ -125,13 +125,6 @@
   .showcase-walkthrough {
     display: none;
   }
-  .shell:not(.is-mobile-sidebar-open) .sidebar {
-    display: none;
-  }
-  .shell.is-mobile-sidebar-open .thread,
-  .shell.is-mobile-sidebar-open .home-stage {
-    display: none;
-  }
   .ops-topbar {
     height: auto;
     padding: 10px 14px;

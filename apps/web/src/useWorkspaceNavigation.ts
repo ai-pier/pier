@@ -4,16 +4,13 @@ import { historyLimits, type Agent, type Detail, type Session } from '@ai-pier/c
 import type { CreatedSessionHandoff } from './NewSession.tsx';
 import { navigate, onNavigate, sessionInUrl } from './environment.ts';
 import type { DemoSource, WorkspaceLifecycle } from './SessionThreadPane.tsx';
+import {
+  isMobileNavViewport,
+  useMobileNavStack,
+  workspaceViewOf,
+} from './mobile/useMobileNavStack.ts';
 
-function initialView(): string {
-  const param = new URLSearchParams(location.search).get('view');
-  if (param === 'settings' || param === 'plugins') return param;
-  if (param === 'console') return 'console';
-  if (param && /^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$/.test(param)) {
-    return param;
-  }
-  return 'console';
-}
+const initialView = () => workspaceViewOf(location.search);
 
 type CreationSeed = {
   deviceId?: string;
@@ -61,21 +58,8 @@ export function useWorkspaceNavigation({
     },
     [view],
   );
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [isMobileViewport, setIsMobileViewport] = useState(
-    () =>
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(max-width: 760px)').matches,
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mql = window.matchMedia('(max-width: 760px)');
-    setIsMobileViewport(mql.matches);
-    const onChange = (event: MediaQueryListEvent) => setIsMobileViewport(event.matches);
-    mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
-  }, []);
+  const { isMobile: isMobileViewport, mobileLayer, pushOverlay, backToList } = useMobileNavStack();
+  const openMobileMore = useCallback(() => navigate('', { more: true }), []);
   const [demoDismissedPrimary, setDemoDismissedPrimary] = useState(false);
   const [creationSeedKey, setCreationSeedKey] = useState(0);
   const [creationPreset, setCreationPreset] = useState<'standard' | 'mesh'>('standard');
@@ -95,7 +79,6 @@ export function useWorkspaceNavigation({
   const openNewSessionHome = useCallback(
     (seed?: CreationSeed & { enableMcp?: boolean }) => {
       closeSidePane();
-      setMobileSidebarOpen(false);
       if (demo) setDemoDismissedPrimary(true);
       setCreationPreset(seed?.enableMcp ? 'mesh' : 'standard');
       setCreationSeed((prev) =>
@@ -126,7 +109,7 @@ export function useWorkspaceNavigation({
             : undefined,
       );
       setCreationSeedKey((prev) => prev + 1);
-      navigate('');
+      navigate('', { compose: isMobileNavViewport() });
       selectView('console');
     },
     [closeSidePane, demo, selectView],
@@ -160,11 +143,10 @@ export function useWorkspaceNavigation({
   const openInConsole = useCallback(
     (sessionId: string) => {
       closeSideTab(`session:${sessionId}`);
-      setMobileSidebarOpen(false);
       navigate(sessionId);
       selectView('console');
     },
-    [closeSideTab, navigate, selectView],
+    [closeSideTab, selectView],
   );
 
   useEffect(() => {
@@ -187,16 +169,18 @@ export function useWorkspaceNavigation({
     setCreationPreset('standard');
     setCreationSeed(undefined);
     setCreatedHandoff(handoff);
-    setMobileSidebarOpen(false);
     if (view !== 'console') selectView('console');
   }
 
   return {
     view,
     selectView,
-    mobileSidebarOpen,
-    setMobileSidebarOpen,
     isMobileViewport,
+    /** Visible mobile layer derived from the URL; undefined at desktop widths. */
+    mobileLayer: isMobileViewport ? mobileLayer : undefined,
+    pushOverlay,
+    backToList,
+    openMobileMore,
     selected,
     selectedSession,
     creationSeed,

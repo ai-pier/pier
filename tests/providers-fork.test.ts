@@ -1691,8 +1691,13 @@ test('Default provider per wireApi E2E: auto-default on create, native override,
       await page.waitForTimeout(250);
       await maybeShot(page, '06-desktop-1440-dark-newsession-claude-default.png');
 
-      // Mobile 390px Dark check on Home Composer
+      // Mobile 390px Dark check on Home Composer (the mobile root is the list; enter the compose layer by URL
+      // so the desktop form state above stays mounted).
       await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => {
+        location.hash = 'compose=1';
+      });
+      await page.locator('.app-frame[data-mobile-layer="compose"]').waitFor();
       await page.waitForTimeout(150);
       await assertNoHorizontalOverflow(page, 'mobile-390-dark-newsession');
       await maybeShot(page, '07-mobile-390-dark-newsession-default.png');

@@ -20,6 +20,7 @@ import type {
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
 
 async function observed(promise: Promise<void>, label: string) {
   const timer = AbortSignal.timeout(8000);
@@ -483,8 +484,9 @@ test(
 
       const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
       await mobile.goto(address + '/#token=' + encodeURIComponent(journal.token));
+      await openMobileCompose(mobile);
       await mobile.getByTestId('home-composer').waitFor();
-      await mobile.getByTestId('mobile-sidebar-toggle').click();
+      await openMobileSessionList(mobile);
       await mobile.getByTestId('sidebar-filter-toggle').click();
       await mobile.getByRole('button', { name: 'Codex', exact: true }).click();
       await mobile.getByTestId('sidebar-filter-toggle').click();
@@ -649,7 +651,7 @@ test(
       const secondContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
       const phone = await secondContext.newPage();
       await phone.goto(address + '/#token=' + encodeURIComponent(journal.token));
-      await phone.getByTestId('mobile-sidebar-toggle').click();
+      await openMobileSessionList(phone);
       await phone.getByTestId('session-row').first().waitFor();
       await phone.locator('.triage-tab', { hasText: '待介入' }).click();
       await phone.getByText('暂无待介入会话。', { exact: true }).waitFor();

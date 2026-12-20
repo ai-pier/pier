@@ -12,6 +12,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { createRuntimeManagement } from '../apps/daemon/src/runtime-management.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
+import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 function session(nativeId: string, title: string): NativeSession {
   return {
@@ -154,7 +155,7 @@ test(
           await page.goto(env.baseUrl + '/#token=' + encodeURIComponent(env.journal.token));
           await page.locator('html[data-theme="' + theme + '"]').waitFor();
 
-          if (width === 390) await page.getByTestId('mobile-sidebar-toggle').click();
+          if (width === 390) await openMobileSessionList(page);
           await page.getByTestId('session-row').filter({ hasText: 'Codex 会话' }).waitFor();
 
           const sidebar = page.locator('[data-pier-sidebar]');

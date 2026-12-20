@@ -22,6 +22,7 @@ type Turn = NonNullable<Detail['turns']>[number];
 import { PierService } from '../packages/core/src/service.ts';
 import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
 import { editorValue } from './fixtures/editor.ts';
+import { openMobileCompose, openMobileSessionList } from './helpers/mobile-nav.ts';
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, {
@@ -382,7 +383,7 @@ test(
     await needsHumanBanner.getByTestId('mn-btn-takeover').waitFor();
     await needsHumanBanner.getByTestId('mn-btn-cancel').waitFor();
 
-    // 6. Mobile 390x844 (light & dark): opens directly to Home Composer with zero overflow, sidebar toggles cleanly
+    // 6. Mobile 390x844 (light & dark): the list root pushes the Home Composer with zero overflow, back returns to the list
     const mobile = await browser.newPage({
       locale: 'zh-CN',
       viewport: { width: 390, height: 844 },
@@ -390,6 +391,7 @@ test(
     mobile.setDefaultTimeout(9000);
     t.after(() => mobile.close());
     await mobile.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await openMobileCompose(mobile);
     await mobile.getByTestId('home-composer').waitFor();
     await mobile.getByTestId('mn-home-attention').waitFor();
     assert.ok(
@@ -401,7 +403,7 @@ test(
       await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       'mobile dark home composer has zero horizontal overflow',
     );
-    await mobile.getByTestId('mobile-sidebar-toggle').click();
+    await openMobileSessionList(mobile);
     await mobile.getByTestId('mn-matter-tree').waitFor();
     await mobile.getByTestId('session-row').filter({ hasText: '主控会话' }).click();
     await mobile.getByTestId('thread-title').filter({ hasText: '主控会话' }).waitFor();

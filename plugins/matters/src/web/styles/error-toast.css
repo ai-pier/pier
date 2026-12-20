@@ -157,10 +157,10 @@
   }
 }
 
-/* The mobile sidebar open at any width must never lift the toast into the
-   middle of the list or over the composer/RunningBar. */
-.app-frame:has(.shell.is-mobile-sidebar-open) .matter-error-toast,
-.app-frame:has(.shell.is-mobile-sidebar-open.has-selection .composer) .matter-error-toast {
+/* The mobile session list root (host layer attribute) must never lift the
+   toast into the middle of the list or over the composer/RunningBar. */
+.app-frame[data-mobile-layer='list'] .matter-error-toast,
+.app-frame[data-mobile-layer='list']:has(.shell.has-selection .composer) .matter-error-toast {
   top: calc(56px + env(safe-area-inset-top, 0px));
   bottom: auto;
   left: 12px;

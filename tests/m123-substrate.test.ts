@@ -1768,16 +1768,17 @@ test(
           ?.getAttribute('data-active') === 'true',
     );
 
-    // 1b. On mobile viewports (<=760px), opening the session sidebar hides the workspace and MUST deactivate thread.top!
+    // 1b. On mobile viewports (<=760px), the session list root hides the workspace and MUST deactivate thread.top!
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('button', { name: '‹ 会话列表' }).click();
-    await page.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="thread-active-probe"]')
-          ?.getAttribute('data-active') === 'false',
-    );
-    await page.getByRole('button', { name: '收起会话列表' }).click();
+    await page.locator('.app-frame[data-mobile-layer="list"]').waitFor();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="thread-active-probe"]');
+      return !el || el.getAttribute('data-active') === 'false';
+    });
+    // System back returns from the list root to the session it was opened from.
+    await page.goBack();
+    await page.locator('.app-frame[data-mobile-layer="detail"]').waitFor();
     await page.waitForFunction(
       () =>
         document

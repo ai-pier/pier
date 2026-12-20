@@ -9,6 +9,11 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, Message, NativeChange, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { editorRawValue } from './fixtures/editor.ts';
+import {
+  openMobileCompose,
+  openMobileSessionList,
+  waitForOverlayHistorySettled,
+} from './helpers/mobile-nav.ts';
 
 const phone = { width: 390, height: 844 };
 const desktop = { width: 1440, height: 900 };
@@ -248,8 +253,11 @@ for (const theme of ['light', 'dark'] as const) {
       await assertLayout(page, '#share-create-password');
       await keyboard(page, 0);
       await page.keyboard.press('Escape');
+      await page.locator('.share-panel').waitFor({ state: 'detached' });
+      await waitForOverlayHistorySettled(page);
 
       await page.goto(home);
+      await openMobileCompose(page);
       const prompt = page.getByTestId('home-prompt');
       await prompt.tap();
       await assertMobileFont(prompt);
@@ -266,7 +274,7 @@ for (const theme of ['light', 'dark'] as const) {
       await keyboard(page, 0);
       assert.deepEqual(await assertLayout(page, '.home-composer-box'), homeBox);
 
-      await page.getByTestId('mobile-sidebar-toggle').tap();
+      await openMobileSessionList(page);
       await page.getByTestId('session-menu-btn').tap();
       await page.getByTestId('session-menu-item-rename').tap();
       const rename = page.getByTestId('session-rename-input');
@@ -279,6 +287,7 @@ for (const theme of ['light', 'dark'] as const) {
 
       await page.evaluate(() => localStorage.setItem('ai-pier.editor-markdown', 'false'));
       await page.reload();
+      await openMobileCompose(page);
       await assertMobileFont(page.locator('textarea#new-session-prompt'));
       await page.goto(thread);
       await page.locator('textarea#reply').tap();

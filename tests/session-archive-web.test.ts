@@ -21,6 +21,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 type Turn = NonNullable<Detail['turns']>[number];
 
@@ -402,7 +403,7 @@ test(
       localStorage.setItem('ai-pier.theme', 'dark');
     });
     await mobile.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await mobile.getByTestId('mobile-sidebar-toggle').click();
+    await openMobileSessionList(mobile);
     const mobileBeta = rowOf(mobile, stoppedBId);
     await mobileBeta.waitFor();
     await assertNoHorizontalOverflow(mobile, 'mobile-dark-sidebar');

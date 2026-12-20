@@ -20,6 +20,7 @@ import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { createMattersNextPlugin } from '../plugins/matters-next/src/index.ts';
+import { openMobileSessionList } from './helpers/mobile-nav.ts';
 
 type Turn = NonNullable<Detail['turns']>[number];
 
@@ -336,7 +337,7 @@ test(
     attachErrorListeners(mobile);
 
     await mobile.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
-    await mobile.getByTestId('mobile-sidebar-toggle').click();
+    await openMobileSessionList(mobile);
     const mobileStandalone = mobile.locator(
       `.session-item:has([data-session-id="${standaloneSessionId}"])`,
     );
