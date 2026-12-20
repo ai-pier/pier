@@ -66,6 +66,7 @@
   .flow-disclosure:where(:not(.flow-tool, .flow-command-run, .flow-plan-compact))
   > summary
   > :not(:first-child),
+:where([data-pier-ui]) .flow-notice:not(.flow-disclosure) > :not(:first-child),
 :where([data-pier-ui]) .flow-attachment > :not(:first-child) {
   margin-left: 8px;
 }

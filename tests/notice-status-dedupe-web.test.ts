@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
-import type { Message } from '@ai-pier/core';
+import type { Message } from '../packages/core/src/index.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const evidenceDir = resolve(root, 'dist/notice-status-evidence');
@@ -241,7 +241,7 @@ createApp({
 
 async function bundle(framework: 'react' | 'vue') {
   const casesJson = JSON.stringify(cases.map((c) => ({ ...c, messages: caseMessages(c) })));
-  const alias =
+  const alias: Record<string, string> =
     framework === 'react'
       ? {
           '@ai-pier/react/styles.css': resolve(root, 'packages/react/src/flow.css'),
@@ -262,6 +262,7 @@ async function bundle(framework: 'react' | 'vue') {
     jsx: 'automatic',
     bundle: true,
     write: false,
+    outdir: resolve(root, 'dist/notice-bundle'),
     format: 'esm',
     define: {
       'process.env.NODE_ENV': '"production"',
@@ -274,8 +275,9 @@ async function bundle(framework: 'react' | 'vue') {
         : {}),
     },
   });
-  const js = output.outputFiles.find((f) => f.path.endsWith('.js'));
-  const css = output.outputFiles.find((f) => f.path.endsWith('.css'));
+  const files = output.outputFiles ?? [];
+  const js = files.find((f) => f.path.endsWith('.js'));
+  const css = files.find((f) => f.path.endsWith('.css'));
   if (!js || !css) throw new Error(framework + ' bundle missing js/css output');
   return { js: js.text, css: css.text };
 }
@@ -287,6 +289,7 @@ interface HeadingRow {
   marker: string | null;
   chip: string | null;
   chipStatus: string | null;
+  chipGap: string | null;
   headingText: string | null;
   normalizedName: string;
   hasSummary: boolean;
@@ -374,9 +377,10 @@ test(
               return {
                 noticeTag: root.tagName.toLowerCase(),
                 strong: strong?.textContent ?? null,
-                marker: strong?.getAttribute('data-notice-decomposed'),
+                marker: strong?.getAttribute('data-notice-decomposed') ?? null,
                 chip: chip?.textContent ?? null,
-                chipStatus: chip?.getAttribute('data-status'),
+                chipStatus: chip?.getAttribute('data-status') ?? null,
+                chipGap: chip ? getComputedStyle(chip).marginLeft : null,
                 headingText,
                 normalizedName: (headingText ?? '').replace(/\s+/g, ''),
                 hasSummary: root.tagName === 'DETAILS',
@@ -391,6 +395,13 @@ test(
             c.expectStatus ?? null,
             framework + '/' + c.id + ' chip data-status',
           );
+          if (c.expectChip) {
+            assert.equal(
+              row.chipGap,
+              '8px',
+              framework + '/' + c.id + ' chip spacing must match the summary heading rhythm',
+            );
+          }
           assert.equal(
             row.marker,
             c.decomposed ? 'codex-turn-outcome' : null,
@@ -428,6 +439,10 @@ test(
         await cdp.send('Accessibility.enable');
         const ax = await cdp.send('Accessibility.getFullAXTree');
         const axNames = ax.nodes.map((n) => n.name?.value ?? '').filter(Boolean);
+        writeFileSync(
+          resolve(evidenceDir, 'ax-' + framework + '.json'),
+          JSON.stringify(axNames, null, 1),
+        );
         const normalizedAx = axNames.map((n) => n.replace(/\s+/g, ''));
         for (const doubled of ['失败失败', '中断中断', '已中断已中断']) {
           assert.equal(
@@ -436,22 +451,70 @@ test(
             framework + ' AX tree contains ' + doubled,
           );
         }
+        // <summary> computes one concatenated accessible name; the CDP tree must
+        // contain it for every disclosure notice. Plain <div> notices expose
+        // subject and chip as adjacent nodes and are checked via scoped ARIA.
         for (const c of cases) {
+          if (!c.hasDetails) continue;
           assert.ok(
             normalizedAx.includes(c.expectName),
-            framework + ' AX tree missing exact name ' + c.expectName + ' (case ' + c.id + ')',
+            framework +
+              ' AX tree missing exact summary name ' +
+              c.expectName +
+              ' (case ' +
+              c.id +
+              ')',
           );
         }
+        const ariaRows: Record<string, string> = {};
+        for (const c of cases) {
+          const aria = await page
+            .locator('[data-case="' + c.id + '"] .flow-notice')
+            .first()
+            .ariaSnapshot();
+          ariaRows[c.id] = aria;
+          assert.ok(
+            aria.includes(c.expectStrong),
+            framework +
+              '/' +
+              c.id +
+              ' ARIA snapshot missing subject ' +
+              c.expectStrong +
+              '\n' +
+              aria,
+          );
+          if (c.expectChip) {
+            assert.ok(
+              aria.includes(c.expectChip),
+              framework + '/' + c.id + ' ARIA snapshot missing chip ' + c.expectChip + '\n' + aria,
+            );
+          }
+          for (const doubled of ['失败失败', '中断中断', '已中断已中断']) {
+            assert.equal(
+              aria.includes(doubled),
+              false,
+              framework + '/' + c.id + ' ARIA snapshot contains ' + doubled,
+            );
+          }
+        }
+        writeFileSync(
+          resolve(evidenceDir, 'aria-' + framework + '.json'),
+          JSON.stringify(ariaRows, null, 1),
+        );
 
         // Light/dark narrow matrix with real viewports and overflow checks.
         const matrix: unknown[] = [];
         for (const width of [360, 390, 1440]) {
           for (const theme of ['light', 'dark'] as const) {
             await page.setViewportSize({ width, height: 900 });
-            await page.evaluate(
-              (t) => document.documentElement.setAttribute('data-theme', t),
-              theme,
-            );
+            await page.evaluate((t) => {
+              document.documentElement.setAttribute('data-theme', t);
+              // The real host paints the canvas; the harness shell is transparent,
+              // so emulate the theme surface or dark-token text loses contrast.
+              const canvas = t === 'dark' ? '#14171e' : '#ffffff';
+              document.documentElement.style.background = canvas;
+              document.body.style.background = canvas;
+            }, theme);
             await page.emulateMedia({ colorScheme: theme });
             const metrics = await page.evaluate(() => {
               const sections = Array.from(
@@ -508,7 +571,11 @@ test(
         }
 
         await page.setViewportSize({ width: 390, height: 900 });
-        await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+        await page.evaluate(() => {
+          document.documentElement.setAttribute('data-theme', 'light');
+          document.documentElement.style.background = '#ffffff';
+          document.body.style.background = '#ffffff';
+        });
         await page.emulateMedia({ colorScheme: 'light' });
         const shot390 = resolve(evidenceDir, framework + '-expanded-390-light.png');
         await page.screenshot({ path: shot390, fullPage: true });
@@ -519,7 +586,14 @@ test(
         assert.ok(statSync(shot1440).size > 5000);
 
         assert.deepEqual(pageErrors, [], framework + ' page errors: ' + pageErrors.join(' | '));
-        report[framework] = { rows, axNameCount: axNames.length, matrix, detailRows, pageErrors };
+        report[framework] = {
+          rows,
+          axNameCount: axNames.length,
+          ariaRows,
+          matrix,
+          detailRows,
+          pageErrors,
+        };
         await page.close();
       }
       writeFileSync(resolve(evidenceDir, 'dom.json'), JSON.stringify(report, null, 2));
