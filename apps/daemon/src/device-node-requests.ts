@@ -7,15 +7,13 @@ import {
   nativeProviderId,
   providerIdPattern,
   providerWireApis,
-  type ReplyImage,
-  type ReplySettings,
-  type TurnDelivery,
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { z } from 'zod';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import type { ProviderStore } from './provider-store.ts';
+import { inheritedSendMode } from './federated-send.ts';
 import { validateReplyImages } from './reply-images.ts';
 import { collaborativeCreationSchema, createNativeSession } from './create-session.ts';
 import { newSessionStream, sessionStream } from './stream-callback.ts';
@@ -31,6 +29,7 @@ import {
   requestId,
   rpcError,
   settingsSchema,
+  sendPolicySchema,
   toolBodies,
   toolBodyRef,
 } from './device-wire.ts';
@@ -61,6 +60,7 @@ export function registerDeviceSessionHandlers(
     journal: JournalStorage;
     providers?: ProviderStore;
     readonly events?: EventStorage;
+    readonly sendPermissionPolicy?: boolean;
   },
 ) {
   const session = z.object({ id: localSessionId }).strict();
@@ -310,41 +310,45 @@ export function registerDeviceSessionHandlers(
       requestId,
       images: imagesSchema,
       settings: settingsSchema.optional(),
+      sendPolicy: sendPolicySchema.optional(),
     }),
-    async (p: {
-      id: string;
-      text: string;
-      requestId: string;
-      images?: ReplyImage[];
-      settings?: ReplySettings;
-      delivery?: TurnDelivery;
-    }) => {
+    async (p) => {
       if (!p.text.trim() && !p.images?.length)
         throw new PierError('invalid_request', '请填写消息或添加图片。', 400);
-      const lock = await node.journal.sessionPermissionLock(p.id);
+      // A legacy Hub serializes its own default as an explicit choice.
+      // Reject before claiming the operation until that peer is upgraded.
       if (
-        lock &&
-        p.settings?.permissionMode &&
-        !isPermissionModeWithinCeiling(p.settings.permissionMode, lock.maxPermissionMode)
-      ) {
+        (p.sendPolicy || p.settings?.permissionMode) &&
+        (!node.sendPermissionPolicy || !p.sendPolicy)
+      )
+        throw new PierError(
+          'hub_upgrade_required',
+          '工作区中心不支持区分显式权限与继承权限，请升级中心的 Pier 后再发送。',
+          409,
+        );
+      const inherited = p.sendPolicy?.inheritedPermissionMode;
+      if (p.sendPolicy && !inherited && !p.settings?.permissionMode)
+        throw new PierError('invalid_request', '缺少发送权限模式。', 400);
+      if (inherited && (p.delivery || p.settings?.permissionMode))
+        throw new PierError('invalid_request', '指定投递方式或权限时不能同时继承权限。', 400);
+      const [lock, preference] = await Promise.all([
+        node.journal.sessionPermissionLock(p.id),
+        node.journal.sessionPermissionPreference(p.id),
+      ]);
+      const requested = p.settings?.permissionMode ?? inherited;
+      if (lock && requested && !isPermissionModeWithinCeiling(requested, lock.maxPermissionMode)) {
         throw new PierError(
           'permission_locked',
           '该会话已锁定权限上限，禁止超出锁定权限模式。',
           403,
         );
       }
-      const rememberedPermission =
-        p.delivery || p.settings?.permissionMode
-          ? undefined
-          : await node.journal.sessionPermissionMode(p.id);
+      const localMode =
+        lock && !isPermissionModeWithinCeiling(preference.mode, lock.maxPermissionMode)
+          ? lock.maxPermissionMode
+          : preference.mode;
       const effectivePermission =
-        p.settings?.permissionMode ??
-        (lock
-          ? rememberedPermission &&
-            isPermissionModeWithinCeiling(rememberedPermission, lock.maxPermissionMode)
-            ? rememberedPermission
-            : lock.maxPermissionMode
-          : rememberedPermission);
+        p.settings?.permissionMode ?? inheritedSendMode(localMode, inherited);
       const effectiveSettings =
         !p.delivery && effectivePermission
           ? { ...p.settings, permissionMode: effectivePermission }
@@ -360,26 +364,37 @@ export function registerDeviceSessionHandlers(
       const images = p.images?.length ? await validateReplyImages(p.images) : undefined;
       if (!node.events) throw new Error('The node event store is required');
       const events = node.events;
-      return node.journal.dispatch(
+      // The dispatch callback runs only for the durable claim owner. A
+      // replay still goes through authorization and the original journal.
+      let dispatched = false;
+      const receipt = await node.journal.dispatch(
         p.id,
         p.text,
         p.requestId,
-        () =>
-          prepared.deliver(
+        () => {
+          dispatched = true;
+          return prepared.deliver(
             sessionStream(
               events,
               { id: p.id, cwd: prepared.cwd, agent: prepared.agent },
               p.requestId,
             ),
-          ),
+          );
+        },
         {
           cwd: prepared.cwd,
           kind: 'message',
           images,
           settings: effectiveSettings,
+          identitySettings: p.settings ?? null,
+          ...(effectivePermission && !p.delivery && { permissionRevision: preference.revision }),
           delivery: p.delivery,
         },
       );
+      if (!p.sendPolicy) return receipt;
+      return dispatched
+        ? { receipt, dispatched, permissionMode: effectivePermission }
+        : { receipt, dispatched };
     },
   );
   serve(

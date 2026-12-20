@@ -8,61 +8,104 @@ import {
   type Session,
 } from '@ai-pier/core';
 import { parseRemote } from '../device-hub.ts';
+import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { annotateSession } from '../session-annotations.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
 export function createSessionState({ service, hub, journal, events, directory }: ServerRuntime) {
+  /**
+   * Resolve the durable permission policy for a session.
+   *
+   * Precedence, from strongest to weakest: the immutable security ceiling, the
+   * revisioned durable preference (`session_permissions`, the cross-restart
+   * fact), then the transient live selection projected by the source. A live
+   * mode is never used to widen a new turn: the route can flip between the
+   * probe and adapter dispatch, so deriving an envelope from transient state
+   * could escalate the turn and then overwrite the durable preference.
+   */
+  async function resolvePermissionPolicy(
+    sessionId: string,
+    replySelection?: ReplySettings,
+  ): Promise<{ settings?: ReplySettings; permissionRevision: number }> {
+    const [lock, preference] = await Promise.all([
+      journal.sessionPermissionLock(sessionId),
+      journal.sessionPermissionPreference(sessionId),
+    ]);
+    if (lock) {
+      if (replySelection?.permissionMode) {
+        if (isPermissionModeWithinCeiling(replySelection.permissionMode, lock.maxPermissionMode))
+          return { settings: replySelection, permissionRevision: preference.revision };
+        return {
+          settings: { ...replySelection, permissionMode: lock.maxPermissionMode },
+          permissionRevision: preference.revision,
+        };
+      }
+      const effective =
+        preference.mode && isPermissionModeWithinCeiling(preference.mode, lock.maxPermissionMode)
+          ? preference.mode
+          : lock.maxPermissionMode;
+      return {
+        settings: { ...replySelection, permissionMode: effective },
+        permissionRevision: preference.revision,
+      };
+    }
+    if (replySelection?.permissionMode)
+      return { settings: replySelection, permissionRevision: preference.revision };
+    if (!preference.mode) return { settings: replySelection, permissionRevision: 0 };
+    return {
+      settings: { ...replySelection, permissionMode: preference.mode },
+      permissionRevision: preference.revision,
+    };
+  }
+
   async function applyRememberedPermissionMode(
     sessionId: string,
     replySelection?: ReplySettings,
   ): Promise<ReplySettings | undefined> {
-    const lock = await journal.sessionPermissionLock(sessionId);
-    if (lock) {
-      if (replySelection?.permissionMode) {
-        return isPermissionModeWithinCeiling(replySelection.permissionMode, lock.maxPermissionMode)
-          ? replySelection
-          : { ...replySelection, permissionMode: lock.maxPermissionMode };
-      }
-      const remembered = await journal.sessionPermissionMode(sessionId);
-      const effective =
-        remembered && isPermissionModeWithinCeiling(remembered, lock.maxPermissionMode)
-          ? remembered
-          : lock.maxPermissionMode;
-      return { ...replySelection, permissionMode: effective };
-    }
-    if (replySelection?.permissionMode) return replySelection;
-    const remembered = await journal.sessionPermissionMode(sessionId);
-    if (!remembered) return replySelection;
-    return { ...replySelection, permissionMode: remembered };
+    return (await resolvePermissionPolicy(sessionId, replySelection)).settings;
   }
 
+  /**
+   * Enforce the permission ceiling and attach the durable mode an implicit send
+   * must run under.
+   *
+   * An explicit client choice is only ceiling-checked; it is never rewritten
+   * or stripped here. Explicit steer/queue already asserts the live route and
+   * inherits nothing. For delivery-less sends the envelope always carries the
+   * ceiling-safe durable mode: it is a same-value no-op for a matching steer,
+   * yields the authoritative structured conflict for a divergent live turn
+   * (recovered by a manual settings-free interjection), and stays bounded if the
+   * route flips to a new turn before dispatch. The returned revision lets
+   * completion writeback use optimistic concurrency so a newer preference wins.
+   */
   async function enforceMessagePermissionCeiling(
     sessionId: string,
     settings: ReplySettings | undefined,
     delivery?: TurnDelivery,
-  ): Promise<ReplySettings | undefined> {
-    const lock = await journal.sessionPermissionLock(sessionId);
-    if (!lock) {
-      return delivery ? settings : applyRememberedPermissionMode(sessionId, settings);
-    }
+  ): Promise<{ settings?: ReplySettings; permissionRevision?: number }> {
     if (settings?.permissionMode) {
-      if (!isPermissionModeWithinCeiling(settings.permissionMode, lock.maxPermissionMode)) {
+      const [lock, preference] = await Promise.all([
+        journal.sessionPermissionLock(sessionId),
+        journal.sessionPermissionPreference(sessionId),
+      ]);
+      if (lock && !isPermissionModeWithinCeiling(settings.permissionMode, lock.maxPermissionMode)) {
         throw new PierError(
           'permission_locked',
           '该会话已锁定权限上限，禁止超出锁定权限模式。',
           403,
         );
       }
-      return settings;
+      // Capture the revision the explicit choice was based on so completion
+      // writeback cannot overwrite a preference that landed mid-dispatch.
+      return { settings, permissionRevision: preference.revision };
     }
-    if (delivery) return settings;
-    const remembered = await journal.sessionPermissionMode(sessionId);
-    const enforcedMode =
-      remembered && isPermissionModeWithinCeiling(remembered, lock.maxPermissionMode)
-        ? remembered
-        : lock.maxPermissionMode;
-    return { ...settings, permissionMode: enforcedMode };
+    // Explicit steer/queue already asserts the live route: inherit nothing.
+    if (delivery) return { settings };
+
+    const policy = await resolvePermissionPolicy(sessionId, settings);
+    if (!policy.settings?.permissionMode) return { settings };
+    return { settings: policy.settings, permissionRevision: policy.permissionRevision };
   }
 
   async function annotateSingleSession(
@@ -115,12 +158,17 @@ export function createSessionState({ service, hub, journal, events, directory }:
     text: string,
     requestId: string,
   ): Promise<Receipt> {
-    const effectiveSettings = await applyRememberedPermissionMode(sessionId, undefined);
+    const policy = await resolvePermissionPolicy(sessionId, undefined);
+    const effectiveSettings = policy.settings;
     if (service instanceof FederatedService && parseRemote(sessionId)) {
-      return (await service.dispatchRemote(sessionId, 'message', requestId, {
-        text,
-        ...(effectiveSettings && { settings: effectiveSettings }),
-      })) as Receipt;
+      const result = await dispatchRemoteMessage(
+        service,
+        sessionId,
+        requestId,
+        { text },
+        effectiveSettings?.permissionMode,
+      );
+      return result.receipt;
     }
     if (await hub?.store.operationRoute(requestId)) {
       throw new PierError('request_conflict', '这个请求标识已用于远程操作。', 409);
@@ -137,7 +185,13 @@ export function createSessionState({ service, hub, journal, events, directory }:
       text,
       requestId,
       () => deliver(sessionStream(events, { id: sessionId, cwd, agent }, requestId)),
-      { cwd, kind: 'message', ...(effectiveSettings && { settings: effectiveSettings }) },
+      {
+        cwd,
+        kind: 'message',
+        identitySettings: null,
+        ...(effectiveSettings && { settings: effectiveSettings }),
+        ...(policy.settings?.permissionMode && { permissionRevision: policy.permissionRevision }),
+      },
     );
   }
 

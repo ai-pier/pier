@@ -412,6 +412,68 @@ async function runSymmetricStorageContract(
       'read-only',
     );
 
+    // Revisioned durable preference + optimistic CAS, identical on every backend.
+    const casSessionId = 'codex.222222222222222222222222.cas-sess';
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casSessionId), {
+      revision: 0,
+    });
+    assert.equal(await storage.journal.rememberSessionPermissionMode(casSessionId, 'plan'), true);
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casSessionId), {
+      mode: 'plan',
+      revision: 1,
+    });
+    assert.equal(
+      await storage.journal.rememberSessionPermissionMode(casSessionId, 'acceptEdits'),
+      true,
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casSessionId), {
+      mode: 'acceptEdits',
+      revision: 2,
+    });
+    // A stale expected revision loses: the newer preference survives untouched.
+    assert.equal(
+      await storage.journal.rememberSessionPermissionMode(casSessionId, 'plan', {
+        expectedRevision: 1,
+      }),
+      false,
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casSessionId), {
+      mode: 'acceptEdits',
+      revision: 2,
+    });
+    // The current revision CAS succeeds and bumps.
+    assert.equal(
+      await storage.journal.rememberSessionPermissionMode(casSessionId, 'auto', {
+        expectedRevision: 2,
+      }),
+      true,
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casSessionId), {
+      mode: 'auto',
+      revision: 3,
+    });
+    // A missing row is baseline revision 0: only expectedRevision 0 may insert it.
+    const casBaselineId = 'codex.333333333333333333333333.cas-baseline';
+    assert.equal(
+      await storage.journal.rememberSessionPermissionMode(casBaselineId, 'read-only', {
+        expectedRevision: 1,
+      }),
+      false,
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casBaselineId), {
+      revision: 0,
+    });
+    assert.equal(
+      await storage.journal.rememberSessionPermissionMode(casBaselineId, 'read-only', {
+        expectedRevision: 0,
+      }),
+      true,
+    );
+    assert.deepEqual(await storage.journal.sessionPermissionPreference(casBaselineId), {
+      mode: 'read-only',
+      revision: 1,
+    });
+
     // Hidden / ephemeral session isolation + delegatedOwnerId.
     const iso = await storage.journal.setSessionIsolation(lockedSessionId, {
       visibility: 'hidden',
@@ -806,7 +868,9 @@ test(
         }),
     }));
 
-    // Verify the complete migration ledger in the custom schema.
+    // Verify the complete migration ledger in the custom schema: 1-8 plus the
+    // integration line's 9/10 (009_event_live_input / 010_stream_ends) and the
+    // send line's globally unique permission-revision migration at 11.
     const migRes = await pg.db.query<{ version: number; name: string }>(
       'SELECT version, name FROM "pier_contract_tcp"."pier_schema_migrations" ORDER BY version ASC',
     );
@@ -823,6 +887,7 @@ test(
         { version: 8, name: '008_event_marks_resync' },
         { version: 9, name: '009_event_live_input' },
         { version: 10, name: '010_stream_ends' },
+        { version: 11, name: '011_session_permission_revision' },
       ],
     );
 
@@ -924,17 +989,20 @@ test(
       },
     };
 
-    const pgEnv = {
-      ...process.env,
-      PIER_DATABASE_URL: pg.connectionString,
-      PIER_DATABASE_SCHEMA: 'pier_pod_restart',
-    };
+    // The full Hub fans out concurrent queries and owns a LISTEN connection.
+    // PGLiteSocketServer multiplexes several TCP connections over one PGlite
+    // WASM backend and can cross extended-protocol results under that load, so
+    // the restart scenario drives the same embedded PostgreSQL engine through
+    // its direct executor (all real migrations/SQL/CAS/LISTEN-NOTIFY). The
+    // TCP `pg.Pool` topology remains covered by tests 1(b)/1(c) and 4, and a
+    // full Hub run against real PostgreSQL 16 is recorded in the round-2 evidence.
+    const pgDatabase = { executor: pg.db, schema: 'pier_pod_restart' } as const;
 
     // --- Hub Instance #1 ---
     const hub1 = await createPierHub({
       stateDir: hubDir1,
       name: 'cloud-hub',
-      env: pgEnv,
+      database: pgDatabase,
       bindings: [{ adapter: makeAdapter(), source: workspaceDir }],
       policy,
     });
@@ -990,7 +1058,7 @@ test(
     const hub2 = await createPierHub({
       stateDir: hubDir2,
       name: 'cloud-hub',
-      env: pgEnv,
+      database: pgDatabase,
       bindings: [{ adapter: makeAdapter(), source: workspaceDir }],
       policy,
     });

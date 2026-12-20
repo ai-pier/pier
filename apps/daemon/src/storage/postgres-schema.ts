@@ -273,6 +273,18 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  {
+    // v9/v10 are owned by the integration line (009_event_live_input / 010_stream_ends);
+    // keep this migration globally unique at v11 for the joint migration table.
+    version: 11,
+    name: '011_session_permission_revision',
+    statements(schema) {
+      const t = postgresTables(schema);
+      return [
+        `ALTER TABLE ${t.sessionPermissions} ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0`,
+      ];
+    },
+  },
 ];
 
 /**
@@ -286,6 +298,14 @@ export async function runPostgresMigrations(
 ): Promise<number[]> {
   const schema = validatePostgresSchema(rawSchema);
   const t = postgresTables(schema);
+  const names = new Map<number, string>();
+  for (const { version, name } of migrations) {
+    if (names.has(version))
+      throw new Error(
+        `Duplicate PostgreSQL migration version ${version}: ${names.get(version)} and ${name}`,
+      );
+    names.set(version, name);
+  }
   const lockKey = advisoryLockKey('ai-pier:migrations', schema);
 
   return runInTransaction(async (tx) => {
@@ -300,10 +320,19 @@ export async function runPostgresMigrations(
         applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`,
     );
-    const appliedResult = await tx.query<{ version: number | string }>(
-      `SELECT version FROM ${t.migrations} ORDER BY version ASC`,
+    const appliedResult = await tx.query<{ version: number | string; name: string }>(
+      `SELECT version, name FROM ${t.migrations} ORDER BY version ASC`,
     );
-    const applied = new Set(appliedResult.rows.map((row) => Number(row.version)));
+    const applied = new Set<number>();
+    for (const row of appliedResult.rows) {
+      const version = Number(row.version);
+      const expected = names.get(version);
+      if (expected !== undefined && expected !== row.name)
+        throw new Error(
+          `PostgreSQL migration version ${version} mismatch: recorded ${row.name}, expected ${expected}`,
+        );
+      applied.add(version);
+    }
     const newlyApplied: number[] = [];
 
     const ordered = [...migrations].sort((a, b) => a.version - b.version);
@@ -312,10 +341,10 @@ export async function runPostgresMigrations(
       for (const statement of migration.statements(schema)) {
         await tx.query(statement);
       }
-      await tx.query(
-        `INSERT INTO ${t.migrations} (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
-        [migration.version, migration.name],
-      );
+      await tx.query(`INSERT INTO ${t.migrations} (version, name) VALUES ($1, $2)`, [
+        migration.version,
+        migration.name,
+      ]);
       newlyApplied.push(migration.version);
     }
     return newlyApplied;

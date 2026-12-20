@@ -109,10 +109,25 @@ export interface PendingSessionCreated {
 
 export interface PendingOperationSecurity {
   permissionMode?: string;
+  /** Optimistic-concurrency revision of session_permissions this mode was derived from. */
+  permissionRevision?: number;
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
   sessionCreated?: Omit<PendingSessionCreated, 'sessionId'>;
   humanSend?: { delivery: 'start' | 'steer' | 'queue' };
+}
+
+export interface RememberPermissionOptions {
+  /**
+   * Only overwrite the preference when its revision still matches the one the
+   * operation derived its mode from. A newer explicit preference wins.
+   */
+  expectedRevision?: number;
+}
+
+export interface SessionPermissionPreference {
+  mode?: string;
+  revision: number;
 }
 
 export type OperationOutcome =
@@ -138,7 +153,17 @@ export interface JournalDispatchScope {
   kind: Operation['kind'];
   delivery?: TurnDelivery;
   images?: { mediaType: string; sha256: string }[];
+  /** Effective settings handed to the adapter, including daemon policy injection. */
   settings?: ReplySettings;
+  /**
+   * Client-owned settings as received before daemon policy injection. `null`
+   * explicitly means the client sent no settings, so the idempotency digest
+   * never absorbs a daemon-derived permission mode that drifts across replays.
+   * When omitted, the digest falls back to {@link settings}.
+   */
+  identitySettings?: ReplySettings | null;
+  /** Revision of the durable permission preference the injected mode derived from. */
+  permissionRevision?: number;
   creation?: boolean;
   sourceSession?: string;
   pierMcp?: PierMcpAccess;
@@ -233,8 +258,13 @@ export interface JournalStorage {
   onPendingSessionCreated?(listener: () => void): () => void;
   onOperationReconciled?(listener: (event: ReconciledOperationEvent) => void): () => void;
   sessionProviders(source: string): SessionProvidersHandle;
-  rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void>;
+  rememberSessionPermissionMode(
+    sessionId: string,
+    mode: string,
+    options?: RememberPermissionOptions,
+  ): Promise<boolean>;
   sessionPermissionMode(sessionId: string): Promise<string | undefined>;
+  sessionPermissionPreference(sessionId: string): Promise<SessionPermissionPreference>;
   lockSessionPermissionMode(
     sessionId: string,
     maxPermissionMode: string,
@@ -496,8 +526,13 @@ export type JournalStoreInput =
       applyPendingOperationSecurity(requestId: string, sessionId: string): MaybePromise<boolean>;
       reconcileOperation(requestId: string, outcome: OperationOutcome): MaybePromise<boolean>;
       sessionProviders(source: string): SessionProvidersHandle;
-      rememberSessionPermissionMode(sessionId: string, mode: string): MaybePromise<void>;
+      rememberSessionPermissionMode(
+        sessionId: string,
+        mode: string,
+        options?: RememberPermissionOptions,
+      ): MaybePromise<boolean>;
       sessionPermissionMode(sessionId: string): MaybePromise<string | undefined>;
+      sessionPermissionPreference(sessionId: string): MaybePromise<SessionPermissionPreference>;
       lockSessionPermissionMode(
         sessionId: string,
         maxPermissionMode: string,

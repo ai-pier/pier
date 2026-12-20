@@ -108,6 +108,7 @@ export function registerPublicRoutes({
       error: {
         code,
         message: native ? error.message : validation ? '请求格式无效' : '服务内部错误',
+        ...(native && error.details !== undefined ? { details: error.details } : {}),
       },
       requestId: req.id,
     });

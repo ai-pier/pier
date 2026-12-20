@@ -80,6 +80,22 @@ export interface ReplySettings {
   /** Model provider profile ID ('native' or a configured proxy gateway ID). */
   provider?: string;
 }
+
+export type ReplySettingsConflictField = keyof ReplySettings;
+
+export interface ReplySettingsConflictDetails {
+  reason?:
+    | 'active_turn'
+    | 'model'
+    | 'effort'
+    | 'provider'
+    | 'permission'
+    | 'managed'
+    | 'unsupported';
+  fields?: readonly ReplySettingsConflictField[];
+  requested?: ReplySettings;
+  current?: ReplySettings;
+}
 export interface PermissionMode {
   id: string;
   label: string;

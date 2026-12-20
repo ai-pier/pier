@@ -11,6 +11,7 @@ import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhoto } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { LivePermissionModeBar } from './PermissionModePicker.tsx';
+import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
 
@@ -57,6 +58,9 @@ export function Composer(props: ComposerProps) {
     locked,
     errorCode,
     errorText,
+    errorDetail,
+    conflictDecision,
+    blockedReason,
     recoveryHardError,
     recoveryErrorText,
     retryRecovery,
@@ -78,7 +82,9 @@ export function Composer(props: ComposerProps) {
     voice,
     queue,
     sendDisabled,
+    recoveryActionDisabled,
     submit,
+    resendAsInterjection,
     runtimes,
   } = useReplyComposer(props);
   const {
@@ -152,9 +158,14 @@ export function Composer(props: ComposerProps) {
               {fileError || forkError}
             </p>
           )}
-          {((errorText && draft.requestId) || awaitingReceipt || recoveryHardError) && (
+          {(errorText && draft.requestId) ||
+          awaitingReceipt ||
+          recoveryHardError ||
+          (conflictDecision && draft.requestId) ? (
             <div role="alert" className="problem" data-testid="recovery-alert">
-              <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
+              {recoveryHardError || errorCode !== 'reply_settings_unavailable' ? (
+                <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
+              ) : null}
               {recoveryHardError && (
                 <div data-testid="recovery-hard-error-actions">
                   <button
@@ -194,6 +205,16 @@ export function Composer(props: ComposerProps) {
                   </button>
                 </div>
               )}
+              {conflictDecision && errorDetail && (
+                <SettingsConflictRecovery
+                  decision={conflictDecision}
+                  error={errorDetail}
+                  blockedReason={blockedReason}
+                  actionDisabled={recoveryActionDisabled}
+                  isEn={isEn}
+                  onRecover={() => resendAsInterjection()}
+                />
+              )}
               {awaitingReceipt && draft.requestId && (
                 <div>
                   <button
@@ -207,7 +228,7 @@ export function Composer(props: ComposerProps) {
                 </div>
               )}
             </div>
-          )}
+          ) : null}
           {!!queuedMessages?.length && (
             <details className="reply-queue" data-testid="reply-queue">
               <summary>

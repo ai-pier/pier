@@ -2,12 +2,20 @@ export class PierClientError extends Error {
   readonly code: string;
   readonly status: number;
   readonly requestId?: string;
-  constructor(code: string, message: string, status: number, requestId?: string) {
+  readonly details?: unknown;
+  constructor(
+    code: string,
+    message: string,
+    status: number,
+    requestId?: string,
+    details?: unknown,
+  ) {
     super(message);
     this.name = 'PierClientError';
     this.code = code;
     this.status = status;
     this.requestId = requestId;
+    if (details !== undefined) this.details = details;
   }
 }
 
@@ -46,6 +54,7 @@ export class PierTransport {
         data.error?.message ?? res.statusText,
         res.status,
         data.requestId,
+        data.error?.details,
       );
     }
     return res;

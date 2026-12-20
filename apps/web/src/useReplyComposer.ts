@@ -37,6 +37,14 @@ import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.
 import { pierKeys } from './pier-cache.ts';
 import { deriveComposerRecovery } from './composer-recovery.ts';
 import { deriveComposerSendDisabled } from './composer-send-state.ts';
+import { deriveSettingsConflict, type SettingsConflictErrorFact } from './composer-conflict.ts';
+import {
+  SETTINGS_CONFLICT_CODE,
+  buildModelSettings,
+  compactReplySettings,
+  isActiveTurnInput,
+  resolveReplySubmission,
+} from './reply-submission.ts';
 
 const subscribe = subscribeComposerDraft;
 const write = writeComposerDraft;
@@ -278,12 +286,43 @@ export function useReplyComposer({
     !delivered && recorded?.state !== 'completed'
       ? (recorded?.error?.message ?? (localError ? problem(localError) : undefined))
       : undefined;
+  const errorDetail: SettingsConflictErrorFact | undefined = recorded?.error
+    ? {
+        code: recorded.error.code,
+        message: recorded.error.message,
+        status: recorded.error.status,
+        requestId: draft.requestId,
+        details: recorded.error.details,
+      }
+    : localError instanceof PierClientError
+      ? {
+          code: localError.code,
+          message: localError.message,
+          status: localError.status,
+          requestId: localError.requestId ?? draft.requestId,
+          details: localError.details,
+        }
+      : undefined;
   const needsVerification = recoveryState.needsVerification;
   const canConfirmUndelivered = recoveryState.canConfirmUndelivered;
   const receiptStatus = needsVerification ? '送达结果待核对' : '等待确认送达';
   const hasPayload =
     !delivered && (!!draft.text.trim() || !!draft.images?.length || !!draft.mentions?.length);
-  const settingsPending = !!draft.settings && !detail.canConfigureReply;
+  const compactStagedSettings = compactReplySettings(draft.settings);
+  const hasStagedSettings = !!compactStagedSettings;
+  // Settings are held for the next turn whenever this send targets a live turn
+  // (explicit steer/queue or a running activity the adapter will steer
+  // implicitly) or the route does not permit configuration. The running-state
+  // guard also covers a stale `canConfigureReply` snapshot.
+  const settingsHeldForNextTurn =
+    hasStagedSettings &&
+    isActiveTurnInput({
+      steerableTurnId,
+      queueableTurnId,
+      activityState: detail.session.activity.state,
+    });
+  const settingsPending =
+    hasStagedSettings && (!detail.canConfigureReply || settingsHeldForNextTurn);
   const draftPhotos = draft.images?.filter((photo) => !photosInThread.has(photo.key));
   async function attach(files: File[]) {
     if (!files.length || attaching.current || !detail.acceptsImages || locked) return;
@@ -385,6 +424,24 @@ export function useReplyComposer({
     connectionDisconnected,
     imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
   });
+  // The conflict recovery action must mirror the resend guard: when the session
+  // is neither reply-capable nor steer/queue-addressable it cannot deliver, so
+  // the button is disabled rather than silently no-oping.
+  const recoveryCapabilityBlocked = !canSteer && !canQueue && access.mode !== 'reply';
+  const recoveryActionDisabled = recoveryCapabilityBlocked || sendDisabled;
+  const conflictDecision = deriveSettingsConflict({
+    error: errorDetail,
+    accessMode: access.mode,
+    canSteer,
+    canQueue,
+    preferQueue: queue,
+    activityState: detail.session.activity.state,
+    canConfigureReply: detail.canConfigureReply,
+    stagedSettings: draft.settings,
+    requestSettings: draft.requestSettings,
+    currentSettings: detail.replySelection,
+  });
+  const blockedReason = access.mode === 'read-only' ? access.reason : undefined;
   function submit() {
     if (
       (!canSteer && !canQueue && access.mode !== 'reply') ||
@@ -408,33 +465,62 @@ export function useReplyComposer({
       });
       return;
     }
+    commitSubmission(draft, errorCode);
+  }
+
+  // Single envelope producer for both the normal send and the explicit
+  // settings-conflict recovery. `code` is the last definitive error; the pure
+  // resolver owns idempotent replay versus a fresh safe envelope.
+  function commitSubmission(current: ReturnType<typeof loadDraft>, code: string | undefined) {
     // A manual repeat of an unchanged draft uses the same operation ID after an uncertain transport outcome.
-    const retryId = errorCode === 'turn_changed' ? undefined : draft.requestId;
-    const turnId = queue ? queueableTurnId : steerableTurnId;
-    const delivery: TurnDelivery | undefined = retryId
-      ? draft.requestDelivery
-      : turnId
-        ? { mode: queue ? 'queue' : 'steer', turnId }
-        : undefined;
+    // `turn_changed` invalidates the old envelope; a definitive settings conflict rebuilds a safe one.
+    const replayRequestId = code === 'turn_changed' ? undefined : current.requestId;
+    const decision = resolveReplySubmission({
+      steerableTurnId,
+      queueableTurnId,
+      activityState: detail.session.activity.state,
+      canConfigureReply: detail.canConfigureReply,
+      preferQueue: queue,
+      stagedSettings: current.settings,
+      requestId: replayRequestId,
+      requestSettings: current.requestSettings,
+      requestDelivery: current.requestDelivery,
+      errorCode: code,
+      newRequestId: crypto.randomUUID(),
+    });
     const outgoing: Outgoing = {
-      text: draft.text,
-      images: draft.images,
-      mentions: draft.mentions,
-      settings: retryId
-        ? (draft.requestSettings ?? undefined)
-        : !delivery && detail.canConfigureReply
-          ? draft.settings
-          : undefined,
-      delivery,
-      requestId: retryId ?? crypto.randomUUID(),
+      text: current.text,
+      images: current.images,
+      mentions: current.mentions,
+      requestId: decision.requestId,
+      ...(decision.settings && { settings: decision.settings }),
+      ...(decision.delivery && { delivery: decision.delivery }),
     };
     write(id, {
-      ...draft,
+      ...current,
       requestId: outgoing.requestId,
       requestSettings: outgoing.settings ?? null,
       requestDelivery: outgoing.delivery,
     });
     mutation.mutate(outgoing);
+  }
+
+  // Explicit recovery action for a definitive `reply_settings_unavailable`.
+  // It reuses the single producer with fresh facts: while the turn is live it
+  // sends a settings-free interjection and retains settings for the next turn;
+  // if the turn already ended it sends a genuine new turn with the retained
+  // settings. Never invoked automatically.
+  function resendAsInterjection() {
+    if (
+      recoveryCapabilityBlocked ||
+      sendDisabled ||
+      attaching.current ||
+      cache.isMutating({ mutationKey: key, exact: true })
+    )
+      return;
+    const current = loadDraft(id);
+    if (!current.text.trim() && !current.images?.length && !current.mentions?.length) return;
+    commitSubmission(current, SETTINGS_CONFLICT_CODE);
   }
 
   function changeModel(settings?: ReplySettings) {
@@ -448,15 +534,14 @@ export function useReplyComposer({
       settings?.effort === current.settings?.effort
     )
       return;
-    const merged = {
-      ...settings,
-      ...(current.settings?.permissionMode && {
-        permissionMode: current.settings.permissionMode,
-      }),
-    };
+    const nextSettings = buildModelSettings({
+      next: settings,
+      retainedPermissionMode: current.settings?.permissionMode,
+      effective: detail.replySelection,
+    });
     write(id, {
       ...current,
-      settings: Object.keys(merged).length ? merged : undefined,
+      settings: nextSettings,
       requestId: undefined,
       requestSettings: undefined,
     });
@@ -497,6 +582,9 @@ export function useReplyComposer({
     locked,
     errorCode,
     errorText,
+    errorDetail,
+    conflictDecision,
+    blockedReason,
     recoveryHardError,
     recoveryErrorText,
     retryRecovery,
@@ -518,7 +606,9 @@ export function useReplyComposer({
     voice,
     queue,
     sendDisabled,
+    recoveryActionDisabled,
     submit,
+    resendAsInterjection,
     runtimes,
   };
 }

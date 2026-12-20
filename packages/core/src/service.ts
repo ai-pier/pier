@@ -639,6 +639,15 @@ export class PierService {
             'reply_settings_unavailable',
             '此来源由原生客户端管理模型设置。',
             409,
+            undefined,
+            {
+              reason: 'managed',
+              fields: [
+                ...(settings.model ? ['model'] : []),
+                ...(settings.effort ? ['effort'] : []),
+              ],
+              requested: settings,
+            },
           );
         const receipt = await mcpScope.run({ requestId }, () =>
           adapter.create!(directory, text, images, settings, {
@@ -758,7 +767,13 @@ export class PierService {
         if (delivery && (!adapter.supportsTurnDelivery || !requestId))
           throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
         if (delivery && settings)
-          throw new PierError('reply_settings_unavailable', '运行中发送不能更改本轮设置。', 409);
+          throw new PierError(
+            'reply_settings_unavailable',
+            '运行中发送不能更改本轮设置。',
+            409,
+            undefined,
+            { reason: 'active_turn', fields: Object.keys(settings) as string[] },
+          );
         await validatePermission(adapter, settings?.permissionMode, nativeId);
         if (images?.length && !adapter.supportsImageInput)
           throw new PierError('image_input_unavailable', '此原生来源不支持图片续聊。', 409);
@@ -771,6 +786,15 @@ export class PierService {
             'reply_settings_unavailable',
             '此来源由原生客户端管理模型设置。',
             409,
+            undefined,
+            {
+              reason: 'managed',
+              fields: [
+                ...(settings.model ? ['model'] : []),
+                ...(settings.effort ? ['effort'] : []),
+              ],
+              requested: settings,
+            },
           );
         this.ownership.assertRecord(id, true);
         const receipt = await mcpScope.run({ nativeId, sessionId: id }, () =>

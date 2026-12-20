@@ -306,6 +306,13 @@ export function mapSessionGrantSummaryRow(row: {
 }
 
 export function computeDispatchDigest(text: string, scope: JournalDispatchScope): string {
+  // The digest identifies the client request. Daemon-injected policy (notably
+  // the permission mode derived from a point-in-time route probe) must not
+  // change the digest across a replay, otherwise state drift turns an idempotent
+  // retry into `request_conflict`. `identitySettings: null` means the client
+  // sent no settings at all; `undefined` falls back to the effective scope.
+  const identitySettings =
+    scope.identitySettings === undefined ? scope.settings : scope.identitySettings;
   return hashSecret(
     JSON.stringify([
       scope.kind,
@@ -316,16 +323,16 @@ export function computeDispatchDigest(text: string, scope: JournalDispatchScope)
       ...(scope.pierMcp ? [scope.pierMcp] : []),
       ...(scope.restrictedPluginId ? ['plugin', scope.restrictedPluginId] : []),
       ...(scope.images?.length ? [scope.images] : []),
-      ...(scope.settings
+      ...(identitySettings
         ? [
             {
-              model: scope.settings.model,
-              effort: scope.settings.effort,
-              ...(scope.settings.permissionMode && {
-                permissionMode: scope.settings.permissionMode,
+              model: identitySettings.model,
+              effort: identitySettings.effort,
+              ...(identitySettings.permissionMode && {
+                permissionMode: identitySettings.permissionMode,
               }),
-              ...(scope.settings.provider && {
-                provider: scope.settings.provider,
+              ...(identitySettings.provider && {
+                provider: identitySettings.provider,
               }),
             },
           ]
@@ -347,8 +354,13 @@ export function assertRecallMatches(
 export function resolveRecalledEntry(row: JournalSendEntry): Receipt {
   if (row.state === 'completed') return JSON.parse(row.result!) as Receipt;
   if (row.state === 'failed' || row.state === 'unknown') {
-    const saved = JSON.parse(row.result!) as { code: string; message: string; status: number };
-    throw new PierError(saved.code, saved.message, saved.status);
+    const saved = JSON.parse(row.result!) as {
+      code: string;
+      message: string;
+      status: number;
+      details?: unknown;
+    };
+    throw new PierError(saved.code, saved.message, saved.status, undefined, saved.details);
   }
   throw new PierError(
     'delivery_unknown',

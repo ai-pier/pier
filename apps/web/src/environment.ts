@@ -256,13 +256,16 @@ function draftMentions(input: unknown): SessionMention[] | undefined {
 }
 function draftSettings(input: unknown): ReplySettings | undefined {
   if (!input || typeof input !== 'object') return;
-  const { model, effort, permissionMode } = input as Record<string, unknown>;
+  const { model, effort, permissionMode, provider } = input as Record<string, unknown>;
   const settings = {
     ...(typeof model === 'string' && model.trim() && { model }),
     ...(typeof effort === 'string' && effort.trim() && { effort }),
     ...(typeof permissionMode === 'string' && permissionMode.trim() && { permissionMode }),
+    ...(typeof provider === 'string' && provider.trim() && { provider }),
   };
-  return settings.model || settings.effort || settings.permissionMode ? settings : undefined;
+  return settings.model || settings.effort || settings.permissionMode || settings.provider
+    ? settings
+    : undefined;
 }
 export function loadDraft(id: string): Draft {
   const raw = sessionStorage.getItem(DRAFT_PREFIX + id);

@@ -179,11 +179,14 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     onOperationReconciled(listener) {
       return journal.onOperationReconciled(listener);
     },
-    async rememberSessionPermissionMode(sessionId, mode) {
-      journal.rememberSessionPermissionMode(sessionId, mode);
+    async rememberSessionPermissionMode(sessionId, mode, options) {
+      return journal.rememberSessionPermissionMode(sessionId, mode, options);
     },
     async sessionPermissionMode(sessionId) {
       return journal.sessionPermissionMode(sessionId);
+    },
+    async sessionPermissionPreference(sessionId) {
+      return journal.sessionPermissionPreference(sessionId);
     },
     async lockSessionPermissionMode(sessionId, maxPermissionMode) {
       return journal.lockSessionPermissionMode(sessionId, maxPermissionMode);

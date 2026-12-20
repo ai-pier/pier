@@ -5,6 +5,7 @@ import test from 'node:test';
 import { PierClientError } from '../packages/sdk/src/index.ts';
 import { deriveComposerRecovery } from '../apps/web/src/composer-recovery.ts';
 import { deriveComposerSendDisabled } from '../apps/web/src/composer-send-state.ts';
+import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
 import { shouldRotateForkRequestId } from '../apps/web/src/fork-request-id.ts';
 import { shouldRetryOnVisibility, deriveConnectionStatus } from '../apps/web/src/usePierEvents.ts';
 import { resolvePreviewWsUrl } from '../plugins/preview/src/web/ws-url.ts';
@@ -332,13 +333,44 @@ test('U12 wiring: fork requestId rotates on deterministic rejection and Esc wait
   assert.ok(rotateCalls.length >= 3, `expected edit/error rotations, got ${rotateCalls.length}`);
 });
 
-test('U13 wiring: disconnect disables Approvals actions through a single disabled prop', async () => {
+test('U13 wiring: disconnect disables Approvals actions and reconnect re-enables them', async () => {
   const approvals = await readFile(resolve('apps/web/src/Approvals.tsx'), 'utf8');
+  // Default stays enabled for embedders that do not supply the link state.
   assert.match(approvals, /disabled\s*=\s*false/);
+  // Both the manual inspect trigger and every per-choice decision button share
+  // the same disabled expression, so a disconnected link blocks all decisions.
   assert.ok((approvals.match(/disabled=\{busy \|\| disabled\}/g) ?? []).length >= 2);
+  // The guard must also cover the click handlers, not only the visual prop.
+  assert.match(
+    approvals,
+    /data-testid="inspect-approvals"[\s\S]*?disabled=\{busy \|\| disabled\}[\s\S]*?onClick=\{\(\) => \{[\s\S]*?if \(!cache\.isMutating[\s\S]*?\) inspect\.mutate/,
+  );
+  assert.match(
+    approvals,
+    /data-testid=\{`approval-decision-\$\{choice\}`\}[\s\S]*?disabled=\{busy \|\| disabled\}[\s\S]*?onClick=\{\(\) => \{[\s\S]*?if \(!cache\.isMutating[\s\S]*?\) decide\.mutate/,
+  );
+
   const thread = await readFile(resolve('apps/web/src/SessionThreadPane.tsx'), 'utf8');
-  assert.ok(
-    thread.includes('<Approvals session={current.session} client={api} disabled={disconnected} />'),
+  // Formatting-independent extraction of the self-closing <Approvals /> element.
+  const element = thread.match(/<Approvals\b[\s\S]*?\/>/)?.[0];
+  assert.ok(element, 'SessionThreadPane must render <Approvals />');
+  const props = element.replace(/\s+/g, ' ');
+  // The single link-state fact drives the disabled prop regardless of line breaks.
+  assert.match(props, /disabled=\{disconnected\}/);
+  // The live projected cards are the single source of truth passed through.
+  assert.match(props, /cards=\{current\.approvals\}/);
+
+  // Behavioral recovery truth table for the exact predicate the hook derives:
+  // disconnected iff the fused connection status is not online.
+  const isDisconnected = (online: boolean, sse: Parameters<typeof deriveConnectionStatus>[1]) =>
+    deriveConnectionStatus(online, sse) !== 'online';
+  assert.equal(isDisconnected(false, 'connected'), true, 'browser offline blocks decisions');
+  assert.equal(isDisconnected(true, 'closed'), true, 'closed SSE blocks decisions');
+  assert.equal(isDisconnected(true, 'reconnecting'), true, 'reconnecting blocks decisions');
+  assert.equal(
+    isDisconnected(true, 'connected'),
+    false,
+    'recovery to connected re-enables decisions',
   );
 });
 
@@ -347,4 +379,245 @@ test('U17 wiring: SharedSessionPage retries on online and visible-when-disconnec
   assert.ok(page.includes("addEventListener('visibilitychange'"));
   assert.ok(page.includes('sseDisconnectedRef.current'));
   assert.ok(page.includes("addEventListener('online'"));
+});
+
+test('U14 wiring: conflict recovery reuses the single submission producer with fresh draft facts', async () => {
+  const hook = await readFile(resolve('apps/web/src/useReplyComposer.ts'), 'utf8');
+  // Normal send and conflict recovery must share one envelope producer.
+  assert.match(hook, /function commitSubmission\(/);
+  assert.match(hook, /submit\(\)[\s\S]*?commitSubmission\(draft, errorCode\)/);
+  assert.match(
+    hook,
+    /function resendAsInterjection\(\)[\s\S]*?commitSubmission\(current, SETTINGS_CONFLICT_CODE\)/,
+  );
+  // Recovery reads the freshly edited draft, not a stale render snapshot.
+  assert.match(hook, /function resendAsInterjection\(\)[\s\S]*?const current = loadDraft\(id\)/);
+  // The hook must not build its own delivery envelope anymore.
+  assert.ok(
+    !hook.includes('resolveCurrentDelivery'),
+    'delivery resolution belongs to the resolver',
+  );
+  assert.ok(hook.includes("from './reply-submission.ts'"));
+
+  const composer = await readFile(resolve('apps/web/src/Composer.tsx'), 'utf8');
+  // The composer mounts one truthful recovery component fed by the pure
+  // classifier decision and the structured error fact.
+  assert.ok(composer.includes("from './SettingsConflictRecovery.tsx'"));
+  assert.match(
+    composer,
+    /<SettingsConflictRecovery[\s\S]*?decision=\{conflictDecision\}[\s\S]*?error=\{errorDetail\}[\s\S]*?onRecover=\{\(\) => resendAsInterjection\(\)\}/,
+  );
+  assert.match(composer, /conflictDecision && errorDetail/);
+
+  const recovery = await readFile(resolve('apps/web/src/SettingsConflictRecovery.tsx'), 'utf8');
+  // One action slot whose testid follows the classifier action; the three
+  // branches (queue/interject/next-turn) are emitted by the same component.
+  assert.ok(recovery.includes('data-testid="settings-conflict-actions"'));
+  assert.ok(recovery.includes('data-testid={actionTestId}'));
+  assert.ok(recovery.includes("'send-as-queue'"));
+  assert.ok(recovery.includes("'send-as-interjection'"));
+  assert.ok(recovery.includes("'send-as-next-turn'"));
+  // Every recovery state carries the one short headline and inspectable raw facts.
+  assert.ok(recovery.includes('这条消息没有发送。'));
+  assert.ok(
+    recovery.includes('data-testid="settings-conflict-details"') ||
+      recovery.includes('settings-conflict-details'),
+  );
+  assert.match(recovery, /\{error\.code\}/);
+  assert.match(recovery, /JSON\.stringify\(error\.details/);
+  // A blocked decision renders no actionable button (action === 'none').
+  assert.match(recovery, /decision\.action !== 'none'/);
+});
+
+test('U14 classifier: only the settings-conflict code produces a decision', () => {
+  assert.equal(
+    deriveSettingsConflict({
+      error: { code: 'permission_locked' },
+      accessMode: 'reply',
+      canSteer: false,
+      canQueue: false,
+    }),
+    null,
+  );
+  assert.equal(
+    deriveSettingsConflict({ accessMode: 'reply', canSteer: false, canQueue: false }),
+    null,
+  );
+  const bare = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: false,
+    canQueue: false,
+  });
+  assert.ok(bare, 'the conflict code always yields a decision even without details');
+  assert.equal(bare!.reason, 'unknown');
+  assert.equal(bare!.action, 'next-turn');
+});
+
+test('U14 classifier: structured permission mismatch is attributed to permission, never model', () => {
+  const decision = deriveSettingsConflict({
+    error: {
+      code: 'reply_settings_unavailable',
+      status: 409,
+      details: { reason: 'permission', fields: ['permission'] },
+    },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: false,
+    activityState: 'running',
+    requestSettings: { permissionMode: 'full-access' },
+  });
+  assert.ok(decision);
+  assert.equal(decision!.reason, 'permission');
+  assert.deepEqual(decision!.fields, ['permissionMode']);
+  assert.equal(decision!.action, 'interject');
+  assert.equal(decision!.active, true);
+  assert.equal(decision!.blocked, false);
+
+  // An explicit authoritative reason wins over other settings present in the
+  // request, so a permission rejection is never labelled a model conflict.
+  const mixed = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable', details: { reason: 'permission' } },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: false,
+    activityState: 'running',
+    requestSettings: { permissionMode: 'full-access', model: 'gpt-x' },
+  });
+  assert.equal(mixed?.reason, 'permission');
+});
+
+test('U14 classifier: bare code-only permission rejection derives the field from the request', () => {
+  const decision = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable', status: 409 },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: false,
+    activityState: 'running',
+    requestSettings: { permissionMode: 'plan' },
+  });
+  assert.ok(decision);
+  assert.equal(decision!.reason, 'permission');
+  assert.deepEqual(decision!.fields, ['permissionMode']);
+  assert.equal(decision!.action, 'interject');
+});
+
+test('U14 classifier: field aliases and detail shapes normalize to the canonical settings keys', () => {
+  for (const details of [
+    { fields: ['permissionMode'] },
+    { fields: ['permission'] },
+    { changedFields: ['permissions'] },
+    { field: 'permission-mode' },
+    { setting: 'permission mode' },
+  ]) {
+    const decision = deriveSettingsConflict({
+      error: { code: 'reply_settings_unavailable', details },
+      accessMode: 'reply',
+      canSteer: true,
+      canQueue: false,
+    });
+    assert.deepEqual(decision?.fields, ['permissionMode'], JSON.stringify(details));
+    assert.equal(decision?.reason, 'permission');
+  }
+});
+
+test('U14 classifier: multiple distinct fields collapse to the multiple reason', () => {
+  const decision = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable', details: { fields: ['model', 'effort'] } },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: false,
+    activityState: 'running',
+  });
+  assert.equal(decision?.reason, 'multiple');
+  assert.deepEqual(decision?.fields, ['model', 'effort']);
+});
+
+test('U14 classifier: read-only session with no steer/queue is blocked with no action', () => {
+  const decision = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable', details: { reason: 'permission' } },
+    accessMode: 'read-only',
+    canSteer: false,
+    canQueue: false,
+    activityState: 'idle',
+  });
+  assert.ok(decision);
+  assert.equal(decision!.blocked, true);
+  assert.equal(decision!.action, 'none');
+  assert.equal(decision!.active, false);
+});
+
+test('U14 classifier: active turn prefers queue only when a queue target exists', () => {
+  const queued = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: true,
+    preferQueue: true,
+    activityState: 'running',
+  });
+  assert.equal(queued?.action, 'queue');
+  assert.equal(queued?.active, true);
+
+  const steer = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: true,
+    preferQueue: false,
+    activityState: 'running',
+  });
+  assert.equal(steer?.action, 'interject');
+
+  // Preferring queue without a queue id falls back to interject.
+  const noQueueTarget = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: true,
+    canQueue: false,
+    preferQueue: true,
+    activityState: 'running',
+  });
+  assert.equal(noQueueTarget?.action, 'interject');
+});
+
+test('U14 classifier: ended turn routes to next-turn and flags settings application', () => {
+  const withSettings = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: false,
+    canQueue: false,
+    activityState: 'idle',
+    canConfigureReply: true,
+    stagedSettings: { model: 'gpt-x' },
+  });
+  assert.equal(withSettings?.action, 'next-turn');
+  assert.equal(withSettings?.active, false);
+  assert.equal(withSettings?.appliesSettingsNextTurn, true);
+  assert.deepEqual(withSettings?.requestedSettings, { model: 'gpt-x' });
+
+  const noSettings = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: false,
+    canQueue: false,
+    activityState: 'idle',
+    canConfigureReply: true,
+  });
+  assert.equal(noSettings?.action, 'next-turn');
+  assert.equal(noSettings?.appliesSettingsNextTurn, false);
+});
+
+test('U14 classifier: stale running activity without delivery ids is still active', () => {
+  const decision = deriveSettingsConflict({
+    error: { code: 'reply_settings_unavailable' },
+    accessMode: 'reply',
+    canSteer: false,
+    canQueue: false,
+    activityState: 'running',
+    canConfigureReply: true,
+  });
+  assert.equal(decision?.active, true);
+  assert.equal(decision?.action, 'interject');
+  assert.equal(decision?.appliesSettingsNextTurn, false);
 });

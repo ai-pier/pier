@@ -144,3 +144,55 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Very narrow phones (360/390): keep the execution trigger readable by letting
+   every label segment truncate with an ellipsis instead of squeezing or
+   clipping glyphs. The runtime logo always stays visible. */
+@media (max-width: 420px) {
+  .exec-trigger {
+    gap: 4px;
+    padding: 0 7px;
+  }
+  .exec-seg-runtime {
+    min-width: 0;
+  }
+  .exec-seg-runtime > span:last-child {
+    max-width: 58px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .exec-provider-name {
+    max-width: 56px;
+  }
+  .exec-model-name {
+    max-width: 92px;
+  }
+  .exec-effort-tag {
+    max-width: 56px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* The floating config panel becomes a near-full-width bottom sheet so model
+     ids and state copy are not squeezed in a 300px column. */
+  .exec-panel.cols-3,
+  .exec-panel.cols-2,
+  .exec-panel.cols-1 {
+    width: calc(100vw - 20px);
+    max-width: calc(100vw - 20px);
+    max-height: min(70dvh, 520px);
+  }
+  .exec-panel-head {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .exec-panel-sub {
+    max-width: 100%;
+  }
+  .exec-item {
+    min-height: 40px;
+  }
+  .exec-pill {
+    min-height: 36px;
+  }
+}

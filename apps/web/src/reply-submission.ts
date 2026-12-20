@@ -1,0 +1,189 @@
+/**
+ * Single producer for the `settings` / `delivery` parameters of a reply send.
+ *
+ * The protocol has two mutually exclusive intents:
+ *
+ * - An **active-turn input** (steer/queue, or a plain send the runtime will
+ *   classify as a steer) is bound to the turn that is already running. Its
+ *   model / effort / provider are fixed by that turn and must never be sent;
+ *   the runtime rejects them with `reply_settings_unavailable`.
+ * - A **next-turn configuration** may carry `ReplySettings`, but only when the
+ *   session snapshot reports `canConfigureReply` (start/resume route).
+ *
+ * The web snapshot can lag the native route (file-based activity already says
+ * `running` while the RPC thread is still reported idle, or vice versa). The
+ * `activityState === 'running'` guard therefore withholds model/effort/provider
+ * even when a stale `canConfigureReply` would otherwise attach them. The staged
+ * settings stay in the draft and are surfaced as "next turn", never dropped.
+ *
+ * An uncertain/in-flight envelope (`requestId` present) is replayed verbatim for
+ * idempotency. A definitive `reply_settings_unavailable` rejection is terminal
+ * for that envelope: replaying its settings deterministically fails again, so
+ * the resolver builds a fresh, safe active-turn payload and retains the staged
+ * settings for the next turn.
+ */
+import type { ReplySettings, TurnDelivery } from '@ai-pier/core';
+
+export const SETTINGS_CONFLICT_CODE = 'reply_settings_unavailable';
+
+export interface ReplySubmissionFacts {
+  steerableTurnId?: string;
+  queueableTurnId?: string;
+  activityState?: string;
+  /** User delivery preference; true means queue when a queue target exists. */
+  preferQueue?: boolean;
+}
+
+/** Compact a settings object, dropping empty fields so inheritance stays intact. */
+export function compactReplySettings(settings?: ReplySettings | null): ReplySettings | undefined {
+  if (!settings) return undefined;
+  const next: ReplySettings = {};
+  if (typeof settings.provider === 'string' && settings.provider.trim())
+    next.provider = settings.provider;
+  if (typeof settings.model === 'string' && settings.model.trim()) next.model = settings.model;
+  if (typeof settings.effort === 'string' && settings.effort.trim()) next.effort = settings.effort;
+  if (typeof settings.permissionMode === 'string' && settings.permissionMode.trim())
+    next.permissionMode = settings.permissionMode;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/** Resolve the explicit steer/queue target for the current turn. */
+export function resolveCurrentDelivery(facts: ReplySubmissionFacts): TurnDelivery | undefined {
+  const { steerableTurnId, queueableTurnId, preferQueue } = facts;
+  if (preferQueue) {
+    if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
+    if (steerableTurnId) return { mode: 'steer', turnId: steerableTurnId };
+    return undefined;
+  }
+  if (steerableTurnId) return { mode: 'steer', turnId: steerableTurnId };
+  if (queueableTurnId) return { mode: 'queue', turnId: queueableTurnId };
+  return undefined;
+}
+
+/**
+ * Whether the next outbound message is consumed by a live turn. A running
+ * activity without a resolvable steer id is still an active-turn input because
+ * adapters classify the implicit send as a steer themselves.
+ */
+export function isActiveTurnInput(facts: ReplySubmissionFacts): boolean {
+  if (resolveCurrentDelivery(facts)) return true;
+  return facts.activityState === 'running';
+}
+
+export interface ResolveReplySubmissionInput extends ReplySubmissionFacts {
+  /** Snapshot capability: the route is start/resume and may configure reply settings. */
+  canConfigureReply?: boolean;
+  /** User-staged settings kept in the draft for the next turn. */
+  stagedSettings?: ReplySettings | null;
+  /** Outstanding envelope id (reused for idempotent replay). */
+  requestId?: string;
+  requestSettings?: ReplySettings | null;
+  requestDelivery?: TurnDelivery;
+  /** Last definitive error code for the outstanding envelope. */
+  errorCode?: string;
+  /** Fresh operation id for a new/conflict-recovered attempt. */
+  newRequestId: string;
+}
+
+export interface ResolvedReplySubmission {
+  requestId: string;
+  delivery?: TurnDelivery;
+  settings?: ReplySettings;
+  /** Settings intentionally withheld from this send and retained for the next turn. */
+  heldSettings?: ReplySettings;
+  /** Replaying an outstanding envelope with the same idempotent payload. */
+  replay: boolean;
+  /** Built after a definitive settings-conflict rejection. */
+  settingsConflictRecovery: boolean;
+}
+
+function nextTurnSettings(
+  facts: ReplySubmissionFacts,
+  canConfigureReply: boolean | undefined,
+  staged: ReplySettings | undefined,
+): { settings?: ReplySettings; heldSettings?: ReplySettings } {
+  const active = isActiveTurnInput(facts);
+  if (active || !canConfigureReply) {
+    return { heldSettings: active ? staged : undefined };
+  }
+  return { settings: staged };
+}
+
+export interface BuildModelSettingsInput {
+  /** Incoming model/effort selection from the panel. */
+  next?: ReplySettings | null;
+  /** Permission mode already staged and retained across model changes. */
+  retainedPermissionMode?: string;
+  /** Effective inherited selection (`detail.replySelection`). */
+  effective?: ReplySettings | null;
+}
+
+/**
+ * Build the staged settings for a model/effort change. A choice that merely
+ * duplicates the inherited effective model/effort is not an explicit override:
+ * those fields are dropped so the inherited value stays authoritative and no
+ * redundant setting is produced by tapping the current native default.
+ */
+export function buildModelSettings(input: BuildModelSettingsInput): ReplySettings | undefined {
+  const next = compactReplySettings(input.next);
+  const merged: ReplySettings = {
+    ...(next ?? {}),
+    ...(input.retainedPermissionMode && { permissionMode: input.retainedPermissionMode }),
+  };
+  const effective = compactReplySettings(input.effective);
+  if (merged.model && effective?.model === merged.model) delete merged.model;
+  if (merged.effort && effective?.effort === merged.effort) delete merged.effort;
+  return compactReplySettings(merged);
+}
+
+export function resolveReplySubmission(
+  input: ResolveReplySubmissionInput,
+): ResolvedReplySubmission {
+  const staged = compactReplySettings(input.stagedSettings);
+
+  if (input.errorCode === SETTINGS_CONFLICT_CODE) {
+    const facts: ReplySubmissionFacts = {
+      steerableTurnId: input.steerableTurnId,
+      queueableTurnId: input.queueableTurnId,
+      activityState: input.activityState,
+      preferQueue: input.preferQueue,
+    };
+    const delivery = resolveCurrentDelivery(facts);
+    const { settings, heldSettings } = nextTurnSettings(facts, input.canConfigureReply, staged);
+    return {
+      requestId: input.newRequestId,
+      delivery,
+      settings,
+      heldSettings,
+      replay: false,
+      settingsConflictRecovery: true,
+    };
+  }
+
+  if (input.requestId) {
+    return {
+      requestId: input.requestId,
+      delivery: input.requestDelivery,
+      settings: compactReplySettings(input.requestSettings),
+      replay: true,
+      settingsConflictRecovery: false,
+    };
+  }
+
+  const facts: ReplySubmissionFacts = {
+    steerableTurnId: input.steerableTurnId,
+    queueableTurnId: input.queueableTurnId,
+    activityState: input.activityState,
+    preferQueue: input.preferQueue,
+  };
+  const delivery = resolveCurrentDelivery(facts);
+  const { settings, heldSettings } = nextTurnSettings(facts, input.canConfigureReply, staged);
+  return {
+    requestId: input.newRequestId,
+    ...(delivery && { delivery }),
+    ...(settings && { settings }),
+    ...(heldSettings && { heldSettings }),
+    replay: false,
+    settingsConflictRecovery: false,
+  };
+}

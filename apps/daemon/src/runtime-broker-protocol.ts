@@ -185,14 +185,21 @@ export function serializePierError(error: unknown) {
         message: error.message,
         status: error.status,
         ...(error.severity ? { severity: error.severity } : {}),
+        ...(error.details !== undefined ? { details: error.details } : {}),
       }
     : { code: 'runtime_unavailable', message: '运行时调用失败。', status: 502 };
 }
-type WireError = ReturnType<typeof serializePierError>;
+export type WireError = {
+  code: string;
+  message: string;
+  status: number;
+  severity?: SourceIssueSeverity;
+  details?: unknown;
+};
 export function deserializePierError(error: WireError) {
   const severity: SourceIssueSeverity | undefined =
     error.severity === 'warning' || error.severity === 'error' ? error.severity : undefined;
-  return new PierError(error.code, error.message, error.status, severity);
+  return new PierError(error.code, error.message, error.status, severity, error.details);
 }
 
 export const encodeBrokerImage = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');

@@ -16,11 +16,20 @@ export class PierError extends Error {
   readonly status: number;
   /** Optional source-issue severity carried into catalog `issues`. */
   readonly severity?: SourceIssueSeverity;
-  constructor(code: string, message: string, status = 400, severity?: SourceIssueSeverity) {
+  /** Structured, non-secret facts that explain a stable error code. */
+  readonly details?: unknown;
+  constructor(
+    code: string,
+    message: string,
+    status = 400,
+    severity?: SourceIssueSeverity,
+    details?: unknown,
+  ) {
     super(message);
     this.name = 'PierError';
     this.code = code;
     this.status = status;
     if (severity) this.severity = severity;
+    if (details !== undefined) this.details = details;
   }
 }

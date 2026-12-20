@@ -79,6 +79,12 @@ The detached executor serializes changes with daemon control. It keeps one priva
 
 `pier doctor` and `pier devices` show the local and remote maintenance notices. A node needs a compatible running daemon and Hub to send a live notice. A maintenance lease lasts 180 seconds and is renewed during installation. The independent `online` flag controls reachability. Recovery summaries remain visible for up to 24 hours. Inspect `upgrade-state.json` for the last transition and `daemon.log` for local details.
 
+### Remote messages during upgrades
+
+Hub and Node negotiate `sendPermissionPolicy` on each connection. Plain messages and settings-free steer or queue requests use the original wire format. When the Hub sends a permission choice or inherited mode, upgrade the peer named by `node_upgrade_required` or `hub_upgrade_required` (HTTP 409). A current Hub checks support before registering the request, so the same ID can be submitted after the upgrade. Older Hubs may already have reserved the ID.
+
+Older records can conflate an explicit permission with a default injected by either device. As long as such records remain, a replay whose original settings cannot be verified returns `409 request_conflict`, even for an unchanged explicit choice. Changed payloads also return this error. Inspect the original session and query `GET /api/operations/:requestId` with authorized credentials. A retained receipt remains available. A Hub route alone yields `delivery_unknown` if the Node has no record. Do not resubmit under a different ID to resolve an uncertain outcome.
+
 ## 中文简介
 
 **AI Pier** 的主命令行、HTTP/SSE/WSS 服务、多设备汇总/采集节点、按需安装的事项插件、stdio MCP 服务（16 个核心工具）、内置 `ai-pier` Agent Skill 与内置 Web 样板间（需要 Node.js `>= 24.12`，开发机默认 Node 20/22 时可先 `nvm install 24 && nvm use 24` 或使用 [`@ai-pier/setup`](../../packages/setup/README.md)）。
@@ -99,6 +105,12 @@ The detached executor serializes changes with daemon control. It keeps one priva
 2. **开发、排障、多文件改动、长单测以及需可见、介入或验收的独立交付，必须用 `matter_dispatch` 或 `pier matter dispatch` 派发正式事项子会话。** 严禁用运行时私有 subagent（`invoke_subagent`、`Agent`、`spawn_agent`）替代。用户与同组主控在事项中无法看到或接管这些任务。原生 subagent 仅限单回合内无独立交付物的一次性只读检索。
 3. 用 `supervisorSessionId` 或 `--supervisor` 指定自身会话以接收回调，子会话默认继承主控的运行时、目录、设备及兼容配置。仅当用户指定或任务确需特长时切换，例如用 Codex/Claude 严谨评审、用支持生图或多模态交互的模型、指定远程 `deviceId`。先用 `workspace_devices` 或 `pier doctor` 探测能力。周知子会话用 `session_send` 或 `pier send --as-agent`，避免暂停回调。
 4. 主控默认 `collaborate`，普通成员归类默认 `organize`，零注入。显式模式优先。派发的子会话参与协作。
+
+### 跨设备发送与升级
+
+普通消息和不带设置的插话、排队沿用原协议。中心需要传递显式或继承权限时，按 `node_upgrade_required` 或 `hub_upgrade_required` 提示升级对应端。新中心会在登记前检查能力，升级后可用原 ID 首次发送。旧中心可能已占用 ID。
+
+保留的旧记录若无法区分显式权限与任一端注入的偏好，原样重放也会返回 `409 request_conflict`。更改载荷也会触发该冲突。请核对原会话，并在授权范围内用 `GET /api/operations/:requestId` 查询原回执。仅有路由、节点无记录时为 `delivery_unknown`，请勿换 ID 补发。
 
 ## 全栈插件
 

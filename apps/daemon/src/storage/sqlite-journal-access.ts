@@ -30,6 +30,20 @@ import {
 } from './journal-logic.ts';
 import type { IssuedShareSession, ShareGrant, StoredSessionShare } from './types.ts';
 
+/** Add the optimistic-concurrency revision used to guard permission preference writeback. */
+export function migrateSessionPermissionRevision(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = db.prepare('PRAGMA table_info(session_permissions)').all();
+    if (!columns.some((column) => column.name === 'revision'))
+      db.exec('ALTER TABLE session_permissions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export abstract class SqliteJournalAccess {
   protected readonly db: DatabaseSync;
   protected readonly locks: string;
@@ -92,7 +106,8 @@ export abstract class SqliteJournalAccess {
       CREATE TABLE IF NOT EXISTS session_permissions (
         session_id TEXT PRIMARY KEY,
         permission_mode TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS session_permission_locks (
         session_id TEXT PRIMARY KEY,
@@ -113,6 +128,7 @@ export abstract class SqliteJournalAccess {
       );
       CREATE INDEX IF NOT EXISTS sends_submitted ON sends(session) WHERE state='submitted';`);
     migrateSessionProviderQuotaScope(this.db);
+    migrateSessionPermissionRevision(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());

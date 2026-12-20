@@ -479,9 +479,16 @@ export class DeviceNode {
   }
   private handlers(rpc: ReturnType<typeof connection>, hubId: string) {
     let handshakeNotice: DeviceMaintenance | undefined;
+    let sendPermissionPolicy = false;
     rpc.onNotification('capabilities', (input: unknown) => {
       const capabilities = deviceCapabilitiesSchema.safeParse(input);
-      if (capabilities.success && capabilities.data.chunkedRpc === true) rpc.enableChunkedRpc();
+      if (!capabilities.success) {
+        sendPermissionPolicy = false;
+        this.logFn?.('warn', 'Invalid Hub capability acknowledgement');
+        return;
+      }
+      if (capabilities.data.chunkedRpc === true) rpc.enableChunkedRpc();
+      sendPermissionPolicy = capabilities.data.sendPermissionPolicy === true;
     });
     rpc.onNotification('ready', (value: unknown) => {
       const ready = z
@@ -556,6 +563,7 @@ export class DeviceNode {
         plugins: this.nodePlugins?.descriptors() ?? [],
         capabilities: {
           chunkedRpc: true,
+          sendPermissionPolicy: true,
           pluginCall: true,
           deviceStream: true,
         },
@@ -576,6 +584,9 @@ export class DeviceNode {
     const node = this;
     if (this.quota) registerDeviceQuotaHandler(serve, this.quota);
     registerDeviceSessionHandlers(serve, {
+      get sendPermissionPolicy() {
+        return sendPermissionPolicy;
+      },
       service: this.service,
       journal: this.journal,
       providers: this.providers,

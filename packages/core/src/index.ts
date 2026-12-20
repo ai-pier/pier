@@ -427,7 +427,12 @@ export interface Operation {
   recordedAt: string;
   state: 'submitted' | 'completed' | 'failed' | 'unknown';
   receipt?: Receipt;
-  error?: { code: string; message: string; status: number };
+  error?: {
+    code: string;
+    message: string;
+    status: number;
+    details?: unknown;
+  };
 }
 
 export const shareModes = ['read-only', 'reply'] as const;

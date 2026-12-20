@@ -42,9 +42,11 @@ import type {
   PendingOperationSecurity,
   PendingSessionCreated,
   ReconciledOperationEvent,
+  RememberPermissionOptions,
   RuntimeBindings,
   SessionIsolationMetadata,
   SessionPermissionLock,
+  SessionPermissionPreference,
   SessionProvidersHandle,
   SetSessionIsolationInput,
   ShareGrant,
@@ -61,6 +63,13 @@ import {
 } from './storage/session-provider-provenance.ts';
 import { SqliteJournalAccess } from './storage/sqlite-journal-access.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
+import {
+  encodePendingSecurity,
+  expectedPermissionRevision,
+  parsePendingSecurity,
+  pendingPermissionOptions,
+  permissionRevision,
+} from './storage/permission-revision.ts';
 
 export const accessLinkPattern = ACCESS_LINK_PATTERN;
 export const shareTokenLifetimeMs = SHARE_TOKEN_LIFETIME_MS;
@@ -92,6 +101,9 @@ export async function deliverClaimedOperation(
     if (!scope.creation && scope.settings?.permissionMode)
       await journal.savePendingOperationSecurity(id, {
         permissionMode: scope.settings.permissionMode,
+        ...('permissionRevision' in scope && {
+          permissionRevision: scope.permissionRevision,
+        }),
       });
     receipt = scope.creation
       ? await journal.sessionCredentials.create(id, scope, deliver)
@@ -105,7 +117,12 @@ export async function deliverClaimedOperation(
     const error = normalizeSendFailure(cause);
     await journal.reconcileOperation(id, {
       state: error.code === 'delivery_unknown' ? 'unknown' : 'failed',
-      error: { code: error.code, message: error.message, status: error.status },
+      error: {
+        code: error.code,
+        message: error.message,
+        status: error.status,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      },
     });
     context.onSettled?.();
     throw error;
@@ -208,25 +225,53 @@ export class SendJournal extends SqliteJournalAccess {
     };
   }
 
-  rememberSessionPermissionMode(sessionId: string, mode: string) {
+  rememberSessionPermissionMode(
+    sessionId: string,
+    mode: string,
+    options?: RememberPermissionOptions,
+  ): boolean {
+    return this.transaction(() => this.rememberPermission(sessionId, mode, options));
+  }
+
+  /** Caller holds BEGIN IMMEDIATE across the read, comparison and write. */
+  private rememberPermission(sessionId: string, mode: string, options?: RememberPermissionOptions) {
+    const expected = expectedPermissionRevision(options);
     const id = sessionId.trim();
     const permissionMode = mode.trim();
-    if (!id || !permissionMode) return;
+    if (!id || !permissionMode) return false;
     const lock = this.sessionPermissionLock(id);
-    if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.maxPermissionMode)) return;
+    if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.maxPermissionMode))
+      return false;
+    const { revision } = this.sessionPermissionPreference(id);
+    if (expected !== undefined && expected !== revision) return false;
     this.db
       .prepare(
-        'INSERT OR REPLACE INTO session_permissions(session_id,permission_mode,updated_at) VALUES(?,?,?)',
+        `INSERT INTO session_permissions(session_id,permission_mode,updated_at,revision)
+         VALUES(?,?,?,?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           permission_mode=excluded.permission_mode,
+           updated_at=excluded.updated_at,
+           revision=excluded.revision`,
       )
-      .run(id, permissionMode, new Date().toISOString());
+      .run(id, permissionMode, new Date().toISOString(), permissionRevision(revision + 1));
+    return true;
   }
 
   sessionPermissionMode(sessionId: string): string | undefined {
+    return this.sessionPermissionPreference(sessionId).mode;
+  }
+
+  sessionPermissionPreference(sessionId: string): SessionPermissionPreference {
     const id = sessionId.trim();
-    if (!id) return undefined;
-    return this.db
-      .prepare('SELECT permission_mode FROM session_permissions WHERE session_id=?')
-      .get(id)?.permission_mode as string | undefined;
+    if (!id) return { revision: 0 };
+    const row = this.db
+      .prepare('SELECT permission_mode, revision FROM session_permissions WHERE session_id=?')
+      .get(id);
+    if (!row) return { revision: 0 };
+    return {
+      ...(typeof row.permission_mode === 'string' && { mode: row.permission_mode }),
+      revision: permissionRevision(row.revision),
+    };
   }
 
   private transaction<T>(work: () => T) {
@@ -257,7 +302,7 @@ export class SendJournal extends SqliteJournalAccess {
           'INSERT OR REPLACE INTO session_permission_locks(session_id,max_permission_mode,locked_at) VALUES(?,?,?)',
         )
         .run(id, mode, now);
-      if (transition.action === 'tighten') this.rememberSessionPermissionMode(id, mode);
+      if (transition.action === 'tighten') this.rememberPermission(id, mode);
     }
     return transition.lock;
   }
@@ -441,12 +486,9 @@ export class SendJournal extends SqliteJournalAccess {
       const existing = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as
         | { value: string }
         | undefined;
-      const merged: PendingOperationSecurity = existing
-        ? { ...(JSON.parse(existing.value) as PendingOperationSecurity), ...meta }
-        : meta;
       this.db
         .prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)')
-        .run(key, JSON.stringify(merged));
+        .run(key, encodePendingSecurity(existing?.value, meta));
     });
   }
 
@@ -521,15 +563,16 @@ export class SendJournal extends SqliteJournalAccess {
               .get('op-meta:' + requestId)
           : this.db.prepare('SELECT value FROM settings WHERE key=?').get('op-meta:' + requestId);
       if (metaRow) {
-        const meta: PendingOperationSecurity = JSON.parse(String(metaRow.value));
+        const meta = parsePendingSecurity(metaRow.value);
         reconciled.humanSend = meta.humanSend;
         if (outcome.state === 'completed') {
           if (session && meta.maxPermissionMode)
             this.lockPermission(session, meta.maxPermissionMode);
           if (meta.permissionMode)
-            this.rememberSessionPermissionMode(
+            this.rememberPermission(
               session ?? String(send.session),
               meta.permissionMode,
+              pendingPermissionOptions(meta),
             );
           if (session && meta.isolation) this.setSessionIsolation(session, meta.isolation);
           if (session && meta.sessionCreated) {
@@ -574,9 +617,10 @@ export class SendJournal extends SqliteJournalAccess {
         | { value: string }
         | undefined;
       if (!row) return false;
-      const meta: PendingOperationSecurity = JSON.parse(String(row.value));
+      const meta = parsePendingSecurity(row.value);
       if (meta.maxPermissionMode) this.lockPermission(sessionId, meta.maxPermissionMode);
-      if (meta.permissionMode) this.rememberSessionPermissionMode(sessionId, meta.permissionMode);
+      if (meta.permissionMode)
+        this.rememberPermission(sessionId, meta.permissionMode, pendingPermissionOptions(meta));
       if (meta.isolation) this.setSessionIsolation(sessionId, meta.isolation);
       if (meta.sessionCreated) {
         this.db

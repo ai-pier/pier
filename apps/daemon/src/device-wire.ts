@@ -58,6 +58,7 @@ export const devicePluginDescriptorSchema = z
 export const deviceCapabilitiesSchema = z
   .object({
     chunkedRpc: z.boolean().optional(),
+    sendPermissionPolicy: z.boolean().optional(),
     pluginCall: z.boolean().optional(),
     deviceStream: z.boolean().optional(),
   })
@@ -157,6 +158,11 @@ export const settingsSchema = z
     provider: z.string().min(1).max(64).optional(),
   })
   .strict();
+// A policy-aware Hub sends the original settings separately from its
+// inherited mode. Only the Node journal knows whether this RPC delivered.
+export const sendPolicySchema = z.strictObject({
+  inheritedPermissionMode: settingsSchema.shape.permissionMode,
+});
 export const imagesSchema = z
   .array(
     z

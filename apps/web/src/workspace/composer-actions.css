@@ -143,3 +143,34 @@
 .dictation-state button {
   flex-shrink: 0;
 }
+
+/* Narrow phones: a status/hint line (e.g. “设置将在下一轮生效”) wraps to its
+   own row instead of competing with the execution trigger and clipping model
+   labels. The action row keeps the trigger full width; the hint and send button
+   share the second row. Desktop (>=561px) keeps the inline layout. */
+@media (max-width: 560px) {
+  .compose-actions:has(.compose-status:not(:empty)) {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .compose-actions:has(.compose-status:not(:empty)) .compose-controls {
+    flex: 1 1 100%;
+  }
+  .compose-actions:has(.compose-status:not(:empty)) .compose-right {
+    flex: 1 1 100%;
+  }
+  .compose-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    white-space: normal;
+    text-align: right;
+    line-height: 1.35;
+  }
+}
+
+@media (max-width: 380px) {
+  .compose-status {
+    font-size: 11px;
+  }
+}

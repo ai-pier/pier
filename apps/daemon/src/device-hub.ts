@@ -64,6 +64,7 @@ interface Link {
   historyWindows?: boolean;
   lazyToolBodies?: boolean;
   creationControls?: boolean;
+  sendPermissionPolicy?: boolean;
   artifacts?: boolean;
   creationSources?: z.infer<typeof pierCreationSource>[];
   runtimeWireApis?: Record<string, ProviderWireApi[]>;
@@ -388,10 +389,14 @@ export class DeviceHub {
         throw new Error('identity mismatch');
       // Legacy nodes require identity({}) with no extra keys. Confirm support
       // only with advertising nodes, before even the initial list response.
-      if (hello.capabilities?.chunkedRpc) {
+      link.sendPermissionPolicy = hello.capabilities?.sendPermissionPolicy === true;
+      if (hello.capabilities?.chunkedRpc || link.sendPermissionPolicy) {
         stage = 'capabilities';
-        await rpc.sendNotification('capabilities', { chunkedRpc: true });
-        rpc.enableChunkedRpc();
+        await rpc.sendNotification('capabilities', {
+          ...(hello.capabilities?.chunkedRpc && { chunkedRpc: true }),
+          ...(link.sendPermissionPolicy && { sendPermissionPolicy: true }),
+        });
+        if (hello.capabilities?.chunkedRpc) rpc.enableChunkedRpc();
       }
       if (hello.platform || hello.nodeVersion) {
         await this.store.updateMetadata(id, {
@@ -492,6 +497,13 @@ export class DeviceHub {
     // local cancellation: persist no operation record and touch no link.
     if (options?.signal?.aborted)
       throw new PierError('device_call_aborted', '设备调用已取消。', 499);
+    // Check the very link that will carry this write, before reserving its ID.
+    if (method === 'send' && 'sendPolicy' in params && !link.sendPermissionPolicy)
+      throw new PierError(
+        'node_upgrade_required',
+        '目标设备不支持区分显式权限与继承权限，请升级目标设备上的 Pier 后再发送。',
+        409,
+      );
     await registerOperation?.();
     const timeoutMs =
       options?.timeoutMs === undefined

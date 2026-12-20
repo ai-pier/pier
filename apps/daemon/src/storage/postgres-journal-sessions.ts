@@ -9,49 +9,96 @@ import {
   mapArchivedSessionIds,
   validatePermissionLockInput,
 } from './journal-logic.ts';
+import { expectedPermissionRevision, permissionRevision } from './permission-revision.ts';
 import { PostgresJournalAccess } from './postgres-journal-access.ts';
 import type {
+  RememberPermissionOptions,
   SessionIsolationMetadata,
   SessionPermissionLock,
+  SessionPermissionPreference,
   SetSessionIsolationInput,
   SqlExecutor,
 } from './types.ts';
 
 export abstract class PostgresJournalSessions extends PostgresJournalAccess {
-  async rememberSessionPermissionMode(sessionId: string, mode: string): Promise<void> {
-    return this.runner.transaction((tx) => this.rememberPermission(tx, sessionId, mode));
+  async rememberSessionPermissionMode(
+    sessionId: string,
+    mode: string,
+    options?: RememberPermissionOptions,
+  ): Promise<boolean> {
+    return this.runner.transaction((tx) => this.rememberPermission(tx, sessionId, mode, options));
   }
 
-  protected async rememberPermission(tx: SqlExecutor, sessionId: string, mode: string) {
+  protected async rememberPermission(
+    tx: SqlExecutor,
+    sessionId: string,
+    mode: string,
+    options?: RememberPermissionOptions,
+  ): Promise<boolean> {
+    const expected = expectedPermissionRevision(options);
     const id = sessionId.trim();
     const permissionMode = mode.trim();
-    if (!id || !permissionMode) return;
+    if (!id || !permissionMode) return false;
     const lockRes = await tx.query<{ max_permission_mode: string }>(
       `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
       [id],
     );
     const lock = lockRes.rows[0];
     if (lock && !isPermissionModeWithinCeiling(permissionMode, lock.max_permission_mode)) {
-      return;
+      return false;
     }
-    await tx.query(
-      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
-       VALUES ($1, $2, $3)
+    // Serialize the comparison and increment, including writes made while tightening a lock.
+    const current = await tx.query<{ revision: unknown }>(
+      `SELECT revision FROM ${this.tables.sessionPermissions} WHERE session_id = $1 FOR UPDATE`,
+      [id],
+    );
+    const row = current.rows[0];
+    const revision = row ? permissionRevision(row.revision) : 0;
+    if (expected !== undefined && expected !== revision) return false;
+
+    const now = new Date().toISOString();
+    if (row) {
+      await tx.query(
+        `UPDATE ${this.tables.sessionPermissions}
+            SET permission_mode = $2, updated_at = $3, revision = $4
+          WHERE session_id = $1`,
+        [id, permissionMode, now, permissionRevision(revision + 1)],
+      );
+      return true;
+    }
+    // A missing row cannot be locked. Only an unconditional write may replace a racing insert.
+    const inserted = await tx.query<{ revision: unknown }>(
+      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at, revision)
+       VALUES ($1, $2, $3, 1)
        ON CONFLICT (session_id) DO UPDATE
          SET permission_mode = EXCLUDED.permission_mode,
-             updated_at = EXCLUDED.updated_at`,
-      [id, permissionMode, new Date().toISOString()],
+             updated_at = EXCLUDED.updated_at,
+             revision = ${this.tables.sessionPermissions}.revision + 1
+         WHERE $4::boolean
+       RETURNING revision`,
+      [id, permissionMode, now, expected === undefined],
     );
+    const written = inserted.rows[0];
+    if (!written) return false;
+    if (permissionRevision(written.revision) === 0)
+      throw new RangeError('Invalid session permission revision after increment');
+    return true;
   }
 
   async sessionPermissionMode(sessionId: string): Promise<string | undefined> {
+    return (await this.sessionPermissionPreference(sessionId)).mode;
+  }
+
+  async sessionPermissionPreference(sessionId: string): Promise<SessionPermissionPreference> {
     const id = sessionId.trim();
-    if (!id) return undefined;
-    const res = await this.runner.query<{ permission_mode: string }>(
-      `SELECT permission_mode FROM ${this.tables.sessionPermissions} WHERE session_id = $1`,
+    if (!id) return { revision: 0 };
+    const res = await this.runner.query<{ permission_mode: string; revision: unknown }>(
+      `SELECT permission_mode, revision FROM ${this.tables.sessionPermissions} WHERE session_id = $1`,
       [id],
     );
-    return res.rows[0]?.permission_mode;
+    const row = res.rows[0];
+    if (!row) return { revision: 0 };
+    return { mode: row.permission_mode, revision: permissionRevision(row.revision) };
   }
 
   async lockSessionPermissionMode(
@@ -91,14 +138,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
         WHERE session_id = $3`,
       [mode, now, id],
     );
-    await tx.query(
-      `INSERT INTO ${this.tables.sessionPermissions} (session_id, permission_mode, updated_at)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (session_id) DO UPDATE
-         SET permission_mode = EXCLUDED.permission_mode,
-             updated_at = EXCLUDED.updated_at`,
-      [id, mode, now],
-    );
+    await this.rememberPermission(tx, id, mode);
     return transition.lock;
   }
 

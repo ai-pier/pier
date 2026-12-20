@@ -16,6 +16,7 @@ import {
 } from '@ai-pier/core';
 import { assertMentionsAllowed, resolveAndFormatMentions } from '../mentions.ts';
 import { parseRemote } from '../device-hub.ts';
+import { dispatchRemoteMessage } from '../federated-send.ts';
 import { FederatedService } from '../federated-service.ts';
 import { params, messageBody } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
@@ -193,11 +194,8 @@ export function registerMessageRoutes(
           );
         }
       };
-      const effectiveSettings = await enforceMessagePermissionCeiling(
-        req.params.id,
-        settings,
-        delivery,
-      );
+      const enforced = await enforceMessagePermissionCeiling(req.params.id, settings, delivery);
+      const effectiveSettings = enforced.settings;
       const dispatch = async (send: (begin: () => void) => Promise<Receipt>) => {
         const target = { sessionId: req.params.id, requestId };
         const mode = delivery?.mode ?? 'start';
@@ -231,20 +229,28 @@ export function registerMessageRoutes(
       if (service instanceof FederatedService && parseRemote(req.params.id)) {
         if (text.length > 64_000)
           throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
-        const remoteReceipt = await dispatch((begin) => {
+        let appliedPermission: string | undefined;
+        const remoteReceipt = await dispatch(async (begin) => {
           begin();
-          return service.dispatchRemote(req.params.id, 'message', requestId, {
-            text,
-            ...(delivery && { delivery }),
-            ...(images?.length && { images }),
-            ...(effectiveSettings && { settings: effectiveSettings }),
-          }) as Promise<Receipt>;
-        });
-        if (effectiveSettings?.permissionMode) {
-          await journal.rememberSessionPermissionMode(
+          const result = await dispatchRemoteMessage(
+            service,
             req.params.id,
-            effectiveSettings.permissionMode,
+            requestId,
+            {
+              text,
+              ...(delivery && { delivery }),
+              ...(images?.length && { images }),
+              ...(settings && { settings }),
+            },
+            effectiveSettings?.permissionMode,
           );
+          appliedPermission = result.appliedPermission;
+          return result.receipt;
+        });
+        if (appliedPermission) {
+          await journal.rememberSessionPermissionMode(req.params.id, appliedPermission, {
+            expectedRevision: enforced.permissionRevision,
+          });
         }
         await commitSendDelivered();
         return remoteReceipt;
@@ -277,7 +283,17 @@ export function registerMessageRoutes(
             req.log.info({ session: req.params.id, operationId: requestId }, 'pier.send.dispatch');
             return deliver(sessionStream(events, { id: req.params.id, cwd, agent }, requestId));
           },
-          { cwd, kind: 'message', images: fingerprints, settings: effectiveSettings, delivery },
+          {
+            cwd,
+            kind: 'message',
+            images: fingerprints,
+            settings: effectiveSettings,
+            identitySettings: settings ?? null,
+            delivery,
+            ...(enforced.permissionRevision !== undefined && {
+              permissionRevision: enforced.permissionRevision,
+            }),
+          },
         ),
       );
       await commitSendDelivered();

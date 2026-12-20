@@ -49,6 +49,11 @@ import type {
   SessionProvidersHandle,
   SqlExecutor,
 } from './types.ts';
+import {
+  encodePendingSecurity,
+  parsePendingSecurity,
+  pendingPermissionOptions,
+} from './permission-revision.ts';
 import { PostgresWorkspacePermissionSettings } from './postgres-workspace-permissions.ts';
 import { PostgresJournalSessions } from './postgres-journal-sessions.ts';
 
@@ -269,13 +274,10 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
         [key],
       );
-      const merged: PendingOperationSecurity = existing.rows.length
-        ? { ...(JSON.parse(existing.rows[0].value) as PendingOperationSecurity), ...meta }
-        : meta;
       await tx.query(
         `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-        [key, JSON.stringify(merged)],
+        [key, encodePendingSecurity(existing.rows[0]?.value, meta)],
       );
     });
   }
@@ -296,9 +298,15 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
         [key],
       );
       if (!pending.rows.length) return false;
-      const meta: PendingOperationSecurity = JSON.parse(pending.rows[0].value);
+      const meta = parsePendingSecurity(pending.rows[0].value);
       if (meta.maxPermissionMode) await this.lockPermission(tx, sessionId, meta.maxPermissionMode);
-      if (meta.permissionMode) await this.rememberPermission(tx, sessionId, meta.permissionMode);
+      if (meta.permissionMode)
+        await this.rememberPermission(
+          tx,
+          sessionId,
+          meta.permissionMode,
+          pendingPermissionOptions(meta),
+        );
       if (meta.isolation) await this.setSessionIsolation(sessionId, meta.isolation, tx);
       if (meta.sessionCreated) {
         await tx.query(
@@ -386,13 +394,18 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
               ['op-meta:' + requestId],
             );
       if (pending.rows.length) {
-        const meta: PendingOperationSecurity = JSON.parse(pending.rows[0].value);
+        const meta = parsePendingSecurity(pending.rows[0].value);
         reconciled.humanSend = meta.humanSend;
         if (outcome.state === 'completed') {
           if (session && meta.maxPermissionMode)
             await this.lockPermission(tx, session, meta.maxPermissionMode);
           if (meta.permissionMode)
-            await this.rememberPermission(tx, session ?? send.rows[0].session, meta.permissionMode);
+            await this.rememberPermission(
+              tx,
+              session ?? send.rows[0].session,
+              meta.permissionMode,
+              pendingPermissionOptions(meta),
+            );
           if (session && meta.isolation)
             await this.setSessionIsolation(session, meta.isolation, tx);
           if (session && meta.sessionCreated) {
