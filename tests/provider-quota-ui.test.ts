@@ -6,6 +6,13 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright';
 
 const root = resolve(import.meta.dirname, '..');
+async function readQuotaCss(): Promise<string> {
+  const [base, redesign] = await Promise.all([
+    readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8'),
+    readFile(resolve(root, 'plugins/usage/src/ui/quota-card.css'), 'utf8'),
+  ]);
+  return `${base}\n${redesign}`;
+}
 const browserSource = `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -128,7 +135,7 @@ test(
       nodePaths: [resolve(root, 'plugins/usage/node_modules')],
       define: { 'process.env.NODE_ENV': '"production"' },
     });
-    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const css = await readQuotaCss();
     const browser = await chromium.launch({
       headless: true,
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
@@ -305,7 +312,7 @@ test(
       nodePaths: [resolve(root, 'plugins/usage/node_modules')],
       define: { 'process.env.NODE_ENV': '"production"' },
     });
-    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const css = await readQuotaCss();
     const browser = await chromium.launch({
       headless: true,
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
@@ -400,7 +407,7 @@ test(
       nodePaths: [resolve(root, 'plugins/usage/node_modules')],
       define: { 'process.env.NODE_ENV': '"production"' },
     });
-    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const css = await readQuotaCss();
     const browser = await chromium.launch({
       headless: true,
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
@@ -538,7 +545,7 @@ test(
       nodePaths: [resolve(root, 'plugins/usage/node_modules')],
       define: { 'process.env.NODE_ENV': '"production"' },
     });
-    const css = await readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8');
+    const css = await readQuotaCss();
     await mkdir(resolve(root, 'dist/quota-visual'), { recursive: true });
     const browser = await chromium.launch({
       headless: true,
@@ -586,13 +593,13 @@ test(
         assert.notEqual(color, 'rgb(185, 28, 28)', 'must not use critical red in light');
         assert.notEqual(color, 'rgb(248, 113, 113)', 'must not use critical red in dark');
 
-        const refresh = card.getByRole('button');
+        const refresh = card.getByTestId('quota-card-refresh');
         assert.equal(await refresh.isDisabled(), true, 'unsupported refresh is disabled');
-        const buttonText = (await refresh.innerText()).trim();
-        assert.match(buttonText, /不支持/);
+        const buttonName = (await refresh.getAttribute('aria-label')) ?? '';
+        assert.match(buttonName, /不支持/);
         assert.ok(
-          !buttonText.includes('观测中') && !buttonText.includes('Reading'),
-          `no loading label for unsupported: ${buttonText}`,
+          !buttonName.includes('观测中') && !buttonName.includes('Reading'),
+          `no loading label for unsupported: ${buttonName}`,
         );
         assert.equal(await card.getByRole('alert').count(), 0, 'unsupported is not an alert');
 

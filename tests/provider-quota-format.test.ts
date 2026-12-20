@@ -20,6 +20,15 @@ import {
   quotaUnavailableLabel,
   relevantQuotaWindows,
 } from '../plugins/usage/src/ui/quota-format.ts';
+import {
+  formatResetShort,
+  formatUpdatedAgo,
+  humanizeChannelName,
+  quotaCardTier,
+  quotaChannelName,
+  quotaStatusView,
+  visiblePrimaryWindows,
+} from '../plugins/usage/src/ui/quota-display.ts';
 const observedAt = '2026-12-18T00:00:00.000Z';
 function window(
   id: string,
@@ -241,4 +250,100 @@ test('unsupported channels are neutral capability copy, not errors or stale obse
   assert.equal(quotaStatePrefixes(aged, 'zh'), '陈旧观测 · ');
   assert.equal(quotaStatePrefixes(aged, 'en'), 'Stale · ');
   assert.equal(quotaStateTone(aged), 'default');
+});
+
+test('channel names are humanized from source owner ids without leaking hashes', () => {
+  assert.equal(humanizeChannelName('agy-app'), 'Agy App');
+  assert.equal(humanizeChannelName('codex'), 'Codex');
+  assert.equal(humanizeChannelName('claude-code'), 'Claude Code');
+  assert.equal(humanizeChannelName('some-cli-runtime'), 'Some CLI Runtime');
+  assert.equal(humanizeChannelName('codex.e407e00ddfb10dfaf05aa616'), 'Codex');
+  const view = initialView({
+    target: {
+      deviceId: 'dev',
+      sourceBindingId: 'runtime.abcdef1234567890',
+      owner: { kind: 'runtime', agent: 'agy-app' },
+      quotaScopeId: 'scope',
+      accountGeneration: 'gen',
+    },
+  });
+  assert.equal(quotaChannelName(view), 'Agy App');
+});
+
+test('reset and update labels use friendly relative/local copy, never raw ISO', () => {
+  const now = Date.parse('2026-12-20T02:00:00.000Z');
+  assert.match(
+    formatResetShort(new Date(now + 4 * 3_600_000).toISOString(), now, 'zh'),
+    /约 4 小时后重置/,
+  );
+  assert.match(
+    formatResetShort(new Date(now + 30 * 60_000).toISOString(), now, 'zh'),
+    /分钟后重置/,
+  );
+  const far = new Date(now + 3 * 86_400_000).toISOString();
+  assert.match(formatResetShort(far, now, 'zh'), /\d{2}-\d{2} \d{2}:\d{2} 重置/);
+  assert.equal(formatResetShort(undefined, now, 'zh'), '重置时间未知');
+  assert.match(
+    formatUpdatedAgo(new Date(now - 3 * 60_000).toISOString(), now, 'zh'),
+    /3 分钟前更新/,
+  );
+  assert.equal(formatUpdatedAgo(new Date(now - 10_000).toISOString(), now, 'zh'), '刚刚更新');
+  const yesterday = new Date(now - 26 * 3_600_000).toISOString();
+  assert.match(formatUpdatedAgo(yesterday, now, 'zh'), /昨天 \d{2}:\d{2}/);
+  const en = formatResetShort(new Date(now + 4 * 3_600_000).toISOString(), now, 'en');
+  assert.match(en, /Resets in ~4h/);
+});
+
+test('card tier separates real/actionable views from stable quiet channels', () => {
+  const now = Date.parse('2026-12-20T02:00:00.000Z');
+  const available = initialView({ current: { kind: 'available', snapshot } });
+  assert.equal(quotaCardTier(available), 'quota');
+  const staleWithSnapshot = initialView({
+    current: { kind: 'available', snapshot },
+    lastSnapshot: snapshot,
+    freshness: 'stale',
+  });
+  assert.equal(quotaCardTier(staleWithSnapshot), 'quota');
+  assert.equal(
+    quotaCardTier(initialView({ current: { kind: 'unavailable', reason: 'scope-unverified' } })),
+    'attention',
+  );
+  assert.equal(
+    quotaCardTier(initialView({ current: { kind: 'failed', code: 'timeout' } })),
+    'attention',
+  );
+  assert.equal(
+    quotaCardTier(initialView({ current: { kind: 'unavailable', reason: 'unsupported' } })),
+    'quiet',
+  );
+  assert.equal(
+    quotaCardTier(initialView({ current: { kind: 'unavailable', reason: 'not-observed' } })),
+    'quiet',
+  );
+  assert.equal(
+    quotaCardTier(initialView({ current: { kind: 'unavailable', reason: 'not-subscription' } })),
+    'quiet',
+  );
+  const staleStatus = quotaStatusView(staleWithSnapshot, now, 'zh');
+  assert.equal(staleStatus?.tone, 'stale');
+  assert.match(staleStatus?.label ?? '', /数据较旧/);
+  const unsupportedStatus = quotaStatusView(
+    initialView({ current: { kind: 'unavailable', reason: 'unsupported' } }),
+    now,
+    'zh',
+  );
+  assert.equal(unsupportedStatus?.tone, 'neutral');
+  assert.match(unsupportedStatus?.label ?? '', /不支持额度查询/);
+});
+
+test('primary windows cap at four with an explicit remainder count', () => {
+  const windows = Array.from({ length: 7 }, (_, index) =>
+    window(`w${index}`, 80 - index * 5, '2026-12-25T00:00:00.000Z'),
+  );
+  const { primary, extraCount } = visiblePrimaryWindows(windows);
+  assert.equal(primary.length, 4);
+  assert.equal(extraCount, 3);
+  const short = visiblePrimaryWindows(windows.slice(0, 2));
+  assert.equal(short.primary.length, 2);
+  assert.equal(short.extraCount, 0);
 });
