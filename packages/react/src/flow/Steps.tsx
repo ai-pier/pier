@@ -8,6 +8,7 @@ import { diffLines } from './rich-content/diff-lines.ts';
 import { print, record, rows, string } from './view-data.ts';
 import { RichText } from './RichText.tsx';
 import { elapsed } from './duration.ts';
+import { noticeStatusLabels as statuses, resolveNoticeHeading } from './notice-heading.ts';
 import {
   planCompactFocus,
   planStepStatusLabel,
@@ -18,13 +19,6 @@ import {
 
 type Tool = Extract<Presentation, { kind: 'tool' }>;
 type Plan = Extract<Presentation, { kind: 'plan' }>;
-const statuses: Record<StepStatus, string> = {
-  running: '执行中',
-  completed: '已完成',
-  failed: '失败',
-  interrupted: '已中断',
-  unknown: '状态未知',
-};
 
 // Persona's ActionRow and ThinkingRow share a 16px status slot and an 18px chevron slot.
 // The marks use its ui/icons.tsx paths, in the same 24-unit viewBox.
@@ -140,7 +134,11 @@ export function Disclosure({
   );
 }
 export function Status({ value }: { value: StepStatus }) {
-  return <span className={'flow-status flow-status-' + value}>{statuses[value]}</span>;
+  return (
+    <span className={'flow-status flow-status-' + value} data-status={value}>
+      {statuses[value]}
+    </span>
+  );
 }
 function LabeledValue({ title, value }: { title: string; value: unknown }) {
   if (value === undefined) return null;
@@ -687,10 +685,13 @@ export function Notice({
   notice: Extract<Presentation, { kind: 'notice' }>;
   text: string;
 }) {
+  const heading = resolveNoticeHeading(notice);
   const title = (
     <>
-      <strong>{notice.title}</strong>
-      {notice.status && <Status value={notice.status} />}
+      <strong data-notice-decomposed={heading.decomposed ? 'codex-turn-outcome' : undefined}>
+        {heading.label}
+      </strong>
+      {heading.status && <Status value={heading.status} />}
     </>
   );
   const body = text && text !== notice.title ? text : undefined;
