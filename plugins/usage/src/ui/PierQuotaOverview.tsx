@@ -5,8 +5,11 @@ import type { QuotaOverviewResponse } from '../quota-model.ts';
 import { quotaTargetKey } from '../quota-model.ts';
 import { type UsageClientLike, type UsageLocale, type UsageTheme } from './format.ts';
 import { quotaAutoEstablishable } from './quota-format.ts';
+import { quotaCardTier } from './quota-display.ts';
 import { useQuotaClock, useQuotaSnapshot } from './useQuotaSnapshot.ts';
 import { PierQuotaCard } from './PierQuotaCard.tsx';
+import { QuotaOtherChannels } from './QuotaOtherChannels.tsx';
+import { formatRelativeSyncTime } from './format.ts';
 
 export interface PierQuotaOverviewProps {
   client?: UsageClientLike;
@@ -69,6 +72,20 @@ export function PierQuotaOverview({
     return view.target.owner.kind === 'runtime'
       ? view.target.owner.agent
       : view.target.owner.providerId;
+  }
+  function deviceStatusLabel(status: string | undefined): string {
+    switch (status) {
+      case 'offline':
+        return en ? 'Offline' : '离线';
+      case 'hidden':
+        return en ? 'Hidden' : '已隐藏';
+      case 'unsupported':
+        return en ? 'Unsupported' : '不支持额度';
+      case 'failed':
+        return en ? 'Sync failed' : '同步异常';
+      default:
+        return '';
+    }
   }
   async function refresh(view: QuotaView) {
     if (!data) return;
@@ -149,102 +166,132 @@ export function PierQuotaOverview({
   }, [data]);
   return (
     <section
-      className="pier-quota-root pier-quota-overview"
+      className="pier-quota-root pier-quota-overview pier-q-overview"
       data-pier-theme={theme}
       aria-label={en ? 'Model quota' : '模型额度'}
       data-testid="pier-quota-overview"
     >
-      <header className="pier-quota-overview-header">
-        <div>
-          <h2>{en ? 'Model quota' : '模型额度'}</h2>
-          <p>
+      <header className="pier-quota-overview-header pier-q-header">
+        <div className="pier-q-heading">
+          <h2>{en ? 'Quota' : '额度'}</h2>
+          <p className="pier-q-sub">
             {en
-              ? 'Current observations by device and profile — never added across devices.'
-              : '按设备与 Profile 显示当前观测，跨设备额度不相加。'}
+              ? 'Current windows per channel · never summed across devices'
+              : '各通道当前额度窗口 · 跨设备不相加'}
           </p>
         </div>
-        <label>
-          {en ? 'Device' : '设备'}
-          <select value={device} onChange={(event) => setDevice(event.target.value)}>
-            <option value="">{en ? 'All devices' : '全部设备'}</option>
-            {data?.devices.map((entry) => (
-              <option key={entry.deviceId} value={entry.deviceId}>
-                {entry.deviceName}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          {en ? 'Runtime / Provider' : 'Runtime / Provider'}
-          <select value={owner} onChange={(event) => setOwner(event.target.value)}>
-            <option value="">{en ? 'All owners' : '全部通道'}</option>
-            {owners.map((value) => (
-              <option key={value}>{value}</option>
-            ))}
-          </select>
-        </label>
+        <div className="pier-q-filters">
+          <label>
+            {en ? 'Device' : '设备'}
+            <select value={device} onChange={(event) => setDevice(event.target.value)}>
+              <option value="">{en ? 'All devices' : '全部设备'}</option>
+              {data?.devices.map((entry) => (
+                <option key={entry.deviceId} value={entry.deviceId}>
+                  {entry.deviceName}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            {en ? 'Channel' : '通道'}
+            <select value={owner} onChange={(event) => setOwner(event.target.value)}>
+              <option value="">{en ? 'All channels' : '全部通道'}</option>
+              {owners.map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </header>
       {loading && <p role="status">{en ? 'Reading cached quota…' : '读取额度缓存…'}</p>}
       {(error || refreshError) && <p role="alert">{error ?? refreshError}</p>}
       {data?.devices
         .filter((entry) => !device || device === entry.deviceId)
-        .map((entry) => (
-          <section className="pier-quota-device" key={entry.deviceId}>
-            <h3>
-              {entry.deviceName} <small>{entry.status === 'ready' ? '' : entry.status}</small>
-            </h3>
-            {entry.lastSeen && (
-              <small>
-                {en ? 'Last seen' : '设备最后在线'}: {entry.lastSeen}
-              </small>
-            )}
-            {[...new Set(entry.views.map(ownerLabel))]
-              .filter((label) => !owner || label === owner)
-              .map((label) => (
-                <section key={label} className="pier-quota-owner">
-                  <h4>{label}</h4>
-                  <div className="pier-quota-grid">
-                    {entry.views
-                      .filter((view) => ownerLabel(view) === label)
-                      .map((view) => (
-                        <PierQuotaCard
-                          key={quotaTargetKey(view.target)}
-                          view={view}
-                          locale={locale}
-                          now={now}
-                          pending={pending.has(quotaTargetKey(view.target))}
-                          canRefresh={
-                            entry.refreshableTargets?.includes(quotaTargetKey(view.target)) ?? false
-                          }
-                          onRefresh={() => {
-                            void refresh(view);
-                          }}
-                        />
-                      ))}
-                  </div>
-                </section>
-              ))}
-            {entry.views.length === 0 && (
-              <p>
-                {entry.status === 'hidden'
-                  ? en
-                    ? 'Account quota hidden'
-                    : '账户额度已隐藏'
-                  : entry.status === 'unsupported'
-                    ? en
-                      ? 'Node needs quota support'
-                      : '节点尚不支持额度查询'
-                    : entry.status === 'offline'
+        .map((entry) => {
+          const refreshable = new Set(entry.refreshableTargets ?? []);
+          const views = entry.views
+            .filter((view) => !owner || ownerLabel(view) === owner)
+            .filter((view) => {
+              const tier = quotaCardTier(view);
+              return tier === 'quota' || tier === 'attention';
+            });
+          const quietViews = entry.views
+            .filter((view) => !owner || ownerLabel(view) === owner)
+            .filter((view) => quotaCardTier(view) === 'quiet');
+          return (
+            <section className="pier-quota-device pier-q-device" key={entry.deviceId}>
+              <div className="pier-q-device-head">
+                <h3>{entry.deviceName}</h3>
+                {entry.lastSeen && (
+                  <span
+                    className={`pier-q-device-meta${entry.online === false || entry.status === 'offline' ? ' is-offline' : ''}`}
+                    title={entry.lastSeen}
+                  >
+                    {entry.online === false || entry.status === 'offline'
                       ? en
-                        ? 'Device offline'
-                        : '设备离线'
+                        ? 'Offline · '
+                        : '离线 · '
                       : en
-                        ? 'No account quota observed'
-                        : '尚无账户额度观测'}
-              </p>
-            )}
-          </section>
-        ))}
+                        ? 'Seen · '
+                        : '在线 · '}
+                    {formatRelativeSyncTime(entry.lastSeen, locale)}
+                  </span>
+                )}
+                {deviceStatusLabel(entry.status) && (
+                  <span className="pier-q-device-status">{deviceStatusLabel(entry.status)}</span>
+                )}
+              </div>
+              {views.length > 0 && (
+                <div className="pier-quota-grid pier-q-grid">
+                  {views.map((view) => (
+                    <PierQuotaCard
+                      key={quotaTargetKey(view.target)}
+                      view={view}
+                      locale={locale}
+                      now={now}
+                      pending={pending.has(quotaTargetKey(view.target))}
+                      canRefresh={refreshable.has(quotaTargetKey(view.target))}
+                      onRefresh={() => {
+                        void refresh(view);
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
+              <QuotaOtherChannels
+                views={quietViews}
+                now={now}
+                pending={pending}
+                refreshable={refreshable}
+                locale={locale}
+                onRefresh={(view) => {
+                  void refresh(view);
+                }}
+              />
+              {entry.views.length === 0 && (
+                <p>
+                  {entry.status === 'hidden'
+                    ? en
+                      ? 'Account quota hidden'
+                      : '账户额度已隐藏'
+                    : entry.status === 'unsupported'
+                      ? en
+                        ? 'Node needs quota support'
+                        : '节点尚不支持额度查询'
+                      : entry.status === 'offline'
+                        ? en
+                          ? 'Device offline'
+                          : '设备离线'
+                        : en
+                          ? 'No account quota observed'
+                          : '尚无账户额度观测'}
+                </p>
+              )}
+            </section>
+          );
+        })}
       {data?.devices.length === 0 && (
         <p>{en ? 'No authorized quota devices' : '暂无已授权的额度设备'}</p>
       )}

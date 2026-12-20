@@ -4,7 +4,6 @@ import { formatSummaryCsv } from '../export-format.ts';
 import type {
   UsageChannelsResponse,
   UsageDeviceStatus,
-  UsageDeviceSyncStatus,
   UsageGroupBy,
   UsageRangePreset,
   UsageSplitBy,
@@ -14,23 +13,20 @@ import type {
 import { ActivityHeatmap } from './ActivityHeatmap.tsx';
 import {
   detectBrowserTimezone,
-  formatChannelKindTag,
   formatDeviceSyncStatus,
-  formatExactNumber,
-  formatGroupLabel,
-  formatPercent,
   formatRangeLabel,
   formatRelativeSyncTime,
   formatSplitLabel,
-  formatTokens,
   resolveUsageClient,
-  seriesColor,
   triggerFileDownload,
   type UsageClientLike,
   type UsageLocale,
   type UsageTheme,
 } from './format.ts';
 import { StackedBarChart } from './StackedBarChart.tsx';
+import { UsageDashboardHeader } from './UsageDashboardHeader.tsx';
+import { UsageKpiGrid } from './UsageKpiGrid.tsx';
+import { UsageRankingCard } from './UsageRankingCard.tsx';
 
 export interface PierUsageDashboardProps {
   client?: UsageClientLike;
@@ -67,7 +63,7 @@ const MULTI_DEVICE_GROUP_TABS: readonly UsageGroupBy[] = [
 const SINGLE_DEVICE_SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'runtime', 'model'];
 const MULTI_DEVICE_SPLIT_TABS: readonly UsageSplitBy[] = ['channel', 'device', 'runtime', 'model'];
 
-function deviceStatusTone(status?: UsageDeviceSyncStatus): 'good' | 'warn' | 'err' | 'muted' {
+function deviceStatusTone(status?: string): 'good' | 'warn' | 'err' | 'muted' {
   switch (status) {
     case 'local':
     case 'synced':
@@ -270,75 +266,16 @@ export function PierUsageDashboard({
       data-testid="pier-usage-dashboard"
     >
       <div className="pier-usage-dashboard">
-        <header className="pier-usage-header">
-          <div className="pier-usage-title-group">
-            <h1 className="pier-usage-title">
-              {isEn ? 'Multi-Channel Token Usage' : '多通道 Token 用量看板'}
-            </h1>
-            <p className="pier-usage-subtitle">
-              <span>
-                {isMultiDevice
-                  ? isEn
-                    ? 'Federated telemetry across paired devices & channels · zero credential probes'
-                    : '跨配对设备与多通道精确联邦计量 · 零凭据探测'
-                  : isEn
-                    ? 'Exact local telemetry across runtimes & channels · zero credential probes'
-                    : '跨运行时与多通道精确本地计量 · 零凭据探测'}
-              </span>
-              {coverage && (
-                <span className="pier-usage-pill is-good" data-testid="usage-exact-badge">
-                  {formatPercent(coverage.exactRatio)} exact
-                </span>
-              )}
-              {isMultiDevice && fleetCounts.total > 1 && (
-                <span
-                  className={`pier-usage-pill ${fleetCounts.errored > 0 ? 'is-err' : fleetCounts.cachedOffline > 0 ? 'is-warn' : 'is-good'}`}
-                  data-testid="usage-devices-badge"
-                >
-                  {isEn
-                    ? `${fleetCounts.online}/${fleetCounts.total} devices online`
-                    : `${fleetCounts.online}/${fleetCounts.total} 设备在线`}
-                </span>
-              )}
-            </p>
-          </div>
-          <div className="pier-usage-actions">
-            <button
-              type="button"
-              className="pier-usage-btn"
-              onClick={() => void loadData(undefined, { refresh: true })}
-              disabled={loading || refreshing}
-              data-testid="usage-refresh-btn"
-            >
-              {refreshing ? (isEn ? 'Syncing…' : '同步中…') : isEn ? 'Refresh' : '刷新'}
-            </button>
-            <button
-              type="button"
-              className="pier-usage-btn"
-              onClick={() => void handleRescan()}
-              disabled={rescanning}
-              data-testid="usage-rescan-btn"
-            >
-              {rescanning ? (isEn ? 'Scanning…' : '扫描中…') : isEn ? 'Rescan' : '增量重扫'}
-            </button>
-            <button
-              type="button"
-              className="pier-usage-btn"
-              onClick={() => void handleExport('csv')}
-              data-testid="usage-export-csv-btn"
-            >
-              {isEn ? 'Export CSV' : '导出 CSV'}
-            </button>
-            <button
-              type="button"
-              className="pier-usage-btn"
-              onClick={() => void handleExport('json')}
-              data-testid="usage-export-json-btn"
-            >
-              {isEn ? 'Export JSON' : '导出 JSON'}
-            </button>
-          </div>
-        </header>
+        <UsageDashboardHeader
+          isEn={isEn}
+          isMultiDevice={isMultiDevice}
+          fleetCounts={fleetCounts}
+          refreshing={refreshing}
+          rescanning={rescanning}
+          onRefresh={() => void loadData(undefined, { refresh: true })}
+          onRescan={() => void handleRescan()}
+          onExport={(format) => void handleExport(format)}
+        />
 
         <PierQuotaOverview
           client={client}
@@ -512,103 +449,14 @@ export function PierUsageDashboard({
           </div>
         )}
 
-        <section className="pier-usage-kpi-grid" aria-label={isEn ? 'Key metrics' : '核心指标'}>
-          <div className="pier-usage-kpi-card" data-testid="kpi-total-tokens">
-            <span className="pier-usage-kpi-label">
-              <span>{isEn ? 'Total Tokens' : '总 Token'}</span>
-            </span>
-            <span
-              className="pier-usage-kpi-value"
-              title={totals ? formatExactNumber(totals.totalTokens) : undefined}
-            >
-              {totals ? formatTokens(totals.totalTokens) : '—'}
-            </span>
-            <span className="pier-usage-kpi-sub">
-              {totals
-                ? isEn
-                  ? `${formatExactNumber(totals.callCount)} calls · ${formatExactNumber(totals.sessionCount)} sessions`
-                  : `${formatExactNumber(totals.callCount)} 次调用 · ${formatExactNumber(totals.sessionCount)} 个会话`
-                : ' '}
-            </span>
-          </div>
-
-          <div className="pier-usage-kpi-card" data-testid="kpi-io-tokens">
-            <span className="pier-usage-kpi-label">
-              <span>{isEn ? 'Input / Output' : '输入 / 输出'}</span>
-            </span>
-            <span className="pier-usage-kpi-value">
-              {totals
-                ? `${formatTokens(totals.inputTokens)} / ${formatTokens(totals.outputTokens)}`
-                : '—'}
-            </span>
-            <span className="pier-usage-kpi-sub">
-              {totals
-                ? totals.reasoningTokens !== null
-                  ? isEn
-                    ? `Incl. ${formatTokens(totals.reasoningTokens)} reasoning`
-                    : `含思考 ${formatTokens(totals.reasoningTokens)}`
-                  : isEn
-                    ? 'Non-cached input & output'
-                    : '未命中缓存输入与输出'
-                : ' '}
-            </span>
-          </div>
-
-          <div className="pier-usage-kpi-card" data-testid="kpi-cache-hit">
-            <span className="pier-usage-kpi-label">
-              <span>{isEn ? 'Cache Hit Rate' : '缓存命中率'}</span>
-            </span>
-            <span className="pier-usage-kpi-value">
-              {totals ? formatPercent(totals.cacheHitRate) : '—'}
-            </span>
-            <span className="pier-usage-kpi-sub">
-              {totals
-                ? isEn
-                  ? `Read ${formatTokens(totals.cacheReadTokens)} · Write ${formatTokens(totals.cacheWriteTokens)}`
-                  : `读 ${formatTokens(totals.cacheReadTokens)} · 写 ${formatTokens(totals.cacheWriteTokens)}`
-                : ' '}
-            </span>
-          </div>
-
-          <div className="pier-usage-kpi-card" data-testid="kpi-today-pace">
-            <span className="pier-usage-kpi-label">
-              <span>{isEn ? "Today's Pace" : '今日节奏'}</span>
-              {pace && pace.avgDailyTokens > 0 && (
-                <span className="pier-usage-pill">{`${pace.paceRatio}x`}</span>
-              )}
-            </span>
-            <span className="pier-usage-kpi-value">
-              {pace ? formatTokens(pace.todayTokens) : '—'}
-            </span>
-            <span className="pier-usage-kpi-sub">
-              {pace
-                ? isEn
-                  ? `7d avg ${formatTokens(pace.avgDailyTokens)}/day`
-                  : `近 7 天日均 ${formatTokens(pace.avgDailyTokens)}`
-                : ' '}
-            </span>
-          </div>
-
-          <div className="pier-usage-kpi-card" data-testid="kpi-exact-ratio">
-            <span className="pier-usage-kpi-label">
-              <span>{isEn ? 'Exact Coverage' : '精确占比'}</span>
-            </span>
-            <span className="pier-usage-kpi-value">
-              {totals ? formatPercent(totals.exactRatio) : '—'}
-            </span>
-            <span className="pier-usage-kpi-sub">
-              {coverage
-                ? isMultiDevice && fleetCounts.total > 1
-                  ? isEn
-                    ? `${fleetCounts.total} devices · ${coverage.runtimesScanned.length} runtimes · ${coverage.filesTracked} files`
-                    : `${fleetCounts.total} 台设备 · ${coverage.runtimesScanned.length} 运行时 · ${coverage.filesTracked} 文件`
-                  : isEn
-                    ? `${coverage.runtimesScanned.length} runtimes · ${coverage.filesTracked} files`
-                    : `${coverage.runtimesScanned.length} 个运行时 · ${coverage.filesTracked} 个文件`
-                : ' '}
-            </span>
-          </div>
-        </section>
+        <UsageKpiGrid
+          totals={totals}
+          pace={pace}
+          coverage={coverage}
+          isMultiDevice={isMultiDevice}
+          fleetCounts={fleetCounts}
+          locale={locale}
+        />
 
         <section className="pier-usage-card" data-testid="usage-timeseries-card">
           <div className="pier-usage-card-head">
@@ -654,149 +502,19 @@ export function PierUsageDashboard({
           </section>
         )}
 
-        <section className="pier-usage-card" data-testid="usage-ranking-card">
-          <div className="pier-usage-card-head">
-            <h2 className="pier-usage-card-title">{isEn ? 'Top Breakdown' : '维度排行明细'}</h2>
-            <div
-              className="pier-usage-seg"
-              role="group"
-              aria-label={isEn ? 'Group by' : '分组维度'}
-            >
-              {visibleGroupTabs.map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  className={groupBy === g ? 'is-active' : undefined}
-                  aria-pressed={groupBy === g}
-                  data-groupby={g}
-                  onClick={() => setGroupBy(g)}
-                >
-                  {formatGroupLabel(g, locale)}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {!summary || summary.groups.length === 0 ? (
-            <div className="pier-usage-empty">
-              {loading
-                ? isEn
-                  ? 'Loading usage analytics…'
-                  : '正在加载用量统计…'
-                : isEn
-                  ? 'No usage data matches the current filters.'
-                  : '当前筛选条件下暂无用量记录。'}
-            </div>
-          ) : (
-            <div className="pier-usage-table-scroll">
-              <table className="pier-usage-table">
-                <thead>
-                  <tr>
-                    <th>{formatGroupLabel(groupBy, locale)}</th>
-                    <th>{isEn ? 'Total' : '总计'}</th>
-                    <th>{isEn ? 'Share' : '占比'}</th>
-                    <th>{isEn ? 'Input' : '输入'}</th>
-                    <th>{isEn ? 'Output' : '输出'}</th>
-                    <th>{isEn ? 'Cache Read' : '缓存读'}</th>
-                    <th>{isEn ? 'Cache Write' : '缓存写'}</th>
-                    <th>{isEn ? 'Hit %' : '命中率'}</th>
-                    <th>{isEn ? 'Calls' : '调用'}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {summary.groups.map((row, idx) => {
-                    const colorIdx =
-                      groupBy === splitBy && seriesIndexByKey.has(row.key)
-                        ? seriesIndexByKey.get(row.key)!
-                        : idx;
-                    const color = seriesColor(colorIdx, row.key, theme);
-                    const isSessionClickable = groupBy === 'session' && Boolean(onSelectSession);
-                    const isDeviceClickable = groupBy === 'device';
-                    const clickable = isSessionClickable || isDeviceClickable;
-                    const devTone =
-                      groupBy === 'device' ? deviceStatusTone(row.syncStatus) : undefined;
-                    const metaBits =
-                      groupBy === 'device'
-                        ? [
-                            row.lastSyncedAt
-                              ? `${isEn ? 'Synced' : '同步'} ${formatRelativeSyncTime(row.lastSyncedAt, locale)}`
-                              : '',
-                            row.syncError ? row.syncError : '',
-                          ].filter(Boolean)
-                        : [
-                            row.kind ? formatChannelKindTag(row.kind, locale) : '',
-                            row.wireApi ?? '',
-                            row.endpointHost ?? '',
-                            row.runtime && groupBy !== 'runtime' ? row.runtime : '',
-                          ].filter(Boolean);
-                    return (
-                      <tr
-                        key={row.key}
-                        className={clickable ? 'is-clickable' : undefined}
-                        data-group-row={row.key}
-                        onClick={
-                          isSessionClickable
-                            ? () => onSelectSession?.(row.key)
-                            : isDeviceClickable
-                              ? () => setDevice((cur) => (cur === row.key ? '' : row.key))
-                              : undefined
-                        }
-                      >
-                        <td>
-                          <span className="pier-usage-name-cell">
-                            <i className="pier-usage-dot" style={{ background: color }} />
-                            <span className="pier-usage-name-stack">
-                              <span className="pier-usage-name-row">
-                                <span className="pier-usage-name-main" title={row.key}>
-                                  {row.label}
-                                </span>
-                                {groupBy === 'device' && row.syncStatus && (
-                                  <span
-                                    className={`pier-usage-pill${devTone === 'good' ? ' is-good' : devTone === 'warn' ? ' is-warn' : devTone === 'err' ? ' is-err' : ''}`}
-                                  >
-                                    {formatDeviceSyncStatus(row.syncStatus, locale)}
-                                  </span>
-                                )}
-                              </span>
-                              {metaBits.length > 0 && (
-                                <span className="pier-usage-name-meta" title={metaBits.join(' · ')}>
-                                  {metaBits.join(' · ')}
-                                </span>
-                              )}
-                            </span>
-                          </span>
-                        </td>
-                        <td title={formatExactNumber(row.metrics.totalTokens)}>
-                          <strong>{formatTokens(row.metrics.totalTokens)}</strong>
-                        </td>
-                        <td>
-                          <span className="pier-usage-share-wrap">
-                            <span className="pier-usage-share-track">
-                              <span
-                                className="pier-usage-share-fill"
-                                style={{
-                                  width: `${Math.max(4, Math.round(row.share * 100))}%`,
-                                  background: color,
-                                }}
-                              />
-                            </span>
-                            <span className="pier-usage-share-pct">{formatPercent(row.share)}</span>
-                          </span>
-                        </td>
-                        <td>{formatTokens(row.metrics.inputTokens)}</td>
-                        <td>{formatTokens(row.metrics.outputTokens)}</td>
-                        <td>{formatTokens(row.metrics.cacheReadTokens)}</td>
-                        <td>{formatTokens(row.metrics.cacheWriteTokens)}</td>
-                        <td>{formatPercent(row.metrics.cacheHitRate)}</td>
-                        <td>{formatExactNumber(row.metrics.callCount)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <UsageRankingCard
+          summary={summary}
+          loading={loading}
+          groupBy={groupBy}
+          onGroupByChange={setGroupBy}
+          groupTabs={visibleGroupTabs}
+          splitBy={splitBy}
+          seriesIndexByKey={seriesIndexByKey}
+          locale={locale}
+          theme={theme}
+          onSelectSession={onSelectSession}
+          onSelectDevice={(id) => setDevice((cur) => (cur === id ? '' : id))}
+        />
       </div>
     </div>
   );

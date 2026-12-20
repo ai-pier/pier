@@ -1,6 +1,8 @@
 @import './quota.css';
+@import './quota-card.css';
 @import './usage-visualizations.css';
 @import './usage-session.css';
+@import './usage-redesign.css';
 
 /* ==========================================================================
    AI Pier Usage Plugin — Quiet Minimalist Analytics Styling
