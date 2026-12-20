@@ -57,7 +57,11 @@ export function WaitingLine({ waiting, locale, className }: WaitingLineProps) {
         <WaitGlyph />
         <span className="flow-waiting-label">{presentation.headline}</span>
         {presentation.start !== undefined && (
-          <LiveClock start={presentation.start} className="flow-waiting-clock" />
+          <LiveClock
+            start={presentation.start}
+            locale={resolvedLocale}
+            className="flow-waiting-clock"
+          />
         )}
         {expandable && (
           <span
@@ -79,7 +83,7 @@ export function WaitingLine({ waiting, locale, className }: WaitingLineProps) {
                 <span className="flow-waiting-detail-name">{title}</span>
                 <span className="flow-waiting-detail-kind">{name}</span>
                 {Number.isFinite(start) && (
-                  <LiveClock start={start} className="flow-waiting-clock" />
+                  <LiveClock start={start} locale={resolvedLocale} className="flow-waiting-clock" />
                 )}
               </li>
             );

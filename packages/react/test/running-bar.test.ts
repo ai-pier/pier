@@ -22,6 +22,9 @@ test('without a document the running bar defaults to Chinese and keeps section t
     start: Date.parse(turn.startedAt),
   });
   assert.equal(sectionDuration(59000), '本段用时 59s');
+  assert.equal(sectionDuration(3780000), '本段用时 1 小时 3 分');
+  assert.equal(workDisclosureLabel(false, 90120000), '已工作 1 天 1 小时 2 分');
+  assert.equal(workDisclosureLabel(true, undefined, 'Native · 执行'), 'Native · 执行');
   assert.equal(workDisclosureLabel(true), '正在工作…');
   assert.equal(elapsed(86400000, true), '1 天 0 小时 0 分');
   assert.equal(elapsed(86400000, true, 'en'), '1d 0h 0m');

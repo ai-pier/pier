@@ -61,7 +61,8 @@ export const WaitingLine = defineComponent({
     const expanded = ref(false);
     const region = 'pier-waiting-detail-' + getCurrentInstance()!.uid;
     return () => {
-      const presentation = waitingPresentation(props.waiting, resolveWaitLocale(props.locale));
+      const locale = resolveWaitLocale(props.locale);
+      const presentation = waitingPresentation(props.waiting, locale);
       if (!presentation) return null;
       const expandable =
         props.waiting.length > 1 || props.waiting.some((item) => item.label || item.id);
@@ -72,7 +73,9 @@ export const WaitingLine = defineComponent({
         h('span', { class: 'flow-waiting-label' }, presentation.headline),
       ];
       if (presentation.start !== undefined)
-        children.push(h(LiveClock, { start: presentation.start, class: 'flow-waiting-clock' }));
+        children.push(
+          h(LiveClock, { start: presentation.start, locale, class: 'flow-waiting-clock' }),
+        );
       if (expandable)
         children.push(
           h(
@@ -91,11 +94,7 @@ export const WaitingLine = defineComponent({
               { id: region, class: 'flow-waiting-detail' },
               props.waiting.map((item, index) => {
                 const start = item.since ? Date.parse(item.since) : NaN;
-                const name = waitKindLabel(
-                  item.kind,
-                  resolveWaitLocale(props.locale),
-                  item.count ?? 1,
-                );
+                const name = waitKindLabel(item.kind, locale, item.count ?? 1);
                 return h(
                   'li',
                   { key: item.id ?? item.label ?? index, 'data-waiting-kind': item.kind },
@@ -103,7 +102,7 @@ export const WaitingLine = defineComponent({
                     h('span', { class: 'flow-waiting-detail-name' }, item.label || item.id || name),
                     h('span', { class: 'flow-waiting-detail-kind' }, name),
                     Number.isFinite(start)
-                      ? h(LiveClock, { start: start, class: 'flow-waiting-clock' })
+                      ? h(LiveClock, { start, locale, class: 'flow-waiting-clock' })
                       : null,
                   ],
                 );
@@ -235,6 +234,7 @@ export const WorkDisclosure = defineComponent({
     return () => {
       const expanded = props.expanded ?? localExpanded.value;
       const canExpand = !!slots.default;
+      const locale = resolveWaitLocale();
       return h(
         'div',
         {
@@ -259,7 +259,7 @@ export const WorkDisclosure = defineComponent({
             },
             [
               props.live ? h('span', { 'aria-hidden': 'true', class: 'flow-work-spinner' }) : null,
-              h('span', workDisclosureLabel(props.live, props.duration, props.heading)),
+              h('span', workDisclosureLabel(props.live, props.duration, props.heading, locale)),
               props.status === 'failed'
                 ? h('span', { class: 'flow-work-error' }, '执行失败')
                 : null,
@@ -268,7 +268,7 @@ export const WorkDisclosure = defineComponent({
                 ? h('span', { class: 'flow-work-count' }, '· 已执行 ' + props.toolCount + ' 步')
                 : null,
               props.live && props.start !== undefined
-                ? h(LiveClock, { start: props.start, class: 'flow-work-clock' })
+                ? h(LiveClock, { start: props.start, locale, class: 'flow-work-clock' })
                 : null,
               canExpand ? h('span', { 'aria-hidden': 'true', class: 'flow-work-chevron' }) : null,
             ],

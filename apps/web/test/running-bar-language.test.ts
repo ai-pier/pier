@@ -97,6 +97,45 @@ async function checkBars(page: Page, en: boolean, webEn = en) {
   }
 }
 
+async function checkLongDurations(page: Page, barEnglish: boolean, documentEnglish: boolean) {
+  const hour = (english: boolean) => (english ? '1h 3m' : '1 小时 3 分');
+  const day = (english: boolean) => (english ? '1d 1h 2m' : '1 天 1 小时 2 分');
+  const waiting = {
+    summary: day(barEnglish),
+    names: ['build', '计时 · Timer'],
+    clocks: [hour(barEnglish), day(barEnglish)],
+  };
+  const section = documentEnglish ? 'Section time ' : '本段用时 ';
+  const work = {
+    labels: [
+      (documentEnglish ? 'Worked ' : '已工作 ') + hour(documentEnglish),
+      documentEnglish ? 'Working…' : '正在工作…',
+      section + hour(documentEnglish),
+      section + day(documentEnglish),
+    ],
+    live: day(documentEnglish),
+  };
+  const actual = await page.locator('main > section').evaluateAll((hosts) =>
+    hosts.map((host) => {
+      const texts = (selector: string) =>
+        Array.from(host.querySelectorAll(selector), (node) => node.textContent);
+      return {
+        host: host.id,
+        summary: host.querySelector('.flow-waiting-toggle .flow-waiting-clock')?.textContent,
+        names: texts('.flow-waiting-detail-name'),
+        clocks: texts('.flow-waiting-detail .flow-waiting-clock'),
+        labels: texts('.flow-work-toggle > span:not([aria-hidden]):not(.flow-work-clock)'),
+        live: host.querySelector('.flow-work-clock')?.textContent,
+      };
+    }),
+  );
+  assert.deepEqual(actual, [
+    { host: 'react', ...waiting, ...work },
+    { host: 'vue', ...waiting, ...work },
+    { host: 'web', ...waiting, labels: [], live: undefined },
+  ]);
+}
+
 const evidence = fileURLToPath(
   new URL('../../../coverage/runningbar/screenshots/', import.meta.url),
 );
@@ -129,6 +168,13 @@ test(
       const doc = en ? 'zh-CN' : 'en-US';
       await open(`locale=${locale}&doc=${doc}`);
       assert.equal(await page.locator('html').getAttribute('lang'), doc);
+      for (const host of ['react', 'vue', 'web']) {
+        const toggle = page.locator('#' + host + ' .flow-waiting-toggle');
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        await toggle.click();
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      }
+      await page.locator('#vue .flow-exchange .flow-work-toggle').nth(1).waitFor();
       for (const width of [390, 360, 1440]) {
         await page.setViewportSize({ width, height: 844 });
         for (const theme of ['light', 'dark'] as const) {
@@ -147,13 +193,23 @@ test(
           );
           const clipped = await page
             .locator(
-              '[data-running-bar], .flow-running-controls, .run-interrupt, .flow-running-clock',
+              '[data-running-bar], .flow-running-controls, .run-interrupt, .flow-running-clock, ' +
+                '.flow-waiting-toggle, .flow-waiting-label, .flow-waiting-detail li, ' +
+                '.flow-waiting-detail-name, .flow-waiting-clock, .flow-work-toggle, .flow-work-clock',
             )
             .evaluateAll((items) =>
               items
                 .filter((item) => {
                   const box = item.getBoundingClientRect();
+                  if (item.matches('.flow-waiting-clock, .flow-work-clock')) {
+                    const before = item.previousElementSibling?.getBoundingClientRect();
+                    const after = item.nextElementSibling?.getBoundingClientRect();
+                    if ((before && before.right > box.left) || (after && after.left < box.right))
+                      return true;
+                  }
                   return (
+                    box.width === 0 ||
+                    box.height === 0 ||
                     box.left < 0 ||
                     box.right > innerWidth ||
                     item.scrollWidth > item.clientWidth ||
@@ -165,6 +221,9 @@ test(
           assert.deepEqual(clipped, [], name);
         }
       }
+      await t.test(locale + ' long waiting clocks and ' + doc + ' work durations', async () => {
+        await checkLongDurations(page, en, doc === 'en-US');
+      });
     }
 
     await open('doc=en-GB');

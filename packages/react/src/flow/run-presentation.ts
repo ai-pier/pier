@@ -55,17 +55,20 @@ export function runningBarPresentation(
 }
 
 export function sectionDuration(duration: number) {
-  return (resolveWaitLocale() === 'en' ? 'Section time ' : '本段用时 ') + elapsed(duration);
+  const locale = resolveWaitLocale();
+  return (locale === 'en' ? 'Section time ' : '本段用时 ') + elapsed(duration, false, locale);
 }
 
-export function workDisclosureLabel(live: boolean, duration?: number, heading?: string) {
+export function workDisclosureLabel(
+  live: boolean,
+  duration?: number,
+  heading?: string,
+  locale: WaitLocale = resolveWaitLocale(),
+) {
   if (heading !== undefined) return heading;
-  const locale = resolveWaitLocale();
   if (live) return runningLabels[locale].running;
-  if (locale === 'en') {
-    return duration === undefined ? 'Work Steps' : 'Worked ' + elapsed(duration);
-  }
-  return duration === undefined ? '工作过程' : '已工作 ' + elapsed(duration);
+  if (duration === undefined) return locale === 'en' ? 'Work Steps' : '工作过程';
+  return (locale === 'en' ? 'Worked ' : '已工作 ') + elapsed(duration, false, locale);
 }
 
 export const runningSparklePaths = [

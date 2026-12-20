@@ -1,6 +1,7 @@
 import { useId, useState, type ReactNode } from 'react';
 import type { TurnSummary } from '@ai-pier/core';
 import { workDisclosureLabel } from './flow/run-presentation.ts';
+import { resolveWaitLocale } from './flow/waiting-presentation.ts';
 import { LiveClock } from './flow/LiveClock.tsx';
 
 export interface WorkDisclosureProps {
@@ -38,7 +39,8 @@ export function WorkDisclosure({
     if (controlledExpanded === undefined) setLocalExpanded(next);
     onExpandedChange?.(next);
   };
-  const label = workDisclosureLabel(live, duration, heading);
+  const locale = resolveWaitLocale();
+  const label = workDisclosureLabel(live, duration, heading, locale);
   return (
     <div
       data-pier-ui=""
@@ -60,7 +62,9 @@ export function WorkDisclosure({
         {status === 'interrupted' && <span>已中断</span>}
         {status === 'incomplete' && <span className="flow-work-error">未完成</span>}
         {live && toolCount > 0 && <span className="flow-work-count">· 已执行 {toolCount} 步</span>}
-        {live && start !== undefined && <LiveClock start={start} className="flow-work-clock" />}
+        {live && start !== undefined && (
+          <LiveClock start={start} locale={locale} className="flow-work-clock" />
+        )}
         {canExpand && <span className="flow-work-chevron" aria-hidden="true" />}
       </button>
       {expanded && canExpand && (

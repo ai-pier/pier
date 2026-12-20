@@ -3,8 +3,18 @@ import { createRoot } from 'react-dom/client';
 import { createApp, h } from 'vue';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { PierClient } from '@ai-pier/sdk';
-import { RunningBar as ReactBar } from '@ai-pier/react';
-import { RunningBar as VueBar, type RunningBarProps } from '@ai-pier/vue';
+import {
+  MessageFlow as ReactFlow,
+  RunningBar as ReactBar,
+  WorkDisclosure as ReactWork,
+  type MessageFlowProps,
+} from '@ai-pier/react';
+import {
+  MessageFlow as VueFlow,
+  RunningBar as VueBar,
+  WorkDisclosure as VueWork,
+  type RunningBarProps,
+} from '@ai-pier/vue';
 import { RunningBar as WebBar } from '../src/RunningBar.tsx';
 import { LocaleProvider } from '../src/i18n.tsx';
 import '../src/app.css';
@@ -28,7 +38,50 @@ const rows: Record<string, RunningBarProps> = {
   approval: { activity: { state: 'waiting-approval' }, turns, awaitingReply: {} },
   input: { activity: { state: 'waiting-input', since: ago(3780) } },
   long: { activity: { state: 'running', since: ago(90120) } },
-  wait: { activity: { ...running, waiting: [{ kind: 'task' }] } },
+  wait: {
+    activity: {
+      ...running,
+      waiting: [
+        { kind: 'task', id: 'build', since: ago(3780) },
+        { kind: 'timer', label: '计时 · Timer', since: ago(90120) },
+      ],
+    },
+  },
+};
+
+const done = { id: 'done', live: false, duration: 3780000 };
+const live = { id: 'live', live: true, start: now - 90120000 };
+const sections: MessageFlowProps = {
+  sessionId: 'sections',
+  turns: [{ id: 'history', status: 'completed' }],
+  messages: [
+    {
+      id: 'first',
+      turnId: 'history',
+      role: 'tool',
+      text: '',
+      at: ago(94000),
+      completedAt: ago(90220),
+      presentation: { kind: 'tool', name: 'build', status: 'completed' },
+    },
+    {
+      id: 'update',
+      turnId: 'history',
+      role: 'assistant',
+      text: '✓',
+      phase: 'commentary',
+      at: ago(90200),
+    },
+    {
+      id: 'second',
+      turnId: 'history',
+      role: 'tool',
+      text: '',
+      at: ago(90150),
+      completedAt: ago(30),
+      presentation: { kind: 'tool', name: 'check', status: 'completed' },
+    },
+  ],
 };
 
 const client = new PierClient();
@@ -78,11 +131,20 @@ const publicRows = {
   pending: { activity: { state: 'idle' }, pendingSince: now - 3000 },
 } satisfies Record<string, RunningBarProps>;
 createRoot(document.getElementById('react')!).render(
-  Object.entries(publicRows).map(([key, props]) => (
-    <ReactBar key={key} {...props} locale={locale} />
-  )),
+  <>
+    {Object.entries(publicRows).map(([key, props]) => (
+      <ReactBar key={key} {...props} locale={locale} />
+    ))}
+    <ReactWork {...done} />
+    <ReactWork {...live} />
+    <ReactFlow {...sections} />
+  </>,
 );
 createApp({
-  render: () =>
-    Object.entries(publicRows).map(([key, props]) => h(VueBar, { key, ...props, locale })),
+  render: () => [
+    ...Object.entries(publicRows).map(([key, props]) => h(VueBar, { key, ...props, locale })),
+    h(VueWork, done),
+    h(VueWork, live),
+    h(VueFlow, sections),
+  ],
 }).mount('#vue');
