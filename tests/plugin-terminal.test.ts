@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -19,6 +18,7 @@ import { connection } from '../apps/daemon/src/device-wire.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
 import { editorRawValue } from './fixtures/editor.ts';
+import { testPackedPlugin } from './helpers/packed-plugin.ts';
 import {
   TerminalClient,
   createTerminalPlugin,
@@ -1091,10 +1091,11 @@ test(
   },
 );
 
-test(
+testPackedPlugin(
+  'terminal',
   'CLI (pier terminal devices|shells|list|close), Skill print, and packed tarball install work end-to-end',
   { timeout: 180_000 },
-  async (t: TestContext) => {
+  async (t, archive) => {
     const root = await mkdtemp(join(tmpdir(), 'pier-term-cli-'));
     const stateDir = join(root, 'state');
     const workDir = join(root, 'work');
@@ -1103,15 +1104,6 @@ test(
       mkdir(workDir, { recursive: true }),
     ]);
     t.after(() => rm(root, { recursive: true, force: true }));
-
-    const version = process.env.PIER_PACKAGE_VERSION ?? '0.1.0';
-    const archive = resolve(`dist/packages/ai-pier-plugin-terminal-${version}.tgz`);
-    if (!existsSync(archive)) {
-      await run(process.execPath, [resolve('scripts/build-distributions.mjs')], {
-        signal: t.signal,
-      });
-    }
-    assert.equal(existsSync(archive), true, `Expected packed tarball at ${archive}`);
 
     const baseEnv = {
       ...process.env,

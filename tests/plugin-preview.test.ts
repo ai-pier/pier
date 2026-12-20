@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
@@ -20,6 +19,7 @@ import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { loadServerPlugins } from '../apps/daemon/src/plugins.ts';
 import { editorRawValue } from './fixtures/editor.ts';
+import { testPackedPlugin } from './helpers/packed-plugin.ts';
 import {
   createPreviewPlugin,
   parseProcNetTcp,
@@ -637,25 +637,14 @@ test(
   },
 );
 
-test(
+testPackedPlugin(
+  'preview',
   'CLI subcommands, MCP tools, and packed tarball ai-pier-plugin-preview-*.tgz work end-to-end',
   { timeout: 180_000 },
-  async (t) => {
+  async (t, archive) => {
     const sample = await startSampleDevServer(t);
     const stateDir = await mkdtemp(join(tmpdir(), 'pier-preview-cli-'));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
-
-    const archive = resolve(
-      'dist/packages/ai-pier-plugin-preview-' +
-        (process.env.PIER_PACKAGE_VERSION ?? '0.1.0') +
-        '.tgz',
-    );
-    if (!existsSync(archive)) {
-      await run(process.execPath, [resolve('scripts/build-distributions.mjs')], {
-        signal: t.signal,
-      });
-    }
-    assert.equal(existsSync(archive), true, `expected tarball at ${archive}`);
 
     const baseEnv = {
       ...process.env,
