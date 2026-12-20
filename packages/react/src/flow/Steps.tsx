@@ -688,7 +688,7 @@ export function Notice({
   const heading = resolveNoticeHeading(notice);
   const title = (
     <>
-      <strong data-notice-legacy={heading.legacy ? '0.15.8-turn-outcome' : undefined}>
+      <strong data-notice-decomposed={heading.decomposed ? 'codex-turn-outcome' : undefined}>
         {heading.label}
       </strong>
       {heading.status && <Status value={heading.status} />}

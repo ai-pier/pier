@@ -287,3 +287,49 @@ test('selectConversation summarizes structured steps plans with empty text and p
     ],
   );
 });
+
+test('notice compact text independently carries the terminal phrase while status stays structured and detail stays out of the summary', () => {
+  const quotaDetail = 'API 额度已用尽（rate limit reached），请稍后重试';
+  const d = detail([
+    message('out-failed', 'system', '本轮执行失败', {
+      turnId: 'turn-failed',
+      nativeType: 'turn/failed',
+      presentation: {
+        kind: 'notice',
+        title: '本轮执行失败',
+        status: 'failed',
+        detail: '示例错误：exit code 1',
+      },
+    }),
+    message('out-quota', 'system', '本轮执行失败', {
+      turnId: 'turn-quota',
+      nativeType: 'turn/failed',
+      presentation: {
+        kind: 'notice',
+        title: '本轮执行失败',
+        status: 'failed',
+        detail: quotaDetail,
+      },
+    }),
+    message('out-interrupted', 'system', '本轮已中断', {
+      turnId: 'turn-interrupted',
+      nativeType: 'turn/interrupted',
+      presentation: { kind: 'notice', title: '本轮已中断', status: 'interrupted' },
+    }),
+  ]);
+  // The raw message contract keeps the complete state phrase as well.
+  assert.equal(d.messages[0].text, '本轮执行失败');
+  const rows = selectConversation(d, 10).exchanges.flatMap((e) => e.messages);
+  const failed = rows.find((m) => m.id === 'out-failed');
+  const quota = rows.find((m) => m.id === 'out-quota');
+  const interrupted = rows.find((m) => m.id === 'out-interrupted');
+  assert.ok(failed && quota && interrupted);
+  assert.equal(failed.text, '本轮执行失败');
+  assert.equal(failed.status, 'failed');
+  assert.doesNotMatch(failed.text, /示例错误|exit code/);
+  assert.equal(quota.text, '本轮执行失败');
+  assert.equal(quota.status, 'failed');
+  assert.doesNotMatch(quota.text, /额度|rate limit/);
+  assert.equal(interrupted.text, '本轮已中断');
+  assert.equal(interrupted.status, 'interrupted');
+});
