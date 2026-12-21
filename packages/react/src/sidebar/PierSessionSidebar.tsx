@@ -6,13 +6,19 @@ import {
   normalizeSourceIssueSeverity,
   type Session,
 } from '@ai-pier/core';
-import type { SidebarSessionRowOptions, PierWebSlotContexts } from '@ai-pier/core/plugin';
+import type { SidebarSessionRowOptions } from '@ai-pier/core/plugin';
 import { PierPluginSlot, usePluginRuntime } from '../PierPluginHost.tsx';
 import { Icon } from './Icon.tsx';
 import { SidebarTools } from './SidebarTools.tsx';
 import { SidebarLoadMoreButton } from './SidebarLoadMoreButton.tsx';
 import { SidebarSourceNotice } from './SidebarSourceNotice.tsx';
-import { SessionRow, type RowContext, type RowMenuApi } from './SessionRow.tsx';
+import {
+  SessionRow,
+  type RowContext,
+  type RowMenuApi,
+  type SessionRowProps,
+} from './SessionRow.tsx';
+import { SidebarTree, type SidebarTreeContext } from './SidebarTree.tsx';
 import { SessionRenameDialog } from './SessionRenameDialog.tsx';
 import { useSidebarData } from './useSidebarData.ts';
 import { useSidebarModel } from './useSidebarModel.ts';
@@ -38,72 +44,32 @@ function writeStandaloneCollapsed(collapsed: boolean) {
   }
 }
 
-type TreeContext = Omit<PierWebSlotContexts['sidebar.top'], 'mountSessionRow'>;
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 const ROW_PAGE_SIZE = 100;
 
 // Stable per-row options identity: the catalog refetch preserves unchanged
 // session references via react-query structural sharing, so a memoized host
-// row only re-renders when its own session or muted flag actually changes.
+// row only re-renders when its own session, muted, selection, or menu state changes.
 const HostSessionRow = memo(function HostSessionRow({
   session,
   muted,
+  selected,
+  menuOpen,
   context,
 }: {
   session: Session;
   muted?: boolean;
+  selected: boolean;
+  menuOpen: boolean;
   context: RowContext;
 }) {
   const options = useMemo<SidebarSessionRowOptions>(
     () => ({ session, ...(muted ? { muted: true } : {}) }),
     [session, muted],
   );
-  return <SessionRow options={options} context={context} />;
+  return <SessionRow options={options} context={context} selected={selected} menuOpen={menuOpen} />;
 });
-
-// A row update must not feed a new context back to the plugin that sent it.
-function SidebarTree({ context, rows }: { context: TreeContext; rows: RowContext }) {
-  const [pluginRows, setPluginRows] = useState<
-    Array<{ key: number; container: HTMLElement; options: SidebarSessionRowOptions }>
-  >([]);
-  const nextPluginRowKey = useRef(1);
-  const mountSessionRow = useCallback(
-    (container: HTMLElement, initial: SidebarSessionRowOptions) => {
-      const key = nextPluginRowKey.current++;
-      setPluginRows((prev) => [...prev, { key, container, options: initial }]);
-      return {
-        update(next: SidebarSessionRowOptions) {
-          setPluginRows((prev) =>
-            prev.map((row) => (row.key === key ? { ...row, options: next } : row)),
-          );
-        },
-        dispose() {
-          setPluginRows((prev) => prev.filter((row) => row.key !== key));
-        },
-      };
-    },
-    [],
-  );
-
-  const slot = useMemo(
-    () => (
-      <PierPluginSlot
-        host={rows.host}
-        name="sidebar.top"
-        context={{ ...context, mountSessionRow }}
-      />
-    ),
-    [rows.host, context, mountSessionRow],
-  );
-  return (
-    <>
-      {slot}
-      {pluginRows.map((row) => (
-        <SessionRow key={row.key} container={row.container} options={row.options} context={rows} />
-      ))}
-    </>
-  );
-}
 
 export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const {
@@ -141,7 +107,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
   const model = useSidebarModel(props, data, host);
   const {
     triage,
-    search,
+    deferredSearch,
     hasActiveFilter,
     groupMode,
     filtered,
@@ -172,6 +138,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
     (items: readonly Session[]) => dismissRef.current?.(items),
     [],
   );
+  const handleDismissSingle = useCallback((s: Session) => dismissRef.current?.([s]), []);
   const archiveRef = useRef(onArchiveSession);
   archiveRef.current = onArchiveSession;
   const handleArchiveSession = useCallback(
@@ -182,32 +149,32 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
 
   const rowMenuApi = useMemo<RowMenuApi>(
     () => ({
-      openRowMenu: menu.openRowMenu,
       setOpenRowMenu: menu.setOpenRowMenu,
       openSessionMenuAt: menu.openSessionMenuAt,
     }),
-    [menu.openRowMenu, menu.setOpenRowMenu, menu.openSessionMenuAt],
+    [menu.setOpenRowMenu, menu.openSessionMenuAt],
   );
 
-  // SessionRow consumes only these props fields. The spread keeps the full
-  // props shape; explicit field deps avoid rebuilding on unrelated prop churn.
-  const rowProps = useMemo<PierSessionSidebarProps>(
-    () => ({
-      ...props,
+  // SessionRow consumes only these props fields. High-frequency `selectedSessionId`
+  // is passed per row as a boolean prop so selection switches only re-render 2 rows.
+  const rowProps = useMemo<SessionRowProps>(() => {
+    const { selectedSessionId: _selectedSessionId, ...rest } = props;
+    return {
+      ...rest,
       locale,
       providerLabels,
-      selectedSessionId: selected,
       onSelectSession: handleSelectSession,
       renderSessionExtra,
       sessionMenuItems,
-    }),
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [locale, providerLabels, selected, handleSelectSession, renderSessionExtra, sessionMenuItems],
-  );
+  }, [locale, providerLabels, handleSelectSession, renderSessionExtra, sessionMenuItems]);
 
   const hostSnapshot = host?.getSnapshot();
   const rowHost = hostSnapshot?.pluginIds.length ? host : undefined;
-  const hostVersion = hostSnapshot?.version;
+  const rowHostVersion = rowHost
+    ? (hostSnapshot?.pluginVersion ?? hostSnapshot?.version)
+    : undefined;
   const canDismissAttention = Boolean(onDismissAttention);
   const canArchive = allowArchive && Boolean(onArchiveSession);
   const rows: RowContext = useMemo<RowContext>(
@@ -223,12 +190,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       onArchiveSession: canArchive ? handleArchiveSession : undefined,
       archivingIds,
     }),
-    // hostVersion tracks explicit plugin host.invalidate() calls (plugin load,
-    // plugin workspace refresh) without changing on SSE session activity patches.
+    // rowHostVersion tracks explicit plugin invalidations/loads without changing on
+    // selection-only host state publishes or SSE session activity patches.
     [
       rowProps,
       rowHost,
-      hostVersion,
+      rowHostVersion,
       rowMenuApi,
       attentionSet,
       triage,
@@ -242,9 +209,57 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       archivingIds,
     ],
   );
+  const openMenuSessionId = menu.openRowMenu?.sessionId;
   function renderSessionItem(s: Session, muted = false) {
-    return <HostSessionRow key={s.id} session={s} muted={muted} context={rows} />;
+    return (
+      <HostSessionRow
+        key={s.id}
+        session={s}
+        muted={muted}
+        selected={s.id === selected}
+        menuOpen={openMenuSessionId === s.id}
+        context={rows}
+      />
+    );
   }
+  const hasSidebarTopSlot = Boolean(host?.slots.some((slot) => slot.name === 'sidebar.top'));
+  const dismissible = useMemo<ReadonlySet<string>>(() => {
+    if (!hasSidebarTopSlot || !canDismissAttention) return EMPTY_STRING_SET;
+    const set = new Set<string>();
+    for (const s of filtered) {
+      if (isDismissibleAttention(s) && !isSessionAttentionDismissed(s, dismissals)) {
+        set.add(s.id);
+      }
+    }
+    return set;
+  }, [hasSidebarTopSlot, canDismissAttention, filtered, dismissals]);
+  const grouped = groupMode !== 'none';
+  const treeContext = useMemo<SidebarTreeContext>(
+    () => ({
+      sessions: filtered,
+      selectedSessionId: selected,
+      search: deferredSearch,
+      triage,
+      hasActiveFilter,
+      isEn,
+      grouped,
+      dismissals,
+      dismissible,
+      dismiss: handleDismissSingle,
+    }),
+    [
+      filtered,
+      selected,
+      deferredSearch,
+      triage,
+      hasActiveFilter,
+      isEn,
+      grouped,
+      dismissals,
+      dismissible,
+      handleDismissSingle,
+    ],
+  );
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [standaloneCollapsed, setStandaloneCollapsed] = useState(readStandaloneCollapsed);
   const [standaloneFilterCollapsed, setStandaloneFilterCollapsed] = useState<boolean>();
@@ -265,7 +280,7 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
       return next;
     });
   }
-  const hasSearchQuery = Boolean(search.trim());
+  const hasSearchQuery = Boolean(deferredSearch.trim());
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [archivedSearchExpanded, setArchivedSearchExpanded] = useState<boolean>();
   const [archivedShown, setArchivedShown] = useState(ROW_PAGE_SIZE);
@@ -356,30 +371,12 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           </div>
         )}
 
-        {host?.slots.some((slot) => slot.name === 'sidebar.top') && (
+        {hasSidebarTopSlot && (
           <SidebarTree
             rows={rows}
-            context={{
-              sessions: filtered,
-              selectedSessionId: selected,
-              search,
-              triage,
-              hasActiveFilter,
-              isEn,
-              grouped: groupMode !== 'none',
-              dismissals,
-              dismissible: new Set(
-                filtered
-                  .filter(
-                    (s) =>
-                      onDismissAttention &&
-                      isDismissibleAttention(s) &&
-                      !isSessionAttentionDismissed(s, dismissals),
-                  )
-                  .map((s) => s.id),
-              ),
-              dismiss: (s) => onDismissAttention?.([s]),
-            }}
+            context={treeContext}
+            selectedSessionId={selected}
+            openMenuSessionId={openMenuSessionId}
           />
         )}
 

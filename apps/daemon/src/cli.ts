@@ -1,5 +1,5 @@
 import { QuotaStore } from './quota-store.ts';
-import { DeviceQuotaService } from './quota-service.ts';
+import { DeviceQuotaService, type QuotaDiagnosticFields } from './quota-service.ts';
 import { readUpgrade } from './upgrade-state.ts';
 import {
   ensurePluginDataDir,
@@ -208,11 +208,16 @@ program
         journal,
         { ownership, startupIssues: runtimeIssues, roots: config.roots },
       );
+      let quotaDiagnosticLog: ((fields: QuotaDiagnosticFields) => void) | undefined;
       const quota = new DeviceQuotaService({
         deviceId: devices.id,
         service,
         store: quotaStore,
         providers: providers.quotaReader(),
+        diagnostic(fields) {
+          if (quotaDiagnosticLog) quotaDiagnosticLog(fields);
+          else console.warn('pier.quota.read_failed', JSON.stringify(fields));
+        },
       });
       const runtimeManagement = await createRuntimeManagement({
         state: config.state,
@@ -277,6 +282,7 @@ program
         ...(onEvent && { onEvent }),
         webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)),
       });
+      quotaDiagnosticLog = (fields) => app.log.warn(fields, 'pier.quota.read_failed');
       shutdownPhases.register(
         'afterTransport',
         'cli-ownership',

@@ -305,6 +305,8 @@
     border: 0;
     background: transparent;
     text-align: left;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 74px;
   }
 
   @media (hover: hover) {

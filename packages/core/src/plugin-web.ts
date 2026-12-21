@@ -9,6 +9,8 @@ export interface PierWebState {
     maintenance?: import('./maintenance.ts').DeviceMaintenance;
   }[];
   catalogRevision?: number;
+  /** Monotonic counter bumped on explicit user-triggered workspace refreshes. */
+  manualRefreshEpoch?: number;
   runtimes: readonly RuntimeSource[];
   dismissals?: Readonly<Record<string, string>>;
   /**
@@ -54,6 +56,7 @@ export interface SidebarSessionMenuItem {
 }
 export interface SidebarSessionRowOptions {
   session: Session;
+  selected?: boolean;
   pills?: readonly SidebarSessionPill[];
   indent?: number;
   muted?: boolean;

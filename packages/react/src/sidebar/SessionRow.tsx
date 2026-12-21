@@ -30,16 +30,28 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
   hourCycle: 'h23',
 });
+let cachedTodayMinute = -1;
+let cachedTodayKey = '';
+function currentTodayKey(): string {
+  const minute = Math.floor(Date.now() / 60_000);
+  if (minute !== cachedTodayMinute) {
+    cachedTodayMinute = minute;
+    cachedTodayKey = new Date(minute * 60_000).toDateString();
+  }
+  return cachedTodayKey;
+}
 function displayTime(stamp: string, locale: 'zh' | 'en') {
   const at = new Date(stamp);
   if (Number.isNaN(at.getTime())) return '';
-  return at.toDateString() === new Date().toDateString()
-    ? time.format(at)
-    : dates[locale].format(at);
+  return at.toDateString() === currentTodayKey() ? time.format(at) : dates[locale].format(at);
 }
 
+const ARCHIVE_MENU_ITEM_IDS = new Set(['archive', 'restore', 'mn-mark-archived', 'mn-mark-active']);
+
+export type SessionRowProps = Omit<PierSessionSidebarProps, 'selectedSessionId'>;
+
 export interface RowContext {
-  props: PierSessionSidebarProps;
+  props: SessionRowProps;
   host?: PierWebPluginRuntime;
   attention: ReadonlySet<string>;
   attentionMode: boolean;
@@ -53,17 +65,21 @@ export interface RowContext {
 
 export type RowMenuApi = Pick<
   ReturnType<typeof useRowMenu>,
-  'openRowMenu' | 'setOpenRowMenu' | 'openSessionMenuAt'
+  'setOpenRowMenu' | 'openSessionMenuAt'
 >;
 
 function SessionRowImpl({
   options: rowOptions,
   context,
   container,
+  selected = false,
+  menuOpen = false,
 }: {
   options: SidebarSessionRowOptions;
   context: RowContext;
   container?: HTMLElement;
+  selected?: boolean;
+  menuOpen?: boolean;
 }) {
   const {
     host,
@@ -77,14 +93,8 @@ function SessionRowImpl({
     menu,
     props,
   } = context;
-  const {
-    locale = 'zh',
-    providerLabels,
-    selectedSessionId: selected,
-    onSelectSession: onPick,
-    renderSessionExtra,
-  } = props;
-  const { openRowMenu, setOpenRowMenu, openSessionMenuAt } = menu;
+  const { locale = 'zh', providerLabels, onSelectSession: onPick, renderSessionExtra } = props;
+  const { setOpenRowMenu, openSessionMenuAt } = menu;
   const lpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lpOrigin = useRef<{ x: number; y: number } | null>(null);
   const lpStop = useRef<(() => void) | null>(null);
@@ -102,6 +112,17 @@ function SessionRowImpl({
     s: Session,
     rowOptions?: Pick<SidebarSessionRowOptions, 'pills' | 'subtitle' | 'subtitleTitle'>,
   ): string | undefined {
+    const state = s.activity.state;
+    if (
+      !rowOptions?.pills?.length &&
+      !rowOptions?.subtitleTitle &&
+      !rowOptions?.subtitle &&
+      state !== 'waiting-approval' &&
+      state !== 'waiting-input' &&
+      state !== 'failed'
+    ) {
+      return undefined;
+    }
     const reasons: string[] = [];
     const pillReasons = (rowOptions?.pills ?? []).map((p) => p.title).filter(Boolean) as string[];
     if (pillReasons.length) reasons.push(...pillReasons);
@@ -109,16 +130,11 @@ function SessionRowImpl({
       reasons.push(rowOptions.subtitleTitle || rowOptions.subtitle || '');
     }
     const dismissed = isSessionAttentionDismissed(s, dismissals);
-    if (s.activity.state === 'waiting-approval') {
+    if (state === 'waiting-approval') {
       reasons.push(isEn ? 'Waiting for approval' : '等待审批');
-    } else if (s.activity.state === 'waiting-input') {
+    } else if (state === 'waiting-input') {
       reasons.push(isEn ? 'Waiting for your answer' : '等待提问回复');
-    } else if (
-      s.activity.state === 'failed' &&
-      !dismissed &&
-      !s.archived &&
-      isRecentFailedSession(s)
-    ) {
+    } else if (state === 'failed' && !dismissed && !s.archived && isRecentFailedSession(s)) {
       reasons.push(isEn ? 'Last turn failed' : '执行失败');
     }
     if (!reasons.length) return undefined;
@@ -129,54 +145,100 @@ function SessionRowImpl({
   const isHostRow = !container;
   const isArchived = s.archived === true;
   const isArchiving = Boolean(archivingIds?.has(s.id));
-  const contributed = rowOptions?.menuItems ?? host?.sessionMenuItems(s, { isEn }) ?? [];
-  const pluginItems = props.sessionMenuItems
-    ? [...contributed, ...props.sessionMenuItems(s)]
-    : contributed;
-  const pluginHasArchive = pluginItems.some(
-    (item) =>
-      item.id === 'archive' ||
-      item.id === 'restore' ||
-      item.id === 'mn-mark-archived' ||
-      item.id === 'mn-mark-active',
-  );
-  const canHostArchive = !!onArchiveSession && (isArchived || (isHostRow && !pluginHasArchive));
-  let archiveMenuItem: SidebarSessionMenuItem | undefined;
-  let hostQuickAction: SidebarSessionAction | undefined;
-  if (canHostArchive) {
-    if (isArchived) {
-      archiveMenuItem = {
-        id: 'session-restore',
-        label: isHostRow
-          ? isEn
-            ? 'Restore session'
-            : '还原会话'
-          : isEn
-            ? 'Unarchive in Pier'
-            : '取消 Pier 归档',
-        icon: 'restore',
-        disabled: isArchiving,
-        onSelect: () => onArchiveSession(s, false),
-      };
-      if (isHostRow) {
-        hostQuickAction = {
-          label: isEn ? 'Restore session' : '还原会话',
-          title: isEn ? 'Restore to session list' : '还原到会话列表',
+
+  let cachedPluginItems: readonly SidebarSessionMenuItem[] | undefined;
+  function getPluginItems(): readonly SidebarSessionMenuItem[] {
+    if (cachedPluginItems !== undefined) return cachedPluginItems;
+    const contributed = rowOptions?.menuItems ?? host?.sessionMenuItems(s, { isEn }) ?? [];
+    cachedPluginItems = props.sessionMenuItems
+      ? [...contributed, ...props.sessionMenuItems(s)]
+      : contributed;
+    return cachedPluginItems;
+  }
+  function pluginProvidesArchive(): boolean {
+    if (!rowOptions?.menuItems && !props.sessionMenuItems && !host) return false;
+    return getPluginItems().some((item) => ARCHIVE_MENU_ITEM_IDS.has(item.id));
+  }
+  function buildMenuItems(): readonly SidebarSessionMenuItem[] {
+    const pluginItems = getPluginItems();
+    const pluginHasArchive = pluginItems.some((item) => ARCHIVE_MENU_ITEM_IDS.has(item.id));
+    const canHostArchive = !!onArchiveSession && (isArchived || (isHostRow && !pluginHasArchive));
+    let archiveMenuItem: SidebarSessionMenuItem | undefined;
+    if (canHostArchive) {
+      if (isArchived) {
+        archiveMenuItem = {
+          id: 'session-restore',
+          label: isHostRow
+            ? isEn
+              ? 'Restore session'
+              : '还原会话'
+            : isEn
+              ? 'Unarchive in Pier'
+              : '取消 Pier 归档',
           icon: 'restore',
-          testId: 'session-quick-restore-btn',
-          onClick: () => {
-            if (!isArchiving) onArchiveSession(s, false);
-          },
+          disabled: isArchiving,
+          onSelect: () => onArchiveSession(s, false),
+        };
+      } else if (canArchiveSession(s)) {
+        archiveMenuItem = {
+          id: 'session-archive',
+          label: isEn ? 'Archive session' : '归档会话',
+          icon: 'archive',
+          disabled: isArchiving,
+          onSelect: () => onArchiveSession(s, true),
+        };
+      } else {
+        archiveMenuItem = {
+          id: 'session-archive',
+          label: isEn ? 'Archive session' : '归档会话',
+          description:
+            s.activity.state === 'unknown'
+              ? isEn
+                ? 'Status unavailable'
+                : '状态未知，暂不可归档'
+              : isEn
+                ? 'Stop session first'
+                : '需先停止运行',
+          icon: 'archive',
+          disabled: true,
         };
       }
-    } else if (canArchiveSession(s)) {
-      archiveMenuItem = {
-        id: 'session-archive',
-        label: isEn ? 'Archive session' : '归档会话',
-        icon: 'archive',
-        disabled: isArchiving,
-        onSelect: () => onArchiveSession(s, true),
+    }
+    const hostItems: SidebarSessionMenuItem[] = [];
+    if (onRenameSession) {
+      hostItems.push({
+        id: 'rename',
+        label: isEn ? 'Rename' : '重命名',
+        icon: 'pencil',
+        onSelect: () => onRenameSession(s),
+      });
+    }
+    if (archiveMenuItem) hostItems.push(archiveMenuItem);
+    if (!hostItems.length) return pluginItems;
+    if (!pluginItems.length) return hostItems;
+    return [...hostItems, { ...pluginItems[0], dividerBefore: true }, ...pluginItems.slice(1)];
+  }
+
+  const pills = rowOptions?.pills;
+  const rowAction = rowOptions?.action;
+  const isDismissed = isSessionAttentionDismissed(s, dismissals);
+  const canDismiss =
+    !isArchived && !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
+  const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
+
+  let hostQuickAction: SidebarSessionAction | undefined;
+  if (!hasPrimaryDismiss && !rowOptions?.quickAction && isHostRow && onArchiveSession) {
+    if (isArchived) {
+      hostQuickAction = {
+        label: isEn ? 'Restore session' : '还原会话',
+        title: isEn ? 'Restore to session list' : '还原到会话列表',
+        icon: 'restore',
+        testId: 'session-quick-restore-btn',
+        onClick: () => {
+          if (!isArchiving) onArchiveSession(s, false);
+        },
       };
+    } else if (canArchiveSession(s) && !pluginProvidesArchive()) {
       hostQuickAction = {
         label: isEn ? 'Archive session' : '归档会话',
         title: isEn ? 'Archive stopped session' : '归档已停止会话',
@@ -186,49 +248,17 @@ function SessionRowImpl({
           if (!isArchiving) onArchiveSession(s, true);
         },
       };
-    } else {
-      archiveMenuItem = {
-        id: 'session-archive',
-        label: isEn ? 'Archive session' : '归档会话',
-        description:
-          s.activity.state === 'unknown'
-            ? isEn
-              ? 'Status unavailable'
-              : '状态未知，暂不可归档'
-            : isEn
-              ? 'Stop session first'
-              : '需先停止运行',
-        icon: 'archive',
-        disabled: true,
-      };
     }
   }
-  const hostItems: SidebarSessionMenuItem[] = [];
-  if (onRenameSession) {
-    hostItems.push({
-      id: 'rename',
-      label: isEn ? 'Rename' : '重命名',
-      icon: 'pencil',
-      onSelect: () => onRenameSession(s),
-    });
-  }
-  if (archiveMenuItem) hostItems.push(archiveMenuItem);
-  const menuItems: readonly SidebarSessionMenuItem[] = !hostItems.length
-    ? pluginItems
-    : !pluginItems.length
-      ? hostItems
-      : [...hostItems, { ...pluginItems[0], dividerBefore: true }, ...pluginItems.slice(1)];
-
-  const pills = rowOptions?.pills;
-  const rowAction = rowOptions?.action;
   const quickAction = rowOptions?.quickAction ?? hostQuickAction;
-  const isDismissed = isSessionAttentionDismissed(s, dismissals);
-  const canDismiss =
-    !isArchived && !isDismissed && isDismissibleAttention(s) && !!onDismissAttention;
-  const hasPrimaryDismiss = Boolean(rowAction || canDismiss);
   const showQuickAction = Boolean(!hasPrimaryDismiss && quickAction);
-  const hasMenu = menuItems.length > 0;
-  const isMenuOpenHere = openRowMenu?.sessionId === s.id;
+  const hasMenu =
+    Boolean(onRenameSession) ||
+    Boolean(onArchiveSession && (isArchived || isHostRow)) ||
+    (rowOptions?.menuItems !== undefined
+      ? rowOptions.menuItems.length > 0
+      : getPluginItems().length > 0);
+  const isMenuOpenHere = menuOpen;
   const hasActiveStatus =
     !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
   const hasWaiting = !!s.activity.waiting && s.activity.waiting.length > 0;
@@ -250,7 +280,8 @@ function SessionRowImpl({
     lpTimer.current = setTimeout(() => {
       stop();
       lpFired.current = true;
-      openSessionMenuAt(s.id, menuItems, event.clientX, event.clientY);
+      const items = buildMenuItems();
+      if (items.length) openSessionMenuAt(s.id, items, event.clientX, event.clientY);
     }, 500);
   };
   const onRowPointerMove = (event: PointerEvent<HTMLButtonElement>) => {
@@ -280,7 +311,7 @@ function SessionRowImpl({
       <button
         className="session-row"
         type="button"
-        aria-current={s.id === selected ? 'true' : undefined}
+        aria-current={selected ? 'true' : undefined}
         title={rowTooltip}
         data-testid="session-row"
         data-session-id={s.id}
@@ -296,8 +327,10 @@ function SessionRowImpl({
         onPointerCancel={cancelRowPress}
         onContextMenu={(event) => {
           if (!hasMenu) return;
+          const items = buildMenuItems();
+          if (!items.length) return;
           event.preventDefault();
-          openSessionMenuAt(s.id, menuItems, event.clientX, event.clientY);
+          openSessionMenuAt(s.id, items, event.clientX, event.clientY);
         }}
       >
         <span className="row-main">
@@ -420,10 +453,12 @@ function SessionRowImpl({
                   setOpenRowMenu(null);
                   return;
                 }
+                const items = buildMenuItems();
+                if (!items.length) return;
                 const rect = event.currentTarget.getBoundingClientRect();
                 const itemRect =
                   event.currentTarget.closest('.session-item')?.getBoundingClientRect() ?? rect;
-                openSessionMenuAt(s.id, menuItems, rect.right - 224, itemRect.bottom + 4);
+                openSessionMenuAt(s.id, items, rect.right - 224, itemRect.bottom + 4);
               }}
             >
               <Icon name="more" size={12} />

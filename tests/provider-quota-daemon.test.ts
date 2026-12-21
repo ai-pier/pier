@@ -16,7 +16,15 @@ import type {
   QuotaReadOptions,
   QuotaWindow,
 } from '../packages/core/src/index.ts';
-import { DeviceQuotaService } from '../apps/daemon/src/quota-service.ts';
+import { channel } from 'node:diagnostics_channel';
+import {
+  DeviceQuotaService,
+  type QuotaDiagnosticFields,
+} from '../apps/daemon/src/quota-service.ts';
+import {
+  sanitizeBrokerDiagnosticEvent,
+  subscribeRuntimeBrokerDiagnostics,
+} from '../apps/daemon/src/runtime-broker-diagnostics.ts';
 import { quotaFlightKey } from '../apps/daemon/src/quota-observations.ts';
 import {
   QuotaStore,
@@ -1507,4 +1515,138 @@ test('established real scope A is fail-closed when the read proves a different s
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('QuotaStore enables SQLite WAL journal mode to avoid multi-process write lock contention', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-wal-'));
+  const store = new QuotaStore(dir);
+  const probe = new DatabaseSync(join(dir, 'provider-quota.sqlite'));
+  try {
+    const row = probe.prepare('PRAGMA journal_mode').get() as { journal_mode?: string };
+    assert.equal(String(row.journal_mode ?? '').toLowerCase(), 'wal');
+  } finally {
+    probe.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('DeviceQuotaService emits sanitized errorCode/stage diagnostics without leaking secrets or URLs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-quota-diag-'));
+  const store = new QuotaStore(dir);
+  const scope = store.scope('runtime', 'acct-diag');
+  const diagnostics: QuotaDiagnosticFields[] = [];
+  let mode: 'throw-network' | 'bad-schema' = 'throw-network';
+  const service = fixture(
+    () => scope,
+    async () => {
+      if (mode === 'throw-network') {
+        const cause = Object.assign(
+          new Error('connect ECONNREFUSED https://api.example.test/quota?token=secret-tok-123'),
+          { code: 'ECONNREFUSED' },
+        );
+        throw new TypeError('fetch failed for Bearer sk-secret-9999 user@example.test', { cause });
+      }
+      return { kind: 'available', snapshot: { bad: true } } as unknown as LocalQuotaReadResult;
+    },
+    () => {
+      throw Object.assign(new Error('SQLITE_BUSY for token=abc'), { errcode: 5 });
+    },
+    () => 'native',
+    true,
+  );
+  const source = service.quotaBindings()[0].sourceBindingId;
+  const owner = { kind: 'runtime', agent: 'codex' } as const;
+  let now = initial;
+  const quota = new DeviceQuotaService({
+    deviceId: 'device',
+    service,
+    store,
+    providers: providerReader,
+    clock: () => now,
+    diagnostic(fields) {
+      diagnostics.push(fields);
+    },
+  });
+  try {
+    // 1. Passive read throws nested network error
+    await quota.read(source, owner, { mode: 'cached' });
+    // 2. Refresh read throws nested network error
+    await quota.read(source, owner, { mode: 'refresh' });
+    // 3. Refresh read returns malformed payload (schema error)
+    now += 60_001;
+    mode = 'bad-schema';
+    await quota.read(source, owner, { mode: 'refresh' });
+    // 4. Attribution read throws SQLite error code
+    await quota.attribution(source + '.session-1');
+
+    assert.equal(diagnostics.length, 4);
+    assert.equal(diagnostics[0].stage, 'passive');
+    assert.equal(diagnostics[0].code, 'upstream-error');
+    assert.equal(diagnostics[0].errorName, 'TypeError');
+    assert.equal(diagnostics[0].errorCode, 'ECONNREFUSED');
+
+    assert.equal(diagnostics[1].stage, 'refresh');
+    assert.equal(diagnostics[1].code, 'upstream-error');
+    assert.equal(diagnostics[1].errorName, 'TypeError');
+    assert.equal(diagnostics[1].errorCode, 'ECONNREFUSED');
+
+    assert.equal(diagnostics[2].stage, 'refresh');
+    assert.equal(diagnostics[2].code, 'protocol-error');
+    assert.equal(diagnostics[2].errorCode, 'schema_validation_failed');
+
+    assert.equal(diagnostics[3].stage, 'attribution');
+    assert.equal(diagnostics[3].code, 'attribution-source-unavailable');
+    assert.equal(diagnostics[3].errorCode, 'SQLITE_5');
+
+    const serialized = JSON.stringify(diagnostics);
+    assert.doesNotMatch(serialized, /secret-tok-123|sk-secret-9999|user@example\.test|https:\/\//);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runtime-broker diagnostic channel subscription captures ai-pier.codex.quota with strict sanitization', () => {
+  const captured: Array<{ channel: string; fields: Record<string, string | number | boolean> }> =
+    [];
+  const unsubscribe = subscribeRuntimeBrokerDiagnostics((channelName, fields) => {
+    captured.push({ channel: channelName, fields });
+  });
+  try {
+    channel('ai-pier.codex.quota').publish({
+      stage: 'refresh',
+      code: 'rate_limited',
+      status: 429,
+      retriable: true,
+      url: 'https://api.example.test/v1/quota?token=topsecret',
+      authorization: 'Bearer eyJhbGciOi',
+      email: 'private@example.test',
+      message: 'Should never be written to runtime-broker.log',
+      error: Object.assign(new Error('sensitive text'), { code: 'ETIMEDOUT' }),
+    });
+  } finally {
+    unsubscribe();
+  }
+  channel('ai-pier.codex.quota').publish({ code: 'after_unsubscribe' });
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].channel, 'ai-pier.codex.quota');
+  assert.deepEqual(captured[0].fields, {
+    stage: 'refresh',
+    code: 'rate_limited',
+    status: 429,
+    retriable: true,
+    errorName: 'Error',
+    errorCode: 'ETIMEDOUT',
+  });
+  const serialized = JSON.stringify(captured);
+  assert.doesNotMatch(serialized, /topsecret|eyJhbGciOi|private@example\.test|Should never/);
+
+  assert.deepEqual(sanitizeBrokerDiagnosticEvent('contains spaces & secret=1'), {
+    code: 'diagnostic_event',
+  });
+  assert.deepEqual(sanitizeBrokerDiagnosticEvent('upstream_timeout'), {
+    code: 'upstream_timeout',
+  });
 });

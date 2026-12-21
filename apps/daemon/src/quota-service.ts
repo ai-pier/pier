@@ -23,6 +23,69 @@ import { QuotaStore, quotaRecordKey, unverifiedScopeSource } from './quota-store
 import { resolveQuotaAttribution } from './quota-attribution.ts';
 import type { ProviderQuotaReader } from './provider-quota.ts';
 
+export type QuotaDiagnosticStage = 'passive' | 'refresh' | 'attribution';
+
+export interface QuotaDiagnosticFields {
+  source: string;
+  operationId: string;
+  code: string;
+  stage?: QuotaDiagnosticStage;
+  errorName?: string;
+  errorCode?: string;
+}
+
+const SAFE_DIAGNOSTIC_TOKEN = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
+
+function safeDiagnosticCodeFromRecord(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.code === 'string' && SAFE_DIAGNOSTIC_TOKEN.test(record.code)) {
+    return record.code;
+  }
+  if (typeof record.errcode === 'number' && Number.isInteger(record.errcode)) {
+    return `SQLITE_${record.errcode}`;
+  }
+  if (
+    typeof record.status === 'number' &&
+    Number.isInteger(record.status) &&
+    record.status >= 100 &&
+    record.status <= 599
+  ) {
+    return `HTTP_${record.status}`;
+  }
+  return undefined;
+}
+
+/**
+ * Extract only bounded, machine-readable error metadata for quota diagnostics.
+ * Never includes error messages, URLs, tokens, headers, or account identities.
+ */
+export function extractSafeQuotaError(
+  error: unknown,
+): Pick<QuotaDiagnosticFields, 'errorName' | 'errorCode'> {
+  if (error instanceof PierError) {
+    const errorCode = SAFE_DIAGNOSTIC_TOKEN.test(error.code) ? error.code : undefined;
+    return {
+      errorName: 'PierError',
+      ...(errorCode ? { errorCode } : {}),
+    };
+  }
+  if (error instanceof Error) {
+    const errorName = SAFE_DIAGNOSTIC_TOKEN.test(error.name) ? error.name : 'Error';
+    const errorCode =
+      safeDiagnosticCodeFromRecord(error) ?? safeDiagnosticCodeFromRecord(error.cause);
+    return {
+      errorName,
+      ...(errorCode ? { errorCode } : {}),
+    };
+  }
+  const errorCode = safeDiagnosticCodeFromRecord(error);
+  return {
+    errorName: 'UnknownError',
+    ...(errorCode ? { errorCode } : {}),
+  };
+}
+
 export interface QuotaServiceOptions {
   deviceId: string;
   service: PierService;
@@ -32,7 +95,7 @@ export interface QuotaServiceOptions {
   ttlMs?: number;
   cooldownMs?: number;
   timeoutMs?: number;
-  diagnostic?: (fields: { source: string; operationId: string; code: string }) => void;
+  diagnostic?: (fields: QuotaDiagnosticFields) => void;
 }
 async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -278,7 +341,13 @@ export class DeviceQuotaService implements LocalQuotaService {
               : signal.aborted
                 ? 'timeout'
                 : 'upstream-error';
-          this.options.diagnostic?.({ source, operationId: randomUUID(), code });
+          this.options.diagnostic?.({
+            source,
+            operationId: randomUUID(),
+            code,
+            stage: 'passive',
+            ...extractSafeQuotaError(error),
+          });
           view = {
             ...view,
             current:
@@ -349,6 +418,7 @@ export class DeviceQuotaService implements LocalQuotaService {
     const operationId = randomUUID();
     let current: QuotaReadResult;
     let effectiveTarget = target;
+    let failureDiagnostics: Pick<QuotaDiagnosticFields, 'errorName' | 'errorCode'> | undefined;
     try {
       const operation =
         target.owner.kind === 'runtime'
@@ -361,8 +431,13 @@ export class DeviceQuotaService implements LocalQuotaService {
       if (Buffer.byteLength(JSON.stringify(raw)) > 64 * 1024)
         throw new PierError('quota_protocol_error', 'Quota response too large', 502);
       const result = localQuotaReadSchema.safeParse(raw);
-      if (!result.success) current = { kind: 'failed', code: 'protocol-error' };
-      else if (result.data.kind === 'available') {
+      if (!result.success) {
+        current = { kind: 'failed', code: 'protocol-error' };
+        failureDiagnostics = {
+          errorName: 'ValidationError',
+          errorCode: 'schema_validation_failed',
+        };
+      } else if (result.data.kind === 'available') {
         const { scope, ...snapshot } = result.data.snapshot;
         const liveScope =
           target.owner.kind === 'runtime'
@@ -395,6 +470,7 @@ export class DeviceQuotaService implements LocalQuotaService {
         }
       } else current = result.data;
     } catch (error) {
+      failureDiagnostics = extractSafeQuotaError(error);
       current = {
         kind: 'failed',
         code: timeoutSignal.aborted
@@ -409,6 +485,8 @@ export class DeviceQuotaService implements LocalQuotaService {
         source: target.sourceBindingId,
         operationId,
         code: current.code,
+        stage: 'refresh',
+        ...failureDiagnostics,
       });
       if (current.retryAt) this.options.store.defer(flightKey, current.retryAt);
     }
@@ -449,11 +527,13 @@ export class DeviceQuotaService implements LocalQuotaService {
         resolved,
         this.options.providers,
       );
-    } catch (_error) {
+    } catch (error) {
       this.options.diagnostic?.({
         source: resolved.binding.sourceBindingId,
         operationId: randomUUID(),
         code: 'attribution-source-unavailable',
+        stage: 'attribution',
+        ...extractSafeQuotaError(error),
       });
       value = {
         sessionId,

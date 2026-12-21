@@ -452,3 +452,156 @@ test('the first input-bound delta invalidates a pre-steer snapshot without rerea
   await until(() => live.getCurrentResult().data?.version.sequence === 3);
   assert.equal(reads, 2);
 });
+
+test('catalogBatchMs coalesces catalog bursts without delaying single-session reads or onReady resync', async (t) => {
+  const cache = new QueryClient();
+  const stream = feed();
+  let catalogReads = 0;
+  let sessionReads = 0;
+  const lifecycle = createPierLifecycle(
+    {
+      subscribe: stream.subscribe,
+      list: async () => {
+        catalogReads += 1;
+        return { sessions: [], issues: [] };
+      },
+      read: async () => ++sessionReads,
+    },
+    cache,
+    { scope: 'catalog-batch', batchMs: 0, catalogBatchMs: 80 },
+  );
+  const catalog = new QueryObserver(cache, lifecycle.catalogOptions());
+  const detail = new QueryObserver(cache, lifecycle.detailOptions('one'));
+  const stopCatalog = catalog.subscribe(() => {});
+  const stopDetail = detail.subscribe(() => {});
+  const stop = lifecycle.watch();
+  t.after(() => {
+    stop();
+    stopCatalog();
+    stopDetail();
+    cache.clear();
+  });
+
+  await until(() => catalogReads === 1 && detail.getCurrentResult().data === 1);
+
+  // Burst of onCatalog + session.updated coalesces into a single catalog refetch after catalogBatchMs,
+  // while the active session detail refreshes immediately at batchMs (0ms).
+  stream.settings.onCatalog?.(10);
+  stream.send('one', 'session.updated', 11);
+  stream.settings.onCatalog?.(12);
+  stream.send('one', 'session.updated', 13);
+
+  await until(() => detail.getCurrentResult().data === 2);
+  assert.equal(
+    catalogReads,
+    1,
+    'catalog must stay coalesced during catalogBatchMs while detail refreshes immediately',
+  );
+
+  await until(() => catalogReads === 2);
+  await delay(100);
+  assert.equal(catalogReads, 2, 'burst must trigger only one coalesced catalog refetch');
+
+  // Reconnect / onReady resync must bypass catalogBatchMs and refresh immediately.
+  const longCatalogCache = new QueryClient();
+  const longStream = feed();
+  let readyCatalogReads = 0;
+  const longLifecycle = createPierLifecycle(
+    {
+      subscribe: longStream.subscribe,
+      list: async () => {
+        readyCatalogReads += 1;
+        return { sessions: [], issues: [] };
+      },
+      read: async () => 1,
+    },
+    longCatalogCache,
+    { scope: 'catalog-ready-bypass', batchMs: 0, catalogBatchMs: 5_000 },
+  );
+  const longCatalog = new QueryObserver(longCatalogCache, longLifecycle.catalogOptions());
+  const stopLongCatalog = longCatalog.subscribe(() => {});
+  const stopLongWatch = longLifecycle.watch();
+  t.after(() => {
+    stopLongWatch();
+    stopLongCatalog();
+    longCatalogCache.clear();
+  });
+
+  await until(() => readyCatalogReads === 1);
+  longStream.settings.onCatalog?.(20);
+  await delay(20);
+  assert.equal(readyCatalogReads, 1, 'passive onCatalog waits for 5000ms catalogBatchMs');
+
+  const beforeReady = Date.now();
+  longStream.settings.onReady?.(21, false);
+  await until(() => readyCatalogReads === 2);
+  assert.ok(
+    Date.now() - beforeReady < 500,
+    'onReady resync must bypass catalogBatchMs and refresh immediately',
+  );
+});
+
+test('omitting batchMs enables the default 1200ms catalogBatchMs while explicit batchMs stays compact', async (t) => {
+  const defaultCache = new QueryClient();
+  const defaultStream = feed();
+  let defaultCatalogReads = 0;
+  const defaultLifecycle = createPierLifecycle(
+    {
+      subscribe: defaultStream.subscribe,
+      list: async () => {
+        defaultCatalogReads += 1;
+        return { sessions: [], issues: [] };
+      },
+      read: async () => 1,
+    },
+    defaultCache,
+    { scope: 'catalog-default-window' },
+  );
+  const defaultObs = new QueryObserver(defaultCache, defaultLifecycle.catalogOptions());
+  const stopDefaultObs = defaultObs.subscribe(() => {});
+  const stopDefaultWatch = defaultLifecycle.watch();
+  t.after(() => {
+    stopDefaultWatch();
+    stopDefaultObs();
+    defaultCache.clear();
+  });
+
+  await until(() => defaultCatalogReads === 1);
+  defaultStream.settings.onCatalog?.(1);
+  defaultStream.settings.onCatalog?.(2);
+  await delay(120);
+  assert.equal(
+    defaultCatalogReads,
+    1,
+    'default catalogBatchMs (1200ms) must coalesce bursts beyond the 50ms session batch window',
+  );
+
+  // Explicit batchMs without catalogBatchMs preserves compact interval for existing callers/tests.
+  const compactCache = new QueryClient();
+  const compactStream = feed();
+  let compactCatalogReads = 0;
+  const compactLifecycle = createPierLifecycle(
+    {
+      subscribe: compactStream.subscribe,
+      list: async () => {
+        compactCatalogReads += 1;
+        return { sessions: [], issues: [] };
+      },
+      read: async () => 1,
+    },
+    compactCache,
+    { scope: 'catalog-explicit-batch', batchMs: 10 },
+  );
+  const compactObs = new QueryObserver(compactCache, compactLifecycle.catalogOptions());
+  const stopCompactObs = compactObs.subscribe(() => {});
+  const stopCompactWatch = compactLifecycle.watch();
+  t.after(() => {
+    stopCompactWatch();
+    stopCompactObs();
+    compactCache.clear();
+  });
+
+  await until(() => compactCatalogReads === 1);
+  compactStream.settings.onCatalog?.(1);
+  await until(() => compactCatalogReads === 2);
+});

@@ -30,6 +30,7 @@ import {
 import { runtimeSourcePrefix, type Binding } from '@ai-pier/core/service';
 import { prepareDaemonDirectory } from './daemon-control.ts';
 import { QuotaStore } from './quota-store.ts';
+import { subscribeRuntimeBrokerDiagnostics } from './runtime-broker-diagnostics.ts';
 import {
   loadRuntimeBindings,
   resolveRuntimeEntriesResilient,
@@ -241,8 +242,17 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
     startedAt: new Date().toISOString(),
     brokerVersion,
   };
-  const log = (event: string) =>
-    appendFileSync(paths.logFile, JSON.stringify({ ...meta, event }) + '\n', { mode: 0o600 });
+  const log = (event: string, extra?: Record<string, unknown>) =>
+    appendFileSync(
+      paths.logFile,
+      JSON.stringify(
+        extra ? { ...meta, at: new Date().toISOString(), event, ...extra } : { ...meta, event },
+      ) + '\n',
+      { mode: 0o600 },
+    );
+  const unsubscribeDiagnostics = subscribeRuntimeBrokerDiagnostics((channelName, fields) => {
+    log('native_diagnostic', { channel: channelName, ...fields });
+  });
   const hosted = new Map<string, Hosted>();
   const peers = new Set<BrokerPeer>();
   let client: BrokerPeer | undefined;
@@ -861,6 +871,7 @@ async function startBroker({ stateDir, env = process.env, version }: Options) {
       }),
     );
     log(closed.some((result) => result.status === 'rejected') ? 'close_failed' : 'stopped');
+    unsubscribeDiagnostics();
     for (const path of [paths.pidFile, paths.metaFile, paths.socketPath])
       rmSync(path, { force: true });
     quotaStore.close();
