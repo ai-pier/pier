@@ -2,7 +2,7 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from '@tansta
 import {
   executionPresetKey,
   recordExecutionPresetUse,
-  recordExecutionPresetSchema,
+  normalizeRecordExecutionPreset,
   sortExecutionPresets,
   type ExecutionPreset,
   type PatchExecutionPreset,
@@ -63,11 +63,11 @@ export function useExecutionPresets(client: PierClient, enabled = true) {
     }
   }
   function record(input: RecordExecutionPreset) {
-    const parsed = recordExecutionPresetSchema.safeParse(input);
-    if (enabled && parsed.success)
+    const normalized = normalizeRecordExecutionPreset(input);
+    if (enabled && normalized)
       mutation.mutate({
         type: 'record',
-        input: parsed.data,
+        input: normalized,
         optimisticId: crypto.randomUUID(),
         at: Date.now(),
       });

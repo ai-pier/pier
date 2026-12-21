@@ -8,13 +8,18 @@ import { PGlite } from '@electric-sql/pglite';
 import {
   executionPresetKey,
   executionPresetLimit,
-  executionPresetSchema,
+  executionPresetFieldLimits,
+  normalizeRecordExecutionPreset,
   recordExecutionPresetUse,
   sortExecutionPresets,
   type ExecutionPreset,
 } from '../packages/core/src/index.ts';
 import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import {
+  executionPresetSchema,
+  recordExecutionPresetSchema,
+} from '../apps/daemon/src/server/execution-presets-schema.ts';
 import { createSqliteHubStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import { createPostgresHubStorage } from '../apps/daemon/src/storage/postgres.ts';
 import { PierService } from '../packages/core/src/service.ts';
@@ -67,6 +72,30 @@ test('execution presets validate strictly, deduplicate native defaults, rank and
   assert.equal(bounded.length, 24);
   assert.equal(bounded[0].id, id);
   assert.ok(!bounded.some(({ id }) => id === firstRegular));
+});
+
+test('optimistic presets use the same selection normalization and limits as the daemon', () => {
+  const requestId = randomUUID();
+  const input = {
+    agent: 'codex',
+    providerId: 'native',
+    agentLabel: '  Codex  ',
+    model: '  sample  ',
+    effort: '  high  ',
+    requestId,
+    pin: true as const,
+  };
+  assert.deepEqual(normalizeRecordExecutionPreset(input), recordExecutionPresetSchema.parse(input));
+  for (const invalid of [
+    { ...input, agent: 'Invalid' },
+    { ...input, providerId: 'invalid provider' },
+    { ...input, model: '  ' },
+    { ...input, model: 'm'.repeat(executionPresetFieldLimits.selection.model + 1) },
+    { ...input, unexpected: true },
+  ]) {
+    assert.equal(normalizeRecordExecutionPreset(invalid), undefined);
+    assert.equal(recordExecutionPresetSchema.safeParse(invalid).success, false);
+  }
 });
 
 for (const driver of ['sqlite', 'postgres'] as const) {

@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import { nativeProviderId, providerIdPattern } from './providers.ts';
 import { agentIdPattern } from './agent-id.ts';
 
@@ -35,38 +34,53 @@ export interface ExecutionPresetsResponse {
   presets: ExecutionPreset[];
 }
 
-const field = (length: number) => z.string().trim().min(1).max(length);
-const selectionFields = {
-  agent: z.string().regex(agentIdPattern),
-  agentLabel: field(160).optional(),
-  providerId: z.string().regex(providerIdPattern).optional(),
-  providerLabel: field(160).optional(),
-  model: field(512).optional(),
-  modelLabel: field(160).optional(),
-  effort: field(128).optional(),
-  permissionMode: field(128).optional(),
-};
-
-export const executionPresetSchema: z.ZodType<ExecutionPreset> = z.strictObject({
-  ...selectionFields,
-  id: z.uuid(),
-  useCount: z.number().int().nonnegative(),
-  lastUsedAt: z.iso.datetime(),
-  pinned: z.boolean().optional(),
-  label: field(160).optional(),
-});
 export const executionPresetLimit = 24;
-export const executionPresetsSchema: z.ZodType<ExecutionPreset[]> = z
-  .array(executionPresetSchema)
-  .max(executionPresetLimit);
-export const recordExecutionPresetSchema: z.ZodType<RecordExecutionPreset> = z.strictObject({
-  ...selectionFields,
-  requestId: z.uuid().optional(),
-  pin: z.literal(true).optional(),
-});
-export const patchExecutionPresetSchema: z.ZodType<PatchExecutionPreset> = z
-  .strictObject({ pinned: z.boolean().optional(), label: field(160).nullable().optional() })
-  .refine((patch) => patch.pinned !== undefined || patch.label !== undefined);
+export const executionPresetFieldLimits = {
+  selection: {
+    agentLabel: 160,
+    providerLabel: 160,
+    model: 512,
+    modelLabel: 160,
+    effort: 128,
+    permissionMode: 128,
+  },
+  label: 160,
+} as const;
+
+const textLimits = executionPresetFieldLimits.selection;
+const textFields = Object.keys(textLimits) as (keyof typeof textLimits)[];
+
+/** Normalize the Web draft before projecting it into the optimistic list. */
+export function normalizeRecordExecutionPreset(
+  input: RecordExecutionPreset,
+): RecordExecutionPreset | undefined {
+  const { agent, providerId, requestId, pin, ...text } = input;
+  if (typeof agent !== 'string' || !agentIdPattern.test(agent)) return;
+  if (
+    providerId !== undefined &&
+    (typeof providerId !== 'string' || !providerIdPattern.test(providerId))
+  )
+    return;
+  if (requestId !== undefined && typeof requestId !== 'string') return;
+  if (pin !== undefined && pin !== true) return;
+  if (Object.keys(text).some((key) => !Object.hasOwn(textLimits, key))) return;
+
+  const normalized: RecordExecutionPreset = {
+    agent,
+    ...(providerId !== undefined && { providerId }),
+    ...(requestId !== undefined && { requestId }),
+    ...(pin && { pin }),
+  };
+  for (const key of textFields) {
+    const value = text[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > textLimits[key]) return;
+    normalized[key] = trimmed;
+  }
+  return normalized;
+}
 
 export function executionPresetKey(selection: ExecutionPresetSelection): string {
   return JSON.stringify([

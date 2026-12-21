@@ -1,10 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   executionPresetKey,
-  executionPresetsSchema,
-  patchExecutionPresetSchema,
   PierError,
-  recordExecutionPresetSchema,
   recordExecutionPresetUse,
   sortExecutionPresets,
   type ExecutionPresetsResponse,
@@ -12,6 +9,11 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { ServerContext } from '../server.ts';
+import {
+  executionPresetsSchema,
+  patchExecutionPresetSchema,
+  recordExecutionPresetSchema,
+} from './execution-presets-schema.ts';
 
 const key = 'workspace:execution-presets';
 const recentLimit = 128;
