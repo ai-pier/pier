@@ -3113,4 +3113,33 @@ test('R2 regressions: Phase 4 mid-apply pause skips device B, enabled->disabled-
   const apply2Res = await app.inject({ method: 'POST', url: `/sync/plans/${plan2Id}/apply` });
   assert.equal(apply2Res.statusCode, 409);
   assert.deepEqual(appliedDeviceIds, ['dev-a']);
+
+  // Case C: Pausing the final device while its apply is in flight MUST NOT overwrite stale status back to applied
+  const reEnableB = await app.inject({
+    method: 'PATCH',
+    url: '/sync/devices/dev-b',
+    payload: { enabled: true },
+  });
+  assert.equal(reEnableB.statusCode, 200);
+  const plan3Res = await app.inject({
+    method: 'POST',
+    url: '/sync/plans',
+    payload: { deviceIds: ['dev-a'] },
+  });
+  assert.equal(plan3Res.statusCode, 200);
+  const plan3Id = (plan3Res.json() as { plan: SyncPlan }).plan.id;
+
+  onApplyDeviceA = async () => {
+    const midDisableA = await app.inject({
+      method: 'PATCH',
+      url: '/sync/devices/dev-a',
+      payload: { enabled: false },
+    });
+    assert.equal(midDisableA.statusCode, 200);
+  };
+  const apply3Res = await app.inject({ method: 'POST', url: `/sync/plans/${plan3Id}/apply` });
+  assert.equal(apply3Res.statusCode, 409);
+  const plan3ListRes = await app.inject({ method: 'GET', url: `/sync/plans/${plan3Id}` });
+  assert.equal(plan3ListRes.statusCode, 200);
+  assert.equal((plan3ListRes.json() as { plan: SyncPlan }).plan.status, 'stale');
 });

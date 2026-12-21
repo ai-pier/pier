@@ -1540,3 +1540,26 @@ test('Agent-First CLI: pier notify config get/set, pier sync status/device/backu
   assert.notEqual(emptySettingsSet.exitCode, 0);
   assert.match(emptySettingsSet.stderr, /请至少指定一个设置项/);
 });
+
+test('R3 regressions: secret detection catches Chinese punctuation, special-char JSON secrets, query tokens, and Git error URLs with apostrophes', async () => {
+  const { detectSensitiveSecret } = await import('../packages/sdk/src/coordinator-assist.ts');
+  const { sanitizeGitErrorText } = await import('../plugins/sync/src/git.ts');
+
+  for (const leak of [
+    '配置：App Secret: abcdef123456',
+    '{"client_secret":"ab!def12345678"}',
+    'https://example.org/repo.git?access-token=abcdef123456',
+  ]) {
+    assert.equal(
+      detectSensitiveSecret(leak).matched,
+      true,
+      `expected secret detection for: ${leak}`,
+    );
+  }
+
+  const sanitizedErr = sanitizeGitErrorText(
+    "fatal: unable to access 'https://example.org/it's.git?access-token=secret12345'",
+  );
+  assert.equal(sanitizedErr.includes('secret12345'), false, sanitizedErr);
+  assert.match(sanitizedErr, /\[REDACTED\]/);
+});

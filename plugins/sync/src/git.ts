@@ -334,14 +334,25 @@ function sanitizeEmbeddedUrlForError(rawUrl: string): string {
 
 export function sanitizeGitErrorText(rawText: string): string {
   if (!rawText) return '';
-  const withSanitizedUrls = rawText.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, (match) =>
-    sanitizeEmbeddedUrlForError(match),
+  // Handle single-quoted URLs (e.g. git's `'https://example.org/it's.git?access-token=...'`)
+  // before bare URLs so apostrophes inside paths never truncate query-param redaction.
+  const withSanitizedQuotedUrls = rawText.replace(
+    /'([a-z][a-z0-9+.-]*:\/\/[^\s"<>]+)'/gi,
+    (_whole, inner: string) => `'${sanitizeEmbeddedUrlForError(inner)}'`,
+  );
+  const withSanitizedUrls = withSanitizedQuotedUrls.replace(
+    /\b[a-z][a-z0-9+.-]*:\/\/[^\s"<>]+/gi,
+    (match) => sanitizeEmbeddedUrlForError(match),
   );
   const withSanitizedScp = withSanitizedUrls.replace(
     /\b([^/\s:@]+):[^/\s@]+@([^/\s:]+:[^\s"'<>]+)/g,
     '$1:***@$2',
   );
-  return redactSecretsFromText(withSanitizedScp);
+  const withSanitizedQueryParams = withSanitizedScp.replace(
+    /([?&](?:access[_-]?token|api[_-]?key|private[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|token|secret)=)[^\s&"'<>]+/gi,
+    '$1[REDACTED]',
+  );
+  return redactSecretsFromText(withSanitizedQueryParams);
 }
 
 export function sanitizeGitBackupConfig(config: GitBackupConfig): GitBackupConfig {

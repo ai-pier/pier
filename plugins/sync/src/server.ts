@@ -842,6 +842,14 @@ export function registerSyncServer(
         }
 
         const verifyHubRevisions = () => {
+          const latestPlan = store.getPlan(plan.id);
+          if (!latestPlan || latestPlan.status !== 'pending') {
+            throw new PierError(
+              'plan_stale',
+              '同步计划在执行前已失效，已中止应用，请重新生成同步计划。',
+              409,
+            );
+          }
           const currentRevs = store.getHubRevisionMap(plan.ownerId);
           const allKeys = new Set([
             ...Object.keys(plan.expectedHubRevisions),
@@ -1107,9 +1115,10 @@ export function registerSyncServer(
           }
         }
 
-        if (skippedDisabledDevices.length > 0) {
+        if (skippedDisabledDevices.length > 0 || store.getPlan(plan.id)?.status === 'stale') {
           for (const [devId, updates] of baselineUpdatesByDevice.entries()) {
             if (!appliedDevices.includes(devId)) continue;
+            if (store.getDeviceState(plan.ownerId, devId)?.enabled === false) continue;
             await callDevice(req, devId, 'commitBaselines', {
               workspaceId,
               ownerKey: plan.ownerId,
@@ -1119,7 +1128,9 @@ export function registerSyncServer(
           store.updatePlanStatus(plan.id, 'stale');
           throw new PierError(
             'plan_stale',
-            `部分设备（${skippedDisabledDevices.join(', ')}）在应用期间被暂停或计划已失效，已跳过写入，请重新生成同步计划。`,
+            skippedDisabledDevices.length > 0
+              ? `部分设备（${skippedDisabledDevices.join(', ')}）在应用期间被暂停或计划已失效，已跳过写入，请重新生成同步计划。`
+              : '同步计划在应用期间被标记为失效（设备启停状态已变更），请重新生成同步计划。',
             409,
             undefined,
             {

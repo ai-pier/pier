@@ -92,10 +92,13 @@ export const ADMIN_ONLY_COORDINATOR_CAPABILITIES: ReadonlySet<string> = new Set(
 ]);
 
 const SECRET_ASSIGNMENT_PATTERN =
-  /(?:^|[\s,{;"'])(?:["'])?(?:feishu[\s_-]?app[\s_-]?secret|app[\s_-]?secret|api[\s_-]?key|access[\s_-]?token|client[\s_-]?secret|secret[\s_-]?key|bot[\s_-]?token|private[\s_-]?key|auth[\s_-]?token|refresh[\s_-]?token|bearer[\s_-]?token|webhook[\s_-]?secret|signing[\s_-]?secret|session[\s_-]?token|personal[\s_-]?access[\s_-]?token)(?:["'])?\s*(?:=|:|：)\s*["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
+  /(?:^|[^A-Za-z0-9_])(?:["'])?(?:feishu[\s_-]?app[\s_-]?secret|app[\s_-]?secret|api[\s_-]?key|access[\s_-]?token|client[\s_-]?secret|secret[\s_-]?key|bot[\s_-]?token|private[\s_-]?key|auth[\s_-]?token|refresh[\s_-]?token|bearer[\s_-]?token|webhook[\s_-]?secret|signing[\s_-]?secret|session[\s_-]?token|personal[\s_-]?access[\s_-]?token)(?:["'])?\s*(?:=|:|：)\s*(?:["']([^"'\r\n]{8,})["']|([^\s"',;}\])]{8,}))/gi;
+
+const SECRET_QUERY_PARAM_PATTERN =
+  /[?&](?:access[_-]?token|api[_-]?key|private[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|secret[_-]?key|token|secret)=([^\s&"'<>]{8,})/gi;
 
 const SECRET_CLI_FLAG_PATTERN =
-  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token|private-key|webhook-secret)(?:=|\s+)["']?([A-Za-z0-9._~+/=-]{8,})["']?/gi;
+  /(?:^|\s)--(?:feishu-app-secret|app-secret|api-key|access-token|client-secret|secret-key|auth-token|private-key|webhook-secret)(?:=|\s+)(?:["']([^"'\r\n]{8,})["']|([^\s"']{8,}))/gi;
 
 const PLACEHOLDER_SECRET_PATTERN =
   /^(?:x{4,}|\*{4,}|0{4,}|your[_-]?.*|example[_-]?.*|placeholder|redacted|changeme|dummy|test[_-]?only|disabled|required|optional|configured|unset|null|none|true|false)$/i;
@@ -122,14 +125,21 @@ export function detectSensitiveSecret(text: string): SensitiveSecretMatch {
   }
 
   for (const match of text.matchAll(SECRET_ASSIGNMENT_PATTERN)) {
-    const value = match[1];
+    const value = match[1] ?? match[2];
     if (value && isNonPlaceholderSecretValue(value)) {
       return { matched: true, kind: 'secret-assignment' };
     }
   }
 
-  for (const match of text.matchAll(SECRET_CLI_FLAG_PATTERN)) {
+  for (const match of text.matchAll(SECRET_QUERY_PARAM_PATTERN)) {
     const value = match[1];
+    if (value && isNonPlaceholderSecretValue(value)) {
+      return { matched: true, kind: 'secret-query-param' };
+    }
+  }
+
+  for (const match of text.matchAll(SECRET_CLI_FLAG_PATTERN)) {
+    const value = match[1] ?? match[2];
     if (value && isNonPlaceholderSecretValue(value)) {
       return { matched: true, kind: 'secret-cli-flag' };
     }

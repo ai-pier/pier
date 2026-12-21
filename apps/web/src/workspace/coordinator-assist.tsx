@@ -62,6 +62,7 @@ function isEmptyDraft(draft: Draft): boolean {
     draft.text.trim().length === 0 &&
     (draft.images?.length ?? 0) === 0 &&
     (draft.mentions?.length ?? 0) === 0 &&
+    !draft.settings &&
     !draft.requestId &&
     !draft.failedSend
   );
