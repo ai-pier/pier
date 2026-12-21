@@ -205,6 +205,16 @@ test(
       const delivery = preferences.getByRole('radiogroup', { name: '后续消息处理方式' });
       const steer = delivery.getByRole('radio', { name: /引导/ });
       const queue = delivery.getByRole('radio', { name: /排队/ });
+      // At 390px the detail layer hides the tab bar; reach Settings through
+      // the synthesized list root and the More page.
+      const openMobileSettings = async () => {
+        await page.locator('.thread-head .back').click();
+        await page.getByTestId('mobile-tab-more').waitFor();
+        await page.getByTestId('mobile-tab-more').click();
+        await page.getByTestId('mobile-more-page').waitFor();
+        await page.getByTestId('mobile-more-page').getByRole('button', { name: '设置' }).click();
+        await preferences.waitFor();
+      };
       await draft.fill('已有内容');
       assert.equal(await mic.count(), 0);
       assert.equal(await submit.getAttribute('aria-label'), '发送');
@@ -358,10 +368,16 @@ test(
       update(blockingRequest);
       await card.waitFor();
       await draft.fill('下一轮再开始');
-      await settings.click();
+      // Settings is a separate view on mobile; the draft survives via the
+      // session-scoped persistence and is restored when the session reopens.
+      await openMobileSettings();
       assert.ok(await queue.isChecked(), 'delivery mode survives reload');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await page.getByRole('button', { name: '返回应用' }).click();
+      await page.getByTestId('mobile-more-page').waitFor();
+      await page.goBack();
+      await page.getByTestId('session-row').first().click();
+      await card.waitFor();
       await draft.waitFor();
       assert.equal(await editorValue(draft), '下一轮再开始');
       await submit.click();
@@ -455,11 +471,14 @@ test(
       assert.equal(answers.length, 6);
       assert.equal(interrupts, 0);
       assert.deepEqual(sends, ['普通草稿23', '仅支持引导']);
-      await settings.click();
+      await openMobileSettings();
       assert.ok(await queue.isChecked(), 'a steer-only session keeps the queue preference');
-      await page.goBack();
+      await page.getByRole('button', { name: '返回应用' }).click();
 
       await page.goto(address + '/examples/');
+      // On the 390px list root the home composer is hidden behind the layer
+      // split; New chat opens the compose layer that owns it.
+      await page.getByTestId('mobile-new-chat-fab').click();
       const home = page.getByTestId('home-composer');
       await home.waitFor();
       const first = home.getByLabel('首条消息');

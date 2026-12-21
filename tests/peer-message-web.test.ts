@@ -151,10 +151,25 @@ test(
                 );
                 await page.locator('html[data-theme=' + theme + ']').waitFor();
                 await page.getByTestId('reply-input').waitFor();
-                assert.equal(
-                  await page.locator('.head-menu nav button span').first().textContent(),
-                  '请核对 @Reference',
-                );
+                if (width === 1280) {
+                  await page.getByRole('button', { name: '对话目录', exact: true }).click();
+                } else {
+                  await page.getByTestId('session-more-menu').click();
+                  await page.getByTestId('thread-surface').waitFor();
+                  await page
+                    .getByTestId('thread-surface')
+                    .getByRole('button', { name: /对话目录/ })
+                    .click();
+                }
+                const outlineFirst = page.locator('.thread-outline button span').first();
+                await outlineFirst.waitFor();
+                assert.equal(await outlineFirst.textContent(), '请核对 @Reference');
+                if (width === 1280) {
+                  await page.keyboard.press('Escape');
+                } else {
+                  await page.getByTestId('thread-surface').getByTestId('pier-sheet-close').click();
+                }
+                await page.getByTestId('thread-surface').waitFor({ state: 'hidden' });
               }
               const metrics = await checkBubble(page, f.source, f.ref);
               colors.add(metrics.fill);
