@@ -1,5 +1,46 @@
-import { cp, mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
+
+const SW_CACHE_NAME_DEV = "const CACHE_NAME = 'pier-static-dev';";
+
+async function collectFingerprintFiles(rootDir, currentDir, out) {
+  let entries;
+  try {
+    entries = await readdir(currentDir, { withFileTypes: true });
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    const fullPath = join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      await collectFingerprintFiles(rootDir, fullPath, out);
+    } else if (entry.isFile()) {
+      const lower = entry.name.toLowerCase();
+      if (lower.endsWith('.map') || lower.endsWith('.br') || lower.endsWith('.gz')) continue;
+      out.push(relative(rootDir, fullPath).split(sep).join('/'));
+    }
+  }
+}
+
+async function computeStaticAssetFingerprint(staging) {
+  const files = [];
+  await collectFingerprintFiles(staging, join(staging, 'assets'), files);
+  await collectFingerprintFiles(staging, join(staging, 'icons'), files);
+  files.sort();
+  const hash = createHash('sha256');
+  for (const relPath of files) {
+    hash.update(relPath);
+    hash.update('\0');
+    hash.update(await readFile(join(staging, relPath)));
+    hash.update('\0');
+  }
+  return hash.digest('hex').slice(0, 12);
+}
 
 /** Package public, data-free install resources; all URLs resolve beside the manifest. */
 export async function buildPwaAssets(webDir, staging, { installable, basePrefix }) {
@@ -10,7 +51,16 @@ export async function buildPwaAssets(webDir, staging, { installable, basePrefix 
   }
   if (installable) {
     await cp(join(source, 'manifest.webmanifest'), join(staging, 'manifest.webmanifest'));
-    await cp(join(source, 'sw.js'), join(staging, 'sw.js'));
+    const fingerprint = await computeStaticAssetFingerprint(staging);
+    const swTemplate = await readFile(join(source, 'sw.js'), 'utf8');
+    if (!swTemplate.includes(SW_CACHE_NAME_DEV)) {
+      throw new Error('Service worker source is missing the CACHE_NAME placeholder.');
+    }
+    const swBuilt = swTemplate.replace(
+      SW_CACHE_NAME_DEV,
+      `const CACHE_NAME = 'pier-static-${fingerprint}';`,
+    );
+    await writeFile(join(staging, 'sw.js'), swBuilt);
   }
   return [
     `<link rel="icon" type="image/svg+xml" href="${basePrefix}icons/icon.svg" />`,

@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import { Ajv } from 'ajv';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import formats from 'ajv-formats';
@@ -47,6 +46,7 @@ import {
   type PluginAssetScope,
 } from './plugin-asset-auth.ts';
 import { agentToolCalls, pluginSubscriptions } from './plugin-observers.ts';
+import { sendCompressedPluginAsset } from './server/web-static.ts';
 import {
   formatPluginRemediationHint,
   isBuiltinGroupingPlugin,
@@ -436,10 +436,12 @@ export function pluginServer(
           const asset = assets.get(req.params.id);
           const file = i === 0 ? asset?.entryFile : asset?.cssFile;
           if (!file) throw new PierError('not_found', 'Plugin asset not registered', 404);
-          return reply
-            .type(i === 0 ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8')
-            .header('Cache-Control', 'no-store')
-            .send(await readFile(file));
+          return sendCompressedPluginAsset(
+            req,
+            reply,
+            file,
+            i === 0 ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8',
+          );
         });
       }
       api.get<{ Querystring: { access?: string } }>('/agent/tools', async (req) => {
