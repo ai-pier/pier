@@ -797,9 +797,33 @@ test(
       log.filter({ hasText: 'mention:' + peerSession.id }).waitFor(),
     );
 
-    // Attach PNG image via file input
+    // Attach PNG images via file input and verify click-to-zoom lightbox + independent remove
     await embed.getByTestId('pier-embed-image-input').setInputFiles(join(workRoot, 'sample.png'));
-    await embed.getByTestId('pier-embed-image-strip').getByText('sample.png').waitFor();
+    await embed.getByTestId('pier-embed-image-input').setInputFiles({
+      name: 'extra.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    });
+    const imageStrip = embed.getByTestId('pier-embed-image-strip');
+    await imageStrip.getByText('sample.png').waitFor();
+    await imageStrip.getByText('extra.png').waitFor();
+    await imageStrip.getByRole('button', { name: '查看 sample.png' }).click();
+    const embedLightbox = page.getByRole('dialog', { name: '图片预览' });
+    await embedLightbox.waitFor();
+    await embedLightbox.locator('.turn-image-bar').getByText('1 / 2').waitFor();
+    await embedLightbox.getByRole('img', { name: 'sample.png' }).waitFor();
+    await page.keyboard.press('ArrowRight');
+    await embedLightbox.locator('.turn-image-bar').getByText('2 / 2').waitFor();
+    await embedLightbox.getByRole('img', { name: 'extra.png' }).waitFor();
+    await page.keyboard.press('Escape');
+    await embedLightbox.waitFor({ state: 'detached' });
+    // Removing extra.png must not open lightbox and leaves sample.png ready to send
+    await imageStrip.getByRole('button', { name: '移除 extra.png' }).click();
+    assert.equal(await embedLightbox.count(), 0);
+    await imageStrip.getByText('extra.png').waitFor({ state: 'detached' });
 
     // Open Reply Controls, change model, attempt elevated permission -> cancel guard (must NOT escalate!) -> confirm guard
     await embed.getByTestId('pier-embed-controls-toggle').click();

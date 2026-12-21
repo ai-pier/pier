@@ -645,19 +645,93 @@ pre,
 .new-session-photos li {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
+  gap: 6px;
+  padding: 3px 6px 3px 4px;
+  border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
+  max-width: 220px;
+  transition: border-color 140ms ease;
 }
 
-.new-session-photos button {
+.new-session-photos li:hover {
+  border-color: var(--border-strong, var(--border-default));
+}
+
+.new-session-photo-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  padding: 0;
   border: 0;
   background: transparent;
-  padding: 0 2px;
+  color: inherit;
+  font: inherit;
+  cursor: zoom-in;
+  text-align: start;
+  border-radius: calc(var(--radius-sm) - 2px);
+}
+
+.new-session-photo-preview img {
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex-shrink: 0;
+  display: block;
+  transition:
+    transform 160ms ease,
+    filter 160ms ease;
+}
+
+.new-session-photo-preview:hover img {
+  transform: scale(1.05);
+  filter: brightness(0.95);
+}
+
+.new-session-photo-preview:focus-visible {
+  outline: 2px solid var(--accent, var(--pier-focus, #2563eb));
+  outline-offset: 2px;
+}
+
+.new-session-photo-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.new-session-photo-remove {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 4px;
   color: var(--ink-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease;
+}
+
+.new-session-photo-remove:hover:not(:disabled) {
+  color: var(--ink-primary, inherit);
+  background: var(--bg-hover, rgba(128, 128, 128, 0.14));
+}
+
+.new-session-photo-remove:focus-visible {
+  outline: 2px solid var(--accent, var(--pier-focus, #2563eb));
+  outline-offset: 1px;
+}
+
+.new-session-photo-remove:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .new-session-actions {

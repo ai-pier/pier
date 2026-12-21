@@ -315,6 +315,25 @@
   border-radius: var(--radius-sm);
   overflow: hidden;
   border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.draft-photo:hover {
+  border-color: var(--border-strong, var(--border-default));
+}
+
+.draft-photo-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  overflow: hidden;
 }
 
 .draft-photo img {
@@ -322,19 +341,56 @@
   height: 100%;
   object-fit: cover;
   display: block;
+  transition:
+    transform 160ms ease,
+    filter 160ms ease;
 }
 
-.draft-photo button {
+.draft-photo-preview:hover img {
+  transform: scale(1.04);
+  filter: brightness(0.95);
+}
+
+.draft-photo-preview:focus-visible {
+  outline: 2px solid var(--accent, var(--pier-focus, #2563eb));
+  outline-offset: -2px;
+}
+
+.draft-photo-remove {
   position: absolute;
   top: 3px;
   right: 3px;
+  z-index: 1;
   width: 18px;
   height: 18px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 50%;
   border: 0;
-  background: rgba(0, 0, 0, 0.7);
+  background: rgba(0, 0, 0, 0.72);
   color: #ffffff;
   font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    opacity 140ms ease;
+}
+
+.draft-photo-remove:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.9);
+}
+
+.draft-photo-remove:focus-visible {
+  outline: 2px solid var(--accent, var(--pier-focus, #2563eb));
+  outline-offset: 1px;
+}
+
+.draft-photo-remove:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .run-interrupt {

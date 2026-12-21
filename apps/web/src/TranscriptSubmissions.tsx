@@ -1,6 +1,6 @@
 import { type ParsedSessionMention } from '@ai-pier/core';
 import { SubmissionPreview, SyncDisclosure } from '@ai-pier/react';
-import { DraftPhoto } from './DraftPhoto.tsx';
+import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 
 type SubmissionView = ReturnType<typeof useSubmissionPreviews>;
@@ -37,17 +37,12 @@ export function TranscriptSubmissions({
       {!!copies.length && <SentCopies key={sessionId} copies={copies} />}
       {submissions.map(({ outgoing, at, status, unlinked, removeCopy, attachmentsOnly }) => {
         const attachments = outgoing.images?.length ? (
-          <div className="submission-photos">
-            {outgoing.images.map((photo) => (
-              <DraftPhoto
-                key={photo.key}
-                image={photo}
-                disabled
-                removable={false}
-                remove={() => {}}
-              />
-            ))}
-          </div>
+          <DraftPhotoStrip
+            images={outgoing.images}
+            className="submission-photos"
+            disabled
+            removable={false}
+          />
         ) : undefined;
         if (attachmentsOnly)
           return (
