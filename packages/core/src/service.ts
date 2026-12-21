@@ -266,7 +266,7 @@ export class PierService {
         id,
         label: agentName(id, this.labels.get(id)),
         canCreate: creators.length === 1,
-        ...(creators.length === 1 && { canListModels: Boolean(creators[0].createModels) }),
+        ...(creators.length === 1 && creators[0].createModels && { canListModels: true }),
         ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
         ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
       };

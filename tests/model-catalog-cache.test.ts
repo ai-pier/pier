@@ -252,6 +252,6 @@ test('runtimeSources reports canListModels according to adapter createModels sup
     () => true,
   );
   const sources = service.runtimeSources();
-  assert.equal(sources.find((s) => s.id === 'sample-a')?.canListModels, false);
+  assert.equal(sources.find((s) => s.id === 'sample-a')?.canListModels, undefined);
   assert.equal(sources.find((s) => s.id === 'sample-b')?.canListModels, true);
 });

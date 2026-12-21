@@ -76,7 +76,7 @@ export function useCreationExecutionPresets({
     },
     !demo &&
       runtime.canCreate &&
-      !!(runtime.usingProxy || (cwd.trim() && runtime.selectedRuntime?.canListModels !== false)),
+      !!(runtime.usingProxy || (cwd.trim() && runtime.selectedRuntime?.canListModels)),
   );
   return {
     state,

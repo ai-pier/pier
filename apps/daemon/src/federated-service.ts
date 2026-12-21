@@ -280,6 +280,7 @@ export class FederatedService extends PierService {
         id: source.agent,
         label: agentName(source.agent, source.label),
         canCreate: true,
+        ...(supportsControls && { canListModels: true }),
         ...(supportsControls && supportedWireApis?.length && { canFork: true }),
         ...(supportedWireApis?.length && { supportedWireApis }),
       };
