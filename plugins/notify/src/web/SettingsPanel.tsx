@@ -1,4 +1,5 @@
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { FeishuDomain } from '../model.ts';
 import { useNotifySettings } from './useNotifySettings.ts';
 
@@ -330,14 +331,18 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             </label>
             <label className="notify-field">
               <span>{isEn ? 'Domain' : '服务区域'}</span>
-              <select
+              <PierSelect
                 className="notify-select"
+                ariaLabel={isEn ? 'Domain' : '服务区域'}
+                title={isEn ? 'Domain' : '选择服务区域'}
+                locale={isEn ? 'en' : 'zh'}
                 value={domain}
-                onChange={(e) => setDomain(e.target.value as FeishuDomain)}
-              >
-                <option value="feishu">Feishu (中国大陆)</option>
-                <option value="lark">Lark (国际版)</option>
-              </select>
+                options={[
+                  { value: 'feishu', label: 'Feishu (中国大陆)' },
+                  { value: 'lark', label: 'Lark (国际版)' },
+                ]}
+                onChange={(next) => setDomain(next as FeishuDomain)}
+              />
             </label>
           </div>
           <div className="notify-actions">
@@ -431,14 +436,18 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             <div className="notify-field-row">
               <label className="notify-field">
                 <span>{isEn ? 'Mode' : '派单模式'}</span>
-                <select
+                <PierSelect
                   className="notify-select"
+                  ariaLabel={isEn ? 'Mode' : '派单模式'}
+                  title={isEn ? 'Mode' : '选择派单模式'}
+                  locale={isEn ? 'en' : 'zh'}
                   value={targetMode}
-                  onChange={(e) => setTargetMode(e.target.value as 'session' | 'matter')}
-                >
-                  <option value="session">{isEn ? 'New Session' : '新建会话'}</option>
-                  <option value="matter">{isEn ? 'Default Matter' : '派发至默认事项'}</option>
-                </select>
+                  options={[
+                    { value: 'session', label: isEn ? 'New Session' : '新建会话' },
+                    { value: 'matter', label: isEn ? 'Default Matter' : '派发至默认事项' },
+                  ]}
+                  onChange={(next) => setTargetMode(next as 'session' | 'matter')}
+                />
               </label>
               {targetMode === 'matter' && (
                 <>
@@ -466,22 +475,22 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               <label className="notify-field">
                 <span>{isEn ? 'Device' : '目标设备'}</span>
                 {devices.length > 0 ? (
-                  <select
+                  <PierSelect
                     className="notify-select"
+                    ariaLabel={isEn ? 'Device' : '目标设备'}
+                    title={isEn ? 'Device' : '选择目标设备'}
+                    locale={isEn ? 'en' : 'zh'}
                     value={targetDeviceId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
+                    options={devices.map((d) => ({
+                      value: d.id,
+                      label: `${d.name} (${d.online ? 'online' : 'offline'})`,
+                    }))}
+                    onChange={(nextId) => {
                       setTargetDeviceId(nextId);
                       const dev = devices.find((d) => d.id === nextId);
                       if (dev?.creationAgents?.[0]) setTargetAgent(dev.creationAgents[0]);
                     }}
-                  >
-                    {devices.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name} ({d.online ? 'online' : 'offline'})
-                      </option>
-                    ))}
-                  </select>
+                  />
                 ) : (
                   <input
                     className="notify-input"
@@ -495,17 +504,18 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               <label className="notify-field">
                 <span>{isEn ? 'Agent' : '引擎'}</span>
                 {availableAgents.length > 0 ? (
-                  <select
+                  <PierSelect
                     className="notify-select"
+                    ariaLabel={isEn ? 'Agent' : '引擎'}
+                    title={isEn ? 'Agent' : '选择引擎'}
+                    locale={isEn ? 'en' : 'zh'}
                     value={targetAgent}
-                    onChange={(e) => setTargetAgent(e.target.value)}
-                  >
-                    {availableAgents.map((a) => (
-                      <option key={a} value={a}>
-                        {selectedDevice?.creationAgentLabels?.[a] ?? a}
-                      </option>
-                    ))}
-                  </select>
+                    options={availableAgents.map((a) => ({
+                      value: a,
+                      label: selectedDevice?.creationAgentLabels?.[a] ?? a,
+                    }))}
+                    onChange={setTargetAgent}
+                  />
                 ) : (
                   <input
                     className="notify-input"
@@ -528,14 +538,18 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
               </label>
               <label className="notify-field">
                 <span>Pier MCP</span>
-                <select
+                <PierSelect
                   className="notify-select"
+                  ariaLabel="Pier MCP"
+                  title="Pier MCP"
+                  locale={isEn ? 'en' : 'zh'}
                   value={targetMcp}
-                  onChange={(e) => setTargetMcp(e.target.value as 'read' | 'read-write')}
-                >
-                  <option value="read">read</option>
-                  <option value="read-write">read-write</option>
-                </select>
+                  options={[
+                    { value: 'read', label: 'read' },
+                    { value: 'read-write', label: 'read-write' },
+                  ]}
+                  onChange={(next) => setTargetMcp(next as 'read' | 'read-write')}
+                />
               </label>
             </div>
             <div className="notify-actions">

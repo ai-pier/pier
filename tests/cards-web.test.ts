@@ -11,6 +11,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { composeCardReply } from '../packages/react/src/flow/card-reply.ts';
 import { cardReply } from '../packages/react/src/flow/rich-content/action.ts';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 
 test('Card field replies match the native action envelope, HTML bridge replies retain their origin', () => {
   const req = {
@@ -106,7 +107,7 @@ test(
     const form = page.getByTestId('interactive-card').first();
     const call = page.getByTestId('calls');
     await form.getByLabel('任务名').fill('演示');
-    await form.getByLabel('优先级').selectOption('high');
+    await pickPierSelectOption(page, form.getByLabel('优先级'), 'high');
     assert.equal(await form.getByRole('button', { name: '打开知识库' }).isEnabled(), false);
     await form.getByRole('button', { name: '提交任务' }).click();
     await form.getByRole('button', { name: '取消' }).click();

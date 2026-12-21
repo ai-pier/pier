@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { chromium, devices, type Page } from 'playwright';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
@@ -453,7 +454,7 @@ test(
 
         // Matter row uses distinct icon and summary omits redundant "事项：" prefix
         const matterSelect = panel.getByLabel('所属事项');
-        await matterSelect.selectOption(matterId);
+        await pickPierSelectOption(page, matterSelect, matterId);
         await summary.getByText('Design System Polish', { exact: true }).waitFor();
         assert.doesNotMatch((await summary.textContent()) ?? '', /事项[：:]/);
 

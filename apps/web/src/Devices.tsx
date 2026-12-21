@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
+import { useConfirm } from './ConfirmDialog.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
   try {
@@ -20,6 +21,7 @@ function isLoopbackOrigin(value: string): boolean {
 
 export function Devices({ client, close }: { client: PierClient; close(): void }) {
   const cache = useQueryClient();
+  const confirm = useConfirm();
   const devices = useQuery({
     queryKey: ['devices'],
     queryFn: ({ signal }) => client.devices({ signal }),
@@ -275,9 +277,17 @@ export function Devices({ client, close }: { client: PierClient; close(): void }
                             <button
                               type="button"
                               disabled={revoke.isPending}
-                              onClick={() => {
-                                if (window.confirm(`确定移除设备“${d.name}”？`))
-                                  revoke.mutate(d.id);
+                              onClick={async () => {
+                                const accepted = await confirm({
+                                  title: `移除设备「${d.name}」？`,
+                                  description:
+                                    '移除后该设备将断开与当前工作区的配对连接，需要重新配对才能恢复同步。',
+                                  confirmLabel: '确认移除',
+                                  cancelLabel: '取消',
+                                  tone: 'danger',
+                                  testId: 'device-revoke-confirm-dialog',
+                                });
+                                if (accepted) revoke.mutate(d.id);
                               }}
                             >
                               移除

@@ -1,3 +1,4 @@
+@import '../../../../packages/react/src/primitives/pier-select.css';
 @import './quota.css';
 @import './quota-card.css';
 @import './usage-visualizations.css';

@@ -23,6 +23,7 @@ import {
   requiresPermissionConfirmation,
 } from '../composer/headless.ts';
 import { PierDirectoryPicker, type PierRecentDirectory } from './DirectoryPicker.tsx';
+import { PierSelect } from './PierSelect.tsx';
 import {
   formatError,
   formatRuntimeLabel,
@@ -538,13 +539,31 @@ export function PierNewSessionDialog({
           {effectiveRemoteDevices.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Device' : '目标设备'}</span>
-              <select
-                aria-label={isEn ? 'Target device' : '目标设备'}
-                data-testid="pier-new-session-device"
+              <PierSelect
+                ariaLabel={isEn ? 'Target device' : '目标设备'}
+                title={isEn ? 'Target device' : '选择目标设备'}
+                testId="pier-new-session-device"
+                locale={locale}
+                theme={theme}
                 value={deviceId}
                 disabled={submitting}
-                onChange={(e) => {
-                  const nextDevice = e.target.value;
+                options={[
+                  {
+                    value: '',
+                    label: localDeviceName
+                      ? isEn
+                        ? `Local (${localDeviceName})`
+                        : `本机（${localDeviceName}）`
+                      : isEn
+                        ? 'Local device'
+                        : '本机',
+                  },
+                  ...effectiveRemoteDevices.map((dev) => ({
+                    value: dev.id,
+                    label: dev.name,
+                  })),
+                ]}
+                onChange={(nextDevice) => {
                   setDeviceId(nextDevice);
                   const nextRecent = aggregateRecentDirs(allSessions, nextDevice);
                   setCwd(nextDevice ? (nextRecent[0]?.path ?? '') : initialCwd);
@@ -556,34 +575,27 @@ export function PierNewSessionDialog({
                   if (!providerTouched) setProviderId(nativeProviderId);
                   setRequestId(makeUuid());
                 }}
-              >
-                <option value="">
-                  {localDeviceName
-                    ? isEn
-                      ? `Local (${localDeviceName})`
-                      : `本机（${localDeviceName}）`
-                    : isEn
-                      ? 'Local device'
-                      : '本机'}
-                </option>
-                {effectiveRemoteDevices.map((dev) => (
-                  <option key={dev.id} value={dev.id}>
-                    {dev.name}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
           )}
 
           <label className="pier-field">
             <span>{isEn ? 'Runtime' : '运行时'}</span>
-            <select
-              aria-label={isEn ? 'Runtime' : '运行时'}
-              data-testid="pier-new-session-agent"
+            <PierSelect
+              ariaLabel={isEn ? 'Runtime' : '运行时'}
+              title={isEn ? 'Runtime' : '选择运行时'}
+              testId="pier-new-session-agent"
+              locale={locale}
+              theme={theme}
               value={agent}
               disabled={submitting || runtimes.length === 0}
-              onChange={(e) => {
-                setAgent(e.target.value);
+              placeholder={isEn ? 'No creatable runtimes' : '暂无可创建会话的运行时'}
+              options={runtimes.map((rt) => ({
+                value: rt.id,
+                label: formatRuntimeLabel(rt.id, rt.label),
+              }))}
+              onChange={(nextAgent) => {
+                setAgent(nextAgent);
                 setPermissionTouched(false);
                 setPermissionMode(undefined);
                 setPendingPermission(null);
@@ -592,19 +604,7 @@ export function PierNewSessionDialog({
                 if (!providerTouched) setProviderId(nativeProviderId);
                 setRequestId(makeUuid());
               }}
-            >
-              {runtimes.length === 0 ? (
-                <option value="">
-                  {isEn ? 'No creatable runtimes' : '暂无可创建会话的运行时'}
-                </option>
-              ) : (
-                runtimes.map((rt) => (
-                  <option key={rt.id} value={rt.id}>
-                    {formatRuntimeLabel(rt.id, rt.label)}
-                  </option>
-                ))
-              )}
-            </select>
+            />
           </label>
         </div>
 
@@ -628,24 +628,18 @@ export function PierNewSessionDialog({
           {compatibleProviders.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Provider' : '模型通道'}</span>
-              <select
-                aria-label={isEn ? 'Provider' : '模型通道'}
-                data-testid="pier-new-session-provider"
+              <PierSelect
+                ariaLabel={isEn ? 'Provider' : '模型通道'}
+                title={isEn ? 'Provider' : '选择模型通道'}
+                testId="pier-new-session-provider"
+                locale={locale}
+                theme={theme}
                 value={activeProviderId}
                 disabled={submitting}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  const nextProvider = compatibleProviders.find((p) => p.id === nextId);
-                  setProviderId(nextId);
-                  setProviderTouched(true);
-                  setModel(nextProvider?.mode === 'proxy' ? (nextProvider.defaultModel ?? '') : '');
-                  setEffort('');
-                  setRequestId(makeUuid());
-                }}
-              >
-                {compatibleProviders.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.mode === 'native'
+                options={compatibleProviders.map((p) => ({
+                  value: p.id,
+                  label:
+                    p.mode === 'native'
                       ? defaultCompatibleProvider
                         ? isEn
                           ? 'Native'
@@ -655,10 +649,17 @@ export function PierNewSessionDialog({
                           : '原生（默认）'
                       : p.isDefault
                         ? `${p.label}${isEn ? ' (Default)' : '（默认）'}`
-                        : p.label}
-                  </option>
-                ))}
-              </select>
+                        : p.label,
+                }))}
+                onChange={(nextId) => {
+                  const nextProvider = compatibleProviders.find((p) => p.id === nextId);
+                  setProviderId(nextId);
+                  setProviderTouched(true);
+                  setModel(nextProvider?.mode === 'proxy' ? (nextProvider.defaultModel ?? '') : '');
+                  setEffort('');
+                  setRequestId(makeUuid());
+                }}
+              />
             </label>
           )}
 
@@ -666,32 +667,36 @@ export function PierNewSessionDialog({
             <label className="pier-field">
               <span>{isEn ? 'Model' : '模型'}</span>
               {models.length > 0 ? (
-                <select
-                  aria-label={isEn ? 'Model' : '模型'}
-                  data-testid="pier-new-session-model"
+                <PierSelect
+                  ariaLabel={isEn ? 'Model' : '模型'}
+                  title={isEn ? 'Model' : '选择模型'}
+                  testId="pier-new-session-model"
+                  locale={locale}
+                  theme={theme}
                   value={model}
                   disabled={submitting || loadingOptions}
-                  onChange={(e) => {
-                    setModel(e.target.value);
+                  options={[
+                    {
+                      value: '',
+                      label: modelCatalog?.current?.model
+                        ? isEn
+                          ? `Default (${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model})`
+                          : `默认（${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model}）`
+                        : isEn
+                          ? 'Runtime default'
+                          : '沿用默认模型',
+                    },
+                    ...models.map((m) => ({
+                      value: m.id,
+                      label: m.name,
+                    })),
+                  ]}
+                  onChange={(nextModel) => {
+                    setModel(nextModel);
                     setEffort('');
                     setRequestId(makeUuid());
                   }}
-                >
-                  <option value="">
-                    {modelCatalog?.current?.model
-                      ? isEn
-                        ? `Default (${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model})`
-                        : `默认（${findReplyModel(models, modelCatalog.current.model)?.name ?? modelCatalog.current.model}）`
-                      : isEn
-                        ? 'Runtime default'
-                        : '沿用默认模型'}
-                  </option>
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
+                />
               ) : (
                 <input
                   type="text"
@@ -712,52 +717,59 @@ export function PierNewSessionDialog({
           {efforts.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Reasoning Effort' : '思考深度'}</span>
-              <select
-                aria-label={isEn ? 'Reasoning effort' : '思考深度'}
-                data-testid="pier-new-session-effort"
+              <PierSelect
+                ariaLabel={isEn ? 'Reasoning effort' : '思考深度'}
+                title={isEn ? 'Reasoning effort' : '选择思考深度'}
+                testId="pier-new-session-effort"
+                locale={locale}
+                theme={theme}
                 value={effort}
                 disabled={submitting}
-                onChange={(e) => {
-                  setEffort(e.target.value);
+                options={[
+                  { value: '', label: isEn ? 'Default' : '默认' },
+                  ...efforts.map((opt) => ({
+                    value: opt.id,
+                    label: formatEffortLabel(opt.id, locale),
+                  })),
+                ]}
+                onChange={(nextEffort) => {
+                  setEffort(nextEffort);
                   setRequestId(makeUuid());
                 }}
-              >
-                <option value="">{isEn ? 'Default' : '默认'}</option>
-                {efforts.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {formatEffortLabel(opt.id, locale)}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
           )}
 
           {allowedPermissionModes.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Permission Mode' : '权限模式'}</span>
-              <select
-                aria-label={isEn ? 'Permission mode' : '权限模式'}
-                data-testid="pier-new-session-permission"
+              <PierSelect
+                ariaLabel={isEn ? 'Permission mode' : '权限模式'}
+                title={isEn ? 'Permission mode' : '选择权限模式'}
+                testId="pier-new-session-permission"
+                locale={locale}
+                theme={theme}
                 value={effectivePermissionMode ?? ''}
                 disabled={submitting}
-                onChange={(e) => handlePermissionChange(e.target.value)}
-              >
-                <option value="">
-                  {defaultPermission
-                    ? isEn
-                      ? `Default (${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)})`
-                      : `默认（${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)}）`
-                    : isEn
-                      ? 'Runtime default'
-                      : '沿用运行时默认'}
-                </option>
-                {allowedPermissionModes.map((pm) => (
-                  <option key={pm.id} value={pm.id}>
-                    {formatPermissionLabel(pm, pm.id, locale)}
-                    {pm.requiresConfirmation ? (isEn ? ' (Elevated)' : '（高权限）') : ''}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  {
+                    value: '',
+                    label: defaultPermission
+                      ? isEn
+                        ? `Default (${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)})`
+                        : `默认（${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)}）`
+                      : isEn
+                        ? 'Runtime default'
+                        : '沿用运行时默认',
+                  },
+                  ...allowedPermissionModes.map((pm) => ({
+                    value: pm.id,
+                    label: formatPermissionLabel(pm, pm.id, locale),
+                    badge: pm.requiresConfirmation ? (isEn ? 'Elevated' : '高权限') : undefined,
+                  })),
+                ]}
+                onChange={(nextMode) => handlePermissionChange(nextMode)}
+              />
             </label>
           )}
         </div>

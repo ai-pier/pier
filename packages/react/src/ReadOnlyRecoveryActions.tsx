@@ -1,5 +1,6 @@
 import type { Agent, Detail, ProviderProfile } from '@ai-pier/core';
 import { Icon } from './sidebar/Icon.tsx';
+import { PierSelect } from './primitives/PierSelect.tsx';
 import type { PierLocale } from './primitives/shared.ts';
 
 /** Payload handed to a host when the user picks an alternative runtime. */
@@ -81,36 +82,43 @@ export function ReadOnlyRecoveryActions({
         <label className="readonly-recovery-action">
           <Icon name="gitBranch" size={14} />
           <span>{isEn ? 'Switch channel (Fork)' : '切换通道（Fork）'}</span>
-          <select
-            aria-label={isEn ? 'Switch channel (Fork)' : '切换通道（Fork）'}
-            data-testid="readonly-provider-select"
+          <PierSelect
+            ariaLabel={isEn ? 'Switch channel (Fork)' : '切换通道（Fork）'}
+            title={isEn ? 'Switch channel (Fork)' : '切换通道（Fork）'}
+            testId="readonly-provider-select"
+            variant="compact"
+            locale={locale}
             value=""
-            onChange={(event) => {
-              const target = targets.find((provider) => provider.id === event.target.value);
+            placeholder={isEn ? 'Choose channel' : '选择通道'}
+            options={targets.map((provider) => ({
+              value: provider.id,
+              label: provider.label,
+            }))}
+            onChange={(nextId) => {
+              const target = targets.find((provider) => provider.id === nextId);
               if (target) onSelectProvider(target);
             }}
-          >
-            <option value="" disabled>
-              {isEn ? 'Choose channel' : '选择通道'}
-            </option>
-            {targets.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.label}
-              </option>
-            ))}
-          </select>
+          />
         </label>
       )}
       {alternatives.length > 0 && (
         <label className="readonly-recovery-action">
           <Icon name="arrowRight" size={14} />
           <span>{isEn ? 'Switch Runtime' : '切换 Runtime'}</span>
-          <select
-            aria-label={isEn ? 'Switch Runtime' : '切换 Runtime'}
-            data-testid="readonly-runtime-select"
+          <PierSelect
+            ariaLabel={isEn ? 'Switch Runtime' : '切换 Runtime'}
+            title={isEn ? 'Switch Runtime' : '切换 Runtime'}
+            testId="readonly-runtime-select"
+            variant="compact"
+            locale={locale}
             value=""
-            onChange={(event) => {
-              const target = alternatives.find((runtime) => runtime.id === event.target.value);
+            placeholder={isEn ? 'Choose runtime' : '选择 Runtime'}
+            options={alternatives.map((runtime) => ({
+              value: runtime.id,
+              label: runtime.label,
+            }))}
+            onChange={(nextId) => {
+              const target = alternatives.find((runtime) => runtime.id === nextId);
               if (target)
                 onSwitchRuntime?.({
                   ...(detail.session.device && { deviceId: detail.session.device.id }),
@@ -119,16 +127,7 @@ export function ReadOnlyRecoveryActions({
                   permissionMode,
                 });
             }}
-          >
-            <option value="" disabled>
-              {isEn ? 'Choose runtime' : '选择 Runtime'}
-            </option>
-            {alternatives.map((runtime) => (
-              <option key={runtime.id} value={runtime.id}>
-                {runtime.label}
-              </option>
-            ))}
-          </select>
+          />
         </label>
       )}
     </div>

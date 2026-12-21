@@ -14,6 +14,7 @@ import type {
 } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 import { createCronPlugin } from '../plugins/cron/src/index.ts';
 import { createFilesPlugin } from '../plugins/files/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
@@ -297,28 +298,30 @@ async function checkHome(page: Page, mobile: boolean, name: string, matterId: st
   );
   assert.equal(layout.overflow, 'ellipsis');
   async function checkSelects(count: number) {
-    const styles = await fields.locator('select').evaluateAll((els) =>
+    const metrics = await fields.locator('[data-pier-select-trigger]').evaluateAll((els) =>
       els.map((el) => {
-        const style = getComputedStyle(el);
-        return [
-          style.appearance,
-          style.borderWidth,
-          style.backgroundColor,
-          style.textOverflow,
-          el.getBoundingClientRect().top,
-        ];
+        const valueEl = el.querySelector<HTMLElement>('.pier-select-value');
+        const valueStyle = valueEl ? getComputedStyle(valueEl) : getComputedStyle(el);
+        return {
+          role: el.getAttribute('role'),
+          textOverflow: valueStyle.textOverflow,
+          top: Math.round(el.getBoundingClientRect().top),
+        };
       }),
     );
-    assert.equal(styles.length, count);
-    for (const style of styles)
-      assert.deepEqual(style, ['none', '0px', 'rgba(0, 0, 0, 0)', 'ellipsis', styles[0][4]]);
+    assert.equal(metrics.length, count);
+    for (const item of metrics) {
+      assert.equal(item.role, 'combobox');
+      assert.equal(item.textOverflow, 'ellipsis');
+      assert.ok(Math.abs(item.top - metrics[0]!.top) <= 2, JSON.stringify(metrics));
+    }
   }
   await checkSelects(1);
-  await panel.getByLabel('所属事项').selectOption(matterId);
-  await panel.getByLabel('事项角色').selectOption('member');
+  await pickPierSelectOption(page, panel.getByLabel('所属事项'), matterId);
+  await pickPierSelectOption(page, panel.getByLabel('事项角色'), 'member');
   await checkSelects(2);
   await checkBounds(page, name + 'selected');
-  await panel.getByLabel('所属事项').selectOption('');
+  await pickPierSelectOption(page, panel.getByLabel('所属事项'), '');
   await panel.getByRole('button', { name: mobile ? '完成' : '关闭', exact: true }).click();
   await panel.waitFor({ state: 'hidden' });
   if (mobile) await waitForOverlayHistorySettled(page);

@@ -1,3 +1,4 @@
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { matterLimits, type Matter, type MatterDefaultPermissionMode } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import { formatAdvancedSummary, matterTitlePath } from './matter-create-helpers.ts';
@@ -52,35 +53,40 @@ export function MatterCreateAdvancedSection({
       <div className="matter-advanced-body">
         <label className="matter-create-field">
           <span className="matter-create-label">{isEn ? 'Parent matter' : '上级事项'}</span>
-          <select
-            aria-label={isEn ? 'Parent matter' : '上级事项'}
-            data-testid="matter-create-parent"
+          <PierSelect
+            ariaLabel={isEn ? 'Parent matter' : '上级事项'}
+            title={isEn ? 'Parent matter' : '选择上级事项'}
+            testId="matter-create-parent"
+            locale={isEn ? 'en' : 'zh'}
             value={parentId}
-            onChange={(e) => onParentChange(e.target.value)}
-          >
-            <option value="">{isEn ? 'Root matter' : '根级事项'}</option>
-            {activeMatters.map((m) => (
-              <option key={m.id} value={m.id}>
-                {matterTitlePath(matters, m)}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: '', label: isEn ? 'Root matter' : '根级事项' },
+              ...activeMatters.map((m) => ({
+                value: m.id,
+                label: matterTitlePath(matters, m),
+              })),
+            ]}
+            onChange={onParentChange}
+          />
         </label>
 
         <label className="matter-create-field">
           <span className="matter-create-label">{isEn ? 'Default permission' : '默认权限'}</span>
-          <select
-            aria-label={isEn ? 'Default permission' : '默认权限'}
-            data-testid="matter-create-permission"
+          <PierSelect
+            ariaLabel={isEn ? 'Default permission' : '默认权限'}
+            title={isEn ? 'Default permission' : '选择默认权限'}
+            testId="matter-create-permission"
+            locale={isEn ? 'en' : 'zh'}
             value={permissionMode}
-            onChange={(e) => onPermissionChange(e.target.value as MatterDefaultPermissionMode | '')}
-          >
-            <option value="">{isEn ? 'Follow default' : '跟随默认'}</option>
-            <option value="full-access">{isEn ? 'Full access' : '完全访问'}</option>
-            <option value="auto">{isEn ? 'Auto' : '自动模式'}</option>
-            <option value="ask">{isEn ? 'Ask approval' : '请求批准'}</option>
-            <option value="read-only">{isEn ? 'Read only' : '只读'}</option>
-          </select>
+            options={[
+              { value: '', label: isEn ? 'Follow default' : '跟随默认' },
+              { value: 'full-access', label: isEn ? 'Full access' : '完全访问' },
+              { value: 'auto', label: isEn ? 'Auto' : '自动模式' },
+              { value: 'ask', label: isEn ? 'Ask approval' : '请求批准' },
+              { value: 'read-only', label: isEn ? 'Read only' : '只读' },
+            ]}
+            onChange={(next) => onPermissionChange(next as MatterDefaultPermissionMode | '')}
+          />
         </label>
 
         <div className="matter-create-field">

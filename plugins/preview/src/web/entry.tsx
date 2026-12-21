@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PierSidePaneContext, PierWebPluginHost } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import {
   formatPickedElementMarkdown,
   formatSnapshotComposerMarkdown,
@@ -1175,14 +1176,15 @@ function PreviewWorkbench({ ctx, onSessionChange, commandBridge }: PreviewAppPro
         <div className="pv-row pv-row-controls">
           <div className="pv-pickers">
             {devices.length > 0 && (
-              <select
+              <PierSelect
                 className="pv-device-select"
-                data-testid="preview-device-select"
-                aria-label={isEn ? 'Target device' : '目标设备'}
+                variant="compact"
+                locale={isEn ? 'en' : 'zh'}
+                testId="preview-device-select"
+                ariaLabel={isEn ? 'Target device' : '目标设备'}
+                title={isEn ? 'Target device' : '选择目标设备'}
                 value={effectiveDeviceId}
-                onChange={(e) => void handleDeviceChange(e.target.value)}
-              >
-                {devices.map((dev) => {
+                options={devices.map((dev) => {
                   const tag = dev.local
                     ? isEn
                       ? 'Local'
@@ -1198,48 +1200,48 @@ function PreviewWorkbench({ ctx, onSessionChange, commandBridge }: PreviewAppPro
                         : isEn
                           ? 'Remote'
                           : '远端';
-                  return (
-                    <option
-                      key={dev.id}
-                      value={dev.id}
-                      disabled={!dev.online || !dev.previewSupported}
-                    >
-                      {dev.name} ({tag})
-                    </option>
-                  );
+                  return {
+                    value: dev.id,
+                    label: `${dev.name} (${tag})`,
+                    disabled: !dev.online || !dev.previewSupported,
+                  };
                 })}
-              </select>
+                onChange={(next) => void handleDeviceChange(next)}
+              />
             )}
 
             <div className="pv-target-picker">
-              <select
+              <PierSelect
                 className="pv-target-select"
-                data-testid="preview-target-select"
-                aria-label={isEn ? 'Detected dev servers' : '探测到的开发端口'}
+                variant="compact"
+                locale={isEn ? 'en' : 'zh'}
+                testId="preview-target-select"
+                ariaLabel={isEn ? 'Detected dev servers' : '探测到的开发端口'}
+                title={isEn ? 'Detected dev servers' : '选择探测到的开发端口'}
                 value={selectedTargetUrl}
-                onChange={(e) => {
-                  const val = e.target.value;
+                options={[
+                  {
+                    value: '',
+                    label: detectedTargets.length
+                      ? isEn
+                        ? `Ports (${detectedTargets.length})`
+                        : `端口 (${detectedTargets.length})`
+                      : isEn
+                        ? 'No ports'
+                        : '无端口',
+                  },
+                  ...detectedTargets.map((target) => ({
+                    value: target.url,
+                    label: `:${target.port} · ${target.label.replace(` · :${target.port}`, '')}`,
+                  })),
+                ]}
+                onChange={(val) => {
                   if (val) {
                     setAddressInput(val);
                     void openTarget(val);
                   }
                 }}
-              >
-                <option value="">
-                  {detectedTargets.length
-                    ? isEn
-                      ? `Ports (${detectedTargets.length})`
-                      : `端口 (${detectedTargets.length})`
-                    : isEn
-                      ? 'No ports'
-                      : '无端口'}
-                </option>
-                {detectedTargets.map((target) => (
-                  <option key={target.port} value={target.url}>
-                    :{target.port} · {target.label.replace(` · :${target.port}`, '')}
-                  </option>
-                ))}
-              </select>
+              />
               <button
                 type="button"
                 className="pv-icon-btn pv-icon-btn-sm"

@@ -15,6 +15,7 @@ import {
 } from '../composer/headless.ts';
 import { buildForkRequestOptions, resolveForkState, type PierForkMode } from './fork-logic.ts';
 import { ForkModeControls } from './ForkModeControls.tsx';
+import { PierSelect } from './PierSelect.tsx';
 import { useForkDialogData } from './useForkDialogData.ts';
 import {
   formatError,
@@ -321,57 +322,62 @@ export function PierForkDialog({
           <div className="pier-form-grid">
             <label className="pier-field">
               <span>{isEn ? 'Target Provider' : '目标通道'}</span>
-              <select
-                aria-label={isEn ? 'Target provider' : '目标通道'}
-                data-testid="pier-fork-provider"
+              <PierSelect
+                ariaLabel={isEn ? 'Target provider' : '目标通道'}
+                title={isEn ? 'Target provider' : '选择目标通道'}
+                testId="pier-fork-provider"
+                locale={locale}
+                theme={theme}
                 value={targetProvider.id}
                 disabled={submitting}
-                onChange={(e) => {
-                  const nextId = e.target.value;
+                options={compatibleProviders.map((p) => ({
+                  value: p.id,
+                  label:
+                    p.mode === 'native' ? (isEn ? 'Native (Default)' : '原生（默认）') : p.label,
+                }))}
+                onChange={(nextId) => {
                   const nextProv = compatibleProviders.find((p) => p.id === nextId);
                   setProviderId(nextId);
                   setModel(nextProv?.mode === 'proxy' ? (nextProv.defaultModel ?? '') : '');
                   setEffort('');
                   setRequestId(makeUuid());
                 }}
-              >
-                {compatibleProviders.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.mode === 'native' ? (isEn ? 'Native (Default)' : '原生（默认）') : p.label}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
 
             <label className="pier-field">
               <span>{isEn ? 'Target Model' : '目标模型'}</span>
               {models.length > 0 ? (
-                <select
-                  aria-label={isEn ? 'Target model' : '目标模型'}
-                  data-testid="pier-fork-model"
+                <PierSelect
+                  ariaLabel={isEn ? 'Target model' : '目标模型'}
+                  title={isEn ? 'Target model' : '选择目标模型'}
+                  testId="pier-fork-model"
+                  locale={locale}
+                  theme={theme}
                   value={model}
                   disabled={submitting}
-                  onChange={(e) => {
-                    setModel(e.target.value);
+                  options={[
+                    {
+                      value: '',
+                      label: targetProvider.defaultModel
+                        ? isEn
+                          ? `Provider default (${targetProvider.defaultModel})`
+                          : `通道默认（${targetProvider.defaultModel}）`
+                        : isEn
+                          ? 'Inherit default'
+                          : '沿用默认模型',
+                    },
+                    ...models.map((m) => ({
+                      value: m.id,
+                      label: m.name,
+                    })),
+                  ]}
+                  onChange={(nextModel) => {
+                    setModel(nextModel);
                     setEffort('');
                     setRequestId(makeUuid());
                   }}
-                >
-                  <option value="">
-                    {targetProvider.defaultModel
-                      ? isEn
-                        ? `Provider default (${targetProvider.defaultModel})`
-                        : `通道默认（${targetProvider.defaultModel}）`
-                      : isEn
-                        ? 'Inherit default'
-                        : '沿用默认模型'}
-                  </option>
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
+                />
               ) : (
                 <input
                   type="text"
@@ -394,23 +400,26 @@ export function PierForkDialog({
             {efforts.length > 0 && (
               <label className="pier-field">
                 <span>{isEn ? 'Reasoning Effort' : '思考深度'}</span>
-                <select
-                  aria-label={isEn ? 'Reasoning effort' : '思考深度'}
-                  data-testid="pier-fork-effort"
+                <PierSelect
+                  ariaLabel={isEn ? 'Reasoning effort' : '思考深度'}
+                  title={isEn ? 'Reasoning effort' : '选择思考深度'}
+                  testId="pier-fork-effort"
+                  locale={locale}
+                  theme={theme}
                   value={effort}
                   disabled={submitting}
-                  onChange={(e) => {
-                    setEffort(e.target.value);
+                  options={[
+                    { value: '', label: isEn ? 'Default' : '默认' },
+                    ...efforts.map((opt) => ({
+                      value: opt.id,
+                      label: formatEffortLabel(opt.id, locale),
+                    })),
+                  ]}
+                  onChange={(nextEffort) => {
+                    setEffort(nextEffort);
                     setRequestId(makeUuid());
                   }}
-                >
-                  <option value="">{isEn ? 'Default' : '默认'}</option>
-                  {efforts.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {formatEffortLabel(opt.id, locale)}
-                    </option>
-                  ))}
-                </select>
+                />
               </label>
             )}
 
@@ -425,26 +434,32 @@ export function PierForkDialog({
                       ? 'Permission Mode'
                       : '权限模式'}
                 </span>
-                <select
-                  aria-label={isEn ? 'Permission mode' : '权限模式'}
-                  data-testid="pier-fork-permission"
-                  data-locked={isReadOnlyFork ? 'true' : undefined}
+                <PierSelect
+                  ariaLabel={isEn ? 'Permission mode' : '权限模式'}
+                  title={isEn ? 'Permission mode' : '选择权限模式'}
+                  testId="pier-fork-permission"
+                  locked={isReadOnlyFork}
+                  locale={locale}
+                  theme={theme}
                   value={activePermissionValue}
                   disabled={submitting || isReadOnlyFork}
-                  onChange={(e) => handlePermissionChange(e.target.value)}
-                >
-                  {!isReadOnlyFork && (
-                    <option value="">
-                      {isEn ? 'Inherit source session permission' : '沿用原会话权限'}
-                    </option>
-                  )}
-                  {displayedPermissionModes.map((pm) => (
-                    <option key={pm.id} value={pm.id}>
-                      {formatPermissionLabel(pm, pm.id, locale)}
-                      {pm.requiresConfirmation ? (isEn ? ' (Elevated)' : '（高权限）') : ''}
-                    </option>
-                  ))}
-                </select>
+                  options={[
+                    ...(!isReadOnlyFork
+                      ? [
+                          {
+                            value: '',
+                            label: isEn ? 'Inherit source session permission' : '沿用原会话权限',
+                          },
+                        ]
+                      : []),
+                    ...displayedPermissionModes.map((pm) => ({
+                      value: pm.id,
+                      label: formatPermissionLabel(pm, pm.id, locale),
+                      badge: pm.requiresConfirmation ? (isEn ? 'Elevated' : '高权限') : undefined,
+                    })),
+                  ]}
+                  onChange={(nextMode) => handlePermissionChange(nextMode)}
+                />
               </label>
             )}
           </div>

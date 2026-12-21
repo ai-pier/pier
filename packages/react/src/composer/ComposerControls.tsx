@@ -8,6 +8,7 @@ import {
   type SessionMention,
 } from '@ai-pier/core';
 import { ImageLightbox, type ImageLightboxItem } from '../ImageLightbox.tsx';
+import { PierSelect } from '../primitives/PierSelect.tsx';
 import { formatFileSize, type PierLocale } from '../primitives/shared.ts';
 import {
   formatEffortLabel,
@@ -404,35 +405,38 @@ export function ComposerReplyControlsDrawer({
             <label className="pier-field">
               <span>{isEn ? 'Model' : '模型'}</span>
               {canSelectModel ? (
-                <select
-                  aria-label={isEn ? 'Model' : '选择模型'}
-                  data-testid="pier-embed-model-select"
+                <PierSelect
+                  ariaLabel={isEn ? 'Model' : '选择模型'}
+                  title={isEn ? 'Model' : '选择模型'}
+                  testId="pier-embed-model-select"
+                  locale={locale}
                   value={value.model ?? ''}
                   disabled={disabled}
-                  onChange={(e) => {
-                    const nextModel = e.target.value || undefined;
+                  options={[
+                    {
+                      value: '',
+                      label: nativeModelId
+                        ? isEn
+                          ? `Session default (${findReplyModel(models, nativeModelId)?.name ?? nativeModelId})`
+                          : `沿用会话默认（${findReplyModel(models, nativeModelId)?.name ?? nativeModelId}）`
+                        : isEn
+                          ? 'Session default'
+                          : '沿用会话默认',
+                    },
+                    ...models.map((m) => ({
+                      value: m.id,
+                      label: m.name,
+                    })),
+                  ]}
+                  onChange={(nextRaw) => {
+                    const nextModel = nextRaw || undefined;
                     onChange({
                       ...value,
                       model: nextModel,
                       effort: undefined,
                     });
                   }}
-                >
-                  <option value="">
-                    {nativeModelId
-                      ? isEn
-                        ? `Session default (${findReplyModel(models, nativeModelId)?.name ?? nativeModelId})`
-                        : `沿用会话默认（${findReplyModel(models, nativeModelId)?.name ?? nativeModelId}）`
-                      : isEn
-                        ? 'Session default'
-                        : '沿用会话默认'}
-                  </option>
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
+                />
               ) : (
                 <span className="pier-field-static">
                   {isEn ? 'Managed by native runtime' : '由原生客户端管理'}
@@ -444,62 +448,68 @@ export function ComposerReplyControlsDrawer({
           {canSelectEffort && activeModel && activeModel.efforts.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Reasoning Effort' : '思考深度'}</span>
-              <select
-                aria-label={isEn ? 'Reasoning effort' : '思考深度'}
-                data-testid="pier-embed-effort-select"
+              <PierSelect
+                ariaLabel={isEn ? 'Reasoning effort' : '思考深度'}
+                title={isEn ? 'Reasoning effort' : '选择思考深度'}
+                testId="pier-embed-effort-select"
+                locale={locale}
                 value={value.effort ?? ''}
                 disabled={disabled}
-                onChange={(e) =>
+                options={[
+                  {
+                    value: '',
+                    label: activeModel.defaultEffort
+                      ? isEn
+                        ? `Default (${formatEffortLabel(activeModel.defaultEffort, locale)})`
+                        : `默认（${formatEffortLabel(activeModel.defaultEffort, locale)}）`
+                      : isEn
+                        ? 'Default'
+                        : '默认',
+                  },
+                  ...activeModel.efforts.map((opt) => ({
+                    value: opt.id,
+                    label: formatEffortLabel(opt.id, locale),
+                  })),
+                ]}
+                onChange={(nextEffort) =>
                   onChange({
                     ...value,
-                    effort: e.target.value || undefined,
+                    effort: nextEffort || undefined,
                   })
                 }
-              >
-                <option value="">
-                  {activeModel.defaultEffort
-                    ? isEn
-                      ? `Default (${formatEffortLabel(activeModel.defaultEffort, locale)})`
-                      : `默认（${formatEffortLabel(activeModel.defaultEffort, locale)}）`
-                    : isEn
-                      ? 'Default'
-                      : '默认'}
-                </option>
-                {activeModel.efforts.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {formatEffortLabel(opt.id, locale)}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
           )}
 
           {permissionModes.length > 0 && (
             <label className="pier-field">
               <span>{isEn ? 'Permission Mode' : '权限模式'}</span>
-              <select
-                aria-label={isEn ? 'Permission mode' : '权限模式'}
-                data-testid="pier-embed-permission-select"
+              <PierSelect
+                ariaLabel={isEn ? 'Permission mode' : '权限模式'}
+                title={isEn ? 'Permission mode' : '选择权限模式'}
+                testId="pier-embed-permission-select"
+                locale={locale}
                 value={value.permissionMode ?? ''}
                 disabled={disabled}
-                onChange={(e) => handlePermissionSelect(e.target.value)}
-              >
-                <option value="">
-                  {defaultPermission
-                    ? isEn
-                      ? `Inherit (${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)})`
-                      : `沿用默认（${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)}）`
-                    : isEn
-                      ? 'Inherit session default'
-                      : '沿用会话默认'}
-                </option>
-                {permissionModes.map((pm) => (
-                  <option key={pm.id} value={pm.id}>
-                    {formatPermissionLabel(pm, pm.id, locale)}
-                    {pm.requiresConfirmation ? (isEn ? ' (Elevated)' : '（高权限）') : ''}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  {
+                    value: '',
+                    label: defaultPermission
+                      ? isEn
+                        ? `Inherit (${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)})`
+                        : `沿用默认（${formatPermissionLabel(defaultPermission, defaultPermission.id, locale)}）`
+                      : isEn
+                        ? 'Inherit session default'
+                        : '沿用会话默认',
+                  },
+                  ...permissionModes.map((pm) => ({
+                    value: pm.id,
+                    label: formatPermissionLabel(pm, pm.id, locale),
+                    badge: pm.requiresConfirmation ? (isEn ? 'Elevated' : '高权限') : undefined,
+                  })),
+                ]}
+                onChange={(nextMode) => handlePermissionSelect(nextMode)}
+              />
             </label>
           )}
         </div>

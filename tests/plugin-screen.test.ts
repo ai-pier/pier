@@ -10,6 +10,7 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 import { PierError, type Adapter, type NativeSession } from '../packages/core/src/index.ts';
 import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
 import { createPierHub, type HubAuthPolicy } from '../packages/hub/src/index.ts';
@@ -2136,7 +2137,11 @@ export default {
     }
 
     // 6. Test VNC Auth (password) flow in UI: select authPort target, submit 'pier-vnc', verify render & zero storage persistence!
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${authPort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${authPort}`,
+    );
     await page.waitForSelector('[data-testid="screen-auth-form"]');
     await page.fill('[data-testid="screen-auth-input"]', 'pier-vnc');
     await page.click('[data-testid="screen-auth-submit"]');
@@ -2162,7 +2167,11 @@ export default {
     assert.equal(leakedPassword, false, 'VNC password MUST NEVER be persisted in browser storage');
 
     // 6b. Test RFB 003.003 None in real browser -> negotiates RFB 003.003, skips SecurityResult, renders exact pixels!
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33NonePort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${rfb33NonePort}`,
+    );
     await waitFor(
       async () =>
         (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
@@ -2180,7 +2189,11 @@ export default {
     );
 
     // 6c. Test RFB 003.003 VNC Auth: wrong password -> bilingual error banner (no auto-retry!) -> Reconnect + valid password!
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33AuthPort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${rfb33AuthPort}`,
+    );
     await page.waitForSelector('[data-testid="screen-auth-form"]');
     await page.fill('[data-testid="screen-auth-input"]', 'wrong-pw');
     await page.click('[data-testid="screen-auth-submit"]');
@@ -2208,7 +2221,11 @@ export default {
     assert.equal(rfb33Auth.lastClientVersion, 'RFB 003.003');
 
     // 6d. Test RFB 003.007 None in real browser -> negotiates RFB 003.007, skips SecurityResult, renders exact pixels!
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb37NonePort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${rfb37NonePort}`,
+    );
     await waitFor(
       async () =>
         (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===
@@ -2252,7 +2269,11 @@ export default {
     };
 
     // 6e. Test RFB 003.003 "Too many security failures" -> centered bilingual Alert Banner, zero bare red text, zero auto-retry!
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33LockedPort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${rfb33LockedPort}`,
+    );
     await page.waitForSelector(
       '[data-testid="screen-error"][data-error-kind="too_many_security_failures"]',
     );
@@ -2300,7 +2321,11 @@ export default {
     await page.setViewportSize({ width: 390, height: 844 });
     await delay(200);
     await page.waitForSelector('[data-testid="screen-target-select"]');
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33LockedPort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${rfb33LockedPort}`,
+    );
     await page.waitForSelector(
       '[data-testid="screen-error"][data-error-kind="too_many_security_failures"]',
     );
@@ -2318,7 +2343,11 @@ export default {
     await page.setViewportSize({ width: 390, height: 844 });
     await delay(200);
     await page.waitForSelector('[data-testid="screen-target-select"]');
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${rfb33LockedPort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${rfb33LockedPort}`,
+    );
     await page.waitForSelector(
       '[data-testid="screen-error"][data-error-kind="too_many_security_failures"]',
     );
@@ -2333,7 +2362,11 @@ export default {
     await delay(150);
 
     // Switch back to primary colorful 320x200 desktop for Mobile 390px visual checks
-    await page.selectOption('[data-testid="screen-target-select"]', `127.0.0.1:${primaryPort}`);
+    await pickPierSelectOption(
+      page,
+      page.getByTestId('screen-target-select'),
+      `127.0.0.1:${primaryPort}`,
+    );
     await waitFor(
       async () =>
         (await page.getAttribute('[data-testid="pier-screen-pane"]', 'data-screen-status')) ===

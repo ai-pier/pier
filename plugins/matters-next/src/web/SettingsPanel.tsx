@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { findReplyModel } from '@ai-pier/core';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { formatError, type DispatchMode, type MatterSettings, type ReplyModels } from './api.ts';
 import type { MattersWebStore } from './store.ts';
 
@@ -474,50 +475,72 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
 
             const renderModelControl = () => {
               const testId = `mn-profile-${item.key}-model`;
+              const loc = isEn ? 'en' : 'zh';
               if (!draft.agent) {
                 return (
-                  <select
+                  <PierSelect
                     id={modelFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Model' : '模型'}
+                    title={isEn ? 'Model' : '选择模型'}
                     value={draft.model}
                     disabled={!draft.model}
-                    onChange={(e) => handleModelChange(e.target.value)}
-                  >
-                    <option value="">{isEn ? 'Inherit lead' : '随主控继承'}</option>
-                    {draft.model && (
-                      <option value={draft.model}>
-                        {draft.model}
-                        {isEn ? ' (saved)' : '（当前配置）'}
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      { value: '', label: isEn ? 'Inherit lead' : '随主控继承' },
+                      ...(draft.model
+                        ? [
+                            {
+                              value: draft.model,
+                              label: `${draft.model}${isEn ? ' (saved)' : '（当前配置）'}`,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    onChange={handleModelChange}
+                  />
                 );
               }
               if (catalogLoading) {
                 return (
-                  <select id={modelFieldId} data-testid={testId} value={draft.model} disabled>
-                    {draft.model && <option value={draft.model}>{draft.model}</option>}
-                    <option value="">{isEn ? 'Loading models…' : '正在读取模型…'}</option>
-                  </select>
+                  <PierSelect
+                    id={modelFieldId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Model' : '模型'}
+                    title={isEn ? 'Model' : '选择模型'}
+                    value={draft.model}
+                    disabled
+                    options={[
+                      ...(draft.model ? [{ value: draft.model, label: draft.model }] : []),
+                      { value: '', label: isEn ? 'Loading models…' : '正在读取模型…' },
+                    ]}
+                  />
                 );
               }
               if (modelManaged) {
                 return (
-                  <select
+                  <PierSelect
                     id={modelFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Model' : '模型'}
+                    title={isEn ? 'Model' : '选择模型'}
                     value={draft.model}
                     disabled={!draft.model}
-                    onChange={(e) => updateProfile({ model: e.target.value })}
-                  >
-                    <option value="">{isEn ? 'Managed by runtime' : '由原生客户端管理'}</option>
-                    {draft.model && (
-                      <option value={draft.model}>
-                        {draft.model}
-                        {isEn ? ' (saved)' : '（当前配置）'}
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      { value: '', label: isEn ? 'Managed by runtime' : '由原生客户端管理' },
+                      ...(draft.model
+                        ? [
+                            {
+                              value: draft.model,
+                              label: `${draft.model}${isEn ? ' (saved)' : '（当前配置）'}`,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    onChange={(next) => updateProfile({ model: next })}
+                  />
                 );
               }
               if (isCustomModel) {
@@ -540,31 +563,38 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
                     ? findReplyModel(catalog.models, draft.model)
                     : undefined;
                 return (
-                  <select
+                  <PierSelect
                     id={modelFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Model' : '模型'}
+                    title={isEn ? 'Model' : '选择模型'}
                     value={draft.model}
-                    onChange={(e) => handleModelChange(e.target.value)}
-                  >
-                    <option value="">{defaultInheritLabel}</option>
-                    {catalog.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name || m.id}
-                      </option>
-                    ))}
-                    {draft.model && !draftModelInList && (
-                      <option value={draft.model}>
-                        {aliasMatch
-                          ? `${aliasMatch.name || aliasMatch.id} (${draft.model})`
-                          : isEn
-                            ? `${draft.model} (custom)`
-                            : `${draft.model}（自定义）`}
-                      </option>
-                    )}
-                    <option value={CUSTOM_MODEL_SENTINEL}>
-                      {isEn ? 'Custom model ID…' : '其他模型（手动输入）…'}
-                    </option>
-                  </select>
+                    options={[
+                      { value: '', label: defaultInheritLabel },
+                      ...catalog.models.map((m) => ({
+                        value: m.id,
+                        label: m.name || m.id,
+                      })),
+                      ...(draft.model && !draftModelInList
+                        ? [
+                            {
+                              value: draft.model,
+                              label: aliasMatch
+                                ? `${aliasMatch.name || aliasMatch.id} (${draft.model})`
+                                : isEn
+                                  ? `${draft.model} (custom)`
+                                  : `${draft.model}（自定义）`,
+                            },
+                          ]
+                        : []),
+                      {
+                        value: CUSTOM_MODEL_SENTINEL,
+                        label: isEn ? 'Custom model ID…' : '其他模型（手动输入）…',
+                      },
+                    ]}
+                    onChange={handleModelChange}
+                  />
                 );
               }
               return (
@@ -581,52 +611,74 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
 
             const renderEffortControl = () => {
               const testId = `mn-profile-${item.key}-effort`;
+              const loc = isEn ? 'en' : 'zh';
               if (!draft.agent) {
                 return (
-                  <select
+                  <PierSelect
                     id={effortFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Effort' : '思考深度'}
+                    title={isEn ? 'Effort' : '选择思考深度'}
                     value={draft.effort}
                     disabled={!draft.effort}
-                    onChange={(e) => updateProfile({ effort: e.target.value })}
-                  >
-                    <option value="">{isEn ? 'Inherit lead' : '随主控继承'}</option>
-                    {draft.effort && (
-                      <option value={draft.effort}>
-                        {formatEffort(draft.effort, isEn)}
-                        {isEn ? ' (saved)' : '（当前配置）'}
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      { value: '', label: isEn ? 'Inherit lead' : '随主控继承' },
+                      ...(draft.effort
+                        ? [
+                            {
+                              value: draft.effort,
+                              label: `${formatEffort(draft.effort, isEn)}${isEn ? ' (saved)' : '（当前配置）'}`,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    onChange={(next) => updateProfile({ effort: next })}
+                  />
                 );
               }
               if (catalogLoading) {
                 return (
-                  <select id={effortFieldId} data-testid={testId} value={draft.effort} disabled>
-                    {draft.effort && (
-                      <option value={draft.effort}>{formatEffort(draft.effort, isEn)}</option>
-                    )}
-                    <option value="">{isEn ? 'Waiting for models…' : '等待模型列表…'}</option>
-                  </select>
+                  <PierSelect
+                    id={effortFieldId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Effort' : '思考深度'}
+                    title={isEn ? 'Effort' : '选择思考深度'}
+                    value={draft.effort}
+                    disabled
+                    options={[
+                      ...(draft.effort
+                        ? [{ value: draft.effort, label: formatEffort(draft.effort, isEn) }]
+                        : []),
+                      { value: '', label: isEn ? 'Waiting for models…' : '等待模型列表…' },
+                    ]}
+                  />
                 );
               }
               if (effortManaged) {
                 return (
-                  <select
+                  <PierSelect
                     id={effortFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Effort' : '思考深度'}
+                    title={isEn ? 'Effort' : '选择思考深度'}
                     value={draft.effort}
                     disabled={!draft.effort}
-                    onChange={(e) => updateProfile({ effort: e.target.value })}
-                  >
-                    <option value="">{isEn ? 'Managed by runtime' : '由原生客户端管理'}</option>
-                    {draft.effort && (
-                      <option value={draft.effort}>
-                        {formatEffort(draft.effort, isEn)}
-                        {isEn ? ' (saved)' : '（当前配置）'}
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      { value: '', label: isEn ? 'Managed by runtime' : '由原生客户端管理' },
+                      ...(draft.effort
+                        ? [
+                            {
+                              value: draft.effort,
+                              label: `${formatEffort(draft.effort, isEn)}${isEn ? ' (saved)' : '（当前配置）'}`,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    onChange={(next) => updateProfile({ effort: next })}
+                  />
                 );
               }
               if (transientFallback || isCustomModel) {
@@ -643,21 +695,27 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
               }
               if (catalog && !modelManaged && !draft.model) {
                 return (
-                  <select
+                  <PierSelect
                     id={effortFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Effort' : '思考深度'}
+                    title={isEn ? 'Effort' : '选择思考深度'}
                     value={draft.effort}
                     disabled={!draft.effort}
-                    onChange={(e) => updateProfile({ effort: e.target.value })}
-                  >
-                    <option value="">{isEn ? 'Select a model first' : '先选择模型'}</option>
-                    {draft.effort && (
-                      <option value={draft.effort}>
-                        {formatEffort(draft.effort, isEn)}
-                        {isEn ? ' (saved)' : '（当前配置）'}
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      { value: '', label: isEn ? 'Select a model first' : '先选择模型' },
+                      ...(draft.effort
+                        ? [
+                            {
+                              value: draft.effort,
+                              label: `${formatEffort(draft.effort, isEn)}${isEn ? ' (saved)' : '（当前配置）'}`,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    onChange={(next) => updateProfile({ effort: next })}
+                  />
                 );
               }
               if (catalog && draft.model && !selectedModel) {
@@ -674,43 +732,54 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
               }
               if (!selectedModel || selectedModel.efforts.length === 0) {
                 return (
-                  <select
+                  <PierSelect
                     id={effortFieldId}
-                    data-testid={testId}
+                    testId={testId}
+                    locale={loc}
+                    ariaLabel={isEn ? 'Effort' : '思考深度'}
+                    title={isEn ? 'Effort' : '选择思考深度'}
                     value={draft.effort}
                     disabled={!draft.effort}
-                    onChange={(e) => updateProfile({ effort: e.target.value })}
-                  >
-                    <option value="">{isEn ? 'Not supported by model' : '该模型不支持调整'}</option>
-                    {draft.effort && (
-                      <option value={draft.effort}>
-                        {formatEffort(draft.effort, isEn)}
-                        {isEn ? ' (unsupported)' : '（当前模型不支持）'}
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      { value: '', label: isEn ? 'Not supported by model' : '该模型不支持调整' },
+                      ...(draft.effort
+                        ? [
+                            {
+                              value: draft.effort,
+                              label: `${formatEffort(draft.effort, isEn)}${isEn ? ' (unsupported)' : '（当前模型不支持）'}`,
+                            },
+                          ]
+                        : []),
+                    ]}
+                    onChange={(next) => updateProfile({ effort: next })}
+                  />
                 );
               }
               return (
-                <select
+                <PierSelect
                   id={effortFieldId}
-                  data-testid={testId}
+                  testId={testId}
+                  locale={loc}
+                  ariaLabel={isEn ? 'Effort' : '思考深度'}
+                  title={isEn ? 'Effort' : '选择思考深度'}
                   value={draft.effort}
-                  onChange={(e) => updateProfile({ effort: e.target.value })}
-                >
-                  <option value="">{defaultInheritLabel}</option>
-                  {selectedModel.efforts.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {formatEffort(opt.id, isEn)}
-                    </option>
-                  ))}
-                  {draft.effort && !draftEffortInList && (
-                    <option value={draft.effort}>
-                      {formatEffort(draft.effort, isEn)}
-                      {isEn ? ' (not in list)' : '（未在列表中）'}
-                    </option>
-                  )}
-                </select>
+                  options={[
+                    { value: '', label: defaultInheritLabel },
+                    ...selectedModel.efforts.map((opt) => ({
+                      value: opt.id,
+                      label: formatEffort(opt.id, isEn),
+                    })),
+                    ...(draft.effort && !draftEffortInList
+                      ? [
+                          {
+                            value: draft.effort,
+                            label: `${formatEffort(draft.effort, isEn)}${isEn ? ' (not in list)' : '（未在列表中）'}`,
+                          },
+                        ]
+                      : []),
+                  ]}
+                  onChange={(next) => updateProfile({ effort: next })}
+                />
               );
             };
 
@@ -745,21 +814,24 @@ export function PluginSettingsSlot({ store, isEn }: { store: MattersWebStore; is
                 <div className="mn-profile-fields">
                   <label className="mn-field">
                     <span>{isEn ? 'Runtime' : '运行时'}</span>
-                    <select
-                      data-testid={`mn-profile-${item.key}-agent`}
+                    <PierSelect
+                      ariaLabel={isEn ? 'Runtime' : '运行时'}
+                      title={isEn ? 'Runtime' : '选择运行时'}
+                      testId={`mn-profile-${item.key}-agent`}
+                      locale={isEn ? 'en' : 'zh'}
                       value={draft.agent}
-                      onChange={(e) => handleAgentChange(e.target.value)}
-                    >
-                      <option value="">{isEn ? 'Inherit lead' : '继承主控'}</option>
-                      {creatableRuntimes.map((rt) => (
-                        <option key={rt.id} value={rt.id}>
-                          {rt.label}
-                        </option>
-                      ))}
-                      {draft.agent && !creatableIds.has(draft.agent) && (
-                        <option value={draft.agent}>{fallbackRuntimeLabel}</option>
-                      )}
-                    </select>
+                      options={[
+                        { value: '', label: isEn ? 'Inherit lead' : '继承主控' },
+                        ...creatableRuntimes.map((rt) => ({
+                          value: rt.id,
+                          label: rt.label,
+                        })),
+                        ...(draft.agent && !creatableIds.has(draft.agent)
+                          ? [{ value: draft.agent, label: fallbackRuntimeLabel }]
+                          : []),
+                      ]}
+                      onChange={handleAgentChange}
+                    />
                   </label>
                   <span className="mn-cascade-arrow" aria-hidden="true">
                     ›

@@ -6,6 +6,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
+import {
+  listPierSelectOptions,
+  pickPierSelectOption,
+  readPierSelectValue,
+} from './helpers/pier-select.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import type {
   Adapter,
@@ -416,14 +421,14 @@ test(
       await page.goto(`${ctx.baseUrl}/#session=${encodeURIComponent(ctx.waitingPublicId)}`);
       const select = page.getByTestId('live-permission-select');
       await select.waitFor();
-      await select.selectOption('full-access');
+      await pickPierSelectOption(page, select, 'full-access');
       await dialog.waitFor();
       await dialog.getByTestId('permission-confirm-dialog-cancel').click();
       await dialog.waitFor({ state: 'detached' });
       assert.deepEqual(ctx.liveModeCalls, []);
-      assert.equal(await select.inputValue(), 'read-only');
+      assert.equal(await readPierSelectValue(select), 'read-only');
 
-      await select.selectOption('full-access');
+      await pickPierSelectOption(page, select, 'full-access');
       await dialog.waitFor();
       await dialog.getByTestId('permission-confirm-dialog-confirm').click();
       await dialog.waitFor({ state: 'detached' });
@@ -457,9 +462,9 @@ test(
       await page.goto(`${ctx.baseUrl}/#session=${encodeURIComponent(ctx.lockedWaitPublicId)}`);
       const lockedSelect = page.getByTestId('live-permission-select');
       await lockedSelect.waitFor();
-      const lockedOptions = await lockedSelect
-        .locator('option:not([disabled])')
-        .evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value));
+      const lockedOptions = (await listPierSelectOptions(page, lockedSelect))
+        .filter((opt) => !opt.disabled)
+        .map((opt) => opt.value);
       assert.deepEqual(lockedOptions, ['read-only']);
 
       assert.deepEqual(nativeDialogs, []);

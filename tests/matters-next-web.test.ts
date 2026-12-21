@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium, type Locator } from 'playwright';
+import { pickPierSelectOption, readPierSelectValue } from './helpers/pier-select.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
@@ -683,7 +684,7 @@ test(
     await drawer.waitFor();
     await drawer.getByTestId('mn-choice-coordinator').waitFor();
     await drawer.getByTestId('mn-choice-worker').click();
-    assert.equal(await drawer.getByTestId('mn-supervisor-select').inputValue(), leadId);
+    assert.equal(await readPierSelectValue(drawer.getByTestId('mn-supervisor-select')), leadId);
     await drawer.getByTestId('mn-start-session-btn').click();
     await drawer.waitFor({ state: 'detached' });
 
@@ -952,44 +953,44 @@ test(
     assert.equal(await reviewEffort.isDisabled(), true);
 
     // Select Codex -> model dropdown populates, effort stays disabled until a model is picked
-    await reviewAgent.selectOption('codex');
+    await pickPierSelectOption(page, reviewAgent, 'codex');
     await page.waitForFunction(
       () =>
-        !document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-review-model"]')
+        !document.querySelector<HTMLButtonElement>('[data-testid="mn-profile-review-model"]')
           ?.disabled,
     );
     assert.equal(await reviewEffort.isDisabled(), true);
 
     // Select gpt-5-codex -> effort enables with low/medium/high/xhigh
-    await reviewModel.selectOption('gpt-5-codex');
+    await pickPierSelectOption(page, reviewModel, 'gpt-5-codex');
     assert.equal(await reviewEffort.isDisabled(), false);
-    await reviewEffort.selectOption('xhigh');
-    assert.equal(await reviewEffort.inputValue(), 'xhigh');
+    await pickPierSelectOption(page, reviewEffort, 'xhigh');
+    assert.equal(await readPierSelectValue(reviewEffort), 'xhigh');
 
     // Switching to gpt-5-mini clears unsupported effort ('xhigh')
-    await reviewModel.selectOption('gpt-5-mini');
-    assert.equal(await reviewEffort.inputValue(), '');
+    await pickPierSelectOption(page, reviewModel, 'gpt-5-mini');
+    assert.equal(await readPierSelectValue(reviewEffort), '');
 
     // Picking a shared effort ('medium') preserves it when switching back to gpt-5-codex
-    await reviewEffort.selectOption('medium');
-    await reviewModel.selectOption('gpt-5-codex');
-    assert.equal(await reviewEffort.inputValue(), 'medium');
-    await reviewEffort.selectOption('high');
+    await pickPierSelectOption(page, reviewEffort, 'medium');
+    await pickPierSelectOption(page, reviewModel, 'gpt-5-codex');
+    assert.equal(await readPierSelectValue(reviewEffort), 'medium');
+    await pickPierSelectOption(page, reviewEffort, 'high');
 
     // Plan mode -> Claude Code: distinct models & haiku disables effort, opus enables max
     const planAgent = panel.getByTestId('mn-profile-plan-agent');
     const planModel = panel.getByTestId('mn-profile-plan-model');
     const planEffort = panel.getByTestId('mn-profile-plan-effort');
-    await planAgent.selectOption('claude');
+    await pickPierSelectOption(page, planAgent, 'claude');
     await page.waitForFunction(() => {
-      const el = document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-plan-model"]');
-      return Boolean(el && !el.disabled && el.options.length > 2);
+      const el = document.querySelector<HTMLButtonElement>('[data-testid="mn-profile-plan-model"]');
+      return Boolean(el && el.getAttribute('role') === 'combobox' && !el.disabled);
     });
-    await planModel.selectOption('claude-haiku');
+    await pickPierSelectOption(page, planModel, 'claude-haiku');
     assert.equal(await planEffort.isDisabled(), true);
-    await planModel.selectOption('claude-opus');
+    await pickPierSelectOption(page, planModel, 'claude-opus');
     assert.equal(await planEffort.isDisabled(), false);
-    await planEffort.selectOption('max');
+    await pickPierSelectOption(page, planEffort, 'max');
 
     // Work mode:
     // (a) Select Codex -> reuses cached catalog (no second fetch)
@@ -1000,38 +1001,38 @@ test(
     const workModel = panel.getByTestId('mn-profile-work-model');
     const workEffort = panel.getByTestId('mn-profile-work-effort');
     const callsBeforeShared = codexCatalogCalls;
-    await workAgent.selectOption('codex');
+    await pickPierSelectOption(page, workAgent, 'codex');
     assert.equal(await workModel.isDisabled(), false);
     assert.equal(codexCatalogCalls, callsBeforeShared, 'reuses cached codex model catalog');
 
-    await workAgent.selectOption('acp-custom');
+    await pickPierSelectOption(page, workAgent, 'acp-custom');
     await panel.getByTestId('mn-profile-work-hint').waitFor();
-    assert.equal(await workModel.evaluate((el) => el.tagName), 'SELECT');
+    assert.equal(await workModel.getAttribute('role'), 'combobox');
     assert.equal(await workModel.isDisabled(), true);
     assert.equal(await workEffort.isDisabled(), true);
     assert.equal(await panel.getByTestId('mn-profile-work-retry').count(), 0);
 
-    await workAgent.selectOption('flaky-rt');
+    await pickPierSelectOption(page, workAgent, 'flaky-rt');
     await panel.getByTestId('mn-profile-work-retry').waitFor();
     assert.equal(await workModel.evaluate((el) => el.tagName), 'INPUT');
     await panel.getByTestId('mn-profile-work-retry').click();
     await page.waitForFunction(() => {
-      const el = document.querySelector('[data-testid="mn-profile-work-model"]');
-      return el?.tagName === 'SELECT' && !(el as HTMLSelectElement).disabled;
+      const el = document.querySelector<HTMLButtonElement>('[data-testid="mn-profile-work-model"]');
+      return el?.getAttribute('role') === 'combobox' && !el.disabled;
     });
-    await workModel.selectOption('flaky-pro');
+    await pickPierSelectOption(page, workModel, 'flaky-pro');
     assert.equal(await workEffort.isDisabled(), false);
 
     // Custom/proxy model ID entry on a runtime that returns native models
-    await workAgent.selectOption('codex');
-    await workModel.selectOption('__custom_model__');
+    await pickPierSelectOption(page, workAgent, 'codex');
+    await pickPierSelectOption(page, workModel, '__custom_model__');
     assert.equal(await workModel.evaluate((el) => el.tagName), 'INPUT');
     await workModel.fill('proxy-gpt-5.4');
     await workEffort.fill('xhigh');
     // Switching back to the dropdown preserves the custom value as a visible option
     await panel.getByTestId('mn-profile-work-use-list').click();
-    assert.equal(await workModel.evaluate((el) => el.tagName), 'SELECT');
-    assert.equal(await workModel.inputValue(), 'proxy-gpt-5.4');
+    assert.equal(await workModel.getAttribute('role'), 'combobox');
+    assert.equal(await readPierSelectValue(workModel), 'proxy-gpt-5.4');
 
     await panel.getByTestId('mn-settings-save').click();
     await panel.getByTestId('mn-settings-saved').waitFor();
@@ -1044,11 +1045,11 @@ test(
       .click();
     await panel.waitFor();
     await page.waitForFunction(() => {
-      const w = document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-work-model"]');
-      const m = document.querySelector<HTMLSelectElement>(
+      const w = document.querySelector<HTMLButtonElement>('[data-testid="mn-profile-work-model"]');
+      const m = document.querySelector<HTMLButtonElement>(
         '[data-testid="mn-profile-review-model"]',
       );
-      const p = document.querySelector<HTMLSelectElement>('[data-testid="mn-profile-plan-model"]');
+      const p = document.querySelector<HTMLButtonElement>('[data-testid="mn-profile-plan-model"]');
       return Boolean(w && !w.disabled && m && !m.disabled && p && !p.disabled);
     });
     assert.equal(
@@ -1059,15 +1060,24 @@ test(
       await panel.locator('input[name="mn-granularity"][value="requirement"]').isChecked(),
       true,
     );
-    assert.equal(await panel.getByTestId('mn-profile-work-agent').inputValue(), 'codex');
-    assert.equal(await panel.getByTestId('mn-profile-work-model').inputValue(), 'proxy-gpt-5.4');
+    assert.equal(await readPierSelectValue(panel.getByTestId('mn-profile-work-agent')), 'codex');
+    assert.equal(
+      await readPierSelectValue(panel.getByTestId('mn-profile-work-model')),
+      'proxy-gpt-5.4',
+    );
     assert.equal(await panel.getByTestId('mn-profile-work-effort').inputValue(), 'xhigh');
-    assert.equal(await panel.getByTestId('mn-profile-review-agent').inputValue(), 'codex');
-    assert.equal(await panel.getByTestId('mn-profile-review-model').inputValue(), 'gpt-5-codex');
-    assert.equal(await panel.getByTestId('mn-profile-review-effort').inputValue(), 'high');
-    assert.equal(await panel.getByTestId('mn-profile-plan-agent').inputValue(), 'claude');
-    assert.equal(await panel.getByTestId('mn-profile-plan-model').inputValue(), 'claude-opus');
-    assert.equal(await panel.getByTestId('mn-profile-plan-effort').inputValue(), 'max');
+    assert.equal(await readPierSelectValue(panel.getByTestId('mn-profile-review-agent')), 'codex');
+    assert.equal(
+      await readPierSelectValue(panel.getByTestId('mn-profile-review-model')),
+      'gpt-5-codex',
+    );
+    assert.equal(await readPierSelectValue(panel.getByTestId('mn-profile-review-effort')), 'high');
+    assert.equal(await readPierSelectValue(panel.getByTestId('mn-profile-plan-agent')), 'claude');
+    assert.equal(
+      await readPierSelectValue(panel.getByTestId('mn-profile-plan-model')),
+      'claude-opus',
+    );
+    assert.equal(await readPierSelectValue(panel.getByTestId('mn-profile-plan-effort')), 'max');
 
     // Verify true dark mode (via workspace theme switch) & 390px mobile layout produce zero overflow
     await page.getByRole('button', { name: '切换到深色模式' }).click();
@@ -1277,9 +1287,9 @@ test(
     await page.getByTestId('mn-header-new-chat').click();
     await drawer.waitFor();
     const supSelect = drawer.getByTestId('mn-supervisor-select');
-    assert.equal(await supSelect.inputValue(), leadAId);
-    await supSelect.selectOption(leadBId);
-    assert.equal(await supSelect.inputValue(), leadBId);
+    assert.equal(await readPierSelectValue(supSelect), leadAId);
+    await pickPierSelectOption(page, supSelect, leadBId);
+    assert.equal(await readPierSelectValue(supSelect), leadBId);
     await drawer.getByTestId('mn-start-session-btn').click();
     await home.waitFor();
     assert.match(
@@ -1330,7 +1340,11 @@ test(
     assert.equal((await firstGoal.jsonValue()).value, '提交回归报告', 'first visible goal');
     await firstGoal.dispose();
     await goalEnvPanel.getByTestId('mn-home-scope-pill').click();
-    await goalEnvPanel.getByTestId('mn-home-scope-popover').locator('select').selectOption(leadBId);
+    await pickPierSelectOption(
+      page,
+      goalEnvPanel.getByTestId('mn-home-scope-lead-select'),
+      leadBId,
+    );
     await closeEnvPanel(home);
     const delegatedCreateRes = page.waitForResponse(
       (res) => res.request().method() === 'POST' && res.url().endsWith('/api/sessions') && res.ok(),

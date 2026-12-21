@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { PierClient } from '@ai-pier/sdk';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { MattersClient } from '../client.ts';
 import {
   matterLimits,
@@ -435,20 +436,22 @@ export function PierMatterPanel({
             </label>
             <label className="pmp-field">
               <span>{isEn ? 'Parent Matter (optional)' : '上级事项（可选）'}</span>
-              <select
+              <PierSelect
                 className="pmp-select"
-                aria-label={isEn ? 'Parent matter' : '上级事项'}
+                ariaLabel={isEn ? 'Parent matter' : '上级事项'}
+                title={isEn ? 'Parent matter' : '选择上级事项'}
+                locale={locale}
                 value={newParentId}
                 disabled={creating}
-                onChange={(e) => setNewParentId(e.target.value)}
-              >
-                <option value="">{isEn ? 'Top-level matter' : '作为顶级事项'}</option>
-                {orderedMatters.map(({ matter, depth }) => (
-                  <option key={matter.id} value={matter.id}>
-                    {`${'· '.repeat(depth)}${matter.title}`}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: isEn ? 'Top-level matter' : '作为顶级事项' },
+                  ...orderedMatters.map(({ matter, depth }) => ({
+                    value: matter.id,
+                    label: `${'· '.repeat(depth)}${matter.title}`,
+                  })),
+                ]}
+                onChange={setNewParentId}
+              />
             </label>
           </div>
           <label className="pmp-field">
@@ -465,21 +468,25 @@ export function PierMatterPanel({
             />
           </label>
           <div className="pmp-create-footer">
-            <select
+            <PierSelect
               className="pmp-select pmp-perm-select"
-              aria-label={isEn ? 'Default permission policy' : '默认权限策略'}
+              ariaLabel={isEn ? 'Default permission policy' : '默认权限策略'}
+              title={isEn ? 'Default permission policy' : '选择默认权限策略'}
+              locale={locale}
               value={newPerm}
               disabled={creating}
-              onChange={(e) => setNewPerm(e.target.value as MatterDefaultPermissionMode | '')}
-            >
-              <option value="">
-                {isEn ? 'Default permission: Follow runtime' : '默认权限：跟随主控/运行时'}
-              </option>
-              <option value="ask">{isEn ? 'Ask approval' : '请求批准'}</option>
-              <option value="auto">{isEn ? 'Auto mode' : '自动模式'}</option>
-              <option value="full-access">{isEn ? 'Full access' : '完全访问'}</option>
-              <option value="read-only">{isEn ? 'Read only' : '只读'}</option>
-            </select>
+              options={[
+                {
+                  value: '',
+                  label: isEn ? 'Default permission: Follow runtime' : '默认权限：跟随主控/运行时',
+                },
+                { value: 'ask', label: isEn ? 'Ask approval' : '请求批准' },
+                { value: 'auto', label: isEn ? 'Auto mode' : '自动模式' },
+                { value: 'full-access', label: isEn ? 'Full access' : '完全访问' },
+                { value: 'read-only', label: isEn ? 'Read only' : '只读' },
+              ]}
+              onChange={(next) => setNewPerm(next as MatterDefaultPermissionMode | '')}
+            />
             <button
               type="submit"
               className="pmp-btn is-primary"
@@ -506,19 +513,20 @@ export function PierMatterPanel({
             <label className="pmp-switcher-label" htmlFor="pmp-matter-select">
               {isEn ? 'Active Matter' : '切换事项'}
             </label>
-            <select
+            <PierSelect
               id="pmp-matter-select"
               className="pmp-select"
-              data-testid="pier-matter-select"
+              ariaLabel={isEn ? 'Active Matter' : '切换事项'}
+              title={isEn ? 'Active Matter' : '切换事项'}
+              testId="pier-matter-select"
+              locale={locale}
               value={activeMatterId}
-              onChange={(e) => selectMatter(e.target.value)}
-            >
-              {orderedMatters.map(({ matter, depth }) => (
-                <option key={matter.id} value={matter.id}>
-                  {`${'— '.repeat(depth)}${matter.title}`}
-                </option>
-              ))}
-            </select>
+              options={orderedMatters.map(({ matter, depth }) => ({
+                value: matter.id,
+                label: `${'— '.repeat(depth)}${matter.title}`,
+              }))}
+              onChange={selectMatter}
+            />
           </div>
 
           {detail && (

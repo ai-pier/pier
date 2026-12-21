@@ -8,68 +8,20 @@
 }
 
 .launch-matter-select {
-  position: relative;
   display: flex;
   align-items: center;
   flex: 1 1 156px;
   min-width: 0;
-  height: 34px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  transition:
-    background 120ms ease,
-    border-color 120ms ease;
 }
 
-.launch-matter-select + .launch-matter-select {
+.launch-matter-select.is-role {
   flex: 0 0 auto;
 }
 
-.launch-matter-select:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.launch-matter-select:focus-within {
-  background: var(--bg-canvas);
-  border-color: var(--ink-primary);
-}
-
-.launch-matter-select svg {
-  position: absolute;
-  right: 10px;
-  pointer-events: none;
-  color: var(--ink-muted);
-}
-
-.launch-matter-select svg:first-child {
-  left: 10px;
-  right: auto;
-}
-
-.launch-matter-select select {
-  appearance: none;
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  padding: 0 28px 0 11px;
-  border: 0;
-  border-radius: inherit;
-  background: transparent;
-  color: var(--ink-primary);
+.launch-matter-select .launch-matter-select-trigger {
+  min-height: 34px;
+  border-radius: var(--radius-md);
   font-size: 12.5px;
-  text-overflow: ellipsis;
-  cursor: pointer;
-}
-
-.launch-matter-select svg + select {
-  padding-left: 31px;
-}
-
-.launch-matter-select option {
-  background: var(--bg-elevated);
-  color: var(--ink-primary);
 }
 
 .launch-matter-hint {
@@ -81,7 +33,8 @@
 }
 
 @media (max-width: 760px) {
-  .launch-matter-select {
-    height: 40px;
+  .launch-matter-select .launch-matter-select-trigger {
+    min-height: 40px;
+    font-size: 14px;
   }
 }

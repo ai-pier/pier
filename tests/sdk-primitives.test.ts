@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
+import { pickPierSelectOption, readPierSelectValue } from './helpers/pier-select.ts';
 import {
   PierError,
   type Activity,
@@ -827,18 +828,26 @@ test(
 
     // Open Reply Controls, change model, attempt elevated permission -> cancel guard (must NOT escalate!) -> confirm guard
     await embed.getByTestId('pier-embed-controls-toggle').click();
-    await embed.getByTestId('pier-embed-model-select').selectOption('gpt-5.2-pro');
-    await embed.getByTestId('pier-embed-permission-select').selectOption('full-access');
+    await pickPierSelectOption(page, embed.getByTestId('pier-embed-model-select'), 'gpt-5.2-pro');
+    await pickPierSelectOption(
+      page,
+      embed.getByTestId('pier-embed-permission-select'),
+      'full-access',
+    );
     await embed.getByTestId('pier-permission-guard').waitFor();
     await embed.getByTestId('pier-permission-guard-cancel').click();
     await embed.getByTestId('pier-permission-guard').waitFor({ state: 'detached' });
-    assert.equal(await embed.getByTestId('pier-embed-permission-select').inputValue(), '');
+    assert.equal(await readPierSelectValue(embed.getByTestId('pier-embed-permission-select')), '');
 
     // Confirm elevated permission explicitly
-    await embed.getByTestId('pier-embed-permission-select').selectOption('full-access');
+    await pickPierSelectOption(
+      page,
+      embed.getByTestId('pier-embed-permission-select'),
+      'full-access',
+    );
     await embed.getByTestId('pier-permission-guard-confirm').click();
     assert.equal(
-      await embed.getByTestId('pier-embed-permission-select').inputValue(),
+      await readPierSelectValue(embed.getByTestId('pier-embed-permission-select')),
       'full-access',
     );
 
@@ -897,7 +906,7 @@ test(
 
     // 1f. PierForkDialog: fork to proxy provider
     const forkDialog = page.locator('[data-pier-primitive="fork-dialog"]');
-    await forkDialog.getByTestId('pier-fork-provider').selectOption('gateway-alpha');
+    await pickPierSelectOption(page, forkDialog.getByTestId('pier-fork-provider'), 'gateway-alpha');
     await forkDialog.getByTestId('pier-fork-prompt').fill('Continue on Gateway Alpha');
     await forkDialog.getByTestId('pier-fork-submit').click();
     await log.filter({ hasText: /^forked:/ }).waitFor();

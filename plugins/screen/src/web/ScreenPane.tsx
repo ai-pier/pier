@@ -10,6 +10,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import type { PierSidePaneContext } from '@ai-pier/core/plugin';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type {
   LoopbackHost,
   ScreenTarget,
@@ -929,35 +930,40 @@ export function ScreenPane({ ctx, wsUrlFor }: ScreenPaneProps) {
 
       {/* Row 2: Endpoint selector + Connect / Disconnect + Rescan */}
       <div className="pier-screen-subbar">
-        <select
+        <PierSelect
           className="pier-screen-select"
-          aria-label={copy.endpointLabel}
-          data-testid="screen-target-select"
+          variant="compact"
+          ariaLabel={copy.endpointLabel}
+          title={copy.endpointLabel}
+          testId="screen-target-select"
           value={selectedTargetKey || CUSTOM_TARGET_KEY}
           disabled={!ctx.sessionId || loadingTargets}
-          onChange={(ev) => handleTargetChange(ev.target.value)}
-        >
-          {targets.map((target) => (
-            <option key={target.id} value={target.id}>
-              {target.display
+          options={[
+            ...targets.map((target) => ({
+              value: target.id,
+              label: target.display
                 ? `Display ${target.display} (:${target.port})`
-                : `${target.host === '::1' ? '[::1]' : target.host}:${target.port}`}
-            </option>
-          ))}
-          <option value={CUSTOM_TARGET_KEY}>{copy.customEndpoint}</option>
-        </select>
+                : `${target.host === '::1' ? '[::1]' : target.host}:${target.port}`,
+            })),
+            { value: CUSTOM_TARGET_KEY, label: copy.customEndpoint },
+          ]}
+          onChange={handleTargetChange}
+        />
 
         {selectedTargetKey === CUSTOM_TARGET_KEY && (
           <div className="pier-screen-custom">
-            <select
+            <PierSelect
               className="pier-screen-host-select"
-              aria-label="Loopback host"
+              variant="compact"
+              ariaLabel="Loopback host"
+              title="Loopback host"
               value={customHost}
-              onChange={(ev) => setCustomHost(ev.target.value as LoopbackHost)}
-            >
-              <option value="127.0.0.1">127.0.0.1</option>
-              <option value="::1">::1</option>
-            </select>
+              options={[
+                { value: '127.0.0.1', label: '127.0.0.1' },
+                { value: '::1', label: '::1' },
+              ]}
+              onChange={(next) => setCustomHost(next as LoopbackHost)}
+            />
             <input
               type="number"
               min={1}

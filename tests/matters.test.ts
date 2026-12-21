@@ -10,6 +10,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
+import {
+  listPierSelectOptions,
+  pickPierSelectOption,
+  readPierSelectValue,
+} from './helpers/pier-select.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -1777,7 +1782,7 @@ test(
     await page.locator('[data-testid="thread-matter-badge"]').click();
     await page.waitForSelector('[data-testid="matter-drawer"]');
     await page.getByRole('button', { name: '编辑', exact: true }).click();
-    await page.getByLabel('默认权限').selectOption('full-access');
+    await pickPierSelectOption(page, page.getByLabel('默认权限'), 'full-access');
     await page.getByRole('button', { name: '保存修改' }).click();
     await page.locator('.matter-meta-pills').getByText('默认权限：完全访问').waitFor();
     assert.equal(
@@ -1801,7 +1806,7 @@ test(
     assert.equal(await summary.evaluate((node) => node === document.activeElement), true);
     assert.equal(await summary.inputValue(), 'Reviewed UI');
     await row.getByLabel('会话标签').fill('Web,layout');
-    await row.getByLabel('工作状态').selectOption('done');
+    await pickPierSelectOption(page, row.getByLabel('工作状态'), 'done');
     await row.getByRole('button', { name: '保存备注' }).click();
     await row.getByText('已索引', { exact: true }).waitFor();
     await row.getByText('layout', { exact: true }).waitFor();
@@ -1845,7 +1850,7 @@ test(
       .first()
       .boundingBox();
     const matterRowSelectBox = await page
-      .locator('[data-testid="new-session-matter-row"] select')
+      .locator('[data-testid="new-session-matter-row"] [data-pier-select-trigger]')
       .first()
       .boundingBox();
     assert.ok(
@@ -1854,12 +1859,14 @@ test(
         Math.abs(matterRowIconBox.y - matterRowSelectBox.y) < 12,
       'NewSession matter icon and select must align on the same horizontal row',
     );
-    assert.equal(await page.getByLabel('所属事项', { exact: true }).inputValue(), sub.id);
-    assert.equal(await page.getByLabel('事项角色').inputValue(), 'coordinator');
-    await page.getByLabel('事项角色').selectOption('member');
+    assert.equal(await readPierSelectValue(page.getByLabel('所属事项', { exact: true })), sub.id);
+    assert.equal(await readPierSelectValue(page.getByLabel('事项角色')), 'coordinator');
+    await pickPierSelectOption(page, page.getByLabel('事项角色'), 'member');
     await page.waitForFunction(
       () =>
-        document.querySelector<HTMLSelectElement>('[aria-label="事项角色"]')?.value === 'member',
+        document
+          .querySelector<HTMLElement>('[aria-label="事项角色"][role="combobox"]')
+          ?.getAttribute('data-value') === 'member',
     );
   },
 );
@@ -5527,7 +5534,7 @@ test(
     const promptBox = drawer.getByTestId('matter-bootstrap-prompt');
     await promptBox.fill('拆解三条并行线并立即开始推进验收');
     await drawer.getByTestId('matter-bootstrap-env').waitFor();
-    assert.equal(await drawer.getByTestId('matter-bootstrap-agent').inputValue(), 'codex');
+    assert.equal(await readPierSelectValue(drawer.getByTestId('matter-bootstrap-agent')), 'codex');
     assert.equal(await drawer.getByTestId('matter-bootstrap-cwd').inputValue(), dir);
     assert.match(
       (await drawer.getByTestId('matter-create-submit').textContent()) ?? '',
@@ -6104,8 +6111,8 @@ test(
     const w7Row = drawer.locator('li.matter-member-item', { hasText: 'Retro Worker Seven' });
     const leadPicker = w7Row.getByTestId('matter-member-lead-picker');
     await leadPicker.waitFor();
-    assert.equal(await leadPicker.locator('option').count(), 2);
-    await leadPicker.selectOption(sid(w5.nativeId));
+    assert.equal((await listPierSelectOptions(page, leadPicker)).length, 2);
+    await pickPierSelectOption(page, leadPicker, sid(w5.nativeId));
     await w7Row.getByTestId('matter-member-bind').click();
     await w7Row.getByTestId('matter-member-bound').waitFor();
     ws = await matters.mattersWorkspace();
@@ -6147,7 +6154,7 @@ test(
     await guideC.waitFor();
     const guidePicker = guideC.getByTestId('matter-bind-all-lead-picker');
     await guidePicker.waitFor();
-    await guidePicker.selectOption(sid(w8.nativeId));
+    await pickPierSelectOption(page, guidePicker, sid(w8.nativeId));
     await guideC.getByTestId('matter-bind-all').click();
     await drawer.getByTestId('matter-bind-notice').waitFor();
     await waitFor(async () => (await drawer.getByTestId('matter-member-bound').count()) >= 1);
