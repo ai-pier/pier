@@ -370,12 +370,15 @@ test(
     assert.equal(fixture.sent.length, sentBeforeSecret);
     await cronBar.locator('.pier-assist-input').fill('');
 
+    const hubDraftKey = (id: string) =>
+      `ai-pier.draft.acct:${encodeURIComponent(`${hub.hubId}/admin:admin`)}:${id}`;
+
     // P1-06: Existing unconfirmed draft (requestId + failedSend) on target coordinator is protected fail-closed!
     const existingReqId = 'req-unconfirmed-protected-1234';
     await page.evaluate(
-      ({ sid, reqId }) => {
+      ({ key, reqId }) => {
         localStorage.setItem(
-          `ai-pier.draft.${sid}`,
+          key,
           JSON.stringify({
             text: '待核对的原消息',
             requestId: reqId,
@@ -388,7 +391,7 @@ test(
           }),
         );
       },
-      { sid: matterLeadId, reqId: existingReqId },
+      { key: hubDraftKey(matterLeadId), reqId: existingReqId },
     );
     await cronBar.locator('.pier-assist-input').fill('每天晚上 8 点检查构建');
     await cronBar.locator('.pier-assist-submit').click();
@@ -399,16 +402,16 @@ test(
     );
     // Input must remain intact and target session's unconfirmed requestId must NOT be wiped!
     assert.equal(await cronBar.locator('.pier-assist-input').inputValue(), '每天晚上 8 点检查构建');
-    const preservedDraft = await page.evaluate((sid) => {
-      const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+    const preservedDraft = await page.evaluate((key) => {
+      const raw = localStorage.getItem(key);
       return raw ? JSON.parse(raw) : null;
-    }, matterLeadId);
+    }, hubDraftKey(matterLeadId));
     assert.equal(preservedDraft?.requestId, existingReqId);
     assert.equal(preservedDraft?.failedSend?.code, 'delivery_unknown');
     assert.equal(preservedDraft?.text, '待核对的原消息');
 
     // Clear the seeded unconfirmed draft before testing delivery_unknown retention and preset routing.
-    await page.evaluate((sid) => localStorage.removeItem(`ai-pier.draft.${sid}`), matterLeadId);
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
 
     // P1-05: Direct send hitting 502/delivery_unknown retains original requestId + failedSend (never plain draft).
     allowSimulated502 = true;
@@ -424,10 +427,10 @@ test(
     );
     await cronBar.getByRole('button', { name: '帮我梳理当前定时任务' }).click();
     await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
-    const recoveredDraft = await page.evaluate((sid) => {
-      const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+    const recoveredDraft = await page.evaluate((key) => {
+      const raw = localStorage.getItem(key);
       return raw ? JSON.parse(raw) : null;
-    }, matterLeadId);
+    }, hubDraftKey(matterLeadId));
     assert.ok(
       typeof recoveredDraft?.requestId === 'string' && recoveredDraft.requestId.length >= 16,
       `delivery_unknown must preserve original requestId in persisted draft (${JSON.stringify(recoveredDraft)})`,
@@ -437,7 +440,7 @@ test(
     // Wait briefly so native composer recovery lookup finishes under allowSimulated502.
     await page.waitForTimeout(150);
     await page.unroute(`**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`);
-    await page.evaluate((sid) => localStorage.removeItem(`ai-pier.draft.${sid}`), matterLeadId);
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
     allowSimulated502 = false;
     assert.ok(
       simulatedOperationLookups.includes(recoveredDraft.requestId),
@@ -457,23 +460,23 @@ test(
       async (route) => {
         interceptedSendCount += 1;
         // Verify placeholder requestId was already persisted before network I/O settled!
-        const inFlightDraft = await page.evaluate((sid) => {
-          const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+        const inFlightDraft = await page.evaluate((key) => {
+          const raw = localStorage.getItem(key);
           return raw ? JSON.parse(raw) : null;
-        }, matterLeadId);
+        }, hubDraftKey(matterLeadId));
         assert.ok(
           typeof inFlightDraft?.requestId === 'string' && inFlightDraft.requestId.length >= 16,
           'Expected persistent requestId placeholder before api.send settles',
         );
         // Simulate another browser tab overwriting the draft with a new user message + requestId mid-flight.
         await page.evaluate(
-          ({ sid, reqId }) => {
+          ({ key, reqId }) => {
             localStorage.setItem(
-              `ai-pier.draft.${sid}`,
+              key,
               JSON.stringify({ text: '另一标签页正在编辑的新草稿', requestId: reqId }),
             );
           },
-          { sid: matterLeadId, reqId: otherTabReqId },
+          { key: hubDraftKey(matterLeadId), reqId: otherTabReqId },
         );
         await route.continue();
       },
@@ -485,14 +488,14 @@ test(
     await page.getByTestId('reply-input').waitFor({ state: 'visible', timeout: 10_000 });
     await page.waitForTimeout(150);
     assert.equal(interceptedSendCount, 1);
-    const draftAfterRace = await page.evaluate((sid) => {
-      const raw = localStorage.getItem(`ai-pier.draft.${sid}`);
+    const draftAfterRace = await page.evaluate((key) => {
+      const raw = localStorage.getItem(key);
       return raw ? JSON.parse(raw) : null;
-    }, matterLeadId);
+    }, hubDraftKey(matterLeadId));
     assert.equal(draftAfterRace?.requestId, otherTabReqId);
     assert.equal(draftAfterRace?.text, '另一标签页正在编辑的新草稿');
     await page.unroute(`**/api/sessions/${encodeURIComponent(matterLeadId)}/messages`);
-    await page.evaluate((sid) => localStorage.removeItem(`ai-pier.draft.${sid}`), matterLeadId);
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
     allowSimulated502 = false;
 
     // P1-08: Stale localStorage pointing to Matter A must NOT hijack URL deep-link to Matter B's coordinator!
@@ -525,7 +528,7 @@ test(
     assert.match(cronDraft, /当前状态：/);
     assert.equal(await isEditorFocused(page, 'reply-input'), true);
 
-    await page.evaluate((id) => localStorage.removeItem(`ai-pier.draft.${id}`), matterBLeadId);
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterBLeadId));
 
     // 3. Settings page at Mobile 390x844 Light -> verify compact PierAssistBar + honest P2-06 preset + capture screenshot
     await page.setViewportSize({ width: 390, height: 844 });
@@ -580,7 +583,7 @@ test(
     assert.ok(page.url().includes(encodeURIComponent(matterLeadId)));
     const notifyDraft = await readEditorText(page, 'reply-input');
     assert.match(notifyDraft, /pier notify config set/);
-    await page.evaluate((id) => localStorage.removeItem(`ai-pier.draft.${id}`), matterLeadId);
+    await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey(matterLeadId));
 
     // 5. Sync settings panel at Desktop 1280x860 Dark -> screenshot, P2-08 collapse preserves editor draft,
     // and P1-09 pausing device clears active plan!
