@@ -6,16 +6,30 @@ import type {
   PierCoordinatorAssistResult,
   PierWebPluginHost,
 } from '@ai-pier/core/plugin';
+import { resolveWorkspaceAccess } from '@ai-pier/react';
 import {
+  ADMIN_ONLY_COORDINATOR_CAPABILITIES,
+  canDirectSendForTier,
+  detectSensitiveSecretInRequest,
   formatCoordinatorAssistPrompt,
   isSessionIdleForDirectSend,
+  PierClientError,
   resolveCoordinatorSession,
   sessionDisplayTitle,
   type PierClient,
+  type PierWorkspace,
 } from '@ai-pier/sdk';
-import { appendComposerDraft, composerFocusEvent } from '../composer-draft.ts';
-import { loadDraft } from '../environment.ts';
+import {
+  appendComposerDraft,
+  combineDraftText,
+  hasUnconfirmedComposerSend,
+  requestComposerFocus,
+  writeComposerDraft,
+} from '../composer-draft.ts';
+import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from '../composer-failed-send.ts';
+import { loadDraft, type Draft } from '../environment.ts';
 import { Icon } from '../Icon.tsx';
+import { draftKey, pendingCreation } from '../new-session-draft.ts';
 import { pierKeys } from '../pier-cache.ts';
 import type { WorkspaceLifecycle } from '../SessionThreadPane.tsx';
 
@@ -25,14 +39,62 @@ export interface CoordinatorAssistNotice {
   message: string;
 }
 
+export interface CoordinatorOpenNewSessionOptions {
+  pluginData?: Record<string, unknown>;
+  titleHint?: string;
+  initialText?: string;
+  enableMcp?: boolean;
+  sourceSessionId?: string;
+  deviceId?: string;
+  loadFromHomeDraft?: boolean;
+}
+
 const TOAST_DURATION_MS = 5500;
+
+function isLoopbackHost(): boolean {
+  if (typeof location === 'undefined') return true;
+  const host = location.hostname;
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+}
+
+function isEmptyDraft(draft: Draft): boolean {
+  return (
+    draft.text.trim().length === 0 &&
+    (draft.images?.length ?? 0) === 0 &&
+    (draft.mentions?.length ?? 0) === 0 &&
+    !draft.settings &&
+    !draft.requestId &&
+    !draft.failedSend
+  );
+}
+
+function isUncertainSendError(error: unknown): boolean {
+  if (error instanceof PierClientError) {
+    if (error.code === DELIVERY_UNKNOWN_CODE) return true;
+    if (
+      error.status === 0 ||
+      error.status === 408 ||
+      error.status === 502 ||
+      error.status === 503 ||
+      error.status === 504
+    ) {
+      return true;
+    }
+    if (error.status >= 400 && error.status < 500) return false;
+    return error.status >= 500;
+  }
+  return true;
+}
 
 export function useCoordinatorAssist({
   api,
   cache,
   lifecycle,
   sessions,
+  catalogLoaded = true,
   selectedSessionId,
+  demo = false,
+  workspaceInfo,
   locale,
   isEn,
   closeOverlays,
@@ -43,12 +105,17 @@ export function useCoordinatorAssist({
   cache: QueryClient;
   lifecycle: WorkspaceLifecycle;
   sessions: readonly Session[];
+  catalogLoaded?: boolean;
   selectedSessionId?: string;
+  demo?: boolean;
+  workspaceInfo?: Pick<PierWorkspace, 'id' | 'name' | 'role'>;
   locale: 'zh' | 'en';
   isEn: boolean;
   closeOverlays(): void;
   selectSession(sessionId: string): void;
-  openNewSession: PierWebPluginHost['openNewSession'];
+  openNewSession: (
+    opts?: Parameters<PierWebPluginHost['openNewSession']>[0] & CoordinatorOpenNewSessionOptions,
+  ) => void;
 }) {
   const [notice, setNotice] = useState<CoordinatorAssistNotice | null>(null);
   const seqRef = useRef(0);
@@ -81,14 +148,7 @@ export function useCoordinatorAssist({
   const canDirectSendToSession = useCallback(
     async (session: Session): Promise<boolean> => {
       if (!isSessionIdleForDirectSend(session)) return false;
-      const existingDraft = loadDraft(session.id);
-      if (
-        existingDraft.text.trim().length > 0 ||
-        (existingDraft.images?.length ?? 0) > 0 ||
-        Boolean(existingDraft.requestId)
-      ) {
-        return false;
-      }
+      if (!isEmptyDraft(loadDraft(session.id))) return false;
       const cachedDetail = cache.getQueryData<Detail>(
         lifecycle.detailOptions(session.id, {
           recentTurns: historyLimits.recentTurns,
@@ -113,45 +173,186 @@ export function useCoordinatorAssist({
       request: PierCoordinatorAssistRequest,
       context: {
         resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): readonly string[];
+        filterCoordinatorCandidate?: (session: Session) => boolean;
       },
     ): Promise<PierCoordinatorAssistResult> => {
-      const promptText = formatCoordinatorAssistPrompt(request, { locale });
+      const trimmedIntent = request.intent.trim();
+      if (!trimmedIntent) return { outcome: 'cancelled' };
+
+      // 1. Hard-block secrets across ALL request fields before touching resolvers, drafts, overlays, or network.
+      if (detectSensitiveSecretInRequest({ ...request, intent: trimmedIntent }).matched) {
+        return { outcome: 'cancelled', reason: 'secret-blocked' };
+      }
+
+      // 2. Host locks delivery before invoking any plugin resolver.
+      const requestedDelivery: 'draft' | 'send-if-ready' =
+        request.delivery === 'send-if-ready' ? 'send-if-ready' : 'draft';
+
+      // 3. Avoid misclassifying an uninitialized or failed catalog fetch as 0-session cold start.
+      if (!catalogLoaded && sessions.length === 0) {
+        showNotice(
+          'info',
+          isEn
+            ? 'Session catalog is not ready yet — please try again in a moment.'
+            : '正在加载会话列表，请稍后再试。',
+        );
+        return { outcome: 'cancelled', reason: 'catalog-loading' };
+      }
+
+      // 4. Multi-tenant / non-admin guardrails.
+      const access = await resolveWorkspaceAccess(api);
+      if (!access.isAdmin && ADMIN_ONLY_COORDINATOR_CAPABILITIES.has(request.capability)) {
+        showNotice(
+          'info',
+          isEn
+            ? 'Only workspace administrators can run this configuration action.'
+            : '仅工作区管理员可执行此配置操作。',
+        );
+        return { outcome: 'cancelled', reason: 'restricted' };
+      }
+
+      const effectiveWorkspace = workspaceInfo ?? cache.getQueryData<PierWorkspace>(['devices']);
+      const isLocalSingleMachineAdmin =
+        access.isAdmin && isLoopbackHost() && effectiveWorkspace?.role !== 'node';
+      const targetLabel =
+        request.targetScope === 'hub-local'
+          ? effectiveWorkspace?.name
+            ? `${effectiveWorkspace.name} (Hub)`
+            : isEn
+              ? 'Hub local host'
+              : 'Hub 本机'
+          : effectiveWorkspace?.name || undefined;
+
+      const promptText = formatCoordinatorAssistPrompt(
+        { ...request, intent: trimmedIntent },
+        { locale, targetLabel },
+      );
       if (!promptText) return { outcome: 'cancelled' };
+
+      // Re-scan the assembled final prompt so secrets cannot slip through composed context.
+      if (
+        detectSensitiveSecretInRequest({ ...request, intent: trimmedIntent }, promptText).matched
+      ) {
+        return { outcome: 'cancelled', reason: 'secret-blocked' };
+      }
+
+      const candidateFilters = context.filterCoordinatorCandidate
+        ? [context.filterCoordinatorCandidate]
+        : undefined;
 
       const resolved = resolveCoordinatorSession({
         sessions,
         selectedSessionId,
         targetSessionId: request.targetSessionId,
-        resolverCandidates: context.resolveCoordinatorCandidates(request),
+        targetScope: request.targetScope,
+        resolverCandidates: request.targetSessionId?.trim()
+          ? []
+          : context.resolveCoordinatorCandidates(request),
+        candidateFilters,
       });
 
-      closeOverlays();
-
       if (resolved.kind === 'cold-start') {
+        const homeDraftId = demo ? 'home-composer.demo' : 'home-composer';
+        const pendingKey = demo ? draftKey + '.demo' : draftKey;
+        const existingHome = loadDraft(homeDraftId);
+        if (existingHome.failedSend || pendingCreation(pendingKey)) {
+          showNotice(
+            'info',
+            isEn
+              ? 'Your new-session composer has an unconfirmed send pending. Please resolve it first.'
+              : '新建会话草稿中有未确认的发送记录，请先处理当前消息后再试。',
+          );
+          return { outcome: 'cancelled', reason: 'composer-has-unconfirmed-send' };
+        }
+
+        // Preserve ANY existing home draft — including pure-image or mention-only drafts —
+        // without ever discarding the user's IndexedDB attachments.
+        const hasExistingHomeDraft =
+          existingHome.text.trim().length > 0 ||
+          (existingHome.images?.length ?? 0) > 0 ||
+          (existingHome.mentions?.length ?? 0) > 0;
+        writeComposerDraft(
+          homeDraftId,
+          hasExistingHomeDraft
+            ? {
+                ...existingHome,
+                text: combineDraftText(existingHome.text, promptText),
+              }
+            : { text: promptText },
+        );
+
         openNewSession({
           enableMcp: true,
           ...(request.title?.trim() ? { titleHint: request.title.trim() } : {}),
-          initialText: promptText,
+          ...(request.targetScope === 'hub-local' ? { deviceId: '' } : {}),
+          loadFromHomeDraft: true,
         });
+        closeOverlays();
+        showNotice(
+          'info',
+          request.targetScope === 'hub-local'
+            ? isEn
+              ? 'No eligible Hub-local session yet. Opened a Hub-local coordinator chat with your request prefilled — press Send to start.'
+              : '当前 Hub 本机暂无合格会话，已为你打开锁定 Hub 本机的新主控对话并预填需求，确认后点发送即可开始。'
+            : isEn
+              ? 'No active session yet. Opened a new coordinator chat with your request prefilled — press Send to start.'
+              : '尚未创建会话，已为你打开支持主控的新对话并预填需求，确认后点发送即可开始。',
+        );
+        return { outcome: 'opened-new-session', delivery: 'draft' };
+      }
+
+      const { session, tier } = resolved;
+      const sessionTitle = sessionDisplayTitle(session);
+
+      // 5. Fail closed if the target composer holds an unconfirmed/recovering message.
+      if (hasUnconfirmedComposerSend(session.id)) {
         showNotice(
           'info',
           isEn
-            ? 'No active session yet. Opened a new coordinator chat with your request prefilled — press Send to start.'
-            : '尚未创建会话，已为你打开支持主控的新对话并预填需求，确认后点发送即可开始。',
+            ? `Coordinator “${sessionTitle}” has an unconfirmed message pending verification. Please handle it first.`
+            : `目标主控「${sessionTitle}」有未确认投递的消息，请先处理当前消息后再试。`,
         );
-        return { outcome: 'opened-new-session' };
+        return { outcome: 'cancelled', reason: 'composer-has-unconfirmed-send' };
       }
 
-      const { session } = resolved;
-      const sessionTitle = sessionDisplayTitle(session);
-      selectSession(session.id);
+      const allowDirectSend =
+        requestedDelivery === 'send-if-ready' &&
+        canDirectSendForTier(tier) &&
+        isLocalSingleMachineAdmin;
 
       let fellBackFromDirectSend = false;
-      if (request.delivery === 'send-if-ready') {
+      if (allowDirectSend) {
         const writable = await canDirectSendToSession(session);
-        if (writable) {
+        // Re-check draft state synchronously right after async read probe so a
+        // concurrent edit in another tab is never clobbered.
+        const preSendDraft = loadDraft(session.id);
+        if (preSendDraft.requestId || preSendDraft.failedSend) {
+          showNotice(
+            'info',
+            isEn
+              ? `Coordinator “${sessionTitle}” has an unconfirmed message pending verification. Please handle it first.`
+              : `目标主控「${sessionTitle}」有未确认投递的消息，请先处理当前消息后再试。`,
+          );
+          return { outcome: 'cancelled', reason: 'composer-has-unconfirmed-send' };
+        }
+        if (writable && isEmptyDraft(preSendDraft)) {
+          const outgoingRequestId = crypto.randomUUID();
+          const submittedAt = Date.now();
+          // Immediately stake persistent ownership in the target composer before awaiting network I/O.
+          writeComposerDraft(session.id, {
+            text: promptText,
+            requestId: outgoingRequestId,
+            submittedAt,
+          });
           try {
-            await api.send(session.id, promptText, crypto.randomUUID());
+            await api.send(session.id, promptText, outgoingRequestId);
+            // Only clear the placeholder if we still own it; never wipe a newer draft from another tab.
+            const latestAfterSend = loadDraft(session.id);
+            if (latestAfterSend.requestId === outgoingRequestId) {
+              writeComposerDraft(session.id, { text: '' });
+            }
+            selectSession(session.id);
+            closeOverlays();
             void Promise.all([
               cache.invalidateQueries({ queryKey: pierKeys.session(session.id) }),
               cache.invalidateQueries({ queryKey: pierKeys.catalog }),
@@ -162,43 +363,106 @@ export function useCoordinatorAssist({
                 ? `Sent to coordinator “${sessionTitle}”. It is handling your request now.`
                 : `已发送给「${sessionTitle}」主控，正在为你处理配置。`,
             );
-            return { outcome: 'routed', sessionId: session.id, sessionTitle };
-          } catch {
+            return { outcome: 'routed', delivery: 'sent', sessionId: session.id, sessionTitle };
+          } catch (sendError) {
+            const latestAfterErr = loadDraft(session.id);
+            const stillOwned = latestAfterErr.requestId === outgoingRequestId;
+            if (isUncertainSendError(sendError)) {
+              // Preserve the exact requestId + delivery_unknown recovery contract only when
+              // we still own the draft (or target draft is empty); never clobber another tab's draft/lock.
+              if (stillOwned || isEmptyDraft(latestAfterErr)) {
+                const failedSend = {
+                  ...buildFailedSendRecord(sendError, locale, outgoingRequestId),
+                  code: DELIVERY_UNKNOWN_CODE,
+                  requestId: outgoingRequestId,
+                };
+                writeComposerDraft(session.id, {
+                  ...latestAfterErr,
+                  text: promptText,
+                  requestId: outgoingRequestId,
+                  failedSend,
+                  submittedAt: latestAfterErr.submittedAt ?? submittedAt,
+                });
+              }
+              selectSession(session.id);
+              closeOverlays();
+              requestComposerFocus(session.id);
+              showNotice(
+                'info',
+                isEn
+                  ? `Delivery to “${sessionTitle}” was unconfirmed. Kept the original request ID in the composer for safe verification — do not duplicate it.`
+                  : `发送到「${sessionTitle}」主控的结果未确认，已保留原请求 ID 在目标会话中等待核对与安全重试。`,
+              );
+              return { outcome: 'routed', delivery: 'draft', sessionId: session.id, sessionTitle };
+            }
+            // Definitive client rejection (4xx): release ONLY our own placeholder lock!
+            if (stillOwned) {
+              writeComposerDraft(session.id, { text: promptText });
+              selectSession(session.id);
+              closeOverlays();
+              requestComposerFocus(session.id);
+              showNotice(
+                'info',
+                isEn
+                  ? `Switched to “${sessionTitle}” and prefilled your request for review before sending.`
+                  : `已切换到「${sessionTitle}」并将需求预填到输入框，请确认后点击发送。`,
+              );
+              return { outcome: 'routed', delivery: 'draft', sessionId: session.id, sessionTitle };
+            }
+            if (latestAfterErr.requestId || latestAfterErr.failedSend) {
+              showNotice(
+                'info',
+                isEn
+                  ? `Coordinator “${sessionTitle}” has an unconfirmed message pending verification. Please handle it first.`
+                  : `目标主控「${sessionTitle}」有未确认投递的消息，请先处理当前消息后再试。`,
+              );
+              return { outcome: 'cancelled', reason: 'composer-has-unconfirmed-send' };
+            }
             fellBackFromDirectSend = true;
           }
         } else {
           fellBackFromDirectSend = true;
         }
+      } else if (requestedDelivery === 'send-if-ready') {
+        fellBackFromDirectSend = true;
+      }
+
+      // Final ownership guard before appending to draft.
+      if (hasUnconfirmedComposerSend(session.id)) {
+        showNotice(
+          'info',
+          isEn
+            ? `Coordinator “${sessionTitle}” has an unconfirmed message pending verification. Please handle it first.`
+            : `目标主控「${sessionTitle}」有未确认投递的消息，请先处理当前消息后再试。`,
+        );
+        return { outcome: 'cancelled', reason: 'composer-has-unconfirmed-send' };
       }
 
       await appendComposerDraft(session.id, { text: promptText, focus: true });
-      if (typeof window !== 'undefined') {
-        // Re-focus once the switched console pane has committed to the DOM.
-        setTimeout(() => {
-          window.dispatchEvent(
-            new CustomEvent(composerFocusEvent, { detail: { sessionId: session.id } }),
-          );
-        }, 60);
-      }
+      selectSession(session.id);
+      closeOverlays();
+      requestComposerFocus(session.id);
 
       showNotice(
         'info',
         fellBackFromDirectSend
           ? isEn
-            ? `Switched to “${sessionTitle}”. It is currently busy or unavailable for instant send, so your request is prefilled in the composer.`
-            : `已切换到「${sessionTitle}」主控；当前忙碌或暂不可直发，已将需求安全预填到输入框，就绪后点发送即可。`
+            ? `Switched to “${sessionTitle}” and prefilled your request for review before sending.`
+            : `已切换到「${sessionTitle}」并将需求预填到输入框，请确认后点击发送。`
           : isEn
             ? `Switched to coordinator “${sessionTitle}”. Add any details and press Send to finish.`
             : `已为你切换到「${sessionTitle}」主控，补充细节后点发送即可完成配置。`,
       );
 
-      return { outcome: 'routed', sessionId: session.id, sessionTitle };
+      return { outcome: 'routed', delivery: 'draft', sessionId: session.id, sessionTitle };
     },
     [
       api,
       cache,
       canDirectSendToSession,
+      catalogLoaded,
       closeOverlays,
+      demo,
       isEn,
       locale,
       openNewSession,
@@ -206,6 +470,7 @@ export function useCoordinatorAssist({
       selectSession,
       sessions,
       showNotice,
+      workspaceInfo,
     ],
   );
 

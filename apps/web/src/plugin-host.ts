@@ -1,7 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
 import { createElement, useEffect, useMemo, useState } from 'react';
 import type { BuiltinWebPlugin, PierClient, PierWebPluginActions } from '@ai-pier/sdk';
-import type { PierWebPluginHost, PierWebState } from '@ai-pier/core/plugin';
+import type {
+  PierCoordinatorAssistRequest,
+  PierCoordinatorAssistResult,
+  PierWebPluginHost,
+  PierWebState,
+} from '@ai-pier/core/plugin';
 import { PierPluginHost, usePierPluginHost } from '@ai-pier/react';
 import { appendComposerDraft } from './composer-draft.ts';
 
@@ -112,6 +117,9 @@ export function PluginProvider({
     | 'manualRefreshEpoch'
     | 'dismissals'
     | 'disconnected'
+    | 'principalRole'
+    | 'workspaceId'
+    | 'workspaceName'
   >;
   actions: Actions;
   children: React.ReactNode;
@@ -135,6 +143,8 @@ export function PluginProvider({
       ...state,
       devices: devices.data?.devices ?? [],
       runtimes: runtimes.data ?? [],
+      workspaceId: state.workspaceId ?? devices.data?.id,
+      workspaceName: state.workspaceName ?? devices.data?.name,
     }),
     [
       state.sessions,
@@ -143,6 +153,9 @@ export function PluginProvider({
       state.manualRefreshEpoch,
       state.dismissals,
       state.disconnected,
+      state.principalRole,
+      state.workspaceId,
+      state.workspaceName,
       devices.data,
       runtimes.data,
     ],
@@ -174,4 +187,23 @@ export function useMentionPlugins() {
   const host = usePierPluginHost(true);
   const version = host?.getSnapshot().version;
   return useMemo(() => host && { ranks: host.ranks }, [host, version]);
+}
+
+export type CoordinatorAssistHandler = (
+  request: PierCoordinatorAssistRequest,
+) => void | PierCoordinatorAssistResult | Promise<void | PierCoordinatorAssistResult>;
+
+/**
+ * Optional workspace bridge to the unified coordinator assist pipeline
+ * (includes all plugin-registered priority coordinator resolvers).
+ */
+export function useCoordinatorAssistBridge(): CoordinatorAssistHandler | undefined {
+  const host = usePierPluginHost(true);
+  return useMemo(
+    () =>
+      host?.configureWithCoordinator
+        ? (request: PierCoordinatorAssistRequest) => host.configureWithCoordinator!(request)
+        : undefined,
+    [host],
+  );
 }

@@ -1,6 +1,6 @@
 import type { PierWebPluginHost } from '@ai-pier/core/plugin';
-import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
-import type { FeishuDomain } from '../model.ts';
+import { FeishuConfigCard } from './FeishuConfigCard.tsx';
+import { NotifyAssistHeader } from './NotifyAssistHeader.tsx';
 import { useNotifySettings } from './useNotifySettings.ts';
 
 export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; isEn: boolean }) {
@@ -49,9 +49,10 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
     handleUnbindFeishu,
     handleSaveDefaultTarget,
   } = useNotifySettings(host, isEn);
+
   if (loading || !prefs || !status) {
     return (
-      <div className="notify-settings">
+      <div className="notify-settings" data-testid="notify-settings-panel">
         <div className="notify-card">
           <p className="notify-card-desc">
             {isEn ? 'Loading notification settings…' : '正在加载通知配置…'}
@@ -61,11 +62,17 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
     );
   }
 
-  const selectedDevice = devices.find((d) => d.id === targetDeviceId);
-  const availableAgents = selectedDevice?.creationAgents ?? [];
-
   return (
-    <div className="notify-settings">
+    <div className="notify-settings" data-testid="notify-settings-panel">
+      <NotifyAssistHeader
+        host={host}
+        isEn={isEn}
+        prefs={prefs}
+        status={status}
+        feishuApp={feishuApp}
+        feishuBinding={feishuBinding}
+      />
+
       {feedback && (
         <div
           className={`notify-feedback ${feedback.kind === 'ok' ? 'is-ok' : 'is-err'}`}
@@ -163,7 +170,7 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
         <div className="notify-card-header">
           <h3 className="notify-card-title">PWA Web Push</h3>
           <div className="notify-actions">
-            <label className="notify-actions" style={{ fontSize: 12 }}>
+            <label className="notify-actions notify-inline-check">
               <input
                 type="checkbox"
                 checked={prefs.channels.webPush}
@@ -232,9 +239,7 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
                     try {
                       await host.request(
                         '/api/notify/subscriptions/' + encodeURIComponent(sub.id),
-                        {
-                          method: 'DELETE',
-                        },
+                        { method: 'DELETE' },
                       );
                       await loadAll();
                     } finally {
@@ -250,316 +255,43 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
         )}
       </section>
 
-      <section className="notify-card">
-        <div className="notify-card-header">
-          <h3 className="notify-card-title">
-            {isEn ? 'Feishu Long Connection' : '飞书长连接与交互卡片'}
-          </h3>
-          <div className="notify-status-row">
-            <span
-              className={`notify-pill ${
-                feishuApp?.connected
-                  ? 'is-ok'
-                  : feishuApp?.configured && feishuApp?.lastError
-                    ? 'is-danger'
-                    : 'is-warn'
-              }`}
-            >
-              {feishuApp?.connected
-                ? isEn
-                  ? 'WS Connected'
-                  : '长连接在线'
-                : feishuApp?.configured
-                  ? feishuApp?.lastError
-                    ? isEn
-                      ? 'Connection Failed'
-                      : '连接异常'
-                    : isEn
-                      ? 'Configured (Offline)'
-                      : '已配置（未连接）'
-                  : isEn
-                    ? 'Not Configured'
-                    : '未配置应用'}
-            </span>
-            <label className="notify-actions" style={{ fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={prefs.channels.feishu}
-                disabled={busy}
-                onChange={(e) => void savePrefs({ channels: { feishu: e.target.checked } })}
-              />
-              <span>{isEn ? 'Channel enabled' : '启用此通道'}</span>
-            </label>
-          </div>
-        </div>
-
-        {feishuApp?.configured && !feishuApp.connected && feishuApp.lastError && (
-          <div className="notify-feedback is-err" role="alert">
-            {isEn
-              ? `Feishu connection error: ${feishuApp.lastError}`
-              : `飞书长连接异常：${feishuApp.lastError}`}
-          </div>
-        )}
-
-        <form
-          onSubmit={(e) => void handleSaveFeishuApp(e)}
-          className="notify-card"
-          style={{ padding: 12 }}
-        >
-          <div className="notify-field-row">
-            <label className="notify-field">
-              <span>App ID</span>
-              <input
-                className="notify-input"
-                value={appId}
-                onChange={(e) => setAppId(e.target.value)}
-                placeholder="cli_xxxxxxxx"
-              />
-            </label>
-            <label className="notify-field">
-              <span>
-                App Secret{' '}
-                {feishuApp?.hasSecret ? (isEn ? '(saved)' : '（已配置，留空保持不变）') : ''}
-              </span>
-              <input
-                type="password"
-                className="notify-input"
-                value={appSecret}
-                onChange={(e) => setAppSecret(e.target.value)}
-                placeholder={feishuApp?.hasSecret ? '••••••••' : 'App Secret'}
-              />
-            </label>
-            <label className="notify-field">
-              <span>{isEn ? 'Domain' : '服务区域'}</span>
-              <PierSelect
-                className="notify-select"
-                ariaLabel={isEn ? 'Domain' : '服务区域'}
-                title={isEn ? 'Domain' : '选择服务区域'}
-                locale={isEn ? 'en' : 'zh'}
-                value={domain}
-                options={[
-                  { value: 'feishu', label: 'Feishu (中国大陆)' },
-                  { value: 'lark', label: 'Lark (国际版)' },
-                ]}
-                onChange={(next) => setDomain(next as FeishuDomain)}
-              />
-            </label>
-          </div>
-          <div className="notify-actions">
-            <button type="submit" className="notify-btn" disabled={busy}>
-              {isEn ? 'Save App Config (Admin)' : '保存应用配置（管理员）'}
-            </button>
-          </div>
-        </form>
-
-        <div className="notify-actions">
-          {feishuBinding?.bound ? (
-            <>
-              <span className="notify-pill is-ok">
-                {isEn ? 'Bound' : '已绑定'} · {feishuBinding.openIdMasked}
-              </span>
-              <button
-                type="button"
-                className="notify-btn"
-                disabled={busy}
-                onClick={() => void handleSendTest('feishu')}
-              >
-                {isEn ? 'Send Test Card' : '发送测试卡片'}
-              </button>
-              <button
-                type="button"
-                className="notify-btn is-danger"
-                disabled={busy}
-                onClick={() => void handleUnbindFeishu()}
-              >
-                {isEn ? 'Unbind' : '解除绑定'}
-              </button>
-            </>
-          ) : (
-            <>
-              {feishuBinding?.rebindRequired && (
-                <span className="notify-pill is-warn">
-                  {isEn
-                    ? 'App ID changed — please pair again'
-                    : '飞书应用已更换，请重新生成配对码绑定'}
-                </span>
-              )}
-              <button
-                type="button"
-                className="notify-btn is-primary"
-                disabled={busy || !feishuApp?.configured}
-                onClick={() => void handleGeneratePairCode()}
-              >
-                {isEn ? 'Generate Feishu Pair Code' : '生成飞书配对码'}
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="notify-btn"
-            disabled={busy}
-            onClick={() => void handleRefreshFeishuStatus()}
-          >
-            {isEn ? 'Refresh Status' : '刷新连接与绑定状态'}
-          </button>
-        </div>
-
-        {pairCode && !feishuBinding?.bound && (
-          <div className="notify-pair-box">
-            <div>
-              <div className="notify-pair-code">{pairCode.code}</div>
-              <div className="notify-toggle-sub">
-                {isEn
-                  ? 'Send this code directly to your Feishu bot to bind your account.'
-                  : '将此一次性配对码私聊发送给飞书机器人即可自动完成绑定。'}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="notify-btn"
-              onClick={() => void navigator.clipboard?.writeText(pairCode.code)}
-            >
-              {isEn ? 'Copy' : '复制'}
-            </button>
-          </div>
-        )}
-
-        {feishuBinding?.bound && (
-          <form
-            onSubmit={(e) => void handleSaveDefaultTarget(e)}
-            className="notify-card"
-            style={{ padding: 12 }}
-          >
-            <h4 className="notify-card-title" style={{ fontSize: 13 }}>
-              {isEn ? 'Default DM Dispatch Target' : '飞书私聊默认派单目标'}
-            </h4>
-            <div className="notify-field-row">
-              <label className="notify-field">
-                <span>{isEn ? 'Mode' : '派单模式'}</span>
-                <PierSelect
-                  className="notify-select"
-                  ariaLabel={isEn ? 'Mode' : '派单模式'}
-                  title={isEn ? 'Mode' : '选择派单模式'}
-                  locale={isEn ? 'en' : 'zh'}
-                  value={targetMode}
-                  options={[
-                    { value: 'session', label: isEn ? 'New Session' : '新建会话' },
-                    { value: 'matter', label: isEn ? 'Default Matter' : '派发至默认事项' },
-                  ]}
-                  onChange={(next) => setTargetMode(next as 'session' | 'matter')}
-                />
-              </label>
-              {targetMode === 'matter' && (
-                <>
-                  <label className="notify-field">
-                    <span>{isEn ? 'Matter ID' : '事项 ID'}</span>
-                    <input
-                      className="notify-input"
-                      value={targetMatterId}
-                      onChange={(e) => setTargetMatterId(e.target.value)}
-                      placeholder="UUID"
-                      required
-                    />
-                  </label>
-                  <label className="notify-field">
-                    <span>{isEn ? 'Supervisor Session ID (optional)' : '主控会话 ID（可选）'}</span>
-                    <input
-                      className="notify-input"
-                      value={targetSupervisorSessionId}
-                      onChange={(e) => setTargetSupervisorSessionId(e.target.value)}
-                      placeholder={isEn ? 'Leave blank if agent & cwd set' : '留空则须填引擎与目录'}
-                    />
-                  </label>
-                </>
-              )}
-              <label className="notify-field">
-                <span>{isEn ? 'Device' : '目标设备'}</span>
-                {devices.length > 0 ? (
-                  <PierSelect
-                    className="notify-select"
-                    ariaLabel={isEn ? 'Device' : '目标设备'}
-                    title={isEn ? 'Device' : '选择目标设备'}
-                    locale={isEn ? 'en' : 'zh'}
-                    value={targetDeviceId}
-                    options={devices.map((d) => ({
-                      value: d.id,
-                      label: `${d.name} (${d.online ? 'online' : 'offline'})`,
-                    }))}
-                    onChange={(nextId) => {
-                      setTargetDeviceId(nextId);
-                      const dev = devices.find((d) => d.id === nextId);
-                      if (dev?.creationAgents?.[0]) setTargetAgent(dev.creationAgents[0]);
-                    }}
-                  />
-                ) : (
-                  <input
-                    className="notify-input"
-                    value={targetDeviceId}
-                    onChange={(e) => setTargetDeviceId(e.target.value)}
-                    placeholder="device-id"
-                    required={targetMode === 'session'}
-                  />
-                )}
-              </label>
-              <label className="notify-field">
-                <span>{isEn ? 'Agent' : '引擎'}</span>
-                {availableAgents.length > 0 ? (
-                  <PierSelect
-                    className="notify-select"
-                    ariaLabel={isEn ? 'Agent' : '引擎'}
-                    title={isEn ? 'Agent' : '选择引擎'}
-                    locale={isEn ? 'en' : 'zh'}
-                    value={targetAgent}
-                    options={availableAgents.map((a) => ({
-                      value: a,
-                      label: selectedDevice?.creationAgentLabels?.[a] ?? a,
-                    }))}
-                    onChange={setTargetAgent}
-                  />
-                ) : (
-                  <input
-                    className="notify-input"
-                    value={targetAgent}
-                    onChange={(e) => setTargetAgent(e.target.value)}
-                    placeholder="codex / claude / agy"
-                    required={targetMode === 'session' || !targetSupervisorSessionId.trim()}
-                  />
-                )}
-              </label>
-              <label className="notify-field">
-                <span>{isEn ? 'Working Directory' : '工作目录'}</span>
-                <input
-                  className="notify-input"
-                  value={targetCwd}
-                  onChange={(e) => setTargetCwd(e.target.value)}
-                  placeholder="/path/to/repo"
-                  required={targetMode === 'session' || !targetSupervisorSessionId.trim()}
-                />
-              </label>
-              <label className="notify-field">
-                <span>Pier MCP</span>
-                <PierSelect
-                  className="notify-select"
-                  ariaLabel="Pier MCP"
-                  title="Pier MCP"
-                  locale={isEn ? 'en' : 'zh'}
-                  value={targetMcp}
-                  options={[
-                    { value: 'read', label: 'read' },
-                    { value: 'read-write', label: 'read-write' },
-                  ]}
-                  onChange={(next) => setTargetMcp(next as 'read' | 'read-write')}
-                />
-              </label>
-            </div>
-            <div className="notify-actions">
-              <button type="submit" className="notify-btn is-primary" disabled={busy}>
-                {isEn ? 'Save Dispatch Target' : '保存默认派单目标'}
-              </button>
-            </div>
-          </form>
-        )}
-      </section>
+      <FeishuConfigCard
+        isEn={isEn}
+        isAdmin={host.getState?.().principalRole !== 'user'}
+        busy={busy}
+        prefs={prefs}
+        feishuApp={feishuApp}
+        feishuBinding={feishuBinding}
+        pairCode={pairCode}
+        devices={devices}
+        appId={appId}
+        setAppId={setAppId}
+        appSecret={appSecret}
+        setAppSecret={setAppSecret}
+        domain={domain}
+        setDomain={setDomain}
+        targetMode={targetMode}
+        setTargetMode={setTargetMode}
+        targetDeviceId={targetDeviceId}
+        setTargetDeviceId={setTargetDeviceId}
+        targetAgent={targetAgent}
+        setTargetAgent={setTargetAgent}
+        targetCwd={targetCwd}
+        setTargetCwd={setTargetCwd}
+        targetMatterId={targetMatterId}
+        setTargetMatterId={setTargetMatterId}
+        targetSupervisorSessionId={targetSupervisorSessionId}
+        setTargetSupervisorSessionId={setTargetSupervisorSessionId}
+        targetMcp={targetMcp}
+        setTargetMcp={setTargetMcp}
+        savePrefs={savePrefs}
+        handleSendTest={handleSendTest}
+        handleSaveFeishuApp={handleSaveFeishuApp}
+        handleRefreshFeishuStatus={handleRefreshFeishuStatus}
+        handleGeneratePairCode={handleGeneratePairCode}
+        handleUnbindFeishu={handleUnbindFeishu}
+        handleSaveDefaultTarget={handleSaveDefaultTarget}
+      />
     </div>
   );
 }

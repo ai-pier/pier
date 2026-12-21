@@ -1,7 +1,11 @@
+@import '../../../../packages/react/src/primitives/pier-assist-bar.css';
+
 .sync-panel {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--ink-primary);
 }
 
@@ -48,12 +52,15 @@
 }
 
 .sync-banner.error {
-  border-color: #d9534f;
-  color: #d9534f;
+  border-color: var(--tone-danger-border, #d9534f);
+  background: var(--tone-danger-bg, transparent);
+  color: var(--tone-danger, #d9534f);
 }
 
 .sync-banner.ok {
-  border-color: #2e8540;
+  border-color: var(--tone-running, #2e8540);
+  background: var(--tone-running-bg, var(--bg-subtle));
+  color: var(--tone-running, var(--ink-primary));
 }
 
 .sync-card {
@@ -61,6 +68,8 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px;
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md, 8px);
   background: var(--bg-subtle);
@@ -141,18 +150,21 @@
 }
 
 .sync-badge.warn {
-  border-color: #d9822b;
-  color: #d9822b;
+  border-color: var(--tone-attention-border, #d9822b);
+  background: var(--tone-attention-bg, transparent);
+  color: var(--tone-attention, #d9822b);
 }
 
 .sync-badge.danger {
-  border-color: #d9534f;
-  color: #d9534f;
+  border-color: var(--tone-danger-border, #d9534f);
+  background: var(--tone-danger-bg, transparent);
+  color: var(--tone-danger, #d9534f);
 }
 
 .sync-badge.ok {
-  border-color: #2e8540;
-  color: #2e8540;
+  border-color: var(--tone-running, #2e8540);
+  background: var(--tone-running-bg, transparent);
+  color: var(--tone-running, #2e8540);
 }
 
 .sync-actions {

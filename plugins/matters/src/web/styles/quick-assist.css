@@ -1,0 +1,23 @@
+.matter-create-manual-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.matter-create-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--pier-muted, var(--ink-muted));
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.matter-create-divider::before,
+.matter-create-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--pier-border-subtle, var(--border-subtle));
+}

@@ -14,16 +14,17 @@ pier notify config set --enabled true
 pier notify config set --events approval,question,escalation
 pier notify config set --turn-terminal false --web-push-enabled true --feishu-enabled true
 
-# Configure Feishu workspace app credentials (admin only; write-only, never echoed) or default target
-pier notify config set --feishu-domain feishu --feishu-app-id "cli_xxx" --feishu-app-secret "$FEISHU_SECRET"
+# Configure Feishu workspace app credentials (admin only; enter App Secret in the local Web form
+# where it is stored in a 0600 local file, or pipe via stdin — never pass secrets in argv or chat)
+pier notify config set --feishu-domain feishu --feishu-app-id "cli_xxx"
+printf '%s' "$FEISHU_SECRET" | pier notify config set --feishu-app-secret-stdin
 pier notify config set --clear-feishu-default-target
 
 # Send a test notification across configured channels
 pier notify test
 pier notify test --channel feishu --session "$SESSION_ID"
 
-# Generate a one-time pair code to bind your Feishu account, or unbind
-pier notify pair
+# Unbind your Feishu account (human-only pairing code generation belongs in the local Web Notify settings page)
 pier notify unpair
 ```
 
@@ -37,8 +38,8 @@ When a user asks you to set up or adjust notifications in natural language:
    - Which channels should be enabled? (Browser PWA Web Push, Feishu cards, or both)
 3. **Apply cleanly & safely**:
    - Apply routine preference changes directly with `pier notify config set ...`.
-   - Ask for one-sentence confirmation before modifying workspace-wide Feishu app credentials or unbinding an account, and **never** repeat secrets (`appSecret`) back in chat.
-   - If the user wants to bind Feishu for the first time after the app is configured, run `pier notify pair` and share the one-time code for them to send to the Feishu bot.
+   - Ask for one-sentence confirmation before modifying workspace-wide Feishu app settings or unbinding an account. **Never** ask users to paste `appSecret` into chat and never repeat secrets back in chat — instruct the user to fill `App Secret` directly in the local Pier Web Notify settings form (stored only in a local `0600` file, never entering chat context).
+   - **Human-only Feishu account pairing (STRICT)**: **NEVER** run `pier notify pair` on behalf of a user and **NEVER** emit a one-time pairing code into chat history or tool logs. Instead, guide the user to open the local authorized Pier Web Notify settings page, click **Generate Feishu Pair Code** themselves, and send it privately to the Feishu bot; then verify binding completion with `pier notify status` or `pier notify config get`.
 4. **Report outcome + revert path**: Reply with a concise plain-language summary of what is active now and how to turn it off or roll back (e.g. `pier notify config set --enabled false` or "tell me to pause notifications").
 
 ### Notification behavior

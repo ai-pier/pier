@@ -1,10 +1,16 @@
 import { useEffect, useState } from 'react';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
-import { PluginSlot, usePlugins } from './plugin-host.ts';
+import {
+  PluginSlot,
+  useCoordinatorAssistBridge,
+  usePlugins,
+  type CoordinatorAssistHandler,
+} from './plugin-host.ts';
 
 import type {
   PluginManagementEntry as PluginEntry,
@@ -36,9 +42,19 @@ const queryKey = ['plugin-management'];
 // Fault-isolated plugins remain visible in Installed so administrators can see remediation hints.
 const isInstalled = (p: PluginEntry) => p.installed || (p.active && !p.managed) || Boolean(p.issue);
 
-function PluginManagerPanel({ api }: { api: PierClient }) {
-  const { isEn, pick } = useLocale();
+function PluginManagerPanel({
+  api,
+  isAdmin = true,
+  onAssist,
+}: {
+  api: PierClient;
+  isAdmin?: boolean;
+  onAssist?: CoordinatorAssistHandler;
+}) {
+  const { locale, isEn, pick } = useLocale();
   const host = usePlugins();
+  const bridgeAssist = useCoordinatorAssistBridge();
+  const handleAssist = onAssist ?? bridgeAssist;
   const cache = useQueryClient();
   const [editing, setEditing] = useState('');
   const busy = useIsMutating({ mutationKey: queryKey }) > 0;
@@ -245,8 +261,64 @@ function PluginManagerPanel({ api }: { api: PierClient }) {
 
   const installed = plugins.filter(isInstalled);
   const available = plugins.filter((p) => !isInstalled(p));
+  const activeCount = installed.filter((p) => p.active && !p.issue).length;
+  const pluginAssistSummary = isEn
+    ? `${installed.length} installed (${activeCount} active) · ${available.length} available to install${restartRequired ? ' · Restart pending' : ''}`
+    : `已安装 ${installed.length} 个插件（${activeCount} 个运行中）· 还有 ${available.length} 个可安装${restartRequired ? ' · 有待重启变更' : ''}`;
+  const pluginAssistPresets: readonly PierAssistPreset[] = [
+    {
+      id: 'recommend-plugins',
+      label: pick('推荐适合当前工作流的插件', 'Recommend plugins for my workflow'),
+      icon: 'sparkles',
+      delivery: 'send-if-ready',
+      intent: isEn
+        ? 'Run pier plugin list to inspect installed and available extensions, and recommend which ones best fit my current workflow.'
+        : '帮我运行 pier plugin list 查看已安装与可安装的扩展插件，并结合我的工作流给出安装建议',
+    },
+    {
+      id: 'manage-extensions',
+      label: pick('帮我安装或更新指定插件', 'Install or update a plugin'),
+      icon: 'bolt',
+      delivery: 'draft',
+      intent: isEn
+        ? 'Help me install, enable, or update a workspace plugin via pier plugin commands, then check whether a daemon restart is needed.'
+        : '帮我通过 pier plugin 命令安装、启用或更新需要的插件，并检查是否需要重启 daemon 生效',
+    },
+    {
+      id: 'check-plugin-health',
+      label: pick('排查插件状态与待重启变更', 'Check plugin health & restarts'),
+      icon: 'check',
+      delivery: 'send-if-ready',
+      intent: isEn
+        ? 'Check all installed plugins for startup faults, pending restarts, or disabled extensions, and guide me on fixing them.'
+        : '帮我排查当前已安装插件的运行健康度、启动故障与待重启变更，并给出处理建议',
+    },
+  ];
   return (
     <div className="plugin-manager">
+      {handleAssist && isAdmin && (
+        <PierAssistBar
+          variant="compact"
+          testId="plugins-assist-bar"
+          capability="plugins"
+          targetScope="hub-local"
+          skillHint="ai-pier"
+          locale={locale}
+          title={pick(
+            '告诉主控想要什么能力，帮你挑插件并一键安装启用',
+            'Tell your coordinator what you need — it picks and installs plugins for you',
+          )}
+          statusSummary={pluginAssistSummary}
+          presets={pluginAssistPresets}
+          placeholder={pick(
+            '例：帮我挑并安装适合当前项目的扩展插件',
+            'e.g. Pick and install a plugin for my workflow',
+          )}
+          submitLabel={pick('交给主控', 'Ask Coordinator')}
+          inputDelivery="send-if-ready"
+          onAssist={handleAssist}
+        />
+      )}
       {sources && <PluginSourcesPanel sources={sources} {...controls} />}
       {busy && <div role="status">{pick('正在更新…', 'Updating…')}</div>}
       <RestartApplyBanner
@@ -298,9 +370,13 @@ export type ManagerTab = 'plugins' | 'runtimes';
 export function PluginManager({
   api,
   initialTab = 'plugins',
+  isAdmin = true,
+  onAssist,
 }: {
   api: PierClient;
   initialTab?: ManagerTab;
+  isAdmin?: boolean;
+  onAssist?: CoordinatorAssistHandler;
 }) {
   const { isEn } = useLocale();
   const [tab, setTab] = useState<ManagerTab>(initialTab);
@@ -350,7 +426,11 @@ export function PluginManager({
           )}
         </button>
       </div>
-      {tab === 'plugins' ? <PluginManagerPanel api={api} /> : <RuntimeManager api={api} />}
+      {tab === 'plugins' ? (
+        <PluginManagerPanel api={api} isAdmin={isAdmin} onAssist={onAssist} />
+      ) : (
+        <RuntimeManager api={api} />
+      )}
     </div>
   );
 }

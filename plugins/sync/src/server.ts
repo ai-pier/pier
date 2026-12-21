@@ -27,7 +27,7 @@ import {
   type SyncPluginOptions,
 } from './model.ts';
 import type { DeviceApplyOutput, DevicePlanOutput } from './device.ts';
-import { runGitOneWayBackup, validateGitRemoteUrl } from './git.ts';
+import { runGitOneWayBackup, sanitizeGitBackupConfig, validateGitRemoteUrl } from './git.ts';
 import { computeDeviceMergePlan, summarizePlanItems } from './merge.ts';
 import { HubSyncStore } from './store.ts';
 import { syncTools } from './tools.ts';
@@ -569,17 +569,22 @@ export function registerSyncServer(
           throw new PierError('device_not_found', '设备不存在或无权访问。', 404);
         }
         const existing = store.getDeviceState(ownerId, deviceId);
+        const prevEnabled = existing?.enabled !== false;
+        const nextEnabled = body.enabled ?? prevEnabled;
         store.upsertDeviceState({
           ownerId,
           deviceId,
           name: dev.name,
           os: existing?.os,
-          enabled: body.enabled ?? existing?.enabled ?? true,
+          enabled: nextEnabled,
           deviceTags:
             body.deviceTags !== undefined
               ? [...new Set(body.deviceTags)].sort()
               : (existing?.deviceTags ?? []),
         });
+        if (body.enabled !== undefined && nextEnabled !== prevEnabled) {
+          store.invalidatePendingPlansForDevice(ownerId, deviceId);
+        }
         return { state: store.getDeviceState(ownerId, deviceId) };
       });
 
@@ -625,6 +630,7 @@ export function registerSyncServer(
         const knownAssets = hubAssets.map((a) => ({ kind: a.kind, key: a.key }));
         const expectedHubRevisions = store.getHubRevisionMap(ownerId);
         const expectedHubDeviceTags: Record<string, string[]> = {};
+        const expectedHubDeviceEnabled: Record<string, boolean> = {};
         const expectedDeviceFileHashes: Record<string, Record<string, string>> = {};
         const expectedDeviceConfigHashes: Record<string, string> = {};
         const deviceReports: SyncPlanDeviceReport[] = [];
@@ -632,7 +638,9 @@ export function registerSyncServer(
         const workspaceId = host.workspace().id;
 
         for (const dev of targetDevices) {
-          if (store.getDeviceState(ownerId, dev.id)?.enabled === false) {
+          const initialEnabled = store.getDeviceState(ownerId, dev.id)?.enabled !== false;
+          expectedHubDeviceEnabled[dev.id] = initialEnabled;
+          if (!initialEnabled) {
             deviceReports.push({
               deviceId: dev.id,
               name: dev.name,
@@ -708,9 +716,15 @@ export function registerSyncServer(
               }
             }
 
-            const latestHubTags = [
-              ...new Set(store.getDeviceState(ownerId, dev.id)?.deviceTags ?? []),
-            ].sort();
+            const latestDeviceState = store.getDeviceState(ownerId, dev.id);
+            if (latestDeviceState?.enabled === false) {
+              throw new PierError(
+                'plan_stale',
+                `设备 ${dev.name} 在扫描与预览期间已停用同步，请重新生成计划。`,
+                409,
+              );
+            }
+            const latestHubTags = [...new Set(latestDeviceState?.deviceTags ?? [])].sort();
             if (
               latestHubTags.length !== hubDeviceTags.length ||
               latestHubTags.some((tag, idx) => tag !== hubDeviceTags[idx])
@@ -801,6 +815,7 @@ export function registerSyncServer(
           summary: summarizePlanItems(allItems),
           expectedHubRevisions,
           expectedHubDeviceTags,
+          expectedHubDeviceEnabled,
           expectedDeviceFileHashes,
           expectedDeviceConfigHashes,
         };
@@ -827,6 +842,14 @@ export function registerSyncServer(
         }
 
         const verifyHubRevisions = () => {
+          const latestPlan = store.getPlan(plan.id);
+          if (!latestPlan || latestPlan.status !== 'pending') {
+            throw new PierError(
+              'plan_stale',
+              '同步计划在执行前已失效，已中止应用，请重新生成同步计划。',
+              409,
+            );
+          }
           const currentRevs = store.getHubRevisionMap(plan.ownerId);
           const allKeys = new Set([
             ...Object.keys(plan.expectedHubRevisions),
@@ -855,6 +878,32 @@ export function registerSyncServer(
               throw new PierError(
                 'plan_stale',
                 `设备 ${deviceId} 的 Hub 标签在预览后已变更，已中止应用，请重新生成同步计划。`,
+                409,
+              );
+            }
+          }
+          for (const [deviceId, expectedEnabled] of Object.entries(
+            plan.expectedHubDeviceEnabled ?? {},
+          )) {
+            const currentEnabled = store.getDeviceState(plan.ownerId, deviceId)?.enabled !== false;
+            if (currentEnabled !== expectedEnabled) {
+              store.updatePlanStatus(plan.id, 'stale');
+              throw new PierError(
+                'plan_stale',
+                `设备 ${deviceId} 的同步启停状态在预览后已变更，已中止应用，请重新生成同步计划。`,
+                409,
+              );
+            }
+          }
+          for (const dev of plan.devices) {
+            if (
+              dev.status === 'ready' &&
+              store.getDeviceState(plan.ownerId, dev.deviceId)?.enabled === false
+            ) {
+              store.updatePlanStatus(plan.id, 'stale');
+              throw new PierError(
+                'plan_stale',
+                `设备 ${dev.name ?? dev.deviceId} 已停用同步，已中止应用旧计划，请重新生成同步计划。`,
                 409,
               );
             }
@@ -984,8 +1033,21 @@ export function registerSyncServer(
 
         const createdSnapshots = [];
         const createdConflicts: SyncConflict[] = [];
+        const appliedDevices: string[] = [];
+        const skippedDisabledDevices: string[] = [];
 
         for (const dev of readyDevices) {
+          // Real-time re-check right before writing to each device so pausing device B
+          // while device A is applying NEVER writes to device B.
+          const livePlan = store.getPlan(plan.id);
+          const liveDeviceState = store.getDeviceState(plan.ownerId, dev.deviceId);
+          if (liveDeviceState?.enabled === false || livePlan?.status === 'stale') {
+            store.updatePlanStatus(plan.id, 'stale');
+            baselineUpdatesByDevice.delete(dev.deviceId);
+            skippedDisabledDevices.push(dev.deviceId);
+            continue;
+          }
+
           const devItems = itemsByDevice.get(dev.deviceId) ?? [];
           const expectedHashes = plan.expectedDeviceFileHashes[dev.deviceId] ?? {};
           const expectedConfigHash = plan.expectedDeviceConfigHashes?.[dev.deviceId];
@@ -998,6 +1060,7 @@ export function registerSyncServer(
               expectedDeviceConfigHash: expectedConfigHash,
               items: devItems,
             });
+            appliedDevices.push(dev.deviceId);
             for (const snap of applied.snapshots) {
               const hubSnap = {
                 id: snap.id,
@@ -1050,6 +1113,34 @@ export function registerSyncServer(
             }
             throw err;
           }
+        }
+
+        if (skippedDisabledDevices.length > 0 || store.getPlan(plan.id)?.status === 'stale') {
+          for (const [devId, updates] of baselineUpdatesByDevice.entries()) {
+            if (!appliedDevices.includes(devId)) continue;
+            if (store.getDeviceState(plan.ownerId, devId)?.enabled === false) continue;
+            await callDevice(req, devId, 'commitBaselines', {
+              workspaceId,
+              ownerKey: plan.ownerId,
+              updates,
+            });
+          }
+          store.updatePlanStatus(plan.id, 'stale');
+          throw new PierError(
+            'plan_stale',
+            skippedDisabledDevices.length > 0
+              ? `部分设备（${skippedDisabledDevices.join(', ')}）在应用期间被暂停或计划已失效，已跳过写入，请重新生成同步计划。`
+              : '同步计划在应用期间被标记为失效（设备启停状态已变更），请重新生成同步计划。',
+            409,
+            undefined,
+            {
+              partial: appliedDevices.length > 0,
+              appliedDevices,
+              skippedDevices: skippedDisabledDevices,
+              snapshotsCount: createdSnapshots.length,
+              conflictsCount: createdConflicts.length,
+            },
+          );
         }
 
         for (const [devId, updates] of baselineUpdatesByDevice.entries()) {
@@ -1346,7 +1437,7 @@ export function registerSyncServer(
         const ownerId = ownerForPrincipal(principal);
         await authorize(req, 'read', 'sync-backup', ownerId, ownerId);
         const store = requireHubStore();
-        return { backup: store.getGitBackupConfig(ownerId) };
+        return { backup: sanitizeGitBackupConfig(store.getGitBackupConfig(ownerId)) };
       });
 
       api.put('/sync/backup', async (req) => {
@@ -1359,7 +1450,7 @@ export function registerSyncServer(
           validateGitRemoteUrl(body.remoteUrl);
         }
         const backup = store.saveGitBackupConfig(ownerId, body);
-        return { backup };
+        return { backup: sanitizeGitBackupConfig(backup) };
       });
 
       api.post('/sync/backup/run', async (req) => {
@@ -1375,7 +1466,7 @@ export function registerSyncServer(
         });
         return {
           result,
-          backup: store.getGitBackupConfig(ownerId),
+          backup: sanitizeGitBackupConfig(store.getGitBackupConfig(ownerId)),
         };
       });
     },

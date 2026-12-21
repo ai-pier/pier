@@ -1,7 +1,9 @@
 import { useState } from 'react';
+import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import type { ThemeMode, useEditorMarkdown, useSendMode } from './orchestration.ts';
+import { useCoordinatorAssistBridge, type CoordinatorAssistHandler } from './plugin-host.ts';
 import type { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 
 interface SettingChoice {
@@ -51,6 +53,8 @@ export function SettingsPage({
   onBack,
   onOpenPlugins,
   workspacePermission,
+  isAdmin = true,
+  onAssist,
 }: {
   sendMode: ReturnType<typeof useSendMode>;
   editorMarkdown: ReturnType<typeof useEditorMarkdown>;
@@ -59,8 +63,12 @@ export function SettingsPage({
   onBack(): void;
   onOpenPlugins?: () => void;
   workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
+  isAdmin?: boolean;
+  onAssist?: CoordinatorAssistHandler;
 }) {
-  const { pick } = useLocale();
+  const { locale, isEn, pick } = useLocale();
+  const bridgeAssist = useCoordinatorAssistBridge();
+  const handleAssist = onAssist ?? bridgeAssist;
   const [section, setSection] = useState('general');
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
@@ -226,6 +234,56 @@ export function SettingsPage({
     onOpenPlugins &&
     matches(pick('集成 插件管理 插件配置', 'Integrations Manage plugins Plugin settings'));
 
+  const permissionLabelMap: Record<string, string> = {
+    '': pick('跟随运行时默认', 'Runtime default'),
+    'full-access': pick('完全访问', 'Full access'),
+    auto: pick('自动模式', 'Auto'),
+    ask: pick('请求批准', 'Ask approval'),
+    'read-only': pick('只读', 'Read only'),
+  };
+  const assistStatusSummary = [
+    theme === 'dark' ? pick('深色主题', 'Dark theme') : pick('浅色主题', 'Light theme'),
+    sendMode.mode === 'steer'
+      ? pick('后续消息：引导', 'Follow-ups: Steer')
+      : pick('后续消息：排队', 'Follow-ups: Queue'),
+    ...(workspacePermission
+      ? [
+          pick('默认权限：', 'Default permission: ') +
+            (permissionLabelMap[workspacePermission.mode ?? ''] ?? workspacePermission.mode),
+        ]
+      : []),
+  ].join(' · ');
+
+  const assistPresets: readonly PierAssistPreset[] = [
+    {
+      id: 'manage-plugins',
+      label: pick('帮我安装或管理插件', 'Install or manage plugins'),
+      icon: 'sliders',
+      delivery: 'draft',
+      intent: isEn
+        ? 'Help me review installed and available AI Pier plugins, recommend useful extensions, and install or toggle them.'
+        : '帮我查看已安装与可安装的 AI Pier 插件，按我的场景推荐并帮我安装或启停插件',
+    },
+    {
+      id: 'check-providers',
+      label: pick('检查模型通道连通性与可用模型', 'Check provider health & models'),
+      icon: 'compass',
+      delivery: 'send-if-ready',
+      intent: isEn
+        ? 'Use pier provider list, probe, and models to check my configured model gateways, default providers per wire API, and available models, and highlight any connectivity issues.'
+        : '帮我用 pier provider list / probe / models 检查当前已配置的模型通道连通性、默认网关与可用模型，指出任何异常或可优化项',
+    },
+    {
+      id: 'adjust-permissions',
+      label: pick('调整默认派发权限策略', 'Adjust default permissions'),
+      icon: 'shield',
+      delivery: 'draft',
+      intent: isEn
+        ? 'Use pier settings get/set to inspect and adjust the workspace default dispatch permission tier (auto, ask, read-only, or full-access).'
+        : '帮我用 pier settings get/set 检查并调整工作区默认派发权限档位（如 auto / ask / read-only / full-access）',
+    },
+  ];
+
   return (
     <main className="workspace-page settings-page" aria-label={pick('设置', 'Settings')}>
       <nav className="settings-nav" aria-label={pick('设置分类', 'Settings categories')}>
@@ -272,6 +330,32 @@ export function SettingsPage({
           {current ? (
             <>
               <h1>{current.name}</h1>
+              {handleAssist && isAdmin && !query && (
+                <div className="settings-assist-wrap">
+                  <PierAssistBar
+                    variant="compact"
+                    testId="settings-assist-bar"
+                    capability="workspace.settings"
+                    targetScope="hub-local"
+                    skillHint="ai-pier"
+                    locale={locale}
+                    theme={theme === 'dark' ? 'dark' : undefined}
+                    title={pick(
+                      '告诉主控帮你管理插件、通道或默认权限',
+                      'Ask your coordinator to manage plugins, gateways, or permissions',
+                    )}
+                    statusSummary={assistStatusSummary}
+                    presets={assistPresets}
+                    placeholder={pick(
+                      '例：将默认权限设为请求批准',
+                      'e.g. Set default permission to Ask',
+                    )}
+                    submitLabel={pick('交给主控', 'Ask Coordinator')}
+                    inputDelivery="send-if-ready"
+                    onAssist={handleAssist}
+                  />
+                </div>
+              )}
               {current.groups.map((group) => (
                 <section className="settings-group" key={group.id}>
                   <h2>{group.title}</h2>

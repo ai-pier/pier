@@ -71,10 +71,24 @@ interface NotifyConfigSetOptions {
   webPushEnabled?: string;
   feishuEnabled?: string;
   feishuAppId?: string;
-  feishuAppSecret?: string;
+  feishuAppSecretStdin?: boolean;
   feishuDomain?: FeishuDomain;
   feishuDefaultTarget?: string;
   clearFeishuDefaultTarget?: boolean;
+}
+
+async function readSecretFromStdin(): Promise<string> {
+  if (process.stdin.isTTY) {
+    throw new PierPluginCliError(
+      'invalid_argument',
+      '使用 --feishu-app-secret-stdin 时请通过标准输入管道传入密钥（切勿通过命令行参数传递明文密钥）。',
+    );
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
+  }
+  return Buffer.concat(chunks).toString('utf8').trim();
 }
 
 export function registerCli(ctx: PierPluginCliContext) {
@@ -135,7 +149,10 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--web-push-enabled <bool>', '开启或关闭 PWA Web Push 通道（true|false）')
     .option('--feishu-enabled <bool>', '开启或关闭飞书交互卡片通道（true|false）')
     .option('--feishu-app-id <appId>', '设置工作区飞书应用 App ID（仅管理员）')
-    .option('--feishu-app-secret <secret>', '设置工作区飞书应用 App Secret（仅管理员，只写不回显）')
+    .option(
+      '--feishu-app-secret-stdin',
+      '从标准输入（stdin）读取工作区飞书应用 App Secret（仅管理员，禁止命令行明文传参，只写不回显）',
+    )
     .addOption(
       new Option('--feishu-domain <domain>', '设置飞书服务区域（仅管理员）').choices([
         ...feishuDomainValues,
@@ -208,10 +225,13 @@ export function registerCli(ctx: PierPluginCliContext) {
         }
         feishuPatch.appId = appId;
       }
-      if (opts.feishuAppSecret !== undefined) {
-        const secret = opts.feishuAppSecret.trim();
+      if (opts.feishuAppSecretStdin) {
+        const secret = await readSecretFromStdin();
         if (!secret) {
-          throw new PierPluginCliError('invalid_argument', '--feishu-app-secret 不能为空。');
+          throw new PierPluginCliError(
+            'invalid_argument',
+            '--feishu-app-secret-stdin 未从标准输入读取到有效密钥。',
+          );
         }
         feishuPatch.appSecret = secret;
       }
@@ -263,13 +283,29 @@ export function registerCli(ctx: PierPluginCliContext) {
       let preferencesResult: Awaited<ReturnType<NotifyClient['updatePreferences']>> | undefined;
       let feishuResult: Awaited<ReturnType<NotifyClient['updateFeishuBinding']>> | undefined;
 
-      if (hasPrefsUpdate) {
-        preferencesResult = await api.updatePreferences(prefsPatch);
-        updated.push('preferences');
+      // Atomic pre-check: validate Feishu binding preconditions BEFORE mutating preferences
+      // so an invalid/unauthorized Feishu update never leaves preferences half-updated.
+      if (
+        hasFeishuUpdate &&
+        feishuPatch.defaultTarget !== undefined &&
+        feishuPatch.defaultTarget !== null
+      ) {
+        const currentFeishu = await api.getFeishuBinding();
+        if (!currentFeishu.binding.bound) {
+          throw new PierPluginCliError(
+            'feishu_not_bound',
+            '尚未绑定飞书账号，无法设置默认派单目标；请先在本地通知设置页亲自生成配对码完成绑定。',
+          );
+        }
       }
+
       if (hasFeishuUpdate) {
         feishuResult = await api.updateFeishuBinding(feishuPatch);
         updated.push('feishu');
+      }
+      if (hasPrefsUpdate) {
+        preferencesResult = await api.updatePreferences(prefsPatch);
+        updated.push('preferences');
       }
 
       output({

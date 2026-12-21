@@ -2,7 +2,11 @@ import { lazy, Suspense } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import type { Session } from '@ai-pier/core';
-import { PluginSlot } from '../plugin-host.ts';
+import {
+  PluginSlot,
+  useCoordinatorAssistBridge,
+  type CoordinatorAssistHandler,
+} from '../plugin-host.ts';
 import { invalidateDeviceQueries } from './device-queries.ts';
 
 const Devices = lazy(() => import('../Devices.tsx').then((mod) => ({ default: mod.Devices })));
@@ -19,6 +23,7 @@ const ShareDialog = lazy(() =>
 /** Workspace-level modal surfaces; open state stays owned by `Workspace`. */
 export function WorkspaceDialogs({
   api,
+  isAdmin = true,
   shareTarget,
   onCloseShare,
   showProtocol,
@@ -27,8 +32,10 @@ export function WorkspaceDialogs({
   onCloseDevices,
   showProviders,
   onCloseProviders,
+  onAssist,
 }: {
   api: PierClient;
+  isAdmin?: boolean;
   shareTarget: Session | null;
   onCloseShare(): void;
   showProtocol: boolean;
@@ -37,8 +44,11 @@ export function WorkspaceDialogs({
   onCloseDevices(): void;
   showProviders: boolean;
   onCloseProviders(): void;
+  onAssist?: CoordinatorAssistHandler;
 }) {
   const cache = useQueryClient();
+  const bridgeAssist = useCoordinatorAssistBridge();
+  const resolvedAssist = onAssist ?? bridgeAssist;
   return (
     <>
       <Suspense fallback={null}>
@@ -56,7 +66,14 @@ export function WorkspaceDialogs({
           />
         )}
 
-        {showProviders && <ProvidersDialog client={api} close={onCloseProviders} />}
+        {showProviders && (
+          <ProvidersDialog
+            client={api}
+            close={onCloseProviders}
+            isAdmin={isAdmin}
+            onAssist={resolvedAssist}
+          />
+        )}
       </Suspense>
 
       <PluginSlot name="overlay" context={{}} />

@@ -122,6 +122,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/response-compression.test.ts': 2,
     'tests/pwa-perf-cache-compress.test.ts': 2,
     'tests/coordinator-assist-protocol.test.ts': 8,
+    'tests/ai-native-plugins-ux-web.test.ts': 18,
   }),
 );
 

@@ -621,6 +621,32 @@ export class HubSyncStore {
       .run(status, appliedAt ?? null, planId);
   }
 
+  /**
+   * Permanently mark any pending plans involving `deviceId` as `stale` so toggling
+   * a device's sync state (`enabled -> disabled -> enabled`) can never resurrect
+   * an outdated plan held by another tab or CLI invocation.
+   */
+  invalidatePendingPlansForDevice(ownerId: string, deviceId: string): number {
+    const rows = this.db
+      .prepare("SELECT id, plan_json FROM plans WHERE owner_id = ? AND status = 'pending'")
+      .all(ownerId) as Array<{ id: string; plan_json: string }>;
+    let invalidated = 0;
+    const markStale = this.db.prepare(
+      "UPDATE plans SET status = 'stale' WHERE id = ? AND status = 'pending'",
+    );
+    for (const row of rows) {
+      const parsed = JSON.parse(row.plan_json) as SyncPlan;
+      const affectsDevice =
+        parsed.devices.some((d) => d.deviceId === deviceId) ||
+        Object.hasOwn(parsed.expectedHubDeviceEnabled ?? {}, deviceId);
+      if (affectsDevice) {
+        const res = markStale.run(row.id);
+        invalidated += Number(res.changes ?? 0);
+      }
+    }
+    return invalidated;
+  }
+
   insertConflict(conflict: SyncConflict): void {
     this.db
       .prepare(

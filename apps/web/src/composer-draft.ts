@@ -20,6 +20,27 @@ const supportedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'i
 const dataUrlPattern = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
 
 let storageListeners = 0;
+let pendingFocusSessionId: string | undefined;
+
+export function hasUnconfirmedComposerSend(sessionId: string): boolean {
+  const id = sessionId.trim();
+  if (!id) return false;
+  const draft = loadDraft(id);
+  return Boolean(draft.requestId || draft.failedSend);
+}
+
+/**
+ * Request focus on a session's composer reliably even if the target view is
+ * mounting or emerging from `<Activity mode="hidden">`.
+ */
+export function requestComposerFocus(sessionId: string): void {
+  const id = sessionId.trim();
+  if (!id) return;
+  pendingFocusSessionId = id;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(composerFocusEvent, { detail: { sessionId: id } }));
+  }
+}
 
 function onWindowStorage(event: StorageEvent) {
   if (event.key !== null && !event.key.startsWith(DRAFT_PREFIX)) return;
@@ -118,27 +139,43 @@ export function subscribeComposerFocus(
     scrollToBottom(): void;
   } | null,
 ): () => void {
+  let cancelled = false;
+  const tryFocus = (attemptsRemaining: number) => {
+    if (cancelled) return;
+    const editor = getEditor();
+    const el = editor?.getElement();
+    const visible = Boolean(el && el.isConnected && el.getClientRects().length > 0);
+    if (!editor || !el || !visible) {
+      if (attemptsRemaining > 0 && pendingFocusSessionId === id) {
+        requestAnimationFrame(() => tryFocus(attemptsRemaining - 1));
+      }
+      return;
+    }
+    if (
+      el instanceof HTMLTextAreaElement ? el.disabled : el.getAttribute('aria-disabled') === 'true'
+    ) {
+      if (pendingFocusSessionId === id) pendingFocusSessionId = undefined;
+      return;
+    }
+    if (pendingFocusSessionId === id) pendingFocusSessionId = undefined;
+    editor.focus();
+    editor.setCaret(editor.getValue().length);
+    editor.scrollToBottom();
+  };
+
   const onFocusRequest = (event: Event) => {
     const targetId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
     if (targetId && targetId !== id) return;
-    requestAnimationFrame(() => {
-      const editor = getEditor();
-      const el = editor?.getElement();
-      if (!editor || !el) return;
-      if (
-        el instanceof HTMLTextAreaElement
-          ? el.disabled
-          : el.getAttribute('aria-disabled') === 'true'
-      ) {
-        return;
-      }
-      editor.focus();
-      editor.setCaret(editor.getValue().length);
-      editor.scrollToBottom();
-    });
+    requestAnimationFrame(() => tryFocus(12));
   };
   window.addEventListener(composerFocusEvent, onFocusRequest);
-  return () => window.removeEventListener(composerFocusEvent, onFocusRequest);
+  if (pendingFocusSessionId === id) {
+    requestAnimationFrame(() => tryFocus(12));
+  }
+  return () => {
+    cancelled = true;
+    window.removeEventListener(composerFocusEvent, onFocusRequest);
+  };
 }
 
 function decodeContextImage(image: PierComposerContextImage, index: number): File {
@@ -169,7 +206,7 @@ function decodeContextImage(image: PierComposerContextImage, index: number): Fil
   return new File([bytes], safeName, { type: declaredMime });
 }
 
-function combineDraftText(existing: string, addition: string): string {
+export function combineDraftText(existing: string, addition: string): string {
   if (!addition) return existing;
   if (!existing) return addition;
   if (existing.endsWith('\n\n')) return existing + addition;
@@ -234,6 +271,6 @@ export async function appendComposerDraft(
   }
 
   if (payload.focus !== false) {
-    window.dispatchEvent(new CustomEvent(composerFocusEvent, { detail: { sessionId: id } }));
+    requestComposerFocus(id);
   }
 }

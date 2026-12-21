@@ -24,6 +24,10 @@ import { scanAssetForSecrets } from '../src/security.ts';
 import { resolveRuntimeTargets } from '../src/writers/index.ts';
 import { fromNativeTomlMcp, renderTomlMcpServerBlock } from '../src/writers/toml.ts';
 import { mcpFormStateToPayload, mcpPayloadToFormState } from '../src/web/mcp-form.ts';
+import { sanitizeGitBackupConfig, validateGitRemoteUrl } from '../src/git.ts';
+import { registerSyncServer } from '../src/server.ts';
+import Fastify from 'fastify';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 
 const execFileAsync = promisify(execFile);
 
@@ -1334,6 +1338,7 @@ test('multi-tenant isolation, share guest rejection, read-only MCP tools, offlin
   assert.ok(syncCmd);
   assert.deepEqual(syncCmd.commands.map((c) => c.name()).sort(), [
     'apply',
+    'asset',
     'backup',
     'backup-config',
     'conflicts',
@@ -2963,4 +2968,178 @@ test('round-2 merge fixes: Codex TOML lowercase POSIX env_vars round-trip + fail
   });
   assert.equal(explicitDeletePlan.length, 1);
   assert.equal(explicitDeletePlan[0]!.action, 'delete_on_device');
+});
+
+test('R2 regressions: Phase 4 mid-apply pause skips device B, enabled->disabled->enabled invalidates old plan, and Git lastError/hyphen query params are sanitized', async (t) => {
+  // 1. Git URL hyphenated query params & lastError embedded credential sanitization
+  for (const bad of [
+    'https://example.org/repo.git?access-token=abc123456',
+    'https://example.org/repo.git?api-key=xyz987654',
+    'https://example.org/repo.git?private-token=priv99999',
+    'https://example.org/repo.git?auth-token=auth88888',
+  ]) {
+    assert.throws(() => validateGitRemoteUrl(bad), /secret_rejected|明文凭据|Token/);
+  }
+
+  const sanitizedCfg = sanitizeGitBackupConfig({
+    ownerId: 'admin:',
+    enabled: true,
+    remoteUrl: 'https://legacyCredential123@example.org/a.git?access-token=tok999',
+    branch: 'main',
+    autoBackup: false,
+    lastError:
+      'fatal: Authentication failed for "https://legacyCredential123@example.org/a.git?api-key=secretKey999"',
+    updatedAt: '2026-12-21T00:00:00.000Z',
+  });
+  assert.equal(sanitizedCfg.remoteUrl.includes('legacyCredential123'), false);
+  assert.equal(sanitizedCfg.remoteUrl.includes('tok999'), false);
+  assert.equal(sanitizedCfg.lastError?.includes('legacyCredential123'), false);
+  assert.equal(sanitizedCfg.lastError?.includes('secretKey999'), false);
+  assert.match(sanitizedCfg.lastError ?? '', /https:\/\/\*\*\*@example\.org\/a\.git/);
+
+  // 2. Phase 4 mid-apply pause of device B while device A is applying + enabled->disabled->enabled plan invalidation
+  const root = await mkdtemp(join(tmpdir(), 'pier-sync-phase4-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const app = Fastify();
+  t.after(() => app.close());
+  const appliedDeviceIds: string[] = [];
+  let onApplyDeviceA: (() => Promise<void>) | undefined;
+
+  const mockHost = {
+    stateDir: root,
+    workspace: () => ({ id: 'ws-hub', name: 'Hub', role: 'hub' as const }),
+    onWorkspaceChange: () => () => {},
+    log: () => {},
+    emitEvent: () => {},
+    registerAgentTool: () => {},
+    registerAttentionProvider: () => {},
+    getRequestPrincipal: () => ({ id: 'admin-1', role: 'admin' as const }),
+    authorizeResource: async () => true,
+    listDevices: async () => [
+      { id: 'dev-a', name: 'Device A', local: true, online: true },
+      { id: 'dev-b', name: 'Device B', local: false, online: true },
+    ],
+    callDevicePlugin: async <T>(deviceId: string, _pluginId: string, method: string) => {
+      if (method === 'scan') {
+        return {
+          deviceId,
+          os: 'linux',
+          platform: 'linux',
+          deviceTags: [],
+          disabledAssets: [],
+          targets: [
+            {
+              targetKey: 'codex-rules',
+              runtimeIds: ['codex'],
+              sourceIds: ['src-codex'],
+              format: 'markdown-block',
+              filePath: `/tmp/${deviceId}/AGENTS.md`,
+            },
+          ],
+          unsupportedSources: [],
+          baselines: [],
+          items: [],
+          fileHashes: {},
+          deviceConfigHash: `cfg-${deviceId}`,
+          scannedAt: new Date().toISOString(),
+        } as T;
+      }
+      if (method === 'plan') {
+        return {
+          items: [],
+          fileHashes: {},
+          deviceConfigHash: `cfg-${deviceId}`,
+        } as T;
+      }
+      if (method === 'verify') {
+        return { ok: true } as T;
+      }
+      if (method === 'apply') {
+        appliedDeviceIds.push(deviceId);
+        if (deviceId === 'dev-a' && onApplyDeviceA) {
+          await onApplyDeviceA();
+        }
+        return { snapshots: [], conflictCopies: {} } as T;
+      }
+      if (method === 'commitBaselines') {
+        return { ok: true } as T;
+      }
+      throw new Error(`unexpected device method ${method}`);
+    },
+    registerRoutes: (register: (api: unknown) => void) => {
+      register(app);
+    },
+  } as unknown as PierPluginServerHost;
+
+  const handle = registerSyncServer(mockHost);
+  t.after(() => handle.close());
+  await app.ready();
+
+  // Case A: Generate plan -> disable dev-b -> re-enable dev-b -> apply MUST fail 409 plan_stale
+  const plan1Res = await app.inject({ method: 'POST', url: '/sync/plans', payload: {} });
+  assert.equal(plan1Res.statusCode, 200);
+  const plan1Id = (plan1Res.json() as { plan: SyncPlan }).plan.id;
+
+  const disableRes = await app.inject({
+    method: 'PATCH',
+    url: '/sync/devices/dev-b',
+    payload: { enabled: false },
+  });
+  assert.equal(disableRes.statusCode, 200);
+  const reEnableRes = await app.inject({
+    method: 'PATCH',
+    url: '/sync/devices/dev-b',
+    payload: { enabled: true },
+  });
+  assert.equal(reEnableRes.statusCode, 200);
+
+  const staleApply1 = await app.inject({ method: 'POST', url: `/sync/plans/${plan1Id}/apply` });
+  assert.equal(staleApply1.statusCode, 409);
+
+  // Case B: Generate plan2 -> pause dev-b MID-Phase-4 while dev-a is applying -> dev-b MUST NOT receive apply!
+  const plan2Res = await app.inject({ method: 'POST', url: '/sync/plans', payload: {} });
+  assert.equal(plan2Res.statusCode, 200);
+  const plan2Id = (plan2Res.json() as { plan: SyncPlan }).plan.id;
+
+  onApplyDeviceA = async () => {
+    const midDisable = await app.inject({
+      method: 'PATCH',
+      url: '/sync/devices/dev-b',
+      payload: { enabled: false },
+    });
+    assert.equal(midDisable.statusCode, 200);
+  };
+
+  const apply2Res = await app.inject({ method: 'POST', url: `/sync/plans/${plan2Id}/apply` });
+  assert.equal(apply2Res.statusCode, 409);
+  assert.deepEqual(appliedDeviceIds, ['dev-a']);
+
+  // Case C: Pausing the final device while its apply is in flight MUST NOT overwrite stale status back to applied
+  const reEnableB = await app.inject({
+    method: 'PATCH',
+    url: '/sync/devices/dev-b',
+    payload: { enabled: true },
+  });
+  assert.equal(reEnableB.statusCode, 200);
+  const plan3Res = await app.inject({
+    method: 'POST',
+    url: '/sync/plans',
+    payload: { deviceIds: ['dev-a'] },
+  });
+  assert.equal(plan3Res.statusCode, 200);
+  const plan3Id = (plan3Res.json() as { plan: SyncPlan }).plan.id;
+
+  onApplyDeviceA = async () => {
+    const midDisableA = await app.inject({
+      method: 'PATCH',
+      url: '/sync/devices/dev-a',
+      payload: { enabled: false },
+    });
+    assert.equal(midDisableA.statusCode, 200);
+  };
+  const apply3Res = await app.inject({ method: 'POST', url: `/sync/plans/${plan3Id}/apply` });
+  assert.equal(apply3Res.statusCode, 409);
+  const plan3ListRes = await app.inject({ method: 'GET', url: `/sync/plans/${plan3Id}` });
+  assert.equal(plan3ListRes.statusCode, 200);
+  assert.equal((plan3ListRes.json() as { plan: SyncPlan }).plan.status, 'stale');
 });

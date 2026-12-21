@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { RuntimeSource, Session } from '@ai-pier/core';
-import type { PierSidePaneClient } from '@ai-pier/core/plugin';
+import type { PierSidePaneClient, PierWebPluginHost } from '@ai-pier/core/plugin';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
+import { CronAssistHeader } from './CronAssistHeader.tsx';
 import type {
   CreateCronJobInput,
   CronHistoryResponse,
@@ -33,6 +34,7 @@ export interface CronViewProps {
   devices: readonly { id: string; name: string; online: boolean }[];
   runtimes: readonly RuntimeSource[];
   onSelectSession(sessionId: string): void;
+  onAssist?: PierWebPluginHost['configureWithCoordinator'];
 }
 
 type StatusFilter = 'all' | 'enabled' | 'paused';
@@ -198,6 +200,7 @@ export function CronView({
   devices,
   runtimes,
   onSelectSession,
+  onAssist,
 }: CronViewProps) {
   const isEn = locale === 'en';
   const [jobs, setJobs] = useState<CronJob[]>([]);
@@ -569,6 +572,24 @@ export function CronView({
     return { total: jobs.length, enabled, paused, failed };
   }, [jobs]);
 
+  const nearestJob = useMemo(() => {
+    let best: { job: CronJob; ms: number } | null = null;
+    for (const job of jobs) {
+      if (!job.enabled || !job.nextRunAt) continue;
+      const ms = Date.parse(job.nextRunAt);
+      if (!Number.isFinite(ms)) continue;
+      if (!best || ms < best.ms) {
+        best = { job, ms };
+      }
+    }
+    return best?.job ?? null;
+  }, [jobs]);
+
+  const nearestCountdown = useMemo(
+    () => (nearestJob?.nextRunAt ? formatCountdown(nearestJob.nextRunAt, nowMs, locale) : null),
+    [nearestJob, nowMs, locale],
+  );
+
   const filteredJobs = useMemo(() => {
     if (filter === 'enabled') return jobs.filter((j) => j.enabled);
     if (filter === 'paused') return jobs.filter((j) => !j.enabled);
@@ -589,8 +610,8 @@ export function CronView({
             <h1 className="pier-cron-title">{isEn ? 'Automations' : '定时任务'}</h1>
             <p className="pier-cron-subtitle">
               {isEn
-                ? 'Schedule recurring 5-field Cron jobs or one-shot timers to wake or launch sessions safely.'
-                : '使用 5 段 Cron 表达式或一次性定时，安全唤醒既有会话或按需新建会话。'}
+                ? 'Review scheduled tasks, toggle them in one click, or let your coordinator set up new schedules in plain language.'
+                : '一眼掌控所有定时任务状态与一键启停，复杂周期与目标直接交给主控代配。'}
             </p>
           </div>
           <div className="pier-cron-header-actions">
@@ -603,16 +624,18 @@ export function CronView({
             >
               {refreshing ? (isEn ? 'Refreshing…' : '刷新中…') : isEn ? 'Refresh' : '刷新'}
             </button>
-            <button
-              type="button"
-              className="pier-cron-btn is-primary"
-              data-testid="cron-new-job-btn"
-              onClick={openCreateModal}
-            >
-              {isEn ? '+ New Job' : '+ 新建任务'}
-            </button>
           </div>
         </header>
+
+        <CronAssistHeader
+          locale={locale}
+          theme={theme}
+          counts={counts}
+          nearestCountdown={nearestCountdown}
+          nearestJobName={nearestJob?.name}
+          onAssist={onAssist}
+          onOpenManualCreate={openCreateModal}
+        />
 
         <section
           className="pier-cron-toolbar"
@@ -698,13 +721,17 @@ export function CronView({
                   : '当前筛选下没有任务'}
             </p>
             <p className="pier-cron-empty-desc">
-              {isEn
-                ? 'Create a recurring Cron schedule or one-shot timer to automate session check-ins.'
-                : '创建一个周期 Cron 或一次性定时任务，按计划自动唤醒或创建会话。'}
+              {jobs.length === 0
+                ? isEn
+                  ? 'Pick a quick scenario above or tell your coordinator in plain language — or open the manual editor anytime.'
+                  : '在上方点选常用场景或直接一句话告诉主控即可设好，也可以随时打开手动表单精细配置。'
+                : isEn
+                  ? 'Try switching the status filter above to view paused or active tasks.'
+                  : '切换上方状态筛选即可查看全部定时任务。'}
             </p>
             {jobs.length === 0 && (
-              <button type="button" className="pier-cron-btn is-primary" onClick={openCreateModal}>
-                {isEn ? '+ Create first job' : '+ 创建首个任务'}
+              <button type="button" className="pier-cron-btn" onClick={openCreateModal}>
+                {isEn ? 'Create manually' : '手动新建任务'}
               </button>
             )}
           </div>

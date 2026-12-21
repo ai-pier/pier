@@ -1,12 +1,18 @@
+import { readFile } from 'node:fs/promises';
 import { type Command, Option } from 'commander';
 import { PierPluginCliError, type PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { SyncClient } from './client.ts';
 import {
   deviceTagPattern,
+  syncAssetKeyPattern,
   syncAssetKinds,
+  syncDeviceOsList,
+  type AssetScope,
   type SyncAssetKind,
+  type SyncAssetPayload,
   type SyncConflictResolution,
+  type SyncDeviceOs,
 } from './model.ts';
 
 function parseBoolOption(raw: string, flagName: string): boolean {
@@ -39,6 +45,34 @@ function parseDeviceTagsCsv(raw: string): string[] {
     }
   }
   return [...new Set(tags)].sort();
+}
+
+function parseOsCsv(raw: string): SyncDeviceOs[] {
+  const allowed = new Set<string>(syncDeviceOsList);
+  const values = raw
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  for (const val of values) {
+    if (!allowed.has(val)) {
+      throw new PierPluginCliError(
+        'invalid_argument',
+        `--os 包含不支持的系统 "${val}"，可选值：${syncDeviceOsList.join(', ')}。`,
+      );
+    }
+  }
+  return [...new Set(values)] as SyncDeviceOs[];
+}
+
+function parseRuntimesCsv(raw: string): string[] {
+  return [
+    ...new Set(
+      raw
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  ];
 }
 
 export function registerCli(ctx: PierPluginCliContext) {
@@ -74,6 +108,148 @@ export function registerCli(ctx: PierPluginCliContext) {
       ]);
       output({ assets, devices: devices.devices });
     });
+
+  const assetCmd = syncCmd
+    .command('asset')
+    .description('查看或纳管 Hub 标准同步资产（memory / skill / rule / mcp，严禁明文密钥）');
+
+  assetCmd
+    .command('list')
+    .description('列出 Hub 标准同步资产')
+    .addOption(new Option('--kind <kind>', '按资产类型筛选').choices([...syncAssetKinds]))
+    .option('--all', '包含已删除资产')
+    .action(async (opts: { kind?: SyncAssetKind; all?: boolean }) => {
+      output({
+        assets: await client().listAssets({ kind: opts.kind, includeDeleted: !!opts.all }),
+      });
+    });
+
+  assetCmd
+    .command('create')
+    .description(
+      '创建或更新一条 Hub 标准同步资产（POST /api/sync/assets，自动执行零密钥与格式校验）',
+    )
+    .addOption(
+      new Option('--kind <kind>', '资产类型').choices([...syncAssetKinds]).makeOptionMandatory(),
+    )
+    .requiredOption('--key <key>', '资产唯一标识（小写字母/数字及 ._-）')
+    .option('--title <title>', '资产标题或说明')
+    .option('--content <text>', 'Markdown / SKILL.md 正文内容（适用于 rule/memory/skill）')
+    .option('--file <path>', '从本地文件读取正文内容（适用于 rule/memory/skill）')
+    .option('--payload-json <json>', '完整载荷 JSON（适用于 mcp 或多文件 skill）')
+    .option('--os <csv>', `限定目标系统（逗号分隔：${syncDeviceOsList.join(',')}）`)
+    .option('--tags <csv>', '限定设备标签（逗号分隔）')
+    .option('--runtimes <csv>', '限定目标运行时（逗号分隔，如 codex,claude,agy）')
+    .option('--expected-revision <n>', '可选乐观锁期望版本（新建为 0）')
+    .action(
+      async (opts: {
+        kind: SyncAssetKind;
+        key: string;
+        title?: string;
+        content?: string;
+        file?: string;
+        payloadJson?: string;
+        os?: string;
+        tags?: string;
+        runtimes?: string;
+        expectedRevision?: string;
+      }) => {
+        const key = opts.key.trim();
+        if (!syncAssetKeyPattern.test(key)) {
+          throw new PierPluginCliError(
+            'invalid_argument',
+            `--key "${key}" 格式无效，仅允许小写字母、数字及 ._-（1~64 字符）。`,
+          );
+        }
+
+        const sourcesCount = [opts.content, opts.file, opts.payloadJson].filter(
+          (v) => v !== undefined,
+        ).length;
+        if (sourcesCount === 0) {
+          throw new PierPluginCliError(
+            'invalid_argument',
+            '必须通过 --content、--file 或 --payload-json 提供资产内容。',
+          );
+        }
+        if (sourcesCount > 1) {
+          throw new PierPluginCliError(
+            'invalid_argument',
+            '--content、--file 与 --payload-json 只能三选一。',
+          );
+        }
+
+        let payload: SyncAssetPayload;
+        if (opts.payloadJson !== undefined) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(opts.payloadJson);
+          } catch {
+            throw new PierPluginCliError(
+              'invalid_argument',
+              '--payload-json 必须是合法的 JSON 字符串。',
+            );
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new PierPluginCliError('invalid_argument', '--payload-json 必须是 JSON 对象。');
+          }
+          payload = parsed as SyncAssetPayload;
+        } else {
+          if (opts.kind === 'mcp') {
+            throw new PierPluginCliError(
+              'invalid_argument',
+              'mcp 类型资产请通过 --payload-json 提供配置（敏感变量须使用 ${ENV_VAR} 引用）。',
+            );
+          }
+          const rawContent =
+            opts.file !== undefined ? await readFile(opts.file, 'utf8') : (opts.content ?? '');
+          const trimmedTitle = opts.title?.trim();
+          if (opts.kind === 'skill') {
+            payload = {
+              ...(trimmedTitle ? { description: trimmedTitle } : {}),
+              files: [{ path: 'SKILL.md', content: rawContent }],
+            };
+          } else {
+            payload = {
+              ...(trimmedTitle ? { title: trimmedTitle } : {}),
+              content: rawContent,
+            };
+          }
+        }
+
+        const scope: AssetScope = {
+          ...(opts.os !== undefined && opts.os.trim() ? { os: parseOsCsv(opts.os) } : {}),
+          ...(opts.tags !== undefined && opts.tags.trim()
+            ? { deviceTags: parseDeviceTagsCsv(opts.tags) }
+            : {}),
+          ...(opts.runtimes !== undefined && opts.runtimes.trim()
+            ? { runtimeIds: parseRuntimesCsv(opts.runtimes) }
+            : {}),
+        };
+
+        let expectedRevision: number | undefined;
+        if (opts.expectedRevision !== undefined) {
+          const num = Number(opts.expectedRevision);
+          if (!Number.isInteger(num) || num < 0) {
+            throw new PierPluginCliError(
+              'invalid_argument',
+              '--expected-revision 必须是非负整数。',
+            );
+          }
+          expectedRevision = num;
+        }
+
+        output(
+          await client().upsertAsset({
+            kind: opts.kind,
+            key,
+            title: opts.title?.trim() || key,
+            payload,
+            scope,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          }),
+        );
+      },
+    );
 
   syncCmd
     .command('device <deviceId>')
