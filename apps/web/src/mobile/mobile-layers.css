@@ -13,4 +13,10 @@
   .app-frame:is([data-mobile-layer='detail'], [data-mobile-layer='compose']) .shell .sidebar {
     display: none;
   }
+
+  /* On mobile, NewChatFab in the thumb zone owns new-session entry; hide the
+     duplicate top sidebar button without affecting desktop or standalone embeds. */
+  .app-frame[data-mobile-layer] .sidebar .sidebar-new-chat-btn {
+    display: none;
+  }
 }

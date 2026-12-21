@@ -342,6 +342,33 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
           </div>
         )}
 
+        {host?.slots.some((slot) => slot.name === 'sidebar.top') && (
+          <SidebarTree
+            rows={rows}
+            context={{
+              sessions: filtered,
+              selectedSessionId: selected,
+              search,
+              triage,
+              hasActiveFilter,
+              isEn,
+              grouped: groupMode !== 'none',
+              dismissals,
+              dismissible: new Set(
+                filtered
+                  .filter(
+                    (s) =>
+                      onDismissAttention &&
+                      isDismissibleAttention(s) &&
+                      !isSessionAttentionDismissed(s, dismissals),
+                  )
+                  .map((s) => s.id),
+              ),
+              dismiss: (s) => onDismissAttention?.([s]),
+            }}
+          />
+        )}
+
         {!filtered.length && (!partitioned || hasActiveFilter) && (
           <p role="status" className="empty">
             {loading
@@ -368,33 +395,6 @@ export function PierSessionSidebar(props: PierSessionSidebarProps) {
                     ? 'No native sessions discovered yet.'
                     : '尚未发现原生会话。'}
           </p>
-        )}
-
-        {host?.slots.some((slot) => slot.name === 'sidebar.top') && (
-          <SidebarTree
-            rows={rows}
-            context={{
-              sessions: filtered,
-              selectedSessionId: selected,
-              search,
-              triage,
-              hasActiveFilter,
-              isEn,
-              grouped: groupMode !== 'none',
-              dismissals,
-              dismissible: new Set(
-                filtered
-                  .filter(
-                    (s) =>
-                      onDismissAttention &&
-                      isDismissibleAttention(s) &&
-                      !isSessionAttentionDismissed(s, dismissals),
-                  )
-                  .map((s) => s.id),
-              ),
-              dismiss: (s) => onDismissAttention?.([s]),
-            }}
-          />
         )}
         {partitioned ? (
           <>

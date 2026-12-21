@@ -2765,6 +2765,19 @@ test(
       .getByTestId('session-dismiss-btn')
       .click();
     await page.getByText('暂无待介入会话。', { exact: true }).waitFor();
+    const emptyOrder = await page.evaluate(() => {
+      const scope = document.querySelector<HTMLElement>('[data-testid="matter-scope-bar"]');
+      const empty = document.querySelector<HTMLElement>('.pier-session-sidebar .empty');
+      if (!scope || !empty) return null;
+      const scopeRect = scope.getBoundingClientRect();
+      const emptyRect = empty.getBoundingClientRect();
+      return { scopeBottom: scopeRect.bottom, emptyTop: emptyRect.top };
+    });
+    assert.ok(emptyOrder, 'scope bar and empty state are both rendered');
+    assert.ok(
+      emptyOrder.scopeBottom <= emptyOrder.emptyTop + 1,
+      `matter-scope-bar (${emptyOrder.scopeBottom}) must stay above empty status (${emptyOrder.emptyTop})`,
+    );
     await waitFor(async () => {
       const ws = await matters.mattersWorkspace();
       return ws.delegations.find((d) => d.id === del3.id)?.status === 'paused-by-human';

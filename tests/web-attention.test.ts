@@ -143,6 +143,9 @@ test(
       await page.getByTestId('attention-clear-all').click();
       await page.getByText('暂无待介入会话。', { exact: true }).waitFor();
       await page.getByTestId('attention-dismissed-foot').waitFor();
+      // Switching away from attention while count is 0 hides the 待介入 tab on demand
+      await page.locator('.triage-tab', { hasText: '全部' }).click();
+      assert.equal(await attentionTab.count(), 0);
 
       // Simulate Codex writing thread_settings_applied metadata (updatedAt advances while activity.since stays unchanged!)
       sessionA.updatedAt = new Date(now + 10_000).toISOString();
@@ -153,20 +156,24 @@ test(
       await phone.goto(address + '/#token=' + encodeURIComponent(journal.token));
       await openMobileSessionList(phone);
       await phone.getByTestId('session-row').first().waitFor();
-      await phone.locator('.triage-tab', { hasText: '待介入' }).click();
-      await phone.getByText('暂无待介入会话。', { exact: true }).waitFor();
+      assert.equal(await phone.getByTestId('sidebar-new-chat').isVisible(), false);
+      assert.equal(await phone.getByTestId('mobile-new-chat-fab').isVisible(), true);
+      // Attention tab stays hidden on demand while 0 items need attention
+      assert.equal(await phone.locator('.triage-tab', { hasText: '待介入' }).count(), 0);
 
       // Now simulate a genuinely NEW failure on sessionA (activity.since advances!) -> MUST resurface!
       const newerFailAt = new Date(now + 20_000).toISOString();
       sessionA.activity = { state: 'failed', since: newerFailAt };
       sessionA.updatedAt = newerFailAt;
       await phone.getByRole('button', { name: '刷新', exact: true }).click();
-      await phone.locator('.triage-tab', { hasText: '待介入' }).getByText('1').waitFor();
+      const phoneAttentionTab = phone.locator('.triage-tab', { hasText: '待介入' });
+      await phoneAttentionTab.getByText('1').waitFor();
+      await phoneAttentionTab.click();
       await phone.getByTestId('session-row').filter({ hasText: '近期失败任务 A' }).waitFor();
 
       // Restore brings both failed items back cleanly
       await phone.getByTestId('attention-restore-all').click();
-      await phone.locator('.triage-tab', { hasText: '待介入' }).getByText('2').waitFor();
+      await phoneAttentionTab.getByText('2').waitFor();
       await phone.getByTestId('session-row').filter({ hasText: '近期失败任务 A' }).click();
       await phone.getByTestId('thread-alert').click();
       await phone.getByTestId('thread-dismiss-attention').click();

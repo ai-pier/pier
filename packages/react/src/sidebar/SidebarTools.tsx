@@ -214,16 +214,18 @@ export function SidebarTools({
             <span>{isEn ? 'All' : '全部'}</span>
             <span>{sessions.length}</span>
           </button>
-          <button
-            type="button"
-            className="triage-tab"
-            aria-pressed={triage === 'attention'}
-            onClick={() => setTriage('attention')}
-          >
-            {attentionCount > 0 && <span className="triage-dot is-alert" />}
-            <span>{isEn ? 'Attention' : '待介入'}</span>
-            {attentionCount > 0 && <span>{attentionCount}</span>}
-          </button>
+          {(attentionCount > 0 || triage === 'attention') && (
+            <button
+              type="button"
+              className="triage-tab"
+              aria-pressed={triage === 'attention'}
+              onClick={() => setTriage('attention')}
+            >
+              {attentionCount > 0 && <span className="triage-dot is-alert" />}
+              <span>{isEn ? 'Attention' : '待介入'}</span>
+              {attentionCount > 0 && <span>{attentionCount}</span>}
+            </button>
+          )}
           <button
             type="button"
             className="triage-tab"
