@@ -5,7 +5,12 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 import type { z } from 'zod';
-import type { createMatterSchema, memorySchema, updateMatterSchema } from './schemas.ts';
+import {
+  matterLimits,
+  type createMatterSchema,
+  type memorySchema,
+  type updateMatterSchema,
+} from './schemas.ts';
 import type {
   Assignment,
   Binding,
@@ -658,7 +663,7 @@ export class MattersStore {
           childSessionId,
           input.goal,
           input.acceptanceCriteria ?? null,
-          input.maxAutoRounds ?? 3,
+          input.maxAutoRounds ?? matterLimits.defaultMaxAutoRounds,
           target.mode ?? 'work',
           target.cwd,
           target.deviceId ?? null,

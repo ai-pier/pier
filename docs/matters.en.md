@@ -123,7 +123,7 @@ The examples below use a generic open-source project `Web Platform` (`acme/app`)
 # 1. Create a root Matter (capture the returned JSON id as ROOT_ID)
 pier matter create "Web Platform" \
   --summary "Core web platform development and release coordination" \
-  --max-auto-rounds 3
+  --max-auto-rounds 20
 
 # 2. Nest a child Matter (inherits root memory; capture id as RELEASE_ID)
 pier matter create "Release v1.0" \
@@ -422,7 +422,7 @@ Key governance mechanics:
 - **Coalesced Non-Interrupting Wakeups**: If the Coordinator is `running` or `waiting-approval`, child completions queue silently and flush as a **single** coalesced `<pier-matter-events>` wakeup once the Coordinator turns `idle` (default debounce `800 ms`, configurable via plugin option `coalesceMs`).
 - **Middle-Layer Bubble-Up Guard**: A recursive middle-layer coordinator (`childRole: "coordinator"`) will not prematurely wake its own parent supervisor while it still has open child delegations.
 - **Native Approval Transparency (`waiting-approval`)**: Native child approval prompts mirror onto the delegation as `waiting-approval` and surface for user action; when auto-wake is enabled, the Coordinator is informed without spending a review round, while approval authority stays strictly with the human.
-- **`needs-human` Escalation & Thread-Top Action Card (`thread.top`)**: Exceeding `maxAutoRounds` (default `3`, range `0..10`), a wakeup delivery error, or an explicit `matter_escalate` / `pier matter escalate` moves the delegation to `needs-human` and surfaces it in `/api/attention` (`Needs Attention`, deduplicated once on `childSessionId`). Opening either the child or supervisor session displays a **Thread-Top Action Card** with the goal, reason, round counter, clickable **suggested option pills** (which send your decision, reset `autoRounds`, and restore `active`), plus 1-click **`Mark Completed`**, **`Resume Delegation`**, and **`Cancel Delegation`**. Sending any direct manual message to the child automatically clears the `needs-human` alert into `paused-by-human`; you can also quick-clear from the sidebar row `×` button.
+- **`needs-human` Escalation & Thread-Top Action Card (`thread.top`)**: Exceeding `maxAutoRounds` (default `20`, range `0..100`), a wakeup delivery error, or an explicit `matter_escalate` / `pier matter escalate` moves the delegation to `needs-human` and surfaces it in `/api/attention` (`Needs Attention`, deduplicated once on `childSessionId`). Opening either the child or supervisor session displays a **Thread-Top Action Card** with the goal, reason, round counter, clickable **suggested option pills** (which send your decision, reset `autoRounds`, and restore `active`), plus 1-click **`Mark Completed`**, **`Resume Delegation`**, and **`Cancel Delegation`**. Sending any direct manual message to the child automatically clears the `needs-human` alert into `paused-by-human`; you can also quick-clear from the sidebar row `×` button.
 - **Human Takeover Protection (`paused-by-human`)**: Sending a direct human reply to a delegated child automatically pauses auto-callbacks so the Coordinator never talks over you; internal coordinator updates via MCP `session_send` or `pier send --as-agent` keep callbacks active. Resume anytime from `MatterDrawer` or via `pier matter delegation <id> --status active`.
 
 ![Thread-Top Needs-Human Action Card alongside docked PierSidePane HTML artifact preview and Terminal/Browser tabs](./images/matters-action-card-sidepane.en.png)
@@ -470,11 +470,12 @@ pier matter list
 pier matter list --parent root
 pier matter list --all
 
-# 2. Create root/child Matters (rounds, --no-auto-wake, permission mode)
+# 2. Create or update root/child Matters (rounds 0..100 default 20, --no-auto-wake, permission mode)
 pier matter create "Web Platform" \
-  --summary "Core platform coordination" --max-auto-rounds 3
+  --summary "Core platform coordination" --max-auto-rounds 20
 pier matter create "Release v1.0" \
   --parent "$ROOT_ID" --permission-mode auto
+pier matter update "$ROOT_ID" --max-auto-rounds 20
 
 # 3. Inspect Matter context, inherited memory, filtered roster & delegations
 pier matter show "$MATTER_ID" --only-active --query sidebar --descendants

@@ -1,98 +1,7 @@
 /* ==========================================================================
-   Zero-Friction Bootstrap: Create Drawer Launch Card & Session Promote Modal
+   Session Promote Modal (Launch Card styles live in ./create-form.css)
    (Strictly built on --pier-* semantic tokens with theme-safe fallbacks)
    ========================================================================== */
-.matter-bootstrap-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--pier-radius-md, var(--radius-md, 10px));
-  border: 1px dashed var(--pier-border, var(--border-default));
-  background: var(--pier-subtle-fill, var(--bg-subtle));
-  color: var(--pier-text, var(--ink-primary));
-  font-family: var(--pier-font, var(--font-sans));
-  transition: border-color 140ms ease;
-}
-
-.matter-bootstrap-card.is-armed {
-  border-style: solid;
-  border-color: var(--pier-focus, var(--border-strong));
-}
-
-.matter-bootstrap-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  min-width: 0;
-}
-
-.matter-bootstrap-toggle {
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--pier-text, var(--ink-primary));
-  cursor: pointer;
-  min-width: 0;
-  flex: 1 1 190px;
-}
-
-.matter-bootstrap-toggle input {
-  margin: 2px 0 0;
-  accent-color: var(--pier-focus, var(--accent));
-  flex-shrink: 0;
-}
-
-.matter-bootstrap-head-actions {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  flex-shrink: 0;
-  max-width: 100%;
-}
-
-.matter-bootstrap-template-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
-  border: 1px solid var(--pier-border, var(--border-default));
-  background: var(--pier-preset-canvas, var(--bg-canvas));
-  color: var(--pier-text-secondary, var(--ink-secondary));
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  max-width: 100%;
-  transition:
-    background 120ms ease,
-    border-color 120ms ease,
-    color 120ms ease;
-}
-
-.matter-bootstrap-template-btn:hover {
-  background: var(--pier-hover, var(--bg-hover));
-  border-color: var(--pier-focus, var(--border-strong));
-  color: var(--pier-text, var(--ink-primary));
-}
-
-.matter-bootstrap-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pier-text, var(--ink-primary));
-  cursor: pointer;
-  min-width: 0;
-}
-
 .matter-bootstrap-badge {
   display: inline-flex;
   align-items: center;
@@ -106,78 +15,6 @@
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
-}
-
-.matter-bootstrap-card textarea {
-  width: 100%;
-  box-sizing: border-box;
-  resize: vertical;
-  min-height: 54px;
-  padding: 7px 9px;
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
-  border: 1px solid var(--pier-border, var(--border-default));
-  background: var(--pier-preset-canvas, var(--bg-canvas));
-  color: var(--pier-text, var(--ink-primary));
-  font-family: var(--pier-font, var(--font-sans));
-  font-size: 12.5px;
-  line-height: 1.45;
-}
-
-.matter-bootstrap-card textarea::placeholder {
-  color: var(--pier-muted, var(--ink-muted));
-}
-
-.matter-bootstrap-card textarea:focus {
-  outline: none;
-  border-color: var(--pier-focus, var(--accent));
-}
-
-.matter-bootstrap-env {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 2px;
-}
-
-.matter-bootstrap-env-grid {
-  display: grid;
-  grid-template-columns: minmax(120px, 0.9fr) minmax(0, 1.5fr);
-  gap: 8px;
-}
-
-.matter-bootstrap-env-grid .matter-field {
-  min-width: 0;
-}
-
-.matter-bootstrap-env-grid input,
-.matter-bootstrap-env-grid select {
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  height: 32px;
-  padding: 0 9px;
-  border: 1px solid var(--pier-border, var(--border-default));
-  border-radius: var(--pier-radius-xs, var(--radius-xs, 5px));
-  background: var(--pier-preset-canvas, var(--bg-canvas));
-  color: var(--pier-text, var(--ink-primary));
-  font-size: 12.5px;
-}
-
-.matter-bootstrap-env-grid input:focus,
-.matter-bootstrap-env-grid select:focus {
-  outline: none;
-  border-color: var(--pier-focus, var(--accent));
-}
-
-.matter-bootstrap-hint {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--pier-muted, var(--ink-muted));
-}
-
-.matter-bootstrap-coldstart-hint {
-  color: var(--pier-text-secondary, var(--ink-secondary));
 }
 
 /* Lightweight Session -> Matter Coordinator Promotion Modal */
@@ -355,16 +192,6 @@
 }
 
 @media (max-width: 760px) {
-  .matter-bootstrap-env-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .matter-bootstrap-card textarea,
-  .matter-bootstrap-env-grid input,
-  .matter-bootstrap-env-grid select {
-    font-size: 13px;
-  }
-
   .matter-promote-field input,
   .matter-promote-field select {
     font-size: 15px;

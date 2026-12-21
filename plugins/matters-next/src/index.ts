@@ -31,6 +31,7 @@ export function createMattersNextPlugin(options: { worktreeBase?: string } = {})
 }
 
 export * from './cold-start.ts';
+export { matterLimits } from './schemas.ts';
 export { matterTools };
 export const mattersNextPlugin = createMattersNextPlugin();
 export default mattersNextPlugin;

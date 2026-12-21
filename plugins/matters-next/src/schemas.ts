@@ -2,6 +2,11 @@ import { z } from 'zod';
 import { agentIdPattern, pierMcpAccessModes, providerIdPattern } from '@ai-pier/core';
 import { coldStartLocales } from './cold-start.ts';
 
+export const matterLimits = {
+  maxAutoRounds: 100,
+  defaultMaxAutoRounds: 20,
+} as const;
+
 const text = (limit: number) => z.string().trim().min(1).max(limit);
 export const idSchema = text(200);
 export const memoryKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
@@ -96,7 +101,7 @@ const task = {
   supervisorSessionId: idSchema,
   goal: text(1000),
   acceptanceCriteria: z.string().max(2000).optional(),
-  maxAutoRounds: z.int().min(0).max(10).optional(),
+  maxAutoRounds: z.int().min(0).max(matterLimits.maxAutoRounds).optional(),
 };
 export const createDelegationSchema = z.strictObject({
   ...task,

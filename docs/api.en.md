@@ -141,7 +141,8 @@ pier grant revoke "$SESSION_ID" "$GRANT_ID"
 # Recursive Matters, inherited memory & multi-coordinator delegation (see docs/matters.en.md; requires pier plugin add matters)
 pier matter start "AI Pier" [--session "$SELF_ID" | --prompt "Opening goal"] [--memory "Initial memory"] [--parent "$ROOT_ID"]
 pier matter list [--parent root]
-pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "Goals"] [--max-auto-rounds 3] [--no-auto-wake]
+pier matter create "AI Pier" [--parent "$ROOT_ID"] [--summary "Goals"] [--max-auto-rounds 20] [--no-auto-wake]
+pier matter update "$MATTER_ID" [--max-auto-rounds <n>] [--permission-mode <mode> | --clear-permission-mode] [--summary <text>]
 pier matter show "$MATTER_ID" [--session <id>] [--query <text>] [--only-active] [--descendants]
 pier matter note "$SESSION_ID" [--summary <text> | --clear-summary] [--tags <a,b> | --clear-tags] [--state active|done|archived]
 pier matter dispatch "$MATTER_ID" --goal <text> [--supervisor <id>] [--agent <agent>] [--cwd <dir>] [--text <text> | --stdin] [--acceptance <text>] [--role member|coordinator] [--device <id>] [--provider <id>] [--model <model>] [--effort <effort>] [--permission-mode <mode>] [--mcp read|read-write] [--max-auto-rounds <n>] [--request-id <uuid>]
