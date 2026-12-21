@@ -418,7 +418,7 @@ async function openPage(browser: Browser, seed?: unknown, errors = pageErrors): 
   page.on('pageerror', (error) => errors.push(error.message));
   if (seed !== undefined) {
     await page.addInitScript((draft) => {
-      window.sessionStorage.setItem('ai-pier.draft.sess-conflict', JSON.stringify(draft));
+      window.localStorage.setItem('ai-pier.draft.sess-conflict', JSON.stringify(draft));
     }, seed);
   }
   return page;
@@ -1221,7 +1221,7 @@ test(
       await editor.waitFor();
       await editor.fill('刷新后仍在的草稿');
       await page.waitForFunction(() =>
-        window.sessionStorage.getItem('ai-pier.draft.sess-conflict')?.includes('刷新后仍在的草稿'),
+        window.localStorage.getItem('ai-pier.draft.sess-conflict')?.includes('刷新后仍在的草稿'),
       );
       await page.reload();
       await page.locator('[data-testid="reply-input"]').waitFor();
@@ -1258,7 +1258,7 @@ test(
       const settings = { model: 'gpt-x', effort: 'high' };
       await page.evaluate(
         (draft) => {
-          window.sessionStorage.setItem('ai-pier.draft.sess-conflict', JSON.stringify(draft));
+          window.localStorage.setItem('ai-pier.draft.sess-conflict', JSON.stringify(draft));
         },
         { text, settings },
       );
@@ -1273,7 +1273,7 @@ test(
       });
       await assertVisibleDraft(page, text, png);
       const storedAfterAttach = await page.evaluate(() =>
-        JSON.parse(window.sessionStorage.getItem('ai-pier.draft.sess-conflict') ?? '{}'),
+        JSON.parse(window.localStorage.getItem('ai-pier.draft.sess-conflict') ?? '{}'),
       );
       assert.equal(storedAfterAttach.images?.length, 1);
       assert.deepEqual(storedAfterAttach.settings, settings);
@@ -1283,7 +1283,7 @@ test(
       await page.reload();
       await editor.waitFor();
       const storedAfterReload = await page.evaluate(() =>
-        JSON.parse(window.sessionStorage.getItem('ai-pier.draft.sess-conflict') ?? '{}'),
+        JSON.parse(window.localStorage.getItem('ai-pier.draft.sess-conflict') ?? '{}'),
       );
       assert.deepEqual(storedAfterReload.images, storedAfterAttach.images);
       assert.deepEqual(storedAfterReload.settings, settings);

@@ -451,7 +451,7 @@ for (const editContext of [true, false]) {
       assert.equal(await editorRawValue(reply), '你好');
       assert.equal(
         await page.evaluate(
-          (id) => JSON.parse(sessionStorage.getItem('ai-pier.draft.' + id)!).text,
+          (id) => JSON.parse(localStorage.getItem('ai-pier.draft.' + id)!).text,
           id,
         ),
         '你好',

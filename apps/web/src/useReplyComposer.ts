@@ -7,7 +7,6 @@ import type { ActiveMentionRange } from './mention-candidates.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  sessionMentionLimits,
   submissionObserved,
   submissionProgress,
   type Agent,
@@ -21,13 +20,25 @@ import {
 import type { FileLinkRef } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
-import { loadDraft, problem, readToken } from './environment.ts';
+import { loadDraft, problem } from './environment.ts';
 import {
-  composerFocusEvent,
+  applyDraftMention,
+  attachDraftImages,
+  removeDraftMention,
   subscribeComposerDraft,
+  subscribeComposerFocus,
   writeComposerDraft,
 } from './composer-draft.ts';
 import { settleDraft } from './draft-settlement.ts';
+import {
+  DELIVERY_UNKNOWN_CODE,
+  clearDeliveredFailedDraft,
+  deriveComposerErrorFacts,
+  dismissDraftFailedSend,
+  recordDraftSendFailure,
+  recordRecoveredOperationFailure,
+  releaseMissingOperationLock,
+} from './composer-failed-send.ts';
 
 import { useSessionSend, type Outgoing } from './useSessionSend.ts';
 import { useQuestionCard } from './QuestionCard.tsx';
@@ -35,12 +46,9 @@ import { clearDraftPermissionMode, useLivePermissionSwitch } from './useLivePerm
 import { useDictation } from './useDictation.tsx';
 import type { EditorHandle } from './MarkdownEditor.tsx';
 import { useLocale } from './i18n.tsx';
-
-import { discardImages, storeImages, validateImages } from './draft-images.ts';
-import { insertMentionIntoText, sessionToMention } from './SessionMentionPicker.tsx';
 import { deriveComposerRecovery } from './composer-recovery.ts';
 import { deriveComposerSendDisabled } from './composer-send-state.ts';
-import { deriveSettingsConflict, type SettingsConflictErrorFact } from './composer-conflict.ts';
+import { deriveSettingsConflict } from './composer-conflict.ts';
 import {
   SETTINGS_CONFLICT_CODE,
   buildModelSettings,
@@ -105,7 +113,7 @@ export function useReplyComposer({
     shortcutsActive,
   });
   const occupied = access.mode === 'read-only' && access.reasonCode === 'session_in_use';
-  const { isEn } = useLocale();
+  const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const snapshot = useSyncExternalStore(subscribe, () => JSON.stringify(loadDraft(id)));
   const draft: ReturnType<typeof loadDraft> = useMemo(() => JSON.parse(snapshot), [snapshot]);
@@ -133,30 +141,7 @@ export function useReplyComposer({
     setForkError('');
   }, [id]);
 
-  useEffect(() => {
-    const onFocusRequest = (event: Event) => {
-      const targetId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
-      if (targetId && targetId !== id) return;
-      requestAnimationFrame(() => {
-        const editor = editorRef.current;
-        const el = editor?.getElement();
-        if (!editor || !el) return;
-        if (
-          el instanceof HTMLTextAreaElement
-            ? el.disabled
-            : el.getAttribute('aria-disabled') === 'true'
-        ) {
-          return;
-        }
-        editor.focus();
-        const end = editor.getValue().length;
-        editor.setCaret(end);
-        editor.scrollToBottom();
-      });
-    };
-    window.addEventListener(composerFocusEvent, onFocusRequest);
-    return () => window.removeEventListener(composerFocusEvent, onFocusRequest);
-  }, [id]);
+  useEffect(() => subscribeComposerFocus(id, () => editorRef.current), [id]);
 
   const runtimes = useReplyRuntimes(client, detail, offline);
   const presets = useExecutionPresets(client, detail.access.mode === 'reply');
@@ -190,27 +175,47 @@ export function useReplyComposer({
     !stale && progress?.awaitingReply
       ? { since: Number.isFinite(acceptedAt) ? acceptedAt : undefined }
       : undefined;
-  const delivered = !!draft.requestId && submissionObserved(detail.messages, draft.requestId);
+  const deliveredByRequest =
+    !!draft.requestId && submissionObserved(detail.messages, draft.requestId);
+  const deliveredFailedRequestId =
+    !draft.requestId &&
+    draft.failedSend?.requestId &&
+    submissionObserved(detail.messages, draft.failedSend.requestId)
+      ? draft.failedSend.requestId
+      : undefined;
+  const delivered = deliveredByRequest || !!deliveredFailedRequestId;
   const awaitingDelivery = sendBusy && draft.requestId === latest.outgoing.requestId && !progress;
-  const mutation = useSessionSend(detail, client, ({ requestId, settings }, receipt, at) => {
-    if (settings) {
-      presets.record({
-        ...presetSelection(
-          client,
-          runtimes.remoteDeviceId,
-          detail.session,
-          runtimes.currentProvider,
-          { ...detail.replySelection, ...settings },
-        ),
-        requestId,
-      });
-    }
-    settleDraft(id, requestId, receipt, at);
-  });
+  const mutation = useSessionSend(
+    detail,
+    client,
+    ({ requestId, settings }, receipt, at) => {
+      if (settings) {
+        presets.record({
+          ...presetSelection(
+            client,
+            runtimes.remoteDeviceId,
+            detail.session,
+            runtimes.currentProvider,
+            { ...detail.replySelection, ...settings },
+          ),
+          requestId,
+        });
+      }
+      settleDraft(id, requestId, receipt, at);
+    },
+    ({ requestId }, error) => {
+      recordDraftSendFailure(id, requestId, error, locale);
+    },
+  );
   const local = latest?.outgoing.requestId === draft.requestId ? latest : undefined;
   const localError = local?.status === 'error' ? local.error : undefined;
+  const persistedUnknown =
+    !!draft.requestId &&
+    draft.failedSend?.code === DELIVERY_UNKNOWN_CODE &&
+    draft.failedSend.requestId === draft.requestId;
   const localUnknown =
-    localError instanceof PierClientError && localError.code === 'delivery_unknown';
+    (localError instanceof PierClientError && localError.code === DELIVERY_UNKNOWN_CODE) ||
+    persistedUnknown;
   const recovering = !!draft.requestId && !delivered && (!local || localUnknown);
   const recovery = useQuery({
     ...operationOptions(id, draft.requestId ?? ''),
@@ -245,35 +250,47 @@ export function useReplyComposer({
   function unlockRecovery() {
     const current = loadDraft(id);
     if (current.requestId !== draft.requestId) return;
-    write(id, { ...current, requestId: undefined, requestSettings: undefined });
+    write(id, {
+      ...current,
+      requestId: undefined,
+      requestSettings: undefined,
+      requestDelivery: undefined,
+      failedSend: undefined,
+    });
+  }
+  function dismissFailedSend() {
+    dismissDraftFailedSend(id);
   }
   useEffect(() => {
-    if (draft.requestId && (delivered || recorded?.state === 'completed'))
+    if (draft.requestId && (deliveredByRequest || recorded?.state === 'completed')) {
       settleDraft(id, draft.requestId, recorded?.receipt, local?.submittedAt);
-  }, [id, delivered, draft.requestId, recorded?.state, recorded?.receipt, local?.submittedAt]);
-  const errorCode =
-    recorded?.error?.code ?? (localError instanceof PierClientError ? localError.code : undefined);
-  const errorText =
-    !delivered && recorded?.state !== 'completed'
-      ? (recorded?.error?.message ?? (localError ? problem(localError) : undefined))
-      : undefined;
-  const errorDetail: SettingsConflictErrorFact | undefined = recorded?.error
-    ? {
-        code: recorded.error.code,
-        message: recorded.error.message,
-        status: recorded.error.status,
-        requestId: draft.requestId,
-        details: recorded.error.details,
-      }
-    : localError instanceof PierClientError
-      ? {
-          code: localError.code,
-          message: localError.message,
-          status: localError.status,
-          requestId: localError.requestId ?? draft.requestId,
-          details: localError.details,
-        }
-      : undefined;
+    } else if (deliveredFailedRequestId) {
+      clearDeliveredFailedDraft(id, deliveredFailedRequestId);
+    } else if (draft.requestId && recorded?.state === 'failed') {
+      recordRecoveredOperationFailure(id, draft.requestId, recorded.error, locale);
+    } else if (draft.requestId && lookupCode === 'operation_not_found' && draft.failedSend) {
+      releaseMissingOperationLock(id, draft.requestId);
+    }
+  }, [
+    id,
+    locale,
+    deliveredByRequest,
+    deliveredFailedRequestId,
+    draft.requestId,
+    draft.failedSend,
+    recorded?.state,
+    recorded?.receipt,
+    recorded?.error,
+    lookupCode,
+    local?.submittedAt,
+  ]);
+  const { errorCode, errorText, errorDetail } = deriveComposerErrorFacts({
+    delivered,
+    draft,
+    recorded,
+    localError,
+    locale,
+  });
   const needsVerification = recoveryState.needsVerification;
   const canConfirmUndelivered = recoveryState.canConfirmUndelivered;
   const receiptStatus = needsVerification ? '送达结果待核对' : '等待确认送达';
@@ -297,29 +314,11 @@ export function useReplyComposer({
   const draftPhotos = draft.images?.filter((photo) => !photosInThread.has(photo.key));
   async function attach(files: File[]) {
     if (!files.length || attaching.current || !detail.acceptsImages || locked) return;
-    const initialCredential = readToken();
     attaching.current = true;
     setChoosing(true);
     setFileError('');
     try {
-      validateImages(loadDraft(id).images ?? [], files);
-      const added = await storeImages(files);
-      if (readToken() !== initialCredential) {
-        await discardImages(added);
-        return;
-      }
-      const current = loadDraft(id);
-      try {
-        write(id, {
-          ...current,
-          images: [...(current.images ?? []), ...added],
-          requestId: undefined,
-          requestSettings: undefined,
-        });
-      } catch (err) {
-        await discardImages(added);
-        throw err;
-      }
+      await attachDraftImages(id, files);
     } catch (err) {
       setFileError(problem(err));
     } finally {
@@ -328,38 +327,13 @@ export function useReplyComposer({
     }
   }
   function pickMention(target: Session, mentionRange: ActiveMentionRange | null) {
-    const current = loadDraft(id);
-    const caret = editorRef.current?.getCaret() ?? current.text.length;
-    const { nextText, nextCaret } = insertMentionIntoText(
-      current.text,
-      mentionRange,
-      caret,
-      target.title || target.id,
-    );
-    const existing = current.mentions ?? [];
-    const nextMentions = existing.some((m) => m.sessionId === target.id)
-      ? existing
-      : [...existing, sessionToMention(target)].slice(0, sessionMentionLimits.count);
+    const caret = editorRef.current?.getCaret() ?? loadDraft(id).text.length;
+    const nextCaret = applyDraftMention(id, target, mentionRange, caret);
     editorRef.current?.queueCaret(nextCaret);
-    write(id, {
-      ...current,
-      text: nextText,
-      mentions: nextMentions,
-      requestId: undefined,
-      requestSettings: undefined,
-    });
     editorRef.current?.focus();
   }
-
   function removeMention(targetSessionId: string) {
-    const current = loadDraft(id);
-    const next = (current.mentions ?? []).filter((m) => m.sessionId !== targetSessionId);
-    write(id, {
-      ...current,
-      mentions: next.length ? next : undefined,
-      requestId: undefined,
-      requestSettings: undefined,
-    });
+    removeDraftMention(id, targetSessionId);
   }
 
   const canSteer = !!steerableTurnId && !pendingFork;
@@ -367,7 +341,14 @@ export function useReplyComposer({
   const readOnly = access.mode === 'read-only' && !occupied && !canSteer && !canQueue;
   function updateText(text: string) {
     try {
-      write(id, { ...loadDraft(id), text, requestId: undefined, requestSettings: undefined });
+      write(id, {
+        ...loadDraft(id),
+        text,
+        requestId: undefined,
+        requestSettings: undefined,
+        requestDelivery: undefined,
+        failedSend: undefined,
+      });
       setFileError('');
     } catch (err) {
       setFileError(problem(err));
@@ -466,6 +447,7 @@ export function useReplyComposer({
       requestId: outgoing.requestId,
       requestSettings: outgoing.settings ?? null,
       requestDelivery: outgoing.delivery,
+      failedSend: undefined,
     });
     mutation.mutate(outgoing);
   }
@@ -508,6 +490,7 @@ export function useReplyComposer({
       settings: nextSettings,
       requestId: undefined,
       requestSettings: undefined,
+      ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
     });
   }
   const livePermission = useLivePermissionSwitch({
@@ -537,6 +520,7 @@ export function useReplyComposer({
       settings: Object.keys(settings).length ? settings : undefined,
       requestId: undefined,
       requestSettings: undefined,
+      ...(current.failedSend?.code === SETTINGS_CONFLICT_CODE ? { failedSend: undefined } : {}),
     });
   }
 
@@ -571,6 +555,7 @@ export function useReplyComposer({
     recoveryErrorText,
     retryRecovery,
     unlockRecovery,
+    dismissFailedSend,
     canConfirmUndelivered,
     receiptStatus,
     changeModel,

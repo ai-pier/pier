@@ -1,7 +1,11 @@
-import { parsePromptEnvelopes } from '@ai-pier/core';
 import { ReadOnlyComposer } from './ReadOnlyComposer.tsx';
 import { writeComposerDraft } from './composer-draft.ts';
 import { PluginSlot } from './plugin-host.ts';
+import {
+  ComposerContextBar,
+  ForkArmedBanner,
+  QueuedMessagesSummary,
+} from './ComposerAuxBanners.tsx';
 
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import { PlanDock } from '@ai-pier/react';
@@ -11,9 +15,11 @@ import { Icon } from './Icon.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
+import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
 import { ForkProviderDialog } from './ForkProviderDialog.tsx';
 import { SessionMentionChips, SessionMentionPopover } from './SessionMentionPicker.tsx';
+import { deriveComposerPlaceholder, deriveComposerStatusText } from './composer-send-state.ts';
 
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
 const write = writeComposerDraft;
@@ -33,6 +39,7 @@ export function Composer(props: ComposerProps) {
     onOpenFile,
   } = props;
   const { queuedMessages, access } = detail;
+  const composer = useReplyComposer(props);
   const {
     questions,
     occupied,
@@ -63,6 +70,7 @@ export function Composer(props: ComposerProps) {
     recoveryErrorText,
     retryRecovery,
     unlockRecovery,
+    dismissFailedSend,
     canConfirmUndelivered,
     receiptStatus,
     changeModel,
@@ -84,7 +92,7 @@ export function Composer(props: ComposerProps) {
     submit,
     resendAsInterjection,
     runtimes,
-  } = useReplyComposer(props);
+  } = composer;
   const {
     remoteDeviceId,
     canSwitchProvider,
@@ -100,32 +108,24 @@ export function Composer(props: ComposerProps) {
     !recoveryHardError &&
     !awaitingReceipt &&
     !canConfirmUndelivered;
-  const connectionStatusText = busy
-    ? ''
-    : connectionDisconnected
-      ? isEn
-        ? 'Disconnected · Drafts saved locally'
-        : '连接已断开，可先写草稿'
-      : offline
-        ? '原设备离线，可先写草稿'
-        : awaitingReceipt
-          ? receiptStatus
-          : stale
-            ? '暂时无法确认会话状态'
-            : livePermission.isPending
-              ? isEn
-                ? 'Switching permission…'
-                : '正在切换权限…'
-              : occupied && !(showConflict && conflictDecision.blocked)
-                ? isEn
-                  ? 'Session in use. You can edit your draft and settings, then send manually when available.'
-                  : '会话正在使用中，可先写草稿和设置下一次续聊；恢复后手动发送'
-                : settingsPending &&
-                    !(showConflict && (conflictDecision.holdsSettings || conflictDecision.blocked))
-                  ? isEn
-                    ? 'Settings apply next turn'
-                    : '设置将在下一轮生效'
-                  : '';
+  const showRecoveryAlert =
+    !showConflict && ((errorText && draft.requestId) || awaitingReceipt || recoveryHardError);
+  const showFailedSendBanner =
+    !showConflict && !showRecoveryAlert && !delivered && !!draft.failedSend;
+  const connectionStatusText = deriveComposerStatusText({
+    busy,
+    connectionDisconnected,
+    offline,
+    awaitingReceipt,
+    receiptStatus,
+    stale,
+    livePermissionPending: livePermission.isPending,
+    occupied,
+    settingsPending,
+    conflictBlocked: Boolean(showConflict && conflictDecision.blocked),
+    conflictHoldsSettings: Boolean(showConflict && conflictDecision.holdsSettings),
+    isEn,
+  });
   return (
     <>
       <div className="composer">
@@ -161,6 +161,8 @@ export function Composer(props: ComposerProps) {
                     text: example.text,
                     requestId: undefined,
                     requestSettings: undefined,
+                    requestDelivery: undefined,
+                    failedSend: undefined,
                   })
                 }
               >
@@ -181,7 +183,7 @@ export function Composer(props: ComposerProps) {
               isEn={isEn}
               onRecover={() => resendAsInterjection()}
             />
-          ) : (errorText && draft.requestId) || awaitingReceipt || recoveryHardError ? (
+          ) : showRecoveryAlert ? (
             <div role="alert" className="problem" data-testid="recovery-alert">
               <span>{recoveryErrorText ?? errorText ?? '正在核对这条消息的送达状态。'}</span>
               {recoveryHardError && (
@@ -203,7 +205,13 @@ export function Composer(props: ComposerProps) {
                     type="button"
                     className="text-button"
                     onClick={() =>
-                      write(id, { ...draft, requestId: undefined, requestSettings: undefined })
+                      write(id, {
+                        ...draft,
+                        requestId: undefined,
+                        requestSettings: undefined,
+                        requestDelivery: undefined,
+                        failedSend: undefined,
+                      })
                     }
                   >
                     已核对未送达，重新编辑
@@ -216,7 +224,13 @@ export function Composer(props: ComposerProps) {
                     type="button"
                     className="text-button"
                     onClick={() =>
-                      write(id, { ...draft, requestId: undefined, requestSettings: undefined })
+                      write(id, {
+                        ...draft,
+                        requestId: undefined,
+                        requestSettings: undefined,
+                        requestDelivery: undefined,
+                        failedSend: undefined,
+                      })
                     }
                   >
                     认证已恢复，重新编辑
@@ -236,20 +250,16 @@ export function Composer(props: ComposerProps) {
                 </div>
               )}
             </div>
+          ) : showFailedSendBanner && draft.failedSend ? (
+            <FailedSendBanner
+              message={draft.failedSend.message}
+              retryDisabled={sendDisabled}
+              isEn={isEn}
+              onRetry={submit}
+              onDismiss={dismissFailedSend}
+            />
           ) : null}
-          {!!queuedMessages?.length && (
-            <details className="reply-queue" data-testid="reply-queue">
-              <summary>
-                已排队 {queuedMessages.length} 条
-                <span>{parsePromptEnvelopes(queuedMessages[0].text).text || '图片'}</span>
-              </summary>
-              <ol>
-                {queuedMessages.map((m) => (
-                  <li key={m.id}>{parsePromptEnvelopes(m.text).text || '图片'}</li>
-                ))}
-              </ol>
-            </details>
-          )}
+          <QueuedMessagesSummary messages={queuedMessages} />
           {questions.panel}
           <PluginSlot
             name="composer.top"
@@ -307,35 +317,28 @@ export function Composer(props: ComposerProps) {
               }}
             >
               {pendingFork && (
-                <div className="fork-armed-banner" role="status" data-testid="fork-armed-banner">
-                  <span>
-                    <Icon name="gitBranch" size={13} />
-                    <strong>已确认 Fork 切换：</strong>发送此消息将保留原会话，并新建绑定「
-                    {pendingFork.provider.label}」
-                    {pendingFork.model ? `（${pendingFork.model}）` : ''}的会话
-                  </span>
-                  <button
-                    type="button"
-                    className="quiet-link-btn"
-                    disabled={busy}
-                    onClick={() => {
-                      setPendingFork(null);
-                      setForkError('');
-                    }}
-                  >
-                    取消切换
-                  </button>
-                </div>
+                <ForkArmedBanner
+                  plan={pendingFork}
+                  busy={busy}
+                  onCancel={() => {
+                    setPendingFork(null);
+                    setForkError('');
+                  }}
+                />
               )}
               {!delivered && !!draftPhotos?.length && (
                 <DraftPhotoStrip
                   images={draftPhotos}
                   disabled={locked || choosing}
                   onRemove={(photo) => {
+                    const nextImages = draft.images?.filter((i) => i.key !== photo.key);
                     write(id, {
-                      text: draft.text,
-                      settings: draft.settings,
-                      images: draft.images?.filter((i) => i.key !== photo.key),
+                      ...draft,
+                      images: nextImages?.length ? nextImages : undefined,
+                      requestId: undefined,
+                      requestSettings: undefined,
+                      requestDelivery: undefined,
+                      failedSend: undefined,
                     });
                     void discardImages([photo]);
                     setFileError('');
@@ -363,33 +366,17 @@ export function Composer(props: ComposerProps) {
                 rows={2}
                 ariaLabel={isEn ? 'Reply to session' : '回复当前会话'}
                 testId="reply-input"
-                placeholder={
-                  voice.active || awaitingDelivery
-                    ? ''
-                    : busy
-                      ? isEn
-                        ? 'Draft your next message…'
-                        : '可以先写下一条消息…'
-                      : occupied
-                        ? isEn
-                          ? 'Session is active elsewhere; you can still draft a message…'
-                          : '会话正在使用中，可以先输入草稿…'
-                        : queue
-                          ? isEn
-                            ? 'Queue a message for the next turn…'
-                            : '给下一轮发送消息…'
-                          : canSteer || detail.session.activity.state === 'running'
-                            ? isEn
-                              ? 'Add steering instructions to the active turn…'
-                              : '给当前轮补充说明…'
-                            : picker.supported
-                              ? isEn
-                                ? 'What shall we work on? Type @ to mention any peer session across devices'
-                                : '今天我们来做些什么？输入 @ 可提及关联会话'
-                              : isEn
-                                ? 'What shall we work on?'
-                                : '今天我们来做些什么？'
-                }
+                placeholder={deriveComposerPlaceholder({
+                  voiceActive: voice.active,
+                  awaitingDelivery,
+                  busy,
+                  occupied,
+                  queue,
+                  canSteer,
+                  running: detail.session.activity.state === 'running',
+                  mentionSupported: picker.supported,
+                  isEn,
+                })}
                 value={voice.text}
                 readOnly={voice.active}
                 disabled={locked}
@@ -553,21 +540,7 @@ export function Composer(props: ComposerProps) {
               </div>
             </form>
           )}
-          {(detail.session.cwd || detail.resumesOnSend) && (
-            <div className="compose-context">
-              {detail.session.cwd && (
-                <span className="compose-context-cwd" title={detail.session.cwd}>
-                  <Icon name="folder" size={12} />
-                  <span>
-                    {detail.session.cwd.split(/[\\/]/).filter(Boolean).at(-1) || detail.session.cwd}
-                  </span>
-                </span>
-              )}
-              {detail.resumesOnSend && (
-                <span className="compose-context-note">发送时自动恢复原会话</span>
-              )}
-            </div>
-          )}
+          <ComposerContextBar cwd={detail.session.cwd} resumesOnSend={detail.resumesOnSend} />
         </div>
       </div>
       {forkTarget && (

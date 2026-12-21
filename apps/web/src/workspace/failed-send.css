@@ -1,0 +1,108 @@
+.failed-send-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 8px 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--tone-danger-border);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.failed-send-banner.home-failed-send {
+  margin: 0 0 10px;
+}
+
+.failed-send-banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.failed-send-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.failed-send-banner-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.failed-send-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.failed-send-retry,
+.failed-send-dismiss {
+  margin-top: 0;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.failed-send-retry {
+  border: 1px solid var(--tone-danger-border);
+  background: var(--bg-elevated);
+  color: var(--tone-danger);
+}
+
+.failed-send-retry:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.failed-send-dismiss {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+}
+
+.failed-send-dismiss:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+@media (max-width: 560px) {
+  .failed-send-banner {
+    flex-wrap: wrap;
+    padding: 10px 11px;
+  }
+
+  .failed-send-banner-main {
+    flex: 1 1 100%;
+  }
+
+  .failed-send-banner-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .failed-send-retry,
+  .failed-send-dismiss {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+}

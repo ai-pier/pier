@@ -308,6 +308,7 @@ test(
         assert.equal(
           await page.evaluate(
             () =>
+              Object.keys(localStorage).filter((k) => k.startsWith('ai-pier.draft.sent:')).length +
               Object.keys(sessionStorage).filter((k) => k.startsWith('ai-pier.draft.sent:')).length,
           ),
           0,

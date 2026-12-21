@@ -3,6 +3,7 @@ import { DraftPhotoStrip } from './DraftPhoto.tsx';
 import { acceptImages, discardImages } from './draft-images.ts';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 import { ExecutionPresetsBar } from './ExecutionPresetsBar.tsx';
+import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
 import { MarkdownEditor } from './MarkdownEditor.tsx';
 import {
@@ -59,6 +60,8 @@ export function NewSession(props: NewSessionProps) {
     picker,
     busy,
     error,
+    failedSend,
+    dismissFailedSend,
     promptRef,
     composerBoxRef,
     voice,
@@ -89,6 +92,14 @@ export function NewSession(props: NewSessionProps) {
     capabilities,
     effectivePermissionMode,
   } = runtime;
+  const submitDisabled =
+    voice.active ||
+    busy ||
+    presets.applying ||
+    !canCreate ||
+    !cwd.trim() ||
+    (!text.trim() && !photos.length) ||
+    (Boolean(deviceId) && !remoteAgents?.includes(agent));
 
   return (
     <main
@@ -142,6 +153,16 @@ export function NewSession(props: NewSessionProps) {
             }
           }}
         >
+          {failedSend && (
+            <FailedSendBanner
+              className="home-failed-send"
+              message={failedSend.message}
+              retryDisabled={submitDisabled}
+              isEn={isEn}
+              onRetry={() => void submit()}
+              onDismiss={dismissFailedSend}
+            />
+          )}
           <div className="launch-composer-box home-composer-box" ref={composerBoxRef}>
             {mentions.length > 0 && (
               <SessionMentionChips
@@ -322,15 +343,7 @@ export function NewSession(props: NewSessionProps) {
                   data-testid="home-send"
                   aria-label={busy ? '正在创建…' : '创建并发送'}
                   title={busy ? '正在创建…' : '创建并发送'}
-                  disabled={
-                    voice.active ||
-                    busy ||
-                    presets.applying ||
-                    !canCreate ||
-                    !cwd.trim() ||
-                    (!text.trim() && !photos.length) ||
-                    (Boolean(deviceId) && !remoteAgents?.includes(agent))
-                  }
+                  disabled={submitDisabled}
                 >
                   <Icon name="up" size={15} />
                 </button>

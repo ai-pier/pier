@@ -5,6 +5,7 @@
 @import './workspace/thread.css';
 @import './workspace/transcript.css';
 @import './workspace/composer.css';
+@import './workspace/failed-send.css';
 @import './workspace/settings-conflict.css';
 @import './workspace/composer-actions.css';
 @import './workspace/mentions.css';
