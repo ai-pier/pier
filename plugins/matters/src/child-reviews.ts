@@ -1,0 +1,231 @@
+import type { Activity, Detail, PierEvent } from '@ai-pier/core';
+import type { PierPluginServerHost } from '@ai-pier/core/runtime';
+import type { MatterDelegation } from './model.ts';
+import type { MattersStoreLike } from './store-types.ts';
+import { callback } from './callback-state.ts';
+import {
+  isTerminalActivityState,
+  newDispatch,
+  reviewOutput,
+  waitingOnActors,
+  type TerminalState,
+} from './child-round.ts';
+import { emitFollowup, emitTransition } from './events.ts';
+
+interface Options {
+  latest(sessionId: string): Activity | undefined;
+  read(sessionId: string): Promise<Detail | undefined>;
+  schedule(supervisor: string): void;
+  stopped(): boolean;
+}
+
+export class ChildReviews {
+  private readonly store: MattersStoreLike;
+  private readonly host: PierPluginServerHost;
+  private readonly options: Options;
+
+  constructor(store: MattersStoreLike, host: PierPluginServerHost, options: Options) {
+    this.store = store;
+    this.host = host;
+    this.options = options;
+  }
+
+  // A background result may append an answer to an already idle turn.
+  // Only the actual latest assistant message can advance an existing review.
+  async observeReply(event: PierEvent) {
+    const { sessionId, messageId } = event;
+    const reviews = await this.store.listDelegations({
+      childSessionId: sessionId,
+      statuses: ['reviewing'],
+    });
+    let read: Promise<Detail | undefined> | undefined;
+    for (const d of reviews) {
+      const { child } = callback(d);
+      if (!child?.last || child.waiting || child.last.reply === messageId) continue;
+      const detail = await (read ??= this.options.read(sessionId));
+      if (!detail || detail.session.activity.state !== 'idle' || this.options.stopped()) return;
+      if (await this.store.hasOpenChildDelegations(sessionId)) return;
+      if (await this.finish(d, detail.session.activity, () => Promise.resolve(detail), event)) {
+        this.host.notifyWorkspaceChange();
+      }
+    }
+  }
+
+  async observe(event: PierEvent, activity: Activity, previous?: Activity['state']) {
+    const { sessionId } = event;
+    const { state } = activity;
+    const terminal = isTerminalActivityState(state);
+    if (!terminal && state !== 'waiting-approval' && state !== 'running') return;
+    if (terminal && (await this.store.hasOpenChildDelegations(sessionId))) return;
+    const incoming = await this.store.listDelegations({
+      childSessionId: sessionId,
+      onlyOpen: true,
+    });
+    let changed = false;
+    let read: Promise<Detail | undefined> | undefined;
+    for (const d of incoming) {
+      if (this.options.stopped()) return;
+      const child = callback(d).child;
+      const sawWork =
+        event.type.startsWith('turn.') ||
+        previous === 'running' ||
+        previous === 'waiting-approval' ||
+        d.lastChildActivity === 'running' ||
+        d.lastChildActivity === 'waiting-approval' ||
+        child?.waiting ||
+        waitingOnActors(activity);
+      if (d.status === 'paused-by-human' || d.status === 'needs-human') {
+        if ((!terminal || sawWork) && d.lastChildActivity !== state) {
+          await this.store.transitionDelegation(d.id, { expected: d, lastChildActivity: state });
+          changed = true;
+        }
+        continue;
+      }
+      if (state === 'waiting-approval') {
+        if (d.status === 'waiting-approval') continue;
+        await this.approval(d);
+      } else if (state === 'running') {
+        const start = newDispatch(event, child);
+        if (start || d.status === 'waiting-approval') {
+          await this.store.transitionDelegation(d.id, {
+            expected: d,
+            status: 'active',
+            lastChildActivity: state,
+            pendingCallback: false,
+            child: { ...child, start: start ?? child?.start },
+          });
+        } else if (d.lastChildActivity !== state) {
+          // A running snapshot has no dispatch identity. Retain the pending
+          // review and its exact claim until new work is actually observed.
+          await this.store.transitionDelegation(d.id, {
+            expected: d,
+            progressOnly: true,
+            lastChildActivity: state,
+          });
+        } else continue;
+      } else {
+        if (!sawWork && state === 'idle' && !child?.last) continue;
+        const result = await this.finish(
+          d,
+          activity,
+          () => (read ??= this.options.read(sessionId)),
+          event,
+        );
+        if (!result) continue;
+      }
+      changed = true;
+    }
+    if (changed) this.host.notifyWorkspaceChange();
+  }
+
+  async approval(d: MatterDelegation) {
+    const pendingCallback = (await this.store.requireMatter(d.matterId)).policy.autoWakeSupervisors;
+    const updated = await this.store.transitionDelegation(d.id, {
+      expected: d,
+      status: 'waiting-approval',
+      lastChildActivity: 'waiting-approval',
+      pendingCallback,
+      child: { ...callback(d).child, waiting: false },
+    });
+    if (updated && pendingCallback) this.options.schedule(updated.supervisorSessionId);
+    return updated;
+  }
+
+  async wait(d: MatterDelegation) {
+    const child = callback(d).child;
+    if (child?.waiting && d.lastChildActivity === 'idle') return;
+    return this.store.transitionDelegation(d.id, {
+      expected: d,
+      lastChildActivity: 'idle',
+      child: { ...child, waiting: true },
+      ...(d.status === 'waiting-approval'
+        ? { status: 'active', pendingCallback: false }
+        : { progressOnly: true }),
+    });
+  }
+
+  async reconcile(d: MatterDelegation, activity: Activity) {
+    return (await this.finish(d, activity, () => this.options.read(d.childSessionId))) ?? d;
+  }
+
+  private async finish(
+    d: MatterDelegation,
+    activity: Activity,
+    read: () => Promise<Detail | undefined>,
+    event?: PierEvent,
+  ) {
+    const { state } = activity;
+    if (!isTerminalActivityState(state)) return;
+    if (waitingOnActors(activity)) return this.wait(d);
+    const detail = await read();
+    if (this.options.stopped()) return;
+    // Native turn terminals may precede the activity snapshot, including on
+    // a fresh engine. An idle edge alone cannot establish quiescence.
+    if (state === 'idle') {
+      if (!detail) return;
+      const latest = this.options.latest(d.childSessionId);
+      if (waitingOnActors(latest)) return this.wait(d);
+      const live = detail.session.activity;
+      if (waitingOnActors(live)) return this.wait(d);
+      if (live.state !== 'idle') return;
+    }
+    const child = callback(d).child;
+    const last = reviewOutput(state, detail, child, event);
+    if (event?.type === 'message.added' && (!last?.reply || last.reply !== event.messageId)) return;
+    // Existing reviews created without a checkpoint already consumed their
+    // round. Record the first observed output without claiming it a second time.
+    const baseline = d.status === 'reviewing' && !child?.last && state === 'idle';
+    if (!last || baseline) {
+      const progress =
+        baseline || child?.waiting || d.lastChildActivity !== state
+          ? await this.store.transitionDelegation(d.id, {
+              expected: d,
+              lastChildActivity: state,
+              progressOnly: true,
+              child: baseline ? { last } : { ...child, waiting: false },
+            })
+          : undefined;
+      const current = progress ?? d;
+      if (current.pendingCallback || callback(current).delivery?.early) {
+        this.options.schedule(current.supervisorSessionId);
+      }
+      return progress;
+    }
+    // Explicit resume/decision paths can return to manual review at the cap.
+    if (event && d.autoRounds >= d.maxAutoRounds) return this.escalate(d, state);
+    const autoWake = (await this.store.requireMatter(d.matterId)).policy.autoWakeSupervisors;
+    const pendingCallback = autoWake && d.autoRounds < d.maxAutoRounds;
+    const updated = await this.store.transitionDelegation(d.id, {
+      expected: d,
+      status: 'reviewing',
+      lastChildActivity: state,
+      pendingCallback,
+      autoRounds: d.autoRounds + Number(pendingCallback),
+      child: { last },
+    });
+    if (updated && pendingCallback) {
+      emitFollowup(this.host, updated);
+      this.options.schedule(updated.supervisorSessionId);
+    }
+    return updated;
+  }
+
+  private async escalate(delegation: MatterDelegation, nextState: TerminalState) {
+    const escalated = await this.store.transitionDelegation(delegation.id, {
+      expected: delegation,
+      status: 'needs-human',
+      lastChildActivity: nextState,
+      pendingCallback: false,
+      lastSummary: `已达到自动推进轮次上限（${delegation.autoRounds}/${delegation.maxAutoRounds}），请人工确认结果或继续推进。`,
+      escalation: {
+        reason: `子任务已自动推进 ${delegation.autoRounds}/${delegation.maxAutoRounds} 轮仍未收口，已触发熔断等待人工核查。`,
+        options: ['查看子会话并直接验收收口', '重置自动轮次让主会话继续推进', '手动接管子会话'],
+        raisedBy: 'system',
+        raisedAt: new Date().toISOString(),
+      },
+      bumpEscalationRevision: true,
+    });
+    if (escalated) await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
+    return escalated;
+  }
+}
