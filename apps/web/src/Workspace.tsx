@@ -79,7 +79,7 @@ export function Workspace({
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
 
-  useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision);
+  useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision, catalogData?.sessions);
 
   const [showDevices, setShowDevices] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
@@ -173,6 +173,7 @@ export function Workspace({
 
   const refresh = () => {
     if (!refreshCatalog.isPending) refreshCatalog.mutate();
+    setManualRefreshEpoch((n) => n + 1);
     if (selected) {
       void cache.invalidateQueries({ queryKey: lifecycle.keys.session(selected) });
     }
@@ -277,6 +278,7 @@ export function Workspace({
             catalogData?.catalog?.revision !== undefined || manualRefreshEpoch > 0
               ? (catalogData?.catalog?.revision ?? 0) + manualRefreshEpoch
               : undefined,
+          manualRefreshEpoch,
           dismissals,
           disconnected,
         }}

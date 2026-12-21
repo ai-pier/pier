@@ -53,6 +53,8 @@ export interface PierWebPluginHostOptions {
 
 export interface PierWebPluginSnapshot {
   version: number;
+  /** Increments only on plugin load/failure/invalidation, not host state-only publishes. */
+  pluginVersion?: number;
   pluginIds: readonly string[];
   failures: readonly PierWebPluginFailure[];
   slots: readonly RegisteredWebSlot[];
@@ -91,6 +93,7 @@ export function createPierWebPluginHost(
   let unsubscribeStream: Registration;
   let snapshot: PierWebPluginSnapshot | undefined;
   let version = 0;
+  let pluginVersion = 0;
   let openTabIds: string[] = [];
   let activeTabId: string | undefined;
   let sidePaneContext: PierSidePaneVisibilityContext | undefined;
@@ -130,10 +133,14 @@ export function createPierWebPluginHost(
     };
   }
 
-  function invalidate() {
+  function bump(pluginChanged: boolean) {
     snapshot = undefined;
     version++;
+    if (pluginChanged) pluginVersion++;
     if (controller) listeners.forEach((fn) => fn());
+  }
+  function invalidate() {
+    bump(true);
   }
   function report(pluginId: string, phase: string) {
     failures.push({ pluginId, phase });
@@ -142,7 +149,7 @@ export function createPierWebPluginHost(
   }
   function publish() {
     registry.publish();
-    invalidate();
+    bump(false);
   }
   function setActions(next: PierWebPluginActions) {
     const previous = actions;
@@ -200,6 +207,7 @@ export function createPierWebPluginHost(
   function getSnapshot(): PierWebPluginSnapshot {
     return (snapshot ??= {
       version,
+      pluginVersion,
       pluginIds: registry.pluginIds(),
       failures: [...failures],
       slots: [...registry.slots],

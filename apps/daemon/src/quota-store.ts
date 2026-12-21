@@ -30,6 +30,7 @@ export class QuotaStore {
     this.db = new DatabaseSync(file);
     chmodSync(file, 0o600);
     this.db.exec(`PRAGMA busy_timeout=5000;
+      PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS quota_scopes (source TEXT PRIMARY KEY, scope TEXT NOT NULL, identity_digest TEXT);
       CREATE TABLE IF NOT EXISTS quota_views (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_attempts (key TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, allowed_at TEXT NOT NULL);

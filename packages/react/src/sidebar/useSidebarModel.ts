@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, useEffect } from 'react';
+import { useDeferredValue, useMemo, useRef, useState, useEffect } from 'react';
 import {
   agentName,
   isAttentionSession,
@@ -11,8 +11,11 @@ import {
 import type { PierWebPluginRuntime } from '@ai-pier/sdk';
 import { basenameOf } from '../primitives/shared.ts';
 import { centerDeviceLabel } from './Badges.tsx';
+import { getSessionSearchText, matchesSessionSearch } from './search-index.ts';
 import type { PierSessionSidebarProps, GroupMode, TriageFilter } from './types.ts';
 import type { useSidebarData } from './useSidebarData.ts';
+
+export { getSessionSearchText, matchesSessionSearch };
 
 function isRunningSession(session: Session) {
   return session.activity.state === 'running';
@@ -23,6 +26,8 @@ export function isEffectivelyArchived(session: Pick<Session, 'activity' | 'archi
   const state = session.activity.state;
   return state !== 'running' && state !== 'waiting-approval' && state !== 'waiting-input';
 }
+
+const EMPTY_LABEL_MAP: ReadonlyMap<string, string> = new Map();
 
 const unpartitioned = {
   hidden: new Set<string>(),
@@ -62,6 +67,7 @@ export function useSidebarModel(
   const [agent, setAgent] = useState<Agent>('');
   const [device, setDevice] = useState('all');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [triage, setTriage] = useState<TriageFilter>('all');
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
   const [shown, setShown] = useState(100);
@@ -93,7 +99,7 @@ export function useSidebarModel(
 
   const activeAgent = sourceNames.has(agent) ? agent : '';
   const hasActiveFilter =
-    !!search.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
+    !!deferredSearch.trim() || triage !== 'all' || !!activeAgent || activeDevice !== 'all';
 
   const version = host?.getSnapshot().version;
   const partition = useMemo(
@@ -130,25 +136,36 @@ export function useSidebarModel(
   }, [sessions, dismissals, attentionSet]);
   const { attentionCount, dismissedCount, runningCount } = counts;
 
+  const lowerPartitionLabels = useMemo<ReadonlyMap<string, string>>(() => {
+    if (!partition.labels.size) return EMPTY_LABEL_MAP;
+    const map = new Map<string, string>();
+    for (const [id, label] of partition.labels) {
+      if (label) map.set(id, label.toLowerCase());
+    }
+    return map;
+  }, [partition.labels]);
+
   const filtered = useMemo(() => {
-    const needle = search.trim().toLowerCase();
+    const needle = deferredSearch.trim().toLowerCase();
     return sessions.filter((s) => {
       if (activeAgent && s.agent !== activeAgent) return false;
       if (activeDevice !== 'all' && (s.device?.id ?? 'center') !== activeDevice) return false;
       if (triage === 'attention' && !isSessionAttention(s)) return false;
       if (triage === 'running' && !isRunningSession(s)) return false;
       if (!needle) return true;
-      return [
-        s.title,
-        s.cwd,
-        s.id,
-        s.nativeId,
-        agentName(s.agent, s.agentLabel),
-        s.device?.name ?? centerLabel,
-        partition.labels.get(s.id) ?? '',
-      ].some((field) => field.toLowerCase().includes(needle));
+      return matchesSessionSearch(s, needle, centerLabel, lowerPartitionLabels.get(s.id));
     });
-  }, [sessions, activeAgent, search, activeDevice, triage, dismissals, centerLabel, partition]);
+  }, [
+    sessions,
+    activeAgent,
+    deferredSearch,
+    activeDevice,
+    triage,
+    dismissals,
+    centerLabel,
+    partition,
+    lowerPartitionLabels,
+  ]);
 
   const dismissibleInAttention = useMemo(
     () =>
@@ -218,6 +235,7 @@ export function useSidebarModel(
     triage,
     setTriage,
     search,
+    deferredSearch,
     setSearch,
     shown,
     setShown,

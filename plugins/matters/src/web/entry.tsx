@@ -228,6 +228,7 @@ export function register(host: PierWebPluginHost) {
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
   }
   async function refreshWorkspaceNow() {
+    scope.markRefreshed();
     await cache.refetchQueries({ queryKey: ['matters-workspace'] });
     void cache.invalidateQueries({ queryKey: ['matter-detail'] });
     host.refreshCatalog();
@@ -568,6 +569,7 @@ export function register(host: PierWebPluginHost) {
       window.removeEventListener('offline', onOffline);
     }
     unsubscribeHostState();
+    scope.dispose();
     unsubscribe();
     cache.clear();
   };

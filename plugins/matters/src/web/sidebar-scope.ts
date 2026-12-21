@@ -80,13 +80,64 @@ function writeStorageStringMap(key: string, value: Record<string, string>) {
   }
 }
 
+export const PASSIVE_MATTER_REFRESH_COOLDOWN_MS = 5_000;
+
+export interface SidebarScopeOptions {
+  /** Minimum cooldown between passive `catalogRevision`-driven workspace refreshes. Default 5000 ms. */
+  cooldownMs?: number;
+  now?: () => number;
+}
+
 export type SidebarScope = ReturnType<typeof createSidebarScope>;
 export function createSidebarScope(
   host: PierWebPluginHost,
   getWorkspace: () => MatterWorkspaceSnapshot | undefined,
   refresh: () => void,
+  options?: SidebarScopeOptions,
 ) {
+  const cooldownMs = options?.cooldownMs ?? PASSIVE_MATTER_REFRESH_COOLDOWN_MS;
+  const now = options?.now ?? Date.now;
   let revision = host.getState().catalogRevision;
+  let manualRefreshEpoch = host.getState().manualRefreshEpoch ?? 0;
+  let lastRefreshAt = 0;
+  let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  function clearPendingRefresh() {
+    if (pendingRefreshTimer !== undefined) {
+      clearTimeout(pendingRefreshTimer);
+      pendingRefreshTimer = undefined;
+    }
+  }
+
+  function runRefreshNow() {
+    clearPendingRefresh();
+    lastRefreshAt = now();
+    refresh();
+  }
+
+  function schedulePassiveRefresh() {
+    if (disposed) return;
+    const elapsed = now() - lastRefreshAt;
+    if (lastRefreshAt === 0 || elapsed >= cooldownMs) {
+      runRefreshNow();
+      return;
+    }
+    if (pendingRefreshTimer === undefined) {
+      const waitMs = Math.max(0, cooldownMs - elapsed);
+      pendingRefreshTimer = setTimeout(() => {
+        pendingRefreshTimer = undefined;
+        if (disposed) return;
+        lastRefreshAt = now();
+        refresh();
+      }, waitMs);
+    }
+  }
+
+  function markRefreshed() {
+    clearPendingRefresh();
+    lastRefreshAt = now();
+  }
   // Persistent sidebar scope, coordinator read cursors, and per-scope last-opened session memory
   let focusedScope = readStorageString(SCOPE_STORAGE_KEY);
   let drillMatterId = readStorageString(DRILL_STORAGE_KEY);
@@ -310,11 +361,19 @@ export function createSidebarScope(
     }
     host.invalidate();
   }
-  host.subscribe(() => {
+  const unsubscribeHost = host.subscribe(() => {
     const state = host.getState();
-    if (state.catalogRevision !== revision) {
+    const nextManualEpoch = state.manualRefreshEpoch ?? 0;
+    if (nextManualEpoch !== manualRefreshEpoch) {
+      manualRefreshEpoch = nextManualEpoch;
       revision = state.catalogRevision;
-      refresh();
+      runRefreshNow();
+    } else if (state.catalogRevision !== revision) {
+      const hadRevision = revision !== undefined;
+      revision = state.catalogRevision;
+      if (hadRevision) {
+        schedulePassiveRefresh();
+      }
     }
     const workspace = getWorkspace();
     const nextSelected = state.selectedSessionId ?? '';
@@ -382,6 +441,12 @@ export function createSidebarScope(
     markCoordinatorRead,
     recordSessionForScope,
     resolveEffectiveScope,
+    markRefreshed,
+    dispose() {
+      disposed = true;
+      clearPendingRefresh();
+      unsubscribeHost();
+    },
     get drillMatterId() {
       return drillMatterId;
     },

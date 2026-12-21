@@ -65,6 +65,12 @@ export interface PierLifecycleOptions {
   scope: string;
   /** Coalesce bursts of native activity before refreshing snapshots. Default 50 ms. */
   batchMs?: number;
+  /**
+   * Coalesce bursts of directory-level catalog invalidations (`onCatalog` / `session.updated`)
+   * before refetching the full session list. Defaults to `1200` ms when `batchMs` is omitted,
+   * or `batchMs` when `batchMs` is explicitly configured.
+   */
+  catalogBatchMs?: number;
   onRead?: ObservationHook<PierReadOutcome>;
   onHookError?: (hook: HookName) => void;
 }
@@ -150,7 +156,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
 ) {
   const keys = pierQueryKeys(options.scope);
   const batchMs = options.batchMs ?? 50;
-  if (!Number.isFinite(batchMs) || batchMs < 0 || batchMs > 2_147_483_647)
+  const catalogBatchMs =
+    options.catalogBatchMs ?? (options.batchMs !== undefined ? options.batchMs : 1200);
+  if (
+    !Number.isFinite(batchMs) ||
+    batchMs < 0 ||
+    batchMs > 2_147_483_647 ||
+    !Number.isFinite(catalogBatchMs) ||
+    catalogBatchMs < 0 ||
+    catalogBatchMs > 2_147_483_647
+  )
     throw new TypeError('Invalid pier refresh interval');
 
   function hookFailed(name: HookName) {
@@ -281,11 +296,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
     const sessions = new Set<string>();
     const liveSessions = new Set<string>();
     let catalog = false;
+    let catalogImmediate = false;
     let all = false;
     let disposed = false;
     const refreshing = new Set<string>();
     const dirty = new Map<string, QueryKey>();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let catalogTimer: ReturnType<typeof setTimeout> | undefined;
 
     async function refresh(queryKey: QueryKey) {
       // A request already in flight may have read the pre-event state. Join it, then invalidate
@@ -306,9 +323,33 @@ export function createPierLifecycle<Snapshot, Catalog>(
       }
     }
 
+    function drainCatalog() {
+      catalogTimer = undefined;
+      if (!catalog) return;
+      catalog = false;
+      catalogImmediate = false;
+      dirty.set('catalog', keys.catalog);
+      if (!refreshing.has('catalog')) {
+        void refreshIndependently('catalog', keys.catalog).catch(() => {});
+      }
+    }
+
+    function scheduleCatalog() {
+      if (disposed || catalogImmediate) return;
+      if (catalogTimer === undefined) {
+        catalogTimer = setTimeout(drainCatalog, catalogBatchMs);
+      }
+    }
+
     function drain() {
       timer = undefined;
-      if (catalog) dirty.set('catalog', keys.catalog);
+      if (catalogImmediate && catalog) {
+        clearTimeout(catalogTimer);
+        catalogTimer = undefined;
+        dirty.set('catalog', keys.catalog);
+        catalog = false;
+        catalogImmediate = false;
+      }
       if (all) dirty.set('sessions', keys.sessions);
       else for (const id of sessions) dirty.set('session:' + id, keys.session(id));
       for (const id of liveSessions) {
@@ -320,7 +361,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
         )
           dirty.set('conversation:' + id, keys.conversations(id));
       }
-      catalog = all = false;
+      all = false;
       sessions.clear();
       liveSessions.clear();
       for (const [id, key] of dirty) {
@@ -333,7 +374,12 @@ export function createPierLifecycle<Snapshot, Catalog>(
     }
 
     function resync() {
-      if (source.list) catalog = true;
+      if (source.list) {
+        catalog = true;
+        catalogImmediate = true;
+        clearTimeout(catalogTimer);
+        catalogTimer = undefined;
+      }
       if (session) sessions.add(session);
       else all = true;
       schedule();
@@ -353,6 +399,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
             hookFailed('refreshTransient');
           }
         }
+        let markCatalog = false;
         if (source.list && sessionChanged && event.type !== 'session.capabilities') {
           // Activity transitions are high-frequency and carry the full activity
           // projection. Patch the cached catalog row in place instead of refetching
@@ -361,12 +408,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
           if (event.type === 'session.activity') {
             const current = cache.getQueryData<Catalog>(keys.catalog);
             const patched = patchCatalogActivity(current, event);
-            if (patched === undefined) catalog = true;
+            if (patched === undefined) markCatalog = true;
             else if (patched !== current) cache.setQueryData(keys.catalog, patched);
           } else {
             // discovered/removed/updated change identity, title or directory membership.
-            catalog = true;
+            markCatalog = true;
           }
+        }
+        if (markCatalog) {
+          catalog = true;
+          scheduleCatalog();
         }
         const id = event.sessionId;
         const liveQuery =
@@ -410,7 +461,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
         onCatalog: () => {
           if (disposed || !source.list) return;
           catalog = true;
-          schedule();
+          scheduleCatalog();
         },
         onReady: (cursor, reset) => {
           if (disposed) return;
@@ -431,6 +482,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
       if (disposed) return;
       disposed = true;
       clearTimeout(timer);
+      clearTimeout(catalogTimer);
       stop();
     };
   }
